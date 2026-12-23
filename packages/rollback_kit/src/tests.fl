@@ -158,3 +158,37 @@ test retire_edits {
     }
     check(counter == 2usize);
 }
+
+test deleted_affine_slot_survives_nested_overwrites {
+    var counter = 0usize;
+    do {
+        var m = RollbackMap<usize, Owned>.new();
+        m.insert(3usize, Owned { count: counter.ref });
+        m.checkpoint();
+        check(m.remove(3usize));
+        check(not m.remove(3usize) and not m.contains(3usize));
+
+        m.checkpoint();
+        m.insert(3usize, Owned { count: counter.ref });
+        check(m.len() == 1usize and m.contains(3usize));
+        check(m.remove(3usize));
+        m.commit()! {
+            _ => std.process.abort(),
+        }
+        check(counter == 0usize and m.len() == 0usize);
+        m.rollback()! {
+            _ => std.process.abort(),
+        }
+        check(counter == 1usize and m.len() == 1usize and m.contains(3usize));
+
+        m.checkpoint();
+        check(m.remove(3usize));
+        m.insert(3usize, Owned { count: counter.ref });
+        check(m.remove(3usize));
+        m.commit()! {
+            _ => std.process.abort(),
+        }
+        check(counter == 3usize and m.len() == 0usize and not m.contains(3usize));
+    }
+    check(counter == 3usize);
+}

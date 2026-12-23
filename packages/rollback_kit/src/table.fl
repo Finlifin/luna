@@ -3,17 +3,25 @@ use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
--- Inspect an affine optional through a temporary move. No callback or
--- allocation can intervene between taking and restoring the payload.
-fn occupied(slot: *?V) -> bool where V {
-    let value? = slot.take() else { return false; }
-    slot.* = value;
-    true
+-- A transactional deletion hides a value without moving it out. A
+-- subsequent write transfers the entire slot (including its visibility)
+-- to the log. Inspecting a borrowed slot only reads a bool, even for
+-- affine values which cannot be copied out of the table.
+struct Slot where V {
+    live: bool,
+    value: V,
+}
+
+derive Clone, Copy for Slot<V> where V :- Copy;
+
+enum Inverse where V {
+    removed,
+    written(?Slot<V>),
 }
 
 struct Edit where K, V {
     key: K,
-    previous: ??V,
+    inverse: Inverse<V>,
 }
 
 pub struct RollbackMap
@@ -24,7 +32,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    slots: HashMap<K, ?V, .A = A, .allocator = allocator>,
+    slots: HashMap<K, Slot<V>, .A = A, .allocator = allocator>,
     log: UndoLog<Edit<K, V>, .A = A, .allocator = allocator>,
     count: usize,
 }
@@ -37,7 +45,7 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        Self { slots: HashMap<K, ?V, .A = A, .allocator = alloc>.new(), log: UndoLog<Edit<K, V>, .A = A, .allocator = alloc>.new(), count: 0usize }
+        Self { slots: HashMap<K, Slot<V>, .A = A, .allocator = alloc>.new(), log: UndoLog<Edit<K, V>, .A = A, .allocator = alloc>.new(), count: 0usize }
     }
 
     pub spec fn buffer(*self) -> MemoryView = union_view(self.slots.buffer(), self.log.buffer());
@@ -75,23 +83,21 @@ where
     where
         requires V :- Copy,
     {
-        let value? = self.slots.get(key) else { return null; }
-        value
+        let slot? = self.slots.get(key) else { return null; }
+        return null while not slot.live;
+        slot.value
     }
 
     pub fn contains(*self, key: K) -> bool
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self)
                 and verification.read(key'cell, .heap)
                 and verification.write(.heap)
-                and connect(self.slots.buffer(), self.slots.buffer())
-                and kill(self.slots.buffer())
-                and kill(.heap)
                 and system(),
     {
         let slot? = self.slots.get_ptr(key.ref) else { return false; }
-        occupied(slot)
+        slot.live.*
     }
 
     pub fn try_insert(*self, key: K, value: V) -> !AllocErr void
@@ -110,8 +116,8 @@ where
     {
         let fresh = not self.contains(key);
         self.log.try_reserve_entry()!;
-        let old = self.slots.insert(key, value)!;
-        self.log.try_record(Edit<K, V> { key: key, previous: old })!;
+        let old = self.slots.insert(key, Slot<V> { live: true, value: value })!;
+        self.log.try_record(Edit<K, V> { key: key, inverse: .written(old) })!;
         if fresh {
             self.count.* += 1usize;
         }
@@ -153,8 +159,8 @@ where
             let _ = self.slots.remove(key);
         } else {
             self.log.try_reserve_entry()!;
-            let old = self.slots.insert(key, null)!;
-            self.log.try_record(Edit<K, V> { key: key, previous: old })!;
+            self.slots.get_mut(key.ref).unwrap().live.* = false;
+            self.log.try_record(Edit<K, V> { key: key, inverse: .removed })!;
         }
         self.count.* -= 1usize;
         true
@@ -192,7 +198,7 @@ where
         return while self.log.depth() != 0usize;
         while self.log.pop_since(start) is entry? do {
             if self.slots.get_ptr(entry.key.ref) is slot? do {
-                if not occupied(slot) {
+                if not slot.live.* {
                     let _ = self.slots.remove(entry.key);
                 }
             }
@@ -214,17 +220,21 @@ where
         let start = self.log.finish_checkpoint()!;
         while self.log.pop_since(start) is entry? do {
             let slot = self.slots.get_mut(entry.key.ref).unwrap();
-            if occupied(slot) {
+            if slot.live.* {
                 self.count.* -= 1usize;
             }
-            entry.previous match {
-                old? => {
-                    if occupied(old.ref) {
+            entry.inverse match {
+                .removed => {
+                    slot.live.* = true;
+                    self.count.* += 1usize;
+                },
+                .written(old?) => {
+                    if old.live {
                         self.count.* += 1usize;
                     }
-                    self.slots.get_mut(entry.key.ref).unwrap().* = old;
+                    slot.* = old;
                 },
-                null => {
+                .written(null) => {
                     let _ = self.slots.remove(entry.key);
                 },
             }
