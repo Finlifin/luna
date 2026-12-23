@@ -81,6 +81,9 @@ pub struct Instance {
     pub physical: PhysicalCodegenKey,
     pub runtime: RuntimeEnvId,
     pub carried: ExtraSlice,
+    -- Only this prefix is introduced by type arguments and the receiver.
+    -- Declared quotes can alias these slots, or each other.
+    pub type_carriers: u32 = 0u32,
 }
 
 derive Clone, Copy, Eq, Debug for Instance;
@@ -448,6 +451,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             shape.physical.push(carrier);
         }
 
+        let type_carriers = shape.physical.len().as(u32);
         let params = body.env_params_slice();
         var atoms = Vec<RuntimeAtom>.new();
 
@@ -507,6 +511,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 
         let row = Instance {
             carried: carried,
+            type_carriers: type_carriers,
             key: key,
             physical: physical(fc, body, shape.ref, args.as_slice(), runtime, normalized),
             runtime: runtime,

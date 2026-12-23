@@ -341,7 +341,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                     let mark = self.unit.*.slots.len();
                     let sf_mark = self.unit.*.static_formals.len();
                     let slot = self.declare(name, inner_ty, false, true)!;
-                    self.unit.*.static_formals.push((slot, inner_val));
+                    self.unit.*.static_formals.push((slot, TypeRef.pure_core(inner_val)));
                     let bind =
                         self
                             .emit(

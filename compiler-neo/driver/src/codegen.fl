@@ -135,12 +135,39 @@ fn expand(
             return error failure(fc, id, "specialization", "the declaration source is unavailable");
         }
         var pt = luna_fcu.PerThread<fc>.new(0u8);
-        let expanded = luna_elab
-            .elaborate_verified_instance(pt.ref, input, id, actuals, .runtime = item.runtime)# {
+        -- A freshly elaborated body owns its hidden carrier locals. Reuse
+        -- their physical order for discovery and lowering, without adding
+        -- another copy of the same prefix in IIR.
+        let physical? = queue.carriers(item) else { return error DriverErr.CacheCorrupted; }
+        let hidden? = physical.slice(0usize, item.type_carriers.as(usize)) else {
+            return error DriverErr.CacheCorrupted;
+        }
+        var bound = item;
+        if not hidden.is_empty() {
+            var atoms = Vec<luna_pool.RuntimeAtom>.new();
+            for i in 0usize..hidden.len() {
+                atoms.push(luna_pool.RuntimeAtom {
+                    kind: .rigid_param, payload_a: id.raw_u32(), payload_b: i.as(u32),
+                });
+            }
+            for i in 0usize..fc.pool.env_len(item.runtime) {
+                atoms.push(fc.pool.env_atom(item.runtime, i).unwrap());
+            }
+            bound.runtime = fc.pool.intern_env(atoms.as_slice());
+            bound.carried = luna_base.ExtraSlice.EMPTY;
+            bound.type_carriers = 0u32;
+        }
+        let expanded = luna_elab.elaborate_verified_instance(
+            pt.ref, input, id, actuals, .runtime = item.runtime,
+            .carriers = hidden, .delivery = bound.runtime,
+        )# {
             luna_base.emit_diag(diag) => fc.report(diag),
         }
         let body = expanded! {
-            _ => return error failure(fc, id, "specialization", "could not instantiate the inline body"),
+            err => {
+                let reason = std.fmt.format("could not instantiate the inline body ({})", err'tag_name);
+                return error failure(fc, id, "specialization", reason.as_str());
+            },
         }
         return error failure(
             fc,
@@ -166,7 +193,7 @@ fn expand(
                 bindings.world,
                 .hir = input.hir,
                 .assumptions = scope.ref,
-                .runtime = item.runtime,
+                .runtime = bound.runtime,
             )# {
             luna_base.emit_diag(diag) => {
                 if diag.severity == .error_sev {
@@ -184,7 +211,7 @@ fn expand(
             },
         }
         let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
-        return lower_verified(queue, item, bindings, body, local);
+        return lower_verified(queue, bound, bindings, body, local);
     }
     if fc.mounted_image_count() > 0usize {
         let owned = load_owned_body(fc, id)! {

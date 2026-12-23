@@ -1666,6 +1666,22 @@ fn effect_result(
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
     let root? = owner.body else { return value; }
+    expand_selected(state, file, call, root, value, bound_to_instance)
+}
+
+-- A compound memory view can invoke another protocol on an impl
+-- parameter just like an effect. Replay both in the selected frame, never
+-- in the caller's unrelated generic frame. Closed global quotes can be
+-- substituted directly. Dynamic identities retain the witness call.
+fn expand_selected(
+    state: *Expressions<fc, OwnerPhase>,
+    file: UnitInput,
+    call: Invocation,
+    root: HirNodeId,
+    value: ExprId,
+    bound_to_instance: bool,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let body = state.unit.*.body.body;
     var impl_frame: ?ImplFrame = null;
     var impl_args = Vec<TypeRef>.new();
     if not bound_to_instance {
@@ -1681,15 +1697,12 @@ fn effect_result(
             }
             let impl_decl: ?DeclId = witness.kind match {
                 .frozen_impl(d) or .mounted_named_impl(d) => d,
+                .local_impl(i) => DeclId.new(i),
                 _ => null,
             }
             if impl_decl is target? do {
                 if witness_impl_frame(fc, file, call.func, target)! is frame? do {
-                    -- `Binder.formal_term` projects pure cores only; keep
-                    -- runtime-env-carrying or method-generic witness calls unexpanded.
-                    return value while frame.nested
-                        or frame.quotes != 0u32
-                        or witness.subject.has_runtime_env();
+                    return value while frame.nested or witness.subject.has_runtime_env();
                     impl_args = expr_methods.type_arguments(body, witness.impl_subst)!;
                     return value while impl_args.len() < frame.prefix();
                     for i in 0usize..frame.prefix() {
@@ -1981,7 +1994,7 @@ fn referent(
     value: ExprId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let resolved? = invocation(state.unit.*.body.body, value) else { return value; }
-    let (call, _) = applied_spec(state, resolved)!;
+    let (call, bound_to_instance) = applied_spec(state, resolved)!;
     let file? = state.input.*.for_decl(call.func) else {
         if mounted_empty_view(fc, call.func).is_some() {
             return state.emit(n, RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), ty(TermId.ty_memory_view));
@@ -2028,7 +2041,7 @@ fn referent(
     }
     var path = Path { steps: Vec<Step>.new() }
     let slot? = trace(fc, file, owner, root, path.ref) else {
-        return expand(state, file, call, root, value);
+        return expand_selected(state, file, call, root, value, bound_to_instance);
     }
     var result = projected_argument(state, call, slot, n)!;
     let output = state.value_type(value);
@@ -2041,7 +2054,7 @@ fn referent(
                 let next? = forward(state, n, result, name, path.ref)! else {
                     state.unit.*.body.rollback(mark);
                     return value while path.fuel == 0u32;
-                    return expand(state, file, call, root, value);
+                    return expand_selected(state, file, call, root, value, bound_to_instance);
                 }
                 result = next;
             },

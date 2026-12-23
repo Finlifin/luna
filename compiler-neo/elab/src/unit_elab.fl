@@ -101,7 +101,10 @@ where
     pub used_spec_override: bool = false,
     pub normalized_instance: bool = false,
     pub instance_runtime: RuntimeEnvId = RuntimeEnvId.empty,
-    static_formals: Vec<Tuple<LocalIdx, TermId>> = Vec<Tuple<LocalIdx, TermId>>.new(),
+    pub declared_runtime: RuntimeEnvId = RuntimeEnvId.empty,
+    pub type_carriers: usize = 0usize,
+    -- A normalized type argument may still name runtime carrier slots.
+    static_formals: Vec<Tuple<LocalIdx, TypeRef>> = Vec<Tuple<LocalIdx, TypeRef>>.new(),
     pub subst: Vec<TypeRef, .A = A, .allocator = allocator>,
     pub expected: ?TermId,
     pub result: ?TypeRef,

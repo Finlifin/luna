@@ -182,6 +182,27 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         binder.resolve(id)
     }
 
+    -- Resolve the formal in the lexical frame before substituting the
+    -- complete argument pack. A binder returning just a TermId cannot
+    -- distinguish two receiver types that share a core but carry different
+    -- runtime origins.
+    fn named_type_value(*self, id: HirNodeId, n: HirNode, term: TermId) -> !ElabErr ExprId {
+        let unit = self.unit.*;
+        var value = ty(term);
+        if unit.normalized_instance.* and not unit.subst.is_empty()
+            and self.input.default_owner.*.is_none() and self.field_defaults.is_empty()
+            and self.probe_receiver.*.is_none()
+        {
+            var lexical = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            let formal = lexical.ref.resolve(id)!;
+            value = unit.body.body.instance_type(
+                fc.pool, TypeRef.with_env(formal, unit.declared_runtime.*), unit.subst.as_slice(),
+            ).ok_or(ElabErr.InvalidType)!;
+        }
+        let bits = pack2(value.core.raw_u32(), value.env.raw_u32());
+        self.emit(n, RawOp.type_value, bits, ty(TermId.ty_type))
+    }
+
     fn value_type(*self, e: ExprId) -> TypeRef = self.unit.*.body.body.ty_of(e).unwrap();
 
     -- A field of a dereferenced record is also a place. Build only
@@ -527,7 +548,13 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let (param, value) = bindings[i].*;
                 if param == slot {
                     let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
-                    return self.emit(n, RawOp.comptime_value, value.raw_u32().as(u64), t);
+                    let bits = pack2(value.core.raw_u32(), value.env.raw_u32());
+                    if value.has_runtime_env() {
+                        return error ElabErr.InvalidType while t.core != TermId.ty_type
+                            or fc.pool.sort(value.core) != .ty;
+                        return self.emit(n, RawOp.type_value, bits, t);
+                    }
+                    return self.emit(n, RawOp.comptime_value, bits, t);
                 }
             }
 
@@ -605,21 +632,38 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             let value = binder.ref.resolve(id)!;
             if fc.pool.sort(value) == .ty {
-                return self.emit(n, RawOp.type_value, value.raw_u32().as(u64), ty(TermId.ty_type));
+                return self.named_type_value(id, n, value);
             }
 
             let domain = binder.ref.clause_domain(name)!;
 
-            -- The receiver supplies an enclosing impl's quote identity.
-            -- Its carrier becomes a runtime value only after specialization.
-            -- Keep dynamic `runtime_hole` substitutions as the formal bound
-            -- term so `freeze.validate` and IIR `lower_data.term_value` bind
-            -- the inherited carrier from `actuals` rather than seeing a bare
-            -- unattached hole in `RawOp.lit_term`.
+            -- A specialized quote resolves to the same hidden local used
+            -- by nested calls and cleanup. Keep the lexical bound term for
+            -- bodies that have no instance yet.
             if fc.pool.sort(value) == .runtime_val {
                 let raw = if fc.pool.tag_of(value) == RawTermTag.hole {
                     var formal = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
-                    formal.ref.resolve(id)!
+                    let binding = formal.ref.resolve(id)!;
+                    let unit = self.unit.*;
+                    if unit.type_carriers.* > 0usize and not unit.subst.is_empty()
+                        and self.input.default_owner.*.is_none()
+                        and (fc.pool.tag_of(binding) matches .bound or .bound_large)
+                    {
+                        let actual = unit.body.body.instance_type(
+                            fc.pool, ty(binding), unit.subst.as_slice(),
+                        ).ok_or(ElabErr.InvalidType)!;
+                        let atom = self.runtime_origin(actual).ok_or(ElabErr.InvalidType)!;
+                        return error ElabErr.InvalidType while atom.kind != .rigid_param
+                            or atom.payload_a != unit.owner.*.raw_u32()
+                            or atom.payload_b.as(usize) >= unit.type_carriers.*;
+                        let slot = unit.body.body.env_params_slice()
+                            .get(atom.payload_b.as(usize)).ok_or(ElabErr.InvalidType)!;
+                        return error ElabErr.InvalidType while slot.ty != domain;
+                        return unit.body.local_read(slot.local, .span = n.span)! {
+                            _ => return error ElabErr.InvalidExpression,
+                        }
+                    }
+                    binding
                 } else {
                     value
                 }
@@ -913,11 +957,11 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .inline_control => self.inline_control(n, want)!,
             .attributed => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
             .nf_call => self.type_application(id, n)!,
+            .ty_self => self.named_type_value(id, n, self.type_at(id)!)!,
             .ctx_expr_ty
             or .ctx_pat_ty
             or .ty_ptr
             or .ty_fn
-            or .ty_self
             or .ty_opt
             or .ty_lift
             or .ty_err

@@ -1715,7 +1715,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         if param == slot {
                             let lt = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
                             return error ElabErr.TypeMismatch while lt != t;
-                            return self.emit(n, RawOp.comptime_value, val.raw_u32().as(u64), lt);
+                            let bits = pack2(val.core.raw_u32(), val.env.raw_u32());
+                            return self.emit(n, RawOp.comptime_value, bits, lt);
                         }
                     }
                     let local = self.unit.*.body.body.locals_slice()[slot.index()].*;

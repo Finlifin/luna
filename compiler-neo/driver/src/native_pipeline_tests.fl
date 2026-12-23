@@ -1461,6 +1461,46 @@ test native_opt_byte_domains {
     assert_native_tpde_and_max_opt_exit("opt-byte_domains", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_drop_env {
+    let source =
+        "use std.mem.ArenaAllocator;\n"
+        "use std.string.{CowStr, String}\n"
+        "fn owned(arena: *ArenaAllocator) -> i32 {\n"
+        "    let text = String<.A = ArenaAllocator, .allocator = arena>.try_from_str(\"payload\")! {\n"
+        "        _ => return 1i32,\n"
+        "    }\n"
+        "    let value = CowStr<.A = ArenaAllocator, .allocator = arena>.from_string(text);\n"
+        "    return 2i32 while not value.is_owned();\n"
+        "    return 3i32 while not value.equals_str(\"payload\");\n"
+        "    42i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var arena = ArenaAllocator.new();\n"
+        "    let result = owned(arena.ref);\n"
+        "    return 4i32 while arena.total_allocated() != 0usize;\n"
+        "    result\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-drop_env", source, 42i32, .sysroot = "library");
+}
+
+test native_opt_typed_env {
+    let source =
+        "use std.mem.ArenaAllocator;\n"
+        "use std.string.CowStr;\n"
+        "fn keep(comptime T: Type, value: T) -> T { value }\n"
+        "fn visit(arena: *ArenaAllocator) -> i32 {\n"
+        "    let value = CowStr<.A = ArenaAllocator, .allocator = arena>.empty();\n"
+        "    let item = keep(CowStr<.A = ArenaAllocator, .allocator = arena>, value);\n"
+        "    return 1i32 while not item.is_empty();\n"
+        "    42i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var arena = ArenaAllocator.new();\n"
+        "    visit(arena.ref)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-typed_env", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
