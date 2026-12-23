@@ -3571,3 +3571,45 @@ test on_demand_dynamic_elf64_extern_c_libc_live_execution_and_4way_identity {
     std.panic.assert_eq(missing_syms.len(), 1usize);
     std.panic.assert_eq(missing_syms.get(0usize).unwrap(), abs_sym);
 }
+
+test section_layout_keeps_fixed_payload_with_many_block_summaries {
+    var strings = StringPool.new();
+    var code = Vec<u8>.new();
+    for _ in 0usize..4095usize {
+        code.push(0x90u8);
+    }
+    code.push(0xC3u8);
+    let raw =
+        make_native_cgu(
+            strings.ref,
+            1u32,
+            "_start",
+            code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+    var product = unwrap_ok(decode_flprod_full(raw.as_slice(), strings.ref));
+    for i in 0u32..4096u32 {
+        product.header.bb_layout.push(BbLayoutEntry {
+            section_idx: 0u16,
+            flags: 0u16,
+            rel_offset: i,
+            byte_len: 1u32,
+            exec_weight: 4096u32 - i,
+        });
+    }
+    let annotated = encode_flprod(product.ref, strings.ref).unwrap();
+    let plain = [raw.as_slice()];
+    let detailed = [annotated.as_slice()];
+    let cfg = LinkConfig.default_exec();
+    let expected = unwrap_ok(link_path_parallel(plain.as_slice(), strings.ref, cfg));
+    let actual = unwrap_ok(link_path_parallel(detailed.as_slice(), strings.ref, cfg));
+    std.panic.assert_eq(actual.bytes.len(), expected.bytes.len());
+    for i in 0usize..expected.bytes.len() {
+        std.panic.assert_eq(actual.bytes.get(i).unwrap(), expected.bytes.get(i).unwrap());
+    }
+}

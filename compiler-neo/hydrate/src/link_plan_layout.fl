@@ -35,7 +35,6 @@ use elf64_emit.{
 }
 use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
-use layout_ext_tsp.layout_from_flprod_bb_summaries;
 use link_plan_collect.{CollectedLinkGraph, LinkConfig}
 use luna_base.{Blake3Hasher, Digest256, StringPool, str_as_bytes}
 use luna_pipeline.{CguProductHeader, SectionKind}
@@ -337,15 +336,10 @@ pub fn layout_collected_link_graph(
     let live_sym_flags = collected.live_sym_flags;
     let icf_leaders = collected.icf_leaders;
 
+    -- The plan places complete sections. Only the hot section order
+    -- affects addresses here. A block permutation requires rewriting
+    -- branches and relocations in the payload before assigning offsets.
     let run_ext_tsp = config.enable_ext_tsp and not config.fast_debug_link;
-    if run_ext_tsp {
-        for cgu_i in 0usize..cgu_count {
-            let h = headers[cgu_i].*;
-            if not h.bb_layout.is_empty() {
-                let _ = layout_from_flprod_bb_summaries(h.bb_layout.as_slice(), h.bb_edges.as_slice())!;
-            }
-        }
-    }
 
     var placed = Vec<PlacedSection>.try_with_capacity(total_secs)!;
     var gc_dead_count: usize = 0usize;
