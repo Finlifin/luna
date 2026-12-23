@@ -252,6 +252,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         img.lane = 128u8 + self.mounted_images.len().as(u8);
         img.decl_base = base;
         img.decl_end = end;
+        img.prepare_headers(self.pool.session_id(), count.as(usize))!;
 
         -- Check the one indexed record before publication. Other pages,
         -- including bodies, remain demand-verified.

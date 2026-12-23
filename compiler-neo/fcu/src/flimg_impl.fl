@@ -117,6 +117,8 @@ struct Slabs {
     constraints: usize,
 }
 
+derive Clone, Copy for Slabs;
+
 fn get(view: ReadView, index: usize) -> u32 = uint(view, index * 4usize, 4usize).as(u32);
 
 fn bounds(view: ReadView, index: usize, max_len: usize) -> !FlimgErr ExtraSlice {
@@ -129,6 +131,9 @@ fn bounds(view: ReadView, index: usize, max_len: usize) -> !FlimgErr ExtraSlice 
 
 impl:impl_access MappedFlimg {
     fn slabs(*self) -> !FlimgErr Slabs {
+        if self.checked_slabs.get_copy() is cached? do {
+            return cached;
+        }
         let start = self.impl_payload_start()!;
         let data = self.view(.impl_swiss_table, start, 12usize)!;
         let n = get(data, 0usize).as(usize);
@@ -139,7 +144,10 @@ impl:impl_access MappedFlimg {
         let third = second + m * 4usize;
         return error FlimgErr.InvalidRecord while third + k * 12usize
             != self.section(.impl_swiss_table).byte_len.as(usize);
-        Slabs { rows: first, terms: second, reqs: third, entries: n, params: m, constraints: k }
+        let layout = Slabs { rows: first, terms: second, reqs: third, entries: n, params: m, constraints: k }
+        -- Racing readers compute the same offsets in the immutable image.
+        self.checked_slabs.set(layout)! { _ => {}, }
+        layout
     }
 
     fn lookup(

@@ -262,6 +262,13 @@ test nominal_keys_and_environment_imports_survive_lane_changes {
     let second = fc.field_type(iface, 1usize).unwrap();
     let nf = fc.field_type(iface, 2usize).unwrap();
     check_heads(fc.ref, 130u8, iface, first, second, nf).unwrap();
+    -- Warm reads must keep relocated fields and reject a past-end member
+    -- even when the containing metadata page is already populated.
+    std.panic.assert_eq(fc.field_type(iface, 0usize), first);
+    std.panic.assert_eq(fc.field_type(iface, 1usize), second);
+    std.panic.assert_eq(fc.field_type(iface, 2usize), nf);
+    std.panic.assert(fc.field_type(iface, 3usize).is_none());
+    std.panic.assert(fc.associated(iface, 0usize) matches error FlimgErr.InvalidHandle);
     let body = fc.image(130u8).unwrap().body(2u32).unwrap().unwrap();
     std
         .panic

@@ -16,6 +16,7 @@ use luna_pool.{NicheKind, NominalKind, SemanticPool, TermId, TypeLayout}
 use mmap_kit.ReadView;
 use std.mem.Allocator;
 use std.prelude.*;
+use std.sync.OnceLock;
 
 const STRIDE: usize = 80usize;
 
@@ -542,7 +543,28 @@ fn span(v: ReadView, i: usize, n: u32) -> !FlimgErr ExtraSlice {
     r
 }
 
+struct DecodedHeader {
+    meta: DeclMeta,
+    field_words: u32,
+}
+
+derive Clone, Copy for DecodedHeader;
+
+const PAGE_ROWS: usize = 128usize;
+
 impl:decl_access MappedFlimg {
+    fn prepare_headers(*self, owner: u64, count: usize) -> !FlimgErr void {
+        let n = (count + PAGE_ROWS - 1usize) / PAGE_ROWS;
+        var pages = Vec<OnceLock<Vec<OnceLock<DecodedHeader>>>>.try_with_capacity(n)! {
+            _ => return error FlimgErr.ImageTooLarge,
+        }
+        for _ in 0usize..n {
+            pages.push(OnceLock<Vec<OnceLock<DecodedHeader>>>.new());
+        }
+        self.header_pages.* = pages;
+        self.header_owner.* = owner;
+    }
+
     pub fn decl_view(*self, index: u32) -> &self !FlimgErr ReadView {
         let d = self.section(.decl_table);
         return error FlimgErr.InvalidHandle while index.as(u64) >= d.entry_count;
@@ -561,6 +583,9 @@ impl:decl_access MappedFlimg {
                 + 8u64 * col(v, 19usize).as(u64);
         let minimum = end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while minimum > d.byte_len or col(v, 17usize) > col(v, 18usize);
+        -- All four tail counts are determined by the same nonzero end
+        -- within this image. A row with a different end must validate it.
+        return v while self.checked_decl_tail.load(.acquire) == end;
         let count = self.word(.decl_table, end.as(usize))!;
         let views_end = minimum + 4u64 * count.as(u64);
         let views_min = views_end + 4u64 + d.entry_count * 8u64;
@@ -578,6 +603,7 @@ impl:decl_access MappedFlimg {
         let member_count = self.word(.decl_table, members_end.as(usize))!;
         return error FlimgErr.InvalidRecord while member_count % 2u32 != 0u32
             or members_min + 4u64 * member_count.as(u64) != d.byte_len;
+        self.checked_decl_tail.store(end, .release);
         v
     }
 
@@ -757,6 +783,43 @@ impl:decl_access MappedFlimg {
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
     ) -> !FlimgErr DeclMeta where A :- Allocator, quote a: lift *A {
+        self.cached_header(pool, index)!.meta
+    }
+
+    fn cached_header(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+    ) -> !FlimgErr DecodedHeader where A :- Allocator, quote a: lift *A {
+        let page = index.as(usize) / PAGE_ROWS;
+        if self.header_owner.* == pool.session_id() {
+            let block = self.header_pages.get_ref(page).ok_or(FlimgErr.InvalidHandle)!;
+            -- Pages and their immutable values live as long as the image.
+            let cells = unsafe {
+                block.get_or_init(|| {
+                    var rows = Vec<OnceLock<DecodedHeader>>.with_capacity(PAGE_ROWS);
+                    for _ in 0usize..PAGE_ROWS {
+                        rows.push(OnceLock<DecodedHeader>.new());
+                    }
+                    rows
+                })
+            }
+            let cell = cells.get_ref(index.as(usize) % PAGE_ROWS).unwrap();
+            if cell.get_copy() is hit? do {
+                return hit;
+            }
+            let row = self.decode_header(pool, index)!;
+            cell.set(row)! { _ => {}, }
+            return row;
+        }
+        self.decode_header(pool, index)
+    }
+
+    fn decode_header(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+    ) -> !FlimgErr DecodedHeader where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let flags = col(v, 2usize);
         var abi: ?SymId = null;
@@ -798,7 +861,7 @@ impl:decl_access MappedFlimg {
         let without_spec = raw_attrs % SPEC_DECL;
         let public_member = without_spec >= PUBLIC_MEMBER;
         let attrs = without_spec % PUBLIC_MEMBER;
-        DeclMeta {
+        let meta = DeclMeta {
             name: pool.mapped_symbol(self.lane.*, col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             module: col(v, 1usize),
             exported: flags % 2u32 == 1u32,
@@ -822,6 +885,7 @@ impl:decl_access MappedFlimg {
             encoding: encoding,
             associated: span(v, 7usize, col(v, 18usize) - col(v, 17usize))!,
         }
+        DecodedHeader { meta: meta, field_words: col(v, 17usize) }
     }
 
     pub fn const_value(
@@ -870,11 +934,11 @@ impl:decl_access MappedFlimg {
         index: u32,
         i: usize,
     ) -> !FlimgErr DeclId where A :- Allocator, quote a: lift *A {
-        let r = self.metadata(pool, index)!.associated;
+        let header = self.cached_header(pool, index)!;
+        let r = header.meta.associated;
         return error FlimgErr.InvalidHandle while i >= r.len_usize();
-        let v = self.decl_view(index)!;
         let start =
-            self.section(.decl_table).entry_count.as(usize) * STRIDE + col(v, 17usize).as(usize) * 4usize;
+            self.section(.decl_table).entry_count.as(usize) * STRIDE + header.field_words.as(usize) * 4usize;
         let raw = self.word(.decl_table, start + (r.start_usize() + i) * 4usize)!;
         pool.mapped_decl(self.lane.*, raw).ok_or(FlimgErr.InvalidHandle)
     }
