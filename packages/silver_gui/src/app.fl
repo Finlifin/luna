@@ -480,8 +480,8 @@ impl SilverApp {
         outcomes
             modify(self)
                 and read(path)
-                and read(.heap)
-                and write(.heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
                 and kill(.heap)
                 and kill(self.icons.buffer())
                 and kill(self.atlas)
