@@ -124,6 +124,51 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.or_op, pack2(left.raw_u32(), right.raw_u32()), ty(TermId.ty_bool))
     }
 
+    -- For small finite domains, one bit per possible value replaces a
+    -- tree of short-circuit tests. Emit ordinary BitVec operations so the
+    -- same predicate is available to runtime and comptime consumers.
+    fn encoding_bitmap(
+        *self,
+        n: HirNode,
+        repr: EnumRepr,
+        bits: ExprId,
+        count: usize,
+    ) -> !ElabErr ExprId {
+        let size = 1usize.wrapping_shl(repr.width);
+        var words = [0u64, 0u64, 0u64, 0u64];
+        for i in 0usize..count {
+            let leaf = repr.leaf(fc.pool, i).ok_or(ElabErr.InvalidDeclaration)!;
+            for value in 0usize..size {
+                continue while not leaf.accepts(value.as(u128));
+                let slot = words[value / 64usize];
+                let flag = 1u64.wrapping_shl((value % 64usize).as(u32));
+                slot.* = builtin.math.bit_or(slot.*, flag);
+            }
+        }
+        let wide = self.bit_domain(64u32);
+        let one = self.bit_domain(1u32);
+        var flags = self.bit_value(n, wide, words[0usize].*.as(u128))!;
+        var index = bits;
+        if repr.width > 6u32 {
+            let hi = self.bit_domain(repr.width - 6u32);
+            let bounds = 6u32 + repr.width.wrapping_shl(16u32);
+            let page = self.emit(n, RawOp.bit_slice, pack2(bits.raw_u32(), bounds), hi);
+            for k in 1usize..size / 64usize {
+                continue while words[k].* == words[0usize].*;
+                let key = self.bit_value(n, hi, k.as(u128))!;
+                let condition = self.bit_binary(n, page, key, "==")!;
+                let mask = self.bit_value(n, wide, words[k].*.as(u128))!;
+                flags = self.branch(n, condition, mask, flags)!;
+            }
+            let low = self.bit_domain(6u32);
+            index = self.emit(n, RawOp.bit_slice, pack2(bits.raw_u32(), 6u32.wrapping_shl(16u32)), low);
+        }
+        let offset = self.convert_bits(n, index, TermId.ty_usize)!;
+        let bit = self.emit(n, RawOp.bit_index, pack2(flags.raw_u32(), offset.raw_u32()), one);
+        let set = self.bit_value(n, one, 1u128)!;
+        self.bit_binary(n, bit, set, "==")
+    }
+
     fn checked_encoding(
         *self,
         n: HirNode,
@@ -150,7 +195,11 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         } else {
             self.emit(n, RawOp.take_view, once.value.raw_u32().as(u64), domain)
         }
-        let accepted = self.encoding_matches(n, repr, bits, 0usize, count)!;
+        let accepted = if repr.width <= 8u32 and count >= 7usize {
+            self.encoding_bitmap(n, repr, bits, count)!
+        } else {
+            self.encoding_matches(n, repr, bits, 0usize, count)!
+        }
         let none = self.emit(n, RawOp.optional_absent, 0u64, optional);
         let result = self.branch(n, accepted, some, none)!;
         self.finish_steps(n, [once.binding].as_slice(), result)
