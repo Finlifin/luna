@@ -1409,6 +1409,21 @@ test native_opt_latch {
     assert_native_tpde_and_max_opt_exit("opt-latch", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_checked_index {
+    let source =
+        "use std.collections.Vec;\n"
+        "fn get(items: *Vec<i32>, i: usize) -> i32 {\n"
+        "    items[i].*\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var items = Vec<i32>.new();\n"
+        "    items.push(42i32);\n"
+        "    return 1i32 while get(items.ref, 0usize) != 42i32;\n"
+        "    get(items.ref, 1usize)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-checked_index", source, 132i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

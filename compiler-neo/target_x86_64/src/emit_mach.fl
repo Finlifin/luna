@@ -95,6 +95,35 @@ where
     pub patch_point_count: usize,
 }
 
+-- A single cold trap can follow the normal return path. Retain its own
+-- label and layout row, and require explicit incoming control transfer.
+fn detached_trap(func: *MachFunc<.A = FA, .allocator = fa>, bi: usize) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return false while bi == 0usize;
+    let id? = MachBlockId.from_index(bi) else { return false; }
+    let insts = func.block_inst_slice(id);
+    return false while insts.len() != 1usize;
+    let row? = func.inst_row(insts[0usize].*) else { return false; }
+    return false while row.opcode != X86MachOp.ud2.code() or not row.flags.is_terminator
+        or not row.flags.is_cold or not func.block_succ_slice(id).is_empty();
+    let meta? = func.blocks.get(bi) else { return false; }
+    return false while meta.align_bytes > 1u8 or meta.is_loop_header;
+    let prev? = MachBlockId.from_index(bi - 1usize) else { return false; }
+    let before = func.block_inst_slice(prev);
+    return false while before.is_empty();
+    let tail? = func.inst_row(before[before.len() - 1usize].*) else { return false; }
+    return false while not tail.flags.is_terminator or tail.opcode != X86MachOp.jmp.code();
+    for i in 0usize..func.edits.len() {
+        let edit = func.edits.get(i).unwrap();
+        return false while edit.block == id and edit.src != edit.dst;
+    }
+    true
+}
+
 {-
     Return `true` iff every intervening block `k in start_bi..target_bi` emits zero
     machine bytes (no alignment padding, no non-noop edits/edge copies, and at most a
@@ -112,7 +141,9 @@ where
     quote fa: lift *FA,
 {
     return false while target_bi < start_bi or target_bi > func.block_count();
+    return false while detached_trap(func, target_bi);
     for k in start_bi..target_bi {
+        continue while detached_trap(func, k);
         let bk? = MachBlockId.from_index(k) else { return false; }
         let bmeta? = func.blocks.get(k) else { return false; }
         return false while bmeta.align_bytes >= 16u8 or (bmeta.is_loop_header and not bmeta.is_cold);
@@ -912,12 +943,24 @@ where
     var bb_layout = Vec<BbLayoutEntry, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     var bb_edges = Vec<BbEdgeSummary, .A = A, .allocator = alloc>.new();
     var pending_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();
+    var traps = Vec<usize, .A = A, .allocator = alloc>.new();
     var sec_align_log2: u8 = 4u8;
     var sec_align_bytes: u32 = 16u32;
 
     for bi in 0usize..n_blocks {
         let b_id = MachBlockId.from_index(bi).unwrap();
         let b_meta = func.blocks.get(bi).unwrap();
+        if detached_trap(func, bi) {
+            traps.try_push(bi)!;
+            bb_layout.try_push(BbLayoutEntry {
+                section_idx: 0u16,
+                flags: BB_FLAG_COLD,
+                rel_offset: 0u32,
+                byte_len: 2u32,
+                exec_weight: 1u32,
+            })!;
+            continue;
+        }
         let req_align = when {
             b_meta.align_bytes >= 32u8 or (b_meta.is_loop_header and not b_meta.is_cold) => 32usize,
             b_meta.align_bytes >= 16u8 => 16usize,
@@ -984,6 +1027,19 @@ where
                     },
                 )!;
         }
+    }
+
+    for i in 0usize..traps.len() {
+        let bi = traps.get(i).unwrap();
+        code.bind_label(bb_labels.get(bi).unwrap())! {
+            e => return error X86CodegenErr.EncodeFailure(e),
+        }
+        var row = bb_layout.get(bi).unwrap();
+        row.rel_offset = code.cur_offset_u32()! {
+            e => return error X86CodegenErr.EncodeFailure(e),
+        }
+        bb_layout.set(bi, row);
+        code.try_ud2()!;
     }
 
     try_emit_pending_inline_tables(func, bb_labels.as_slice(), pending_tables.as_slice(), code.ref)!;
