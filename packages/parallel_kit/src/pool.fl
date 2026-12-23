@@ -1,4 +1,4 @@
-use jobs.{GroupStats, PoolErr, Task, TaskGroup}
+use jobs.{GroupStats, PoolErr, Task, TaskGroup, lpt_order}
 use scheduler.{JobSlots, Lane, Shared}
 use std.io.IoErr;
 use std.mem.Box;
@@ -90,6 +90,70 @@ where
                 and kill(self.shared.pointee(), .external)
                 and system(),
     {
+        self.submit(group, false)
+    }
+
+    -- Longest processing time first. Each weight belongs to the job
+    -- pushed at the same index. Prepare the order outside the mutex.
+    pub fn try_run_lpt(*self, group: TaskGroup<T, .A = G, .allocator = ga>, weights: Slice<u32>) -> ![AllocErr, PoolErr] GroupStats
+    where
+        G :- Allocator,
+        quote ga: lift *G,
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), G.as(Allocator).alloc_state_view(ga), group'cell, group'reach)
+                and verification.read(weights, .heap, .external)
+                and verification.write(.heap, .external)
+                and kill(self.shared.pointee(), .heap, .external)
+                and system(),
+    {
+        let order = lpt_order<A, alloc>(group.jobs.len(), weights, group.cancelled)!;
+        -- Apply each cycle once before lending the jobs. Workers never
+        -- borrow the temporary permutation or the caller's weight slice.
+        var ranked = group;
+        for i in 0usize..order.len() {
+            var dest = i;
+            while order[dest].* != i {
+                let src = order[dest].*;
+                order[dest].* = dest;
+                let _ = ranked.jobs.swap(dest, src);
+                dest = src;
+            }
+            order[dest].* = dest;
+        }
+        self.submit(ranked, true)
+    }
+
+    pub fn run_lpt(*self, group: TaskGroup<T, .A = G, .allocator = ga>, weights: Slice<u32>) -> !DecideAllocErr(alloc) !PoolErr GroupStats
+    where
+        G :- Allocator,
+        quote ga: lift *G,
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), G.as(Allocator).alloc_state_view(ga), group'cell, group'reach)
+                and verification.read(weights, .heap, .external)
+                and verification.write(.heap, .external)
+                and kill(self.shared.pointee(), .heap, .external)
+                and system(),
+    {
+        inline if is_default_allocator(alloc) {
+            self.try_run_lpt(group, weights)! {
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.try_run_lpt(group, weights)
+        }
+    }
+
+    fn submit(*self, group: TaskGroup<T, .A = G, .allocator = ga>, prioritized: bool) -> !PoolErr GroupStats
+    where
+        G :- Allocator,
+        quote ga: lift *G,
+        outcomes
+            modify(self, G.as(Allocator).alloc_state_view(ga), group'cell, group'reach)
+                and verification.read(.external)
+                and verification.write(.external)
+                and kill(self.shared.pointee(), .external)
+                and system(),
+    {
         var jobs = group.jobs;
         let count = jobs.len();
 
@@ -101,7 +165,7 @@ where
             jobs.set_len(0usize);
             JobSlots<T>.new(addr, count)
         }
-        let result = self.shared.as_ptr().execute(self.lanes.as_slice(), slots, group.cancelled);
+        let result = self.shared.as_ptr().execute(self.lanes.as_slice(), slots, group.cancelled, prioritized);
         unsafe {
             jobs.set_len(count);
         }

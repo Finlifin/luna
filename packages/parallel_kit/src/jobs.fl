@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, is_default_allocator}
 use std.prelude.*;
 use std.sync.Send;
 
@@ -38,6 +38,31 @@ impl GroupStats {
     pub pure fn skipped(self) -> usize = self.skipped;
     pub pure fn stolen(self) -> usize = self.stolen;
     pub pure fn cancelled(self) -> bool = self.cancelled;
+}
+
+-- Rank only indices. The submitting thread owns the permutation and
+-- workers never see the weights or touch the allocator. The secondary
+-- key is unique, so heapsort preserves submission order for equal work.
+fn lpt_order(count: usize, weights: Slice<u32>, cancelled: bool) -> ![AllocErr, PoolErr] Vec<usize, .A = A, .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    return error PoolErr.InvalidRange while weights.len() != count;
+    return Vec<usize, .A = A, .allocator = alloc>.new() while cancelled;
+    var order = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+    for i in 0usize..count {
+        order.try_push(i)!;
+    }
+    order
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let priority = weights[b.*].*.cmp(weights[a.*]);
+                if priority matches .equal { a.*.cmp(b) } else { priority }
+            },
+        );
+    order
 }
 
 pub struct TaskGroup
@@ -90,6 +115,53 @@ where
                 and system(),
     {
         deliver_alloc<alloc>(self.try_push(job))
+    }
+
+    -- No threads or pool are needed for a single-worker submission.
+    pub fn try_run_lpt_inline(self, weights: Slice<u32>) -> ![AllocErr, PoolErr] GroupStats
+    where
+        outcomes
+            modify(self'cell, self'reach, A.as(Allocator).alloc_state_view(alloc))
+                and verification.read(weights, .heap, .external)
+                and verification.write(.heap, .external)
+                and kill(.heap, .external)
+                and system(),
+    {
+        var jobs = self.jobs;
+        var cancelled = self.cancelled;
+        let total = jobs.len();
+        let order = lpt_order<A, alloc>(total, weights, cancelled)!;
+        var completed = 0usize;
+        while completed < total and not cancelled {
+            let index = order.get(completed).unwrap();
+            let job = jobs[index].take().unwrap();
+            cancelled = job.run(0usize) == Control.cancel;
+            completed += 1usize;
+        }
+        GroupStats {
+            completed: completed,
+            skipped: total - completed,
+            stolen: 0usize,
+            cancelled: cancelled,
+        }
+    }
+
+    pub fn run_lpt_inline(self, weights: Slice<u32>) -> !DecideAllocErr(alloc) !PoolErr GroupStats
+    where
+        outcomes
+            modify(self'cell, self'reach, A.as(Allocator).alloc_state_view(alloc))
+                and verification.read(weights, .heap, .external)
+                and verification.write(.heap, .external)
+                and kill(.heap, .external)
+                and system(),
+    {
+        inline if is_default_allocator(alloc) {
+            self.try_run_lpt_inline(weights)! {
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.try_run_lpt_inline(weights)
+        }
     }
 
     fn build_range(start: usize, end: usize, make: %c fn(usize) -> T) -> !AllocErr Self where c: Type.vars.Closure {

@@ -31,6 +31,11 @@ impl JobSlots<T> where T :- Task {
 struct State where T :- Task {
     lanes: Slice<Lane>,
     jobs: JobSlots<T>,
+
+    -- The unclaimed suffix is the global injector. Lanes hold disjoint
+    -- ranges of earlier positions. A zero limit selects ordinary mode.
+    limit: usize,
+    next: usize,
     busy: bool,
     closed: bool,
     cancelled: bool,
@@ -44,10 +49,12 @@ struct State where T :- Task {
 unsafe impl Send for State<T> where T :- Task {}
 
 impl State<T> where T :- Task {
-    fn start(*self, lanes: Slice<Lane>, jobs: JobSlots<T>, cancelled: bool) -> !PoolErr void {
+    fn start(*self, lanes: Slice<Lane>, jobs: JobSlots<T>, cancelled: bool, prioritized: bool) -> !PoolErr void {
         return error PoolErr.Closed while self.closed.*;
         return error PoolErr.Busy while self.busy.*;
-        let n = jobs.count;
+        self.limit.* = if prioritized { jobs.count } else { 0usize }
+        self.next.* = 0usize;
+        let n = jobs.count - self.limit.*;
         self.jobs.* = jobs;
         self.lanes.* = lanes;
         let width = self.lanes.len();
@@ -57,7 +64,7 @@ impl State<T> where T :- Task {
             self.lanes[i].* = Lane { front: offset, back: offset + count }
             offset += count;
         }
-        self.pending.* = n;
+        self.pending.* = self.jobs.count.*;
         self.cancelled.* = cancelled;
         self.running.* = 0usize;
         self.stolen.* = 0usize;
@@ -69,6 +76,17 @@ impl State<T> where T :- Task {
         if local.front.* < local.back.* {
             local.back.* -= 1usize;
             return local.back.*;
+        }
+        let first = self.next.*;
+        if first < self.limit.* {
+            -- Take the heaviest available job, and reserve a small batch
+            -- locally. With a single worker, keep strict priority order.
+            let start = first + 1usize;
+            let width = self.lanes.len();
+            let batch = if width == 1usize { 0usize } else { ((self.limit.* - start) / width).min(8usize) }
+            local.* = Lane { front: start, back: start + batch }
+            self.next.* = start + batch;
+            return first;
         }
         for step in 1usize..self.lanes.len() {
             let victim = self.lanes[(worker + step) % self.lanes.len()];
@@ -109,6 +127,8 @@ impl Shared<T> where T :- Task {
         let state = State<T> {
             lanes: Slice<Lane>.empty(),
             jobs: JobSlots<T>.empty(),
+            limit: 0usize,
+            next: 0usize,
             busy: false,
             closed: false,
             cancelled: false,
@@ -140,13 +160,13 @@ impl Shared<T> where T :- Task {
         }
     }
 
-    -- Relinquish the slots and the lane view under the lock only after
+    -- Relinquish slots and lanes under the lock only after
     -- all claimed jobs have returned. The caller can then drop pending jobs.
-    fn execute(*self, lanes: Slice<Lane>, jobs: JobSlots<T>, cancelled: bool) -> !PoolErr GroupStats {
+    fn execute(*self, lanes: Slice<Lane>, jobs: JobSlots<T>, cancelled: bool, prioritized: bool) -> !PoolErr GroupStats {
         let total = jobs.count;
         do {
             let guard = self.state.lock();
-            guard.as_ptr().start(lanes, jobs, cancelled)!;
+            guard.as_ptr().start(lanes, jobs, cancelled, prioritized)!;
         }
         self.ready.notify_all();
         let lock = self.done.wait_while(self.state.lock(), |s| not s.finished());

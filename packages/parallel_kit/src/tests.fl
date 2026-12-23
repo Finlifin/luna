@@ -278,3 +278,81 @@ test separate_submission_arena {
     check(arena.live_allocations() == 0usize);
     check(unsafe { target.as_ptr() }.load(AtomicOrdering.acquire) == 15usize);
 }
+
+struct Ordered {
+    cursor: Arc<AtomicUsize>,
+    position: usize,
+}
+
+unsafe impl Send for Ordered {}
+
+impl Task for Ordered {
+    fn run(self, worker: usize) -> Control {
+        let actual = unsafe { self.cursor.as_ptr() }.fetch_add(1usize, AtomicOrdering.relaxed);
+        check(worker == 0usize and actual == self.position);
+        Control.proceed
+    }
+}
+
+fn ordered_group(cursor: *Arc<AtomicUsize>) -> TaskGroup<Ordered> {
+    let positions = [2usize, 0usize, 3usize, 1usize];
+    var group = TaskGroup<Ordered>.new();
+    for i in 0usize..positions.len() {
+        group.push(Ordered { cursor: replicate(cursor), position: positions[i].* });
+    }
+    group
+}
+
+test lpt_single_worker_order {
+    let weights = [1u32, u32.MAX, 0u32, u32.MAX];
+    let cursor = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    let direct = ordered_group(cursor.ref).run_lpt_inline(weights.as_slice()).unwrap();
+    check(direct.completed() == 4usize and direct.stolen() == 0usize);
+    check(unsafe { cursor.as_ptr() }.swap(0usize, AtomicOrdering.relaxed) == 4usize);
+    var pool = ThreadPool<Ordered>.new(1usize)! {
+        _ => std.process.abort(),
+    }
+    let pooled = pool.run_lpt(ordered_group(cursor.ref), weights.as_slice()).unwrap();
+    check(pooled == direct);
+    check(unsafe { cursor.as_ptr() }.load(AtomicOrdering.acquire) == 4usize);
+    check(cursor.strong_count() == 1usize);
+}
+
+test lpt_steal_and_reuse {
+    let gate = Arc<Barrier>.new(Barrier.new(2usize));
+    var pool = ThreadPool<Rendezvous>.new(2usize)! {
+        _ => std.process.abort(),
+    }
+    -- Both waiters enter the first batch. An idle worker must steal
+    -- the second from the blocked worker after draining the injector.
+    let weights = [1u32, 10u32, 2u32, 9u32, 3u32];
+    var group = TaskGroup<Rendezvous>.new();
+    for i in 0usize..weights.len() {
+        group.push(Rendezvous { gate: gate.clone(), wait: i == 1usize or i == 3usize });
+    }
+    let stats = pool.run_lpt(group, weights.as_slice()).unwrap();
+    check(stats.completed() == weights.len() and stats.stolen() > 0usize);
+    var plain = TaskGroup<Rendezvous>.new();
+    plain.push(Rendezvous { gate: gate.clone(), wait: false });
+    check(pool.run(plain).unwrap().completed() == 1usize);
+    check(gate.strong_count() == 1usize);
+}
+
+test lpt_rejection_and_cancellation {
+    let counter = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    let weights = [2u32, 1u32];
+    var pool = ThreadPool<Stop>.new(1usize)! {
+        _ => std.process.abort(),
+    }
+    var invalid = TaskGroup<Stop>.new();
+    invalid.push(Stop { retired: counter.clone() });
+    check(pool.run_lpt(invalid, weights.as_slice()) matches error PoolErr.InvalidRange);
+    check(unsafe { counter.as_ptr() }.load(AtomicOrdering.acquire) == 1usize);
+    var pending = TaskGroup<Stop>.new();
+    pending.push(Stop { retired: counter.clone() });
+    pending.push(Stop { retired: counter.clone() });
+    let stats = pool.run_lpt(pending, weights.as_slice()).unwrap();
+    check(stats.cancelled() and stats.completed() == 1usize and stats.skipped() == 1usize);
+    check(unsafe { counter.as_ptr() }.load(AtomicOrdering.acquire) == 3usize);
+    check(counter.strong_count() == 1usize);
+}
