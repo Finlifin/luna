@@ -109,6 +109,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     freezing_view: bool = false,
     in_ensures: bool = false,
     place_site: ?HirNodeId = null,
+    observed_call: ?Tuple<DeclId, HirNodeId> = null,
     direct_callee: ?HirNodeId = null,
     unsafe_scope: ?usize = null,
     template_exit: ?LocalIdx = null,
@@ -665,6 +666,25 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type))
     }
 
+    -- A projected invocation still uses ordinary parameter checking.
+    -- Observe its operand places without changing the rules for nested
+    -- computations, closure bodies or default arguments from another owner.
+    fn observes_operand(*self, id: HirNodeId) -> bool {
+        let active? = self.observed_call.* else { return false; }
+        let (owner, call) = active;
+        return false while owner != self.source_owner();
+        let h = self.input.hir.*;
+        let node? = h.node(call) else { return false; }
+        for i in 0usize..node.children.len_usize() {
+            let child? = h.child(call, i) else { return false; }
+            return true while child == id;
+            let part? = h.node(child) else { return false; }
+            return true while (part.element matches .clause(.named_argument))
+                and h.child(child, 0usize) == id;
+        }
+        false
+    }
+
     fn check(*self, id: HirNodeId, expected: ?TypeRef, .deliver_value: bool = false) -> !ElabErr ExprId {
         -- Any supplies no concrete context for a comptime literal or call.
         -- Keep the synthesized carrier and its evidence. A later use still
@@ -688,7 +708,12 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if want is t? do {
             context = TypeRef.with_env(fc.pool.callback_base(t.core), t.env);
         }
+        let previous_place = self.place_site.*;
+        if self.observes_operand(id) {
+            self.place_site.* = id;
+        }
         let result = self.synth(id, context);
+        self.place_site.* = previous_place;
         self.depth.* -= 1usize;
 
         let value = result! {

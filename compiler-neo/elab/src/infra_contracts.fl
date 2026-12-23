@@ -889,7 +889,11 @@ fn explicit_cell(
 
         -- Elaborate an ordinary call in the specification region. Its
         -- result is observed here and has no executable control-flow edge.
-        let call = state.synth(target, null)!;
+        let previous = state.observed_call.*;
+        state.observed_call.* = (state.source_owner(), target);
+        let checked = state.synth(target, null);
+        state.observed_call.* = previous;
+        let call = checked!;
         let effects = take.kind == .take_call_outcomes;
         let kind = effects.select(4u8, 5u8);
         let result = if effects { ty(TermId.ty_memory_effect) } else { m }
@@ -1273,6 +1277,21 @@ fn lower(
     body.set_contracts(contracts)! {
         _ => return error ElabErr.InvalidExpression,
     }
+}
+
+test projected_calls_observe_affine_arguments_without_moving_them {
+    var code = 0u16;
+    let observed =
+        "fn watch(p:*T, f:fn(T)) where T, outcomes f(p.*)'call_outcomes, {}";
+    let body = expr_tests.program(observed, code.ref).unwrap();
+    std.panic.assert_eq(body.contracts.outcomes_exprs.len, 1u32);
+    let wrong =
+        "struct Record {} fn watch(p:*Record, f:fn(u32)) where outcomes f(p.*)'call_outcomes {}";
+    std.panic.assert(expr_tests.program(wrong, code.ref) matches error _);
+    let moved =
+        "fn watch(p:*T, f:fn(T)) where T, outcomes f(p.*)'call_outcomes, { f(p.*); }";
+    std.panic.assert(expr_tests.program(moved, code.ref) matches error _);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
 }
 
 test pointee_cell_only_observes_the_address {
