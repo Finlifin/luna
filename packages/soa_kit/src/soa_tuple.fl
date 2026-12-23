@@ -282,7 +282,15 @@ where
         Tup.arity()
     }
 
-    pub fn try_with_capacity(capacity: usize) -> !AllocErr Self {
+    pub fn try_with_capacity(capacity: usize) -> !AllocErr Self
+    where
+        outcomes
+            modify(A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
+    {
         if capacity == 0usize or tuple_is_all_zst<Tup>() {
             return Self.new();
         }
@@ -292,7 +300,15 @@ where
         SoaTupleVec<Tup, .A = A, .allocator = alloc> { data: ptr, raw_len: 0usize, raw_cap: capacity }
     }
 
-    pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
+    pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self
+    where
+        outcomes
+            modify(A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(Self.try_with_capacity(capacity))
     }
 
