@@ -562,16 +562,17 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn body_selected_row(
         *self,
-        body: *luna_body_ir.BodyIr,
-        root: ExprId,
+        guard: luna_fcu.BodyRead,
         decl: DeclId,
         actuals: Slice<TypeRef>,
         where_count: usize,
         members: *Vec<TermId>,
     ) -> !ElabErr bool {
+        let root? = guard.root() else { return false; }
         var current = root;
         for _ in 0usize..128usize {
             self.unit.*.budgets.spend(1u64)!;
+            let body = guard.view();
             let view = luna_body_ir.BodyExprView<.body = body> { id: current }
             view match {
                 .control_flow(.block { op: _, statements, result }) if statements.is_empty() => {
@@ -805,13 +806,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 _ => return null,
             }
             let guard? = loaded else { return null; }
-            let mounted_body = guard.view();
-            let mounted_root? = mounted_body.root.* else { return null; }
             let where_count = pool.extra_word(recipe.core, 2usize).ok_or(ElabErr.InvalidType)!.as(usize);
             return null while not (self
                 .body_selected_row(
-                    mounted_body,
-                    mounted_root,
+                    guard,
                     decl,
                     args.as_slice(),
                     where_count,

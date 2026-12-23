@@ -87,10 +87,9 @@ fn admits(
     axis: u32,
 ) -> bool where quote fc: *Fcu, Phase: Type {
     return false while not state.checking_inline.* and not state.observing_inline.*;
-    let facts = state.shape_tests.as_slice();
     var has_subject = false;
-    for i in 0usize..facts.len() {
-        let fact = facts[i].*;
+    for i in 0usize..state.shape_tests.len() {
+        let fact = state.shape_tests.get(i).unwrap();
         let matches_subject =
             fact.subject == subject
                 or state.unit.*.ptc.prove(.ty_eq(fact.subject, subject), .pool = fc.pool)
@@ -115,6 +114,7 @@ fn admits(
         _ => return false,
     }
     let root = binder.owner.node;
+    let facts = state.shape_tests.as_slice();
     for j in 0usize..file.hir.node(root).unwrap().children.len_usize() {
         let guard = file.hir.child(root, j).unwrap();
         continue while not (file.hir.element(guard) matches .clause(.derivation_guard)?);

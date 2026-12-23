@@ -779,11 +779,10 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn proven_concrete_type(*self, t: TypeRef) -> ?TypeRef {
         return null while not is_abstract_type_tag(fc.pool.tag_of(t.core));
-        let tests = self.unit.*.type_tests.as_slice();
-        var i = tests.len();
+        var i = self.unit.*.type_tests.len();
         while i > 0usize {
             i -= 1usize;
-            let fact = tests[i].*;
+            let fact = self.unit.*.type_tests.get(i).unwrap();
             continue while not fact.equal;
             var candidate: ?TypeRef = null;
             if fact.lhs == t and not is_abstract_type_tag(fc.pool.tag_of(fact.rhs.core)) {
