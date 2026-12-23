@@ -1901,6 +1901,53 @@ where
     }
 }
 
+-- Splicing a taken arm can move an unconditional return to the root.
+-- The old continuation is unreachable, including its effects and result.
+-- Only the root uses function return ports. Never truncate a sibling arm,
+-- a loop body, or an indirect return with a distinct destination.
+fn try_prune_returned_root(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let root? = graph.root_region.* else { return; }
+    var row = graph.region_row(root).ok_or(FlowErr.InvalidRegionId)!;
+    return while row.results.len_usize() != 1usize;
+    let start = row.nodes.start_usize();
+    let count = row.nodes.len_usize();
+    for k in 0usize..count {
+        let raw = graph.extra_word(start + k).ok_or(FlowErr.MalformedPacket)!;
+        let nid = FlowNodeId.new(raw).ok_or(FlowErr.InvalidNodeId)!;
+        let hot = graph.hot_row(nid).ok_or(FlowErr.InvalidNodeId)!;
+        continue while hot.flags.is_dead or hot.op != .early_exit;
+        return while k + 1usize == count or hot.flags.is_volatile;
+        let pkt? = graph.decode_packet(nid) else { return; }
+        return while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 1usize
+            or graph.packet_aux(pkt, 0usize) != FLOW_RET_ABI_SCALAR;
+        let val = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+        for j in (k + 1usize)..count {
+            let raw = graph.extra_word(start + j).ok_or(FlowErr.MalformedPacket)!;
+            let dead = FlowNodeId.new(raw).ok_or(FlowErr.InvalidNodeId)!;
+            let _ = try_mark_node_dead(graph, dead)!;
+        }
+        for i in 0usize..graph.region_count() {
+            let child = FlowRegionId.from_index(i).ok_or(FlowErr.InvalidRegionId)!;
+            let sub = graph.region_row(child).ok_or(FlowErr.InvalidRegionId)!;
+            continue while sub.parent != root;
+            let owner? = sub.owner_node else { continue; }
+            let owner_row = graph.hot_row(owner).ok_or(FlowErr.InvalidNodeId)!;
+            if owner_row.flags.is_dead {
+                try_clear_dead_region_subtree(graph, child)!;
+            }
+        }
+        row.nodes.len = (k + 1usize).as(u32);
+        row.results = graph.try_push_extra_words([val.raw_u32()].as_slice())!;
+        graph.try_update_region_row(root, row)!;
+        return;
+    }
+}
+
 fn try_insert_node_before(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     rid: FlowRegionId,
@@ -2491,7 +2538,10 @@ where
     }
 
     -- 结构折叠后立即开启下一轮，确保 Step 5/6 基于全新格与 NestingTree 执行
-    return true while any_spliced;
+    if any_spliced {
+        try_prune_returned_root(graph)!;
+        return true;
+    }
 
     -- 5. 平凡 Phi / 等值臂输出消除（`gamma_branch` / `gamma_switch` 主输出与 `region_out`）
     if cfg.enable_trivial_phi_elim {

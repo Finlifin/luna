@@ -585,6 +585,25 @@ fn assert_inline_result(path: str, source: str) {
     std.panic.assert(not body.contains("(op apply_direct)"));
 }
 
+test native_opt_prune_returned_root {
+    let path = std.fmt.format("/tmp/luna-prune-returned-root-{}.fl", std.process.id());
+    let source =
+        "fn choose(hits: *i32, x: i32) -> i32 {\n"
+        "    hits.* += 1i32;\n"
+        "    return x + 1i32 while 3i32 * 4i32 == 12i32;\n"
+        "    hits.* += 10i32;\n"
+        "    if x != 0i32 { hits.* += 100i32; }\n"
+        "    x + 9i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var hits = 0i32;\n"
+        "    let a = choose(hits.ref, 38i32);\n"
+        "    let b = choose(hits.ref, 0i32);\n"
+        "    a + b + hits\n"
+        "}\n";
+    assert_inline_result(path.as_str(), source);
+}
+
 test max_opt_inlines_guarded_returns_without_running_skipped_effects {
     let path = std.fmt.format("/tmp/luna-guarded-return-{}.fl", std.process.id());
     let source =
