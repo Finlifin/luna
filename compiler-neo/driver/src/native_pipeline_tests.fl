@@ -1694,6 +1694,55 @@ test native_opt_branch_result {
     assert_native_tpde_and_max_opt_exit("opt-branch_result", source, 42i32);
 }
 
+test native_opt_ordinal_tag {
+    let source =
+        "^attrs.layout.base_type(u8)\n"
+        "^attrs.layout.width(8)\n"
+        "^attrs.layout.discrete_tag\n"
+        "enum Header {\n"
+        "    a: 0b00 (v: BitVec<6>),\n"
+        "    b: 0b01 (v: BitVec<6>),\n"
+        "    c: 0b10 (v: BitVec<6>),\n"
+        "    d: 0b11 (v: BitVec<6>),\n"
+        "}\n"
+        "^attrs.layout.base_type(u8)\n"
+        "^attrs.layout.width(8)\n"
+        "^attrs.layout.discrete_tag\n"
+        "enum Mixed {\n"
+        "    c: 0b10 (v: BitVec<6>),\n"
+        "    d: 0b11 (v: BitVec<6>),\n"
+        "    a: 0b00 (v: BitVec<6>),\n"
+        "    b: 0b01 (v: BitVec<6>),\n"
+        "}\n"
+        "fn read(b: u8) -> u32 {\n"
+        "    b.as(Header) match {\n"
+        "        .a { v: _ } => 0u32,\n"
+        "        .b { v: _ } => 1u32,\n"
+        "        .c { v: _ } => 2u32,\n"
+        "        .d { v: _ } => 3u32,\n"
+        "    }\n"
+        "}\n"
+        "fn mixed(b: u8) -> u32 {\n"
+        "    b.as(Mixed) match {\n"
+        "        .a { v: _ } => 0u32,\n"
+        "        .b { v: _ } => 1u32,\n"
+        "        .c { v: _ } => 2u32,\n"
+        "        .d { v: _ } => 3u32,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var i = 0u32;\n"
+        "    while i < 256u32 {\n"
+        "        let b = i.as(u8);\n"
+        "        return 1i32 while read(b) != i / 64u32;\n"
+        "        return 2i32 while mixed(b) != i / 64u32;\n"
+        "        i += 1u32;\n"
+        "    }\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-ordinal_tag", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

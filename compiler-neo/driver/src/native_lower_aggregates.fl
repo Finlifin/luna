@@ -622,6 +622,30 @@ impl:aggregates FlowLowerer {
         result
     }
 
+    -- A complete, ordinal-ordered tag field can be decoded with a single
+    -- extraction, including when payload bits flank it on both sides.
+    -- Check every leaf: sparse or permuted encodings still need matching.
+    fn ordinal_field(*self, repr: EnumRepr, count: u32) -> ?Tuple<u32, u32> {
+        return null while count < 2u32 or repr.width > 64u32
+            or builtin.math.bit_and(count, count - 1u32) != 0u32;
+        let pool = self.fc.*.pool;
+        let first? = repr.leaf(pool, 0usize) else { return null; }
+        let mask = first.mask'bitvec[0..64].as(u64);
+        return null while mask == 0u64;
+        var shift = 0u32;
+        while builtin.math.bit_and(mask.wrapping_shr(shift), 1u64) == 0u64 { shift += 1u32; }
+        return null while mask.wrapping_shr(shift) != (count - 1u32).as(u64);
+        var width = 0u32;
+        while 1u32.wrapping_shl(width) < count { width += 1u32; }
+        return null while shift + width > repr.width;
+        for i in 0u32..count {
+            let leaf? = repr.leaf(pool, i.as(usize)) else { return null; }
+            return null while leaf.is_range or leaf.mask'bitvec[0..64].as(u64) != mask
+                or leaf.value'bitvec[0..64].as(u64) != i.as(u64).wrapping_shl(shift);
+        }
+        (shift, width)
+    }
+
     -- In a complete prefix chain the ordinal is the number of high bits
     -- shared with the final leaf. Prove the mask and the first differing
     -- bit for every ordinal before replacing the general match sequence.
@@ -656,6 +680,12 @@ impl:aggregates FlowLowerer {
         origin: ?IirInstId,
     ) -> !DriverErr FlowValId {
         let pool = self.fc.*.pool;
+        if self.ordinal_field(repr, count) is (shift, width)? do {
+            let limits = [shift, shift + width];
+            return self.emit_pure_packet(
+                rid, .bit_slice, self.ty_u32.*, [input].as_slice(), limits.as_slice(), span, origin,
+            );
+        }
         let raw = self.emit_mask_bits(rid, input, repr.width, self.ty_u64.*, span, origin);
         if self.prefix_chain(repr, count) is code? do {
             let wide = self.ty_u64.*;
