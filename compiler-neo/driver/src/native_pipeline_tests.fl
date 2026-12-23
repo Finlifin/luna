@@ -1809,3 +1809,43 @@ test wave37_global_static_drop_delivery_and_runtime_global_tpde_e2e {
         std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
     }
 }
+
+test parallel_native_units_preserve_serial_elf_and_result {
+    -- Cross the batching thresholds for hashing, FlowIR and emission.
+    let scratch = Scratch.create(std.env.temp_dir().as_str()).unwrap();
+    let source = join_paths(scratch.path.as_str(), "units.fl");
+    let output = join_paths(scratch.path.as_str(), "out");
+    var text = String.new();
+    for i in 0usize..40usize {
+        std.fmt.format_into(text.ref, "fn increment_{}", i);
+        text.push_str("(x: i32) -> i32 { x + 1i32 }\n");
+    }
+    text.push_str("pub fn main() -> i32 { var value = 2i32;\n");
+    for i in 0usize..40usize {
+        std.fmt.format_into(text.ref, "value = increment_{}(value);\n", i);
+    }
+    text.push_str("value }\n");
+    var reference = Vec<u8>.new();
+    for jobs in [1u16, 4u16] {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.jobs = jobs;
+        opts.backend = BackendKind.tpde;
+        opts.opt_level = 0u8;
+        var engine = DriverEngine.new(opts);
+        engine.set_overlay(source.as_str(), text.as_str()).unwrap();
+        let request = SemanticRequest { path: source.as_str(), output: output.as_str() }
+        let result = engine.execute_semantic(.build_cmd(.native_object), request).unwrap();
+        std.panic.assert_eq(result.exit_code, 0i32);
+        std.panic.assert_eq(run_built_elf(output.as_str()), 42i32);
+        let bytes = std.fs.read_str(output.as_str()).unwrap();
+        if jobs == 1u16 {
+            reference.extend_from_slice(bytes.as_slice());
+        } else {
+            std.panic.assert_eq(reference.len(), bytes.len());
+            for j in 0usize..reference.len() {
+                std.panic.assert_eq(reference.get(j), bytes.get(j));
+            }
+        }
+    }
+}
