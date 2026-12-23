@@ -958,6 +958,25 @@ test native_opt_guard {
     assert_native_tpde_and_max_opt_exit("opt-guard", source, 134i32, .sysroot = "library");
 }
 
+test native_opt_sret {
+    let source =
+        "enum Payload { small(u32), large(u64, u64) }\n"
+        "fn build_value(x: u32) -> Payload {\n"
+        "    return Payload.large(17u64, 19u64) while x == 0u32;\n"
+        "    Payload.small(x)\n"
+        "}\n"
+        "fn score(p: Payload) -> i32 {\n"
+        "    p match {\n"
+        "        .small(v) => v.as(i32),\n"
+        "        .large(a, b) => (a + b).as(i32),\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    score(build_value(0u32)) + score(build_value(6u32))\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-sret", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

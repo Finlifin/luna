@@ -20,6 +20,7 @@ use luna_flow_ir.{
     FlowGraph,
     FlowNodeHotRow,
     FlowNodeId,
+    FlowValId,
     unpack_agg_field_bit_off,
     unpack_agg_field_bit_width,
 }
@@ -888,6 +889,7 @@ where
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         nid: FlowNodeId,
         hot: FlowNodeHotRow,
+        .destination: ?FlowValId = null,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -895,7 +897,7 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
-        let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
+        let ptr_v? = destination.or_else(|| graph.packet_val_in(pkt, 0usize)) else {
             return error X86CodegenErr.MalformedFlowGraph;
         }
         let val_v? = graph.packet_val_in(pkt, 1usize) else {

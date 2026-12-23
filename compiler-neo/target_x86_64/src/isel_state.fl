@@ -844,6 +844,60 @@ where
         dst
     }
 
+    -- Redirect the last contiguous run of scalar stores into the ABI
+    -- result buffer. All inputs are SSA values already computed before
+    -- the stores. A copy reading through a pointer could alias the result,
+    -- so wider stores and any intervening operation keep the original path.
+    fn try_forward_sret(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        bb: *IselBlockBuilder<A, alloc>,
+        row: FlowRegionRow,
+        ni: usize,
+    ) -> ![AllocErr, X86CodegenErr] bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let last = row.nodes.len_usize() - 1usize;
+        return false while ni >= last;
+        let start = row.nodes.start_usize();
+        let exit = FlowNodeId.new(graph.extra_word(start + last).unwrap()).unwrap();
+        let end? = graph.hot_row(exit) else { return false; }
+        return false while end.flags.is_dead or end.op != .early_exit;
+        let ret? = graph.decode_packet(exit) else { return false; }
+        return false while graph.packet_aux(ret, 0usize) != FLOW_RET_ABI_SRET;
+        let slot? = graph.packet_val_in(ret, 0usize) else { return false; }
+        let out? = graph.packet_val_in(ret, 1usize) else { return false; }
+        return false while slot.is_region_arg() or not out.is_region_arg();
+        let len? = graph.packet_aux(ret, 1usize) else { return false; }
+        let base? = graph.hot_row(FlowNodeId.from_index(slot.slot_index()).unwrap()) else { return false; }
+        return false while base.op != .stack_slot or base.data < len.as(u64);
+        let mirrored = row.parent.is_none() and row.results.len_usize() == 1usize
+            and graph.extra_word(row.results.start_usize()) == slot.raw_u32();
+        let uses = (last - ni).as(u32) + if mirrored { 2u32 } else { 1u32 }
+        return false while self.node_use_count.get(slot.slot_index()) != uses;
+        for i in ni..last {
+            let id = FlowNodeId.new(graph.extra_word(start + i).unwrap()).unwrap();
+            let hot? = graph.hot_row(id) else { return false; }
+            return false while hot.flags.is_dead or hot.flags.is_volatile or hot.op != .mem_store;
+            let pkt? = graph.decode_packet(id) else { return false; }
+            return false while graph.packet_val_in(pkt, 0usize) != slot;
+            let offset? = graph.packet_aux(pkt, 0usize) else { return false; }
+            let width? = graph.packet_aux(pkt, 1usize) else { return false; }
+            return false while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
+            return false while offset > len or width > len - offset;
+        }
+        for i in ni..last {
+            let id = FlowNodeId.new(graph.extra_word(start + i).unwrap()).unwrap();
+            self.try_lower_mem_store(graph, bb.insts, id, graph.hot_row(id).unwrap(), .destination = out)!;
+        }
+        let addr = self.try_get_val_vreg(out, RegClass.gpr64)!;
+        self.try_emit_sret_ret(bb, addr)!;
+        true
+    }
+
     -- Forward a fully initialized private pair directly to the ABI. The
     -- slot may have no uses other than both stores and this return. Any
     -- intervening operation, alias, partial store or volatile access keeps
@@ -1127,7 +1181,8 @@ where
                 .mem_load => self.try_lower_mem_load(graph, bb.insts.ref, nid, hot, out_slot)!,
                 .mem_store or .bit_mem_write => {
                     let forwarded = self.try_forward_pair(graph, bb.ref, row, ni)!;
-                    if not forwarded {
+                    let direct = not forwarded and self.try_forward_sret(graph, bb.ref, row, ni)!;
+                    if not forwarded and not direct {
                         self.try_lower_mem_store(graph, bb.insts.ref, nid, hot)!;
                     }
                 },

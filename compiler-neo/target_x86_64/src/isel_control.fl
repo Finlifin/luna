@@ -3640,6 +3640,24 @@ where
         bb.has_terminator.* = true;
     }
 
+    fn try_emit_sret_ret(*self, bb: *IselBlockBuilder<A, alloc>, sret_r: VReg) -> ![AllocErr, X86CodegenErr] void {
+        var ret_flags = MachInstFlags.empty();
+        ret_flags.is_terminator = true;
+        let sc = self.try_copy_gpr(bb.insts, sret_r)!;
+        let id = self
+            .func
+            .try_push_inst(
+                X86MachOp.ret.code(),
+                [MachOperand.fixed_use_reg(sc, RegClass.gpr64, PReg.gp(0u8).unwrap())]
+                    .as_slice(),
+                .flags = ret_flags,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        bb.insts.try_push(id)!;
+        bb.has_terminator.* = true;
+    }
+
     fn try_lower_early_exit(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -3707,19 +3725,7 @@ where
                     let byte_len = graph.packet_aux(pkt, 1usize).unwrap_or(16u32);
                     let sret_r = self.try_get_val_vreg(sret_v, RegClass.gpr64)!;
                     self.try_emit_multiword_copy(bb.insts, sret_r, 0i32, r_v, 0i32, byte_len, 0u16)!;
-                    let sc = self.try_copy_gpr(bb.insts, sret_r)!;
-                    let id = self
-                        .func
-                        .try_push_inst(
-                            X86MachOp.ret.code(),
-                            [MachOperand.fixed_use_reg(sc, RegClass.gpr64, PReg.gp(0u8).unwrap())]
-                                .as_slice(),
-                            .flags = ret_flags,
-                        )! {
-                        _ => return error X86CodegenErr.MachIrFailure,
-                    }
-                    bb.insts.try_push(id)!;
-                    bb.has_terminator.* = true;
+                    self.try_emit_sret_ret(bb, sret_r)!;
                 } else {
                     let r_copy = self.try_copy_gpr(bb.insts, r_v)!;
                     let ops = [MachOperand.fixed_use_reg(r_copy, RegClass.gpr64, PReg.gp(0u8).unwrap())];
