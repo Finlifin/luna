@@ -1970,6 +1970,38 @@ test native_opt_void_pair {
     assert_native_tpde_and_max_opt_exit("opt-void_pair", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_arm_binding {
+    let source =
+        "effect step(v: i32) -> i32;\n"
+        "effect sample(x: i32) -> i32;\n"
+        "fn twice() -> #step i32 {\n"
+        "    step(2i32)# + step(3i32)#\n"
+        "}\n"
+        "fn read() -> #sample i32 {\n"
+        "    sample(1i32)#\n"
+        "}\n"
+        "fn add(p: *i32) {\n"
+        "    p.* += 1i32;\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var calls = 0i32;\n"
+        "    let total = twice()# {\n"
+        "        step(v) => {\n"
+        "            let doubled = v * 2i32;\n"
+        "            var local = v;\n"
+        "            add(local.ref);\n"
+        "            calls += 1i32;\n"
+        "            let nested = read()# {\n"
+        "                sample(x) => doubled + x + local,\n"
+        "            };\n"
+        "            nested + doubled\n"
+        "        },\n"
+        "    };\n"
+        "    total + calls + 11i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-arm_binding", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

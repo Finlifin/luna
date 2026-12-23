@@ -1050,6 +1050,7 @@ struct FlowLowerer {
     root_rid: FlowRegionId,
     region_nodes: Vec<Vec<u32>>,
     needs_slot: Vec<bool>,
+    shared_storage: Vec<bool>,
     local_ssa: Vec<?FlowValId>,
     local_slots: Vec<?FlowValId>,
     loops: Vec<ActiveLoop>,
@@ -1317,7 +1318,7 @@ fn mark_invocation_ref_locals(unit: *IirUnit, inv: luna_iir.Invocation, needs: *
     }
 }
 
-fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Vec<bool> {
+fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Tuple<Vec<bool>, Vec<bool>> {
     var max_local: usize = unit.locals.len().max(16usize);
     for p in 0usize..unit.params.len() {
         if unit.params[p].local.* is lidx? do {
@@ -1337,6 +1338,7 @@ fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Vec<bool> {
         needs.push(false);
     }
 
+    var patterns = Vec<PatId>.new();
     var has_effect_handle = false;
     for i in 0usize..unit.inst_count() {
         let iid = IirInstId.from_index(i).unwrap();
@@ -1369,18 +1371,27 @@ fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Vec<bool> {
                     mark_invocation_ref_locals(unit, inv, needs.ref);
                 }
             },
-            .let_pattern(pb) => mark_pattern_bound_locals(unit, pb.pat, needs.ref, 0u32),
+            .let_pattern(pb) => patterns.push(pb.pat),
             .local(lidx) => ensure_bool_len(needs.ref, lidx.index()),
             .let_local(st) => ensure_bool_len(needs.ref, st.target.index()),
             _ => {},
         }
+    }
+    -- Keep mutation and escape information separate from the need for
+    -- storage at pattern joins or across an effect boundary.
+    var shared = Vec<bool>.new();
+    if has_effect_handle {
+        shared.extend_from_slice(needs.as_slice());
+    }
+    for i in 0usize..patterns.len() {
+        mark_pattern_bound_locals(unit, patterns.get(i).unwrap(), needs.ref, 0u32);
     }
     if has_effect_handle {
         for li in 0usize..needs.len() {
             needs.set(li, true);
         }
     }
-    needs
+    (needs, shared)
 }
 
 fn region_ends_with_exit(lowerer: *FlowLowerer, rid: FlowRegionId) -> bool {
@@ -1395,6 +1406,25 @@ fn region_ends_with_exit(lowerer: *FlowLowerer, rid: FlowRegionId) -> bool {
 fn root_ends_with_exit(lowerer: *FlowLowerer) -> bool = region_ends_with_exit(lowerer, lowerer.root_rid.*);
 
 impl FlowLowerer {
+    -- A direct handler starts a fresh activation for its own lexical
+    -- bindings. Only definitions can claim a slot here, never assignments
+    -- to outer captures. Keep a real address until promotion proves that
+    -- no nested handler, join or projection observes it.
+    fn localize_arm_binding(*self, i: usize, ty: TypeId) {
+        return while self.arm_out_ptr.*.is_none() or self.active_cont_cell.*.is_some()
+            or self.shared_storage.get(i).unwrap_or(true);
+        let t = ty.term();
+        return while not (is_signed_int_term(t) or is_unsigned_int_term(t))
+            or t == TermId.ty_i128 or t == TermId.ty_u128;
+        for j in 0usize..self.drop_cells.len() {
+            let cell = self.drop_cells.get(j).unwrap();
+            return while not cell.temporary and cell.subject == i.as(u32);
+        }
+        -- Repeated alternatives for the same local must share one slot.
+        self.shared_storage.set(i, true);
+        self.local_slots.set(i, null);
+    }
+
     fn new_child_thunk(
         *self,
         thunk_name: str,
@@ -1435,6 +1465,8 @@ impl FlowLowerer {
         graph.root_region = root_rid;
 
         let cap = n_locals.max(self.local_slots.len());
+        var shared_storage = Vec<bool>.new();
+        shared_storage.extend_from_slice(self.shared_storage.as_slice());
         var needs_slot = Vec<bool>.with_capacity(cap);
         var local_ssa = Vec<?FlowValId>.with_capacity(cap);
         var local_slots = Vec<?FlowValId>.with_capacity(cap);
@@ -1460,6 +1492,7 @@ impl FlowLowerer {
             root_rid: root_rid,
             region_nodes: region_nodes,
             needs_slot: needs_slot,
+            shared_storage: shared_storage,
             local_ssa: local_ssa,
             local_slots: local_slots,
             loops: Vec<ActiveLoop>.new(),
@@ -1637,7 +1670,7 @@ fn lower_unit_structured(
             );
     graph.root_region = root_rid;
 
-    let needs_slot = classify_mutated_or_escaped_locals(unit);
+    let (needs_slot, shared_storage) = classify_mutated_or_escaped_locals(unit);
     var local_ssa = Vec<?FlowValId>.with_capacity(needs_slot.len());
     var local_slots = Vec<?FlowValId>.with_capacity(needs_slot.len());
     for _ in 0usize..needs_slot.len() {
@@ -1663,6 +1696,7 @@ fn lower_unit_structured(
         root_rid: root_rid,
         region_nodes: region_nodes,
         needs_slot: needs_slot,
+        shared_storage: shared_storage,
         local_ssa: local_ssa,
         local_slots: local_slots,
         loops: Vec<ActiveLoop>.new(),

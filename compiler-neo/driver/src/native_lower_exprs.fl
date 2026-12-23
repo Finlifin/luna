@@ -473,6 +473,9 @@ impl:exprs FlowLowerer {
         let i = st.target.index();
         if i < self.needs_slot.len() and self.needs_slot.get(i).unwrap() {
             let vty = self.unit.*.ty_of(st.value).unwrap_or(ty);
+            if self.arm_out_ptr.*.is_some() and self.unit.*.op_of(inst) == RawIirOp.let_local {
+                self.localize_arm_binding(i, vty);
+            }
             let slot = self.ensure_local_slot(i, vty, span);
             self.emit_mem_store(rid, slot, rhs, vty, 0i32, false, span, inst);
             self.set_local_drop_flags(rid, i, 1u64, span, inst);

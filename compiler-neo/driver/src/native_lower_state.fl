@@ -333,6 +333,7 @@ impl:state FlowLowerer {
         span: ItemRelSpan,
         origin: ?IirInstId,
         .proven_readable: bool = false,
+        .immutable: bool = false,
     ) -> FlowValId {
         let chain = self.state_plan.fallback_mem_chain();
         let st = [chain];
@@ -345,7 +346,9 @@ impl:state FlowLowerer {
         }
         let width_hint = width_hint_for_term(self.fc.*.pool, self.layouts.*, ty.term());
         let aux = [disp'bitvec.as(u32), width_hint];
-        var flags = FlowNodeFlags.STATEFUL_PACKET;
+        let stable_read = immutable and proven_readable and not is_volatile;
+        let states = if stable_read { Slice<StateChainId>.empty() } else { st.as_slice() }
+        var flags = if stable_read { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.STATEFUL_PACKET }
         flags.no_trap = proven_readable and not is_volatile;
         if is_volatile {
             flags = flags.with_volatile(true);
@@ -358,9 +361,9 @@ impl:state FlowLowerer {
                     flags,
                     ty,
                     vin.as_slice(),
-                    st.as_slice(),
+                    states,
                     vout,
-                    st.as_slice(),
+                    states,
                     aux.as_slice(),
                     span,
                     origin,
@@ -829,6 +832,7 @@ impl:state FlowLowerer {
         origin: ?IirInstId,
     ) {
         if lidx < self.needs_slot.len() and self.needs_slot.get(lidx).unwrap() {
+            self.localize_arm_binding(lidx, ty);
             let slot = self.ensure_local_slot(lidx, ty, span);
             self.emit_mem_store(rid, slot, val, ty, 0i32, false, span, origin);
             return;

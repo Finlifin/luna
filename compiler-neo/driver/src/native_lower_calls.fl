@@ -1207,7 +1207,16 @@ impl:calls FlowLowerer {
     }
 
     -- emit_capture_frame initializes all of these pointer words before
-    -- the handler can run. This proof covers the frame, never its pointees.
+    -- the handler can run. The capture block is private and read-only for
+    -- the activation. Only its pointer words are invariant. Loads through
+    -- the pointers (including drop flags) retain normal memory edges.
+    fn capture_word(*self, frame: FlowValId, offset: i32, span: ItemRelSpan) -> FlowValId {
+        self.emit_mem_load(
+            self.root_rid.*, frame, offset, self.ty_u64.*, false, span, null,
+            .proven_readable = true, .immutable = true,
+        )
+    }
+
     fn import_capture_frame(
         *self,
         frame: FlowValId,
@@ -1215,19 +1224,17 @@ impl:calls FlowLowerer {
         cells: Slice<FlowDropCell>,
         span: ItemRelSpan,
     ) {
-        let rid = self.root_rid.*;
         for i in 0usize..n_locals {
-            let ptr =
-                self.emit_mem_load(rid, frame, (i * 8usize).as(i32), self.ty_u64.*, false, span, null, .proven_readable = true);
+            let ptr = self.capture_word(frame, (i * 8usize).as(i32), span);
             self.local_slots.set(i, ptr);
         }
         var offset = ((n_locals + 1usize) * 8usize).as(i32);
         for i in 0usize..cells.len() {
             var cell = cells[i].*;
-            cell.flag_slot = self.emit_mem_load(rid, frame, offset, self.ty_u64.*, false, span, null, .proven_readable = true);
+            cell.flag_slot = self.capture_word(frame, offset, span);
             offset += 8i32;
             if cell.temporary {
-                cell.temp_slot = self.emit_mem_load(rid, frame, offset, self.ty_u64.*, false, span, null, .proven_readable = true);
+                cell.temp_slot = self.capture_word(frame, offset, span);
                 offset += 8i32;
             }
             self.drop_cells.push(cell);
