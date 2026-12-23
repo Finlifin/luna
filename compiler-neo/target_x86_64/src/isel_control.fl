@@ -3616,6 +3616,30 @@ where
         bb.has_terminator.* = false;
     }
 
+    fn try_emit_pair_ret(
+        *self, bb: *IselBlockBuilder<A, alloc>, w0: VReg, w1: VReg,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        var ret_flags = MachInstFlags.empty();
+        ret_flags.is_terminator = true;
+        let c0 = self.try_copy_gpr(bb.insts, w0)!;
+        let c1 = self.try_copy_gpr(bb.insts, w1)!;
+        let id = self
+            .func
+            .try_push_inst(
+                X86MachOp.ret.code(),
+                [
+                    MachOperand.fixed_use_reg(c0, RegClass.gpr64, PReg.gp(0u8).unwrap()),
+                    MachOperand.fixed_use_reg(c1, RegClass.gpr64, PReg.gp(2u8).unwrap()),
+                ]
+                    .as_slice(),
+                .flags = ret_flags,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        bb.insts.try_push(id)!;
+        bb.has_terminator.* = true;
+    }
+
     fn try_lower_early_exit(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -3678,23 +3702,7 @@ where
                     }
                     bb.insts.try_push(l0)!;
                     bb.insts.try_push(l1)!;
-                    let c0 = self.try_copy_gpr(bb.insts, w0)!;
-                    let c1 = self.try_copy_gpr(bb.insts, w1)!;
-                    let id = self
-                        .func
-                        .try_push_inst(
-                            X86MachOp.ret.code(),
-                            [
-                                MachOperand.fixed_use_reg(c0, RegClass.gpr64, PReg.gp(0u8).unwrap()),
-                                MachOperand.fixed_use_reg(c1, RegClass.gpr64, PReg.gp(2u8).unwrap()),
-                            ]
-                                .as_slice(),
-                            .flags = ret_flags,
-                        )! {
-                        _ => return error X86CodegenErr.MachIrFailure,
-                    }
-                    bb.insts.try_push(id)!;
-                    bb.has_terminator.* = true;
+                    self.try_emit_pair_ret(bb, w0, w1)!;
                 } else if sret_opt is sret_v? do {
                     let byte_len = graph.packet_aux(pkt, 1usize).unwrap_or(16u32);
                     let sret_r = self.try_get_val_vreg(sret_v, RegClass.gpr64)!;

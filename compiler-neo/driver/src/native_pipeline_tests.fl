@@ -929,6 +929,20 @@ test native_opt_dispatch {
     assert_native_tpde_and_max_opt_exit("opt-dispatch", source, 42i32);
 }
 
+test native_opt_pairs {
+    let source =
+        "fn maybe(x: usize) -> ?usize {\n"
+        "    return null while x == 0usize;\n"
+        "    x + 1usize\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while maybe(0usize).is_some();\n"
+        "    return 2i32 while maybe(18446744073709551614usize).unwrap() != 18446744073709551615usize;\n"
+        "    maybe(41usize).unwrap().as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-pairs", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

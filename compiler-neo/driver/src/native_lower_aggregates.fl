@@ -421,6 +421,10 @@ impl:aggregates FlowLowerer {
         }
         if niche == .none {
             if opt_sz > 8u32 {
+                if opt_sz == 16u32 {
+                    let word = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                    return self.wide_pair(rid, word, word, span, origin);
+                }
                 let slot = self.alloc_root_stack_slot(opt_sz, span);
                 let zero = self.emit_const_int(rid, self.ty_u8.*, 0u64, span);
                 self.emit_mem_store(rid, slot, zero, self.ty_u8.*, 0i32, false, span, origin);
@@ -462,6 +466,12 @@ impl:aggregates FlowLowerer {
         let child_sz = flow_value_size_bytes(pool, self.layouts.*, child);
         let child_ty = TypeId.from_term(pool, child).unwrap_or(self.ty_u64.*);
         let pay_off = inner.align.max(1u32);
+        -- The first word consists only of the tag and padding. Define
+        -- the entire word so a pair return can forward both scalar values.
+        if opt_sz == 16u32 and pay_off == 8u32 and child_sz == 8u32 {
+            let word = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
+            return self.wide_pair(rid, word, v, span, inst);
+        }
         let tag_v = self.emit_const_int(rid, self.ty_u8.*, 1u64, span);
         if opt_sz > 8u32 {
             let slot = self.alloc_root_stack_slot(opt_sz, span);
