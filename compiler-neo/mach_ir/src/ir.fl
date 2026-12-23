@@ -599,11 +599,22 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         }
     }
 
+    -- Growing the virtual register tables preserves instruction and
+    -- block storage. Assignment locations are populated separately.
+    pub spec fn vreg_tables_view(*self) -> MemoryView {
+        union_view(
+            self.vreg_classes.buffer(),
+            self.vreg_def_inst.buffer(),
+            self.vreg_remat_const.buffer(),
+            self.vreg_orig_alias.buffer(),
+        )
+    }
+
     pub fn try_new_vreg(*self, cls: RegClass, .remat_const: ?u32 = null) -> ![AllocErr, MachErr] VReg
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
+                and kill(self.vreg_tables_view(), .heap)
                 and system(),
     {
         let id? = VReg.from_index(self.vreg_classes.len()) else { return error MachErr.VRegIndexOverflow; }
@@ -622,7 +633,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
+                and kill(self.vreg_tables_view(), .heap)
                 and system(),
     {
         deliver_domain_alloc<alloc>(MachErr, self.try_new_vreg(cls, .remat_const = remat_const))
