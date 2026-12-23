@@ -151,8 +151,8 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(value, .heap)
                 and write(.heap)
-                and kill(self.output.buffer(), self.pending.buffer(), .heap)
-                and kill(self.infix.buffer(), self.lists.buffer(), self.docs)
+                and kill(self.output.buffer(), self.pending.storage_view(), .heap)
+                and kill(self.infix.storage_view(), self.lists.storage_view(), self.docs)
                 and system(),
     {
         if gap == Gap.line {
@@ -392,8 +392,8 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(comment, .heap)
                 and write(.heap)
-                and kill(self.output.buffer(), self.pending.buffer(), .heap)
-                and kill(self.infix.buffer(), self.lists.buffer(), self.docs)
+                and kill(self.output.buffer(), self.pending.storage_view(), .heap)
+                and kill(self.infix.storage_view(), self.lists.storage_view(), self.docs)
                 and system(),
     {
         return while self.current.*.is_none();
@@ -439,8 +439,8 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(text, .heap)
                 and write(.heap)
-                and kill(self.output.buffer(), self.pending.buffer(), .heap)
-                and kill(self.infix.buffer(), self.lists.buffer(), self.docs)
+                and kill(self.output.buffer(), self.pending.storage_view(), .heap)
+                and kill(self.infix.storage_view(), self.lists.storage_view(), self.docs)
                 and system(),
     {
         let (first, rest)? = text.split_once("\n") else { return self.text(text, gap); }
@@ -462,8 +462,8 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(text, .heap)
                 and write(.heap)
-                and kill(self.output.buffer(), self.pending.buffer(), .heap)
-                and kill(self.infix.buffer(), self.lists.buffer(), self.docs)
+                and kill(self.output.buffer(), self.pending.storage_view(), .heap)
+                and kill(self.infix.storage_view(), self.lists.storage_view(), self.docs)
                 and system(),
     {
         self.finish("")!;
