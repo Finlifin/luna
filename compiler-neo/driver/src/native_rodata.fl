@@ -752,6 +752,28 @@ impl RodataTable {
 
     fn entry_count(*self) -> usize = self.entries.len();
 
+    -- Only read the compiler's immutable, relocation-free discriminants.
+    fn tag_word(*self, sym: SymId, offset: usize) -> ?u32 {
+        return null while offset % 4usize != 0usize;
+        for i in 0usize..self.tag_tables.len() {
+            let (_, key) = self.tag_tables.get(i)?;
+            continue while key != sym;
+            for j in 0usize..self.entries.len() {
+                let entry = self.entries.get_ref(j)?;
+                continue while entry.sym.* != sym;
+                return null while entry.is_mutable.* or not entry.relocs.is_empty()
+                    or offset >= entry.bytes.len() or entry.bytes.len() - offset < 4usize;
+                var result = 0u32;
+                for k in 0usize..4usize {
+                    let b = entry.bytes.get(offset + k)?.as(u32);
+                    result = builtin.math.bit_or(result, b.wrapping_shl((8usize * k).as(u32)));
+                }
+                return result;
+            }
+        }
+        null
+    }
+
     fn lookup_tag_table(*self, repr: EnumRepr) -> ?SymId {
         for i in 0usize..self.tag_tables.len() {
             let (key, sym) = self.tag_tables.get(i).unwrap();

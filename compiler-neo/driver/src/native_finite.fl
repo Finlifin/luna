@@ -1,0 +1,215 @@
+{-
+    Exhaust small scalar domains only after inlining. A proof covers every
+    byte, including previously invalid enum representations. An unsupported
+    operation, mutable memory, a trap or a missing value cancels the rewrite.
+-}
+use luna_base.SymId;
+use luna_flow_ir.{
+    FlowGraph, FlowRegionId, FlowNodeId, FlowValId, FlowIntBinOp, FlowCmpKind,
+    OverflowMode, FLOW_RET_ABI_SCALAR,
+}
+use luna_iir.IirUnit;
+use luna_pool.TermId;
+use native_rodata.RodataTable;
+use std.prelude.*;
+
+struct Cell {
+    bits: u64,
+    base: ?SymId = null,
+    epoch: u16 = 256u16,
+}
+
+derive Clone, Copy for Cell;
+
+fn number(x: u64) -> Cell = Cell { bits: x }
+
+struct Evaluation {
+    arg: FlowValId,
+    input: u64,
+    fuel: usize,
+    slots: Vec<Cell>,
+}
+
+impl Evaluation {
+    fn read(*self, v: FlowValId) -> ?Cell {
+        return number(self.input.*) while v == self.arg.*;
+        return null while not v.is_node_out();
+        let cell = self.slots.get(v.slot_index())?;
+        return null while cell.epoch != self.input.*.as(u16);
+        cell
+    }
+
+    -- Input epochs distinguish an untaken arm from the previous byte's
+    -- evaluation without clearing the entire scratch slab for every byte.
+    fn save(*self, id: FlowNodeId, value: Cell) {
+        var slot = value;
+        slot.epoch = self.input.*.as(u16);
+        self.slots.set(id.index(), slot);
+    }
+
+    fn scalar(*self, v: FlowValId) -> ?u64 {
+        let x = self.read(v)?;
+        return null while x.base.is_some();
+        x.bits
+    }
+
+    fn region(
+        *self, g: *FlowGraph, r: FlowRegionId, imports: Slice<SymId>, data: *RodataTable, depth: usize,
+    ) -> ?Cell {
+        return null while depth > 12usize;
+        let row = g.region_row(r)?;
+        return null while depth != 0usize and row.args.len_usize() != 0usize;
+        for k in 0usize..row.nodes.len_usize() {
+            let id = FlowNodeId.new(g.extra_word(row.nodes.start_usize() + k)?)?;
+            let hot = g.hot_row(id)?;
+            continue while hot.flags.is_dead;
+            return null while hot.flags.is_volatile or self.fuel.* == 0usize;
+            self.fuel.* -= 1usize;
+            let op = hot.op;
+            return null while (hot.flags.has_state_edge or not hot.flags.no_trap)
+                and not (op matches .gamma_branch or .gamma_switch or .mem_load or .early_exit);
+            if op == .const_int {
+                self.save(id, number(hot.data));
+                continue;
+            }
+            if op == .const_addr {
+                let sym = imports.get(hot.data.as(usize))?;
+                self.save(id, Cell { bits: 0u64, base: sym });
+                continue;
+            }
+            let p = g.decode_packet(id)?;
+            let a = g.packet_val_in(p, 0usize)?;
+            if op == .early_exit {
+                return null while depth != 0usize or k + 1usize != row.nodes.len_usize()
+                    or p.val_in.len_usize() != 1usize or g.packet_aux(p, 0usize) != FLOW_RET_ABI_SCALAR;
+                return self.read(a);
+            }
+            if op == .gamma_branch or op == .gamma_switch {
+                return null while p.val_in.len_usize() != 1usize or p.val_out_tys.len_usize() != 1usize;
+                let selector = self.scalar(a)?;
+                var dest = g.packet_aux(p, 1usize)?;
+                if op == .gamma_branch {
+                    if selector != 0u64 { dest = g.packet_aux(p, 0usize)?; }
+                } else {
+                    let count = g.packet_aux(p, 0usize)?.as(usize);
+                    return null while count > 64usize or p.aux.len_usize() != 2usize + 2usize * count;
+                    for j in 0usize..count {
+                        if selector == g.packet_aux(p, 2usize + 2usize * j)?.as(u64) {
+                            dest = g.packet_aux(p, 3usize + 2usize * j)?;
+                            break;
+                        }
+                    }
+                }
+                let child = FlowRegionId.new(dest)?;
+                return null while g.region_row(child)?.owner_node != id;
+                let result = self.region(g, child, imports, data, depth + 1usize)?;
+                self.save(id, result);
+                continue;
+            }
+            if op == .mem_load {
+                let x = self.read(a)?;
+                let sym = x.base?;
+                return null while not hot.flags.no_trap or hot.result_ty.term() != TermId.ty_u32
+                    or g.packet_aux(p, 0usize) != 0u32 or x.bits > 1020u64;
+                let word = data.tag_word(sym, x.bits.as(usize))?;
+                self.save(id, number(word.as(u64)));
+                continue;
+            }
+            let lhs = self.read(a)?;
+            if op == .int_binary {
+                let kind = FlowIntBinOp.from_code(g.packet_aux(p, 0usize)?)?;
+                if kind == .cmov_select {
+                    return null while lhs.base.is_some();
+                    let j = if lhs.bits == 0u64 { 2usize } else { 1usize }
+                    let v = self.read(g.packet_val_in(p, j)?)?;
+                    self.save(id, v);
+                    continue;
+                }
+                return null while g.packet_aux(p, 1usize) != OverflowMode.wrapping.code()
+                    or hot.result_ty.term() != TermId.ty_u64;
+                let rhs = self.scalar(g.packet_val_in(p, 1usize)?)?;
+                var v = lhs;
+                if kind == .int_add {
+                    return null while v.bits > u64.MAX - rhs;
+                    v.bits += rhs;
+                } else {
+                    return null while v.base.is_some();
+                    v.bits = kind match {
+                        .bit_and => builtin.math.bit_and(v.bits, rhs),
+                        .bit_shl if rhs < 64u64 => v.bits.wrapping_shl(rhs.as(u32)),
+                        _ => return null,
+                    }
+                }
+                self.save(id, v);
+                continue;
+            }
+            return null while lhs.base.is_some();
+            let x = lhs.bits;
+            let value = op match {
+                .bit_slice => {
+                    let lo = g.packet_aux(p, 0usize)?;
+                    let hi = g.packet_aux(p, 1usize)?;
+                    return null while hi > 64u32 or hi <= lo;
+                    let mask = u64.MAX.wrapping_shr(64u32 - (hi - lo));
+                    builtin.math.bit_and(x.wrapping_shr(lo), mask)
+                },
+                .bit_concat if x == 0u64 => {
+                    let width = g.packet_aux(p, 0usize)?;
+                    let low = self.scalar(g.packet_val_in(p, 1usize)?)?;
+                    return null while width == 0u32 or width >= 64u32 or low.wrapping_shr(width) != 0u64;
+                    low
+                },
+                .bit_index => {
+                    let bit = self.scalar(g.packet_val_in(p, 1usize)?)?;
+                    return null while bit >= 64u64;
+                    builtin.math.bit_and(x.wrapping_shr(bit.as(u32)), 1u64)
+                },
+                .scalar_cmp or .bit_eq => {
+                    let y = self.scalar(g.packet_val_in(p, 1usize)?)?;
+                    -- Floating comparisons have an additional width word.
+                    return null while p.aux.len_usize() != 1usize;
+                    let cmp = FlowCmpKind.from_code(g.packet_aux(p, 0usize)?)?;
+                    return null while cmp != .eq and cmp != .ne;
+                    ((x == y) == (cmp == .eq)).select(1u64, 0u64)
+                },
+                _ => return null,
+            }
+            self.save(id, number(value));
+        }
+        return null while depth == 0usize or row.results.len_usize() != 1usize;
+        self.read(FlowValId.new(g.extra_word(row.results.start_usize())?)?)
+    }
+}
+
+-- At most 256 evaluations of a small acyclic graph. Reject on the first
+-- unknown rather than using any subset of the observations as a profile.
+fn byte_predicate(
+    unit: *IirUnit, graph: *FlowGraph, imports: Slice<SymId>, data: *RodataTable,
+) -> ?Tuple<u64, u64, u64> {
+    return null while unit.return_ty.*.term() != TermId.ty_bool or unit.params.len() != 1usize
+        or unit.params.get(0usize)?.ty.term() != TermId.ty_u8 or not unit.env_params.is_empty()
+        or graph.node_count() < 16usize or graph.node_count() > 192usize;
+    let root = graph.root_region.*?;
+    let row = graph.region_row(root)?;
+    return null while row.args.len_usize() != 1usize;
+    let arg = FlowValId.new(graph.extra_word(row.args.start_usize())?)?;
+    var eval = Evaluation {
+        arg: arg, fuel: 32_768usize, input: 0u64, slots: Vec<Cell>.with_capacity(graph.node_count()),
+    }
+    for _ in 0usize..graph.node_count() { eval.slots.push(number(0u64)); }
+    var first = 256u64;
+    var last = 0u64;
+    var mask = 0u64;
+    for i in 0u64..256u64 {
+        eval.input = i;
+        let value = eval.ref.region(graph, root, imports, data, 0usize)?;
+        return null while value.base.is_some() or value.bits > 1u64;
+        continue while value.bits == 0u64;
+        first = first.min(i);
+        last = i;
+        return null while last - first >= 64u64;
+        mask = builtin.math.bit_or(mask, 1u64.wrapping_shl((last - first).as(u32)));
+    }
+    return null while mask == 0u64;
+    (first, last, mask)
+}

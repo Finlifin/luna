@@ -42,6 +42,7 @@ use acceptance;
 use codegen_cache;
 use native_attrs;
 use native_hotpatch;
+use native_finite;
 use native_inline;
 use native_lower;
 use native_lower_aggregates;

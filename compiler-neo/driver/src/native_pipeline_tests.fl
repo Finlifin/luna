@@ -1424,6 +1424,43 @@ test native_opt_checked_index {
     assert_native_tpde_and_max_opt_exit("opt-checked_index", source, 132i32, .sysroot = "library");
 }
 
+test native_opt_byte_domains {
+    let source =
+        "^attrs.layout.base_type(u8)\n"
+        "^attrs.layout.width(8)\n"
+        "^attrs.layout.discrete_tag\n"
+        "enum Code {\n"
+        "    sparse.{ a = 2, b = 11, c = 65 },\n"
+        "    run.{ first = 201, next = 202, last = 203 },\n"
+        "    extra = 0xFF,\n"
+        "    other = 0x80,\n"
+        "}\n"
+        "^attrs.compilation.inline_always\n"
+        "pure fn classify(b: u8) -> ?Code { Code.try_from(b) }\n"
+        "pure fn sparse(b: u8) -> bool {\n"
+        "    classify(b) match { .sparse? => true, _ => false, }\n"
+        "}\n"
+        "pure fn adjacent(b: u8) -> bool {\n"
+        "    classify(b) match { .run? => true, _ => false, }\n"
+        "}\n"
+        "pure fn distant(b: u8) -> bool {\n"
+        "    classify(b) match { .extra? or .sparse? => true, _ => false, }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var k = 0usize;\n"
+        "    while k < 256usize {\n"
+        "        let b = k.as(u8);\n"
+        "        let selected = k == 2usize or k == 11usize or k == 65usize;\n"
+        "        return 1i32 while sparse(b) != selected;\n"
+        "        return 2i32 while adjacent(b) != (k >= 201usize and k <= 203usize);\n"
+        "        return 3i32 while distant(b) != (selected or k == 255usize);\n"
+        "        k += 1usize;\n"
+        "    }\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-byte_domains", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
