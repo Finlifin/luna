@@ -2313,6 +2313,63 @@ test wave3_simd_ops_and_canonical_gamma_switch_verify_and_display {
     }
 }
 
+test saturated_loop_can_replace_a_single_use_pointer_with_its_immutable_load {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = w8_cold();
+    let empty = Slice<StateChainId>.empty();
+    for mode in 0usize..4usize {
+        var g = FlowGraph.new(test_phys_key(74u32), SymId.empty);
+        let arg = g.alloc_region_arg_val().unwrap();
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([arg.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        let parent = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([arg].as_slice(), empty, [ty].as_slice(), empty, [0u32, 8u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let ptr = FlowValId.out_at(parent.raw_u32()).unwrap();
+        var body = FlowRegionRow {
+            kind: .theta, purity_bound: .p1, owner_node: null, parent: root, args: ExtraSlice.EMPTY,
+            results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
+        }
+        let rid = g.append_region(body);
+        let theta = g.append_node(FlowNodeHotRow {
+            op: .theta_loop, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet(Slice<FlowValId>.empty(), empty, Slice<TypeId>.empty(), empty,
+                [rid.raw_u32()].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        var flags = FlowNodeFlags.PURE_PACKET;
+        flags.no_trap = mode != 2usize;
+        let read = FlowNodeHotRow {
+            op: .mem_load, flags: flags, region: rid, result_ty: ty,
+            data: g.encode_packet([ptr].as_slice(), empty, [ty].as_slice(), empty, [8u32, 8u32].as_slice()),
+        }
+        let child = g.append_node(read, cold, RuntimeEnvId.empty);
+        var nodes = Vec<u32>.new();
+        nodes.push(child.raw_u32());
+        if mode == 1usize {
+            let other = g.append_node(read, cold, RuntimeEnvId.empty);
+            nodes.push(other.raw_u32());
+        }
+        body.owner_node = theta;
+        body.nodes = g.push_extra_words(nodes.as_slice());
+        expect_flow_void(g.try_update_region_row(rid, body));
+        var outer = g.region_row(root).unwrap();
+        outer.nodes = g.push_extra_words([parent.raw_u32(), theta.raw_u32()].as_slice());
+        if mode == 3usize { outer.results = g.push_extra_words([ptr.raw_u32()].as_slice()); }
+        expect_flow_void(g.try_update_region_row(root, outer));
+        let _ = hoist_loop_invariants_with_lospre(g.ref, LospreConfig.X86_64_DEFAULT, 13u16).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(g.region_of(child).unwrap(), if mode == 0usize { root } else { rid });
+    }
+}
+
 test dominating_load_survives_only_read_only_conditional_arms {
     var pool = SemanticPool.new();
     let ty = test_type_i32(pool.ref);

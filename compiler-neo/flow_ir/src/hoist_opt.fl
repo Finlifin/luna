@@ -230,6 +230,55 @@ where
     (uses, used_by_mulhi64)
 }
 
+-- A non-trapping immutable projection can replace its only live-in
+-- pointer in the same register class. Check all uses, including region
+-- results, before crediting the released register at a saturated loop.
+fn try_replaces_live_in(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    parent: FlowRegionId,
+    uses: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let hot = graph.hot_row(nid).unwrap();
+    return false while hot.op != .mem_load or hot.flags.has_state_edge
+        or not hot.flags.no_trap or hot.flags.is_volatile or purity_rank(hot.flags.purity()) < 4u8;
+    let packet? = graph.decode_packet(nid) else { return false; }
+    return false while packet.val_in.len != 1u32 or not packet.state_in.is_empty()
+        or not packet.state_out.is_empty() or graph.packet_aux(packet, 1usize) != 8u32;
+    let ptr? = graph.packet_val_in(packet, 0usize) else { return false; }
+    return false while not ptr.is_node_out();
+    let def? = FlowNodeId.from_index(ptr.slot_index()) else { return false; }
+    let leader? = graph.hot_row(def) else { return false; }
+    return false while leader.region != parent or leader.op != .mem_load or leader.result_ty != hot.result_ty;
+    if uses.is_empty() {
+        uses.try_reserve(graph.node_count())!;
+        for _ in 0usize..graph.node_count() { uses.try_push(0u8)!; }
+        for i in 0usize..graph.node_count() {
+            let node = FlowNodeId.from_index(i).unwrap();
+            let row = graph.hot_row(node).unwrap();
+            continue while row.flags.is_dead or not row.flags.is_packet;
+            let p? = graph.decode_packet(node) else { continue; }
+            for k in 0usize..p.val_in.len_usize() {
+                let v? = graph.packet_val_in(p, k) else { continue; }
+                continue while not v.is_node_out() or v.slot_index() >= uses.len();
+                uses.set(v.slot_index(), uses.get(v.slot_index()).unwrap().saturating_add(1u8));
+            }
+        }
+        for i in 0usize..graph.region_count() {
+            let region = graph.region_row(FlowRegionId.from_index(i).unwrap()).unwrap();
+            for j in region.results.start_usize()..region.results.end_usize() {
+                let v? = FlowValId.new(graph.extra_word(j).unwrap()) else { continue; }
+                if v.is_node_out() and v.slot_index() < uses.len() {
+                    uses.set(v.slot_index(), 2u8);
+                }
+            }
+        }
+    }
+    uses.get(ptr.slot_index()).unwrap() == 1u8
+}
+
 -- 收集循环区域（含其所有嵌套子区域）内的全部可能写状态节点
 fn collect_loop_nodes(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
@@ -255,7 +304,8 @@ where
             let nid? = FlowNodeId.new(nw) else { continue; }
             let hot? = graph.hot_row(nid) else { continue; }
             continue while hot.flags.is_dead;
-            if rid == loop_rid or (collect_nested and nested_loop_candidate(graph, nid, loop_rid)) {
+            if rid == loop_rid or ((collect_nested or hot.op == .mem_load)
+                and nested_loop_candidate(graph, nid, loop_rid)) {
                 candidates.try_push(nid)!;
             }
             if op_may_mutate_state(hot.op) {
@@ -376,6 +426,7 @@ where
     quote alloc: lift *A,
 {
     var report = HoistReport.EMPTY;
+    var uses = Vec<u8, .A = A, .allocator = alloc>.new();
     let nesting = try_build_nesting_tree(graph)!;
     let pressure_cap = if cfg.gpr_budget > cfg.pressure_margin {
         cfg.gpr_budget - cfg.pressure_margin
@@ -487,7 +538,9 @@ where
             }
 
             -- 3. LOSPRE 寄存器压力封顶门禁（拒绝会诱发循环内栈 spill 的外提！）
-            if cur_pressure >= pressure_cap {
+            if cur_pressure >= pressure_cap and (pressure_cap == 0u16
+                or not try_replaces_live_in(graph, nid, parent_rid, uses.ref)!)
+            {
                 report.skipped_high_pressure += 1u32;
                 continue;
             }
