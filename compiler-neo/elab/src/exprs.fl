@@ -189,15 +189,21 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn named_type_value(*self, id: HirNodeId, n: HirNode, term: TermId) -> !ElabErr ExprId {
         let unit = self.unit.*;
         var value = ty(term);
-        if unit.normalized_instance.* and not unit.subst.is_empty()
-            and self.input.default_owner.*.is_none() and self.field_defaults.is_empty()
-            and self.probe_receiver.*.is_none()
+        -- Replayed specs use their selected impl's substitution. The
+        -- caller's declared quote environment belongs to a different
+        -- binder and must never be applied to that frame.
+        let replay = if self.spec_call.* is call? do {
+            call.binds_impl and self.input.default_owner.* == call.func and unit.owner.* == call.func
+        } else { false }
+        let specialized = unit.normalized_instance.* and self.input.default_owner.*.is_none();
+        if (specialized or replay) and not unit.subst.is_empty()
+            and self.field_defaults.is_empty() and self.probe_receiver.*.is_none()
         {
             var lexical = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
             let formal = lexical.ref.resolve(id)!;
-            value = unit.body.body.instance_type(
-                fc.pool, TypeRef.with_env(formal, unit.declared_runtime.*), unit.subst.as_slice(),
-            ).ok_or(ElabErr.InvalidType)!;
+            let input = if replay { ty(formal) } else { TypeRef.with_env(formal, unit.declared_runtime.*) }
+            value = unit.body.body.instance_type(fc.pool, input, unit.subst.as_slice())
+                .ok_or(ElabErr.InvalidType)!;
         }
         let bits = pack2(value.core.raw_u32(), value.env.raw_u32());
         self.emit(n, RawOp.type_value, bits, ty(TermId.ty_type))

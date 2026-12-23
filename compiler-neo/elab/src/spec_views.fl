@@ -1318,6 +1318,7 @@ fn transparent_path(
 }
 
 struct Invocation {
+    binds_impl: bool = false,
     implementation: ?DeclId = null,
     target: ExprId,
     func: DeclId,
@@ -1702,10 +1703,13 @@ fn expand_selected(
             }
             if impl_decl is target? do {
                 if witness_impl_frame(fc, file, call.func, target)! is frame? do {
-                    return value while frame.nested or witness.subject.has_runtime_env();
+                    return value while frame.nested;
                     impl_args = expr_methods.type_arguments(body, witness.impl_subst)!;
                     return value while impl_args.len() < frame.prefix();
-                    for i in 0usize..frame.prefix() {
+                    -- Ordinary type arguments retain their environment in
+                    -- the replayed type value. A dynamic quote itself needs
+                    -- a runtime carrier, which a spec cannot materialize.
+                    for i in frame.ordinary.as(usize)..frame.prefix() {
                         return value while impl_args.get(i).unwrap().has_runtime_env();
                     }
                     impl_frame = frame;
@@ -1954,7 +1958,9 @@ fn expand_body(
     state.input.* = file;
     state.input.default_owner.* = call.func;
     state.scope_start.* = slots;
-    state.spec_call.* = call;
+    var active = call;
+    active.binds_impl = bind_impl;
+    state.spec_call.* = active;
     state.spec_depth.* += 1u32;
     let result = if kind == TermId.ty_memory_effect {
         infra_contracts.effect_word(state, id, 0u32)

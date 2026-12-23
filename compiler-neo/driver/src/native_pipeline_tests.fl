@@ -1764,6 +1764,31 @@ test native_opt_narrow_copy {
     assert_native_tpde_and_max_opt_exit("opt-narrow_copy", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_view_env {
+    let source =
+        "use std.mem.{Allocator, ArenaAllocator}\n"
+        "use std.string.CowStr;\n"
+        "fn inspect(items: Slice<CowStr<.A = A, .allocator = alloc>>) -> usize\n"
+        "where\n"
+        "    A :- Allocator,\n"
+        "    quote alloc: lift *A,\n"
+        "    outcomes read(items),\n"
+        "{\n"
+        "    items.len()\n"
+        "}\n"
+        "fn visit(arena: *ArenaAllocator) -> i32 {\n"
+        "    let items = Slice<CowStr<.A = ArenaAllocator, .allocator = arena>>.empty();\n"
+        "    let n = inspect<.A = ArenaAllocator, .alloc = arena>(items);\n"
+        "    return 1i32 while n != 0usize;\n"
+        "    42i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var arena = ArenaAllocator.new();\n"
+        "    visit(arena.ref)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-view_env", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
