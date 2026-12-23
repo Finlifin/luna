@@ -105,6 +105,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             self.active.storage_view(),
             self.offsets.buffer(),
             self.pool.*.bindings_view(),
+            self.pool.*.intern_view(),
         );
 
     -- A specialized implementation applies to a concrete core, never

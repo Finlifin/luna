@@ -61,7 +61,15 @@ struct LaneJob {
 unsafe impl Send for LaneJob {}
 
 impl Task for LaneJob {
-    fn run(self, worker: usize) -> Control {
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes
+            modify(self.target)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.target.intern_view(), .heap)
+                and system(),
+    {
         let local = PoolLocal.new(7u8).unwrap();
         for i in 0u32..257u32 {
             let head = self.group * 257u32 + i;
@@ -116,7 +124,7 @@ impl Task for MountJob {
             modify(self.target)
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.target.mounted.buffer(), .external, .heap)
+                and kill(self.target.intern_view(), self.target.mounted.buffer(), .external, .heap)
                 and system(),
     {
         let pool = self.target;

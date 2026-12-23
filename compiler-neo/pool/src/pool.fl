@@ -77,6 +77,14 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     pub spec fn extra_view(*self) -> MemoryView = self.lanes.buffer();
 
+    -- Insertion can grow a shard index or initialize page directories.
+    -- The outer vectors have fixed length. Existing pages stay put.
+    pub spec fn intern_view(*self) -> MemoryView =
+        union_view(
+            self.shards.sub_view(0usize, self.shards.length()),
+            self.lanes.sub_view(0usize, self.lanes.length()),
+        );
+
     pub fn session_id(*self) -> u64 = self.session.*;
 
     pub fn try_new() -> !AllocErr Self {
@@ -454,7 +462,15 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         data: u32,
         words: Slice<u32>,
         .local: PoolLocal = PoolLocal { lane: 0u8 },
-    ) -> !AllocErr TermId {
+    ) -> !AllocErr TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(words, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         self.insert_term(tag, data, words, local)! {
             AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
             AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
@@ -499,20 +515,52 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         data: u32,
         words: Slice<u32>,
         .local: PoolLocal = PoolLocal { lane: 0u8 },
-    ) -> !DecideAllocErr(alloc) TermId {
+    ) -> !DecideAllocErr(alloc) TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(words, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_intern(tag, data, words, .local = local))
     }
 
     ^attrs.compilation.inline_always
-    pub fn try_alloc_term(*self, tag: RawTermTag, payload: u32) -> !AllocErr TermId {
+    pub fn try_alloc_term(*self, tag: RawTermTag, payload: u32) -> !AllocErr TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         self.try_intern(tag, payload, Slice<u32>.empty())
     }
 
-    pub fn alloc_term(*self, tag: RawTermTag, payload: u32) -> !DecideAllocErr(alloc) TermId {
+    pub fn alloc_term(*self, tag: RawTermTag, payload: u32) -> !DecideAllocErr(alloc) TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_alloc_term(tag, payload))
     }
 
-    pub fn try_application(*self, tag: RawTermTag, head: DeclId, args: Slice<TermId>) -> !AllocErr TermId {
+    pub fn try_application(*self, tag: RawTermTag, head: DeclId, args: Slice<TermId>) -> !AllocErr TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(args, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         if args.is_empty() {
             if tag == RawTermTag.nominal {
                 return self.try_alloc_term(RawTermTag.nominal_nullary, head.raw_u32());
@@ -535,7 +583,15 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         tag: RawTermTag,
         head: DeclId,
         args: Slice<TermId>,
-    ) -> !DecideAllocErr(alloc) TermId {
+    ) -> !DecideAllocErr(alloc) TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(args, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_application(tag, head, args))
     }
 
@@ -569,7 +625,15 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         true
     }
 
-    pub fn try_code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !AllocErr TermId {
+    pub fn try_code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !AllocErr TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         return id while self.tag_of(id) != RawTermTag.contextual_code
             or self.code_expr_is_unsafe(id) == is_unsafe;
         let n = self.extra_slice(id).len_usize();
@@ -587,7 +651,15 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         self.try_intern(RawTermTag.contextual_code, 0u32, words.as_slice())
     }
 
-    pub fn code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !DecideAllocErr(alloc) TermId {
+    pub fn code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !DecideAllocErr(alloc) TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_code_expr_with_safety(id, is_unsafe))
     }
 }

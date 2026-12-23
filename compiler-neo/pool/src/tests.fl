@@ -360,7 +360,15 @@ struct InternBatch {
 unsafe impl Send for InternBatch {}
 
 impl Task for InternBatch {
-    fn run(self, worker: usize) -> Control {
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes
+            modify(self.target)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.target.intern_view(), .heap)
+                and system(),
+    {
         let local = PoolLocal.new(worker.as(u8)).unwrap();
         for i in 0u32..128u32 {
             let payload = [i, 1u32, TermId.ty_u32.raw_u32()];

@@ -288,7 +288,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
             )
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.state_view(), pool.bindings_view(), .heap, .external)
+                and kill(self.state_view(), pool.bindings_view(), pool.intern_view(), .heap, .external)
                 and system(),
     {
         inline if std.mem.Id<alloc> == std.mem.Id<std.mem.DefaultAllocator.default> {
@@ -316,7 +316,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
             )
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.state_view(), pool.bindings_view(), .heap, .external)
+                and kill(self.state_view(), pool.bindings_view(), pool.intern_view(), .heap, .external)
                 and system(),
     {
         let mark = self.checkpoint();

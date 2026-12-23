@@ -303,12 +303,12 @@ pub fn append_parametric_roots(
     words: *Vec<u32>,
 ) -> !VerifyErr void {
     return while not contracts.boundary(fc, id);
-    let sig = Signature.declared(fc, id)!;
-    return while sig.declares_reach;
-    let callable? = sig.function else { return; }
+    let shape = Signature.declared_shape(fc, id)!;
+    return while shape.info.declares_reach;
+    let callable? = shape.info.function else { return; }
     if (conformance.requirement(fc, id)!) is method? do {
-        let requirement = Signature.declared(fc, method)!;
-        return while requirement.declares_reach;
+        let requirement = Signature.declared_shape(fc, method)!;
+        return while requirement.info.declares_reach;
     }
     let result = term(fc.pool, callable, 0usize)!;
     let basic = element_origins.transport(fc, result, callable)!;
@@ -318,6 +318,27 @@ pub fn append_parametric_roots(
         continue while basic.as_slice().contains(root.ref);
         let fact = places.Fact { action: .element_source, place: root }
         fact.encode(words);
+    }
+}
+
+-- Inspect reachability without interning error/effect rows. The
+-- declaration and the full decoder share wrapper validation, including
+-- operation lengths and the checked direct-view projection.
+struct ResultRows {
+    errors: Vec<u32> = Vec<u32>.new(),
+    operations: Vec<Vec<u32>> = Vec<Vec<u32>>.new(),
+}
+
+struct SignatureShape {
+    info: Signature,
+    rows: ResultRows = ResultRows {},
+}
+
+impl SignatureShape {
+    fn finish(self, pool: *SemanticPool) -> !VerifyErr Signature {
+        var info = self.info;
+        info.materialize(pool, self.rows)!;
+        info
     }
 }
 
@@ -645,18 +666,23 @@ impl Signature {
     }
 
     fn declared(fc: *Fcu, id: DeclId) -> !VerifyErr Self {
+        let shape = Self.declared_shape(fc, id)!;
+        shape.finish(fc.pool)
+    }
+
+    fn declared_shape(fc: *Fcu, id: DeclId) -> !VerifyErr SignatureShape {
         let found = fc.signature(id)! {
             _ => return error VerifyErr.CfgMalformed,
         }
-        let ty? = found else { return Self.empty(); }
-        var info = Self.decode(fc.pool, ty.term())!;
-        return info while not info.declares_reach
-            or info.returns.len() != 1usize
-            or not info.views.is_empty();
+        let ty? = found else { return SignatureShape { info: Self.empty() }; }
+        var shape = Self.decode_shape(fc.pool, ty.term())!;
+        return shape while not shape.info.declares_reach
+            or shape.info.returns.len() != 1usize
+            or not shape.info.views.is_empty();
         let cell_opt = fc.direct_view(id)! {
             _ => return error VerifyErr.CfgMalformed,
         }
-        let cell? = cell_opt else { return info; }
+        let cell? = cell_opt else { return shape; }
         let place = if fc.pool.tag_of(cell) == RawTermTag.comptime_call {
             projection(fc.pool, cell, .selected = true)!
         } else {
@@ -664,14 +690,19 @@ impl Signature {
         }
         let root = place.ok_or(VerifyErr.CfgMalformed)!;
         return error VerifyErr.CfgMalformed while not direct_projection(
-            info.returns.get(0usize).unwrap(),
+            shape.info.returns.get(0usize).unwrap(),
             root,
         )!;
-        info.returns.set(0usize, root);
-        info
+        shape.info.returns.set(0usize, root);
+        shape
     }
 
     fn decode(pool: *SemanticPool, ty: TermId) -> !VerifyErr Self {
+        let shape = Self.decode_shape(pool, ty)!;
+        shape.finish(pool)
+    }
+
+    fn decode_shape(pool: *SemanticPool, ty: TermId) -> !VerifyErr SignatureShape {
         var info = Self.empty();
         var t = ty;
         for _ in 0usize..128usize {
@@ -679,8 +710,9 @@ impl Signature {
 
             if tag == RawTermTag.function {
                 info.function = t;
-                info.read_result(pool, term(pool, t, 0usize)!)!;
-                return info;
+                let rows = info.inspect_result(pool, term(pool, t, 0usize)!)!;
+                return SignatureShape { info: info, rows: rows }
+
             }
 
             if tag == RawTermTag.contextual_closure {
@@ -693,7 +725,7 @@ impl Signature {
                 continue;
             }
 
-            return info while tag != RawTermTag.unsafe_function
+            return SignatureShape { info: info } while tag != RawTermTag.unsafe_function
                 and tag != RawTermTag.pure_function
                 and tag != RawTermTag.comptime_function
                 and tag != RawTermTag.nf_function;
@@ -706,10 +738,33 @@ impl Signature {
     }
 
     fn read_result(*self, pool: *SemanticPool, result: TermId) -> !VerifyErr void {
-        var errors = Vec<u32>.new();
+        let rows = self.inspect_result(pool, result)!;
+        self.materialize(pool, rows)
+    }
+
+    fn materialize(*self, pool: *SemanticPool, rows: ResultRows) -> !VerifyErr void {
         var effects = Vec<u32>.new();
+        for operation in rows.operations {
+            if effects.is_empty() {
+                effects.push(0u32);
+            }
+            effects.push(pool.intern(RawTermTag.nominal, 0u32, operation.as_slice()).raw_u32());
+        }
+        var errors = rows.errors;
+        if errors.len() > 1usize {
+            let row = make_row(pool, RawTermTag.error_row, errors.ref);
+            self.errors.* = ErrorRowId.from_term(pool, row).ok_or(VerifyErr.CfgMalformed)!;
+        }
+        if not effects.is_empty() {
+            let row = make_row(pool, RawTermTag.effect_row, effects.ref);
+            self.effects.* = EffectRowId.from_term(pool, row).ok_or(VerifyErr.CfgMalformed)!;
+        }
+    }
+
+    fn inspect_result(*self, pool: *SemanticPool, result: TermId) -> !VerifyErr ResultRows {
+        var errors = Vec<u32>.new();
+        var operations = Vec<Vec<u32>>.new();
         errors.push(0u32);
-        effects.push(0u32);
 
         var t = result;
         for _ in 0usize..128usize {
@@ -740,7 +795,7 @@ impl Signature {
                             operation.push(pool.extra_word(t, j).unwrap());
                         }
 
-                        effects.push(pool.intern(RawTermTag.nominal, 0u32, operation.as_slice()).raw_u32());
+                        operations.push(operation);
                         at += n + 2usize;
                     }
                 },
@@ -763,18 +818,7 @@ impl Signature {
                 },
                 else => {
                     self.result.* = t;
-
-                    if errors.len() > 1usize {
-                        let row = make_row(pool, RawTermTag.error_row, errors.ref);
-                        self.errors.* = ErrorRowId.from_term(pool, row).ok_or(VerifyErr.CfgMalformed)!;
-                    }
-
-                    if effects.len() > 1usize {
-                        let row = make_row(pool, RawTermTag.effect_row, effects.ref);
-                        self.effects.* = EffectRowId.from_term(pool, row).ok_or(VerifyErr.CfgMalformed)!;
-                    }
-
-                    return;
+                    return ResultRows { errors: errors, operations: operations }
                 },
             }
 
@@ -795,6 +839,11 @@ test qualified_result_has_disjoint_rows_and_borrow_root {
     let effects = p.effect_result(errors, DeclId.new(2u32).unwrap(), members.as_slice());
     let words = [effects.raw_u32(), 0u32];
     let sig = p.intern(RawTermTag.function, 0u32, words.as_slice());
+    let before = p.local_term_count();
+    let shape = Signature.decode_shape(p, sig).unwrap();
+    std.panic.assert_eq(p.local_term_count(), before);
+    std.panic.assert(shape.info.declares_reach and shape.info.function == sig);
+    std.panic.assert_eq(shape.info.returns.get(0usize).unwrap(), Place { root: .param, ordinal: 3u32 });
     let s = Signature.decode(p, sig).unwrap();
     std.panic.assert_eq(s.result.unwrap(), TermId.ty_str);
     std.panic.assert_eq(s.returns.get(0usize).unwrap(), Place { root: .param, ordinal: 3u32 });

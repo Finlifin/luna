@@ -83,12 +83,11 @@ fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = nu
                 if source.for_decl(decl) is file? do {
                     if file.owner(decl) is owner? do {
                         if owner.item_tag matches .struct_def or .enum_def or .newtype_def or .union_def {
-                            if
-                                infra_headers
-                                    .source_fields(fc, file, decl, fields.ref, kind.ref, encoding.ref)
-                                    .is_err()
-                            {
-                                fields.clear();
+                            if infra_headers.source_fields(fc, file, decl) is result! do {
+                                let (terms, source_kind, source_encoding) = result;
+                                fields = terms;
+                                kind = source_kind;
+                                encoding = source_encoding;
                             }
                         }
                     }

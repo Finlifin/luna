@@ -105,6 +105,17 @@ fn projected(
     }
 }
 
+-- View collection reads the frozen body and pool. Keep the witness
+-- and receiver path as data until a surviving recipe is published.
+struct PendingView {
+    path: Place,
+    member: DeclId,
+    subject: TermId,
+    implementation: ?DeclId,
+}
+
+derive Clone, Copy for PendingView;
+
 -- A trait assumption selects a view at instantiation. A physical place
 -- alone would also authorize every other view of the same receiver.
 fn abstract_view(
@@ -114,7 +125,7 @@ fn abstract_view(
     out: *Vec<Place>,
     depth: u32,
     bindings: Slice<Binding>,
-    symbolic: ?*Vec<TermId>,
+    symbolic: ?*Vec<PendingView>,
 ) -> !VerifyErr void {
     let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
     let witness =
@@ -172,33 +183,42 @@ fn abstract_view(
     }
     let recipes = symbolic.ok_or(VerifyErr.CfgMalformed)!;
     return error VerifyErr.MemoryBudgetExceeded(id) while recipes.len() >= 65536usize;
-    let actual = receiver_term(pool, path)!;
-    if concrete_impl is impl_decl? do {
-        let impl_term = pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, impl_decl.raw_u32());
-        let args =
-            [
-                member.raw_u32(),
+    return error VerifyErr.CfgMalformed while path.root != .param or path.ordinal != 0u32;
+    recipes.push(PendingView {
+        path: path,
+        member: member,
+        subject: subject.core,
+        implementation: concrete_impl,
+    });
+    out.push(path);
+}
+
+impl PendingView {
+    fn publish(self, pool: *SemanticPool) -> !VerifyErr TermId {
+        let actual = receiver_term(pool, self.path)!;
+        if self.implementation is decl? do {
+            let selected = pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, decl.raw_u32());
+            let args = [
+                self.member.raw_u32(),
                 TermId.ty_memory_view.raw_u32(),
                 2u32,
                 1u32,
-                subject.core.raw_u32(),
-                impl_term.raw_u32(),
+                self.subject.raw_u32(),
+                selected.raw_u32(),
                 actual.raw_u32(),
             ];
-        recipes.push(pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice()));
-    } else {
-        let args =
-            [
-                member.raw_u32(),
-                TermId.ty_memory_view.raw_u32(),
-                1u32,
-                1u32,
-                subject.core.raw_u32(),
-                actual.raw_u32(),
-            ];
-        recipes.push(pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice()));
+            return pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice());
+        }
+        let args = [
+            self.member.raw_u32(),
+            TermId.ty_memory_view.raw_u32(),
+            1u32,
+            1u32,
+            self.subject.raw_u32(),
+            actual.raw_u32(),
+        ];
+        pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice())
     }
-    out.push(path);
 }
 
 -- Inverse of signatures.return_root for a single-receiver spec.
@@ -220,15 +240,20 @@ fn receiver_term(pool: *SemanticPool, path: Place) -> !VerifyErr TermId {
 
 -- Only recipes still present in the final view may be published.
 -- Physical facts intentionally omit local projection identities.
-fn view_recipe(pool: *SemanticPool, path: Place, symbolic: Slice<TermId>) -> !VerifyErr ?TermId {
+fn view_recipe(pool: *SemanticPool, path: Place, symbolic: Slice<PendingView>) -> !VerifyErr ?TermId {
     return receiver_term(pool, path)! while path.projection.is_none();
     for i in 0usize..symbolic.len() {
-        let term = symbolic[i].*;
+        let pending = symbolic[i].*;
+        continue while pending.path != path;
+        let term = pending.publish(pool)!;
         return term while (signatures.projection(pool, term)!) == path;
         if (signatures.concrete_projection(pool, term)!) is found? do {
             let (p, _, _) = found;
             return term while p == path;
         }
+        -- Reject a broken round trip even if a later witness has the
+        -- same path. No borrowed search state crosses publication.
+        return null;
     }
     null
 }
@@ -243,7 +268,7 @@ fn view_step(
     id: ExprId,
     scope: *Vec<Binding>,
     depth: u32,
-    symbolic: ?*Vec<TermId>,
+    symbolic: ?*Vec<PendingView>,
     .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
@@ -489,7 +514,7 @@ fn views(
     .slot: bool = false,
     .connecting: bool = false,
     .allow_steps: bool = false,
-    .symbolic: ?*Vec<TermId> = null,
+    .symbolic: ?*Vec<PendingView> = null,
     .kill_kinds: ?*Vec<u8> = null,
     .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
@@ -860,8 +885,16 @@ pub fn append_view_decision(
     body: *BodyIr,
     root: ExprId,
     words: *Vec<u32>,
-) -> !VerifyErr ?Vec<TermId> {
-    var symbolic = Vec<TermId>.new();
+) -> !VerifyErr ?Vec<TermId>
+where
+    outcomes
+        modify(pool, words)
+            and read(body, .heap, .external)
+            and write(.heap, .external)
+            and kill(pool.intern_view(), words.buffer(), .heap)
+            and system(),
+{
+    var symbolic = Vec<PendingView>.new();
     var complete = Vec<Place>.new();
     var kill_kinds = Vec<u8>.new();
     views(

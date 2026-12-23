@@ -356,7 +356,11 @@ impl:code Vm {
 
     -- A DAG may share its children exponentially. Bound the expanded tree
     -- before allocating owned proofs, including repeated capture snapshots.
-    fn read_witness(*self, v: ComptimeVal, depth: usize, remaining: *usize) -> !ComptimeErr CodeWitness {
+    -- The expansion budget belongs to the traversal. Charging it must
+    -- never overwrite an arena length or another field of the VM.
+    fn read_witness(*self, v: ComptimeVal, depth: usize, remaining: *usize) -> !ComptimeErr CodeWitness
+    where requires separated(self, remaining)
+    {
         return error ComptimeErr.InvalidQuote while depth >= 128usize;
         let index? = v.as_code() else { return error ComptimeErr.InvalidQuote; }
         return error ComptimeErr.InvalidQuote while index == 0u32 or index.as(usize) > self.arena.objects.*;

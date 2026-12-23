@@ -436,10 +436,7 @@ fn source_fields(
     fc: *Fcu,
     file: UnitInput,
     decl: DeclId,
-    terms: *Vec<TermId>,
-    kind_out: *NominalKind,
-    encoding_out: *?luna_pool.EnumRepr,
-) -> !ElabErr void {
+) -> !ElabErr Tuple<Vec<TermId>, NominalKind, ?luna_pool.EnumRepr> {
     var binder = Binder.open(fc, file, decl)!;
     let attrs = infra_attrs.read(binder.ref)!;
     var encoding: ?luna_pool.EnumRepr = null;
@@ -452,6 +449,7 @@ fn source_fields(
         }
     }
 
+    var terms = Vec<TermId>.new();
     let h = file.hir;
     let item = binder.owner.node;
     let kind: NominalKind = binder.owner.item_tag match {
@@ -485,7 +483,7 @@ fn source_fields(
             variant_payloads(
                 binder.ref,
                 variant,
-                terms,
+                terms.ref,
                 .enum_base = enum_base,
                 .leaf = leaf,
                 .width = width,
@@ -493,8 +491,7 @@ fn source_fields(
         }
     }
 
-    kind_out.* = kind;
-    encoding_out.* = encoding;
+    (terms, kind, encoding)
 }
 
 fn header(

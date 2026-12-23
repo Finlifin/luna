@@ -148,11 +148,27 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
 }
 
 impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    pub fn try_runtime_hole(*self, index: u16) -> !AllocErr TermId {
+    pub fn try_runtime_hole(*self, index: u16) -> !AllocErr TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         self.try_alloc_term(RawTermTag.hole, 131_072u32 + index.as(u32))
     }
 
-    pub fn runtime_hole(*self, index: u16) -> !DecideAllocErr(alloc) TermId {
+    pub fn runtime_hole(*self, index: u16) -> !DecideAllocErr(alloc) TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_runtime_hole(index))
     }
 
@@ -168,7 +184,15 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         (d'bitvec[14..30].as(u32), d'bitvec[0..14].as(u32), d'bitvec[30..32].as(u32))
     }
 
-    pub fn try_bound(*self, depth: u32, index: u32, sort: u32) -> !AllocErr TermId {
+    pub fn try_bound(*self, depth: u32, index: u32, sort: u32) -> !AllocErr TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         if depth < 65_536u32 and index < 16_384u32 {
             return self
                 .try_alloc_term(RawTermTag.bound, sort * 1_073_741_824u32 + depth * 16_384u32 + index);
@@ -178,7 +202,15 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
     }
 
     -- An argument entering a nested function type must skip its binders.
-    pub fn try_lift_under_binders(*self, id: TermId, amount: u32) -> !AllocErr TermId {
+    pub fn try_lift_under_binders(*self, id: TermId, amount: u32) -> !AllocErr TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         self.shift_bound(id, amount, 0u32)
     }
 
@@ -234,7 +266,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.bindings_view(), .heap, .external)
+                and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
         var map = Rewrite<A, alloc>.new(false);
@@ -251,7 +283,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.bindings_view(), .heap, .external)
+                and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
         deliver_alloc<alloc>(self.try_instantiate(TypeRef.pure_core(core), args))
@@ -263,7 +295,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.bindings_view(), .heap, .external)
+                and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
         return ty while ty.env.is_empty() or theta.is_empty();
@@ -292,7 +324,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.bindings_view(), .heap, .external)
+                and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
         deliver_alloc<alloc>(self.try_subst_type_ref(ty, theta))
@@ -311,7 +343,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.bindings_view(), .heap, .external)
+                and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
         var map = Rewrite<A, alloc>.new(true);
@@ -364,7 +396,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.bindings_view(), .heap, .external)
+                and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
         deliver_alloc<alloc>(self.try_canonicalize_open_key(owner, decl, ordinary, signature, domains))

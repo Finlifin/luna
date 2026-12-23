@@ -123,7 +123,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
             )
                 and read(args, .heap, .external)
                 and write(.heap, .external)
-                and kill(pool.bindings_view(), .heap, .external)
+                and kill(pool.bindings_view(), pool.intern_view(), .heap, .external)
                 and system(),
     {
         return error FreezeErr.InvalidReference while not pool.contains(formal.core)

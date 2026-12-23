@@ -201,7 +201,7 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         self.decls.associated(id, index).ok_or(FlimgErr.InvalidHandle)
     }
 
-    fn cached_body(*self, id: DeclId) -> &self ?BodyRead {
+    fn cached_body(*self, id: DeclId) -> &self.decls.storage ?BodyRead {
         let guard = self.decls.storage.read();
         let slot = do {
             let cols = unsafe { guard.as_ptr() }
@@ -230,7 +230,7 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
     -- Read a local body or demand-decode and cache an upstream .flimg body.
     -- Upstream body chunks remain unverified until first accessed.
-    pub fn body_or_load(*self, id: DeclId) -> &self !FlimgErr ?BodyRead
+    pub fn body_or_load(*self, id: DeclId) -> &self.decls.storage !FlimgErr ?BodyRead
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))

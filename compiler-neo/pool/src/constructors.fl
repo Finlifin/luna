@@ -57,7 +57,15 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         tag != RawTermTag.trait_object_nullary and tag != RawTermTag.trait_object
     }
 
-    pub fn integer_type(*self, width: u16, signed: bool) -> !DecideAllocErr(alloc) ?TermId {
+    pub fn integer_type(*self, width: u16, signed: bool) -> !DecideAllocErr(alloc) ?TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         return null while width == 0u16;
         let shape = IntegerShape { width: width, signed: signed }
         if shape.reserved() is native? do {
@@ -215,7 +223,15 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         data: u32,
         words: Slice<u32>,
         .local: PoolLocal = PoolLocal { lane: 0u8 },
-    ) -> ![AllocErr, PoolErr] TermId {
+    ) -> ![AllocErr, PoolErr] TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(words, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         return error PoolErr.InvalidLane while local.lane_id() >= 128u8;
         return error PoolErr.InvalidPayload while not valid_shape(
             tag,
@@ -259,11 +275,27 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         data: u32,
         words: Slice<u32>,
         .local: PoolLocal = PoolLocal { lane: 0u8 },
-    ) -> !DecideAllocErr(alloc) !PoolErr TermId {
+    ) -> !DecideAllocErr(alloc) !PoolErr TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(words, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         deliver_domain_alloc<alloc>(PoolErr, self.try_intern_checked(tag, data, words, .local = local))
     }
 
-    pub fn try_error_result(*self, result: TermId, errors: Slice<TermId>) -> !AllocErr TermId {
+    pub fn try_error_result(*self, result: TermId, errors: Slice<TermId>) -> !AllocErr TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(errors, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         return result while errors.is_empty();
         var words = Vec<u32, .A = A, .allocator = alloc>.new();
         words.try_push(result.raw_u32())!;
@@ -319,11 +351,27 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         self.try_intern(RawTermTag.error_qualified, 0u32, words.as_slice())
     }
 
-    pub fn error_result(*self, result: TermId, errors: Slice<TermId>) -> !DecideAllocErr(alloc) TermId {
+    pub fn error_result(*self, result: TermId, errors: Slice<TermId>) -> !DecideAllocErr(alloc) TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(errors, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_error_result(result, errors))
     }
 
-    pub fn try_effect_result(*self, result: TermId, op: DeclId, args: Slice<TermId>) -> !AllocErr TermId {
+    pub fn try_effect_result(*self, result: TermId, op: DeclId, args: Slice<TermId>) -> !AllocErr TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(args, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(args.len() + 4usize)!;
         words.try_push(result.raw_u32())!;
         words.try_push(1u32)!;
@@ -340,7 +388,15 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         result: TermId,
         op: DeclId,
         args: Slice<TermId>,
-    ) -> !DecideAllocErr(alloc) TermId {
+    ) -> !DecideAllocErr(alloc) TermId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(args, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.intern_view(), .heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_effect_result(result, op, args))
     }
 }

@@ -319,7 +319,15 @@ fn put(words: *Vec<u32>, value: u128, count: usize) {
 }
 
 impl EncodingTable {
-    pub fn freeze(*self, pool: *SemanticPool, base: TermId) -> ?EnumRepr {
+    pub fn freeze(*self, pool: *SemanticPool, base: TermId) -> ?EnumRepr
+    where
+        outcomes
+            read(self, .heap, .external)
+                and modify(pool)
+                and write(.heap, .external)
+                and kill(pool.intern_view(), .heap)
+                and system(),
+    {
         let width = self.width.*;
         let count = limbs(width);
         var has_range = false;
