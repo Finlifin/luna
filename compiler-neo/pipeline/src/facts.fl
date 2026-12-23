@@ -10,6 +10,7 @@ use atom.CguAtomKey;
 use errors.ReflectErr;
 use ids.CguAtomId;
 use luna_base.{Blake3Hasher, Digest128, Digest256, deliver_domain_alloc}
+use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -97,7 +98,6 @@ pub enum FactFlightState {
 derive Clone, Copy, Eq, Debug for FactFlightState;
 
 struct FactSlot {
-    atom_id: CguAtomId,
     epoch: u32,
     state: FactFlightState,
     cert: ?CguMetricCert,
@@ -129,7 +129,7 @@ impl FactFlightGuard {
             modify(table)
                 and read(.heap)
                 and write(.heap)
-                and kill(table.active_view(), .heap)
+                and kill(.heap)
                 and system(),
     {
         let FactFlightGuard { atom_id, epoch } = self;
@@ -145,7 +145,7 @@ impl FactFlightGuard {
             modify(table)
                 and read(.heap)
                 and write(.heap)
-                and kill(table.active_view(), .heap)
+                and kill(.heap)
                 and system(),
     {
         let FactFlightGuard { atom_id, epoch } = self;
@@ -159,8 +159,9 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    slots: Vec<FactSlot, .A = A, .allocator = allocator>,
-    active_stack: Vec<CguAtomId, .A = A, .allocator = allocator>,
+    -- The slot state is also the active set. Guards keep IDs, never
+    -- bucket pointers, so pending flights survive a rehash.
+    slots: HashMap<u32, FactSlot, .A = A, .allocator = allocator>,
 }
 
 impl CguFactsTable<.A = A, .allocator = alloc>
@@ -171,30 +172,22 @@ where
 {
     pub spec fn slots_view(*self) -> MemoryView = self.slots.buffer();
 
-    pub spec fn active_view(*self) -> MemoryView = self.active_stack.storage_view();
+    pub spec fn active_view(*self) -> MemoryView = self.slots.buffer();
 
     pub fn new() -> Self {
-        Self {
-            slots: Vec<FactSlot, .A = A, .allocator = alloc>.new(),
-            active_stack: Vec<CguAtomId, .A = A, .allocator = alloc>.new(),
-        }
-    }
-
-    fn find_slot_idx(*self, atom_id: CguAtomId) -> ?usize {
-        for i in 0usize..self.slots.len() {
-            return i while self.slots.get(i).unwrap().atom_id == atom_id;
-        }
-        null
+        Self { slots: HashMap<u32, FactSlot, .A = A, .allocator = alloc>.new() }
     }
 
     pub fn lookup_cert(*self, atom_id: CguAtomId) -> ?CguMetricCert {
-        let idx = self.find_slot_idx(atom_id)?;
-        self.slots.get(idx).unwrap().cert
+        let key = atom_id.raw_u32();
+        let slot = self.slots.get_ptr(key.ref)?;
+        slot.cert.*
     }
 
     pub fn certified_bound_for(*self, atom_id: CguAtomId) -> ?u32 {
-        let idx = self.find_slot_idx(atom_id)?;
-        self.slots.get(idx).unwrap().certified_max_frame
+        let key = atom_id.raw_u32();
+        let slot = self.slots.get_ptr(key.ref)?;
+        slot.certified_max_frame.*
     }
 
     -- Acquire a Linear single-flight guard; detects intra-stack causal reflection cycles immediately.
@@ -204,35 +197,23 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.slots_view(), self.active_stack.buffer(), .heap)
+                and kill(self.slots_view(), .heap)
                 and system(),
     {
-        for i in 0usize..self.active_stack.len() {
-            return error ReflectErr.CyclicReflection while self.active_stack.get(i).unwrap() == atom_id;
-        }
-        if self.find_slot_idx(atom_id) is idx? do {
-            let slot = self.slots.get(idx).unwrap();
-            return error ReflectErr.CyclicReflection while slot.state == .in_flight;
-            let next_epoch = slot.epoch + 1u32;
-            self.active_stack.try_push(atom_id)!;
-            self.slots[idx].epoch.* = next_epoch;
-            self.slots[idx].state.* = .in_flight;
+        let key = atom_id.raw_u32();
+        if self.slots.get_mut(key.ref) is slot? do {
+            return error ReflectErr.CyclicReflection while slot.state.* == .in_flight;
+            let next_epoch = slot.epoch.* + 1u32;
+            slot.epoch.* = next_epoch;
+            slot.state.* = .in_flight;
             return FactFlightGuard { atom_id: atom_id, epoch: next_epoch }
         }
-        self.slots.try_reserve(1usize)!;
-        self.active_stack.try_reserve(1usize)!;
-        self
-            .slots
-            .try_push(
-                FactSlot {
-                    atom_id: atom_id,
-                    epoch: 1u32,
-                    state: .in_flight,
-                    cert: null,
-                    certified_max_frame: null,
-                },
-            )!;
-        self.active_stack.try_push(atom_id)!;
+        let _ = self.slots.try_insert(key, FactSlot {
+            epoch: 1u32,
+            state: .in_flight,
+            cert: null,
+            certified_max_frame: null,
+        })!;
         FactFlightGuard { atom_id: atom_id, epoch: 1u32 }
     }
 
@@ -242,7 +223,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.slots_view(), self.active_view(), .heap)
+                and kill(self.slots_view(), .heap)
                 and system(),
     {
         inline if std.mem.is_default_allocator(alloc) {
@@ -254,42 +235,29 @@ where
         }
     }
 
-    fn pop_active(*self, atom_id: CguAtomId) {
-        var i = self.active_stack.len();
-        while i > 0usize {
-            i -= 1usize;
-            if self.active_stack.get(i).unwrap() == atom_id {
-                let _ = self.active_stack.swap_remove(i);
-                return;
-            }
-        }
-    }
-
     -- Publish a verified `CguMetricCert` and lock its monotonic `certified_max_frame` upper bound.
     fn commit_cert(*self, atom_id: CguAtomId, epoch: u32, cert: CguMetricCert) -> !ReflectErr void {
-        self.pop_active(atom_id);
-        let idx? = self.find_slot_idx(atom_id) else { return error ReflectErr.MissingTargetAtom; }
-        let slot = self.slots.get(idx).unwrap();
-        return error ReflectErr.BackendFactsUnavailable while slot.epoch != epoch;
-        if slot.certified_max_frame is prev_bound? do {
+        let key = atom_id.raw_u32();
+        let slot? = self.slots.get_mut(key.ref) else { return error ReflectErr.MissingTargetAtom; }
+        return error ReflectErr.BackendFactsUnavailable while slot.epoch.* != epoch or slot.state.* != .in_flight;
+        if slot.certified_max_frame.* is prev_bound? do {
             if cert.frame_bytes > prev_bound {
-                self.slots[idx].state.* = .failed(.CertifiedBoundViolated);
+                slot.state.* = .failed(.CertifiedBoundViolated);
                 return error ReflectErr.CertifiedBoundViolated;
             }
-            self.slots[idx].certified_max_frame.* = cert.frame_bytes.min(prev_bound);
+            slot.certified_max_frame.* = cert.frame_bytes.min(prev_bound);
         } else {
-            self.slots[idx].certified_max_frame.* = cert.frame_bytes;
+            slot.certified_max_frame.* = cert.frame_bytes;
         }
-        self.slots[idx].cert.* = cert;
-        self.slots[idx].state.* = .published;
+        slot.cert.* = cert;
+        slot.state.* = .published;
     }
 
     fn mark_failed(*self, atom_id: CguAtomId, epoch: u32, err: ReflectErr) {
-        self.pop_active(atom_id);
-        let idx? = self.find_slot_idx(atom_id) else { return; }
-        let slot = self.slots.get(idx).unwrap();
-        return while slot.epoch != epoch;
-        self.slots[idx].state.* = .failed(err);
+        let key = atom_id.raw_u32();
+        let slot? = self.slots.get_mut(key.ref) else { return; }
+        return while slot.epoch.* != epoch or slot.state.* != .in_flight;
+        slot.state.* = .failed(err);
     }
 }
 

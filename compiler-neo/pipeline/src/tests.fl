@@ -432,6 +432,44 @@ test hydration_graph_contracts_multi_file_manifest_and_sexpr_escaping {
         );
 }
 
+test sparse_fact_flights_survive_growth_abort_and_retry {
+    var facts = CguFactsTable.new();
+    let high = CguAtomId.new(0xFFFF_FFFEu32).unwrap();
+    let pending = facts.begin_flight(high)! {
+        _ => std.panic.panic("sparse begin_flight failed"),
+    }
+    let key = sample_atom_key(DomainId.HOST_NATIVE, 32u32, Digest128.ZERO);
+    for i in 0u32..256u32 {
+        let id = CguAtomId.new(i * 17u32).unwrap();
+        let guard = facts.begin_flight(id)! {
+            _ => std.panic.panic("nested begin_flight failed"),
+        }
+        let cert = CguMetricCert.seal(key, i, i, i, .exact_machine, true, Digest256.ZERO);
+        guard.publish(facts.ref, cert).unwrap();
+    }
+    let cyclic = facts.begin_flight(high) match {
+        g! => {
+            g.abort_flight(facts.ref, .CyclicReflection);
+            false
+        },
+        error .CyclicReflection => true,
+        error _ => false,
+    }
+    std.panic.assert(cyclic);
+    pending.abort_flight(facts.ref, .BackendFactsUnavailable);
+    std.panic.assert(facts.lookup_cert(high).is_none());
+    let retry = facts.begin_flight(high)! {
+        _ => std.panic.panic("retry after abort failed"),
+    }
+    let cert = CguMetricCert.seal(key, 17u32, 17u32, 1u32, .exact_machine, true, Digest256.ZERO);
+    retry.publish(facts.ref, cert).unwrap();
+    std.panic.assert_eq(facts.certified_bound_for(high), 17u32);
+    for i in 0u32..256u32 {
+        let id = CguAtomId.new(i * 17u32).unwrap();
+        std.panic.assert_eq(facts.lookup_cert(id).unwrap().frame_bytes, i);
+    }
+}
+
 test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
     let key = sample_atom_key(DomainId.HOST_NATIVE, 99u32, Digest128.ZERO);
     let a0 = CguAtomId.new(0u32).unwrap();
