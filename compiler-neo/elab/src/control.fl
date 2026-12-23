@@ -431,7 +431,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         block
     }
 
-    fn binding_value(*self, id: HirNodeId, want: ?TypeRef, tag: HirExprTag) -> !ElabErr ExprId {
+    fn binding_value(*self, id: HirNodeId, want: ?TypeRef, tag: HirExprTag, preserve_any: bool) -> !ElabErr ExprId {
         if tag != .const_stmt or self.phase() == .comptime_phase {
             return self.check(id, want, .deliver_value = true);
         }
@@ -448,6 +448,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.staging.* = before;
         let value = checked!;
 
+        return value while preserve_any and self.value_type(value) == ty(TermId.ty_any);
         -- Frozen type identities and contextual code retain their own
         -- representations. Only ordinary data needs VM materialization.
         let body = self.unit.*.body.body;
@@ -527,7 +528,27 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let mark = self.unit.*.body.checkpoint();
-        let value = self.binding_value(self.child(n, end - 1usize)!, required, tag)!;
+        let dynamic = tag == .const_stmt and kind == .binding and self.phase() == .runtime_phase
+            and not self.checking_inline.* and (required.is_none() or required == ty(TermId.ty_any));
+        let init = self.binding_value(self.child(n, end - 1usize)!, required, tag, dynamic)!;
+        let value = if dynamic and self.value_type(init) == ty(TermId.ty_any) {
+            -- An immutable Any initializer can return ordinary data or a
+            -- code witness. Inspect its actual result once, before the VM
+            -- releases the generator frame and its private body sources.
+            let name = binder.name.ok_or(ElabErr.InvalidPattern)!;
+            self.eval_initializer(n, init, mark, .allow_data = true)! match {
+                .fragment(proof) => {
+                    let code_ty = ty(proof.ty);
+                    return self.bind_witness(n, name, code_ty, proof, mark);
+                },
+                .data(term) => {
+                    self.unit.*.body.rollback(mark);
+                    self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), ty(TermId.ty_any))
+                },
+            }
+        } else {
+            init
+        }
 
         -- A call's result carries paths in the callee's namespace. The
         -- dependency graph instantiates those paths from the actuals.
@@ -545,13 +566,14 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         if kind == .binding {
             let name? = binder.name else { return error ElabErr.InvalidPattern; }
+            let evidence = if t == ty(TermId.ty_any) { self.value_type(value) } else { t }
             if
                 tag == .const_stmt
                     and self.phase() == .runtime_phase
-                    and (fc.pool.tag_of(t.core) matches .contextual_code or .code_pattern)
+                    and (fc.pool.tag_of(evidence.core) matches .contextual_code or .code_pattern)
                     and not self.checking_inline.*
             {
-                return self.bind_fragment(n, name, t, value, mark);
+                return self.bind_fragment(n, name, evidence, value, mark);
             }
             let idx = self.declare(name, t, tag == .var_stmt, tag == .const_stmt)!;
 

@@ -949,7 +949,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .code_quote => self.quote_code(n, false, want)!,
             .code_pat_quote => self.quote_code(n, true, want)!,
             .take_view => self.take_view(n)!,
-            .code_splice => self.splice_code(n)!,
+            .code_splice => self.splice_code(n, want)!,
             .inline_control if self.const_initializer.* and self.staging.* => {
                 -- In an initializer the VM runs the entire computation,
                 -- including loop-carried state, before freezing the result.

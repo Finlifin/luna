@@ -26,7 +26,7 @@ pub use luna_fcu.{SynthDeclKey, SynthDeclKind}
 pub use memo.{ComptimeMemo, eval_memoized}
 pub use synth.StagedSynthDefs;
 use memo_tests;
-pub use cmtt.{CodeForm, CodePort, CodeWitness, SplicePlan, eval_code}
+pub use cmtt.{CodeForm, CodePort, CodeWitness, GeneratorValue, SplicePlan, eval_code, eval_generator}
 pub use meta_session.{
     BoundFragment,
     FragmentOrigin,

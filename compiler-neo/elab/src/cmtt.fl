@@ -848,9 +848,10 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         checked
     }
 
-    fn capture_splice(*self, n: HirNode, code: ExprId, ports: Slice<CodePort>) -> !ElabErr ExprId {
-        let t = self.value_type(code);
-        let slot = self.declare(SymId.empty, t, false, true)!;
+    fn capture_splice(
+        *self, n: HirNode, code: ExprId, ports: Slice<CodePort>, obligation: TypeRef,
+    ) -> !ElabErr ExprId {
+        let slot = self.declare(SymId.empty, obligation, false, true)!;
         self.quote_step.* =
             self.emit(n, RawOp.let_op, pack2(slot.raw_u32(), code.raw_u32()), ty(TermId.ty_void));
         self.quote_captures.push(slot);
@@ -898,7 +899,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.packet(n, RawOp.splice_expr, .expr(code), words.as_slice(), result)
     }
 
-    fn splice_code(*self, n: HirNode) -> !ElabErr ExprId {
+    fn splice_code(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         self.hole()!;
         let at = self.child(n, n.children.len_usize() - 1usize)!;
         let before = self.staging.*;
@@ -912,7 +913,22 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         let code = checked!;
         let t = self.value_type(code);
-        return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.contextual_code;
+        if t == ty(TermId.ty_any) and self.quote_scope.*.is_some() and n.children.len_usize() == 1usize {
+            -- The value is still in the generator. Require an actual closed,
+            -- safe expression witness with this result at capture time.
+            -- A context or unsafe requirement must not be erased by Any.
+            let expected? = want else { return error ElabErr.TypeMismatch; }
+            return error ElabErr.TypeMismatch while expected.has_runtime_env() or expected.core == TermId.ty_any;
+            let _ = self.runtime_port(expected.core)!;
+            let words = [expected.core.raw_u32(), 0u32];
+            let obligation = ty(fc.pool.intern(RawTermTag.contextual_code, 0u32, words.as_slice()));
+            return self.capture_splice(n, code, Slice<CodePort>.empty(), obligation);
+        }
+        if fc.pool.tag_of(t.core) != RawTermTag.contextual_code {
+            let name = self.printer().format(t);
+            let msg = std.fmt.format("expression splice needs contextual code, found `{}`", name.as_str());
+            return error self.reject(ElabErr.TypeMismatch, diag_codes.E2202, msg.as_str());
+        }
         if fc.pool.code_expr_is_unsafe(t.core) and not self.unsafe_access() {
             return error self
                 .reject(
@@ -950,7 +966,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         if self.quote_scope.*.is_some() {
-            return self.capture_splice(n, code, actuals.as_slice());
+            return self.capture_splice(n, code, actuals.as_slice(), t);
         }
 
         -- The observation pass checks the same port contract, including
@@ -1131,6 +1147,31 @@ test quoted_generator_data_is_frozen_and_runtime_ports_take_precedence {
     std.panic.assert_eq(shadowed.locals_slice().len(), 1usize);
     let absent = expr_tests.program("comptime fn emit() -> <|-bool> { '(unbound) }", code.ref);
     std.panic.assert(absent matches error ElabErr.UnknownName);
+}
+
+test any_initializers_retain_the_selected_code_witness {
+    let sources = [
+        "pure comptime fn keep(v:Type.vars.Any) -> Type.vars.Any { v } "
+        "fn run() -> u32 { const code: Type.vars.Any = keep('(42u32)); ~<code> }",
+        "fn id(v:u32) -> u32 { v } fn run() -> u32 { const code: Type.vars.Any = do { "
+        "var q: Type.vars.Any = '(41u32); let prev = q; q = '(id(~<prev>)); q }; ~<code> }",
+    ];
+    var diag = 0u16;
+    for i in 0usize..sources.len() {
+        let body = expr_tests.program(sources[i].*, diag.ref).unwrap();
+        std.panic.assert_eq(body.ty_of(body.root.unwrap()).unwrap().core, TermId.ty_u32);
+        std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+        std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
+    }
+    let invalid =
+        expr_tests
+            .program(
+                "fn id(v:u32) -> u32 { v } fn run() -> u32 { const code: Type.vars.Any = do { "
+                "var q: Type.vars.Any = '(41u32); q = '(false); let prev = q; "
+                "'(id(~<prev>)) }; ~<code> }",
+                diag.ref,
+            );
+    std.panic.assert(invalid matches error _);
 }
 
 test gradual_quotes_keep_the_result_of_the_selected_fragment {

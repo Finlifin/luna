@@ -28,7 +28,8 @@ use luna_comptime.{
     VmBudget,
     comptime_host_observe,
     comptime_side_effect,
-    eval_code,
+    GeneratorValue,
+    eval_generator,
 }
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNode;
@@ -44,7 +45,8 @@ fn evaluate(
     input: UnitInput,
     site: ?Tuple<SymId, u32>,
     sources: *Vec<BodyIr>,
-) -> !ComptimeErr CodeWitness
+    allow_data: bool,
+) -> !ComptimeErr GeneratorValue
 where
     quote fc: *Fcu,
     quote pt: *PerThread<fc>,
@@ -52,7 +54,7 @@ where
     quote body: *BodyIr,
 {
     let limit = budget.max_synth_defs.*;
-    eval_code(fc.pool, body, args, budget, .root = root, .implicit_site = site)# {
+    eval_generator(fc.pool, body, args, budget, .root = root, .implicit_site = site, .allow_data = allow_data)# {
         comptime_host_observe(req, k) => {
             let response = host.observe<fc, pt, unit, body>(req, input, .sources = sources);
             resume response;
@@ -366,6 +368,19 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         mark: luna_body_ir.BodyMark,
         .implicit_site: ?Tuple<SymId, u32> = null,
     ) -> !ElabErr CodeWitness {
+        let generated = self.eval_initializer(n, root, mark, .implicit_site = implicit_site)!;
+        let .fragment(proof) = generated else { return error ElabErr.InvalidType; }
+        proof
+    }
+
+    fn eval_initializer(
+        *self,
+        n: HirNode,
+        root: ExprId,
+        mark: luna_body_ir.BodyMark,
+        .allow_data: bool = false,
+        .implicit_site: ?Tuple<SymId, u32> = null,
+    ) -> !ElabErr GeneratorValue {
         -- A generator runs in a fresh VM frame. It may read immutable
         -- values frozen before this quote. Never replay the surrounding
         -- statements or copy an outer runtime local into the frame.
@@ -422,6 +437,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             self.input.*,
             implicit_site,
             self.generator_sources,
+            allow_data,
         );
         self.unit.*.budgets.steps.* = budget.max_steps;
         self.record_events(events.ref)!;
@@ -693,7 +709,14 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         value: ExprId,
         mark: luna_body_ir.BodyMark,
     ) -> !ElabErr ExprId {
-        var proof = self.generator(n, value, mark)!;
+        let proof = self.generator(n, value, mark)!;
+        self.bind_witness(n, name, t, proof, mark)
+    }
+
+    fn bind_witness(
+        *self, n: HirNode, name: SymId, t: TypeRef, input: CodeWitness, mark: luna_body_ir.BodyMark,
+    ) -> !ElabErr ExprId {
+        var proof = input;
         let is_pattern = fc.pool.tag_of(t.core) == RawTermTag.code_pattern;
         let valid = if is_pattern {
             proof.is_pattern and proof.ty == t.core

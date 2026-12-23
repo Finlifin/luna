@@ -569,6 +569,8 @@ impl:code Vm {
                 let child = value.as_code().ok_or(ComptimeErr.InvalidQuote)!;
                 return error ComptimeErr.InvalidQuote while child == 0u32
                     or child >= v.arena_index().unwrap();
+                let sealed = self.arena.rows.get(child.as(usize) - 1usize).ok_or(ComptimeErr.InvalidQuote)!;
+                return error ComptimeErr.InvalidQuote while not pool.code_expr_assignable(sealed.ty, actual);
                 child
             } else {
                 self.arena.freeze_to_term(pool, value, actual)!.raw_u32()
@@ -580,6 +582,13 @@ impl:code Vm {
     }
 }
 
+-- Code witnesses own their captured interface. They must leave the VM
+-- before teardown and cannot pass through ordinary term freezing.
+pub enum GeneratorValue {
+    fragment(CodeWitness),
+    data(TermId),
+}
+
 pub fn eval_code(
     pool: *SemanticPool,
     body: *BodyIr,
@@ -588,6 +597,20 @@ pub fn eval_code(
     .root: ?ExprId = null,
     .implicit_site: ?Tuple<SymId, u32> = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr CodeWitness {
+    let result = eval_generator(pool, body, args, budget, .root = root, .implicit_site = implicit_site)#!;
+    let .fragment(code) = result else { return error ComptimeErr.InvalidQuote; }
+    code
+}
+
+pub fn eval_generator(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    args: Slice<TermId>,
+    budget: *VmBudget,
+    .allow_data: bool = false,
+    .root: ?ExprId = null,
+    .implicit_site: ?Tuple<SymId, u32> = null,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr GeneratorValue {
     var vm = Vm.new(pool, budget.*);
 
     -- Nested comptime calls share the generator's site. A different
@@ -605,7 +628,13 @@ pub fn eval_code(
         tier0.run(vm.ref, body, bc.ref, argv.as_slice())#
     }
     budget.max_steps.* -= vm.spent;
-    vm.witness(value!)
+    let actual = value!;
+    if allow_data and actual.as_code().is_none() {
+        let entry? = (if root.is_some() { root } else { body.root.* }) else { return error ComptimeErr.InvalidBody; }
+        let ty = body.ty_of(entry).ok_or(ComptimeErr.InvalidBody)!;
+        return GeneratorValue.data(vm.finish(actual, ty.core, null)!);
+    }
+    GeneratorValue.fragment(vm.witness(actual)!)
 }
 
 test syntax_witness_validates_ports_without_evaluating_the_quoted_body {
