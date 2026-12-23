@@ -35,6 +35,47 @@ fn run_check(
 }
 
 #[test]
+fn iterator_foreach_checks_callback_ownership() {
+    let sysroot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let dir = TempDir::new("iterator_callback_ownership");
+    run_check(
+        &dir,
+        &sysroot,
+        "repeatable_iterator_callback",
+        r#"
+pub fn main() -> i32 {
+    let items = 0u32..3u32;
+    var sum = 0u32;
+    let sink = sum.ref;
+    items.as(Iterator).foreach(|n: u32| { sink.* += n; });
+    sum.as(i32)
+}
+"#,
+        0,
+        &[],
+    );
+    run_check(
+        &dir,
+        &sysroot,
+        "consumed_iterator_callback",
+        r#"
+struct Owner { tag: u32 }
+impl Drop for Owner { fn drop(*self) {} }
+
+fn consume(value: Owner) {}
+
+pub fn main() {
+    let items = 0u32..3u32;
+    let token = Owner { tag: 12u32 }
+    items.as(Iterator).foreach(|n: u32| { consume(token); });
+}
+"#,
+        1,
+        &["E7401", "affine capture"],
+    );
+}
+
+#[test]
 fn ho_dosl_sysroot_dag_and_verification_prelude_e2e() {
     let sysroot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
     let dir = TempDir::new("ho_dosl_core1");

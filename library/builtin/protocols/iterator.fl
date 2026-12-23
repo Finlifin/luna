@@ -88,7 +88,9 @@ pub trait Iterator {
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit;
 
-    inline fn foreach(self, f: %c fn(Item)) where c: IterationType.vars.Closure {
+    inline fn foreach(self, f: %c fn(Item))
+    where c: IterationType.vars.Closure, requires repeatable(f)
+    {
         self.iterate()# {
             emit_item(value) => f(value),
         }
@@ -285,7 +287,9 @@ pub trait Iterator {
         null
     }
 
-    inline fn find_map(self, f: %c fn(Item) -> ?U) -> ?U where U, c: IterationType.vars.Closure {
+    inline fn find_map(self, f: %c fn(Item) -> ?U) -> ?U
+    where U, c: IterationType.vars.Closure, requires repeatable(f)
+    {
         self.iterate()# {
             emit_item(
                 value,
@@ -422,7 +426,9 @@ pub trait Iterator {
         accumulator
     }
 
-    inline fn try_reduce(self, f: %c fn(Item, Item) -> !E Item) -> !E ?Item where E, c: IterationType.vars.Closure {
+    inline fn try_reduce(self, f: %c fn(Item, Item) -> !E Item) -> !E ?Item
+    where E, c: IterationType.vars.Closure, requires repeatable(f)
+    {
         var accumulator: ?Item = null;
         self.iterate()# {
             emit_item(value) => {
@@ -441,7 +447,9 @@ pub trait Iterator {
         accumulator
     }
 
-    inline fn try_foreach(self, f: %c fn(Item) -> !E IterationUnit) -> !E IterationUnit where E, c: IterationType.vars.Closure {
+    inline fn try_foreach(self, f: %c fn(Item) -> !E IterationUnit) -> !E IterationUnit
+    where E, c: IterationType.vars.Closure, requires repeatable(f)
+    {
         self.iterate()# {
             emit_item(
                 value,
@@ -478,7 +486,9 @@ pub trait Iterator {
         result
     }
 
-    inline fn reduce(self, f: %c fn(Item, Item) -> Item) -> ?Item where c: IterationType.vars.Closure {
+    inline fn reduce(self, f: %c fn(Item, Item) -> Item) -> ?Item
+    where c: IterationType.vars.Closure, requires repeatable(f)
+    {
         var accumulator: ?Item = null;
         self.iterate()# {
             emit_item(value) => {
