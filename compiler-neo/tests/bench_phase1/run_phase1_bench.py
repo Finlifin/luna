@@ -653,8 +653,7 @@ def build_cmd(
         str(target_path),
         "--sysroot",
         str(sysroot),
-        "--cache-dir",
-        str(cache_dir),
+        *([] if "--no-cache" in extra_flags else ["--cache-dir", str(cache_dir)]),
         "-j",
         str(jobs),
         "-o",
@@ -1305,6 +1304,17 @@ def mode_self_test() -> dict[str, Any]:
         DEFAULT_JOBS,
         [*cleaned, "--hydrate-mode=streaming", "--hydrate-mem-budget=512MiB"],
     )
+    assert sample_cmd[sample_cmd.index("--cache-dir") + 1] == "/tmp/cache"
+    uncached = build_cmd(
+        Path("stage1/luna"),
+        WORKLOADS_DIR / "utf8_validate.fl",
+        Path("/tmp/out"),
+        Path("/tmp/cache"),
+        REPO_ROOT / "library",
+        DEFAULT_JOBS,
+        [*cleaned, "--no-cache"],
+    )
+    assert "--no-cache" in uncached and "--cache-dir" not in uncached
     assert sample_cmd[:2] == ["stage1/luna", "build"]
     assert "-j" in sample_cmd and sample_cmd[sample_cmd.index("-j") + 1] == "1"
     assert "--hydrate-mode=streaming" in sample_cmd and "--hydrate-mem-budget=512MiB" in sample_cmd

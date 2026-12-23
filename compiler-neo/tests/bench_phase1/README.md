@@ -36,6 +36,13 @@ so `TPDE == max-opt == backend_llvm` equivalence is verified automatically on ev
 
 ## Usage Examples
 
+Builds use separate cache directories by default. For an uncached comparison,
+include `--no-cache` in each relevant flag set, for example
+`--native-maxopt-flags="--no-cache --backend=max-opt --opt-level 3 --target-cpu native"`
+and `--llvm-opt-flags="--no-cache --opt-level 3 --target-cpu native"`.
+The runner omits its generated `--cache-dir` for that build. Keep the cache
+enabled for hot incremental measurements.
+
 ```bash
 # 0. Offline harness self-test (no luna/cargo builds)
 python3 -B compiler-neo/tests/bench_phase1/run_phase1_bench.py --self-test
