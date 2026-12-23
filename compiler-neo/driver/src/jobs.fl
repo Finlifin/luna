@@ -218,7 +218,7 @@ fn run_units(
     return error DriverErr.CompilationFailed while not dispatch(pool, group, batch.len());
 }
 
-fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>) -> !DriverErr void {
+fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>, .dirty: ?Slice<bool> = null) -> !DriverErr void {
     let failed = Failures.new();
 
     -- Package inputs arrive in dependency order. A signature can execute
@@ -233,6 +233,9 @@ fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>) -> !D
         }
         var batch = Vec<Pending>.new();
         for i in start..end {
+            if dirty is mask? do {
+                continue while not mask[i].*;
+            }
             let source = inputs[i].*;
             for j in 0usize..source.range.len_usize() {
                 let owner = source.hir.owners_slice()[j].*;
@@ -361,13 +364,16 @@ fn verify_synthesized(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
     }
 }
 
-fn check_layouts(inputs: Slice<UnitInput>) -> !DriverErr void where quote fc: *Fcu {
+fn check_layouts(inputs: Slice<UnitInput>, dirty: ?Slice<bool>) -> !DriverErr void where quote fc: *Fcu {
     -- Validate by-value layout edges only once all referenced declarations
     -- have signatures. A bad cycle must not suppress independent files.
     do {
         var worker = PerThread<fc>.new(0u8);
         var invalid = false;
         for i in 0usize..inputs.len() {
+            if dirty is mask? do {
+                continue while not mask[i].*;
+            }
             let checked = luna_elab.validate_layouts(worker.ref, inputs[i].*)# {
                 emit_diag(d) => fc.report(d),
             }
@@ -423,9 +429,10 @@ fn analyze_inputs(
     -- diagnostics. No partially built index or body is published.
     let refreshing = if revision is edit? do { edit.incremental.* } else { false }
 
+    let dirty = if refreshing { revision.unwrap().changed.as_slice() } else { null }
     if refreshing {
         -- The revision barrier verified all impl and initializer inputs.
-        signatures(fc, inputs, pool)!;
+        signatures(fc, inputs, pool, .dirty = dirty)!;
     } else {
         let indexed = index_impls(fc, inputs);
 
@@ -442,11 +449,11 @@ fn analyze_inputs(
         checked!;
     }
 
-    check_layouts<fc>(inputs)!;
+    check_layouts<fc>(inputs, dirty)!;
 
     -- A dirty file may also contain unchanged generator bodies. Demand
     -- them before submitting their consumers, reusing clean FCU slots.
-    constants.initializers(fc, inputs, fuel)!;
+    constants.initializers(fc, inputs, fuel, .dirty = dirty)!;
 
     var pt = PerThread<fc>.new(0u8);
     var local = Vec<Pending>.new();

@@ -17,6 +17,7 @@ struct Revision {
     keys: Vec<Digest128> = Vec<Digest128>.new(),
     references: Vec<Vec<usize>> = Vec<Vec<usize>>.new(),
     reused_files: usize = 0usize,
+    traced_files: usize = 0usize,
     reused_bodies: usize = 0usize,
     reused_indices: usize = 0usize,
     incremental: bool = false,
@@ -55,6 +56,12 @@ impl Revision {
         for i in 0usize..inputs.len() {
             let source = inputs[i].*;
             var refs = Vec<usize>.new();
+            if self.incremental.* and not self.changed[i].* {
+                -- Clean modules keep the previous FCU dependency edges.
+                self.references.push(refs);
+                continue;
+            }
+            self.traced_files.* += 1usize;
             var seen = std.collections.HashSet<usize>.new();
 
             for j in 0usize..source.hir.node_count() {

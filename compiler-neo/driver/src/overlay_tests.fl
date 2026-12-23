@@ -214,6 +214,7 @@ test resident_file_revisions_preserve_independent_units_and_refresh_callers {
     std.panic.assert_eq(changed.exit_code, 0i32);
     let stats = engine.check_stats();
     std.panic.assert_eq(stats.reused_files, 1usize);
+    std.panic.assert_eq(stats.traced_files, 5usize);
     std.panic.assert_eq(stats.reused_bodies, 1usize);
     let after = engine.execute_semantic(.inspect_cmd(.verify_insp), inspect).unwrap();
     std.panic.assert_eq(after.payload.as_str(), before.payload.as_str());

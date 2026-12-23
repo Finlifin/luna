@@ -18,6 +18,7 @@ pub struct CheckStats {
     pub mounts: usize = 0usize,
     pub index_hits: usize = 0usize,
     pub reused_files: usize = 0usize,
+    pub traced_files: usize = 0usize,
     pub reused_bodies: usize = 0usize,
     pub reused_indices: usize = 0usize,
 }
@@ -156,22 +157,23 @@ fn register(
     inputs: Slice<Observation>,
     code: i32,
     key: Digest256,
-    references: Vec<Vec<usize>>,
+    revision: *Revision,
 ) -> !DriverErr void {
     var outputs = Vec<Observation>.new();
     outputs.push(inputs[0usize].*);
     for i in 0usize..inputs.len() - 1usize {
         let own = inputs[i + 1usize].*;
         let unit = module(i);
+        outputs.push(Observation { dependee: Dependee.of(unit), digest: own.digest });
+        continue while revision.incremental.* and not revision.changed[i].*;
         var reads = Vec<Observation>.new();
         reads.push(own);
-        if references.get_ref(i) is refs? do {
+        if revision.references.get_ref(i) is refs? do {
             for j in 0usize..refs.len() {
                 reads.push(inputs[refs.get(j).unwrap() + 1usize].*);
             }
         }
         publish(world, unit, reads.as_slice(), 0i32, own.digest)!;
-        outputs.push(Observation { dependee: Dependee.of(unit), digest: own.digest });
     }
     publish(world, root, outputs.as_slice(), code, Digest128.from_blake3_256(key.bytes))
 }
@@ -332,7 +334,8 @@ impl Session {
         return while map.len() != project.original_files.* and not diags.is_empty();
         let root = AnalUnit.of(.package_attrs, project.primary.*.index().as(u32), .sub = 1u16);
         let inputs = dependencies(project.configuration.*, map);
-        register(fc.ref, root, inputs.as_slice(), code, project.key.*, revision.references)!;
+        register(fc.ref, root, inputs.as_slice(), code, project.key.*, revision.ref)!;
+        self.stats.traced_files.* += revision.traced_files;
         self.stats.reused_files.* += revision.reused_files;
         self.stats.reused_bodies.* += revision.reused_bodies;
         self.stats.reused_indices.* += revision.reused_indices;

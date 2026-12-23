@@ -57,7 +57,7 @@ fn cycle(fc: *Fcu, stack: *Vec<Work>, id: DeclId, at: DiagSpan) {
     fc.report(diag);
 }
 
-fn initializers(fc: *Fcu, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr void {
+fn initializers(fc: *Fcu, inputs: Slice<UnitInput>, fuel: u64, .dirty: ?Slice<bool> = null) -> !DriverErr void {
     let base = fc.decls.first_local().as(usize);
     var pt = PerThread<fc>.new(0u8);
     var state = Vec<InitState>.new();
@@ -67,6 +67,18 @@ fn initializers(fc: *Fcu, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr voi
 
     for i in 0usize..inputs.len() {
         let input = inputs[i].*;
+
+        -- Keep the dense owner mapping for dependencies newly referenced by
+        -- edited files. Clean files do not contribute new generator roots.
+        if dirty is mask? do {
+            if not mask[i].* {
+                for _ in 0usize..input.range.len_usize() {
+                    state.push(.unseen);
+                    files.push(i);
+                }
+                continue;
+            }
+        }
 
         -- A generator is a compile-time dependency even when its caller
         -- will only run at runtime. Its body must precede the splice.
