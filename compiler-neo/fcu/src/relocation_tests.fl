@@ -23,6 +23,34 @@ fn save_vector(path: str, module: u32) -> !FlimgErr Digest256 {
     source.export_flimg(PackageId.new(0u16).unwrap(), path)
 }
 
+test upstream_ranges_skip_empty_images_and_stop_at_local_declarations {
+    let a = std.fmt.format("/tmp/luna-range-a-{}.flimg", std.process.id());
+    let b = std.fmt.format("/tmp/luna-range-b-{}.flimg", std.process.id());
+    let c = std.fmt.format("/tmp/luna-range-c-{}.flimg", std.process.id());
+    let first = save(a.as_str(), "first").unwrap();
+    var empty = Fcu.new(TargetSpec.host_x86_64_linux());
+    let middle = empty.export_flimg(PackageId.new(1u16).unwrap(), b.as_str()).unwrap();
+    let last = save_vector(c.as_str(), 2u32).unwrap();
+
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let zero = DeclId.new(0u32).unwrap();
+    std.panic.assert(fc.upstream(zero).is_none());
+    fc.mount_upstream_flimg(a.as_str(), first).unwrap();
+    fc.mount_upstream_flimg(b.as_str(), middle).unwrap();
+    let one = DeclId.new(1u32).unwrap();
+    std.panic.assert(fc.upstream(one).is_none());
+    fc.mount_upstream_flimg(c.as_str(), last).unwrap();
+    std.panic.assert_eq(fc.upstream(zero).unwrap().lane.*, 128u8);
+    std.panic.assert_eq(fc.upstream(one).unwrap().lane.*, 130u8);
+    std.panic.assert_eq(fc.upstream(DeclId.new(2u32).unwrap()).unwrap().lane.*, 130u8);
+    let local = fc.ref.decls.add();
+    std.panic.assert_eq(local.raw_u32(), 3u32);
+    std.panic.assert(fc.upstream(local).is_none());
+    std.fs.remove_file(a.as_str()).unwrap();
+    std.fs.remove_file(b.as_str()).unwrap();
+    std.fs.remove_file(c.as_str()).unwrap();
+}
+
 test vector_binding_relocates_once_and_refuses_duplicate_registration {
     let a = std.fmt.format("/tmp/luna-storage-a-{}.flimg", std.process.id());
     let b = std.fmt.format("/tmp/luna-storage-b-{}.flimg", std.process.id());
@@ -44,6 +72,8 @@ test vector_binding_relocates_once_and_refuses_duplicate_registration {
     std.panic.assert(fc.simd_storage() == storage);
     std.panic.assert_eq(fc.ref.decls.first_local(), 3u32);
     let decoy = fc.ref.decls.add();
+    std.panic.assert(fc.upstream(decoy).is_none());
+    std.panic.assert_eq(fc.upstream(storage).unwrap().lane.*, 129u8);
     std.panic.assert(not fc.ref.decls.set_fields(decoy, Slice<TermId>.empty(), .kind = .vector));
 
     std.fs.remove_file(a.as_str()).unwrap();

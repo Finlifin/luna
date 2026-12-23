@@ -28,6 +28,8 @@ pub struct MappedFlimg {
     mapping: MappedBytes,
     pub lane: u8 = 255u8,
     pub decl_base: u32 = 0u32,
+    -- Exclusive end of the relocated declaration range, set at mount.
+    decl_end: u32 = 0u32,
     directory: Vec<FlimgSectionDesc>,
     chunks: usize,
     vector_binding: u32,

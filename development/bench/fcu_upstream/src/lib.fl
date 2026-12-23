@@ -1,0 +1,59 @@
+use luna_base.{DeclId, TargetSpec, PackageId}
+use luna_fcu.Fcu;
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use std.sync.Send;
+use std.prelude.*;
+
+struct ReadRange {
+    fc: *Fcu,
+    start: u32,
+}
+
+-- The image directory and declarations are frozen before dispatch, and
+-- the owner outlives every reader until ThreadPool.run joins the group.
+unsafe impl Send for ReadRange {}
+
+impl Task for ReadRange {
+    fn run(self, worker: usize) -> Control {
+        var hits = 0usize;
+        for i in 0u32..65536u32 {
+            let id = DeclId.new((self.start + i) % 32u32).unwrap();
+            if self.fc.upstream(id).is_some() {
+                hits += 1usize;
+            }
+        }
+        std.panic.assert_eq(hits, 32768usize);
+        Control.proceed
+    }
+}
+
+-- Keep total work fixed and mix mapped and local IDs evenly. The runner
+-- times the complete test, including setup and joining the worker pool.
+fn probe(workers: usize) {
+    let path = std.fmt.format("/tmp/luna-lookup-{}-{}.flimg", std.process.id(), workers);
+    var source = Fcu.new(TargetSpec.host_x86_64_linux());
+    for i in 0u32..16u32 {
+        let _ = source.ref.decls.add();
+    }
+    let key = source.export_flimg(PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(path.as_str(), key).unwrap();
+    for i in 0u32..16u32 {
+        let _ = fc.ref.decls.add();
+    }
+    var threads = ThreadPool<ReadRange>.new(workers)! {
+        _ => std.panic.panic("worker startup"),
+    }
+    var group = TaskGroup<ReadRange>.new();
+    for i in 0u32..64u32 {
+        group.push(ReadRange { fc: fc.ref, start: i });
+    }
+    std.panic.assert_eq(threads.run(group).unwrap().completed(), 64usize);
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test lookup_one { probe(1usize); }
+
+test lookup_four { probe(4usize); }
+
+test lookup_sixteen { probe(16usize); }

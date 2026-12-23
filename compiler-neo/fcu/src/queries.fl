@@ -126,13 +126,23 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     }
 
     pub fn upstream(*self, id: DeclId) -> &self ?*MappedFlimg {
-        return null while id.raw_u32() >= self.decls.first_local();
-        for i in 0usize..self.mounted_images.len() {
-            let img = self.mounted_images.get_ref(i).unwrap();
-            let offset = id.raw_u32().as(u64);
-            return img while offset < img.decl_base.*.as(u64) + img.section(.decl_table).entry_count;
+        -- Mounting publishes contiguous, immutable ranges before local
+        -- declarations. Classifying a local must not lock the mutable table.
+        let raw = id.raw_u32();
+        var hi = self.mounted_images.len();
+        return null while hi == 0usize or raw >= self.mounted_images[hi - 1usize].decl_end.*;
+
+        -- First exclusive end above raw also skips empty images.
+        var lo = 0usize;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            if raw < self.mounted_images[mid].decl_end.* {
+                hi = mid;
+            } else {
+                lo = mid + 1usize;
+            }
         }
-        null
+        self.mounted_images.get_ref(lo)
     }
 
     pub fn contract_words(*self, id: DeclId) -> !FlimgErr ?Vec<u32> {
