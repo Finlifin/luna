@@ -180,7 +180,7 @@ impl RasterCanvas {
     }
 
     pub spec fn paint_buffers(*self) -> MemoryView {
-        union_view(self.tiles.buffer(), self.clip_stack.buffer(), self.image_bytes.buffer())
+        union_view(self.tiles.storage_view(), self.clip_stack.storage_view(), self.image_bytes.storage_view())
     }
 
     pub fn push_clip(*self, clip: Rect)
@@ -194,7 +194,7 @@ impl RasterCanvas {
 
     pub fn pop_clip(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.clip_stack.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.clip_stack.sub_view(self.clip_stack.length() - 1usize, self.clip_stack.length())) and kill(.heap) and system(),
     {
         let _ = self.clip_stack.pop();
     }
@@ -331,7 +331,7 @@ impl RasterCanvas {
 
     pub fn fill_rounded_rect(*self, rect: Rect, radii: CornerRadii, fill: FillStyle, border_width: f32, border_color: LinearColor, use_squircle: bool)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self.tiles.buffer()) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self.tiles.storage_view()) and system(),
     {
         let expanded = Rect.new(rect.x - 1.0f32, rect.y - 1.0f32, rect.width + 2.0f32, rect.height + 2.0f32);
         let (x0, y0, x1, y1)? = self.pixel_bounds(expanded) else { return; }
@@ -657,7 +657,7 @@ impl RasterCanvas {
 
     pub fn blit_luma(*self, atlas: *GlyphAtlas, rect: Rect, radius: f32, paint: monochrome.LumaPaint)
     where
-        outcomes modify(self, atlas) and read(.heap) and write(.heap) and kill(self.image_bytes.buffer()) and kill(.heap) and system(),
+        outcomes modify(self, atlas) and read(.heap) and write(.heap) and kill(self.image_bytes.storage_view()) and kill(.heap) and system(),
     {
         return while not paint.valid(atlas.identity(), atlas.pinned_mask_rows().as(u64) * atlas.r8_width().as(u64))
             or rect.width <= 0.0f32
