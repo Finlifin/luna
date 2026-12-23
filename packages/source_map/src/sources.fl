@@ -32,6 +32,8 @@ pub struct FileId {
 derive Clone, Copy, Eq, Debug for FileId;
 
 impl FileId {
+    pub pure fn index(self) -> usize = self.raw.as(usize);
+
     -- A representable ID need not be present in a particular source map.
     pub pure fn from_raw(raw: u32) -> ?Self {
         return null while raw == u32.MAX;
@@ -325,6 +327,7 @@ where
 {
     policy: LineBreaks,
     next_global: u64,
+    first: usize,
     names: HashMap<u64, FileId, .A = A, .allocator = allocator>,
     files: Vec<Snapshot<A, allocator>, .A = A, .allocator = allocator>,
 }
@@ -346,10 +349,13 @@ where
 
     pub spec fn buffer(*self) -> MemoryView = self.snapshot_storage(self.files.length());
 
-    pub fn new(.line_breaks: LineBreaks = .diagnostic) -> Self {
+    -- Restoring a fragment can preserve original file identities without
+    -- materializing earlier snapshots. len() counts only stored files.
+    pub fn new(.line_breaks: LineBreaks = .diagnostic, .first_file: ?FileId = null) -> Self {
         SourceMap<.A = A, .allocator = alloc> {
             policy: line_breaks,
             next_global: 0u64,
+            first: if first_file is f? do { f.index() } else { 0usize },
             names: HashMap<u64, FileId, .A = A, .allocator = alloc>.new(),
             files: Vec<Snapshot<A, alloc>, .A = A, .allocator = alloc>.new(),
         }
@@ -359,7 +365,7 @@ where
     pub fn is_empty(*self) -> bool = self.files.is_empty();
 
     fn publish(*self, name: str, text: String<.A = A, .allocator = alloc>) -> !AllocErr FileId {
-        let index = self.files.len();
+        let index = self.first.* + self.files.len();
         return error AllocErr.InvalidLayout while index >= u32.MAX.as(usize);
         let text_len = text.len().as(u64);
         return error AllocErr.InvalidLayout while text_len > MAX_SPAN_LEN;
@@ -416,10 +422,25 @@ where
     }
 
     -- Name hashes are only an index. Check the name itself before reusing a snapshot.
+    -- Follow the same collision chain as latest, keeping the earliest
+    -- nonempty original snapshot even when newer overlays share its name.
+    pub fn first_nonempty(*self, name: str, limit: usize) -> ?FileId {
+        var next = self.names.get(rapid_hash_str(name));
+        var found: ?FileId = null;
+        while next is id? do {
+            let file? = self.files.get_ref(id.index() -% self.first.*) else { return null; }
+            if id.index() - self.first.* < limit and file.name.equals_str(name) and not file.text.is_empty() {
+                found = id;
+            }
+            next = file.previous.*;
+        }
+        found
+    }
+
     pub fn latest(*self, name: str) -> ?FileId {
         var next = self.names.get(rapid_hash_str(name));
         while next is id? do {
-            let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+            let file? = self.files.get_ref(id.index() -% self.first.*) else { return null; }
             return id while file.name.equals_str(name);
             next = file.previous.*;
         }
@@ -487,12 +508,12 @@ where
     }
 
     pub fn name(*self, id: FileId) -> &self.buffer() ?str {
-        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        let file? = self.files.get_ref(id.index() -% self.first.*) else { return null; }
         file.name.as_str()
     }
 
     pub fn text(*self, id: FileId) -> &self.buffer() ?str {
-        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        let file? = self.files.get_ref(id.index() -% self.first.*) else { return null; }
         file.text.as_str()
     }
 
@@ -504,7 +525,7 @@ where
     }
 
     pub fn global_range_for(*self, id: FileId, start: usize, end: usize) -> ?Tuple<u64, u64> {
-        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        let file? = self.files.get_ref(id.index() -% self.first.*) else { return null; }
         return null while start > end or end > file.text.len();
         let len = (end - start).as(u64);
         let gstart = file.global_start.* + start.as(u64);
@@ -531,7 +552,7 @@ where
         let local_start = gstart - base;
         let local_end = local_start + glen;
         return null while local_end > file.text.len().as(u64);
-        (FileId { raw: low.as(u32) }, local_start.as(usize), local_end.as(usize))
+        (FileId { raw: (self.first.* + low).as(u32) }, local_start.as(usize), local_end.as(usize))
     }
 
     pub fn resolve_str(*self, gstart: u64, glen: u64) -> &self.buffer() ?str {
@@ -575,29 +596,29 @@ where
     }
 
     pub fn display_offset(*self, id: FileId) -> ?usize {
-        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        let file? = self.files.get_ref(id.index() -% self.first.*) else { return null; }
         file.display.*
     }
 
     pub fn set_display_offset(*self, id: FileId, offset: usize) -> bool {
-        let file? = self.files.get_ref(id.raw.as(usize)) else { return false; }
+        let file? = self.files.get_ref(id.index() -% self.first.*) else { return false; }
         return false while offset > usize.MAX - file.lines.len();
         file.display.* = offset;
         true
     }
 
     pub fn line_count(*self, id: FileId) -> ?usize {
-        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        let file? = self.files.get_ref(id.index() -% self.first.*) else { return null; }
         file.lines.len()
     }
 
     pub fn char_count(*self, id: FileId) -> ?usize {
-        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        let file? = self.files.get_ref(id.index() -% self.first.*) else { return null; }
         file.chars.*
     }
 
     pub fn line(*self, id: FileId, index: usize) -> ?Line {
-        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        let file? = self.files.get_ref(id.index() -% self.first.*) else { return null; }
         file.lines.get(index)
     }
 
@@ -607,12 +628,12 @@ where
     }
 
     pub fn line_index(*self, id: FileId, scalar: usize) -> ?usize {
-        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        let file? = self.files.get_ref(id.index() -% self.first.*) else { return null; }
         file.locate(scalar)
     }
 
     pub fn byte_line_index(*self, id: FileId, byte: usize) -> ?usize {
-        let file? = self.files.get_ref(id.raw.as(usize)) else { return null; }
+        let file? = self.files.get_ref(id.index() -% self.first.*) else { return null; }
         file.locate(byte, .bytes = true)
     }
 

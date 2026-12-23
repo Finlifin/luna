@@ -239,16 +239,19 @@ fn insert_sorted_hir(
     hir: luna_hir.FileHir,
     range: ExtraSlice,
 ) {
-    var pos = ranges.len();
-    for i in 0usize..ranges.len() {
-        let existing = ranges[i].*;
-        if existing.start == range.start and existing.len == range.len {
-            return;
+    var pos = 0usize;
+    var end = ranges.len();
+    while pos < end {
+        let mid = pos + (end - pos) / 2usize;
+        if ranges[mid].start.* < range.start {
+            pos = mid + 1usize;
+        } else {
+            end = mid;
         }
-        if existing.start > range.start {
-            pos = i;
-            break;
-        }
+    }
+    while pos < ranges.len() and ranges[pos].start.* == range.start {
+        return while ranges[pos].len.* == range.len;
+        pos += 1usize;
     }
     let _ = files.insert(pos, hir);
     let _ = ranges.insert(pos, range);
@@ -265,15 +268,8 @@ fn read_upstream_text(
         } else {
             map.len()
         }
-        for i in 0usize..limit {
-            let fid = source_map.FileId.from_raw(i.as(u32)).unwrap();
-            if map.name(fid) == path {
-                if map.text(fid) is text? do {
-                    if not text.is_empty() {
-                        return String.from_str(text);
-                    }
-                }
-            }
+        if map.first_nonempty(path, limit) is fid? do {
+            return String.from_str(map.text(fid).unwrap());
         }
     }
     std.fs.read_to_string(path)! {
@@ -292,12 +288,7 @@ fn hydrate_single_file(
     original_files: usize,
 ) -> !DriverErr luna_hir.FileHir {
     let text = read_upstream_text(sources, path, original_files)!;
-    var scratch = source_map.SourceMap.new();
-    while true {
-        let probe = source_map.FileId.from_raw(scratch.len().as(u32)).unwrap();
-        break while probe == file;
-        let _ = scratch.add("", "");
-    }
+    var scratch = source_map.SourceMap.new(.first_file = file);
     let placed = scratch.add(path, text.as_str());
     var diags = Vec<luna_base.CompilerDiag>.new();
     var tokens = frontend.scan<scratch.ref, placed>(pool, diags.ref)! {
@@ -485,7 +476,24 @@ fn register_derived_links(hir: *luna_hir.FileHir, range: ExtraSlice, links: *Vec
     }
 }
 
+-- One index per immutable upstream image. A runtime walk must revisit
+-- declarations seen by the signature-only pass, but later runtime requests
+-- can use the transitive closure already scanned.
+struct HydrationIndex {
+    initialized: bool = false,
+    runtime: bool = false,
+    derivers_loaded: bool = false,
+    impl_bucket_idx: std.collections.HashMap<DeclId, usize> = std.collections.HashMap<DeclId, usize>.new(),
+    impl_buckets: Vec<Vec<DeclId>> = Vec<Vec<DeclId>>.new(),
+    blanket: Vec<DeclId> = Vec<DeclId>.new(),
+    seen_decls: std.collections.HashMap<DeclId, bool> = std.collections.HashMap<DeclId, bool>.new(),
+    seen_terms: std.collections.HashMap<TermId, bool> = std.collections.HashMap<TermId, bool>.new(),
+    source_rows: std.collections.HashMap<usize, usize> = std.collections.HashMap<usize, usize>.new(),
+    generated: Vec<Vec<usize>> = Vec<Vec<usize>>.new(),
+}
+
 fn hydrate_closure(
+    index: *HydrationIndex,
     fc: *Fcu,
     scope: *luna_resolve.ResolvedPackageSet,
     files: *Vec<luna_hir.FileHir>,
@@ -512,81 +520,88 @@ fn hydrate_closure(
         }
     }
 
-    var impl_bucket_idx = std.collections.HashMap<DeclId, usize>.new();
-    var impl_buckets = Vec<Vec<DeclId>>.new();
-    let lane = 128u8;
-    let total_impls = fc.impl_count(lane)! {
-        _ => 0usize,
-    }
-    for i in 0usize..total_impls {
-        let entry = fc.impl_entry(lane, i)! {
-            _ => continue,
+    if not index.initialized.* {
+        index.initialized.* = true;
+        index.runtime.* = include_runtime_bodies;
+        let lane = 128u8;
+        let total_impls = fc.impl_count(lane)! {
+            _ => 0usize,
         }
-        let impl_decl = entry.impl_decl;
-        continue while impl_decl.raw_u32() >= upstream_decl_end;
-
-        if subject_head_decl(fc.pool, entry.subject) is subj? do {
-            if subj.raw_u32() < upstream_decl_end {
-                if impl_bucket_idx.get(subj) is bidx? do {
-                    impl_buckets[bidx].push(impl_decl);
-                } else {
-                    let bidx = impl_buckets.len();
-                    var fresh = Vec<DeclId>.new();
-                    fresh.push(impl_decl);
-                    impl_buckets.push(fresh);
-                    let _ = impl_bucket_idx.insert(subj, bidx);
-                }
-            }
-        } else if is_blanket_or_structural_subject(fc.pool, entry.subject) {
-            if not entry.inherent {
-                queue.push(impl_decl);
-            }
-        }
-
-        if referenced_names is names_map? do {
-            let meta = fc.metadata(impl_decl)! {
+        for i in 0usize..total_impls {
+            let entry = fc.impl_entry(lane, i)! {
                 _ => continue,
             }
-            for j in 0usize..meta.associated.len_usize() {
-                let member = fc.associated(impl_decl, j)! {
-                    _ => continue,
+            let impl_decl = entry.impl_decl;
+            continue while impl_decl.raw_u32() >= upstream_decl_end;
+
+            if subject_head_decl(fc.pool, entry.subject) is subj? do {
+                if subj.raw_u32() < upstream_decl_end {
+                    if index.impl_bucket_idx.get(subj) is bidx? do {
+                        index.impl_buckets[bidx].push(impl_decl);
+                    } else {
+                        let bidx = index.impl_buckets.len();
+                        var fresh = Vec<DeclId>.new();
+                        fresh.push(impl_decl);
+                        index.impl_buckets.push(fresh);
+                        let _ = index.impl_bucket_idx.insert(subj, bidx);
+                    }
                 }
-                let mmeta = fc.metadata(member)! {
-                    _ => continue,
-                }
-                if names_map.contains_key(mmeta.name) {
+            } else if is_blanket_or_structural_subject(fc.pool, entry.subject) {
+                if not entry.inherent {
+                    index.blanket.push(impl_decl);
                     queue.push(impl_decl);
-                    break;
+                }
+            }
+
+            if referenced_names is names_map? do {
+                let meta = fc.metadata(impl_decl)! {
+                    _ => continue,
+                }
+                for j in 0usize..meta.associated.len_usize() {
+                    let member = fc.associated(impl_decl, j)! {
+                        _ => continue,
+                    }
+                    let mmeta = fc.metadata(member)! {
+                        _ => continue,
+                    }
+                    if names_map.contains_key(mmeta.name) {
+                        queue.push(impl_decl);
+                        break;
+                    }
                 }
             }
         }
-    }
 
-    var seen_decls = std.collections.HashMap<DeclId, bool>.new();
-    var seen_terms = std.collections.HashMap<TermId, bool>.new();
-    var derivers_loaded = false;
+    } else if include_runtime_bodies and not index.runtime.* {
+        index.runtime.* = true;
+        index.seen_decls.clear();
+        index.seen_terms.clear();
+        for i in 0usize..index.blanket.len() {
+            queue.push(index.blanket.get(i).unwrap());
+        }
+    }
     var added = false;
 
     while queue.pop() is d? do {
         continue while d.raw_u32() >= upstream_decl_end;
-        continue while seen_decls.contains_key(d);
-        let _ = seen_decls.insert(d, true);
+        continue while index.seen_decls.contains_key(d);
+        let _ = index.seen_decls.insert(d, true);
 
         -- Enqueue types referenced by this decl's signature and fields, plus impls for nominal subjects.
         let sig: ?TypeId = fc.signature(d)! {
             _ => null,
         }
         if sig is ty? do {
-            collect_term_decls(fc.pool, ty.term(), upstream_decl_end, queue.ref, seen_terms.ref);
+            collect_term_decls(fc.pool, ty.term(), upstream_decl_end, queue.ref, index.seen_terms);
         }
         let fcount = fc.field_count(d);
         for fi in 0usize..fcount {
             if fc.field_type(d, fi) is fty? do {
-                collect_term_decls(fc.pool, fty, upstream_decl_end, queue.ref, seen_terms.ref);
+                collect_term_decls(fc.pool, fty, upstream_decl_end, queue.ref, index.seen_terms);
             }
         }
-        if impl_bucket_idx.get(d) is bidx? do {
-            let bucket = impl_buckets[bidx];
+        if index.impl_bucket_idx.get(d) is bidx? do {
+            let bucket = index.impl_buckets[bidx];
             for bi in 0usize..bucket.len() {
                 queue.push(bucket.get(bi).unwrap());
             }
@@ -657,8 +672,8 @@ fn hydrate_closure(
             let target_file = upstream_derived[didx].source_file.*;
 
             -- Hydrate all deriver files once so `derivations.expand` sees every strategy.
-            if not derivers_loaded {
-                derivers_loaded = true;
+            if not index.derivers_loaded.* {
+                index.derivers_loaded.* = true;
                 for ui in 0usize..upstream_files.len() {
                     continue while not upstream_files[ui].is_deriver.* or upstream_files[ui].hydrated.*;
                     let u_file = upstream_files[ui].file.*;
@@ -693,70 +708,59 @@ fn hydrate_closure(
             }
 
             -- Ensure the source file containing the `derive` directive is hydrated.
-            for ui in 0usize..upstream_files.len() {
-                continue while upstream_files[ui].file.* != target_file;
-                if not upstream_files[ui].hydrated.* {
-                    let u_file = upstream_files[ui].file.*;
-                    let u_pkg = upstream_files[ui].pkg.*;
-                    let u_mod = upstream_files[ui].module.*;
-                    let u_range = upstream_files[ui].range.*;
-                    let u_path = String.from_str(upstream_files[ui].path.as_str());
-                    let u_hir =
-                        hydrate_single_file(
-                            scope,
-                            fc.strings,
-                            u_file,
-                            u_pkg,
-                            u_mod,
-                            u_path.as_str(),
-                            sources,
-                            original_files,
-                        )!;
+            let ui? = index.source_rows.get(target_file.index()) else { continue; }
+            if not upstream_files[ui].hydrated.* {
+                let u_file = upstream_files[ui].file.*;
+                let u_pkg = upstream_files[ui].pkg.*;
+                let u_mod = upstream_files[ui].module.*;
+                let u_range = upstream_files[ui].range.*;
+                let u_path = String.from_str(upstream_files[ui].path.as_str());
+                let u_hir =
+                    hydrate_single_file(
+                        scope,
+                        fc.strings,
+                        u_file,
+                        u_pkg,
+                        u_mod,
+                        u_path.as_str(),
+                        sources,
+                        original_files,
+                    )!;
+                scan_hir_refs(
+                    u_hir.ref,
+                    links.as_slice(),
+                    upstream_decl_end,
+                    include_runtime_bodies,
+                    queue.ref,
+                    null,
+                );
+                insert_sorted_hir(files, ranges, u_hir, u_range);
+                upstream_files[ui].hydrated.* = true;
+                upstream_files[ui].body_scanned.* = include_runtime_bodies;
+                added = true;
+            }
+            var problems = Vec<luna_base.CompilerDiag>.new();
+            var expanded = derivations.expand(fc, files.as_slice(), problems.ref, .only_file = target_file)!;
+            expanded.reverse();
+            var ord = 0usize;
+            while expanded.pop() is candidate? do {
+                let di? = index.generated[ui].get(ord) else { break; }
+                ord += 1usize;
+                if not upstream_derived[di].hydrated.* {
+                    let derived_range = upstream_derived[di].range.*;
+                    register_derived_links(candidate.ref, derived_range, links);
                     scan_hir_refs(
-                        u_hir.ref,
+                        candidate.ref,
                         links.as_slice(),
                         upstream_decl_end,
                         include_runtime_bodies,
                         queue.ref,
                         null,
                     );
-                    insert_sorted_hir(files, ranges, u_hir, u_range);
-                    upstream_files[ui].hydrated.* = true;
-                    upstream_files[ui].body_scanned.* = include_runtime_bodies;
+                    insert_sorted_hir(files, ranges, candidate, derived_range);
+                    upstream_derived[di].hydrated.* = true;
+                    upstream_derived[di].body_scanned.* = include_runtime_bodies;
                     added = true;
-                }
-                break;
-            }
-
-            var problems = Vec<luna_base.CompilerDiag>.new();
-            var expanded = derivations.expand(fc, files.as_slice(), problems.ref)!;
-            let total_expanded = expanded.len();
-            var matched_ord = 0usize;
-            for _ in 0usize..total_expanded {
-                let candidate = expanded.remove(0usize).unwrap();
-                continue while candidate.file != target_file;
-                let ord = matched_ord;
-                matched_ord += 1usize;
-                for di in 0usize..upstream_derived.len() {
-                    continue while upstream_derived[di].source_file.* != target_file
-                        or upstream_derived[di].ordinal.* != ord;
-                    if not upstream_derived[di].hydrated.* {
-                        let derived_range = upstream_derived[di].range.*;
-                        register_derived_links(candidate.ref, derived_range, links);
-                        scan_hir_refs(
-                            candidate.ref,
-                            links.as_slice(),
-                            upstream_decl_end,
-                            include_runtime_bodies,
-                            queue.ref,
-                            null,
-                        );
-                        insert_sorted_hir(files, ranges, candidate, derived_range);
-                        upstream_derived[di].hydrated.* = true;
-                        upstream_derived[di].body_scanned.* = include_runtime_bodies;
-                        added = true;
-                    }
-                    break;
                 }
             }
         }
@@ -766,6 +770,7 @@ fn hydrate_closure(
 }
 
 struct Sources {
+    hydration: HydrationIndex = HydrationIndex {},
     files: Vec<luna_hir.FileHir>,
     ranges: Vec<ExtraSlice>,
     links: Vec<?DeclId>,
@@ -801,6 +806,7 @@ impl Sources {
         .upstream_scope: ?luna_resolve.ResolvedPackageSet = null,
         .upstream_files: Vec<UpstreamFileEntry> = Vec<UpstreamFileEntry>.new(),
         .upstream_derived: Vec<UpstreamDerivedEntry> = Vec<UpstreamDerivedEntry>.new(),
+        .hydration: HydrationIndex = HydrationIndex {},
         .upstream_decl_end: u32 = 0u32,
     ) -> Self {
         Self {
@@ -816,6 +822,7 @@ impl Sources {
             builtin_root: builtin_root,
             sysroot_count: count,
             fuel: fuel,
+            hydration: hydration,
             upstream_scope: upstream_scope,
             upstream_files: upstream_files,
             upstream_derived: upstream_derived,
@@ -891,6 +898,7 @@ impl Sources {
         -- declarations so `sigs.lookup` never sees duplicate upstream entries.
         let _ =
             hydrate_closure(
+                self.hydration,
                 fc,
                 scope,
                 self.files,

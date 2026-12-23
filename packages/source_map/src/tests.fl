@@ -249,3 +249,18 @@ test source_views_survive_directory_growth {
     std.panic.assert(text.len() == 8usize and path.len() == 4usize and line.len() == 2usize);
     assumes text == "alpha\nβ" and path == "path" and line == "β";
 }
+
+test source_sparse_snapshot_and_overlay_selection {
+    let first = FileId.from_raw(1000000u32).unwrap();
+    var map = SourceMap.new(.first_file = first);
+    std.panic.assert(map.add("file", "") == first);
+    let old = map.add("file", "old");
+    let new_file = map.add("file", "new");
+    std.panic.assert(map.len() == 3usize and map.latest("file") == new_file);
+    std.panic.assert(map.first_nonempty("file", 1usize) == null);
+    std.panic.assert(map.first_nonempty("file", 3usize) == old);
+    std.panic.assert(map.text(FileId.from_raw(0u32).unwrap()) == null);
+    std.panic.assert(map.text(old).unwrap_or("") == "old");
+    let (resolved, start, end) = map.resolve_coords(1u64, 3u64).unwrap();
+    std.panic.assert(resolved == old and start == 0usize and end == 3usize);
+}

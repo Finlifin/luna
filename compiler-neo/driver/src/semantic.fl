@@ -508,7 +508,7 @@ where
 
     var upstream_files = Vec<pipeline_session.UpstreamFileEntry>.new();
     var upstream_derived = Vec<pipeline_session.UpstreamDerivedEntry>.new();
-    var derived_ordinals = std.collections.HashMap<u32, usize>.new();
+    var hydration = pipeline_session.HydrationIndex {}
     var def_cursor = 0usize;
     for i in 0usize..bundle.meta.protocols.len() {
         let p = bundle.meta.protocols.get(i).unwrap();
@@ -518,6 +518,8 @@ where
             def_cursor += 1usize;
             let range? = ExtraSlice.new(p.decl.raw_u32(), p.aux) else { continue; }
             let path = String.from_str(sources.name(def.file).unwrap_or(""));
+            let _ = hydration.source_rows.insert(def.file.index(), upstream_files.len());
+            hydration.generated.push(Vec<usize>.new());
             upstream_files
                 .push(
                     pipeline_session.UpstreamFileEntry {
@@ -534,17 +536,11 @@ where
             let def = bundle.meta.deferred_sources.get(def_cursor).unwrap();
             def_cursor += 1usize;
             let range? = ExtraSlice.new(p.decl.raw_u32(), p.aux) else { continue; }
-            let mut_key = def.module.raw_u32();
-            var file_key = 0u32;
-            for ui in 0usize..upstream_files.len() {
-                if upstream_files[ui].file.* == def.file {
-                    file_key = ui.as(u32) + 1u32;
-                    break;
-                }
+            let ui? = hydration.source_rows.get(def.file.index()) else {
+                return error DriverErr.CompilationFailed;
             }
-            let ord_key = if file_key != 0u32 { file_key } else { mut_key }
-            let ord = derived_ordinals.get(ord_key).unwrap_or(0usize);
-            let _ = derived_ordinals.insert(ord_key, ord + 1usize);
+            let ord = hydration.generated[ui].len();
+            hydration.generated[ui].push(upstream_derived.len());
             upstream_derived
                 .push(
                     pipeline_session.UpstreamDerivedEntry {
@@ -627,9 +623,8 @@ where
             }
         }
         return error DriverErr.CompilationFailed while user_problem;
-        let gen_len = generated.len();
-        for _ in 0usize..gen_len {
-            let cand = generated.remove(0usize).unwrap();
+        generated.reverse();
+        while generated.pop() is cand? do {
             if cand.pkg.index() >= tier.upstream_count {
                 all_files.push(cand);
             }
@@ -716,6 +711,7 @@ where
     let _ =
         pipeline_session
             .hydrate_closure(
+                hydration.ref,
                 fc,
                 scope.ref,
                 all_files.ref,
@@ -818,6 +814,7 @@ where
                         sysroot_count,
                         fuel,
                         .upstream_scope = scope,
+                        .hydration = hydration,
                         .upstream_files = upstream_files,
                         .upstream_derived = upstream_derived,
                         .upstream_decl_end = upstream_decl_end,
