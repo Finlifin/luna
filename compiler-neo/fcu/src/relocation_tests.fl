@@ -276,6 +276,8 @@ test nominal_keys_and_environment_imports_survive_lane_changes {
     var pos = index.first_anonymous(iface);
     while pos < 6usize {
         let row = fc.impl_entry(130u8, pos).unwrap();
+        let (a, b) = index.impl_range(row.impl_decl).unwrap();
+        std.panic.assert(a <= pos and pos < b);
         std.panic.assert(not row.inherent and row.trait_decl == iface);
         anon_count += 1usize;
         let next = index.after_anonymous(pos);
@@ -626,5 +628,12 @@ test mounted_name_index_preserves_distinct_owners_and_dense_order {
     std.panic.assert_eq(members.len(), 2usize);
     std.panic.assert_eq(members[0usize].*.raw_u32(), 1u32);
     std.panic.assert_eq(members[1usize].*.raw_u32(), 2u32);
+    let first = fc.mapped_parents(members[0usize].*).unwrap();
+    let both = fc.mapped_parents(members[1usize].*).unwrap();
+    std.panic.assert_eq(first.len(), 1usize);
+    std.panic.assert_eq(first[0usize].*, owners[0usize].*);
+    std.panic.assert_eq(both.len(), 2usize);
+    std.panic.assert_eq(both[0usize].*, owners[0usize].*);
+    std.panic.assert_eq(both[1usize].*, owners[1usize].*);
     std.fs.remove_file(path.as_str()).unwrap();
 }

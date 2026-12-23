@@ -97,6 +97,8 @@ impl NameTable {
 struct MappedNames {
     declarations: NameTable = NameTable {},
     members: NameTable = NameTable {},
+    parent_heads: HashMap<DeclId, usize> = HashMap<DeclId, usize>.new(),
+    parents: Vec<NameRow> = Vec<NameRow>.new(),
 }
 
 impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
@@ -124,9 +126,30 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
                 let member = img.associated(self.pool, raw - img.decl_base.*, j)!;
                 let meta = self.metadata(member)!;
                 result.members.prepend(meta.name, id);
+                let previous = result.parent_heads.get(member);
+                if previous is at? do {
+                    continue while result.parents[at].owner.* == id;
+                }
+                let _ = result.parent_heads.insert(member, result.parents.len());
+                result.parents.push(NameRow { owner: id, next: previous });
             }
         }
         result
+    }
+
+    -- Preserve all owners in ascending declaration order. An association
+    -- may share a name with another declaration or have multiple parents.
+    pub fn mapped_parents(*self, member: DeclId) -> !FlimgErr Vec<DeclId> {
+        let img? = self.upstream(member) else { return error FlimgErr.InvalidHandle; }
+        let index = unsafe { img.names.get_or_try_init(|| self.index_names(img)) }!;
+        var parents = Vec<DeclId>.new();
+        var cursor = index.parent_heads.get(member);
+        while cursor is at? do {
+            let row = index.parents.get(at).unwrap();
+            parents.push(row.owner);
+            cursor = row.next;
+        }
+        parents
     }
 
     pub fn mounted_names(*self, name: SymId, .member: bool = false) -> Vec<DeclId> {

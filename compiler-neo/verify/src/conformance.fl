@@ -62,6 +62,23 @@ fn owner_lane(fc: *Fcu, member: DeclId) -> !VerifyErr Tuple<u8, usize, usize> {
         let count = fc.impl_count(lane)! {
             _ => return error VerifyErr.CfgMalformed,
         }
+        -- Find a conservative interval. Multiple impl records can name
+        -- one parent. Keep the original lane order and exact member check.
+        if fc.mapped_candidates(lane) is rows! do {
+            if not rows.has_foreign_owner() {
+                if fc.mapped_parents(member) is parents! do {
+                    var first = count;
+                    var end = 0usize;
+                    for i in 0usize..parents.len() {
+                        let span? = rows.impl_range(parents[i].*) else { continue; }
+                        let (a, b) = span;
+                        first = first.min(a);
+                        end = end.max(b);
+                    }
+                    return (lane, first.min(end), end);
+                }
+            }
+        }
         return (lane, 0usize, count);
     }
     if fc.decls.source(member) is source? do {

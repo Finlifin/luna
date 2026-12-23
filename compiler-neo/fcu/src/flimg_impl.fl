@@ -134,6 +134,8 @@ fn bounds(view: ReadView, index: usize, max_len: usize) -> !FlimgErr ExtraSlice 
 -- require decoding unrelated rows. Keep row ordinals in the original
 -- order, including named and negative entries for subject queries.
 pub struct MappedCandidates {
+    by_impl: HashMap<DeclId, Tuple<usize, usize>>,
+    foreign_owner: bool,
     positive: Vec<DeclId>,
     subjects: HashMap<DeclId, usize>,
     next_subject: Vec<usize>,
@@ -142,6 +144,10 @@ pub struct MappedCandidates {
 }
 
 impl MappedCandidates {
+    pub fn has_foreign_owner(*self) -> bool = self.foreign_owner.*;
+
+    pub fn impl_range(*self, owner: DeclId) -> ?Tuple<usize, usize> = self.by_impl.get(owner);
+
     pub fn positive_count(*self) -> usize = self.positive.len();
 
     pub fn positive_trait(*self, index: usize) -> ?DeclId = self.positive.get(index);
@@ -165,6 +171,8 @@ impl:impl_access MappedFlimg {
         pool: *SemanticPool<.A = A, .allocator = a>,
     ) -> !FlimgErr MappedCandidates where A :- Allocator, quote a: lift *A {
         let n = self.slabs()!.entries;
+        var by_impl = HashMap<DeclId, Tuple<usize, usize>>.new();
+        var foreign_owner = false;
         var positive = Vec<DeclId>.new();
         var seen = HashSet<DeclId>.new();
         var subjects = HashMap<DeclId, usize>.new();
@@ -175,6 +183,11 @@ impl:impl_access MappedFlimg {
         var next_anonymous = Vec<usize>.with_capacity(n);
         for i in 0usize..n {
             let e = self.impl_entry(pool, i)!;
+            if e.impl_decl.raw_u32() < self.decl_base.* or e.impl_decl.raw_u32() >= self.decl_end.* {
+                foreign_owner = true;
+            }
+            let start = if by_impl.get(e.impl_decl) is prior? do { let (begin, _) = prior; begin } else { i }
+            let _ = by_impl.insert(e.impl_decl, (start, i + 1usize));
             next_subject.push(n);
             next_anonymous.push(n);
             if not e.inherent and not e.negative {
@@ -198,6 +211,8 @@ impl:impl_access MappedFlimg {
             }
         }
         MappedCandidates {
+            by_impl: by_impl,
+            foreign_owner: foreign_owner,
             positive: positive,
             subjects: subjects,
             next_subject: next_subject,

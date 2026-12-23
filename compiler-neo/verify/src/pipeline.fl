@@ -982,6 +982,9 @@ fn default_trait_site_is_read_only(
 
 fn is_impl_decl(fc: *Fcu, lane: u8, cand: DeclId) -> bool {
     return fc.impl_index.unique_row(cand).is_some() while lane == 0u8;
+    if fc.mapped_candidates(lane) is rows! do {
+        return rows.impl_range(cand).is_some();
+    }
     let count = fc.impl_count(lane)! {
         _ => return false,
     }
@@ -1039,6 +1042,18 @@ fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
     }
 
     let (lane, start, end) = if fc.upstream(member) is img? do {
+        if fc.mapped_parents(member) is parents! do {
+            var prior: ?DeclId = null;
+            for i in 0usize..parents.len() {
+                let cand = parents[i].*;
+                continue while cand == member;
+                let meta = fc.metadata(cand)! { _ => continue, }
+                continue while not meta.fields.is_empty() or is_impl_decl(fc, img.lane.*, cand);
+                return cand while cand.raw_u32() > member.raw_u32();
+                prior = cand;
+            }
+            return prior;
+        }
         let base = img.decl_base.*;
         let count = img.section(.decl_table).entry_count;
         let clamped: u32 = if count > u32.MAX.as(u64) { u32.MAX } else { count.as(u32) };
