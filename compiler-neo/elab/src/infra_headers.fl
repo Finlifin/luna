@@ -137,10 +137,22 @@ fn leaves(
     depth: u32,
     .paths: ?*VariantPaths = null,
     .components: ?*PathComponents = null,
-    .prefix: str = "",
+) -> !ElabErr void {
+    walk_variants(file.hir, id, out, depth, paths, components, "")
+}
+
+-- A recursive walk needs only the source tree. The caller's package
+-- and module name slices need not survive growth of the symbol stack.
+fn walk_variants(
+    h: *luna_hir.FileHir,
+    id: HirNodeId,
+    out: *Vec<HirNodeId>,
+    depth: u32,
+    paths: ?*VariantPaths,
+    components: ?*PathComponents,
+    prefix: str,
 ) -> !ElabErr void {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
-    let h = file.hir;
     let parent = h.node(id).unwrap();
 
     for i in 0usize..parent.children.len_usize() {
@@ -167,20 +179,12 @@ fn leaves(
                     .ok_or(ElabErr.InvalidDeclaration)!;
             if group {
                 let nested = std.fmt.format("{}{}.", prefix, name);
-                leaves(
-                    file,
-                    child,
-                    out,
-                    depth + 1u32,
-                    .paths = table,
-                    .prefix = nested.as_str(),
-                    .components = components,
-                )!;
+                walk_variants(h, child, out, depth + 1u32, table, components, nested.as_str())!;
             } else {
                 table.names.push(std.fmt.format("{}{}", prefix, name));
             }
         } else if group {
-            leaves(file, child, out, depth + 1u32, .components = components)!;
+            walk_variants(h, child, out, depth + 1u32, null, components, "")!;
         }
         if components is tree? do {
             let _ = tree.stack.pop();

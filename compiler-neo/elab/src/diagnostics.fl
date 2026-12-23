@@ -135,7 +135,7 @@ fn mismatch_code(fc: *Fcu, expected: TypeRef, actual: TypeRef) -> DiagCode {
 }
 
 impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn printer(*self) -> &self TypePrinter {
+    fn printer(*self) -> &(self, fc) TypePrinter {
         TypePrinter { fc: fc, input: self.input.*, owner: self.source_owner(), body: self.unit.*.body.body }
     }
 
