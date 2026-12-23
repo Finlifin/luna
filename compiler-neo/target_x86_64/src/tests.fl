@@ -7235,6 +7235,83 @@ test perf_cmp32_narrow_and_sext32_cse_e2e {
     std.panic.assert(out1.code_bytes >= 32usize);
 }
 
+test branch_flag_reuse_requires_matching_conditions_and_machine_width {
+    -- In-place ADD followed by unsigned carry, a three-register LEA,
+    -- signed comparison, logical and narrow self-tests, live flags.
+    for mode in 0usize..6usize {
+        let logical = mode == 3usize or mode == 4usize;
+        var f = MachFunc.new(SymId.empty);
+        let root = f.add_block().unwrap();
+        let no = f.add_block().unwrap();
+        let yes = f.add_block().unwrap();
+        let lhs = f.new_vreg(.gpr64).unwrap();
+        let rhs = f.new_vreg(.gpr64).unwrap();
+        let dst = f.new_vreg(.gpr64).unwrap();
+        f.assign_vreg(lhs, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+        f.assign_vreg(rhs, PhysLoc.from_reg(PReg.gp(2u8).unwrap())).unwrap();
+        f.assign_vreg(dst, PhysLoc.from_reg(PReg.gp(if mode == 1usize { 0u8 } else { 1u8 }).unwrap())).unwrap();
+        var flags = MachInstFlags.empty();
+        flags.defs_flags = true;
+        let op = if logical { X86MachOp.and_rr64 } else { X86MachOp.add_rr64 }
+        let alu = f.push_inst(op.code(), [
+            MachOperand.def_reg(dst, .gpr64), MachOperand.use_reg(lhs, .gpr64), MachOperand.use_reg(rhs, .gpr64),
+        ].as_slice(), .flags = flags).unwrap();
+        let compare = when {
+            mode == 4usize => X86MachOp.test_rr32,
+            logical => X86MachOp.test_rr64,
+            else => X86MachOp.cmp_rr64,
+        }
+        let test_rhs = if logical { dst } else { rhs }
+        let check = f.push_inst(compare.code(), [
+            MachOperand.use_reg(dst, .gpr64), MachOperand.use_reg(test_rhs, .gpr64),
+        ].as_slice(), .flags = flags).unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        var cond = term;
+        cond.uses_flags = true;
+        let cc = when {
+            mode == 2usize => CondCode.l,
+            logical => CondCode.e,
+            else => CondCode.b,
+        }
+        let br = f.push_inst(X86MachOp.jcc_cc.code(), [
+            MachOperand.branch_target(yes), MachOperand.imm_i32(cc.raw_u8().as(i32)),
+        ].as_slice(), .flags = cond).unwrap();
+        let jump = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(no)].as_slice(), .flags = term).unwrap();
+        let ret1 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        let ret2 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(root, [alu, check, br, jump].as_slice(), regs,
+            [yes, no].as_slice(), blocks, regs).unwrap();
+        if mode == 5usize {
+            -- ZF from CMP and ZF from ADD need not agree even when CF does.
+            let live = f.new_vreg(.gpr64).unwrap();
+            f.assign_vreg(live, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+            var use_flags = MachInstFlags.empty();
+            use_flags.uses_flags = true;
+            let set = f.push_inst(X86MachOp.setcc_r8.code(), [
+                MachOperand.def_reg(live, .gpr64), MachOperand.imm_i32(CondCode.e.raw_u8().as(i32)),
+            ].as_slice(), .flags = use_flags).unwrap();
+            f.set_block_contents(no, [set, ret1].as_slice(), regs, blocks, [root].as_slice(), regs).unwrap();
+        } else {
+            f.set_block_contents(no, [ret1].as_slice(), regs, blocks, [root].as_slice(), regs).unwrap();
+        }
+        f.set_block_contents(yes, [ret2].as_slice(), regs, blocks, [root].as_slice(), regs).unwrap();
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: RegTargetConfig.x86_64_flurry_fast(),
+            features: IsaFeatureMask.x86_64_v3(),
+        }).unwrap();
+        -- Only a 3-byte ALU instruction followed directly by a 6-byte Jcc
+        -- can fit in nine bytes. Negative cases must keep CMP/TEST.
+        let len = out.product.header.bb_layout.get(0usize).unwrap().byte_len;
+        std.panic.assert_eq(len == 9u32, mode == 0usize or mode == 3usize);
+    }
+}
+
 test cold_trap_preserves_call_relocation_after_hot_return {
     var f = MachFunc.new(SymId.empty);
     let entry = f.add_block().unwrap();

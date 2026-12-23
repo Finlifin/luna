@@ -163,7 +163,8 @@ where
     let previous = func.block_inst_slice(MachBlockId.from_index(bi - 1usize).unwrap());
     return null while previous.is_empty();
     let tail = func.inst_row(previous[previous.len() - 1usize].*).unwrap();
-    return null while not tail.flags.is_terminator or tail.opcode != X86MachOp.jmp.code()
+    let op? = X86MachOp.from_code(tail.opcode) else { return null; }
+    return null while not tail.flags.is_terminator or not (op matches .jmp or .ud2 or .ret)
         or has_non_noop_edit_at(func, index, block, 0usize, true)
         or has_non_noop_edit_at(func, index, block, 0usize, false)
         or has_edge_copies_for(func, block, to);
@@ -471,6 +472,106 @@ where
     false
 }
 
+-- SUB-style condition flags other than CF differ from ADD. Do not
+-- remove the comparison if a successor could read a different flag.
+fn kills_incoming_flags(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    block: MachBlockId,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let insts = func.block_inst_slice(block);
+    for i in 0usize..insts.len() {
+        let id = insts[i].*;
+        let row = func.inst_row(id).unwrap();
+        return false while row.flags.uses_flags;
+        let ops = func.inst_operands(id);
+        for j in 0usize..ops.len() {
+            let operand = ops[j].*;
+            return false while operand.is_use() and (operand.reg_class == .flags
+                or operand.as_fixed_preg() == PReg.flags_reg());
+        }
+        let op? = X86MachOp.from_code(row.opcode) else { return false; }
+        return true while row.flags.is_call or (op matches .cmp_rr64 or .cmp_rr32 or .cmp_ri32
+            or .cmp_ri32_w32 or .test_rr64 or .test_rr32 or .ret or .ud2);
+        return false while row.flags.is_terminator;
+    }
+    false
+}
+
+-- Check the final machine width and assigned registers. Three-register
+-- addition uses LEA and cannot supply a carry. Logical ALU operations
+-- set the same condition flags as a same-width self-test.
+fn redundant_branch_compare(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
+    block: MachBlockId,
+    placement: Slice<BlockPlacement>,
+    insts: Slice<MachInstId>,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let n = insts.len();
+    return false while n < 4usize;
+    let jcc = insts[n - 2usize].*;
+    let branch = func.inst_row(jcc).unwrap();
+    return false while not branch.flags.is_terminator or not branch.flags.uses_flags
+        or func.inst_row(insts[n - 1usize].*).unwrap().opcode != X86MachOp.jmp.code();
+    let compare = insts[n - 3usize].*;
+    let c? = X86MachOp.from_code(func.inst_row(compare).unwrap().opcode) else { return false; }
+    let logic = c == .test_rr32 or c == .test_rr64;
+    return false while not logic and c != .cmp_rr32 and c != .cmp_rr64;
+    let producer = insts[n - 4usize].*;
+    let op? = X86MachOp.from_code(func.inst_row(producer).unwrap().opcode) else { return false; }
+    let w32 = c == .test_rr32 or c == .cmp_rr32;
+    if logic {
+        let same_width = if w32 {
+            op matches .and_rr32 or .or_rr32 or .xor_rr32 or .and_ri32_w32 or .or_ri32_w32 or .xor_ri32_w32
+        } else {
+            op matches .and_rr64 or .or_rr64 or .xor_rr64 or .and_ri32 or .or_ri32 or .xor_ri32
+        }
+        return false while not same_width;
+    } else {
+        return false while op != (if w32 { X86MachOp.add_rr32 } else { X86MachOp.add_rr64 })
+            or branch.opcode != X86MachOp.jcc_cc.code();
+    }
+    let args = func.inst_operands(producer);
+    let test_ops = func.inst_operands(compare);
+    return false while args.len() != 3usize or test_ops.len() != 2usize;
+    let dst? = operand_phys_reg(func, args[0usize].*) else { return false; }
+    return false while operand_phys_reg(func, test_ops[0usize].*) != dst;
+    let rhs? = operand_phys_reg(func, test_ops[1usize].*) else { return false; }
+    if logic {
+        return false while rhs != dst;
+    } else {
+        let left? = operand_phys_reg(func, args[1usize].*) else { return false; }
+        let right? = operand_phys_reg(func, args[2usize].*) else { return false; }
+        return false while left == right or (dst != left and dst != right);
+        return false while rhs != (if dst == left { right } else { left });
+        let ops = func.inst_operands(jcc);
+        return false while ops.len() != 2usize;
+        let cc? = CondCode.from_u8(ops[1usize].*.payload.as(u8)) else { return false; }
+        return false while cc != .b and cc != .ae;
+        let taken? = ops[0usize].*.as_block() else { return false; }
+        let jump = func.inst_operands(insts[n - 1usize].*);
+        return false while jump.is_empty();
+        let fall? = jump[0usize].*.as_block() else { return false; }
+        let a = MachBlockId.from_index(placement[taken.index()].*.destination).unwrap();
+        let b = MachBlockId.from_index(placement[fall.index()].*.destination).unwrap();
+        return false while not kills_incoming_flags(func, a) or not kills_incoming_flags(func, b);
+    }
+    not has_non_noop_edit_at(func, index, block, n - 4usize, false)
+        and not has_non_noop_edit_at(func, index, block, n - 3usize, true)
+        and not has_non_noop_edit_at(func, index, block, n - 3usize, false)
+        and not has_non_noop_edit_at(func, index, block, n - 2usize, true)
+}
+
 enum BranchPlan {
     ordinary,
     hoist { pos: usize, target: MachBlockId },
@@ -720,9 +821,12 @@ where
     }
 
     let plan = plan_branch_pair(func, index, placement, b_id, inst_slice, live_in_gpr, live_in_vec);
+    let reuse_flags = not (plan matches .hoist { pos: _, target: _ })
+        and redundant_branch_compare(func, index, b_id, placement, inst_slice);
     var scratch = ScalarScratch {}
     var stored: ?EditMove = null;
     for pos in 0usize..n_inst {
+        continue while reuse_flags and pos + 3usize == n_inst;
         let (start, end) = edit_range(index, bi, pos);
         for i in start..end {
             let ed = func.edits.get(index[i].*).unwrap();
