@@ -315,9 +315,13 @@ impl MarkdownView {
         v
     }
 
+    spec fn selection_rects_view(*self) -> MemoryView {
+        self.sel_rects.sub_view(0usize, self.sel_rects.length())
+    }
+
     pub fn set_doc(*self, doc: MarkdownDoc)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.doc) and kill(self.sel_rects.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.doc) and kill(self.selection_rects_view()) and kill(.heap) and system(),
     {
         self.doc.* = doc;
         self.scroll.resize(Size.new(self.width.*, self.height.*), 0.0f32);
@@ -347,7 +351,7 @@ impl MarkdownView {
                 and kill(self.scene)
                 and kill(self.shaper)
                 and kill(self.atlas)
-                and kill(self.sel_rects.buffer())
+                and kill(self.selection_rects_view())
                 and kill(.heap)
                 and system(),
     {
@@ -422,7 +426,7 @@ impl MarkdownView {
                 and write(.heap)
                 and kill(self.shaper)
                 and kill(self.atlas)
-                and kill(self.sel_rects.buffer())
+                and kill(self.selection_rects_view())
                 and kill(.heap)
                 and system(),
     {
@@ -443,7 +447,7 @@ impl MarkdownView {
                 and write(.heap)
                 and kill(self.shaper)
                 and kill(self.atlas)
-                and kill(self.sel_rects.buffer())
+                and kill(self.selection_rects_view())
                 and kill(.heap)
                 and system(),
     {
@@ -463,7 +467,7 @@ impl MarkdownView {
                 and write(.heap)
                 and kill(self.shaper)
                 and kill(self.atlas)
-                and kill(self.sel_rects.buffer())
+                and kill(self.selection_rects_view())
                 and kill(.heap)
                 and system(),
     {
@@ -481,7 +485,7 @@ impl MarkdownView {
                 and write(.heap)
                 and kill(self.shaper)
                 and kill(self.atlas)
-                and kill(self.sel_rects.buffer())
+                and kill(self.selection_rects_view())
                 and kill(.heap)
                 and system(),
     {
@@ -499,7 +503,7 @@ impl MarkdownView {
                 and write(.heap)
                 and kill(self.shaper)
                 and kill(self.atlas)
-                and kill(self.sel_rects.buffer())
+                and kill(self.selection_rects_view())
                 and kill(.heap)
                 and system(),
     {
@@ -511,7 +515,7 @@ impl MarkdownView {
 
     pub fn clear_selection(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sel_rects.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_rects_view()) and kill(.heap) and system(),
     {
         self.selection.* = null;
         self.invalidate_selection();
@@ -556,7 +560,7 @@ impl MarkdownView {
                 and kill(self.scene)
                 and kill(self.shaper)
                 and kill(self.atlas)
-                and kill(self.sel_rects.buffer())
+                and kill(self.selection_rects_view(), self.sel_rects.buffer())
                 and kill(.heap)
                 and system(),
     {

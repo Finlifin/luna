@@ -409,7 +409,7 @@ where
             and read(bytes)
             and read(.heap)
             and write(.heap)
-            and kill(out.buffer())
+            and kill(out.storage_view())
             and kill(.heap)
             and system(),
 {
@@ -464,7 +464,7 @@ where
             and read(bytes)
             and read(.heap)
             and write(.heap)
-            and kill(out.buffer())
+            and kill(out.storage_view())
             and kill(.heap)
             and system(),
 {
@@ -503,7 +503,7 @@ where
             and read(text)
             and read(.heap)
             and write(.heap)
-            and kill(out.buffer())
+            and kill(out.storage_view())
             and kill(.heap)
             and system(),
 {
