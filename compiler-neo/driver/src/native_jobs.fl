@@ -86,7 +86,7 @@ fn compile_all(
 ) -> !DriverErr Vec<Vec<u8>> {
     let count = plan.groups.len();
     return error DriverErr.InvalidRequest while count == 0usize;
-    let workers = jobs.as(usize).max(1usize).min(count);
+    let workers = requests.effective_workers(jobs)!.min(count);
     var slots = Vec<OnceLock<Product>>.with_capacity(count);
 
     for _ in 0usize..count {

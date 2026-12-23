@@ -387,8 +387,7 @@ fn analyze(
     discard: bool,
     .revision: ?*revisions.Revision = null,
 ) -> !DriverErr void {
-    let workers = (jobs == 0u16).select(1usize, jobs.as(usize));
-    return error DriverErr.InvalidRequest while workers > 128usize;
+    let workers = requests.effective_workers(jobs)!;
     if workers == 1usize {
         return analyze_inputs(fc, inputs, workers, null, fuel, discard, revision);
     }
