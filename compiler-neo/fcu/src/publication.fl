@@ -148,6 +148,14 @@ where
     true
 }
 
+struct VerifiedRow {
+    index: usize,
+    certificate: FnVerificationSummary,
+    members: ?ExtraSlice,
+}
+
+derive Clone, Copy for VerifiedRow;
+
 fn commit_publish_verified(cols: *decl_columns.DeclColumns, records: Slice<VerificationRecord>) -> bool
 where
     outcomes
@@ -157,32 +165,40 @@ where
             and kill(cols.summary_extra.buffer(), cols.contract_extra.buffer(), .heap, .external)
             and system(),
 {
+    -- The input records contain borrowed word slices. Pack and relocate
+    -- the entire batch before growing either destination buffer.
+    return false while cols.summary_extra.len() > u32.MAX.as(usize) or cols.contract_extra.len() > u32.MAX.as(usize);
     var cursor = cols.summary_extra.len().as(u32);
-    var batch = Vec<FnVerificationSummary>.new();
-    var local_end = cols.contract_extra.len();
+    var local_end = cols.contract_extra.len().as(u32);
+    var batch = Vec<VerifiedRow>.with_capacity(records.len());
+    var payload = Vec<u32>.new();
+    var effects = Vec<u32>.new();
     for i in 0usize..records.len() {
         let item = records[i];
         let index? = cols.local_index(item.decl.*) else { return false; }
         return false while cols.summaries.get(index).unwrap().is_some();
         let cert? = relocate(item.summary.*, cursor.ref) else { return false; }
         let count = item.effect_members.*.len();
-        return false while count % 2usize != 0usize or count > u32.MAX.as(usize) - local_end;
-        local_end += count;
-        batch.push(cert);
-    }
-    for i in 0usize..records.len() {
-        let item = records[i];
+        return false while count % 2usize != 0usize or count > u32.MAX.as(usize) - local_end.as(usize);
+        var members: ?ExtraSlice = null;
+        if count != 0usize {
+            let span? = packed_range(local_end.ref, count.as(u32)) else { return false; }
+            members = span;
+            effects.extend_from_slice(item.effect_members.*);
+        }
         for j in 0usize..7usize {
-            cols.summary_extra.extend_from_slice(item.summary.*.words(item.words.*, j).unwrap());
+            let words? = item.summary.*.words(item.words.*, j) else { return false; }
+            payload.extend_from_slice(words);
         }
-        let index = cols.local_index(item.decl.*).unwrap();
-        let members = item.effect_members.*;
-        if not members.is_empty() {
-            let start = cols.contract_extra.len();
-            cols.contract_extra.extend_from_slice(members);
-            cols.effect_members[index].* = ExtraSlice.new(start.as(u32), members.len().as(u32)).unwrap();
+        batch.push(VerifiedRow { index: index, certificate: cert, members: members });
+    }
+    cols.summary_extra.extend_from_slice(payload.as_slice());
+    cols.contract_extra.extend_from_slice(effects.as_slice());
+    for row in batch {
+        if row.members is span? do {
+            cols.effect_members[row.index].* = span;
         }
-        cols.summaries[index].* = batch.get(i).unwrap();
+        cols.summaries[row.index].* = row.certificate;
     }
     true
 }
