@@ -55,6 +55,58 @@ test caller_checks_declared_kill_without_verifying_public_body {
     std.panic.assert(fc.decls.summary(external).is_none());
 }
 
+-- The callee receives a freshly injected optional success, but the
+-- payload pointer already has an origin in the caller.
+fn injected_kill(arm: u32, read_after: bool) -> !VerifyErr bool {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let external = fc.decls.add(.exported = true);
+    let caller = fc.decls.add();
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
+    let err = fc.pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let result = TypeRef.pure_core(fc.pool.error_result(ptr.core, [err].as_slice()));
+    let opt = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.optional, result.core.raw_u32()));
+    var b = BodyIrBuilder.new(caller);
+    let p = b.push_local(param(ptr)).unwrap();
+    let arg = b.local_read(p).unwrap();
+    let ok = b.push_expr(RawOp.error_convert, luna_body_ir.pack_sub(0u8, arg.raw_u32()), result);
+    let present = b.push_expr(RawOp.optional_present, ok.raw_u32().as(u64), opt);
+    let formal = Place { root: .param, ordinal: 0u32 }
+    let some = formal.payload(1u32, 0u32, present)!;
+    let kill = Fact { action: .kill, place: some.payload(arm, 0u32, ok)! }
+    var encoded = Vec<u32>.new();
+    kill.encode(encoded.ref);
+    std.panic.assert(fc.decls.set_contract(external, encoded.as_slice()));
+    let target = b.push_expr(RawOp.function, external.raw_u32().as(u64), num);
+    let call = b.call(target, [present].as_slice(), TypeRef.pure_core(TermId.ty_unit)).unwrap();
+    let root = if read_after {
+        let again = b.local_read(p).unwrap();
+        let read = b.push_expr(RawOp.read_ptr, again.raw_u32().as(u64), num);
+        b.block([call].as_slice(), read, num).unwrap()
+    } else {
+        call
+    }
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let facts = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+    var found = false;
+    for i in 0usize..facts.ref.fact_count() {
+        let fact = facts.ref.resources.facts.get(i).unwrap();
+        if fact.action == .kill {
+            std.panic.assert(fact.place == formal);
+            found = true;
+        }
+    }
+    found
+}
+
+test call_effects_follow_injected_payloads_and_skip_inactive_error_arms {
+    std.panic.assert(injected_kill(0u32, false).unwrap());
+    std.panic.assert(injected_kill(0u32, true) matches error VerifyErr.UseAfterKill(_));
+    std.panic.assert(not injected_kill(1u32, true).unwrap());
+}
+
 fn escaping_address(k: u32) -> !VerifyErr usize {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;

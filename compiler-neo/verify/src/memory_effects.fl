@@ -932,6 +932,26 @@ impl Analysis {
             let index = path.field_from_end(head);
             let v = BodyExprView<.body = body> { id: value }
             v match {
+                -- Optional and error injections introduce the same two
+                -- path segments as a unary variant. Consume only a complete
+                -- payload selector, never an indirection or a row coercion.
+                .constant(.present(x)) => {
+                    break while left < 2u32 or index != 1u32;
+                    let field = left - 2u32;
+                    break while path.field_from_end(field) != 0u32
+                        or builtin.math.bit_and(path.indirect.wrapping_shr(field), 1u32) != 0u32;
+                    left = field;
+                    value = x;
+                },
+                .error_op(.convert { conversion, value: x }) if conversion <= 1u8 => {
+                    break while left < 2u32 or index > 1u32;
+                    let field = left - 2u32;
+                    break while path.field_from_end(field) != 0u32
+                        or builtin.math.bit_and(path.indirect.wrapping_shr(field), 1u32) != 0u32;
+                    return null while index != conversion.as(u32);
+                    left = field;
+                    value = x;
+                },
                 .aggregate(.variant { decl: _, index: tag, fields }) => {
                     break while left < 2u32;
                     return null while tag != index;
