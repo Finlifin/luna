@@ -96,8 +96,8 @@ where
     pub patch_point_count: usize,
 }
 
--- A single cold trap can follow the normal return path. Retain its own
--- label and layout row, and require explicit incoming control transfer.
+-- Keep complete failure paths (including calls, argument setup and edits)
+-- off the hot trace. Require explicit entry and a cold, non-returning end.
 fn detached_trap(func: *MachFunc<.A = FA, .allocator = fa>, bi: usize) -> bool
 where
     FA: Type,
@@ -107,8 +107,9 @@ where
     return false while bi == 0usize;
     let id? = MachBlockId.from_index(bi) else { return false; }
     let insts = func.block_inst_slice(id);
-    return false while insts.len() != 1usize;
-    let row? = func.inst_row(insts[0usize].*) else { return false; }
+    return false while insts.is_empty();
+    let last = insts.len() - 1usize;
+    let row? = func.inst_row(insts[last].*) else { return false; }
     return false while row.opcode != X86MachOp.ud2.code() or not row.flags.is_terminator
         or not row.flags.is_cold or not func.block_succ_slice(id).is_empty();
     let meta? = func.blocks.get(bi) else { return false; }
@@ -118,9 +119,9 @@ where
     return false while before.is_empty();
     let tail? = func.inst_row(before[before.len() - 1usize].*) else { return false; }
     return false while not tail.flags.is_terminator or tail.opcode != X86MachOp.jmp.code();
-    for i in 0usize..func.edits.len() {
-        let edit = func.edits.get(i).unwrap();
-        return false while edit.block == id and edit.src != edit.dst;
+    for i in 0usize..last {
+        let op? = func.inst_row(insts[i].*) else { return false; }
+        return false while op.flags.is_terminator;
     }
     true
 }
@@ -1100,28 +1101,27 @@ where
                     },
                 )!;
         }
-        let entry = placement.get(bi).unwrap();
-        if entry.destination != bi {
-            bb_layout.try_push(BbLayoutEntry {
-                section_idx: 0u16,
-                flags: 0u16,
-                rel_offset: 0u32,
-                byte_len: 0u32,
-                exec_weight: b_meta.exec_weight,
-            })!;
-            continue;
-        }
-        if entry.trap {
+        bb_layout.try_push(BbLayoutEntry {
+            section_idx: 0u16,
+            flags: 0u16,
+            rel_offset: 0u32,
+            byte_len: 0u32,
+            exec_weight: b_meta.exec_weight,
+        })!;
+        if placement.get(bi).unwrap().trap {
             traps.try_push(bi)!;
-            bb_layout.try_push(BbLayoutEntry {
-                section_idx: 0u16,
-                flags: BB_FLAG_COLD,
-                rel_offset: 0u32,
-                byte_len: 2u32,
-                exec_weight: 1u32,
-            })!;
-            continue;
         }
+    }
+
+    -- Layout rows remain keyed by block ID. The late blocks run through
+    -- the same encoder as hot blocks so calls and fixups keep their offsets.
+    for ordinal in 0usize..(n_blocks + traps.len()) {
+        let late = ordinal >= n_blocks;
+        let bi = if late { traps.get(ordinal - n_blocks).unwrap() } else { ordinal }
+        let entry = placement.get(bi).unwrap();
+        continue while entry.destination != bi or entry.trap != late;
+        let b_id = MachBlockId.from_index(bi).unwrap();
+        let b_meta = func.blocks.get(bi).unwrap();
         let req_align = when {
             b_meta.align_bytes >= 32u8 or (b_meta.is_loop_header and not b_meta.is_cold) => 32usize,
             b_meta.align_bytes >= 16u8 => 16usize,
@@ -1159,37 +1159,18 @@ where
         let bb_end = code.cur_offset_u32()! {
             e => return error X86CodegenErr.EncodeFailure(e),
         }
-        var bb_flags = BB_FLAG_CAN_FALLTHROUGH;
+        var bb_flags = if late { BB_FLAG_COLD } else { BB_FLAG_CAN_FALLTHROUGH }
         if b_meta.is_cold {
             bb_flags = (bb_flags'bitvec or BB_FLAG_COLD'bitvec).as(u16);
         }
         if b_meta.is_loop_header {
             bb_flags = (bb_flags'bitvec or BB_FLAG_LOOP_HEADER'bitvec).as(u16);
         }
-        bb_layout
-            .try_push(
-                BbLayoutEntry {
-                    section_idx: 0u16,
-                    flags: bb_flags,
-                    rel_offset: bb_start,
-                    byte_len: bb_end - bb_start,
-                    exec_weight: b_meta.exec_weight,
-                },
-            )!;
-
-    }
-
-    for i in 0usize..traps.len() {
-        let bi = traps.get(i).unwrap();
-        code.bind_label(bb_labels.get(bi).unwrap())! {
-            e => return error X86CodegenErr.EncodeFailure(e),
-        }
         var row = bb_layout.get(bi).unwrap();
-        row.rel_offset = code.cur_offset_u32()! {
-            e => return error X86CodegenErr.EncodeFailure(e),
-        }
+        row.flags = bb_flags;
+        row.rel_offset = bb_start;
+        row.byte_len = bb_end - bb_start;
         bb_layout.set(bi, row);
-        code.try_ud2()!;
     }
 
     -- Retain the original block identifiers and edge summaries, with

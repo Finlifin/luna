@@ -61,6 +61,7 @@ use luna_mach_ir.{
     MachInstFlags,
     MachInstId,
     MachOperand,
+    MachSymId,
     MicroArchProfile,
     PReg,
     PhysLoc,
@@ -7232,6 +7233,71 @@ test perf_cmp32_narrow_and_sext32_cse_e2e {
         _ => std.panic.panic("perf cmp32 TPDE failed"),
     }
     std.panic.assert(out1.code_bytes >= 32usize);
+}
+
+test cold_trap_preserves_call_relocation_after_hot_return {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    let fail = f.add_block().unwrap();
+    let ok = f.add_block().unwrap();
+    let x = f.new_vreg(.gpr64).unwrap();
+    let result = f.new_vreg(.gpr64).unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+    f.assign_vreg(x, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+    f.assign_vreg(result, PhysLoc.from_reg(rax)).unwrap();
+    var flags = MachInstFlags.empty();
+    flags.defs_flags = true;
+    let check = f.push_inst(X86MachOp.test_rr64.code(),
+        [MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64)].as_slice(),
+        .flags = flags).unwrap();
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    var cond = term;
+    cond.uses_flags = true;
+    let branch = f.push_inst(X86MachOp.jcc_nz.code(),
+        [MachOperand.branch_target(ok)].as_slice(), .flags = cond).unwrap();
+    let jump = f.push_inst(X86MachOp.jmp.code(),
+        [MachOperand.branch_target(fail)].as_slice(), .flags = term).unwrap();
+    var call_flags = MachInstFlags.empty();
+    call_flags.is_call = true;
+    call_flags.has_side_effect = true;
+    let call = f.push_inst(X86MachOp.call_sym.code(), [
+        MachOperand.fixed_def_reg(result, .gpr64, rax),
+        MachOperand.symbol_ref(MachSymId.new(0u32).unwrap()),
+    ].as_slice(), .flags = call_flags).unwrap();
+    var cold = term;
+    cold.is_cold = true;
+    let trap = f.push_inst(X86MachOp.ud2.code(), Slice<MachOperand>.empty(), .flags = cold).unwrap();
+    let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [check, branch, jump].as_slice(), regs,
+        [ok, fail].as_slice(), blocks, regs).unwrap();
+    f.set_block_contents(fail, [call, trap].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(ok, [ret].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+    let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+        key: make_test_cgu_key(),
+        hydrate_group: HydrateGroupId.primary,
+        target: RegTargetConfig.x86_64_flurry_fast(),
+        features: IsaFeatureMask.x86_64_v3(),
+    }).unwrap();
+    let head = out.product.header.bb_layout.get(entry.index()).unwrap();
+    let hot = out.product.header.bb_layout.get(ok.index()).unwrap();
+    let tail = out.product.header.bb_layout.get(fail.index()).unwrap();
+    std.panic.assert_eq(head.rel_offset + head.byte_len, hot.rel_offset);
+    std.panic.assert_eq(hot.rel_offset + hot.byte_len, tail.rel_offset);
+    if out.product.payload.ref is .native_sections { sections, relocs, debug_bytes: _ } do {
+        let sec = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        let pos = tail.rel_offset.as(usize);
+        std.panic.assert_eq(relocs.len(), 1usize);
+        std.panic.assert_eq(relocs.get(0usize).unwrap().offset, tail.rel_offset + 1u32);
+        std.panic.assert_eq(sec[pos - 1usize].*, 0xC3u8);
+        std.panic.assert_eq(sec[pos].*, 0xE8u8);
+        std.panic.assert_eq(sec[pos + 5usize].*, 0x0Fu8);
+        std.panic.assert_eq(sec[pos + 6usize].*, 0x0Bu8);
+    } else {
+        std.panic.panic("expected native_sections");
+    }
 }
 
 test forward_labels_share_offsets_without_skipping_edge_copies {
