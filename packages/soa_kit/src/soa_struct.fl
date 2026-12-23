@@ -336,6 +336,19 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    -- Only Copy rows may be duplicated without running field clones.
+    -- The destination has its own capacity and therefore different offsets.
+    pub fn try_copy(*self) -> !AllocErr Self {
+        let count = self.raw_len.*;
+        var out = Self.try_with_capacity(count)!;
+        if count > 0usize and not T.soa_is_all_zst() {
+            let dst = out.data_ptr().unwrap();
+            T.soa_copy_columns(dst, out.raw_cap, self.data_ptr(), self.raw_cap.*, count);
+        }
+        out.raw_len = count;
+        out
+    }
+
     ^attrs.compilation.inline_always
     pub fn get(*self, index: usize) -> ?T {
         return null while index >= self.raw_len.*;

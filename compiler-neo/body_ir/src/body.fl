@@ -353,6 +353,34 @@ where
         }
     }
 
+    -- Snapshot a verified local body while the declaration guard is held.
+    -- Row IDs, binding indices and optional environment columns stay relative
+    -- to this body. No wire-format relocation or validation is necessary.
+    pub fn try_snapshot(*self) -> !AllocErr Self {
+        var out = Self.new(self.owner.*);
+        out.impl_frame = self.impl_frame.*;
+        out.flags = self.flags.*;
+        out.root = self.root.*;
+        out.param_count = self.param_count.*;
+        out.env_param_count = self.env_param_count.*;
+        out.contracts = self.contracts.*;
+        out.hot = self.hot.try_copy()!;
+        out.patterns.hot = self.patterns.hot.try_copy()!;
+        out.patterns.extra.try_extend_from_slice(self.patterns.extra.as_slice())!;
+        out.patterns.spans.try_extend_from_slice(self.patterns.spans.as_slice())!;
+        out.envs.try_extend_from_slice(self.envs.as_slice())!;
+        out.extra.try_extend_from_slice(self.extra.as_slice())!;
+        out.locals.try_extend_from_slice(self.locals.as_slice())!;
+        out.env_params.try_extend_from_slice(self.env_params.as_slice())!;
+        out.deliveries.try_extend_from_slice(self.deliveries.as_slice())!;
+        out.witnesses.try_extend_from_slice(self.witnesses.as_slice())!;
+        out.match_plans.try_extend_from_slice(self.match_plans.as_slice())!;
+        out.decisions.try_extend_from_slice(self.decisions.as_slice())!;
+        out.arms.try_extend_from_slice(self.arms.as_slice())!;
+        out.spans.try_extend_from_slice(self.spans.as_slice())!;
+        out
+    }
+
     -- The receiver prefix and the method suffix have different lexical
     -- depths. Both replay and lowering must discharge them in this order.
     pub fn instance_type(
