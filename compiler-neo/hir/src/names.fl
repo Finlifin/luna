@@ -168,22 +168,22 @@ where
     }
 
     fn bind_local_use(*self, frame: Frame, node: AstId) -> !AllocErr void {
-        let ast = self.ast.*;
+        let tree = self.ast.*;
         var stmt = node;
-        while ast.tag(stmt) == AstTag.expr_attributed {
-            let count = ast.child_count(stmt);
+        while tree.tag(stmt) == AstTag.expr_attributed {
+            let count = tree.child_count(stmt);
             return while count == 0usize;
-            stmt = ast.child(stmt, count - 1usize).unwrap();
+            stmt = tree.child(stmt, count - 1usize).unwrap();
         }
-        return while ast.tag(stmt) != AstTag.item_use;
-        let child_count = ast.child_count(stmt);
+        return while tree.tag(stmt) != AstTag.item_use;
+        let child_count = tree.child_count(stmt);
         return while child_count == 0usize;
-        let root_path? = ast.child(stmt, child_count - 1usize) else { return; }
-        let start_tok? = ast.first_token(root_path) else { return; }
-        return while ast.token_kind(start_tok) == TokenKind.punct_at;
+        let root_path? = tree.child(stmt, child_count - 1usize) else { return; }
+        let start_tok? = tree.first_token(root_path) else { return; }
+        return while tree.token_kind(start_tok) == TokenKind.punct_at;
         var dots = 0usize;
         var tok = start_tok;
-        while ast.token_kind(tok) == TokenKind.punct_dot {
+        while tree.token_kind(tok) == TokenKind.punct_dot {
             dots += 1usize;
             let next_tok? = TokenId.new(tok.raw_u32() + 1u32) else { return; }
             tok = next_tok;
@@ -201,6 +201,7 @@ where
             let cur = work_nodes.pop().unwrap();
             let prefix_start = work_starts.pop().unwrap();
             let prefix_len = work_lens.pop().unwrap();
+            let ast = self.ast.*;
             let head? = ast.symbol(cur) else { continue; }
 
             var route = Vec<SymId, .A = A, .allocator = alloc>.new();
@@ -248,9 +249,16 @@ where
                 continue;
             }
 
+            -- Resolving a name can append negative dependencies. Only a
+            -- token classification is needed after that mutation.
+            let wildcard: ?bool = if ast.last_token(cur) is last? do {
+                ast.token_kind(last) == TokenKind.punct_star
+            } else {
+                null
+            }
             let target? = self.local_use_target(frame, dots, route.as_slice())! else { continue; }
-            let last_tok? = ast.last_token(cur) else { continue; }
-            if ast.token_kind(last_tok) == TokenKind.punct_star {
+            let glob? = wildcard else { continue; }
+            if glob {
                 let scope = target match {
                     .module_ref(child) => child,
                     .package_ref(pkg) => {

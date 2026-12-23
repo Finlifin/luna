@@ -325,8 +325,9 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
                     machine.specialize(self.frame.*, source)!,
                 )!;
         } else {
+            let span = b.spans_slice()[id.index()].*;
             let _ = self.jump(CHARGE, ty.raw_u32(), source.raw_u32())!;
-            self.bc.*.cold_spans.push(b.spans_slice()[id.index()].*);
+            self.bc.*.cold_spans.push(span);
             return error ComptimeErr.InvalidBody while self.bc.*.code.len() >= 16777216usize;
         }
 
