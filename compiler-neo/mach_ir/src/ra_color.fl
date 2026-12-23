@@ -1,6 +1,6 @@
 {-
     `luna_mach_ir.ra_color` — Tier C SSA Chordal Decoupled Register Allocator
-    (Braun & Hack CC '09 loop-depth-weighted Bélády MIN spilling + remat-first +
+    (loop-weighted spill cost per live instruction + remat-first +
     Hack/Grund/Goos CC '06 dominator-preorder chordal k-coloring + peer edge-target
     anti-affinity + transitive loop coalescing).
 -}
@@ -17,7 +17,6 @@ use ra_affinity.{
     resolve_incoming_edge_arg_preg,
 }
 use ra_liveness.{
-    INF_DIST,
     LivenessInfo,
     compute_dom_preorder,
     compute_inst_clobber_mask,
@@ -127,7 +126,10 @@ struct EvictOutcome {
     remat_delta: u32,
 }
 
--- 1. Remat-first eviction; 2. Loop-depth-weighted Bélády MIN eviction for an unconstrained def `dv`.
+-- Prefer rematerialization. For a normal eviction, account for the
+-- register budget a value consumes before its final use in this block.
+-- Live-outs have an implicit use at the block boundary. The cost includes
+-- every use, including other blocks, since we spill the whole interval.
 fn try_evict_for_def(
     func: *MachFunc<.A = A, .allocator = alloc>,
     live: *LivenessInfo,
@@ -137,7 +139,8 @@ fn try_evict_for_def(
     vreg_has_any_constraint: *Vec<bool>,
     vreg_spill_protected: *Vec<bool>,
     vreg_weights: *Vec<u64>,
-    vreg_next_dist: *Vec<u32>,
+    last_use: *Vec<i32>,
+    ii: i32,
     input_mask: *Array<u32, 4usize>,
     dv: VReg,
     bk: usize,
@@ -153,7 +156,7 @@ where
                 vreg_has_any_constraint,
                 vreg_spill_protected,
                 vreg_weights,
-                vreg_next_dist,
+                last_use,
                 input_mask,
             )
             and kill(
@@ -194,11 +197,18 @@ where
         return EvictOutcome { reg: vreg_pr, spilled_delta: 0u32, remat_delta: 1u32 }
     }
 
-    -- 2. Loop-depth-weighted Bélády MIN eviction: protect hot inner-loop accumulators (`10^depth`).
+    -- Scale the capped weight before division to retain fractional costs.
+    -- A dead definition needs only scratch space and cannot justify evicting
+    -- a live value. Equal scores favor shorter intervals.
+    let end = last_use.get(dv.index()).unwrap();
+    return EvictOutcome { reg: null, spilled_delta: 0u32, remat_delta: 0u32 } while end <= ii;
     let dv_w = vreg_weights.get(dv.index()).unwrap();
-    let dv_dist = vreg_next_dist.get(dv.index()).unwrap();
+    -- A tied or fixed use can extend the register commitment beyond the
+    -- nominal last use. Compare raw costs when that horizon is unknown.
+    let constrained = vreg_spill_protected.get(dv.index()).unwrap();
+    let dv_dist = if constrained { 1u64 } else { (end - ii).as(u64) }
     var best_ai: ?usize = null;
-    var best_w = dv_w;
+    var best_w = dv_w * 65536u64 / dv_dist;
     var best_dist = dv_dist;
     var best_reg: ?PReg = null;
     for ai in 0usize..active_vregs.len() {
@@ -210,8 +220,10 @@ where
                 let abit = 1u32.wrapping_shl(ap.hw_index().as(u32));
                 continue while builtin.math.bit_and(input_mask[bk].*, abit) != 0u32;
                 continue while builtin.math.bit_and(dv_clobber_forbid, abit) != 0u32;
-                let aw = vreg_weights.get(av.index()).unwrap();
-                let adist = vreg_next_dist.get(av.index()).unwrap();
+                let last = last_use.get(av.index()).unwrap();
+                continue while last <= ii;
+                let adist = if constrained { 1u64 } else { (last - ii).as(u64) }
+                let aw = vreg_weights.get(av.index()).unwrap() * 65536u64 / adist;
                 if aw < best_w or (aw == best_w and adist > best_dist) {
                     best_w = aw;
                     best_dist = adist;
@@ -236,7 +248,7 @@ where
     EvictOutcome { reg: null, spilled_delta: 0u32, remat_delta: 0u32 }
 }
 
--- Tier C: SSA Chordal Decoupled Spilling (loop-depth-weighted Bélády MIN + remat-first) +
+-- Tier C: SSA Chordal Decoupled Spilling (loop-weighted cost per live instruction + remat-first) +
 -- Dominator-Preorder Chordal k-Coloring + Zero-Copy Loop Coalescing + Parallel Copy Lowering.
 pub fn allocate_chordal(
     func: *MachFunc<.A = A, .allocator = alloc>,
@@ -259,26 +271,17 @@ where
     let vreg_affinity = compute_vreg_affinities(func);
     let peer_avoid = EdgePeerAvoid.build(func);
 
-    -- Phase 1: Precompute per-VReg fixed/tied constraints and global next-use distance (Bélády MIN).
+    -- Phase 1: Precompute per-VReg fixed/tied constraints.
     -- `vreg_spill_protected` protects `.fixed_use` and `.tied` VRegs while allowing active
     -- `fixed_def`-only VRegs to be spilled (`ra_spill.fl` stores `req -> stack` after the fixed
     -- def and reloads later unconstrained uses into scratch regs).
     var spilled = Vec<bool>.new();
-    var vreg_next_dist = Vec<u32>.new();
     var vreg_has_any_constraint = Vec<bool>.new();
     var vreg_spill_protected = Vec<bool>.new();
     for vi in 0usize..vc {
         spilled.push(false);
         vreg_has_any_constraint.push(false);
         vreg_spill_protected.push(false);
-        var min_d = INF_DIST;
-        for bi in 0usize..nb {
-            let d = live.dist_in(bi, vi);
-            if d < min_d {
-                min_d = d;
-            }
-        }
-        vreg_next_dist.push(min_d);
     }
     for bi in 0usize..nb {
         let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
@@ -760,7 +763,8 @@ where
                                 vreg_has_any_constraint.ref,
                                 vreg_spill_protected.ref,
                                 vreg_weights.ref,
-                                vreg_next_dist.ref,
+                                last_use.ref,
+                                ii.as(i32),
                                 input_mask.ref,
                                 dv,
                                 bk,

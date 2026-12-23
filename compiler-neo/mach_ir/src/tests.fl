@@ -1053,6 +1053,38 @@ test zero_copy_loop_coalescing_eliminates_backedge_moves_in_spl_and_chordal {
     verify_allocation(f_ch.ref, target).unwrap();
 }
 
+test pressure_keeps_short_results_over_long_sparse_values {
+    var strings = StringPool.new();
+    let sym = strings.intern("demo.short_interval").unwrap();
+    var f = MachFunc.new(sym);
+    let block = f.add_block().unwrap();
+    let distant = f.new_vreg(.gpr64).unwrap();
+    let near = f.new_vreg(.gpr64).unwrap();
+    let next = f.new_vreg(.gpr64).unwrap();
+    let first = f.push_inst(1u16, [MachOperand.def_reg(near, .gpr64)].as_slice()).unwrap();
+    let consume = f.push_inst(2u16, [MachOperand.use_reg(near, .gpr64)].as_slice()).unwrap();
+    let second = f.push_inst(1u16, [MachOperand.def_reg(next, .gpr64)].as_slice()).unwrap();
+    let reuse = f.push_inst(2u16, [MachOperand.use_reg(next, .gpr64)].as_slice()).unwrap();
+    let last = f.push_inst(2u16, [MachOperand.use_reg(distant, .gpr64)].as_slice()).unwrap();
+    f.set_block_contents(
+        block,
+        [first, consume, second, reuse, last].as_slice(),
+        [distant].as_slice(),
+        Slice<MachBlockId>.empty(),
+        Slice<MachBlockId>.empty(),
+        Slice<VReg>.empty(),
+    ).unwrap();
+
+    -- One spill lets both disjoint temporaries use the only register.
+    var target = RegTargetConfig.x86_64_flurry_fast();
+    target.gpr_allocable_mask = 1u32;
+    let result = allocate_chordal(f.ref, target).unwrap();
+    std.panic.assert_eq(result.spilled_vregs, 1u32);
+    std.panic.assert(f.assigned_loc(distant).unwrap().as_stack_slot().is_some());
+    std.panic.assert(f.assigned_loc(near).unwrap().as_reg().is_some());
+    std.panic.assert_eq(f.assigned_loc(near).unwrap(), f.assigned_loc(next).unwrap());
+}
+
 test remat_first_and_loop_depth_weighted_eviction_protect_hot_accumulators {
     var strings = StringPool.new();
     let sym = strings.intern("demo.remat_and_weights").unwrap();
