@@ -540,6 +540,7 @@ where
         quote fa: lift *FA,
     {
         let n_nodes = graph.node_count();
+        self.projection_links.try_reserve(n_nodes)!;
         self.node_use_count.try_reserve(n_nodes)!;
         self.node_fp_use_count.try_reserve(n_nodes)!;
         self.node_branch_use_count.try_reserve(n_nodes)!;
@@ -549,6 +550,7 @@ where
         self.node_addr_fold_use_count.try_reserve(n_nodes)!;
         self.node_max_region_out.try_reserve(n_nodes)!;
         for _ in 0usize..n_nodes {
+            self.projection_links.try_push(u32.MAX)!;
             self.node_use_count.try_push(0u32)!;
             self.node_fp_use_count.try_push(0u32)!;
             self.node_branch_use_count.try_push(0u32)!;
@@ -597,6 +599,14 @@ where
                         let s = fv.slot_index();
                         if s < n_nodes {
                             self.node_use_count.set(s, self.node_use_count.get(s).unwrap() + 1u32);
+                            -- A load cannot also be a projection. Use one
+                            -- column for load heads and field successors.
+                            if vi == 0usize and (hot.op == .field_get or hot.op == .enum_tag_get)
+                                and graph.hot_row(FlowNodeId.from_index(s).unwrap()).unwrap().op == .mem_load
+                            {
+                                self.projection_links.set(ni, self.projection_links.get(s).unwrap());
+                                self.projection_links.set(s, nid.raw_u32());
+                            }
                             if scalar_fp and vi < 2usize and graph.region_of(FlowNodeId.from_index(s).unwrap()) == hot.region {
                                 self.node_fp_use_count.set(s, self.node_fp_use_count.get(s).unwrap() + 1u32);
                             }

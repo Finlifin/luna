@@ -1789,6 +1789,33 @@ test native_opt_view_env {
     assert_native_tpde_and_max_opt_exit("opt-view_env", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_project_branch {
+    let source =
+        "struct Row { a: u64, b: u32, c: u16, d: u8, e: u64 }\n"
+        "derive Clone, Copy for Row;\n"
+        "fn select(row: *Row, first: bool) -> u64 {\n"
+        "    let copy = row.*;\n"
+        "    row.a.* = 0u64;\n"
+        "    row.d.* = 0u8;\n"
+        "    if first {\n"
+        "        copy.a + copy.d.as(u64) + copy.b.as(u64)\n"
+        "    } else {\n"
+        "        copy.a + copy.d.as(u64) + copy.c.as(u64)\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var row = Row { a: 12u64, b: 4u32, c: 8u16, d: 3u8, e: 99u64 }\n"
+        "    let left = select(row.ref, true);\n"
+        "    return 1i32 while row.a != 0u64 or row.d != 0u8;\n"
+        "    row.a = 12u64;\n"
+        "    row.d = 3u8;\n"
+        "    let right = select(row.ref, false);\n"
+        "    return 2i32 while left != 19u64 or right != 23u64;\n"
+        "    (left + right).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-project_branch", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

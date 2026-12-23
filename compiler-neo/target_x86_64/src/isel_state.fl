@@ -270,6 +270,7 @@ where
     block_zext32_vregs: Vec<VReg, .A = A, .allocator = alloc>,
 
     -- Pre-analysis: branch-only `scalar_cmp` elision, single-use `shl 32` / `mask32` / `scaled` / `addr` fusion, and `region_out`.
+    projection_links: Vec<u32, .A = A, .allocator = alloc>,
     node_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_fp_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_branch_use_count: Vec<u32, .A = A, .allocator = alloc>,
@@ -889,12 +890,52 @@ where
         true
     }
 
-    -- A by-value aggregate normally has a stack snapshot. Its original
-    -- address can serve scalar field reads only when all uses are covered
-    -- in this read-only window. A write, escape or control edge ends it.
+    -- In a read-only prefix of the same block the original address
+    -- remains valid. Leave the loads at their uses to shorten live ranges.
+    fn can_defer_fields(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        row: FlowRegionRow,
+        ni: usize,
+        value: FlowValId,
+        count: u32,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        var remaining = count;
+        let stop = row.nodes.len_usize().min(ni + 33usize);
+        for i in (ni + 1usize)..stop {
+            let raw? = graph.extra_word(row.nodes.start_usize() + i) else { return false; }
+            let id? = FlowNodeId.new(raw) else { return false; }
+            let hot? = graph.hot_row(id) else { return false; }
+            continue while hot.flags.is_dead;
+            return false while hot.flags.is_volatile;
+            if hot.op == .field_get or hot.op == .enum_tag_get {
+                let field? = graph.decode_packet(id) else { return false; }
+                continue while graph.packet_val_in(field, 0usize) != value;
+                remaining -= 1u32;
+                return true while remaining == 0u32;
+            } else if hot.op != .mem_load {
+                return false while hot.flags.has_state_edge or not hot.flags.no_trap
+                    or not (hot.op matches .float_binary or .float_unary or .int_binary
+                        or .int_unary or .const_int or .const_float or .scalar_conv or .scalar_cmp);
+            }
+        }
+        false
+    }
+
+    -- Take the snapshot at the original read, before any writes or
+    -- control transfers. Each scalar projection gets its own SSA value.
+    -- Repeated fields reuse the first read even in sibling regions.
+    -- A non-projection use (including a region result) keeps the whole
+    -- object in memory. Count those uses in the same pass as the links.
     fn try_project_aggregate_load(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         row: FlowRegionRow,
         ni: usize,
         nid: FlowNodeId,
@@ -909,45 +950,72 @@ where
         return false while bytes <= 8u32 or graph.packet_aux(packet, 0usize) != 0u32;
         let ptr? = graph.packet_val_in(packet, 0usize) else { return false; }
         let value = FlowValId.out_at(nid.raw_u32()).unwrap();
-        var remaining = self.node_use_count.get(nid.index()).unwrap_or(0u32);
-        return false while remaining == 0u32 or self.lookup_existing_val_vreg(value).is_some();
-        -- Re-reading overlapping fields can extend live ranges and
-        -- multiply memory traffic. Fold only disjoint projections.
-        return false while bytes > 64u32;
-        var covered = 0u64;
-        let stop = row.nodes.len_usize().min(ni + 33usize);
-        for i in (ni + 1usize)..stop {
-            let raw? = graph.extra_word(row.nodes.start_usize() + i) else { return false; }
-            let id? = FlowNodeId.new(raw) else { return false; }
+        let count = self.node_use_count.get(nid.index()).unwrap_or(0u32);
+        return false while count == 0u32 or count > 8u32 or self.lookup_existing_val_vreg(value).is_some();
+        -- Limit the number of inputs kept live together. Use the
+        -- stack implementation for larger snapshots or mixed uses.
+        var distinct = true;
+        var scalar_words = true;
+        var next = self.projection_links.get(nid.index()).unwrap();
+        var offsets = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        var widths = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        var fields = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        for i in 0usize..count.as(usize) {
+            return false while next == u32.MAX;
+            let id? = FlowNodeId.new(next) else { return false; }
             let hot? = graph.hot_row(id) else { return false; }
-            continue while hot.flags.is_dead;
+            -- A scalar field read carries the snapshot storage chain.
+            -- Emit it at the original load with conservative chain zero.
             return false while hot.flags.is_volatile;
-            if hot.op == .field_get {
-                let field? = graph.decode_packet(id) else { return false; }
-                continue while graph.packet_val_in(field, 0usize) != value;
-                let offset? = graph.packet_aux(field, 1usize) else { return false; }
-                let width? = graph.packet_aux(field, 2usize) else { return false; }
-                return false while graph.packet_aux(field, 3usize) != 1u32
-                    or not (width == 1u32 or width == 2u32 or width == 4u32 or width == 8u32)
-                    or offset > bytes - width;
-                let mask = (1u64.wrapping_shl(width) - 1u64).wrapping_shl(offset);
-                return false while builtin.math.bit_and(covered, mask) != 0u64;
-                covered = builtin.math.bit_or(covered, mask);
-                remaining -= 1u32;
-                if remaining == 0u32 {
-                    let src = self.try_get_val_vreg(ptr, RegClass.gpr64)!;
-                    return false while self.func.vreg_class(src) != RegClass.gpr64;
-                    self.try_ensure_node(nid.index())!;
-                    self.node_to_vreg.set(nid.index(), src);
-                    return true;
-                }
-            } else if hot.op != .mem_load {
-                return false while hot.flags.has_state_edge or not hot.flags.no_trap
-                    or not (hot.op matches .float_binary or .float_unary or .int_binary
-                        or .int_unary or .const_int or .const_float or .scalar_conv or .scalar_cmp);
+            let field? = graph.decode_packet(id) else { return false; }
+            let base = if hot.op == .field_get { 1usize } else { 0usize }
+            let offset? = graph.packet_aux(field, base) else { return false; }
+            let width? = graph.packet_aux(field, base + 1usize) else { return false; }
+            return false while graph.packet_aux(field, base + 2usize) != 1u32
+                or not (width == 1u32 or width == 2u32 or width == 4u32 or width == 8u32)
+                or offset > bytes - width or offset > i32.MAX.as(u32);
+            if self.scalar_load_class(id.index(), hot, width) != .gpr64 { scalar_words = false; }
+            let index = count.as(usize) - 1usize - i;
+            for k in (index + 1usize)..count.as(usize) {
+                if offsets[k].* == offset and widths[k].* == width { distinct = false; }
             }
+            fields[index].* = next;
+            offsets[index].* = offset;
+            widths[index].* = width;
+            next = self.projection_links.get(id.index()).unwrap();
         }
-        false
+        return false while next != u32.MAX;
+        let deferred = distinct and bytes <= 64u32 and self.can_defer_fields(graph, row, ni, value, count);
+        -- Eager projection spans control edges. Restrict it to small
+        -- integer snapshots so XMM temporaries stay local to their block.
+        return false while not deferred and (not scalar_words or bytes > 32u32);
+        let src = self.try_get_val_vreg(ptr, RegClass.gpr64)!;
+        return false while self.func.vreg_class(src) != RegClass.gpr64;
+        self.try_ensure_node(nid.index())!;
+        self.node_to_vreg.set(nid.index(), src);
+        return true while deferred;
+        for i in 0usize..count.as(usize) {
+            let id = FlowNodeId.new(fields[i].*).unwrap();
+            let slot = id.index();
+            self.try_ensure_node(slot)!;
+            var repeated = false;
+            for k in 0usize..i {
+                continue while offsets[k].* != offsets[i].* or widths[k].* != widths[i].*;
+                let prior = FlowNodeId.new(fields[k].*).unwrap().index();
+                self.node_to_vreg.set(slot, self.node_to_vreg.get(prior).unwrap());
+                self.node_is_sext32.set(slot, self.node_is_sext32.get(prior).unwrap());
+                self.node_is_zext32.set(slot, self.node_is_zext32.get(prior).unwrap());
+                repeated = true;
+                break;
+            }
+            if not repeated {
+                self.try_lower_field_get(graph, insts, id, graph.hot_row(id).unwrap(), slot)!;
+            }
+            -- A verified projection cannot consume itself. A self-link
+            -- therefore marks a field already defined at snapshot time.
+            self.projection_links.set(slot, id.raw_u32());
+        }
+        true
     }
 
     -- Prove a private result slot can use the caller's buffer. Count
@@ -1503,7 +1571,11 @@ where
                 or .opt_some
                 or .dyn_cast => self.try_lower_scalar_conv(graph, bb.insts.ref, nid, hot, out_slot)!,
                 .field_get
-                or .enum_tag_get => self.try_lower_field_get(graph, bb.insts.ref, nid, hot, out_slot)!,
+                or .enum_tag_get => {
+                    if self.projection_links.get(out_slot) != nid.raw_u32() {
+                        self.try_lower_field_get(graph, bb.insts.ref, nid, hot, out_slot)!;
+                    }
+                },
                 .bit_index
                 or .bit_slice
                 or .bit_window => self.try_lower_bit_extract(graph, bb.insts.ref, nid, hot, out_slot)!,
@@ -1514,7 +1586,7 @@ where
                 .mem_load => {
                     let projected = not hot.flags.is_volatile
                         and (self.try_forward_word(graph, row, ni, nid)!
-                            or self.try_project_aggregate_load(graph, row, ni, nid)!);
+                            or self.try_project_aggregate_load(graph, bb.insts.ref, row, ni, nid)!);
                     if not projected {
                         self.try_lower_mem_load(graph, bb.insts.ref, nid, hot, out_slot)!;
                     }
