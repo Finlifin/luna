@@ -787,7 +787,7 @@ impl Analysis {
                         .register(subject),
                         reg,
                         id,
-                        .project = field_index(body, field),
+                        .project = field_index(self.body.*, field),
                         .layout = true,
                     )!;
             },
@@ -1483,7 +1483,6 @@ impl Analysis {
             return drop_effects
                 .opaque_drop(resources, self.output.calls, id, false, .projected = projected);
         }
-        let fields = self.drop_calls.*.unwrap().fields.as_slice();
         for i in 0usize..sites.len() {
             let cleanup = sites[i].*;
             let idx? = cleanup.witness else {
@@ -1499,7 +1498,7 @@ impl Analysis {
                 self.output.calls,
                 cleanup,
                 idx,
-                fields,
+                self.drop_calls.*.unwrap().fields.as_slice(),
                 .projected = projected,
                 .empty_views = self.empty_views.*,
             )!;
@@ -1697,7 +1696,7 @@ impl Analysis {
                     .opaque_operand(
                         graph,
                         id,
-                        site.argument(body, i)!,
+                        site.argument(self.body.*, i)!,
                         unknown_contract and not confined and not through_result and not unsafe_ffi,
                         infer_result and not confined,
                         .projected = projected,
@@ -1707,7 +1706,7 @@ impl Analysis {
             }
 
             for i in 0usize..site.environments.len_usize() {
-                let actual = extra_expr(body, site.environments, i)!;
+                let actual = extra_expr(self.body.*, site.environments, i)!;
                 self.opaque_operand(graph, id, actual, unknown_contract, infer_result, .observe = observe)!;
             }
         }
@@ -1720,11 +1719,12 @@ impl Analysis {
         for i in 0usize..d.renewed_results.len() {
             let formal = d.renewed_results.get(i).unwrap();
             if d.renewed_results.len() > 1usize {
-                let input = site.argument(body, formal.ordinal.as(usize))!;
+                let input = site.argument(self.body.*, formal.ordinal.as(usize))!;
                 let (operand, _)? = self.projected_input(input, formal)! else { continue; }
                 var root_op = operand;
                 for _ in 0usize..Place.MAX_DEPTH.as(usize) {
-                    let op_view = BodyExprView<.body = body> { id: root_op }
+                    let source = self.body.*;
+                    let op_view = BodyExprView<.body = source> { id: root_op }
                     op_view match {
                         .memory(.field { op: _, pointer, index: _ }) => {
                             root_op = pointer;
@@ -1765,14 +1765,14 @@ impl Analysis {
             }
             results.push(result);
         }
-        let call_scalar_result = if body.ty_of(id) is call_ty? do {
-            element_origins.dependency_free(fc, call_ty)
+        let call_scalar_result = if self.body.*.ty_of(id) is call_ty? do {
+            element_origins.dependency_free(self.fc.*, call_ty)
         } else {
             false
         }
         let empty_elements =
             (d.transports_elements
-                and element_origins.dependency_free(fc, body.ty_of(id).unwrap(), .transported = true))
+                and element_origins.dependency_free(self.fc.*, self.body.*.ty_of(id).unwrap(), .transported = true))
                 or ((not d.declared_bound or d.parametric_returns) and call_scalar_result);
         for i in 0usize..d.facts.len() {
             let fact = d.facts.get(i).unwrap();
@@ -1795,7 +1795,7 @@ impl Analysis {
                     continue;
                 }
                 let from = self.origins(graph, site, id, fact.place)!;
-                self.output.resources.record_trait_origins(fact.target, from.as_slice(), id, .fc = fc)!;
+                self.output.resources.record_trait_origins(fact.target, from.as_slice(), id, .fc = self.fc.*)!;
                 self.output.calls.purity.* = 0u8;
                 var f = self.output.calls.flags.*;
                 f.no_sync = false;
@@ -1862,8 +1862,8 @@ impl Analysis {
                             prev_fact,
                             id,
                             self.output.resources,
-                            .fc = fc,
-                            .body = body,
+                            .fc = self.fc.*,
+                            .body = self.body.*,
                             .ptc = self.ptc.*,
                             .preserve_structural_root = keep_cell_ptr,
                         )!;
@@ -1884,7 +1884,7 @@ impl Analysis {
             for i in 0usize..pending.len() {
                 let f = pending.get(i).unwrap();
                 continue while pass == 1usize != (f.action matches .kill or .move);
-                graph.apply(f, id, self.output.resources, .fc = fc, .body = body, .ptc = self.ptc.*)!;
+                graph.apply(f, id, self.output.resources, .fc = self.fc.*, .body = self.body.*, .ptc = self.ptc.*)!;
             }
         }
         if
@@ -1902,14 +1902,13 @@ impl Analysis {
 }
 
 fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
-    let fc = ctx.fc.*;
-    let body = ctx.body.*;
-    let locals = body.locals_slice();
+    let count = ctx.body.*.locals_slice().len();
     var start = DependencyGraph {}
     ctx.root.* = region.root;
     ctx.captures.* = ExtraSlice.EMPTY;
 
     if region.closure is expr? do {
+        let body = ctx.body.*;
         let v = BodyExprView<.body = body> { id: expr }
         let .closure(c) = v else { return error VerifyErr.CfgMalformed; }
         ctx.captures.* = c.captures;
@@ -1918,22 +1917,22 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
         for i in 0usize..c.parameters.len_usize() {
             let slot =
                 LocalIdx
-                    .new(body.extra_slice()[c.parameters.start_usize() + i].*)
+                    .new(ctx.body.*.extra_slice()[c.parameters.start_usize() + i].*)
                     .ok_or(VerifyErr.CfgMalformed)!;
-            return error VerifyErr.CfgMalformed while slot.index() >= body.locals_slice().len();
+            return error VerifyErr.CfgMalformed while slot.index() >= ctx.body.*.locals_slice().len();
 
-            let local = body.locals_slice()[slot.index()].*;
-            if not local.is_comptime and carries_view(fc, local.ty, 0u32, .ptc = ctx.ptc.*) {
+            let local = ctx.body.*.locals_slice()[slot.index()].*;
+            if not local.is_comptime and carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*) {
                 start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) }, .structural = true);
             }
         }
 
         for i in 0usize..c.captures.len_usize() / 4usize {
             let slot = ctx.capture(i.as(u32))!;
-            return error VerifyErr.CfgMalformed while slot.index() >= body.locals_slice().len();
+            return error VerifyErr.CfgMalformed while slot.index() >= ctx.body.*.locals_slice().len();
 
-            let local = body.locals_slice()[slot.index()].*;
-            if not local.is_comptime and carries_view(fc, local.ty, 0u32, .ptc = ctx.ptc.*) {
+            let local = ctx.body.*.locals_slice()[slot.index()].*;
+            if not local.is_comptime and carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*) {
                 start
                     .depend(
                         .local(slot),
@@ -1946,17 +1945,17 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
 
         return start;
     }
-    for i in 0usize..locals.len() {
-        let slot = body.locals_slice()[i].*;
+    for i in 0usize..count {
+        let slot = ctx.body.*.locals_slice()[i].*;
 
         -- A comptime value has no caller-owned runtime storage. Quoted
         -- runtime carriers are distinct environment slots and retain roots.
         continue while slot.is_comptime;
         continue while not slot.is_param and not slot.is_env_param;
-        continue while not carries_view(fc, slot.ty, 0u32, .ptc = ctx.ptc.*);
+        continue while not carries_view(ctx.fc.*, slot.ty, 0u32, .ptc = ctx.ptc.*);
 
         let l = LocalIdx.new(i.as(u32)).unwrap();
-        start.depend(.local(l), Place.local(body, l)!, .structural = true);
+        start.depend(.local(l), Place.local(ctx.body.*, l)!, .structural = true);
     }
     start
 }

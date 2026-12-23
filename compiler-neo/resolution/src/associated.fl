@@ -182,7 +182,7 @@ where
         current.ref.args.extend_from_slice(args);
     }
 
-    search.ref.normalize_in<fcu>(current, phase, 0u32)
+    search.ref.normalize_in(current, phase, 0u32)
 }
 
 fn witness_layer(kind: luna_body_ir.WitnessKind) -> ?u8 =

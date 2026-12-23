@@ -435,7 +435,7 @@ where
         initial: associated.Projection,
         phase: ?StagePhase,
         depth: u32,
-    ) -> solver.AssocOutcome where quote fcu: *Fcu {
+    ) -> solver.AssocOutcome {
         var current = initial;
         var path = Vec<TypeRef>.new();
         for _ in 0usize..64usize {
@@ -444,7 +444,7 @@ where
             let required = if path.is_empty() and phase.is_some() {
                 phase.unwrap()
             } else {
-                associated.slot_phase(fcu, current.ref)! {
+                associated.slot_phase(self.unit.*, current.ref)! {
                     err => return .selection_failed(.invalid_image(err)),
                 }
             }
@@ -464,39 +464,39 @@ where
                     ...,
                 } => return .blocked { wait_key: wait_key, observed_gen: observed_gen },
 
-                .no_matching_impl => return associated.preserve(fcu, current.ref),
+                .no_matching_impl => return associated.preserve(self.unit.*, current.ref),
                 .budget_exceeded => return .budget_exceeded,
                 _ => return .selection_failed(pick.outcome),
             }
 
             let e? = pick.entry else { return .not_found; }
-            return associated.preserve(fcu, current.ref) while current.index >= e.assoc_types.len_usize();
+            return associated.preserve(self.unit.*, current.ref) while current.index >= e.assoc_types.len_usize();
             if associated.witness_layer(record.kind) is winner_layer? do {
                 if self.has_specialization_override(query, e, winner_layer) {
-                    return associated.preserve(fcu, current.ref);
+                    return associated.preserve(self.unit.*, current.ref);
                 }
             }
             let slot = e.assoc_types.start_usize() + current.index;
-            let term = fcu.impl_term(e.lane, slot)! {
+            let term = self.unit.*.impl_term(e.lane, slot)! {
                 err => return .selection_failed(.invalid_image(err)),
             }
 
-            let vacant = associated.unassigned(fcu, e, current.index, term)! {
+            let vacant = associated.unassigned(self.unit.*, e, current.index, term)! {
                 err => return .selection_failed(.invalid_image(err)),
             }
 
             return .not_found while vacant;
-            let result = fcu.pool.subst_term(term, pick.inputs.as_slice());
+            let result = self.unit.*.pool.subst_term(term, pick.inputs.as_slice());
             return .normalized(
                 result,
-            ) while fcu.pool.tag_of(result.core) != luna_pool.RawTermTag.associated_type;
+            ) while self.unit.*.pool.tag_of(result.core) != luna_pool.RawTermTag.associated_type;
 
             for i in 0usize..path.len() {
                 return .cycle while path.get(i) == result;
             }
 
             path.push(result);
-            let next? = associated.decode(fcu, result) else { return .not_found; }
+            let next? = associated.decode(self.unit.*, result) else { return .not_found; }
             current = next;
         }
         solver.AssocOutcome.budget_exceeded
@@ -611,11 +611,11 @@ where
     }
 
     fn normalize_associated_call(*self, initial: TypeRef, depth: u32) -> solver.AssocOutcome {
-        let unit = self.unit.*;
-        let pool = unit.pool;
         var current = initial;
         var seen = Vec<TypeRef>.new();
         for _ in 0usize..64usize {
+            let unit = self.unit.*;
+            let pool = unit.pool;
             let tag = pool.tag_of(current.core);
             if tag == luna_pool.RawTermTag.associated_type {
                 return self.normalize_projection(current, depth);
@@ -701,46 +701,48 @@ where
                 }
             }
             let slot = e.assoc_types.start_usize() + index;
-            let term = unit.impl_term(e.lane, slot)! {
+            let selected_unit = self.unit.*;
+            let selected_pool = selected_unit.pool;
+            let term = selected_unit.impl_term(e.lane, slot)! {
                 err => return .selection_failed(.invalid_image(err)),
             }
-            let vacant = associated.unassigned(unit, e, index, term)! {
+            let vacant = associated.unassigned(selected_unit, e, index, term)! {
                 err => return .selection_failed(.invalid_image(err)),
             }
             return .rigid_projection(current) while vacant;
-            let resolved_fn = pool.subst_term(term, pick.inputs.as_slice());
-            let fn_tag = pool.tag_of(resolved_fn.core);
+            let resolved_fn = selected_pool.subst_term(term, pick.inputs.as_slice());
+            let fn_tag = selected_pool.tag_of(resolved_fn.core);
             return .rigid_projection(
                 current,
             ) while fn_tag != luna_pool.RawTermTag.val_fn_nullary and fn_tag != luna_pool.RawTermTag.val_fn;
 
             let fn_raw = if fn_tag == luna_pool.RawTermTag.val_fn {
-                pool.extra_word(resolved_fn.core, 0usize).unwrap()
+                selected_pool.extra_word(resolved_fn.core, 0usize).unwrap()
             } else {
-                pool.data_of(resolved_fn.core)
+                selected_pool.data_of(resolved_fn.core)
             }
             let fn_decl? = DeclId.new(fn_raw) else { return .rigid_projection(current); }
-            let fn_sig = unit.signature(fn_decl)! {
+            let fn_sig = selected_unit.signature(fn_decl)! {
                 err => return .selection_failed(.invalid_image(err)),
             }
             let sig_ty? = fn_sig else { return .rigid_projection(current); }
-            let core? = pool.function_core(sig_ty.term()) else { return .rigid_projection(current); }
-            let expected_arity = pool.extra_word(core, 1usize).unwrap().as(usize);
+            let core? = selected_pool.function_core(sig_ty.term()) else { return .rigid_projection(current); }
+            let expected_arity = selected_pool.extra_word(core, 1usize).unwrap().as(usize);
             return .rigid_projection(current) while call_args.len() != expected_arity;
 
-            let body_const = unit.const_value(fn_decl)! {
+            let body_const = selected_unit.const_value(fn_decl)! {
                 err => return .selection_failed(.invalid_image(err)),
             }
             let found_const? = body_const else { return .rigid_projection(current); }
             let .type_value(body_ty) = found_const else { return .rigid_projection(current); }
             let body = body_ty.term();
-            return .rigid_projection(current) while contains_rigid_type(pool, body, 0u32);
+            return .rigid_projection(current) while contains_rigid_type(selected_pool, body, 0u32);
 
             var captures = Vec<TypeRef>.new();
             if fn_tag == luna_pool.RawTermTag.val_fn {
-                let cap_count = pool.extra_word(resolved_fn.core, 1usize).unwrap().as(usize);
+                let cap_count = selected_pool.extra_word(resolved_fn.core, 1usize).unwrap().as(usize);
                 for i in 0usize..cap_count {
-                    let cap? = associated.project(pool, resolved_fn, 2usize + i) else {
+                    let cap? = associated.project(selected_pool, resolved_fn, 2usize + i) else {
                         return .rigid_projection(current);
                     }
                     captures.push(cap);
@@ -748,28 +750,28 @@ where
             }
 
             let closed = [body];
-            let next: TypeRef = if luna_pool.all_closed(pool, closed.as_slice()) {
+            let next: TypeRef = if luna_pool.all_closed(selected_pool, closed.as_slice()) {
                 TypeRef.pure_core(body)
             } else if call_args.is_empty() {
                 if captures.is_empty() {
                     TypeRef.pure_core(body)
                 } else {
-                    pool.subst_term(body, captures.as_slice())
+                    selected_pool.subst_term(body, captures.as_slice())
                 }
             } else if captures.is_empty() {
-                pool.subst_term(body, call_args.as_slice())
+                selected_pool.subst_term(body, call_args.as_slice())
             } else {
                 var lifted = Vec<TypeRef>.new();
                 for i in 0usize..call_args.len() {
                     let arg = call_args.get(i).unwrap();
                     return .rigid_projection(current) while arg.has_runtime_env();
-                    let t = pool.try_lift_under_binders(arg.core, 1u32)! {
+                    let t = selected_pool.try_lift_under_binders(arg.core, 1u32)! {
                         _ => return .selection_failed(.allocation_failed),
                     }
                     lifted.push(TypeRef.pure_core(t));
                 }
-                let body_type = pool.subst_term(body, lifted.as_slice());
-                pool.subst_term(body_type.core, captures.as_slice())
+                let body_type = selected_pool.subst_term(body, lifted.as_slice());
+                selected_pool.subst_term(body_type.core, captures.as_slice())
             }
             current = next;
         }
@@ -786,7 +788,7 @@ where
             let projection? = associated.decode(unit, value) else {
                 return .selection_failed(.invalid_image(.InvalidRecord));
             }
-            self.normalize_in<unit>(projection, null, depth)
+            self.normalize_in(projection, null, depth)
         }
         let .rigid_projection(slot) = resolved else { return resolved; }
         return resolved while slot.has_runtime_env() or self.ptc.*.assumptions.is_empty();
@@ -914,19 +916,18 @@ where
         phase: StagePhase,
         depth: u32,
     ) -> !TrialErr void {
-        let pool = self.unit.*.pool;
         let fact: PtcProp = clause match {
             .either(_, _) => return error TrialErr.InvalidImage(.InvalidRecord),
             .test_type(t, code) => {
                 let value = self.requirement_term(t, inputs, depth)!;
                 let subject = value.core;
-                let raw = if overlay.abstract_head(pool.tag_of(subject)) {
+                let raw = if overlay.abstract_head(self.unit.*.pool.tag_of(subject)) {
                     self.constructor_of(subject)!.unwrap_or(subject)
                 } else {
                     subject
                 }
 
-                let tag = pool.tag_of(raw);
+                let tag = self.unit.*.pool.tag_of(raw);
                 let axis = code % 0x80000000u32;
                 let open_term = overlay.abstract_head(tag) or tag == luna_pool.RawTermTag.comptime_call;
                 let known_axis = if axis < 16u32 {
@@ -968,17 +969,17 @@ where
 
                 let check: PtcProp = when {
                     unequal => .ty_neq(x.core, y.core),
-                    pool.sort(x.core) == .comptime_val => .val_eq(x.core, y.core),
+                    self.unit.*.pool.sort(x.core) == .comptime_val => .val_eq(x.core, y.core),
                     else => .ty_eq(x.core, y.core),
                 }
 
                 self.discharge(check)! {
                     .Failed(.unresolved_requirement(.unprovable)) => {
                         if
-                            pool.sort(x.core) == .ty
-                                and pool.sort(y.core) == .ty
-                                and (contains_runtime_val(pool, x.core, 0u32)
-                                    or contains_runtime_val(pool, y.core, 0u32))
+                            self.unit.*.pool.sort(x.core) == .ty
+                                and self.unit.*.pool.sort(y.core) == .ty
+                                and (contains_runtime_val(self.unit.*.pool, x.core, 0u32)
+                                    or contains_runtime_val(self.unit.*.pool, y.core, 0u32))
                         {
                             self.open_qualifier.* = ImplRequirement.equal(x.core, y.core);
                         }
@@ -998,13 +999,13 @@ where
                         return error TrialErr
                             .InvalidImage(
                                 .InvalidRecord,
-                            ) while pool.tag_of(head) != luna_pool.RawTermTag.nominal;
-                        let n = pool.extra_word(head, 1usize).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
+                            ) while self.unit.*.pool.tag_of(head) != luna_pool.RawTermTag.nominal;
+                        let n = self.unit.*.pool.extra_word(head, 1usize).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
                         return error TrialErr.InvalidImage(.InvalidRecord) while n == 0u32;
 
                         for i in 0usize..n.as(usize) {
                             let raw =
-                                pool
+                                self.unit.*.pool
                                     .extra_word(head, 2usize + i)
                                     .ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
                             let term = TermId.from_raw(raw).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
@@ -1012,7 +1013,7 @@ where
                         }
 
                         DeclId
-                            .new(pool.extra_word(head, 0usize).unwrap())
+                            .new(self.unit.*.pool.extra_word(head, 0usize).unwrap())
                             .ok_or(TrialErr.InvalidImage(.InvalidRecord))!
                     },
 

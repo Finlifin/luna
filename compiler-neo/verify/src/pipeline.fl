@@ -655,8 +655,11 @@ fn check_impl_subst_read_only(
             let elem = subst[i].*;
             continue while fc.pool.sort(elem.core) != .ty;
             any_ty = true;
-            let self_slice = [elem];
-            let args = if self_arg { self_slice.as_slice() } else { Slice<luna_pool.TypeRef>.empty() }
+            let args = if self_arg {
+                subst.slice(i, i + 1usize).unwrap()
+            } else {
+                Slice<luna_pool.TypeRef>.empty()
+            }
             return false while not trait_method_is_read_only(
                 pt,
                 overlay,

@@ -569,7 +569,15 @@ struct HeaderJob {
 unsafe impl Send for HeaderJob {}
 
 impl Task for HeaderJob {
-    fn run(self, worker: usize) -> Control {
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes
+            modify(self.table, self.gate)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.table.storage, .heap, .external)
+                and system(),
+    {
         let _ = self.gate.wait();
         let a = luna_base.SymId.new(10u32).unwrap();
         let b = luna_base.SymId.new(11u32).unwrap();

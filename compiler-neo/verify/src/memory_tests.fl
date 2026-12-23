@@ -1344,9 +1344,9 @@ test private_origin_proof_requires_every_incoming_path_to_be_unpublished {
     mixed.depend(.local(saved), Place { root: .param, ordinal: 0u32 });
     var indirect = start.copy();
     indirect.depend(.local(owner), Place { root: .stack, ordinal: saved.raw_u32() });
-    for branch in [published.ref, mixed.ref, indirect.ref] {
+    for branch in [published, mixed, indirect] {
         var joined = start.copy();
-        std.panic.assert(joined.join(branch));
+        std.panic.assert(joined.join(branch.ref));
         std.panic.assert(not memory_effects.private_carried_disjoint(fc, body.ref, joined.ref, actual, direct, other));
     }
 }

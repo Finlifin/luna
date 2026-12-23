@@ -438,8 +438,7 @@ impl:origins Analysis {
         .result_view: bool = false,
         .observe: bool = false,
     ) -> !VerifyErr void {
-        let body = self.body.*;
-        let t = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+        let t = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
         return while not carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*);
 
         -- Moving an aggregate transfers its dependencies to the callee,
@@ -450,6 +449,8 @@ impl:origins Analysis {
         let pointer = pool.tag_of(carrier) == RawTermTag.pointer;
         let paths = graph.origins(.register(actual), id)!;
 
+        let view_result = infer_result and not paths.is_empty()
+            and carries_view(self.fc.*, self.body.*.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*);
         for i in 0usize..paths.len() {
             let p = paths.get(i).unwrap();
 
@@ -470,7 +471,7 @@ impl:origins Analysis {
             if
                 not observe
                     and not read_only_view_type(self.fc.*, carrier)
-                    and (not origin_is_read_only_param(self.fc.*, body, p) or pointer)
+                    and (not origin_is_read_only_param(self.fc.*, self.body.*, p) or pointer)
                     and (p.root != .constant or pointer)
             {
                 self
@@ -502,7 +503,7 @@ impl:origins Analysis {
                     )!;
             }
 
-            if infer_result and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*) {
+            if view_result {
                 graph.depend(.register(id), p, .projected_result = result_view);
             }
         }
@@ -688,18 +689,17 @@ impl:origins Analysis {
 
     fn intrinsic(*self, graph: *DependencyGraph, id: ExprId, inputs: ExtraSlice) -> !VerifyErr void {
         -- Memory operands follow destination, source-or-byte, length.
-        let body = self.body.*;
         return while inputs.is_empty();
 
-        let destination = extra_expr(body, inputs, 0usize)!;
-        let ty = body.ty_of(destination).ok_or(VerifyErr.CfgMalformed)!;
+        let destination = extra_expr(self.body.*, inputs, 0usize)!;
+        let ty = self.body.*.ty_of(destination).ok_or(VerifyErr.CfgMalformed)!;
         let writes = self.fc.*.pool.tag_of(ty.core) == RawTermTag.pointer;
         let n = inputs.len_usize();
         var snapshot = Vec<Link>.new();
 
         for i in 1usize..n {
-            let actual = extra_expr(body, inputs, i)!;
-            let arg = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+            let actual = extra_expr(self.body.*, inputs, i)!;
+            let arg = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
             continue while self.fc.*.pool.tag_of(arg.core) != RawTermTag.pointer;
             self.pointers(graph, id, actual, null, false)!;
 

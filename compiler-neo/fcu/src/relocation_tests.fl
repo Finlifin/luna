@@ -420,6 +420,9 @@ fn publish_columns(path: str, workers: usize) -> Digest256 {
     var group = TaskGroup<Publish>.new();
     for i in 0u32..64u32 {
         std.panic.assert_eq(fc.ref.decls.add().raw_u32(), i);
+    }
+    -- Finish growing the table before lending the FCU to any task.
+    for i in 0u32..64u32 {
         group.push(Publish { fc: fc.ref, i: (workers == 1usize).select(i, 63u32 - i) });
     }
     std.panic.assert_eq(threads.run(group).unwrap().completed(), 64usize);
