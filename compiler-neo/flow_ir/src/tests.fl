@@ -33,6 +33,7 @@ use inline_summary.{
     is_hot_inline_profitable,
     try_splice_lambda_into_call,
 }
+use local_cse.eliminate_local_redundancies;
 use lospre.{
     LOSPRE_INF,
     LospreCandidate,
@@ -2262,6 +2263,72 @@ test wave3_simd_ops_and_canonical_gamma_switch_verify_and_display {
     verify_flow_graph(g_bad_simd.ref) match {
         _! => std.panic.panic("stateful simd_op must fail verification"),
         error e => std.panic.assert_eq(e, FlowErr.MalformedPacket),
+    }
+}
+
+test local_cse_keeps_aliasing_and_volatile_reads {
+    var pool = SemanticPool.new();
+    let ty = test_type_i32(pool.ref);
+    let io = [StateChainId.root_io];
+    let cold = w8_cold();
+    for mode in 0usize..5usize {
+        var g = FlowGraph.new(test_phys_key(160u32), SymId.empty);
+        let p = g.alloc_region_arg_val().unwrap();
+        let q = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p3, owner_node: null, parent: null,
+            args: g.push_extra_words([p.raw_u32(), q.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        var nodes = Vec<u32>.new();
+        let slot = g.append_node(FlowNodeHotRow {
+            op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: 4u64,
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(slot.raw_u32());
+        let local = FlowValId.out_at(slot.raw_u32()).unwrap();
+        let mutates = mode == 1usize or mode == 2usize;
+        let source = p;
+        let to = if mode == 1usize { q } else if mode == 2usize { p } else { local }
+        var flags = FlowNodeFlags.STATEFUL_PACKET;
+        flags.is_volatile = mode == 3usize;
+        let first = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: flags, region: root, result_ty: ty,
+            data: g.encode_packet(
+                [source].as_slice(), io.as_slice(), [ty].as_slice(), io.as_slice(), [0u32, 4u32].as_slice(),
+            ),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(first.raw_u32());
+        let value = FlowValId.out_at(first.raw_u32()).unwrap();
+        let store = g.append_node(FlowNodeHotRow {
+            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet(
+                [to, value].as_slice(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
+                [0u32, 4u32].as_slice(),
+            ),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(store.raw_u32());
+        let offset = if mode == 4usize { 4u32 } else { 0u32 }
+        let last = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: flags, region: root, result_ty: ty,
+            data: g.encode_packet(
+                [source].as_slice(), io.as_slice(), [ty].as_slice(), io.as_slice(), [offset, 4u32].as_slice(),
+            ),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(last.raw_u32());
+        let result = FlowValId.out_at(last.raw_u32()).unwrap();
+        var row = g.region_row(root).unwrap();
+        row.nodes = g.push_extra_words(nodes.as_slice());
+        row.results = g.push_extra_words([result.raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(root, row));
+        let count = eliminate_local_redundancies(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        let reuse = not mutates and mode != 3usize and mode != 4usize;
+        std.panic.assert_eq(count, reuse.select(1usize, 0usize));
+        std.panic.assert_eq(g.flags_of(last).unwrap().is_dead, reuse);
+        let pos = g.region_row(root).unwrap().results.start_usize();
+        std.panic.assert_eq(g.extra_word(pos).unwrap(), if reuse { value.raw_u32() } else { result.raw_u32() });
     }
 }
 

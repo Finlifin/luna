@@ -52,6 +52,7 @@ use luna_flow_ir.{
     build_inline_summary,
     build_nesting_tree,
     eliminate_dead_flow_nodes,
+    eliminate_local_redundancies,
     eliminate_partial_redundancies_with_lospre,
     hoist_loop_invariants_with_lospre,
     if_convert_pure_gammas,
@@ -1734,6 +1735,12 @@ fn optimize_flow_midend(
             let dmsg = std.fmt.format("run_flow_sccp_and_copy_prop pre failed: {}", e'tag_name);
             return error fail_midend(fc, decl, "max-opt sccp_pre", dmsg.as_str());
         },
+    }
+
+    if profile == .max_opt {
+        let _ = eliminate_local_redundancies(graph)! {
+            e => return error fail_midend(fc, decl, "max-opt local cse", e'tag_name),
+        }
     }
 
     let _dce_pre = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {

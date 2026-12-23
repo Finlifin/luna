@@ -77,6 +77,7 @@ pub use lower_iir.{
     try_lower_iir_to_flow_structured,
     verify_flow_graph,
 }
+pub use local_cse.{eliminate_local_redundancies, try_eliminate_local_redundancies}
 pub use mem2reg.{Mem2RegReport, promote_stack_slots_to_ssa, try_promote_stack_slots_to_ssa}
 pub use nesting.{NestNodeRow, NestingTree, NestingTreeDisplay, build_nesting_tree, try_build_nesting_tree}
 pub use ops.{

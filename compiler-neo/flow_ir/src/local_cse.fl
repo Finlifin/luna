@@ -1,0 +1,246 @@
+{-
+    Local value numbering after inlining. A bounded direct-mapped table
+    limits register lifetimes and compile work. Hash collisions only miss
+    opportunities: compare complete packets before reusing a definition.
+-}
+use errors.FlowErr;
+use graph.{FlowGraph, FlowNodeHotRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId}
+use luna_base.deliver_domain_alloc;
+use mem2reg_promote.try_remap_packet_inputs;
+use mem2reg_scan.resolve_val;
+use ops.FlowOpKind;
+use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.prelude.*;
+use verify.verify_flow_graph;
+
+struct Entry {
+    node: FlowNodeId,
+    position: usize,
+}
+derive Clone, Copy for Entry;
+
+-- Decode the input prefix through the current value numbers. All other
+-- words (including state chains, result types and arithmetic modes) must
+-- match verbatim. Never treat an address-valued aggregate as a scalar.
+fn same_expression(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    left: FlowNodeId,
+    right: FlowNodeId,
+    hot: FlowNodeHotRow,
+    remap: Slice<?FlowValId>,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let prev? = graph.hot_row(left) else { return false; }
+    return false while prev.op != hot.op or prev.region != hot.region or prev.result_ty != hot.result_ty
+        or prev.flags != hot.flags or graph.env_of(left) != graph.env_of(right);
+    return prev.data == hot.data while not hot.flags.is_packet;
+    let a? = graph.decode_packet(left) else { return false; }
+    let b? = graph.decode_packet(right) else { return false; }
+    return false while a.val_in.len != b.val_in.len or a.state_in.len != b.state_in.len
+        or a.val_out_tys.len != b.val_out_tys.len or a.state_out.len != b.state_out.len
+        or a.aux.len != b.aux.len;
+    for k in 0usize..a.val_in.len_usize() {
+        let x? = graph.packet_val_in(a, k) else { return false; }
+        let y? = graph.packet_val_in(b, k) else { return false; }
+        return false while resolve_val(remap, x) != resolve_val(remap, y);
+    }
+    let count = a.aux.end_usize() - a.val_in.end_usize();
+    for k in 0usize..count {
+        return false while graph.extra_word(a.val_in.end_usize() + k)
+            != graph.extra_word(b.val_in.end_usize() + k);
+    }
+    true
+}
+
+fn try_number_body(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = graph.node_count();
+    return 0usize while n < 3usize;
+    var values = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n { values.try_push(null)!; }
+    var table = Vec<?Entry, .A = A, .allocator = alloc>.try_with_capacity(128usize)!;
+    for _ in 0usize..128usize { table.try_push(null)!; }
+    var removed = 0usize;
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+        let row? = graph.region_row(rid) else { continue; }
+        var first = 0usize;
+        var first_load = 0usize;
+        for pos in 0usize..row.nodes.len_usize() {
+            let raw = graph.extra_word(row.nodes.start_usize() + pos).ok_or(FlowErr.MalformedPacket)!;
+            let id = FlowNodeId.new(raw).ok_or(FlowErr.InvalidNodeId)!;
+            let hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
+            continue while hot.flags.is_dead;
+            let load = hot.op == .mem_load;
+            if hot.flags.is_volatile or hot.flags.has_dialect_ext or hot.op.is_structural() {
+                first = pos + 1usize;
+                continue;
+            }
+            if hot.op == .mem_store {
+                -- Only incoming root arguments cannot point into a new
+                -- stack frame. A loop-carried argument may alias a slot.
+                first_load = pos + 1usize;
+                let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+                let ptr = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                if row.parent.is_none() and ptr.is_node_out() {
+                    let def = FlowNodeId.from_index(ptr.slot_index()).ok_or(FlowErr.InvalidNodeId)!;
+                    continue while graph.op_of(def) == FlowOpKind.stack_slot;
+                }
+                first = first_load;
+                continue;
+            }
+            if not load {
+                if hot.flags.has_state_edge or not hot.flags.no_trap {
+                    first = pos + 1usize;
+                    continue;
+                }
+                continue while not (hot.op matches .int_binary or .int_unary or .scalar_cmp
+                    or .scalar_conv or .ptr_field or .const_int);
+            }
+            var key = hot.op.code().as(u32);
+            var start = first;
+            if hot.flags.is_packet {
+                let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+                if load {
+                    let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                    continue while width == 0u32 or width > 8u32;
+                    let ptr = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                    if not ptr.is_region_arg() and start < first_load { start = first_load; }
+                }
+                for k in 0usize..pkt.val_in.len_usize() {
+                    let arg = graph.packet_val_in(pkt, k).ok_or(FlowErr.MalformedPacket)!;
+                    let val = resolve_val(values.as_slice(), arg);
+                    key = key.wrapping_mul(31u32).wrapping_add(val.raw_u32());
+                }
+                for k in 0usize..pkt.aux.len_usize() {
+                    key = key.wrapping_mul(31u32).wrapping_add(graph.packet_aux(pkt, k).unwrap());
+                }
+            } else {
+                key = key.wrapping_add(hot.data'bitvec[0..32].as(u32));
+            }
+            let index = (key % 128u32).as(usize);
+            if table.get(index).unwrap() is prior? do {
+                if prior.position >= start and prior.position < pos and pos - prior.position <= 32usize
+                    and same_expression(graph, prior.node, id, hot, values.as_slice())
+                {
+                    let leader = FlowValId.out_at(prior.node.raw_u32()).ok_or(FlowErr.InvalidNodeId)!;
+                    values.set(id.index(), leader);
+                    var dead = hot;
+                    dead.flags.is_dead = true;
+                    graph.try_update_hot_row(id, dead)!;
+                    removed += 1usize;
+                    continue;
+                }
+            }
+            table.set(index, Entry { node: id, position: pos });
+        }
+    }
+    return 0usize while removed == 0usize;
+    for i in 0usize..n {
+        let id = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
+        try_remap_packet_inputs(graph, id, values.as_slice())!;
+    }
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+        let row? = graph.region_row(rid) else { continue; }
+        continue while row.results.len_usize() == 0usize;
+        var words = Vec<u32, .A = A, .allocator = alloc>.new();
+        var changed = false;
+        for i in 0usize..row.results.len_usize() {
+            let raw = graph.extra_word(row.results.start_usize() + i).ok_or(FlowErr.MalformedPacket)!;
+            let val = FlowValId.new(raw).ok_or(FlowErr.MalformedPacket)!;
+            let next = resolve_val(values.as_slice(), val);
+            if next != val { changed = true; }
+            words.try_push(next.raw_u32())!;
+        }
+        if changed {
+            var updated = row;
+            updated.results = graph.try_push_extra_words(words.as_slice())!;
+            graph.try_update_region_row(rid, updated)!;
+        }
+    }
+    removed
+}
+
+pub fn try_eliminate_local_redundancies(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    let tx = graph.begin_tx();
+    let res = try_number_body(graph);
+    res match {
+        report! => {
+            let vres = verify_flow_graph(graph);
+            vres match {
+                _! => {
+                    tx.commit(graph);
+                    report
+                },
+                error e => {
+                    tx.rollback(graph);
+                    error e
+                },
+            }
+        },
+        error e => {
+            tx.rollback(graph);
+            error e
+        },
+    }
+}
+
+pub fn eliminate_local_redundancies(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> !DecideAllocErr(alloc) !FlowErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    deliver_domain_alloc<alloc>(FlowErr, try_eliminate_local_redundancies(graph))
+}
