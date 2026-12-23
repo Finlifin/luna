@@ -140,6 +140,23 @@ where
     quote alloc: lift *A,
 {
     return while src == dst;
+    if src.as_remat() is literal? do {
+        return error X86CodegenErr.InvalidMachOperand while reg_class != .gpr64;
+        -- Edits may separate a compare from its branch. Even for zero
+        -- use MOV, never a flag-writing zero idiom.
+        if dst.as_reg() is reg? do {
+            let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+            code.try_mov_ri32(gpr, literal)!;
+            return;
+        }
+        if dst.as_stack_slot() is si? do {
+            let slot? = func.spill_slots.get(si.as(usize)) else { return error X86CodegenErr.InvalidMachOperand; }
+            return error X86CodegenErr.InvalidMachOperand while slot.size_bytes < 8u32;
+            map_enc(code.try_mov_mi64_sext32(MemAddr.disp(Gpr64.rbp, slot.rbp_offset), literal.as(i32)))!;
+            return;
+        }
+        return error X86CodegenErr.InvalidMachOperand;
+    }
     if src.as_reg() is sp? do {
         if dst.as_reg() is dp? do {
             if preg_to_gpr(sp) is sg? and preg_to_gpr(dp) is dg? do {

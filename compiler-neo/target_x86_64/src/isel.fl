@@ -18,7 +18,7 @@ use isa.IsaFeatureMask;
 use isel_state.IselState;
 use luna_base.deliver_domain_alloc;
 use luna_flow_ir.{FlowGraph, FlowValId}
-use luna_mach_ir.{FrameBudget, MachCallConv, MachFunc, MachInstId, MachOperand, SpillSlotId, VReg}
+use luna_mach_ir.{FrameBudget, MachBlockId, MachCallConv, MachFunc, MachInstId, MachOperand, PhysLoc, SpillSlotId, VReg}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
@@ -659,4 +659,32 @@ where
         X86CodegenErr,
         try_lower_flow_to_mach_x86<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(graph, config),
     )
+}
+
+-- Assign target rematerialization tokens only after SSA propagation.
+-- Earlier assignment would block copies whose destinations have no tag.
+-- The complete unsigned literal must fit the token as well as both MOV
+-- forms (zero-extending register and sign-extending memory).
+pub fn mark_immediate_remats(func: *MachFunc<.A = A, .allocator = alloc>)
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and kill(func.vreg_remat_const.buffer(), .heap) and system(),
+{
+    for bi in 0usize..func.block_count() {
+        let block = MachBlockId.from_index(bi).unwrap();
+        for i in 0usize..func.block_inst_slice(block).len() {
+            let id = func.block_inst_slice(block)[i].*;
+            let row = func.inst_row(id).unwrap();
+            continue while not row.flags.is_remat or row.opcode != X86MachOp.mov_ri32.code();
+            let ops = func.inst_operands(id);
+            continue while ops.len() != 2usize or ops[1usize].*.role != .imm32
+                or ops[0usize].*.reg_class != .gpr64;
+            let v? = ops[0usize].*.as_vreg() else { continue; }
+            let value = ops[1usize].*.payload;
+            if value <= PhysLoc.MAX_SLOT {
+                func.vreg_remat_const.set(v.index(), value);
+            }
+        }
+    }
 }

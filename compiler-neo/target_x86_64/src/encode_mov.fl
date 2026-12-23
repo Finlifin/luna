@@ -206,6 +206,20 @@ where
         deliver_domain_alloc<alloc>(X86EncodeErr, self.try_mov_rm32(dst, src))
     }
 
+    pub fn try_mov_mi64_sext32(*self, dst: MemAddr, imm: i32) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        -- REX.W + C7 /0 id. The ModRM reg field is an opcode extension.
+        self.try_rm_op(true, 0xC7u8, Gpr64.rax, dst)!;
+        self.try_emit_i32(imm)
+    }
+
     pub fn try_mov_mr64(*self, dst: MemAddr, src: Gpr64) -> ![AllocErr, X86EncodeErr] void
     where
         outcomes

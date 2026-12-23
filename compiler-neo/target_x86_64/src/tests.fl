@@ -10,6 +10,7 @@
 use abi.{AbiRegSpec, CallingConv, OsdcContextLayout}
 use crocus_rules.{builtin_crocus_rules, count_enabled_rules}
 use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use emit_mach_inst.try_emit_phys_move;
 use encode.{CodeBuffer, CodeBufferDisplay}
 use errors.{X86CodegenErr, X86EncodeErr}
 use fixup.{CodeReloc, LabelFixup, LabelId, RelocKind}
@@ -26,7 +27,7 @@ use isa.{
     Vex3Byte1,
     Vex3Byte2,
 }
-use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86, try_fold_frame_bases, x86_opcode_mnemonic}
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86, mark_immediate_remats, try_fold_frame_bases, x86_opcode_mnemonic}
 use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PurityTier, SymId}
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
@@ -12496,6 +12497,61 @@ test folded_frame_references_preserve_displacement_and_address_uses {
         }
     }
     std.panic.assert(stored and loaded);
+}
+
+test remat_tokens_require_complete_tagged_literals {
+    var f = MachFunc.new(SymId.empty);
+    let block = f.add_block().unwrap();
+    var ids = Vec<MachInstId>.new();
+    let values = [0u32, PhysLoc.MAX_SLOT, PhysLoc.MAX_SLOT + 1u32, u32.MAX, 7u32];
+    for i in 0usize..values.len() {
+        let dst = f.new_vreg(.gpr64).unwrap();
+        var flags = MachInstFlags.empty();
+        flags.is_remat = i != 4usize;
+        ids.push(f.push_inst(X86MachOp.mov_ri32.code(), [
+            MachOperand.def_reg(dst, .gpr64), MachOperand.imm_i32(values[i].*'bitvec.as(i32)),
+        ].as_slice(), .flags = flags).unwrap());
+    }
+    f.set_block_contents(
+        block, ids.as_slice(), Slice<VReg>.empty(), Slice<MachBlockId>.empty(),
+        Slice<MachBlockId>.empty(), Slice<VReg>.empty(),
+    ).unwrap();
+    mark_immediate_remats(f.ref);
+    for i in 0usize..values.len() {
+        let tag = f.vreg_remat_const.get(i).unwrap();
+        if i < 2usize {
+            std.panic.assert_eq(tag.unwrap(), values[i].*);
+        } else {
+            std.panic.assert(tag.is_none());
+        }
+    }
+}
+
+test rematerialized_immediates_preserve_flags_and_do_not_borrow_a_register {
+    var f = MachFunc.new(SymId.empty);
+    var code = CodeBuffer.new();
+    let slot = f.add_spill_slot(SpillSlotDesc {
+        size_bytes: 8u32, align_bytes: 8u32, kind: .spill, rbp_offset: -16i32,
+    }).unwrap();
+    let r11 = PhysLoc.from_reg(PReg.gp(11u8).unwrap());
+    let stack = PhysLoc.from_stack(slot.raw_u32()).unwrap();
+    let zero = PhysLoc.from_remat(0u32).unwrap();
+    let maximum = PhysLoc.from_remat(PhysLoc.MAX_SLOT).unwrap();
+    try_emit_phys_move(f.ref, code.ref, zero, r11, .gpr64)! {
+        _ => std.panic.panic("immediate register move failed"),
+    }
+    try_emit_phys_move(f.ref, code.ref, maximum, stack, .gpr64)! {
+        _ => std.panic.panic("immediate spill move failed"),
+    }
+    assert_bytes_eq(code.as_bytes(), [
+        0x41u8, 0xBBu8, 0u8, 0u8, 0u8, 0u8,
+        0x48u8, 0xC7u8, 0x45u8, 0xF0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x3Fu8,
+    ].as_slice());
+    std.panic.assert(PhysLoc.from_remat(PhysLoc.MAX_SLOT + 1u32).is_none());
+    try_emit_phys_move(f.ref, code.ref, zero, stack, .vec256) match {
+        error X86CodegenErr.InvalidMachOperand => {},
+        _ => std.panic.panic("invalid remat class accepted"),
+    }
 }
 
 test adjacent_spill_reload_requires_an_unchanged_register {

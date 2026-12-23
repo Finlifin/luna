@@ -40,6 +40,7 @@ pub use isel.{
     IselConfig,
     X86MachOp,
     lower_flow_to_mach_x86,
+    mark_immediate_remats,
     try_lower_flow_to_mach_x86,
     x86_opcode_mnemonic,
 }
