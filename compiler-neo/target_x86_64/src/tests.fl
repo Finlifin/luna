@@ -26,7 +26,7 @@ use isa.{
     Vex3Byte1,
     Vex3Byte2,
 }
-use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86, x86_opcode_mnemonic}
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86, try_fold_frame_bases, x86_opcode_mnemonic}
 use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PurityTier, SymId}
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
@@ -11882,6 +11882,59 @@ test entry_abi_args_contiguous_prefix_pinned_across_sched_and_hybrid_ra_e2e {
         _ => std.panic.panic("5-arg emit_mach failed"),
     }
     std.panic.assert(out.code_bytes >= 20usize);
+}
+
+test folded_frame_references_preserve_displacement_and_address_uses {
+    var f = MachFunc.new(SymId.empty);
+    let block = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
+    let addr = f.new_vreg(.gpr64).unwrap();
+    let value = f.new_vreg(.gpr64).unwrap();
+    let slot = f.add_spill_slot(
+        SpillSlotDesc { size_bytes: 16u32, align_bytes: 8u32, kind: .local_var },
+    ).unwrap();
+    let frame = MachOperand.slot_ref(slot, .gpr64);
+    let lea = f.push_inst(X86MachOp.lea_disp.code(), [
+        MachOperand.def_reg(addr, .gpr64), frame,
+    ].as_slice()).unwrap();
+    let base = MachOperand.use_reg(addr, .gpr64);
+    let store = f.push_inst(X86MachOp.mov_mr64.code(), [
+        base, base, MachOperand.imm_i32(8i32),
+    ].as_slice()).unwrap();
+    let load = f.push_inst(X86MachOp.mov_rm64.code(), [
+        MachOperand.def_reg(value, .gpr64), base, MachOperand.imm_i32(8i32),
+    ].as_slice()).unwrap();
+    var flags = MachInstFlags.empty();
+    flags.is_terminator = true;
+    let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = flags).unwrap();
+    f.set_block_contents(
+        block, [lea, store, load, ret].as_slice(), Slice<VReg>.empty(), Slice<MachBlockId>.empty(),
+        Slice<MachBlockId>.empty(), Slice<VReg>.empty(),
+    ).unwrap();
+    try_fold_frame_bases(f.ref).unwrap();
+    std.panic.assert_eq(f.inst_operands(store)[0usize].*, frame);
+    std.panic.assert_eq(f.inst_operands(store)[1usize].*, base);
+    std.panic.assert_eq(f.inst_operands(load)[1usize].*, frame);
+    f.assign_vreg(addr, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+    f.assign_vreg(value, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+        key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary,
+        target: RegTargetConfig.x86_64_flurry_fast(),
+    }).unwrap();
+    let offset = f.spill_slots.get(slot.index()).unwrap().rbp_offset + 8i32;
+    var stored = false;
+    var loaded = false;
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        for i in 0usize..bytes.len() {
+            continue while i + 4usize > bytes.len() or bytes[i].* != 0x48u8;
+            continue while bytes[i + 3usize].* != offset'bitvec[0..8].as(u8);
+            let op = bytes[i + 1usize].*;
+            let modrm = bytes[i + 2usize].*;
+            if op == 0x89u8 and modrm == 0x4Du8 { stored = true; }
+            if op == 0x8Bu8 and modrm == 0x45u8 { loaded = true; }
+        }
+    }
+    std.panic.assert(stored and loaded);
 }
 
 test adjacent_spill_reload_requires_an_unchanged_register {

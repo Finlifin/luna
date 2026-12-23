@@ -62,6 +62,25 @@ where
     g
 }
 
+fn resolve_disp_addr(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    base: MachOperand,
+    disp: i32,
+) -> !X86CodegenErr MemAddr
+where
+    FA :- Allocator,
+    quote fa: lift *FA,
+{
+    if base.role == .mem_slot {
+        let slot? = func.spill_slots.get(base.payload.as(usize)) else {
+            return error X86CodegenErr.InvalidMachOperand;
+        }
+        let off? = slot.rbp_offset.checked_add(disp) else { return error X86CodegenErr.InvalidMachOperand; }
+        return MemAddr.disp(Gpr64.rbp, off);
+    }
+    MemAddr.disp(resolve_operand_gpr(func, base)!, disp)
+}
+
 fn resolve_operand_ymm(func: *MachFunc<.A = FA, .allocator = fa>, op: MachOperand) -> !X86CodegenErr YmmReg
 where
     FA: Type,
@@ -313,9 +332,8 @@ where
             true
         },
         .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16 => {
-            let base = resolve_operand_gpr(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            let addr = MemAddr.disp(base, disp);
+            let addr = resolve_disp_addr(func, ops[1usize].*, disp)!;
             if ops[0usize].*.reg_class == RegClass.vec256 {
                 let xmm = resolve_operand_ymm(func, ops[0usize].*)!.as_xmm();
                 map_enc(code.try_vmov_scalar_xm(xmm, addr, op == .mov_rm32))!;
@@ -354,10 +372,9 @@ where
             true
         },
         .mov_mr64 or .mov_mr32 or .mov_mr16 or .mov_mr8 => {
-            let base = resolve_operand_gpr(func, ops[0usize].*)!;
             let src = resolve_operand_gpr(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            let addr = MemAddr.disp(base, disp);
+            let addr = resolve_disp_addr(func, ops[0usize].*, disp)!;
             op match {
                 .mov_mr64 => map_enc(code.try_mov_mr64(addr, src))!,
                 .mov_mr32 => map_enc(code.try_mov_mr32(addr, src))!,
@@ -394,19 +411,8 @@ where
         },
         .lea_disp or .lea_disp32 => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
-            let addr = if ops[1usize].*.role == .mem_slot {
-                let off =
-                    func
-                        .spill_slots
-                        .get(ops[1usize].*.payload.as(usize))
-                        .map(|s| s.rbp_offset)
-                        .unwrap_or(-8i32);
-                MemAddr.disp(Gpr64.rbp, off)
-            } else {
-                let base = resolve_operand_gpr(func, ops[1usize].*)!;
-                let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-                MemAddr.disp(base, disp)
-            }
+            let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            let addr = resolve_disp_addr(func, ops[1usize].*, disp)!;
             if op == .lea_disp32 {
                 map_enc(code.try_lea32(dst, addr))!;
             } else {
@@ -958,9 +964,8 @@ where
     op match {
         .vmovdqu_ym or .vmovdqa_ym or .vmovdqu_xm or .vmovdqa_xm => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
-            let base = resolve_operand_gpr(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            let addr = MemAddr.disp(base, disp);
+            let addr = resolve_disp_addr(func, ops[1usize].*, disp)!;
             op match {
                 .vmovdqa_ym => map_enc(code.try_vmovdqa_ym(dst, addr))!,
                 .vmovdqu_xm => map_enc(code.try_vmovdqu_xm(dst.as_xmm(), addr))!,
@@ -988,10 +993,9 @@ where
             true
         },
         .vmovdqu_my or .vmovdqa_my or .vmovdqu_mx or .vmovdqa_mx => {
-            let base = resolve_operand_gpr(func, ops[0usize].*)!;
             let src = resolve_operand_ymm(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            let addr = MemAddr.disp(base, disp);
+            let addr = resolve_disp_addr(func, ops[0usize].*, disp)!;
             op match {
                 .vmovdqa_my => map_enc(code.try_vmovdqa_my(addr, src))!,
                 .vmovdqu_mx => map_enc(code.try_vmovdqu_mx(addr, src.as_xmm()))!,
