@@ -1095,7 +1095,7 @@ where
         let loop_depth = bb.loop_depth.*;
         let is_cold = bb.is_cold.*;
 
-        -- `#212` §3: `val_in = [err_slot_ptr]`, `aux = [propagates_flag, catch_rid_or_0, payload_width_bytes]`.
+        -- `#212` §3: `val_in = [err_slot_ptr, sret_ptr?]`, `aux = [propagates, catch_rid_or_0, ok_w, ret_abi, err_max]`.
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         if graph.packet_val_in(pkt, 0usize) is ev? do {
@@ -1218,7 +1218,8 @@ where
                     }
                     einst.try_push(ret_id)!;
                 } else {
-                    let epay = if payload_w == 0u32 {
+                    let err_w = graph.packet_aux(pkt, 4usize).unwrap_or(payload_w);
+                    let epay = if err_w == 0u32 {
                         self.try_emit_load_imm64(einst.ref, 0u64)!
                     } else if pair is (_, word)? do {
                         word

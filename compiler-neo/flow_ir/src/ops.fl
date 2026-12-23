@@ -174,6 +174,8 @@ pub enum FlowOpKind {
     opt_some = 59,
     opt_none = 60,
     err_wrap = 61,
+    -- 传播时 aux[2] 是成功值宽度，aux[4] 是错误值最大宽度（旧包缺省沿用 aux[2]）。
+    -- 即使成功类型是 void，PAIR16 的第二个字仍可携带错误。
     err_elim = 62,
     eff_request = 63,
     eff_resume = 64,

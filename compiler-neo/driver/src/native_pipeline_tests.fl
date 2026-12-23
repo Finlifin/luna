@@ -1938,6 +1938,38 @@ test native_opt_byte_selection {
     assert_native_tpde_and_max_opt_exit("opt-byte_selection", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_void_pair {
+    let source =
+        "enum DecodeErr { Empty, Invalid(u16), Truncated }\n"
+        "fn check(k: u16) -> !DecodeErr void {\n"
+        "    if k == 0u16 { return error DecodeErr.Empty; }\n"
+        "    if k == 7u16 { return error DecodeErr.Truncated; }\n"
+        "    if k > 10u16 { return error DecodeErr.Invalid(k); }\n"
+        "}\n"
+        "fn forward(k: u16) -> !DecodeErr void {\n"
+        "    check(k)!;\n"
+        "}\n"
+        "fn count(k: u16) -> !DecodeErr u32 {\n"
+        "    forward(k)!;\n"
+        "    42u32\n"
+        "}\n"
+        "fn decode(k: u16) -> u32 {\n"
+        "    count(k)! {\n"
+        "        DecodeErr.Empty => 2u32,\n"
+        "        DecodeErr.Invalid(n) => n.as(u32),\n"
+        "        DecodeErr.Truncated => 3u32,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while decode(0u16) != 2u32;\n"
+        "    return 2i32 while decode(7u16) != 3u32;\n"
+        "    return 3i32 while decode(65535u16) != 65535u32;\n"
+        "    return 4i32 while decode(1u16) != 42u32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-void_pair", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

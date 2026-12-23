@@ -318,7 +318,8 @@ where
             } else if ret_abi == FLOW_RET_ABI_SCALAR {
                 self.code.try_mov_rr64(Gpr64.rax, Gpr64.r11)!;
             } else {
-                if payload_w == 0u32 {
+                let err_w = graph.packet_aux(pkt, 4usize).unwrap_or(payload_w);
+                if err_w == 0u32 {
                     self.code.try_xor_rr32(Gpr64.rdx, Gpr64.rdx)!;
                 } else {
                     map_tpde_enc(self.code.try_mov_rm64(Gpr64.rdx, p_addr))!;

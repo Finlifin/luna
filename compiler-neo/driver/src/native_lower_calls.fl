@@ -915,7 +915,7 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
-        -- `err_elim`: `val_in = [err_slot_ptr, sret_ptr?]`, `aux = [propagates, catch_rid_or_0, ok_w, ret_abi]`.
+        -- `err_elim`: `val_in = [err_slot_ptr, sret_ptr?]`, `aux = [propagates, catch_rid_or_0, ok_w, ret_abi, err_max]`.
         let pool = self.fc.*.pool;
         let src = self.lower_inst(rid, ec.source)!;
         let src_row = self.unit.*.ty_of(ec.source).map(|t| t.term()).unwrap_or(TermId.ty_u64);
@@ -939,11 +939,11 @@ impl:calls FlowLowerer {
                 unwind_drops.is_none()
                     and same_tags
                     and self.effect_scopes.is_empty()
-                    and ((self.fn_ret_abi.* == FLOW_RET_ABI_PAIR16 and (ok_w > 0u32 or err_max == 0u32))
+                    and ((self.fn_ret_abi.* == FLOW_RET_ABI_PAIR16 and err_max <= 8u32)
                         or (self.fn_ret_abi.* == FLOW_RET_ABI_SRET and ok_w >= err_max));
 
             if can_fast_prop {
-                let aux = [1u32, 0u32, ok_w, self.fn_ret_abi.*];
+                let aux = [1u32, 0u32, ok_w, self.fn_ret_abi.*, err_max];
                 if self.fn_ret_abi.* == FLOW_RET_ABI_SRET {
                     if self.sret_arg.* is sret_ptr? do {
                         let vin2 = [src, sret_ptr];
