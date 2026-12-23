@@ -217,6 +217,7 @@ fn ensure_const_val(
                     let _ = ensure_decl_sig(worker, input, id)!;
                     worker.observe(Observation.new(.src_body_hash, key.id.as(u64), owner.body_hash));
 
+                    let fallback_span = input.span(owner.body.unwrap_or(owner.node));
                     var reported = false;
                     let result = luna_elab.elaborate_const_val(worker, input, id, .fuel = fuel)# {
                         emit_diag(d) => {
@@ -231,7 +232,7 @@ fn ensure_const_val(
                     let value = result! {
                         err => {
                             if not reported {
-                                fc.report(err.diagnostic(input.span(owner.body.unwrap_or(owner.node))));
+                                fc.report(err.diagnostic(fallback_span));
                             }
 
                             return error QueryErr.Failed;
