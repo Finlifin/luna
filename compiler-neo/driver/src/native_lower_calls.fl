@@ -140,6 +140,19 @@ fn pattern_binds_local(u: *IirUnit, pat: PatId, depth: u32) -> bool {
     false
 }
 
+-- Valid only while lowering the lexical computation in the same graph.
+-- Arm thunks and suspended computations have their own evidence chains.
+struct LocalBinding {
+    ctx: FlowValId,
+    key: u64,
+    arm: SymId,
+    entry: FlowValId,
+    frame: FlowValId,
+    outer: FlowValId,
+}
+
+derive Clone, Copy for LocalBinding;
+
 impl:calls FlowLowerer {
     fn lower_invocation_args(
         *self,
@@ -1181,6 +1194,7 @@ impl:calls FlowLowerer {
         prev_ev: FlowValId,
         span: ItemRelSpan,
         origin: ?IirInstId,
+        .known_arm: ?SymId = null,
     ) {
         let saved =
             self
@@ -1205,16 +1219,13 @@ impl:calls FlowLowerer {
                 origin,
             );
         let call_args = [env_ptr, ctx_ptr, args_ptr, cont_cell_ptr, out_ptr];
-        let _ =
-            self
-                .emit_apply_indirect_raw(
-                    rid,
-                    entry_ptr,
-                    call_args.as_slice(),
-                    self.ty_unit.*,
-                    span,
-                    origin,
-                );
+        if known_arm is symbol? do {
+            let _ = self.emit_apply_direct(rid, symbol, self.ty_unit.*, call_args.as_slice(), span, origin);
+        } else {
+            let _ = self.emit_apply_indirect_raw(
+                rid, entry_ptr, call_args.as_slice(), self.ty_unit.*, span, origin,
+            );
+        }
         self
             .emit_mem_store(
                 rid,
@@ -1865,6 +1876,7 @@ impl:calls FlowLowerer {
 
         let out_term = unwrap_effect_term(self.fc.*.pool, ty.term());
         let out_ty = TypeId.from_term(self.fc.*.pool, out_term).unwrap_or(ty);
+        let binding_base = self.bindings_in_scope.len();
         var installed = outer_ev;
         var any_capturing = false;
 
@@ -1899,16 +1911,9 @@ impl:calls FlowLowerer {
                 let dp_slot = self.alloc_root_stack_slot(dp_sz, span);
                 let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
                 let dp_args = [frame, ctx, zero, zero, dp_slot];
-                let _ =
-                    self
-                        .emit_apply_indirect_raw(
-                            rid,
-                            arm_addr,
-                            dp_args.as_slice(),
-                            self.ty_unit.*,
-                            span,
-                            inst,
-                        );
+                let _ = self.emit_apply_direct(
+                    rid, arm_sym, self.ty_unit.*, dp_args.as_slice(), span, inst,
+                );
                 dp_slot
             } else {
                 arm_addr
@@ -1943,6 +1948,9 @@ impl:calls FlowLowerer {
             self.emit_mem_store(rid, binding, frame, self.ty_u64.*, OSDC_EV_ENV_OFF, false, span, inst);
             self.emit_mem_store(rid, binding, outer_ev, self.ty_u64.*, OSDC_EV_PREV_OFF, false, span, inst);
             self.emit_mem_store(rid, binding, ctx, self.ty_u64.*, OSDC_EV_OWNER_OFF, false, span, inst);
+            self.bindings_in_scope.push(LocalBinding {
+                ctx: ctx, key: op_k, arm: arm_sym, entry: entry_ptr, frame: frame, outer: outer_ev,
+            });
             installed = binding;
         }
 
@@ -1973,6 +1981,7 @@ impl:calls FlowLowerer {
         } else {
             self.lower_inst(rid, h.computation)
         }
+        self.bindings_in_scope.truncate(binding_base);
         let _ = self.effect_scopes.pop();
         self.active_ctx.* = saved_ctx;
         self.direct_return.* = saved_return;
@@ -2065,6 +2074,45 @@ impl:calls FlowLowerer {
         let _ = self.emit_gamma_branch(rid, pending, leave, normal, true, span, inst)!;
     }
 
+    fn local_binding(*self, ctx: FlowValId, key: u64) -> ?LocalBinding {
+        var i = self.bindings_in_scope.len();
+        while i > 0usize {
+            i -= 1usize;
+            let binding = self.bindings_in_scope.get(i).unwrap();
+            return null while binding.ctx != ctx;
+            return binding while binding.key == key;
+        }
+        null
+    }
+
+    -- Across a call boundary only the runtime evidence is authoritative.
+    -- Check the head in place and search the full chain on a miss.
+    fn lookup_binding(
+        *self, rid: FlowRegionId, ctx: FlowValId, key: FlowValId, span: ItemRelSpan, inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let head = self.emit_mem_load(
+            rid, ctx, OSDC_CTX_EVIDENCE_HEAD_OFF, self.ty_u64.*, false, span, inst,
+        );
+        let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+        let empty = self.emit_scalar_cmp(rid, .eq, self.ty_bool.*, head, zero, span, inst);
+        let trap = self.alloc_child_region(rid, .gamma);
+        let valid = self.alloc_child_region(rid, .gamma);
+        self.emit_runtime_trap(trap, span, inst);
+        let _ = self.emit_gamma_branch(rid, empty, trap, valid, true, span, inst)!;
+        let candidate = self.emit_mem_load(rid, head, OSDC_EV_KEY_OFF, self.ty_u64.*, false, span, inst);
+        let hit = self.emit_scalar_cmp(rid, .eq, self.ty_bool.*, candidate, key, span, inst);
+        let fast = self.alloc_child_region(rid, .gamma);
+        let slow = self.alloc_child_region(rid, .gamma);
+        self.set_region_results(fast, [head].as_slice())!;
+        let find = self.runtime_symbol("flurry_find_operation")!;
+        let found = self.emit_apply_direct(slow, find, self.ty_u64.*, [ctx, key].as_slice(), span, inst);
+        self.set_region_results(slow, [found].as_slice())!;
+        let merged = self.emit_gamma_branch(
+            rid, hit, fast, slow, true, span, inst, .result_ty = self.ty_u64.*,
+        )!;
+        FlowValId.out_at(merged.raw_u32()).unwrap()
+    }
+
     fn lower_effect_request(
         *self,
         rid: FlowRegionId,
@@ -2095,18 +2143,24 @@ impl:calls FlowLowerer {
             return self.emit_load_from_out_ptr(rid, ans_slot, val_ty, span, inst);
         }
 
-        let find_sym = self.runtime_symbol("flurry_find_operation")!;
-        let find_args = [ctx, op_k_v];
-        let binding =
-            self.emit_apply_direct(rid, find_sym, self.ty_u64.*, find_args.as_slice(), span, inst);
-        let entry_ptr =
-            self.emit_mem_load(rid, binding, OSDC_EV_ENTRY_OFF, self.ty_u64.*, false, span, inst);
+        var known_arm: ?SymId = null;
+        let (entry_ptr, env_ptr, prev_ev) = if self.local_binding(ctx, op_k) is local? do {
+            known_arm = local.arm;
+            (local.entry, local.frame, local.outer)
+        } else {
+            let binding = self.lookup_binding(rid, ctx, op_k_v, span, inst)!;
+            let entry = self.emit_mem_load(rid, binding, OSDC_EV_ENTRY_OFF, self.ty_u64.*, false, span, inst);
+            if er.abi == .direct_passing {
+                return self.emit_load_from_out_ptr(rid, entry, val_ty, span, inst);
+            }
+            let env = self.emit_mem_load(rid, binding, OSDC_EV_ENV_OFF, self.ty_u64.*, false, span, inst);
+            let prev = self.emit_mem_load(rid, binding, OSDC_EV_PREV_OFF, self.ty_u64.*, false, span, inst);
+            (entry, env, prev)
+        }
         if er.abi == .direct_passing {
             return self.emit_load_from_out_ptr(rid, entry_ptr, val_ty, span, inst);
         }
 
-        let env_ptr = self.emit_mem_load(rid, binding, OSDC_EV_ENV_OFF, self.ty_u64.*, false, span, inst);
-        let prev_ev = self.emit_mem_load(rid, binding, OSDC_EV_PREV_OFF, self.ty_u64.*, false, span, inst);
         let res_slot = self.alloc_root_stack_slot(val_bytes.max(8u32), span);
         let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
         self
@@ -2121,6 +2175,7 @@ impl:calls FlowLowerer {
                 prev_ev,
                 span,
                 inst,
+                .known_arm = known_arm,
             );
         self.check_direct_return(rid, ctx, span, inst)!;
         self.emit_load_from_out_ptr(rid, res_slot, val_ty, span, inst)

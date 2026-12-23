@@ -1017,6 +1017,7 @@ struct FlowLowerer {
     arm_ret_bytes: u32,
     arm_terminated: bool,
     effect_scopes: Vec<ActiveEffectScope>,
+    bindings_in_scope: Vec<native_lower_calls.LocalBinding> = Vec<native_lower_calls.LocalBinding>.new(),
     effect_synth: ?*EffectSynthContext,
 }
 

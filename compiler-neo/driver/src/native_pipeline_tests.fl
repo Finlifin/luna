@@ -894,6 +894,25 @@ test native_opt_float {
     assert_native_tpde_and_max_opt_exit("opt-float", source, 42i32);
 }
 
+test native_opt_dispatch {
+    let source =
+        "effect offset(v: i32) -> i32;\n"
+        "effect scale(v: i32) -> i32;\n"
+        "fn calc(n: i32) -> #[offset, scale] i32 {\n"
+        "    let a = offset(n)#;\n"
+        "    scale(a)#\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = calc(6i32)# {\n"
+        "        offset(v) => v + 1i32,\n"
+        "        scale(v) => v * 3i32,\n"
+        "    };\n"
+        "    let b = offset(20i32)# { offset(v) => v + 1i32, };\n"
+        "    a + b\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-dispatch", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

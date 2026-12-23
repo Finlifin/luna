@@ -423,7 +423,7 @@ fn run_inlining_rounds(
     unit_syms: Slice<SymId>,
     summaries: *Vec<InlineSummary>,
     flow_features: FlowIsaMask,
-) -> !DriverErr void
+) -> !DriverErr Tuple<std.collections.HashMap<SymId, usize>, Vec<u32>>
 where
     requires separated(fc, metas),
     requires separated(fc, flows),
@@ -509,6 +509,7 @@ where
         }
         break while not any_inlined;
     }
+    (positions, changed_at)
 }
 
 fn lower_all_units(
@@ -732,7 +733,7 @@ where
             DeclId.new(0u32).unwrap()
         }
         let _admitted_rules = prepare_phase1_rule_pool(req_features, .fc = fc, .decl = rule_decl)!;
-        run_inlining_rounds(
+        let (index, changed_at) = run_inlining_rounds(
             fc,
             units.as_slice(),
             metas.ref,
@@ -741,6 +742,35 @@ where
             summaries.ref,
             flow_features,
         )!;
+        var positions = index;
+        -- Handler thunks are terminal consumers. Visit their calls once while
+        -- every ordinary callee graph and its final summary are still available.
+        -- Runtime helpers are synthesized later and never enter this pass.
+        var pending = Vec<SyntheticFlowUnit>.with_capacity(effect_synth.synth_units.len());
+        while effect_synth.synth_units.pop() is item? do {
+            pending.push(item);
+        }
+        while pending.pop() is item? do {
+            var helper = item;
+            var dependencies = Vec<Digest128>.new();
+            let result = run_cross_cgu_inlining_round(
+                fc.pool,
+                helper.graph.ref,
+                helper.import_syms.as_slice(),
+                default_plan.ref,
+                flow_features,
+                false,
+                helper.call_facts.local_frame_est_bytes,
+                positions.ref,
+                changed_at.as_slice(),
+                flows.ref,
+                summaries.ref,
+                dependencies.ref,
+                0u32,
+            )!;
+            helper.call_facts.local_frame_est_bytes = result.frame_est;
+            effect_synth.synth_units.push(helper);
+        }
     }
 
     -- Phase 2B: Post-inline mid-end optimization in deterministic order.
