@@ -23,7 +23,7 @@ impl StagedSynthDefs {
 
     pub fn checkpoint(*self) -> usize = self.entries.len();
 
-    pub spec fn state_view(*self) -> MemoryView = self.entries.buffer();
+    pub spec fn state_view(*self) -> MemoryView = self.entries.storage_view();
 
     pub fn rollback(*self, mark: usize)
     where

@@ -116,11 +116,11 @@ where
 
     pub spec fn state_view(*self) -> MemoryView {
         union_view(
-            self.bindings.buffer(),
-            self.local_impls.buffer(),
-            self.mounted_named.buffer(),
-            self.assumptions.buffer(),
-            self.arguments.buffer(),
+            self.bindings.storage_view(),
+            self.local_impls.storage_view(),
+            self.mounted_named.storage_view(),
+            self.assumptions.storage_view(),
+            self.arguments.storage_view(),
         )
     }
 

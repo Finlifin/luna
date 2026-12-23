@@ -244,8 +244,8 @@ impl LocalScheduler {
 
     pub spec fn state_view(*self) -> MemoryView {
         union_view(
-            self.answers.buffer(),
-            union_view(self.waiters.buffer(), union_view(self.pools.buffer(), self.publications.buffer())),
+            self.answers.storage_view(),
+            union_view(self.waiters.storage_view(), union_view(self.pools.buffer(), self.publications.storage_view())),
         )
     }
 
