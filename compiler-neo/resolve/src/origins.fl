@@ -77,7 +77,7 @@ where
         modify(diags)
             and read(records, .heap)
             and write(.heap)
-            and kill(diags.buffer(), .heap)
+            and kill(diags.sub_view(0usize, diags.length()), .heap)
             and system(),
 {
     return while records.is_empty();

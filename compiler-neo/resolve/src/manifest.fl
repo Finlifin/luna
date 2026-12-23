@@ -186,6 +186,13 @@ where
     deliver_domain_alloc<allocator>(ManifestErr, decoder.umbrella())
 }
 
+spec fn cycle_path_view(path: ?*String) -> MemoryView {
+    path match {
+        report? => union_view(report.buffer(), report.sub_view(0usize, report.length())),
+        null => empty_view(),
+    }
+}
+
 -- The optional cycle path contains the closed walk, including its repeated origin.
 pub fn resolve_workspace_graph(
     input_path: str,
@@ -201,6 +208,12 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
+    outcomes
+        modify(cycle_path, A.as(Allocator).alloc_state_view(allocator))
+            and read(input_path, sysroot, member, .heap, .external)
+            and write(.heap, .external)
+            and kill(cycle_path_view(cycle_path), .heap, .external)
+            and system(),
 {
     var graph = Graph.new();
     graph.manifest_only = manifest_only;

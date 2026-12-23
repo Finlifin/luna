@@ -485,7 +485,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.negative_deps.buffer(), .heap)
+                and kill(self.negative_deps.buffer(), self.negative_deps.positions_view(), .heap)
                 and system(),
     {
         deliver_domain_alloc<alloc>(ResolveErr, self.try_lookup(module, name))
@@ -497,7 +497,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.negative_deps.buffer(), .heap)
+                and kill(self.negative_deps.buffer(), self.negative_deps.positions_view(), .heap)
                 and system(),
     {
         let slot? = self.lexical(module, name)! else { return null; }
