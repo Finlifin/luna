@@ -1358,9 +1358,19 @@ fn main() -> i32 {
     a + c
 }
 "#;
-    let rc_o0 = build_and_run_case(&dir, "run_spec_atomic", run_spec_atomic, OptimizationLevel::O0);
+    let rc_o0 = build_and_run_case(
+        &dir,
+        "run_spec_atomic",
+        run_spec_atomic,
+        OptimizationLevel::O0,
+    );
     assert_eq!(rc_o0, 42, "DR-0013 (#0120) O0 expected 42, got {rc_o0}");
-    let rc_o2 = build_and_run_case(&dir, "run_spec_atomic", run_spec_atomic, OptimizationLevel::O2);
+    let rc_o2 = build_and_run_case(
+        &dir,
+        "run_spec_atomic",
+        run_spec_atomic,
+        OptimizationLevel::O2,
+    );
     assert_eq!(rc_o2, 42, "DR-0013 (#0120) O2 expected 42, got {rc_o2}");
 }
 
@@ -1523,7 +1533,9 @@ fn main() -> i32 {{ 0 }}
     let (errs, diags) = check_case(
         &dir,
         "alloc_view_union",
-        &mk_alloc("spec fn alloc_state_view(*self) -> MemoryView { union_view(self, DEALLOCS'cell) }"),
+        &mk_alloc(
+            "spec fn alloc_state_view(*self) -> MemoryView { union_view(self, DEALLOCS'cell) }",
+        ),
     );
     assert_eq!(
         errs, 0,
@@ -2060,6 +2072,116 @@ fn main() -> i32 { 0 }
         errs > 0 && diags.contains("E7307"),
         "Issue 0423: opaque closure parameter must fail closed with E7307, got errs={errs}:\n{diags}"
     );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn closure_separation_tracks_receiver_and_capture_coordinates() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let dir = TempDir::new("luna_closure_separation_coordinates");
+            let nested = r#"
+struct Anchor { n: u32 }
+struct Worker where quote owner: *Anchor {
+    count: u32,
+}
+
+impl Worker<owner> where quote owner: *Anchor {
+    fn new() -> Self = Self { count: 0u32 }
+
+    fn total(*self) -> u32 = owner.n.* + self.count.*;
+
+    fn call(*self, f: %c fn(*Worker<owner>) -> u32) -> u32
+    where
+        c: Type.vars.Closure,
+        requires separated(f'reach, self),
+    {
+        f(self)
+    }
+}
+
+pub fn nested() -> u32 {
+    var anchor = Anchor { n: 2u32 };
+    var w = Worker<anchor.ref>.new();
+    let offset = 4u32;
+    w.call(|p| p.call(|q| q.total() + offset))
+}
+
+fn main() -> i32 { 0 }
+"#;
+            let (errs, diags) = check_case(&dir, "nested", nested);
+            assert_eq!(errs, 0, "receiver and type witness got conflated:\n{diags}");
+
+            let closed = r#"
+use std.collections.Vec;
+
+struct Item { x: u32 }
+struct Owner { count: u32 }
+
+fn accept(p: *Owner, f: %c fn() -> usize)
+where
+    c: Type.vars.Closure,
+    requires separated(f'reach, p),
+{}
+
+pub fn pass(p: *Owner) {
+    let inputs = Vec<Item>.new();
+    accept(p, || inputs.len());
+}
+
+fn main() -> i32 { 0 }
+"#;
+            let (errs, diags) = check_case(&dir, "closed", closed);
+            assert_eq!(errs, 0, "closed captures lost their proof:\n{diags}");
+
+            let interior = closed
+                .replace("fn accept(p: *Owner", "fn accept(p: *Item")
+                .replace(
+                    "let inputs = Vec<Item>.new();",
+                    r#"
+    var inputs = Vec<Item>.new();
+    inputs.push(Item { x: 7u32 });
+    let element? = inputs.get_ref(0usize) else { return; }
+"#,
+                )
+                .replace("accept(p, ||", "accept(element, ||");
+            for (name, bad, callee) in [
+                ("interior", interior, "accept"),
+                (
+                    "unknown_element_alias",
+                    closed
+                        .replace("*Owner", "*Item")
+                        .replace(
+                            "pub fn pass(p: *Item)",
+                            "pub fn pass(p: *Item, inputs: Vec<Item>)",
+                        )
+                        .replace("let inputs = Vec<Item>.new();", ""),
+                    "accept",
+                ),
+                (
+                    "same_receiver",
+                    nested.replace("q.total() + offset", "q.total() + p.total() + offset"),
+                    "call",
+                ),
+                (
+                    "pointer_element",
+                    closed.replace(
+                        "let inputs = Vec<Item>.new();",
+                        "var inputs = Vec<*Owner>.new(); inputs.push(p);",
+                    ),
+                    "accept",
+                ),
+            ] {
+                let (errs, diags) = check_case(&dir, name, &bad);
+                assert!(
+                    errs > 0 && diags.contains("E7307") && diags.contains(callee),
+                    "{name}: {diags}"
+                );
+            }
         })
         .unwrap()
         .join()

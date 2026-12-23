@@ -14269,6 +14269,79 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // A closure parameter is an incoming pointer, not a fresh allocation.
+    // Its local node names the entry value. A local quote attached by
+    // collect_runtime_env_deps to this read is a lifetime witness, not
+    // another address. Remove it only when the opposite operand denotes a
+    // direct stack slot which cannot contain the parameter's target.
+    fn closure_pointer_origin(
+        &self,
+        state: &TwoGraphState,
+        arg: ExprId,
+        local: LocalIdx,
+        deps: &[ViewDep],
+        other: &[ViewDep],
+    ) -> Option<DepSet> {
+        use semantic_pool::TermData;
+        let [entry] = state.local_deps.get(local.index())?.as_slice() else {
+            return None;
+        };
+        if !self.active_closure_param_nodes.contains(&entry.node)
+            || state.local_nodes.get(local.index()) != Some(&entry.node)
+            || entry.rebind_generation.is_some()
+            || entry.loaded_ptr
+            || entry.indirect_deref
+            || entry.from_connect
+            || !deps.contains(entry)
+        {
+            return None;
+        }
+        let ty = self.body.ty(arg);
+        let TermData::Pointer(ptr) = self.pt.fcu.pool.view(ty.core) else {
+            return None;
+        };
+        let TermData::Nominal { decl, .. } = self.pt.fcu.pool.view(ptr) else {
+            return None;
+        };
+        let direct = other.iter().find(|d| d.rebind_generation.is_none())?;
+        let ResourceOrigin::Local(slot) = state.nodes.get(direct.node.0 as usize)?.origin else {
+            return None;
+        };
+        if direct.node == entry.node
+            || direct.origin_expr.is_none()
+            || direct.origin_expr.index() >= self.body.node_count()
+            || other.iter().any(|d| {
+                d.node != direct.node
+                    || d.loaded_ptr
+                    || d.indirect_deref
+                    || d.from_connect
+                    || d.field != Projection::Whole
+                    || d.explicit_handle
+                    || d.abstract_view.is_some()
+                    || d.interior_generation.is_some()
+            })
+        {
+            return None;
+        }
+        let ExprView::AddressOf(inner) = self.body.expr_view(direct.origin_expr) else {
+            return None;
+        };
+        if !matches!(self.body.expr_view(inner), ExprView::Local(l) if l == slot)
+            || !self.pt.fcu.pool.env_atoms(ty.env).iter().any(|a| {
+                matches!(a.as_entry(), semantic_pool::RuntimeAtomKind::Local { slot: s, .. } if s == slot.0)
+            })
+            || deps.iter().any(|d| {
+                d != entry && (d.node != direct.node || d.origin_expr != arg
+                    || d.rebind_generation.is_none() || d.from_connect || d.loaded_ptr
+                    || d.indirect_deref || d.explicit_handle || d.abstract_view.is_some())
+            })
+            || !crate::provider::excludes_inline_nominal(self.pt, self.body.ty(inner).core, decl)
+        {
+            return None;
+        }
+        Some(std::iter::once(entry.clone()).collect())
+    }
+
     // A direct address designates the local slot. Environment
     // dependencies additionally attached to its TypeRef keep the
     // witnesses alive but are not alternative pointee addresses.
@@ -14294,6 +14367,87 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .filter(|d| direct.is_none() || d.rebind_generation.is_none() || Some(d.node) == direct)
             .cloned()
             .collect()
+    }
+
+    // This proves one pair, not an empty carried view. Even a by-value
+    // capture with a canonical allocator may own storage viewed by another
+    // argument. Require an unchanged incoming pointer, never a field, load,
+    // or interior borrow. Its nominal target must be absent from inline
+    // storage and every possible element of each transported capture.
+    fn local_capture_disjoint_from_input(
+        &self,
+        state: &TwoGraphState,
+        closure: ExprId,
+        input: ExprId,
+        deps: &[ViewDep],
+    ) -> bool {
+        use semantic_pool::TermData;
+        let [dep] = deps else {
+            return false;
+        };
+        if input.is_none()
+            || input.index() >= self.body.node_count()
+            || closure.is_none()
+            || closure.index() >= self.body.node_count()
+            || dep.origin_expr != self.body.root
+            || dep.field != Projection::Whole
+            || dep.loaded_ptr
+            || dep.indirect_deref
+            || dep.from_connect
+            || dep.interior_generation.is_some()
+            || dep.rebind_generation.is_some()
+            || dep.explicit_handle
+            || dep.abstract_view.is_some()
+        {
+            return false;
+        }
+        let ExprView::Local(p) = self.body.expr_view(input) else {
+            return false;
+        };
+        if state.nodes.get(dep.node.0 as usize).map(|n| n.origin)
+            != Some(ResourceOrigin::Param(p.0))
+        {
+            return false;
+        }
+        let fcu = self.pt.fcu;
+        let TermData::Pointer(target) = fcu.pool.view(self.body.ty(input).core) else {
+            return false;
+        };
+        let TermData::Nominal { decl, .. } = fcu.pool.view(target) else {
+            return false;
+        };
+        let ExprView::Closure { captures, .. } = self.body.expr_view(closure) else {
+            return false;
+        };
+        let mut transported = false;
+        for cap in captures.iter() {
+            if cap.initializer.is_none() || cap.initializer.index() >= self.body.node_count() {
+                return false;
+            }
+            let ExprView::Local(l) = self.body.expr_view(cap.initializer) else {
+                return false;
+            };
+            let ty = self.body.ty(cap.initializer);
+            if self.body.locals.get(cap.binding.index()).map(|m| m.ty) != Some(ty)
+                || !state
+                    .local_deps
+                    .get(l.index())
+                    .is_some_and(|deps| deps.is_empty())
+            {
+                return false;
+            }
+            if crate::provider::type_is_proven_noncarrying(fcu, ty) {
+                continue;
+            }
+            if l.0 < self.body.header.param_count as u32 + self.body.header.env_param_count as u32
+                || type_may_carry_view(fcu, ty.core, &self.view_protocol_traits)
+                || !crate::provider::closed_capture_excludes_target(self.pt, ty, decl)
+            {
+                return false;
+            }
+            transported = true;
+        }
+        transported
     }
 
     fn verify_separated(
@@ -14331,10 +14485,46 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if left_empty_carried || right_empty_carried {
             return;
         }
+        if let Some(c) = call_ctx {
+            let disjoint = match (c.carried_a, c.carried_b) {
+                (true, false) if left.is_empty() => {
+                    self.local_capture_disjoint_from_input(state, c.arg_a_expr, c.arg_b_expr, right)
+                }
+                (false, true) if right.is_empty() => {
+                    self.local_capture_disjoint_from_input(state, c.arg_b_expr, c.arg_a_expr, left)
+                }
+                _ => false,
+            };
+            if disjoint {
+                return;
+            }
+        }
 
-        let left = self.address_origins(state, left, arg_pair.map(|(l, _)| l));
-        let right = self.address_origins(state, right, arg_pair.map(|(_, r)| r));
-        let (left, right) = (left.as_slice(), right.as_slice());
+        let origins = |deps: &[ViewDep], arg: Option<ExprId>, other: &[ViewDep], carried: bool| {
+            if !carried
+                && deps.len() > 1
+                && let Some(id) =
+                    arg.filter(|id| id.is_some() && id.index() < self.body.node_count())
+                && let ExprView::Local(local) = self.body.expr_view(id)
+                && let Some(origin) = self.closure_pointer_origin(state, id, local, deps, other)
+            {
+                return origin;
+            }
+            self.address_origins(state, deps, arg)
+        };
+        let lhs = origins(
+            left,
+            arg_pair.map(|(l, _)| l),
+            right,
+            call_ctx.is_some_and(|c| c.carried_a),
+        );
+        let rhs = origins(
+            right,
+            arg_pair.map(|(_, r)| r),
+            left,
+            call_ctx.is_some_and(|c| c.carried_b),
+        );
+        let (left, right) = (lhs.as_slice(), rhs.as_slice());
 
         // Issue 0178: `requires separated(a, b)` is a positive must-prove obligation (relied upon
         // for LLVM `noalias`). Unknown/empty provenance for a non-empty-carried operand fails closed.

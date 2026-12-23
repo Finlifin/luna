@@ -1028,6 +1028,68 @@ pub(crate) fn type_is_proven_noncarrying(fcu: &Fcu, ty: semantic_pool::TypeRef) 
     type_is_proven_noncarrying_env(fcu, ty.core, None, &mut visiting, 0)
 }
 
+/// A by-value capture may carry a canonical runtime singleton whose
+/// delivery requires no caller storage. Check the actual argument bound
+/// to every telescope slot, not just the nominal declaration. Include
+/// type arguments as well as inline fields because transported elements
+/// can reside out of line. Do not generalize this to arbitrary statics.
+pub(crate) fn closed_capture_excludes_target(
+    pt: &PerThread<'_>,
+    ty: semantic_pool::TypeRef,
+    target: DeclId,
+) -> bool {
+    let fcu = pt.fcu;
+    if !ty.is_closed() || !excludes_inline_nominal(pt, ty.core, target) {
+        return false;
+    }
+    let TermData::Nominal { decl, args } = fcu.pool.view(ty.core) else {
+        return false;
+    };
+    let Some(header) = fcu.decls.nominals.get(decl.0) else {
+        return false;
+    };
+    if header.kind != DeclKind::Struct {
+        return false;
+    }
+    let params = fcu_tyres::decode_param_decls(&fcu.pool, header.type_params);
+    if params.len() != args.len() || !params.iter().any(|p| p.sort == fcu::Sort::Runtime) {
+        return false;
+    }
+    let mut visiting = SmallVec::<[DeclId; 8]>::new();
+    visiting.push(decl);
+    for (param, &arg) in params.iter().zip(&args) {
+        match param.sort {
+            fcu::Sort::Runtime => {
+                let TermData::RuntimeGlobal(id) = fcu.pool.view(arg) else {
+                    return false;
+                };
+                if fcu.runtime_origins.origin(id)
+                    != Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+                {
+                    return false;
+                }
+            }
+            fcu::Sort::Type => {
+                if !type_is_proven_noncarrying_env(fcu, arg, None, &mut visiting, 1)
+                    || !excludes_inline_nominal(pt, arg, target)
+                {
+                    return false;
+                }
+            }
+            fcu::Sort::ComptimeValue => return false,
+        }
+    }
+    let env = BoundEnv {
+        args: &args,
+        parent: None,
+    };
+    let words = fcu.pool.extra_slice(header.fields);
+    words.len() % 2 == 0
+        && words.chunks_exact(2).all(|pair| {
+            type_is_proven_noncarrying_env(fcu, TermId(pair[1]), Some(&env), &mut visiting, 1)
+        })
+}
+
 fn error_row_term_is_proven_noncarrying_env(
     fcu: &Fcu,
     errors: TermId,
@@ -2294,6 +2356,52 @@ fn nominal_owned_fields(
         _ => return None,
     }
     Some(fields)
+}
+
+/// A pointer to a nominal can designate part of an independent stack
+/// allocation only if that allocation contains such a subobject inline.
+/// Inspect actual field substitutions, including all enum arms. Do not
+/// cross indirections or decide opaque/unresolved layouts by exclusion.
+pub(crate) fn excludes_inline_nominal(pt: &PerThread<'_>, slot: TermId, target: DeclId) -> bool {
+    let mut pending = vec![slot];
+    let mut seen = FxHashSet::default();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        if seen.len() > 1024 || ty == TermId::ANY_TYPE {
+            return false;
+        }
+        match pt.fcu.pool.view(ty) {
+            TermData::Primitive(_) | TermData::Pointer(_) | TermData::Function { .. } => {}
+            TermData::Optional(inner) => pending.push(inner),
+            TermData::Tuple(fields) => pending.extend(fields),
+            TermData::Record(fields) => pending.extend(fields.into_iter().map(|(_, t)| t)),
+            TermData::NormalForm { head, args, .. }
+                if pt.fcu.protocols.array_nf_decl == Some(head) =>
+            {
+                let Some((elem, count)) =
+                    semantic_pool::layout::extract_array_nf(&pt.fcu.pool, &args)
+                else {
+                    return false;
+                };
+                if count != 0 {
+                    pending.push(elem);
+                }
+            }
+            TermData::Nominal { decl, args } => {
+                if decl == target {
+                    return false;
+                }
+                let Some(fields) = nominal_owned_fields(pt, decl, &args) else {
+                    return false;
+                };
+                pending.extend(fields);
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Enumerate potential user destructor dependencies, not runtime cleanup
