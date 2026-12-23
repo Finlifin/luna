@@ -35,6 +35,26 @@ test reverse_and_nested {
     check(log.commit() matches error CheckpointErr.NoCheckpoint);
 }
 
+test rollback_step_stops_at_each_checkpoint {
+    var log = UndoLog<usize>.new();
+    check(log.rollback_step() matches error CheckpointErr.NoCheckpoint);
+    log.checkpoint();
+    log.record(2usize);
+    log.checkpoint();
+    check(log.rollback_step().unwrap().is_none());
+    check(log.depth() == 1usize and log.len() == 1usize);
+    log.checkpoint();
+    log.record(4usize);
+    log.record(8usize);
+    check(log.rollback_step().unwrap() == 8usize);
+    check(log.depth() == 2usize and log.len() == 2usize);
+    check(log.rollback_step().unwrap() == 4usize);
+    check(log.rollback_step().unwrap().is_none());
+    check(log.rollback_step().unwrap() == 2usize);
+    check(log.rollback_step().unwrap().is_none());
+    check(log.rollback_step() matches error CheckpointErr.NoCheckpoint);
+}
+
 test restore_vector {
     var v = RollbackVec<usize>.new();
     v.push(1usize);

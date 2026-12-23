@@ -89,6 +89,12 @@ where
         self.raw_cap.*
     }
 
+    -- Typed, unindexed storage for non-executing callback projections.
+    -- The storage base denotes the element region, as in buffer().
+    pub spec fn elements(*self) -> *T {
+        ptr_from_addr<T>(self.raw_addr.*)
+    }
+
     pub spec fn buffer(*self) -> MemoryView {
         ptr_from_addr<T>(self.raw_addr.*)'refcell
     }

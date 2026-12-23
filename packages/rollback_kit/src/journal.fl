@@ -133,6 +133,24 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
         self.entries.pop()
     }
 
+    -- Move one inverse out of the innermost checkpoint. A null result
+    -- closes that checkpoint only, even when the parent has more entries.
+    -- Between steps the caller owns the inverse and the log stays valid.
+    pub fn rollback_step(*self) -> !CheckpointErr ?T
+    where
+        outcomes
+            modify(self)
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and kill(self.checkpoint_view(), .heap)
+                and system(),
+    {
+        let start? = self.marks.last() else { return error CheckpointErr.NoCheckpoint; }
+        return self.entries.pop() while self.entries.len() > start;
+        let _ = self.marks.pop();
+        null
+    }
+
     pub fn rollback(*self, undo: %c fn(T)) -> !CheckpointErr void
     where
         c: Type.vars.Closure,
@@ -142,6 +160,7 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.external)
                 and verification.write(.external)
+                and undo(self.entries.elements().*)'call_outcomes
                 and kill(self.checkpoint_view())
                 and kill(.external)
                 and system(),
