@@ -1099,6 +1099,8 @@ impl:calls FlowLowerer {
         frame
     }
 
+    -- emit_capture_frame initializes all of these pointer words before
+    -- the handler can run. This proof covers the frame, never its pointees.
     fn import_capture_frame(
         *self,
         frame: FlowValId,
@@ -1109,16 +1111,16 @@ impl:calls FlowLowerer {
         let rid = self.root_rid.*;
         for i in 0usize..n_locals {
             let ptr =
-                self.emit_mem_load(rid, frame, (i * 8usize).as(i32), self.ty_u64.*, false, span, null);
+                self.emit_mem_load(rid, frame, (i * 8usize).as(i32), self.ty_u64.*, false, span, null, .proven_readable = true);
             self.local_slots.set(i, ptr);
         }
         var offset = ((n_locals + 1usize) * 8usize).as(i32);
         for i in 0usize..cells.len() {
             var cell = cells[i].*;
-            cell.flag_slot = self.emit_mem_load(rid, frame, offset, self.ty_u64.*, false, span, null);
+            cell.flag_slot = self.emit_mem_load(rid, frame, offset, self.ty_u64.*, false, span, null, .proven_readable = true);
             offset += 8i32;
             if cell.temporary {
-                cell.temp_slot = self.emit_mem_load(rid, frame, offset, self.ty_u64.*, false, span, null);
+                cell.temp_slot = self.emit_mem_load(rid, frame, offset, self.ty_u64.*, false, span, null, .proven_readable = true);
                 offset += 8i32;
             }
             self.drop_cells.push(cell);
@@ -1267,6 +1269,7 @@ impl:calls FlowLowerer {
         } else {
             child.direct_return = child.ref.emit_mem_load(
                 crid, frame_arg, (parent_n_locals * 8usize).as(i32), child.ty_u64, false, span, null,
+                .proven_readable = true,
             );
         }
 

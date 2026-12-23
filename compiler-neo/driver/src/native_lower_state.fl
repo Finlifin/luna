@@ -333,6 +333,7 @@ impl:state FlowLowerer {
         is_volatile: bool,
         span: ItemRelSpan,
         origin: ?IirInstId,
+        .proven_readable: bool = false,
     ) -> FlowValId {
         let chain = self.state_plan.fallback_mem_chain();
         let st = [chain];
@@ -346,6 +347,7 @@ impl:state FlowLowerer {
         let width_hint = width_hint_for_term(self.fc.*.pool, self.layouts.*, ty.term());
         let aux = [disp'bitvec.as(u32), width_hint];
         var flags = FlowNodeFlags.STATEFUL_PACKET;
+        flags.no_trap = proven_readable and not is_volatile;
         if is_volatile {
             flags = flags.with_volatile(true);
         }
