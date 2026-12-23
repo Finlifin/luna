@@ -91,3 +91,14 @@ python3 -B compiler-neo/tests/bench_phase1/run_phase1_bench.py \
 - Every compilation acquires the shared `/tmp/luna-dev-002/luna-safe.lock` flock (strictly 1 compilation at a time), enforces `MemAvailable >= 6144 MiB` preflight (`--min-ram-mib`), defaults to `-j 1` (anti-OOM cap `<= 2`, matching `development/luna_safe.py` and `AGENTS.md` §6), and runs a 0.25s process-tree `/proc/<pid>/status` `VmRSS` + `MemAvailable` SIGKILL watchdog (`--max-rss-mib 6144`, `--kill-avail-mib 4096`).
 - Peak RSS combines per-child `os.wait4` (`ru_maxrss`) and sampled process-tree `VmRSS`, while blocking `os.wait4` keeps wall-clock measurements free of polling sleep quantization error (critical for `< 5 ms` hot-patch timing).
 - `max-opt-perf` interleaves `native` and `llvm` execution order across rounds (`A,B`, `B,A`, …) to neutralize CPU thermal throttling and turbo-boost drift, reporting median, `[min, max]`, IQR, and deterministic 95% bootstrap confidence intervals.
+
+### Package benchmark for the JSON reader
+
+Build `compiler-neo/tests/bench_phase1/json_reader` as a package with both
+compilers. This additional benchmark calls the public `json_kit_neo.JsonReader`
+API on 32,768 records with integer fields, whitespace, nested arrays and
+objects, decimals, UTF-8 and escapes. It checks the outer fields and EOF
+on every record.
+
+Report this streaming parse separately from the six-file matrix above.
+It does not measure DOM construction or serialization.

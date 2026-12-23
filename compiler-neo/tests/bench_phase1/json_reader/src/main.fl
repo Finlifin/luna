@@ -1,0 +1,40 @@
+use json_kit_neo.{JsonReader, JsonErr}
+use std.prelude.*;
+
+const ITERS: usize = 32768usize;
+
+fn read_record(input: str) -> !JsonErr u64 {
+    var reader = JsonReader.from_str(input);
+    reader.ref.expect_byte(0x5Bu8)!;
+    let id = reader.ref.read_int(u64)!;
+    reader.ref.expect_byte(0x2Cu8)!;
+    reader.ref.skip_value(1usize, 64usize)!;
+    reader.ref.expect_byte(0x2Cu8)!;
+    let count = reader.ref.read_int(u64)!;
+    reader.ref.expect_byte(0x5Du8)!;
+    reader.ref.expect_eof()!;
+    id *% 31u64 +% count
+}
+
+pub fn main() -> i32 {
+    let inputs = [
+        "[1,{\"active\":true,\"text\":\"中文\",\"scores\":[1,-7,2.5e3]},19]",
+        " [ 312, [false,null,{\"name\":\"alice\\nBob\",\"tag\":\"\\u4e2d\"}], 207 ] ",
+        "[9,{\"nested\":{\"empty\":[],\"items\":[{},1.25,-0.75,13e-9]}},817]",
+        "[1048576,{\"label\":\"long plain ASCII string without escapes or delimiters\"},7]",
+    ];
+    let expected = [50u64, 9879u64, 1096u64, 32505863u64];
+    var checksum = 0u64;
+    var i = 0usize;
+    while i < ITERS {
+        let k = i % 4usize;
+        let value = read_record(inputs[k].*)! { _ => return 2i32, }
+        return 3i32 while value != expected[k].*;
+        checksum = checksum *% 16777619u64 +% value;
+        i += 1usize;
+    }
+    println("bench=json_reader iters={} checksum={}", ITERS, checksum)! {
+        _ => return 1i32,
+    }
+    0i32
+}

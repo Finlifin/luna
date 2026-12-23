@@ -1,0 +1,11 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.bench",
+    name: "json_reader",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        json_kit_neo: { path: "../../../../packages/json_kit_neo" },
+    },
+}
