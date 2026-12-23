@@ -79,7 +79,8 @@ where
 
     -- Workers only take elements. The submitting thread owns and releases
     -- the group buffer, so it can use a separate, thread-local allocator.
-    pub fn run(*self, group: TaskGroup<T, .A = G, .allocator = ga>) -> !PoolErr GroupStats
+    -- Set ranked for jobs already sorted in descending priority order.
+    pub fn run(*self, group: TaskGroup<T, .A = G, .allocator = ga>, .ranked: bool = false) -> !PoolErr GroupStats
     where
         G :- Allocator,
         quote ga: lift *G,
@@ -90,7 +91,7 @@ where
                 and kill(self.shared.pointee(), .external)
                 and system(),
     {
-        self.submit(group, false)
+        self.submit(group, ranked)
     }
 
     -- Longest processing time first. Each weight belongs to the job

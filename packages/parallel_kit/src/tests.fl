@@ -323,8 +323,8 @@ test lpt_steal_and_reuse {
     var pool = ThreadPool<Rendezvous>.new(2usize)! {
         _ => std.process.abort(),
     }
-    -- Both waiters enter the first batch. An idle worker must steal
-    -- the second from the blocked worker after draining the injector.
+    -- The two heaviest ranks share the first lane. The other worker
+    -- must steal from it to reach the barrier.
     let weights = [1u32, 10u32, 2u32, 9u32, 3u32];
     var group = TaskGroup<Rendezvous>.new();
     for i in 0usize..weights.len() {
@@ -355,4 +355,24 @@ test lpt_rejection_and_cancellation {
     check(stats.cancelled() and stats.completed() == 1usize and stats.skipped() == 1usize);
     check(unsafe { counter.as_ptr() }.load(AtomicOrdering.acquire) == 3usize);
     check(counter.strong_count() == 1usize);
+}
+
+test lpt_claims_heaviest_first_across_lanes {
+    var state = scheduler.State<Add>.new();
+    var lanes = Vec<scheduler.Lane>.new();
+    for _ in 0usize..16usize {
+        lanes.push(scheduler.Lane { front: 0usize, back: 0usize });
+    }
+    -- Only exercise the rank calculation. No slot is dereferenced.
+    var slots = Vec<?Add>.new();
+    for _ in 0usize..145usize {
+        slots.push(null);
+    }
+    let jobs = unsafe { scheduler.JobSlots<Add>.new(slots.as_addr(), slots.len()) }
+    state.start(lanes.as_slice(), jobs, false, true).unwrap();
+    for i in 0usize..145usize {
+        check(state.claim_index(i % 16usize) == i);
+    }
+    state.jobs = scheduler.JobSlots<Add>.empty();
+    state.lanes = Slice<scheduler.Lane>.empty();
 }

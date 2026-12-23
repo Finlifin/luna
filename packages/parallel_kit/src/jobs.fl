@@ -146,6 +146,24 @@ where
         }
     }
 
+    pub fn run_in_order(self) -> GroupStats {
+        var jobs = self.jobs;
+        let total = jobs.len();
+        var completed = 0usize;
+        var cancelled = self.cancelled;
+        while completed < total and not cancelled {
+            let job = jobs[completed].take().unwrap();
+            cancelled = job.run(0usize) == Control.cancel;
+            completed += 1usize;
+        }
+        GroupStats {
+            completed: completed,
+            skipped: total - completed,
+            stolen: 0usize,
+            cancelled: cancelled,
+        }
+    }
+
     pub fn run_lpt_inline(self, weights: Slice<u32>) -> !DecideAllocErr(alloc) !PoolErr GroupStats
     where
         outcomes

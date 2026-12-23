@@ -79,9 +79,10 @@ impl Task for Job {
     }
 }
 
--- Stable LPT ties use the original submission index. Sort only indices by
--- declaration, keeping the SCC publication order and proof slots unchanged.
+-- Rank indices once by descending weight and ascending declaration ID.
+-- The member slots and SCC publication order never move.
 struct Slot {
+    weight: u32,
     decl: DeclId,
     index: usize,
 }
@@ -89,22 +90,27 @@ struct Slot {
 derive Clone, Copy for Slot;
 
 fn order_slots(slots: Slice<Slot>) {
-    slots.sort_unstable_by(|a, b| a.decl.*.raw_u32().cmp(b.decl.*.raw_u32().ref));
+    slots.sort_unstable_by(|a, b| {
+        let priority = b.weight.*.cmp(a.weight);
+        if priority matches .equal {
+            a.decl.*.raw_u32().cmp(b.decl.*.raw_u32().ref)
+        } else {
+            priority
+        }
+    });
 }
 
 -- Only the coordinator submits whole waves. Workers drive dependencies
 -- through their active PerThread and never re-enter the pool while waiting.
-fn dispatch(pool: ?*ThreadPool<Job>, group: TaskGroup<Job>, weights: Slice<u32>) -> bool {
+fn dispatch(pool: ?*ThreadPool<Job>, group: TaskGroup<Job>, count: usize) -> bool {
     let stats = if pool is threads? do {
-        threads.run_lpt(group, weights)! {
+        threads.run(group, .ranked = true)! {
             _ => return false,
         }
     } else {
-        group.run_lpt_inline(weights)! {
-            _ => return false,
-        }
+        group.run_in_order()
     }
-    not stats.cancelled() and stats.completed() == weights.len()
+    not stats.cancelled() and stats.completed() == count
 }
 
 fn verify_wave(
@@ -113,20 +119,27 @@ fn verify_wave(
 ) -> !luna_verify.VerifyErr void {
     let trace = timings.verify_enabled();
     let started = if trace { std.time.Instant.now() } else { null }
+    -- The pool is joined at the wave boundary, so lane zero is idle.
+    -- Run a singleton exactly as in the inline handler, including tracing.
+    if tasks.len() == 1usize {
+        tasks[0usize].run(0usize, .trace = trace);
+        if trace {
+            timings.verify_wave(tasks, started);
+        }
+        return;
+    }
     var slots = Vec<Slot>.with_capacity(tasks.len());
     for i in 0usize..tasks.len() {
-        slots.push(Slot { decl: tasks[i].owner(), index: i });
+        slots.push(Slot { weight: tasks[i].weight(), decl: tasks[i].owner(), index: i });
     }
     order_slots(slots.as_slice());
 
     var group = TaskGroup<Job>.new();
-    var weights = Vec<u32>.with_capacity(tasks.len());
     for i in 0usize..slots.len() {
         let task = tasks[slots[i].index.*];
-        weights.push(task.weight());
         group.push(Job.member { task: task, trace: trace });
     }
-    return error luna_verify.VerifyErr.CfgMalformed while not dispatch(pool, group, weights.as_slice());
+    return error luna_verify.VerifyErr.CfgMalformed while not dispatch(pool, group, tasks.len());
     if trace {
         timings.verify_wave(tasks, started);
     }
@@ -177,19 +190,17 @@ fn run_units(
     return while batch.is_empty();
     var slots = Vec<Slot>.with_capacity(batch.len());
     for i in 0usize..batch.len() {
-        slots.push(Slot { decl: batch[i].decl.*, index: i });
+        slots.push(Slot { weight: batch[i].weight.*, decl: batch[i].decl.*, index: i });
     }
     order_slots(slots.as_slice());
 
     var group = TaskGroup<Job>.new();
-    var weights = Vec<u32>.with_capacity(batch.len());
     for i in 0usize..slots.len() {
         let item = batch[slots[i].index.*].*;
         var source = inputs[item.source].*;
         if stage matches .signatures or .bodies or .verify_public(_) {
             source.synth_decls = fc.decls;
         }
-        weights.push(item.weight);
         group
             .push(
                 Job
@@ -204,7 +215,7 @@ fn run_units(
                     ),
             );
     }
-    return error DriverErr.CompilationFailed while not dispatch(pool, group, weights.as_slice());
+    return error DriverErr.CompilationFailed while not dispatch(pool, group, batch.len());
 }
 
 fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>) -> !DriverErr void {

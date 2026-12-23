@@ -32,10 +32,11 @@ struct State where T :- Task {
     lanes: Slice<Lane>,
     jobs: JobSlots<T>,
 
-    -- The unclaimed suffix is the global injector. Lanes hold disjoint
-    -- ranges of earlier positions. A zero limit selects ordinary mode.
-    limit: usize,
-    next: usize,
+    -- Ranked submissions give each lane a contiguous interval of ranks.
+    -- Always claim from the first nonempty lane, stealing its head if
+    -- needed. No pending heavyweight is hidden in a worker's local tail.
+    ranked: bool,
+    leading: usize,
     busy: bool,
     closed: bool,
     cancelled: bool,
@@ -49,12 +50,27 @@ struct State where T :- Task {
 unsafe impl Send for State<T> where T :- Task {}
 
 impl State<T> where T :- Task {
+    fn new() -> Self {
+        Self {
+            lanes: Slice<Lane>.empty(),
+            jobs: JobSlots<T>.empty(),
+            ranked: false,
+            leading: 0usize,
+            busy: false,
+            closed: false,
+            cancelled: false,
+            pending: 0usize,
+            running: 0usize,
+            stolen: 0usize,
+        }
+    }
+
     fn start(*self, lanes: Slice<Lane>, jobs: JobSlots<T>, cancelled: bool, prioritized: bool) -> !PoolErr void {
         return error PoolErr.Closed while self.closed.*;
         return error PoolErr.Busy while self.busy.*;
-        self.limit.* = if prioritized { jobs.count } else { 0usize }
-        self.next.* = 0usize;
-        let n = jobs.count - self.limit.*;
+        self.ranked.* = prioritized;
+        self.leading.* = 0usize;
+        let n = jobs.count;
         self.jobs.* = jobs;
         self.lanes.* = lanes;
         let width = self.lanes.len();
@@ -72,21 +88,23 @@ impl State<T> where T :- Task {
     }
 
     fn claim_index(*self, worker: usize) -> usize {
+        if self.ranked.* {
+            let owner = self.leading.*;
+            let lane = self.lanes[owner];
+            let rank = lane.front.*;
+            lane.front.* += 1usize;
+            if owner != worker {
+                self.stolen.* += 1usize;
+            }
+            if lane.front.* == lane.back.* {
+                self.leading.* += 1usize;
+            }
+            return rank;
+        }
         let local = self.lanes[worker];
         if local.front.* < local.back.* {
             local.back.* -= 1usize;
             return local.back.*;
-        }
-        let first = self.next.*;
-        if first < self.limit.* {
-            -- Take the heaviest available job, and reserve a small batch
-            -- locally. With a single worker, keep strict priority order.
-            let start = first + 1usize;
-            let width = self.lanes.len();
-            let batch = if width == 1usize { 0usize } else { ((self.limit.* - start) / width).min(8usize) }
-            local.* = Lane { front: start, back: start + batch }
-            self.next.* = start + batch;
-            return first;
         }
         for step in 1usize..self.lanes.len() {
             let victim = self.lanes[(worker + step) % self.lanes.len()];
@@ -124,18 +142,7 @@ unsafe impl Sync for Shared<T> where T :- Task {}
 
 impl Shared<T> where T :- Task {
     fn new() -> Self {
-        let state = State<T> {
-            lanes: Slice<Lane>.empty(),
-            jobs: JobSlots<T>.empty(),
-            limit: 0usize,
-            next: 0usize,
-            busy: false,
-            closed: false,
-            cancelled: false,
-            pending: 0usize,
-            running: 0usize,
-            stolen: 0usize,
-        }
+        let state = State<T>.new();
         Self { state: Mutex<State<T>>.new(state), ready: Condvar.new(), done: Condvar.new() }
     }
 
@@ -155,7 +162,7 @@ impl Shared<T> where T :- Task {
                 state.cancelled.* = true;
             }
             if state.finished() {
-                self.done.notify_all();
+                self.done.notify_one();
             }
         }
     }
@@ -168,7 +175,15 @@ impl Shared<T> where T :- Task {
             let guard = self.state.lock();
             guard.as_ptr().start(lanes, jobs, cancelled, prioritized)!;
         }
-        self.ready.notify_all();
+        if not cancelled and total > 0usize {
+            if total < lanes.len() {
+                for _ in 0usize..total {
+                    self.ready.notify_one();
+                }
+            } else {
+                self.ready.notify_all();
+            }
+        }
         let lock = self.done.wait_while(self.state.lock(), |s| not s.finished());
         let state = lock.as_ptr();
         let stats = GroupStats { completed: total - state.pending.*, skipped: state.pending.*, stolen: state.stolen.*, cancelled: state.cancelled.* }
