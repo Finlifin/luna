@@ -2,6 +2,8 @@
 
 `compiler-neo/` 是纯 Flurry（`.fl`）实现的自举编译器 **`luna`** 工作区，当前由 Stage-0 Rust `luna` 构建与验证。所有核心包拓扑、DOD 数据结构、Trait / 代数效应 / Pattern View / Allocator 契约与公开 API 已直接沉淀在各包源码与头部 `{- ... -}` 契约注释中，并经 Stage-0 `luna` 静态类型检查与原生测试验证。
 
+[Stage‑1 性能缺陷修复计划](docs/design/06-performance-repair-plan.md)按并发效率、分析效率、增量效率列出复测负载和验收条件。
+
 ## 17 包严格无环依赖图（DAG）
 
 ```text
