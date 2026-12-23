@@ -2339,10 +2339,13 @@ test mem2reg_loop_local_store_must_dominate_each_read {
     let cold = FlowNodeColdRow {
         span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
     }
-    for order in 0usize..4usize {
+    for order in 0usize..9usize {
         let read_first = order == 1usize;
         let conditional = order >= 2usize;
-        let missing_arm = order == 3usize;
+        let use_switch = order >= 6usize;
+        let exits = order == 4usize or order == 6usize or order == 7usize;
+        let dead_trap = order == 5usize;
+        let missing_arm = order == 3usize or dead_trap or order == 8usize;
         let promotable = not read_first and not missing_arm;
         var g = FlowGraph.new(test_phys_key(159u32), SymId.empty);
         let repeat = g.alloc_region_arg_val().unwrap();
@@ -2401,11 +2404,18 @@ test mem2reg_loop_local_store_must_dominate_each_read {
         loop_row.owner_node = theta;
         loop_row.nodes = if conditional {
             let no = g.append_region(arm);
+            let pair = [yes.raw_u32(), no.raw_u32()];
+            let cases = if order == 7usize {
+                [1u32, yes.raw_u32(), 0u32, no.raw_u32()]
+            } else {
+                [1u32, no.raw_u32(), 1u32, yes.raw_u32()]
+            }
+            let kind = if use_switch { FlowOpKind.gamma_switch } else { FlowOpKind.gamma_branch }
             let gamma = g.append_node(FlowNodeHotRow {
-                op: .gamma_branch, flags: FlowNodeFlags.STATEFUL_PACKET, region: body, result_ty: ty,
+                op: kind, flags: FlowNodeFlags.STATEFUL_PACKET, region: body, result_ty: ty,
                 data: g.encode_packet(
                     [repeat].as_slice(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
-                    [yes.raw_u32(), no.raw_u32()].as_slice(),
+                    if use_switch { cases.as_slice() } else { pair.as_slice() },
                 ),
             }, cold, RuntimeEnvId.empty);
             var branch = arm;
@@ -2413,7 +2423,18 @@ test mem2reg_loop_local_store_must_dominate_each_read {
             branch.nodes = g.push_extra_words([store.raw_u32()].as_slice());
             expect_flow_void(g.try_update_region_row(yes, branch));
             branch.nodes = ExtraSlice.EMPTY;
-            if not missing_arm {
+            if exits or dead_trap {
+                var flags = FlowNodeFlags.STATEFUL_PACKET;
+                flags.is_dead = dead_trap;
+                let trap = g.append_node(FlowNodeHotRow {
+                    op: .runtime_trap, flags: flags, region: no, result_ty: ty,
+                    data: g.encode_packet(
+                        Slice<FlowValId>.empty(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
+                        Slice<u32>.empty(),
+                    ),
+                }, cold, RuntimeEnvId.empty);
+                branch.nodes = g.push_extra_words([trap.raw_u32()].as_slice());
+            } else if not missing_arm {
                 let other = g.append_node(FlowNodeHotRow {
                     op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: no, result_ty: ty,
                     data: g.encode_packet(

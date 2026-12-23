@@ -46,11 +46,17 @@ struct SlotInfo {
     slot_val: FlowValId,
     default_ty: TypeId,
     width_hint: u32,
+    integer_loads: bool,
     promotable: bool,
     has_any_load: bool,
 }
 
 derive Clone, Copy, Eq, Debug for SlotInfo;
+
+impl SlotInfo {
+    fn can_pad_exit(self) -> bool =
+        self.promotable and self.integer_loads and self.width_hint > 0u32 and self.width_hint <= 8u32;
+}
 
 fn find_slot_index(slots: Slice<SlotInfo>, val: FlowValId) -> ?usize {
     for i in 0usize..slots.len() {
@@ -408,6 +414,7 @@ where
                     slot_val: sval,
                     default_ty: hot.result_ty,
                     width_hint: 0u32,
+                    integer_loads: true,
                     promotable: not slot_in_catch,
                     has_any_load: false,
                 },
@@ -467,6 +474,10 @@ where
 
             if is_valid_load or is_valid_store {
                 if is_valid_load {
+                    let t = hot.result_ty.term();
+                    info.integer_loads = info.integer_loads and (t matches
+                        .ty_bool or .ty_char or .ty_i8 or .ty_u8 or .ty_i16 or .ty_u16
+                        or .ty_i32 or .ty_u32 or .ty_i64 or .ty_u64 or .ty_isize or .ty_usize);
                     info.has_any_load = true;
                 }
                 if width != 0u32 {
@@ -617,7 +628,12 @@ where
                                 if written[s].* and not read_after[s].* {
                                     defined.set(s, false);
                                 } else {
-                                    defined.set(s, t_def[s].* and e_def[s].*);
+                                    let t = t_def[s].*;
+                                    let e = e_def[s].*;
+                                    let info = slots[s].*;
+                                    let single = t != e and info.can_pad_exit()
+                                        and graph.arm_always_exits(if t { er } else { tr });
+                                    defined.set(s, (t and e) or single);
                                 }
                             }
                         }
@@ -671,6 +687,8 @@ where
                         }
                     }
 
+                    let exhaustive = graph.packet_aux(pkt, 1usize).unwrap_or(0u32) != 0u32;
+                    var reaches_join = false;
                     var merged_def =
                         Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(defined.len())!;
                     for _ in 0usize..defined.len() {
@@ -690,15 +708,18 @@ where
                         if a_rej {
                             rejected_any = true;
                         }
+                        let exits = exhaustive and graph.arm_always_exits(arms[ai].*);
+                        reaches_join = reaches_join or not exits;
                         for s in 0usize..defined.len() {
-                            merged_def.set(s, merged_def[s].* and a_def[s].*);
+                            let pad = exits and slots[s].*.can_pad_exit();
+                            merged_def.set(s, merged_def[s].* and (a_def[s].* or pad));
                         }
                     }
                     for s in 0usize..defined.len() {
                         if written[s].* and not read_after[s].* {
                             defined.set(s, false);
                         } else {
-                            defined.set(s, merged_def[s].*);
+                            defined.set(s, reaches_join and merged_def[s].*);
                         }
                     }
                 }

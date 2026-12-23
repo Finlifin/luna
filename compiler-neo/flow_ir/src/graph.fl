@@ -14,7 +14,7 @@ use ids.{DialectOpId, FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{Blake3Hasher, Digest128, Digest256, ExtraSlice, ItemRelSpan, PurityTier, SymId}
 use luna_body_ir.pack2;
 use luna_iir.{IirInstId, PhysicalCodegenKey}
-use luna_pool.{RuntimeEnvId, TypeId}
+use luna_pool.{RuntimeEnvId, TermId, TypeId}
 use ops.{FlowNodeFlags, FlowOpKind, FlowPacket, RegionKind, StateChainKind}
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -198,6 +198,29 @@ where
         let val = FlowValId.out_at(slot)?;
         self.next_val_slot.* = slot + 1u32;
         val
+    }
+
+    -- Whether this arm can contribute an edge to its enclosing join.
+    -- Only structured branches with two proven exits inherit the fact.
+    -- Loops and regions with handlers keep their own control semantics.
+    pub fn arm_always_exits(*self, rid: FlowRegionId, .depth: u32 = 0u32) -> bool {
+        return false while depth >= 32u32;
+        let row? = self.region_row(rid) else { return false; }
+        for i in row.nodes.start_usize()..row.nodes.end_usize() {
+            let word? = self.extra_word(i) else { return false; }
+            let id? = FlowNodeId.new(word) else { return false; }
+            let hot? = self.hot_row(id) else { return false; }
+            continue while hot.flags.is_dead;
+            return true while hot.op == .early_exit or hot.op == .runtime_trap;
+            return true while hot.op == .apply_direct and hot.result_ty.term() == TermId.ty_noreturn;
+            continue while hot.op != .gamma_branch;
+            let pkt? = self.decode_packet(id) else { continue; }
+            let yes? = self.packet_aux(pkt, 0usize).and_then(|x: u32| FlowRegionId.new(x)) else { continue; }
+            let no? = self.packet_aux(pkt, 1usize).and_then(|x: u32| FlowRegionId.new(x)) else { continue; }
+            return true while self.arm_always_exits(yes, .depth = depth + 1u32)
+                and self.arm_always_exits(no, .depth = depth + 1u32);
+        }
+        false
     }
 
     pub fn op_of(*self, id: FlowNodeId) -> ?FlowOpKind = self.hot.col_get(.op, id.index());

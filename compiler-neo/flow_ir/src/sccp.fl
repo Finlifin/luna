@@ -837,27 +837,6 @@ where
     null
 }
 
-fn arm_always_exits(graph: *FlowGraph<.A = A, .allocator = alloc>, rid: FlowRegionId) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let rrow? = graph.region_row(rid) else { return false; }
-    for k in 0usize..rrow.nodes.len_usize() {
-        let nw? = graph.extra_word(rrow.nodes.start_usize() + k) else { continue; }
-        let nid? = FlowNodeId.new(nw) else { continue; }
-        let hot? = graph.hot_row(nid) else { continue; }
-        continue while hot.flags.is_dead;
-        if
-            hot.op.code() == FlowOpKind.early_exit.code() or hot.op.code() == FlowOpKind.runtime_trap.code()
-        {
-            return true;
-        }
-    }
-    false
-}
-
 -- ============================================================================
 -- 区域递归 SCCP 传播（仅访问可执行区域，推进单调格不动点）
 -- ============================================================================
@@ -1042,7 +1021,7 @@ where
 
                 -- 合并所有可执行非早退臂的主输出 (slot 0)
                 var merged0 = LatVal.unknown;
-                if run_then and not arm_always_exits(graph, then_rid) {
+                if run_then and not graph.arm_always_exits(then_rid) {
                     if graph.region_row(then_rid) is trow? do {
                         if trow.results.len_usize() >= 1usize {
                             if
@@ -1075,7 +1054,7 @@ where
                         }
                     }
                 }
-                if run_else and not arm_always_exits(graph, else_rid) {
+                if run_else and not graph.arm_always_exits(else_rid) {
                     if graph.region_row(else_rid) is erow? do {
                         if erow.results.len_usize() >= 1usize {
                             if
@@ -1218,7 +1197,7 @@ where
                     if sub_ch {
                         changed = true;
                     }
-                    if not arm_always_exits(graph, arid) {
+                    if not graph.arm_always_exits(arid) {
                         if graph.region_row(arid) is arow? do {
                             if arow.results.len_usize() >= 1usize {
                                 if
@@ -1418,7 +1397,7 @@ where
                                                     let is_exec =
                                                         arid.index() < region_exec.len()
                                                             and region_exec[arid.index()].*;
-                                                    if is_exec and not arm_always_exits(graph, arid) {
+                                                    if is_exec and not graph.arm_always_exits(arid) {
                                                         if graph.region_row(arid) is arow? do {
                                                             if out_idx < arow.results.len_usize() {
                                                                 if
@@ -1472,7 +1451,7 @@ where
                                                                     and region_exec[arid.index()].*;
                                                             if
                                                                 is_exec
-                                                                    and not arm_always_exits(graph, arid)
+                                                                    and not graph.arm_always_exits(arid)
                                                             {
                                                                 if graph.region_row(arid) is arow? do {
                                                                     if out_idx < arow.results.len_usize() {
@@ -1513,7 +1492,7 @@ where
                                                                     and region_exec[drid.index()].*;
                                                             if
                                                                 is_exec
-                                                                    and not arm_always_exits(graph, drid)
+                                                                    and not graph.arm_always_exits(drid)
                                                             {
                                                                 if graph.region_row(drid) is drow? do {
                                                                     if out_idx < drow.results.len_usize() {

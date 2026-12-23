@@ -129,6 +129,37 @@ where
     FlowValId.out_at(proj_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!
 }
 
+-- Both arms must expose the same typed ports even if one cannot
+-- reach the join. Give that arm its own constant before its terminator
+-- so no edge ever refers to a definition in a sibling region.
+fn try_pad_exiting_arm(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    ty: TypeId,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let id = graph.try_append_node(
+        FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: rid, result_ty: ty, data: 0u64,
+        },
+        FlowNodeColdRow { span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+        RuntimeEnvId.empty,
+    )!;
+    var row = graph.region_row(rid).unwrap();
+    var nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(row.nodes.len_usize() + 1usize)!;
+    nodes.try_push(id.raw_u32())!;
+    for i in row.nodes.start_usize()..row.nodes.end_usize() {
+        nodes.try_push(graph.extra_word(i).unwrap())!;
+    }
+    row.nodes = graph.try_push_extra_words(nodes.as_slice())!;
+    graph.try_update_region_row(rid, row)!;
+    FlowValId.out_at(id.raw_u32()).ok_or(AllocErr.InvalidLayout)!
+}
+
 fn try_remap_packet_inputs(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
@@ -403,6 +434,15 @@ where
                 for s in 0usize..ctx.slots.len() {
                     let sinfo = ctx.slots[s].*;
                     continue while not sinfo.promotable or not sinfo.has_any_load;
+                    if read_after[s].* and sinfo.can_pad_exit() and t_env[s].*.is_some() != e_env[s].*.is_some()
+                    {
+                        if t_env[s].*.is_none() and graph.arm_always_exits(tr) {
+                            t_tys.set(s, e_tys[s].*);
+                            t_env.set(s, try_pad_exiting_arm(graph, tr, e_tys[s].*)!);
+                        } else if e_env[s].*.is_none() and graph.arm_always_exits(er) {
+                            e_env.set(s, try_pad_exiting_arm(graph, er, t_tys[s].*)!);
+                        }
+                    }
                     let tv_opt = t_env[s].*;
                     let ev_opt = e_env[s].*;
                     if tv_opt is tv? do {
@@ -583,7 +623,7 @@ where
                         )!;
                         for s in 0usize..n_slots {
                             arm_envs.try_push(a_env[s].*)!;
-                            if ai == 0usize {
+                            if a_env[s].*.is_some() and (ai == 0usize or arm_envs[s].*.is_none()) {
                                 slot_tys.set(s, a_tys[s].*);
                             }
                         }
@@ -597,7 +637,13 @@ where
                         var all_same = true;
                         var first_v: ?FlowValId = null;
                         for ai in 0usize..n_arms {
-                            let av_opt = arm_envs[ai * n_slots + s].*;
+                            let pos = ai * n_slots + s;
+                            if arm_envs[pos].*.is_none() and read_after[s].* and sinfo.can_pad_exit()
+                                and graph.arm_always_exits(arms[ai].*)
+                            {
+                                arm_envs.set(pos, try_pad_exiting_arm(graph, arms[ai].*, slot_tys[s].*)!);
+                            }
+                            let av_opt = arm_envs[pos].*;
                             if av_opt is av? do {
                                 let rav = resolve_val(ctx.node_remap.as_slice(), av);
                                 if first_v is fv? do {
