@@ -23,6 +23,15 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
 
     pub spec fn buffer(*self) -> MemoryView = union_view(self.entries.buffer(), self.marks.buffer());
 
+    -- Finishing a checkpoint retires its mark and may drain the inverse
+    -- entries. Neither operation releases the backing vectors.
+    pub spec fn checkpoint_view(*self) -> MemoryView {
+        union_view(
+            self.marks.sub_view(self.marks.length().saturating_sub(1usize), self.marks.length()),
+            self.entries.sub_view(0usize, self.entries.length()),
+        )
+    }
+
     pub fn depth(*self) -> usize = self.marks.len();
     pub fn len(*self) -> usize = self.entries.len();
 
@@ -104,8 +113,7 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.marks.buffer())
-                and kill(self.entries.buffer())
+                and kill(self.checkpoint_view())
                 and kill(.heap)
                 and system(),
     {
@@ -134,8 +142,7 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.external)
                 and verification.write(.external)
-                and kill(self.marks.buffer())
-                and kill(self.entries.buffer())
+                and kill(self.checkpoint_view())
                 and kill(.external)
                 and system(),
     {
