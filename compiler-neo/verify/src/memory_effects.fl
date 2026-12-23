@@ -2057,6 +2057,7 @@ fn run_region(
 ) -> !VerifyErr void {
     let count = ctx.body.*.expr_count();
     ctx.bounds.* = outcome_cases.Bounds {};
+    ctx.output.resources.aliases.* = alias_domain.AliasMemo { active: true }
 
     if region.closure.is_none() {
         ctx.bounds.prepare(
@@ -2145,6 +2146,7 @@ fn run_region(
         }
         table.dispatch(work, cfg.outgoing(ExprId.new(cur.as(u32)).unwrap()), state);
     }
+    ctx.output.resources.aliases.* = alias_domain.AliasMemo {};
     if has_bounds {
         ctx.bounds.restore(ctx.output.resources.obligations);
     }

@@ -370,6 +370,15 @@ test closure_capture_entry_disambiguates_a_runtime_quote {
         var wrong = link;
         wrong.slot = .local(env);
         std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, kill, wrong, .scope = c));
+        -- The same place and type can refer to a different capture. A
+        -- merged entry loses its structural capture witness.
+        var memo = alias_domain.AliasMemo { active: true }
+        for _ in 0usize..2usize {
+            std.panic.assert_eq(memo.check(fc, body.ref, kill, link, .scope = c), referent == TermId.ty_u32);
+        }
+        std.panic.assert(memo.check(fc, body.ref, kill, merged, .scope = c));
+        std.panic.assert(memo.check(fc, body.ref, kill, wrong, .scope = c));
+        std.panic.assert_eq(memo.check(fc, body.ref, kill, link, .scope = c), referent == TermId.ty_u32);
     }
 }
 

@@ -3281,6 +3281,80 @@ fn direct_slot_may_invalidate_by_value_struct(
 -- Type- and storage-region-based aliasing check: decides whether killing `p`
 -- can invalidate the recorded view `link` across same-param sibling buffers
 -- or distinct parameters/env-params, falling back to cross-parameter pointee/view parity.
+-- An analysis region fixes the body, formal environment, available
+-- declarations and proof assumptions. The query consumes only these
+-- link attributes, the slot's type, and the exact local for captures.
+-- Never share entries across regions or solver transactions.
+struct AliasQuery {
+    kill: Place,
+    view: Place,
+    slot_type: ?TermId,
+    capture: ?u32,
+    structural: bool,
+    projected: bool,
+    transported: bool,
+    alloc_only: bool,
+    with_solver: bool,
+    drop_trait: ?DeclId,
+}
+
+derive Clone, Copy, Eq for AliasQuery;
+
+struct CachedAlias {
+    key: AliasQuery,
+    result: bool,
+}
+
+derive Clone, Copy for CachedAlias;
+
+struct AliasMemo {
+    active: bool = false,
+    rows: std.collections.HashMap<u64, CachedAlias> = std.collections.HashMap<u64, CachedAlias>.new(),
+}
+
+fn place_hash(p: Place) -> u64 {
+    let step = p.ordinal.as(u64) *% 17u64 +% p.root.tag().as(u64);
+    let bits = p.indirect.as(u64) *% 37u64 +% p.depth.as(u64);
+    (step *% 16777619u64 +% bits) *% 65599u64 +% p.path
+}
+
+impl AliasMemo {
+    fn check(
+        *self,
+        fc: *luna_fcu.Fcu, body: *luna_body_ir.BodyIr, p: Place, link: graphs.Link,
+        .ptc: ?*luna_resolution.PtcSolver = null,
+        .drop_trait: ?DeclId = null,
+        .alloc_only: bool = false,
+        .scope: ?graphs.ClosureScope = null,
+    ) -> bool {
+        var capture: ?u32 = null;
+        if link.capture_entry and link.structural {
+            if link.slot is .local(source) do { capture = source.raw_u32(); }
+        }
+        let ty = slot_type(body, link.slot);
+        let key = AliasQuery {
+            kill: p, view: link.place, slot_type: ty, capture: capture,
+            structural: link.structural, projected: link.projected_result,
+            transported: link.transported_element, alloc_only: alloc_only,
+            with_solver: ptc.is_some(), drop_trait: drop_trait,
+        }
+        let word = if ty is t? do { t.raw_u32().as(u64) } else { u64.MAX }
+        let slot = (place_hash(p) *% 65599u64 +% place_hash(link.place)) *% 16777619u64 +% word;
+        if self.active.* {
+            if self.rows.get(slot) is row? do {
+                return row.result while row.key == key;
+            }
+        }
+        let result = kill_may_invalidate_view(
+            fc, body, p, link, .ptc = ptc, .drop_trait = drop_trait, .alloc_only = alloc_only, .scope = scope,
+        );
+        if self.active.* and self.rows.len() < 4096usize {
+            let _ = self.rows.insert(slot, CachedAlias { key: key, result: result });
+        }
+        result
+    }
+}
+
 fn kill_may_invalidate_view(
     fc: *luna_fcu.Fcu,
     body: *luna_body_ir.BodyIr,

@@ -18,6 +18,7 @@ struct ClosureScope {
 derive Clone, Copy for ClosureScope;
 
 struct ResourceGraph {
+    aliases: alias_domain.AliasMemo = alias_domain.AliasMemo {},
     scope: ?ClosureScope = null,
     facts: Vec<Fact> = Vec<Fact>.new(),
     sites: Vec<ExprId> = Vec<ExprId>.new(),
@@ -1180,8 +1181,8 @@ impl DependencyGraph {
                     if body is ir? do {
                         continue while alias_domain.param_is_open_by_value(unit, ir, p, .scope = scope)
                             or alias_domain.param_is_open_by_value(unit, ir, link.place, .scope = scope);
-                        continue while not alias_domain
-                            .kill_may_invalidate_view(
+                        continue while not proof.aliases
+                            .check(
                                 unit,
                                 ir,
                                 p,
