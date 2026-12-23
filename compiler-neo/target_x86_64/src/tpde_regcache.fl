@@ -32,6 +32,7 @@ use tpde.{
 
 struct TpdeRegFile {
     allocatable: BitVec<16>,
+    caller_saved: BitVec<16>,
     assigned: BitVec<16>,
     fixed: BitVec<16>,
     locked: BitVec<16>,
@@ -46,6 +47,7 @@ impl TpdeRegFile {
         let allocatable = abi.gp_allocatable and not Gpr64.r11.bit_mask();
         Self {
             allocatable: allocatable,
+            caller_saved: abi.gp_caller_saved,
             assigned: 0,
             fixed: 0,
             locked: 0,
@@ -59,7 +61,8 @@ impl TpdeRegFile {
         let busy = self.assigned.* or self.fixed.* or self.locked.*;
         let free = self.allocatable.* and not busy;
         return null while free == 0;
-        let bits = free.as(u16);
+        let cheap = free and (self.caller_saved.* or self.used.*);
+        let bits = if cheap != 0 { cheap.as(u16) } else { free.as(u16) }
         let idx = bits.trailing_zeros().as(u8);
         Gpr64.from_u8(idx)
     }
@@ -302,6 +305,7 @@ where
 
     fn try_acquire_reg(*self) -> ![AllocErr, X86CodegenErr] Gpr64 {
         if self.regs.find_free() is free_reg? do {
+            self.regs.used.* = self.regs.used.* or free_reg.bit_mask();
             return free_reg;
         }
         let victim? = self.regs.pick_clock_victim() else {

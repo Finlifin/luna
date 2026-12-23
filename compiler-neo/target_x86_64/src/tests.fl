@@ -617,6 +617,12 @@ test e2e_track1_tpde_flow_to_cgu_product_and_bound_gate {
     }
     std.panic.assert(out.code_bytes >= 16usize);
     std.panic.assert(out.frame_bytes <= 64u32);
+    -- The leaf has no spills or callee saves, only the return PC and rbp.
+    std.panic.assert_eq(out.frame_bytes, 16u32);
+    std.panic.assert_eq(out.product.header.ipra.actual_frame_bytes, out.frame_bytes);
+    let root = out.product.header.bb_layout.get(0usize).unwrap();
+    std.panic.assert_eq(root.rel_offset, 4u32);
+    std.panic.assert((root.rel_offset + root.byte_len).as(usize) <= out.code_bytes);
     std.panic.assert(out.product.header.wire.is_valid_alignment());
     std.panic.assert(out.product.header.ipra.satisfies_bound());
     std.panic.assert_eq(out.product.header.section_tocs.len(), 1usize);

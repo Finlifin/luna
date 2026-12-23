@@ -240,6 +240,7 @@ fn try_package_tpde_product(
     config: TpdeConfig,
     ctx: *TpdeCtx<A, alloc>,
     total_frame_bytes: u32,
+    body_end: usize,
 ) -> ![AllocErr, X86CodegenErr] TpdeOutput<.A = A, .allocator = alloc>
 where
     FA: Type,
@@ -251,7 +252,12 @@ where
 {
     let emitted = ctx.code.as_bytes();
     var sec_bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(emitted.len())!;
-    sec_bytes.try_extend_from_slice(emitted)!;
+    -- The prologue was emitted last, once register use was known. Rotate
+    -- it into place during the existing product copy. Internal relative
+    -- branches retain their displacements. Section offsets need rebasing.
+    let prefix_bytes = (emitted.len() - body_end).as(u32);
+    sec_bytes.try_extend_from_slice(emitted.slice(body_end, emitted.len()).unwrap())!;
+    sec_bytes.try_extend_from_slice(emitted.slice(0usize, body_end).unwrap())!;
 
     let raw_relocs = ctx.code.relocs();
     var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
@@ -264,7 +270,7 @@ where
                     section_idx: 0u16,
                     kind: r.kind.raw_u8(),
                     _pad0: 0u8,
-                    offset: r.offset,
+                    offset: r.offset + prefix_bytes,
                     target: target,
                     addend: r.addend,
                 },
@@ -343,7 +349,9 @@ where
             },
         )!;
     for bi in 0usize..ctx.bb_layout.len() {
-        header.bb_layout.try_push(ctx.bb_layout.get(bi).unwrap())!;
+        var entry = ctx.bb_layout.get(bi).unwrap();
+        entry.rel_offset += prefix_bytes;
+        header.bb_layout.try_push(entry)!;
     }
 
     var sections = Vec<SectionBlob<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
@@ -391,17 +399,6 @@ where
     var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(init_cap)!;
     let epilogue_label = map_tpde_enc(code.try_alloc_label())!;
 
-    -- Collect allocatable callee-saved GP registers so prologue/epilogue preserve ABI invariants!
-    var saved_regs = Vec<Gpr64, .A = A, .allocator = alloc>.new();
-    let callee_mask = abi.gp_allocatable and abi.gp_callee_saved and not Gpr64.r11.bit_mask();
-    for r_idx in 0u8..16u8 {
-        let g = Gpr64.from_u8(r_idx).unwrap();
-        if (callee_mask and g.bit_mask()) != 0 {
-            saved_regs.try_push(g)!;
-        }
-    }
-    let callee_save_bytes = (saved_regs.len() * 8usize).as(u32);
-
     var ctx = TpdeCtx<A, alloc> {
         code: code,
         regs: TpdeRegFile.new(abi),
@@ -411,8 +408,8 @@ where
         slots: Vec<TpdeValueSlot, .A = A, .allocator = alloc>.new(),
         const_vals: Vec<u64, .A = A, .allocator = alloc>.new(),
         bb_layout: Vec<BbLayoutEntry, .A = A, .allocator = alloc>.new(),
-        -- Start spill/local slots strictly below saved callee-save pushes (`[rbp - callee_save_bytes - ...]`)!
-        frame_cursor: callee_save_bytes,
+        -- Locals are rbp-relative. Register saves sit below the locals.
+        frame_cursor: 0u32,
         spill_count: 0u32,
         fixed_loop_regs: 0u32,
         loop_depth: 0u32,
@@ -427,20 +424,6 @@ where
 
     -- Pass 1: O(N) Pre-Analysis
     ctx.try_preanalyze_flow(graph)!;
-
-    -- Prologue: `push rbp; mov rbp, rsp; push saved_regs[0..k]; sub rsp, imm32 (patched after pass 2)`
-    ctx.code.try_push_r(Gpr64.rbp)!;
-    ctx.code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
-    for si in 0usize..saved_regs.len() {
-        ctx.code.try_push_r(saved_regs.get(si).unwrap())!;
-    }
-
-    -- Emit fixed 7-byte `sub rsp, imm32` (`48 81 EC <imm32>`) so frame size patches in-place!
-    ctx.code.try_emit_u8(0x48u8)!;
-    ctx.code.try_emit_u8(0x81u8)!;
-    ctx.code.try_emit_u8(0xECu8)!;
-    let frame_imm_off = ctx.code.len();
-    ctx.code.try_emit_i32(0i32)!;
 
     -- Bind function entry parameters in root region to ABI argument registers and incoming stack slots!
     -- Incoming stack args sit at `[rbp + 16 + 8 * (pi - gp_arg_count)]` (above saved rbp + return address).
@@ -467,70 +450,72 @@ where
     -- Pass 2: Single fused ISel + fast RA + direct machine-code emission
     ctx.try_emit_region_fused(graph, root_rid)!;
 
-    -- Epilogue: restore `rsp` to `[rbp - callee_save_bytes]`, pop saved_regs in reverse, restore `rbp`, `ret`.
-    map_tpde_enc_err(ctx.code.bind_label(ctx.epilogue_label))!;
-    if ctx.used_avx2 and config.call_conv == .sysv64 {
-        ctx.code.try_vzeroupper()!;
-    }
-    if callee_save_bytes > 0u32 {
-        map_tpde_enc(
-            ctx.code.try_lea(Gpr64.rsp, MemAddr.disp(Gpr64.rbp, 0i32 - callee_save_bytes.as(i32))),
-        )!;
-        for rev in 0usize..saved_regs.len() {
-            let si = saved_regs.len() - 1usize - rev;
-            ctx.code.try_pop_r(saved_regs.get(si).unwrap())!;
-        }
-    }
-    ctx.code.try_mov_rr64(Gpr64.rsp, Gpr64.rbp)!;
-    ctx.code.try_pop_r(Gpr64.rbp)!;
-    ctx.code.try_ret()!;
-
-    -- Compute exact 16B-aligned frame size (call retaddr 8B + saved rbp 8B + aligned locals/callee-saves).
-    let sub_locals_total = align_up_u32(ctx.frame_cursor, 16u32);
-    let sub_imm = sub_locals_total - callee_save_bytes;
-    let total_frame_bytes = 16u32 + sub_locals_total;
-
-    -- Enforce Proposal 0013 monotonic `CertifiedBound` hard gate!
+    -- Preserve only callee-saved registers touched by this function.
+    let saved = ctx.regs.used and abi.gp_callee_saved and abi.gp_allocatable;
+    let save_bytes = saved.as(u16).count_ones().as(u32) * 8u32;
+    let frame = align_up_u32(ctx.frame_cursor + save_bytes, 16u32);
+    let sub_imm = frame - save_bytes;
+    let total_frame_bytes = 16u32 + frame;
     if config.certified_max_frame is limit? do {
         if total_frame_bytes > limit {
             return error X86CodegenErr.FrameBoundExceeded { actual: total_frame_bytes, limit: limit }
         }
     }
 
-    -- Patch `sub rsp, imm32` in-place for frames `< 4 KiB`, or divert to an out-of-line
-    -- 4 KiB stack guard-page probe stub (using ONLY scratch `r11`) when `sub_imm >= 4096`.
-    if sub_imm < 4096u32 {
-        let raw_slice = ctx.code.as_bytes();
-        let f_bv = sub_imm'bitvec;
-        raw_slice[frame_imm_off].* = f_bv[0..8].as(u8);
-        raw_slice[frame_imm_off + 1usize].* = f_bv[8..16].as(u8);
-        raw_slice[frame_imm_off + 2usize].* = f_bv[16..24].as(u8);
-        raw_slice[frame_imm_off + 3usize].* = f_bv[24..32].as(u8);
-    } else {
-        let sub_start = frame_imm_off - 3usize;
-        let resume_off = frame_imm_off + 4usize;
-        let probe_stub_off = ctx.code.len();
+    map_tpde_enc_err(ctx.code.bind_label(ctx.epilogue_label))!;
+    if ctx.used_avx2 and config.call_conv == .sysv64 {
+        ctx.code.try_vzeroupper()!;
+    }
+    if save_bytes > 0u32 {
+        map_tpde_enc(ctx.code.try_lea(Gpr64.rsp, MemAddr.disp(Gpr64.rbp, 0i32 - frame.as(i32))))!;
+        for rev in 0u8..16u8 {
+            let reg = Gpr64.from_u8(15u8 - rev).unwrap();
+            if (saved and reg.bit_mask()) != 0 { ctx.code.try_pop_r(reg)!; }
+        }
+    }
+    ctx.code.try_mov_rr64(Gpr64.rsp, Gpr64.rbp)!;
+    ctx.code.try_pop_r(Gpr64.rbp)!;
+    ctx.code.try_ret()!;
+
+    -- A large allocation still uses the out-of-line page probe. Its
+    -- return lands on the first push (or the body when there are none).
+    let probe_start = ctx.code.len();
+    if sub_imm >= 4096u32 {
         map_tpde_enc(ctx.code.try_emit_inline_stack_probe_r11(sub_imm))!;
         ctx.code.try_emit_u8(0xE9u8)!;
-        let back_next_ip = ctx.code.len() + 4usize;
-        let back_disp = (resume_off.as(i64) -% back_next_ip.as(i64)).as(i32);
-        ctx.code.try_emit_i32(back_disp)!;
-
-        let raw_slice = ctx.code.as_bytes();
-        let fwd_next_ip = sub_start + 5usize;
-        let fwd_disp = (probe_stub_off.as(i64) -% fwd_next_ip.as(i64)).as(i32)'bitvec;
-        raw_slice[sub_start].* = 0xE9u8;
-        raw_slice[sub_start + 1usize].* = fwd_disp[0..8].as(u8);
-        raw_slice[sub_start + 2usize].* = fwd_disp[8..16].as(u8);
-        raw_slice[sub_start + 3usize].* = fwd_disp[16..24].as(u8);
-        raw_slice[sub_start + 4usize].* = fwd_disp[24..32].as(u8);
-        raw_slice[sub_start + 5usize].* = 0x66u8;
-        raw_slice[sub_start + 6usize].* = 0x90u8;
+        ctx.code.try_emit_i32(0i32)!;
         ctx.regs.used = ctx.regs.used or Gpr64.r11.bit_mask();
+    }
+    let body_end = ctx.code.len();
+    ctx.code.try_push_r(Gpr64.rbp)!;
+    ctx.code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
+    if sub_imm >= 4096u32 {
+        ctx.code.try_emit_u8(0xE9u8)!;
+        ctx.code.try_emit_i32(0i32)!;
+        ctx.code.try_emit_u8(0x66u8)!;
+        ctx.code.try_emit_u8(0x90u8)!;
+    } else if sub_imm > 0u32 {
+        ctx.code.try_sub_ri32(Gpr64.rsp, sub_imm.as(i32))!;
+    }
+    let pushes = ctx.code.len();
+    for i in 0u8..16u8 {
+        let reg = Gpr64.from_u8(i).unwrap();
+        if (saved and reg.bit_mask()) != 0 { ctx.code.try_push_r(reg)!; }
+    }
+    if sub_imm >= 4096u32 {
+        let pushes_len = ctx.code.len() - pushes;
+        let forward = (2usize + pushes_len + probe_start).as(i32);
+        let back = 0i32 - (body_end + pushes_len).as(i32);
+        let bytes = ctx.code.as_bytes();
+        for i in 0usize..4usize {
+            let shift = (i * 8usize).as(u32);
+            bytes[pushes - 6usize + i].* = forward.wrapping_shr(shift)'bitvec[0..8].as(u8);
+            bytes[body_end - 4usize + i].* = back.wrapping_shr(shift)'bitvec[0..8].as(u8);
+        }
     }
     map_tpde_enc_err(ctx.code.resolve_fixups())!;
 
-    try_package_tpde_product(graph, config, ctx.ref, total_frame_bytes)
+    try_package_tpde_product(graph, config, ctx.ref, total_frame_bytes, body_end)
 }
 
 pub fn compile_flow_tpde(
