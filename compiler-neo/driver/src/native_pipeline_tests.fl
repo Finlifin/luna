@@ -1862,6 +1862,38 @@ test native_opt_branch_pair {
     assert_native_tpde_and_max_opt_exit("opt-branch_pair", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_boolean_tag {
+    let source =
+        "fn positive(x: u8) -> u16 {\n"
+        "    (x > 10u8) match {\n"
+        "        true => (0u8'bitvec ++ x'bitvec).as(u16),\n"
+        "        _ => (1u8'bitvec ++ x'bitvec).as(u16),\n"
+        "    }\n"
+        "}\n"
+        "fn negative(x: u8) -> u16 {\n"
+        "    (x < 20u8) match {\n"
+        "        false => 256u16,\n"
+        "        _ => 512u16,\n"
+        "    }\n"
+        "}\n"
+        "fn integer(x: u8) -> u16 {\n"
+        "    x match {\n"
+        "        1u8 => 1u16,\n"
+        "        _ => 0u16,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while positive(10u8) != 266u16;\n"
+        "    return 2i32 while positive(255u8) != 255u16;\n"
+        "    return 3i32 while negative(19u8) != 512u16;\n"
+        "    return 4i32 while negative(20u8) != 256u16;\n"
+        "    return 5i32 while integer(2u8) != 0u16;\n"
+        "    return 6i32 while integer(1u8) != 1u16;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-boolean_tag", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

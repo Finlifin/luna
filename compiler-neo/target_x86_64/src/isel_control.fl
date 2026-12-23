@@ -1644,6 +1644,7 @@ where
         out_slot: usize,
         .latch: ?Tuple<MachBlockId, *bool> = null,
         .in_tail_pos: bool = false,
+        .switch_case: ?bool = null,
         .pair_out: ?*?Tuple<VReg, VReg> = null,
     ) -> ![AllocErr, X86CodegenErr] void
     where
@@ -1658,8 +1659,13 @@ where
         let cond_v? = graph.packet_val_in(pkt, 0usize) else {
             return error X86CodegenErr.MalformedFlowGraph;
         }
-        let then_rid_opt = graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r));
-        let else_rid_opt = graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r));
+        let (yes, no) = switch_case match {
+            true? => (3usize, 1usize),
+            false? => (1usize, 3usize),
+            null => (0usize, 1usize),
+        }
+        let then_rid_opt = graph.packet_aux(pkt, yes).and_then(|r| FlowRegionId.new(r));
+        let else_rid_opt = graph.packet_aux(pkt, no).and_then(|r| FlowRegionId.new(r));
         let max_extra = self.max_region_out_of(out_slot);
 
         -- Branchless `cmovcc` if-conversion when both arms are pure zero-node single-output selects!

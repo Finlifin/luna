@@ -1681,6 +1681,29 @@ where
         }
     }
 
+    -- Forward the operands, not the physical flags. Each branch or
+    -- conditional move can then emit its compare next to the use.
+    fn try_forward_condition(
+        *self,
+        source: FlowValId,
+        out_slot: usize,
+        invert: bool,
+    ) -> !AllocErr bool {
+        return false while source.is_region_arg();
+        let slot = source.slot_index();
+        return false while not self.node_cmp_active.get(slot).unwrap_or(false);
+        let lhs? = self.node_cmp_lhs.get(slot).unwrap() else { return false; }
+        let cc? = CondCode.from_u8(self.node_cmp_cc.get(slot).unwrap()) else { return false; }
+        self.try_ensure_node(out_slot)!;
+        self.node_cmp_lhs.set(out_slot, lhs);
+        self.node_cmp_rhs.set(out_slot, self.node_cmp_rhs.get(slot).unwrap());
+        self.node_cmp_imm.set(out_slot, self.node_cmp_imm.get(slot).unwrap());
+        self.node_cmp_cc.set(out_slot, if invert { cc.invert().raw_u8() } else { cc.raw_u8() });
+        self.node_cmp_active.set(out_slot, true);
+        self.node_cmp_is_w32.set(out_slot, self.node_cmp_is_w32.get(slot).unwrap());
+        true
+    }
+
     fn try_lower_bool_logic(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -1698,24 +1721,9 @@ where
             return error X86CodegenErr.MalformedFlowGraph;
         }
         let sub_op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
-        if (pkt.val_in.len_usize() == 1usize or sub_op == 0u32) and not lhs_v.is_region_arg() {
-            let lslot = lhs_v.slot_index();
-            if lslot < self.node_cmp_active.len() and self.node_cmp_active.get(lslot).unwrap() {
-                if self.node_cmp_lhs.get(lslot).unwrap() is cl? do {
-                    let raw_cc = self.node_cmp_cc.get(lslot).unwrap();
-                    let inv_cc = CondCode.from_u8(raw_cc).unwrap_or(CondCode.e).invert().raw_u8();
-                    self.try_ensure_node(out_slot)!;
-                    self.node_cmp_lhs.set(out_slot, cl);
-                    self.node_cmp_rhs.set(out_slot, self.node_cmp_rhs.get(lslot).unwrap());
-                    self.node_cmp_imm.set(out_slot, self.node_cmp_imm.get(lslot).unwrap());
-                    self.node_cmp_cc.set(out_slot, inv_cc);
-                    self.node_cmp_active.set(out_slot, true);
-                    self.node_cmp_is_w32.set(out_slot, self.node_cmp_is_w32.get(lslot).unwrap());
-                    if self.is_branch_only_cmp(out_slot) {
-                        return;
-                    }
-                }
-            }
+        if pkt.val_in.len_usize() == 1usize or sub_op == 0u32 {
+            let forwarded = self.try_forward_condition(lhs_v, out_slot, true)!;
+            return while forwarded and self.is_branch_only_cmp(out_slot);
         }
         let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
         let lt = self.try_copy_gpr(insts, l_r)!;
@@ -1965,6 +1973,40 @@ where
         }
     }
 
+    -- SHRX and SHR r64, CL only read the low six count bits.
+    -- Preserve every scalar producer, peeling only masks and concatenations
+    -- whose low six output bits are exactly those of the source.
+    fn shift_count_source(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        count: FlowValId,
+    ) -> FlowValId
+    where
+        FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        var v = count;
+        for _ in 0usize..4usize {
+            break while v.is_region_arg();
+            let node? = FlowNodeId.from_index(v.slot_index()) else { break; }
+            let hot? = graph.hot_row(node) else { break; }
+            break while hot.flags.is_dead or hot.flags.is_volatile;
+            let pkt? = graph.decode_packet(node) else { break; }
+            if hot.op == .bit_concat and graph.packet_aux(pkt, 0usize).unwrap_or(0u32) >= 6u32 {
+                let low? = graph.packet_val_in(pkt, 1usize) else { break; }
+                v = low;
+            } else if hot.op == .bit_slice and pkt.val_in.len_usize() == 1usize
+                and graph.packet_aux(pkt, 0usize) == 0u32
+                and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) >= 6u32
+            {
+                v = graph.packet_val_in(pkt, 0usize).unwrap();
+            } else {
+                break;
+            }
+        }
+        v
+    }
+
     fn try_lower_bit_extract(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -1991,7 +2033,8 @@ where
         let feats = self.features.*;
         if hot.op == .bit_index and pkt.val_in.len_usize() >= 2usize {
             let idx_v = graph.packet_val_in(pkt, 1usize).unwrap();
-            let idx_r = self.try_get_val_vreg(idx_v, RegClass.gpr64)!;
+            let count = self.shift_count_source(graph, idx_v);
+            let idx_r = self.try_get_val_vreg(count, RegClass.gpr64)!;
             let shifted = self.func.try_new_vreg(RegClass.gpr64)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -2522,8 +2565,13 @@ where
         let hi_v? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let lo_v? = graph.packet_val_in(pkt, 1usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let lo_bits = graph.packet_aux(pkt, 0usize).unwrap_or(8u32).min(63u32);
-        let hi_r = self.try_get_val_vreg(hi_v, RegClass.gpr64)!;
         let lo_r = self.try_get_val_vreg(lo_v, RegClass.gpr64)!;
+        if self.node_const_u64_of(hi_v) == 0u64 {
+            self.try_ensure_node(out_slot)!;
+            self.node_to_vreg.set(out_slot, lo_r);
+            return;
+        }
+        let hi_r = self.try_get_val_vreg(hi_v, RegClass.gpr64)!;
         let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         let hi_in = self.try_copy_gpr(insts, hi_r)!;
         let hi_sh = self.func.try_new_vreg(RegClass.gpr64)! {
@@ -2872,6 +2920,18 @@ where
             }
             insts.try_push(id)!;
             return;
+        }
+
+        if (cmp_kind == .eq or cmp_kind == .ne) and self.is_branch_only_cmp(out_slot) {
+            let left = self.node_const_u64_of(raw_lhs_v);
+            let right = self.node_const_u64_of(raw_rhs_v);
+            let value = if left.is_some() { raw_rhs_v } else { raw_lhs_v }
+            let expected = left.unwrap_or(right.unwrap_or(u64.MAX));
+            if expected <= 1u64 {
+                let invert = (expected == 0u64) == (cmp_kind == .eq);
+                let forwarded = self.try_forward_condition(value, out_slot, invert)!;
+                return while forwarded;
+            }
         }
 
         -- Canonicalize `0 == x` / `0 != x` -> `x == 0` / `x != 0` so `test_rr{32,64} + jz/jnz` fuses!

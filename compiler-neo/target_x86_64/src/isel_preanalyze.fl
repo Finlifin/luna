@@ -569,7 +569,8 @@ where
 
             let scalar_fp = hot.op == .float_binary and self.features.avx2.*
                 and xmm_binary(graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX));
-            let is_gamma_br = hot.op == .gamma_branch;
+            let is_gamma_br = hot.op == .gamma_branch
+                or (hot.op == .gamma_switch and self.boolean_case(graph, pkt).is_some());
             let bin_op = if hot.op == .int_binary {
                 graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c))
             } else {

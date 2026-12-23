@@ -22,6 +22,7 @@ use luna_flow_ir.{
     FlowFloatBinOp,
     FlowGraph,
     FlowNodeId,
+    FlowPacket,
     FlowRegionId,
     FlowRegionRow,
     FlowValId,
@@ -713,6 +714,28 @@ where
         if val <= 0xFFFF_FFFFu64 {
             self.node_is_zext32.set(slot, true);
         }
+    }
+
+    -- A singleton case plus a default on a boolean has two successors
+    -- and can consume flags exactly like a conditional branch. Integer
+    -- switches still distinguish all values besides the matched tag.
+    fn boolean_case(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        pkt: FlowPacket,
+    ) -> ?bool
+    where
+        FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return null while pkt.aux.len_usize() != 4usize or graph.packet_aux(pkt, 0usize) != 1u32
+            or graph.packet_aux(pkt, 1usize).unwrap_or(0u32) == 0u32;
+        let tag = graph.packet_aux(pkt, 2usize)?;
+        let v = graph.packet_val_in(pkt, 0usize)?;
+        return null while tag > 1u32 or v.is_region_arg();
+        let src = graph.hot_row(FlowNodeId.from_index(v.slot_index())?)?;
+        return null while src.result_ty.term() != TermId.ty_bool;
+        tag == 1u32
     }
 
     fn is_branch_only_cmp(*self, slot: usize) -> bool {
@@ -1827,7 +1850,14 @@ where
                 .gamma_switch => {
                     let arm_tail =
                         Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos) == FLOW_RET_ABI_SCALAR;
-                    self.try_lower_gamma_switch(graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail)!;
+                    let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+                    if self.boolean_case(graph, pkt) is on_true? do {
+                        self.try_lower_gamma_branch(
+                            graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail, .switch_case = on_true,
+                        )!;
+                    } else {
+                        self.try_lower_gamma_switch(graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail)!;
+                    }
                     self.clear_block_ext32_cache();
                 },
                 .theta_loop => {
