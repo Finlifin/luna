@@ -30,7 +30,8 @@ pub struct MacroProvider {
     pub definition: DiagSpan,
     pub visibility: Visibility,
     pub input: MacroInput = .tokens,
-    pub handler: fn(MacroCallSite, str) -> !MacroErr String,
+    -- The invocation text is borrowed only until the handler returns.
+    pub handler: refines { nonescaping_args(itself) } (fn(MacroCallSite, str) -> !MacroErr String),
 }
 
 struct Prepared {

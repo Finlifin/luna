@@ -91,7 +91,9 @@ fn has_reach_bound(pool: *SemanticPool, t: TermId) -> bool =
 fn copyable_scalar(pool: *SemanticPool, t: TermId) -> bool =
     pool.integer_shape(t).is_some()
         or pool.tag_of(t) == RawTermTag.primitive_bitvec
-        or pool.function_core(t).is_some();
+        -- A callback predicate constrains calls but leaves a bare function
+        -- address copyable. A closure still has an environment.
+        or pool.function_core(pool.callback_base(t)).is_some();
 
 struct CachedWalk {
     traits: ResourceTraits,
@@ -926,12 +928,20 @@ test function_address_copy_does_not_extend_to_capture_environments {
     let scalar = TypeRef.pure_core(TermId.ty_u32);
     protocol_tests.bind(overlay.ref, .resource(.copy), fc.decls.add(), scalar);
     protocol_tests.bind(overlay.ref, .resource(.clone), fc.decls.add(), scalar);
-    let forms = [sig, pure_sig, unsafe_sig];
+    let axis = pool.alloc_term(RawTermTag.val_int, luna_pool.CallbackPredicate.nonescaping_args.selector());
+    let refined = pool.intern(RawTermTag.refinement, 0u32, [sig.raw_u32(), axis.raw_u32()].as_slice());
+    let forms = [sig, pure_sig, unsafe_sig, refined];
     for i in 0usize..forms.len() {
         let addr = TypeRef.pure_core(forms[i].*);
         let traits = classify_resource_traits(pt.ref, addr, overlay.ref, inf.ref, ptc.ref).unwrap();
         std.panic.assert(traits.is_copy and traits.is_clone and not traits.needs_drop);
     }
+    let wrapped = pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [closure.core.raw_u32(), axis.raw_u32()].as_slice(),
+    );
+    std.panic.assert(not copyable_scalar(pool, wrapped));
     let owned = classify_resource_traits(pt.ref, closure, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not owned.is_copy and not owned.is_clone);
 }
