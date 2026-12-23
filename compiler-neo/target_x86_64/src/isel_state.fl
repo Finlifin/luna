@@ -987,47 +987,105 @@ where
         return null while base.op != .stack_slot or base.data < len.as(u64);
         let mirrored = row.parent.is_none() and row.results.len_usize() == 1usize
             and graph.extra_word(row.results.start_usize()) == slot.raw_u32();
+        let consumed = if mirrored { 2u32 } else { 1u32 }
+        return null while not self.private_writes(graph, row, i, slot, len, consumed)?;
+        (node, out, exit)
+    }
+
+    -- A fresh local initialized by a whole-object copy may inherit the
+    -- source slot if the initializer owns its last reference. The target
+    -- is defined immediately before the copy, so it has no prior aliases.
+    fn local_initializer(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        row: FlowRegionRow,
+        at: usize,
+        dst: FlowNodeId,
+        bytes: u64,
+    ) -> ?Tuple<FlowValId, FlowNodeId>
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return null while bytes <= 8u64 or at + 1usize >= row.nodes.len_usize();
+        let copy = FlowNodeId.new(graph.extra_word(row.nodes.start_usize() + at + 1usize)?)?;
+        let op = graph.hot_row(copy)?;
+        return null while op.flags.is_dead or op.flags.is_volatile or op.op != .mem_store;
+        let pkt = graph.decode_packet(copy)?;
+        return null while graph.packet_aux(pkt, 0usize)? != 0u32
+            or graph.packet_aux(pkt, 1usize)?.as(u64) != bytes;
+        let target = graph.packet_val_in(pkt, 0usize)?;
+        return null while not target.is_node_out() or target.slot_index() != dst.index();
+        let slot = graph.packet_val_in(pkt, 1usize)?;
+        return null while not slot.is_node_out() or slot == target;
+        let base = graph.hot_row(FlowNodeId.from_index(slot.slot_index())?)?;
+        return null while base.op != .stack_slot or base.data != bytes or base.region != op.region;
+        return null while not self.private_writes(graph, row, at, slot, bytes.as(u32), 1u32)?;
+        (slot, copy)
+    }
+
+    -- Account for every reference across the graph, including region
+    -- results. Only bounded stores in the same straight-line prefix may
+    -- precede the final transfer. A retained view invalidates the proof.
+    fn private_writes(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        row: FlowRegionRow,
+        before: usize,
+        slot: FlowValId,
+        len: u32,
+        consumed: u32,
+    ) -> ?bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let node = FlowNodeId.from_index(slot.slot_index())?;
         let uses = self.node_use_count.get(node.index())?;
-        var seen = if mirrored { 2u32 } else { 1u32 }
+        var seen = consumed;
+        var i = before;
+        let start = row.nodes.start_usize();
         while i > 0usize and seen < uses {
             i -= 1usize;
             let id = FlowNodeId.new(graph.extra_word(start + i)?)?;
             let hot = graph.hot_row(id)?;
             continue while hot.flags.is_dead;
-            return null while hot.flags.is_volatile;
+            return false while hot.flags.is_volatile;
             if hot.op != .mem_store and hot.op != .simd_mem {
-                return null while hot.flags.has_state_edge or not hot.flags.no_trap;
+                return false while hot.flags.has_state_edge or not hot.flags.no_trap;
                 if hot.op == .simd_op {
-                    return null while graph.packet_aux(graph.decode_packet(id)?, 0usize) != 0u32;
+                    return false while graph.packet_aux(graph.decode_packet(id)?, 0usize) != 0u32;
                 } else {
-                    return null while not (hot.op matches .const_int or .const_float
+                    return false while not (hot.op matches .const_int or .const_float
                         or .int_binary or .int_unary or .scalar_cmp);
                 }
                 continue;
             }
             let pkt = graph.decode_packet(id)?;
-            return null while graph.packet_val_in(pkt, 0usize) != slot;
+            return false while graph.packet_val_in(pkt, 0usize) != slot;
             let width = graph.packet_aux(pkt, 1usize)?;
             let offset = if hot.op == .mem_store {
-                return null while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
+                return false while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
                 graph.packet_aux(pkt, 0usize)?
             } else {
                 -- Only unaligned vector stores from a register splat. A
                 -- general vector value might require an implicit load.
-                return null while graph.packet_aux(pkt, 0usize) != 2u32
+                return false while graph.packet_aux(pkt, 0usize) != 2u32
                     or (width != 16u32 and width != 32u32);
                 let vec = graph.packet_val_in(pkt, 1usize)?;
-                return null while not vec.is_node_out();
+                return false while not vec.is_node_out();
                 let producer = FlowNodeId.from_index(vec.slot_index())?;
-                return null while graph.hot_row(producer)?.op != .simd_op
+                return false while graph.hot_row(producer)?.op != .simd_op
                     or graph.packet_aux(graph.decode_packet(producer)?, 0usize) != 0u32;
                 graph.packet_aux(pkt, 2usize)?
             }
-            return null while offset > len or width > len - offset;
+            return false while offset > len or width > len - offset;
             seen += 1u32;
-            if seen == uses { return (node, out, exit); }
+            if seen == uses { return true; }
         }
-        null
+        false
     }
 
     -- A register pair needs no address when its only consumer is the
@@ -1355,6 +1413,7 @@ where
         }
 
         var pair: ?Tuple<VReg, VReg> = null;
+        var merged_copy: ?FlowNodeId = null;
         let result = self.direct_result(graph, row);
         if result is (node, out, _)? do {
             let addr = self.try_get_val_vreg(out, RegClass.gpr64)!;
@@ -1381,6 +1440,13 @@ where
                 or .const_addr => self.try_lower_sym_addr(graph, bb.insts.ref, nid, hot, out_slot)!,
                 .stack_slot => {
                     if result is (node, _, _)? do { continue while node == nid; }
+                    if self.local_initializer(graph, row, ni, nid, hot.data) is (slot, copy)? do {
+                        let addr = self.try_get_val_vreg(slot, RegClass.gpr64)!;
+                        self.try_ensure_node(out_slot)!;
+                        self.node_to_vreg.set(out_slot, addr);
+                        merged_copy = copy;
+                        continue;
+                    }
                     self.try_lower_stack_slot(bb.insts.ref, hot, out_slot)!;
                 },
                 .osdc_drop_node => self.try_lower_osdc_drop(bb.insts.ref, out_slot)!,
@@ -1412,6 +1478,7 @@ where
                     }
                 },
                 .mem_store or .bit_mem_write => {
+                    continue while merged_copy == nid;
                     let forwarded = self.try_forward_pair(graph, bb.ref, row, ni)!;
                     if not forwarded {
                         self.try_lower_mem_store(graph, bb.insts.ref, nid, hot)!;
