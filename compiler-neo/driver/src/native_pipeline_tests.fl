@@ -1843,6 +1843,25 @@ test native_two_word_division {
     assert_native_tpde_and_max_opt_exit("two-word-division", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_branch_pair {
+    let source =
+        "fn choice(mode: usize, n: usize) -> ?usize {\n"
+        "    if mode == 0usize { null } else if mode == 1usize { n } else { n +% 10usize }\n"
+        "}\n"
+        "fn count(mode: usize, n: usize) -> usize {\n"
+        "    let x? = choice(mode, n) else { return 9usize; }\n"
+        "    if x > 12usize { x } else { x +% 2usize }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while count(0usize, 99usize) != 9usize;\n"
+        "    return 2i32 while count(1usize, 6usize) != 8usize;\n"
+        "    return 3i32 while count(2usize, 6usize) != 16usize;\n"
+        "    return 4i32 while count(1usize, usize.MAX) != usize.MAX;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-branch_pair", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
