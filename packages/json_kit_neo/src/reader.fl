@@ -206,6 +206,10 @@ impl JsonReader {
 
     pub fn read_null(*self) -> !JsonErr void {
         self.skip_ws();
+        self.null_at_cursor()
+    }
+
+    fn null_at_cursor(*self) -> !JsonErr void {
         return error JsonErr.UnexpectedEof while self.remaining() < 4usize;
         let w = unsafe { load_be_u32(self.cur.*, 0usize) }
         json_keyword4(w) match {
@@ -217,8 +221,11 @@ impl JsonReader {
     }
 
     pub fn read_bool(*self) -> !JsonErr bool {
-        self.skip_ws();
-        let b? = self.peek_byte() else { return error JsonErr.UnexpectedEof; }
+        let b = self.peek_ws_byte()!;
+        self.bool_at_cursor(b)
+    }
+
+    fn bool_at_cursor(*self, b: u8) -> !JsonErr bool {
         json_byte(b) match {
             .kw_t? => {
                 return error JsonErr.UnexpectedEof while self.remaining() < 4usize;
@@ -249,6 +256,10 @@ impl JsonReader {
     -- Validates RFC 8259 number grammar at `self.cur`, returning `(end_ptr, is_float)`.
     pub fn scan_number_span(*self) -> &self !JsonErr Tuple<*u8, bool> {
         self.skip_ws();
+        self.number_at_cursor()
+    }
+
+    fn number_at_cursor(*self) -> &self !JsonErr Tuple<*u8, bool> {
         var p = self.cur.*;
         let e = self.end.*;
         return error JsonErr.UnexpectedEof while unsafe { e.byte_diff(p) } == 0usize;
@@ -368,7 +379,7 @@ impl JsonReader {
             },
             error _ => {},
         }
-        let (num_end, is_float) = self.scan_number_span()!;
+        let (num_end, is_float) = self.number_at_cursor()!;
         return error JsonErr.TypeMismatch while is_float;
         self.read_int_in_span(T, num_end)
     }
@@ -389,7 +400,7 @@ impl JsonReader {
             },
             error _ => {},
         }
-        let (num_end, _) = self.scan_number_span()!;
+        let (num_end, _) = self.number_at_cursor()!;
         self.read_f64_in_span(num_end)
     }
 
@@ -409,7 +420,7 @@ impl JsonReader {
             },
             error _ => {},
         }
-        let (num_end, is_float) = self.scan_number_span()!;
+        let (num_end, is_float) = self.number_at_cursor()!;
         if not is_float {
             self.read_int_in_span(i64, num_end) match {
                 iv! => return (false, iv'bitvec.as(u64)),
@@ -427,8 +438,7 @@ impl JsonReader {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        self.skip_ws();
-        let first? = self.peek_byte() else { return error JsonErr.UnexpectedEof; }
+        let first = self.peek_ws_byte()!;
         json_byte(first) match {
             .dquote? => {},
             _ => return error JsonErr.TypeMismatch,
@@ -451,10 +461,9 @@ impl JsonReader {
         }
     }
 
-    fn skip_string(*self) -> !JsonErr void {
-        self.skip_ws();
-        let first? = self.peek_byte() else { return error JsonErr.UnexpectedEof; }
-        return error JsonErr.TypeMismatch while first != 0x22u8;
+    -- Both callers have checked the opening quote at cur. Commit the
+    -- cursor only after validating every escape and the closing quote.
+    fn skip_quoted_string(*self) -> !JsonErr void {
         var p = unsafe { self.cur.*.padding_add(1usize) }
         let end = self.end.*;
         while true {
@@ -545,18 +554,25 @@ impl JsonReader {
         }
     }
 
+    -- Inspect the delimiter once. Leave the cursor on an invalid byte.
+    fn consume_separator(*self, close: u8) -> !JsonErr bool {
+        let b = self.peek_ws_byte()!;
+        let more = b == 0x2Cu8;
+        return error JsonErr.SyntaxError while not more and b != close;
+        self.cur.* = unsafe { self.cur.*.padding_add(1usize) }
+        more
+    }
+
     pub fn skip_value(*self, depth: usize, max_depth: usize) -> !JsonErr void {
         let b = self.peek_ws_byte()!;
         json_byte(b) match {
-            .kw_n? => self.read_null(),
+            .kw_n? => self.null_at_cursor(),
             .kw_t? or .kw_f? => {
-                let _ = self.read_bool()!;
+                let _ = self.bool_at_cursor(b)!;
             },
-            .dquote? => {
-                self.skip_string()!;
-            },
+            .dquote? => self.skip_quoted_string(),
             .minus? or .zero? or .digit_nz? => {
-                let (num_end, _) = self.scan_number_span()!;
+                let (num_end, _) = self.number_at_cursor()!;
                 self.cur.* = num_end;
             },
             .lbracket? => {
@@ -565,21 +581,21 @@ impl JsonReader {
                 return while self.try_consume_byte(0x5Du8);
                 while true {
                     self.skip_value(depth.wrapping_add(1usize), max_depth)!;
-                    break while not self.try_consume_byte(0x2Cu8);
+                    break while not self.consume_separator(0x5Du8)!;
                 }
-                self.expect_byte(0x5Du8)
             },
             .lbrace? => {
                 return error JsonErr.DepthLimitExceeded while depth >= max_depth;
                 self.cur.* = unsafe { self.cur.*.padding_add(1usize) }
                 return while self.try_consume_byte(0x7Du8);
                 while true {
-                    self.skip_string()!;
+                    let first = self.peek_ws_byte()!;
+                    return error JsonErr.TypeMismatch while first != 0x22u8;
+                    self.skip_quoted_string()!;
                     self.expect_byte(0x3Au8)!;
                     self.skip_value(depth.wrapping_add(1usize), max_depth)!;
-                    break while not self.try_consume_byte(0x2Cu8);
+                    break while not self.consume_separator(0x7Du8)!;
                 }
-                self.expect_byte(0x7Du8)
             },
             _ => error JsonErr.SyntaxError,
         }

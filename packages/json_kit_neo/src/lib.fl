@@ -182,6 +182,24 @@ test neo_skip_tracks_separators_and_depth {
     expect_skip_failure_at("[false, \"\\q\"]", JsonErr.InvalidEscape, 5usize);
 }
 
+test neo_token_dispatch_preserves_failures_and_cursor {
+    expect_skip_failure_at(" \r\nnu", JsonErr.UnexpectedEof, 2usize);
+    expect_skip_failure_at(" \tnope", JsonErr.TypeMismatch, 4usize);
+    expect_skip_failure_at("  trux", JsonErr.SyntaxError, 4usize);
+    expect_skip_failure_at("\nfals", JsonErr.UnexpectedEof, 4usize);
+    expect_skip_failure_at("  1e+", JsonErr.InvalidNumber, 3usize);
+    expect_skip_failure_at(" {  0:1}", JsonErr.TypeMismatch, 4usize);
+    expect_skip_failure_at("{\n  \"\\q\":0}", JsonErr.InvalidEscape, 7usize);
+    var values = JsonReader.from_str("\ttrue false  null\r\n -42 ,");
+    expect(values.ref.read_bool().contains(true));
+    expect(values.ref.read_bool().contains(false));
+    values.ref.read_null()! { _ => fail(), }
+    expect(values.ref.read_int(i32).contains(-42i32));
+    expect(values.remaining() == 2usize);
+    expect(values.ref.try_consume_byte(0x2Cu8));
+    expect(values.is_eof());
+}
+
 test neo_peek_ws_byte_stops_before_controls_and_preserves_the_token {
     var reader = JsonReader.from_str(" \r\n\t[");
     expect(reader.ref.peek_ws_byte().contains(0x5Bu8));
