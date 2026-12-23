@@ -252,14 +252,13 @@ impl CsvCursor {
         }
     }
 
-    fn scan_quoted(*self, open_pos: usize, record_idx: usize, col: usize, is_header: bool) -> !CsvErr Tuple<CsvFieldEvent, usize, usize> {
+    fn scan_quoted(*self, open_pos: usize) -> !CsvErr Tuple<usize, usize, usize, bool> {
         let base = unsafe { self.input.*.ptr() }
         let len = self.len.*;
         let qch = self.options.quote_char.*;
         let quote_open_line = self.line.*;
         var line = quote_open_line;
         var pos = open_pos.wrapping_add(1usize);
-        let content_start = pos;
         var has_escaped = false;
 
         while pos < len {
@@ -286,70 +285,10 @@ impl CsvCursor {
             if self.options.trim_whitespace.* {
                 pos = unsafe { skip_ws_raw(base, pos, len, self.options.delimiter.*) }
             }
-            let ev = CsvFieldEvent {
-                row_index: record_idx,
-                col_index: col,
-                start_offset: content_start.as(u64),
-                end_offset: content_end.as(u64),
-                quoted: true,
-                has_escaped_quote: has_escaped,
-                is_header: is_header,
-            }
-            return (ev, pos, line);
+            return (content_end, pos, line, has_escaped);
         }
 
         error CsvErr.UnclosedQuote(quote_open_line)
-    }
-
-    fn scan_unquoted(*self, raw_start: usize, record_idx: usize, col: usize, is_header: bool) -> !CsvErr Tuple<CsvFieldEvent, usize> {
-        let base = unsafe { self.input.*.ptr() }
-        let len = self.len.*;
-        let delim = self.options.delimiter.*;
-        let qch = self.options.quote_char.*;
-        let end_pos = unsafe { find_csv_special(base, raw_start, len, delim, qch) }
-
-        if end_pos < len and unsafe { base.read_padding(end_pos, u8) } == qch {
-            return error CsvErr.InvalidQuote(self.line.*);
-        }
-
-        let (fs, fe) = if self.options.trim_whitespace.* {
-            unsafe { trim_span_raw(base, raw_start, end_pos, delim) }
-        } else {
-            (raw_start, end_pos)
-        }
-        let ev = CsvFieldEvent {
-            row_index: record_idx,
-            col_index: col,
-            start_offset: fs.as(u64),
-            end_offset: fe.as(u64),
-            quoted: false,
-            has_escaped_quote: false,
-            is_header: is_header,
-        };
-        (ev, end_pos)
-    }
-
-    fn finish_field_terminator(*self, pos: usize, line: usize, next_col: usize) -> !CsvErr void {
-        var next_pos = pos;
-        var next_line = line;
-        let terminator = self.input.byte(pos.as(u64));
-        let more_fields = terminator.contains(self.options.delimiter.*);
-        if terminator is byte? do {
-            next_pos = pos + 1usize;
-            if not more_fields {
-                return error CsvErr.InvalidQuote(line) while byte != 0x0Au8 and byte != 0x0Du8;
-                if byte == 0x0Du8 and self.input.byte(next_pos.as(u64)) matches 10u8? {
-                    next_pos = next_pos + 1usize;
-                }
-                next_line = line + 1usize;
-            }
-        }
-        self.pos.* = next_pos;
-        self.col.* = next_col;
-        self.line.* = next_line;
-        if not more_fields {
-            self.phase.* = CursorPhase.row(pos);
-        }
     }
 
     pub fn next_step(*self) -> !CsvErr CsvStep {
@@ -389,17 +328,68 @@ impl CsvCursor {
         }
         let is_quoted = pos < len and unsafe { base.read_padding(pos, u8) } == self.options.quote_char.*;
 
-        let (field_ev, after_pos, next_line) = if is_quoted {
-            self.scan_quoted(pos, record_idx, col, is_header)!
+        -- Keep offsets in scalar form through scanning and validation.
+        -- A field event is constructed once, after the terminator is valid.
+        let delimiter = self.options.delimiter.*;
+        var start = raw_start;
+        var end = pos;
+        var after = pos;
+        var line = self.line.*;
+        var escaped = false;
+        if is_quoted {
+            let (close, next, next_line, has_escape) = self.scan_quoted(pos)!;
+            start = pos + 1usize;
+            end = close;
+            after = next;
+            line = next_line;
+            escaped = has_escape;
         } else {
-            let (ev, end_pos) = self.scan_unquoted(raw_start, record_idx, col, is_header)!;
-            (ev, end_pos, self.line.*)
+            let qch = self.options.quote_char.*;
+            after = unsafe { find_csv_special(base, raw_start, len, delimiter, qch) }
+            if after < len and unsafe { base.read_padding(after, u8) } == qch {
+                return error CsvErr.InvalidQuote(line);
+            }
+            end = after;
+            if self.options.trim_whitespace.* {
+                let (fs, fe) = unsafe { trim_span_raw(base, raw_start, after, delimiter) }
+                start = fs;
+                end = fe;
+            }
         }
 
-        return error CsvErr.InvalidUtf8 while not self.input.is_char_boundary(field_ev.start_offset())
-            or not self.input.is_char_boundary(field_ev.end_offset());
-        self.finish_field_terminator(after_pos, next_line, col.wrapping_add(1usize))!;
-        CsvStep.field(field_ev)
+        return error CsvErr.InvalidUtf8 while not self.input.is_char_boundary(start.as(u64))
+            or not self.input.is_char_boundary(end.as(u64));
+
+        var next_pos = after;
+        var row_done = true;
+        if after < len {
+            let byte = unsafe { base.read_padding(after, u8) }
+            next_pos = after + 1usize;
+            if byte == delimiter {
+                row_done = false;
+            } else {
+                return error CsvErr.InvalidQuote(line) while byte != 10u8 and byte != 13u8;
+                if byte == 13u8 and next_pos < len and unsafe { base.read_padding(next_pos, u8) } == 10u8 {
+                    next_pos += 1usize;
+                }
+                line += 1usize;
+            }
+        }
+        self.pos.* = next_pos;
+        self.col.* = col.wrapping_add(1usize);
+        self.line.* = line;
+        if row_done {
+            self.phase.* = CursorPhase.row(after);
+        }
+        CsvStep.field(CsvFieldEvent {
+            row_index: record_idx,
+            col_index: col,
+            start_offset: start.as(u64),
+            end_offset: end.as(u64),
+            quoted: is_quoted,
+            has_escaped_quote: escaped,
+            is_header: is_header,
+        })
     }
 }
 
