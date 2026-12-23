@@ -236,10 +236,11 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         ElabErr.InvalidExpression
     }
 
-    fn member_candidates(*self, decl: DeclId, methods: bool, names: *Vec<SymId>) {
+    fn member_candidates(*self, decl: DeclId, methods: bool) -> Vec<SymId> {
+        var names = Vec<SymId>.new();
         let file? = self.input.*.for_decl(decl) else {
             let meta = fc.metadata(decl)! {
-                _ => return,
+                _ => return names,
             }
 
             for j in 0usize..meta.associated.len_usize() {
@@ -253,13 +254,13 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
                 names.push(row.name);
             }
-            return;
+            return names;
         }
 
-        let item? = file.owner(decl) else { return; }
+        let item? = file.owner(decl) else { return names; }
         if item.item_tag matches .enum_def or .struct_def or .union_def {
             let fields = layouts.fields(file, decl)! {
-                _ => return,
+                _ => return names,
             }
 
             for j in 0usize..fields.len() {
@@ -270,7 +271,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
         }
 
-        return while not methods;
+        return names while not methods;
         let root = file.hir.node(item.node).unwrap();
         for i in 0usize..root.children.len_usize() {
             let child = file.hir.edge(root.children, i).unwrap();
@@ -279,6 +280,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             continue while not (member.item_tag matches .fn_def or .fn_decl);
             names.push(member.name);
         }
+        names
     }
 
     fn missing_member(
@@ -309,10 +311,10 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         var d = CompilerDiag.new(code, .error_sev, self.input.*.span(id), msg.as_str());
         var names = Vec<SymId>.new();
         if iface is decl? do {
-            self.member_candidates(decl, true, names.ref);
+            names = self.member_candidates(decl, true);
         } else {
             if self.nominal(t.core) is decl? do {
-                self.member_candidates(decl, methods, names.ref);
+                names = self.member_candidates(decl, methods);
             } else if fc.pool.tag_of(t.core) == RawTermTag.record {
                 names = self.field_names(t)! {
                     _ => Vec<SymId>.new(),
@@ -331,7 +333,8 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                             _ => continue,
                         }
 
-                        self.member_candidates(entry.impl_decl, true, names.ref);
+                        let group_names = self.member_candidates(entry.impl_decl, true);
+                        names.extend_from_slice(group_names.as_slice());
                     }
                 }
             }
