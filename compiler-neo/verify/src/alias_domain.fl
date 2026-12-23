@@ -11,6 +11,7 @@ use std.prelude.*;
 
 struct ResolvedType {
     core: TermId,
+    tag: RawTermTag,
     env: Slice<TermId>,
 }
 
@@ -166,7 +167,7 @@ fn transported_prefix_is_owning_container(
     return false while not resolve_place_storage(unit, ir, prefix, st.ref, .allow_stack = true, .scope = scope);
     let .direct_slot { ty, owner_ty: _ } = st.region else { return false; }
     let rt = resolve_in_env(unit.pool, ty, st.env.as_slice());
-    let tag = unit.pool.tag_of(rt.core);
+    let tag = rt.tag;
     return false while not (tag matches .nominal or .nominal_nullary or .normal_form_type);
     let decl? = luna_resolution.nominal_head(unit, rt.core) else { return false; }
     let meta = unit.metadata(decl)! {
@@ -443,7 +444,7 @@ fn closed_type_may_satisfy_trait_visited(
     let rt = resolve_in_env(fc.pool, raw_ty, env);
     let pool = fc.pool;
     return true while is_opaque_or_raw(pool, rt.core, false);
-    let tag = pool.tag_of(rt.core);
+    let tag = rt.tag;
     return true while tag matches .contextual_closure or .closure_qualified or .closure_context_value;
     return true while closed_type_has_direct_impl(fc, trait_decl, rt.core);
     return false while tag == RawTermTag.pointer;
@@ -642,25 +643,37 @@ fn slot_type(body: *luna_body_ir.BodyIr, slot: graphs.Slot) -> ?TermId {
     }
 }
 
-fn peel_type(pool: *SemanticPool, id: TermId, .unwrap_optional: bool = false) -> TermId {
+-- Keep the tag obtained during peeling with its interned head. Both
+-- alias comparison and subobject traversal inspect the same head.
+fn classify_type(
+    pool: *SemanticPool,
+    id: TermId,
+    env: Slice<TermId>,
+    peel: bool,
+    unwrap_optional: bool,
+) -> ResolvedType {
     var cur = id;
-    for _ in 0usize..16usize {
-        let tag = pool.tag_of(cur);
-        if tag == RawTermTag.lift_op or (unwrap_optional and tag == RawTermTag.optional) {
-            let next? = TermId.from_raw(pool.data_of(cur)) else { return cur; }
-            cur = next;
-            continue;
+    var tag = pool.tag_of(cur);
+    if peel {
+        for _ in 0usize..16usize {
+            if tag == RawTermTag.lift_op or (unwrap_optional and tag == RawTermTag.optional) {
+                let next? = TermId.from_raw(pool.data_of(cur)) else { break; }
+                cur = next;
+            } else if tag matches .refinement or .effect_qualified {
+                let word? = pool.extra_word(cur, 0usize) else { break; }
+                let next? = TermId.from_raw(word) else { break; }
+                cur = next;
+            } else {
+                break;
+            }
+            tag = pool.tag_of(cur);
         }
-        if tag matches .refinement or .effect_qualified {
-            let word? = pool.extra_word(cur, 0usize) else { return cur; }
-            let next? = TermId.from_raw(word) else { return cur; }
-            cur = next;
-            continue;
-        }
-        return cur;
     }
-    cur
+    ResolvedType { core: cur, tag: tag, env: env }
 }
+
+fn peel_type(pool: *SemanticPool, id: TermId, .unwrap_optional: bool = false) -> TermId =
+    classify_type(pool, id, Slice<TermId>.empty(), true, unwrap_optional).core;
 
 fn resolve_in_env(
     pool: *SemanticPool,
@@ -669,22 +682,14 @@ fn resolve_in_env(
     .peel: bool = true,
     .unwrap_optional: bool = false,
 ) -> ResolvedType {
-    let base = if peel { peel_type(pool, id, .unwrap_optional = unwrap_optional) } else { id }
-    if not env.is_empty() and (pool.tag_of(base) matches .bound or .bound_large) {
-        let (_, index, _) = pool.bound_parts(base);
+    let base = classify_type(pool, id, env, peel, unwrap_optional);
+    if not env.is_empty() and (base.tag matches .bound or .bound_large) {
+        let (_, index, _) = pool.bound_parts(base.core);
         if index.as(usize) < env.len() {
-            let bound_val = env[index.as(usize)].*;
-            return ResolvedType {
-                core: if peel {
-                    peel_type(pool, bound_val, .unwrap_optional = unwrap_optional)
-                } else {
-                    bound_val
-                },
-                env: Slice<TermId>.empty(),
-            }
+            return classify_type(pool, env[index.as(usize)].*, Slice<TermId>.empty(), peel, unwrap_optional);
         }
     }
-    ResolvedType { core: base, env: env }
+    base
 }
 
 fn resolve_unary_child(pool: *SemanticPool, term: TermId, env: Slice<TermId>) -> ?Tuple<TermId, bool> {
@@ -708,9 +713,12 @@ fn param_is_open_by_value(
 fn is_type_var(pool: *SemanticPool, t: TermId) -> bool =
     pool.tag_of(t) matches .bound or .bound_large or .rigid_type;
 
-fn is_opaque_or_raw(pool: *SemanticPool, t: TermId, allow_raw_byte: bool) -> bool {
+fn is_opaque_or_raw(pool: *SemanticPool, t: TermId, allow_raw_byte: bool) -> bool =
+    opaque_head(t, pool.tag_of(t), allow_raw_byte);
+
+fn opaque_head(t: TermId, tag: RawTermTag, allow_raw_byte: bool) -> bool {
     return true while t == TermId.ty_any or (allow_raw_byte and (t == TermId.ty_u8 or t == TermId.ty_void));
-    pool.tag_of(t)
+    tag
         matches .bound
         or .bound_large
         or .rigid_type
@@ -1359,7 +1367,7 @@ fn resolve_nominal_args(
 -- so callers fail closed.
 fn expand_subobjects(fc: *luna_fcu.Fcu, rt: ResolvedType, step: *SubobjectStep) -> bool {
     let pool = fc.pool;
-    let tag = pool.tag_of(rt.core);
+    let tag = rt.tag;
     if tag == RawTermTag.optional {
         let child? = TermId.from_raw(pool.data_of(rt.core)) else { return false; }
         step.items.push(child);
@@ -1433,22 +1441,35 @@ fn types_directly_may_alias(
 ) -> bool {
     return true while depth >= 16u32;
     let ra = resolve_in_env(pool, raw_a, a_env);
-    let a = ra.core;
-    let next_a_env = ra.env;
     let rb = resolve_in_env(pool, raw_b, b_env);
+    resolved_may_alias(pool, ra, rb, allow_raw_byte, depth)
+}
+
+fn resolved_may_alias(
+    pool: *SemanticPool,
+    ra: ResolvedType,
+    rb: ResolvedType,
+    allow_raw_byte: bool,
+    depth: u32,
+) -> bool {
+    let a = ra.core;
     let b = rb.core;
+    let ta = ra.tag;
+    let tb = rb.tag;
+    let next_a_env = ra.env;
     let next_b_env = rb.env;
     return true while a == b and next_a_env.is_empty() and next_b_env.is_empty();
-    if is_type_var(pool, a) and next_b_env.is_empty() and term_strictly_contains(pool, b, a, 0u32) {
+    if (ta matches .bound or .bound_large or .rigid_type)
+        and next_b_env.is_empty() and term_strictly_contains(pool, b, a, 0u32)
+    {
         return false;
     }
-    if is_type_var(pool, b) and next_a_env.is_empty() and term_strictly_contains(pool, a, b, 0u32) {
+    if (tb matches .bound or .bound_large or .rigid_type)
+        and next_a_env.is_empty() and term_strictly_contains(pool, a, b, 0u32)
+    {
         return false;
     }
-    return true while is_opaque_or_raw(pool, a, allow_raw_byte)
-        or is_opaque_or_raw(pool, b, allow_raw_byte);
-    let ta = pool.tag_of(a);
-    let tb = pool.tag_of(b);
+    return true while opaque_head(a, ta, allow_raw_byte) or opaque_head(b, tb, allow_raw_byte);
     return false while ta != tb;
     if ta == RawTermTag.nominal {
         let d1? = pool.extra_word(a, 0usize) else { return true; }
@@ -1530,17 +1551,27 @@ fn type_contains_aliasing_subobject(
     depth: u32,
     .target_env: Slice<TermId> = Slice<TermId>.empty(),
 ) -> bool {
+    let needle = resolve_in_env(fc.pool, target, target_env);
+    contains_subobject(fc, raw_container, needle, env, depth)
+}
+
+-- The target is invariant throughout this walk. Its environment is
+-- independent of the frame of each nested nominal being searched.
+fn contains_subobject(
+    fc: *luna_fcu.Fcu,
+    raw_container: TermId,
+    needle: ResolvedType,
+    env: Slice<TermId>,
+    depth: u32,
+) -> bool {
     let rt = resolve_in_env(fc.pool, raw_container, env);
-    return true while types_directly_may_alias(
-        fc.pool,
-        rt.core,
-        rt.env,
-        target,
-        depth == 0u32,
-        0u32,
-        .b_env = target_env,
-    );
+    -- Preserve the bounded second peel for deeply nested wrappers.
+    let candidate = if rt.tag matches .lift_op or .refinement or .effect_qualified {
+        resolve_in_env(fc.pool, rt.core, rt.env)
+    } else { rt }
+    return true while resolved_may_alias(fc.pool, candidate, needle, depth == 0u32, 0u32);
     return true while depth >= 24u32;
+    return false while rt.tag matches .primitive or .primitive_bitvec or .pointer;
     var step = SubobjectStep {}
     return true while not expand_subobjects(fc, rt, step.ref);
     let child_env = step.env_kind match {
@@ -1549,14 +1580,7 @@ fn type_contains_aliasing_subobject(
         .nominal_args => step.nominal_args.as_slice(),
     }
     for i in 0usize..step.items.len() {
-        return true while type_contains_aliasing_subobject(
-            fc,
-            step.items.get(i).unwrap(),
-            target,
-            child_env,
-            depth + 1u32,
-            .target_env = target_env,
-        );
+        return true while contains_subobject(fc, step.items.get(i).unwrap(), needle, child_env, depth + 1u32);
     }
     false
 }
@@ -1583,7 +1607,7 @@ fn container_owns_buffer_of_elem_visited(
     let rt = resolve_in_env(fc.pool, raw_container, env);
     if
         rt.env.is_empty()
-            and (fc.pool.tag_of(rt.core) matches .nominal or .nominal_nullary or .normal_form_type)
+            and (rt.tag matches .nominal or .nominal_nullary or .normal_form_type)
     {
         return false while visited.as_slice().contains(rt.core.ref);
         visited.push(rt.core);
@@ -1611,7 +1635,7 @@ fn container_owns_buffer_of_elem_visited(
                     i,
                     .require_other_ty = false,
                 );
-                let a_env = if pool.tag_of(rt.core) != RawTermTag.nominal_nullary {
+                let a_env = if rt.tag != RawTermTag.nominal_nullary {
                     if pool.extra_word(rt.core, 2usize + i) is raw_w? do {
                         if TermId.from_raw(raw_w) is raw_a? do {
                             resolve_in_env(pool, raw_a, rt.env, .peel = false).env
@@ -1718,7 +1742,7 @@ fn collect_pointer_targets(
 ) -> bool {
     return false while depth >= 24u32;
     let rt = resolve_in_env(fc.pool, raw_container, env);
-    let tag = fc.pool.tag_of(rt.core);
+    let tag = rt.tag;
     if tag == RawTermTag.pointer {
         let inner? = TermId.from_raw(fc.pool.data_of(rt.core)) else { return false; }
         let resolved = resolve_in_env(fc.pool, inner, rt.env, .peel = false).core;
@@ -2384,7 +2408,7 @@ fn only_owner_pointer(fc: *luna_fcu.Fcu, value: TermId, owner: TermId) -> bool {
     for i in 0usize..meta.fields.len_usize() {
         let field? = fc.field_type(decl, i) else { return false; }
         let rt = resolve_in_env(pool, field, args.as_slice());
-        if pool.tag_of(rt.core) == RawTermTag.pointer {
+        if rt.tag == RawTermTag.pointer {
             let (target, _)? = resolve_unary_child(pool, rt.core, rt.env) else { return false; }
             return false while index.is_some() or target != owner;
             index = i.as(u32);
@@ -2970,7 +2994,7 @@ fn nominal_has_memory_view_spec(fc: *luna_fcu.Fcu, raw_ty: TermId, env: Slice<Te
     let pool = fc.pool;
     return false while element_origins.scalar(pool, rt.core);
     return true while is_opaque_or_raw(pool, rt.core, false);
-    let tag = pool.tag_of(rt.core);
+    let tag = rt.tag;
     return true while tag
         matches .pointer
         or .contextual_closure
@@ -3052,7 +3076,7 @@ fn collect_non_owning_buffer_elems(
     return false while depth >= 24u32;
     let rt = resolve_in_env(fc.pool, raw_container, env);
     let pool = fc.pool;
-    let tag = pool.tag_of(rt.core);
+    let tag = rt.tag;
     return true while tag == RawTermTag.pointer;
     return false while tag matches .contextual_closure or .closure_qualified or .closure_context_value;
     var step = SubobjectStep {}
@@ -3075,7 +3099,7 @@ fn collect_non_owning_buffer_elems(
                     ty_env,
                     i,
                 );
-                if pool.tag_of(rt.core) != RawTermTag.nominal_nullary {
+                if rt.tag != RawTermTag.nominal_nullary {
                     if pool.extra_word(rt.core, 2usize + i) is raw_w? do {
                         if TermId.from_raw(raw_w) is raw_a? do {
                             let ra = resolve_in_env(pool, raw_a, rt.env, .peel = false);
