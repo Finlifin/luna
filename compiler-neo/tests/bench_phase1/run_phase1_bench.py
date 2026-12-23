@@ -674,6 +674,7 @@ def compile_or_dry(
     *,
     cfg: HarnessConfig,
     label: str,
+    timings: bool = False,
 ) -> RunResult:
     if cfg.dry_run:
         print(f"[dry-run:{label}] {shlex.join(cmd)}")
@@ -683,6 +684,7 @@ def compile_or_dry(
         res = run_with_rusage(
             cmd,
             timeout_s=cfg.timeout_s,
+            env={**os.environ, "LUNA_TIMINGS": "1"} if timings else None,
             max_rss_mib=cfg.max_rss_mib,
             kill_avail_mib=cfg.kill_avail_mib,
         )
@@ -751,6 +753,29 @@ def mode_diff_oracle(cfg: HarnessConfig) -> dict[str, Any]:
     return {"mode": "diff-oracle", "passed": all_ok, "workloads": results}
 
 
+def backend_phase_ms(stderr: str, *, llvm: bool) -> float | None:
+    """Sum disjoint phase rows only. Missing or duplicate telemetry is unknown."""
+    names = ("fcu.codegen_and_link_total",) if llvm else (
+        "flow-lower", "flow-inline+opt", "codegen", "codegen-rt+cert", "hydrate",
+    )
+    total = 0.0
+    for name in names:
+        rows = re.findall(rf"(?m)^[ \t]*{re.escape(name)}[ \t]+([0-9]+(?:\.[0-9]+)?) ms\b", stderr)
+        if len(rows) != 1:
+            return None
+        total += float(rows[0])
+    return round(total, 2)
+
+
+def debug_gate_passes(
+    speedup: float, hot_ms: float, cold_match: bool, hot_match: bool, index_ok: bool,
+) -> bool:
+    return (
+        cold_match and hot_match and index_ok
+        and speedup >= GATE_DEBUG_SPEEDUP and hot_ms < GATE_HOTPATCH_MS
+    )
+
+
 def mode_debug_speed(cfg: HarnessConfig) -> dict[str, Any]:
     """Measure cold compile+hydrate throughput (TPDE vs LLVM -O0) + single-fn hot-patch."""
     ensure_binary_exists(cfg.native_luna, "native", cfg.dry_run)
@@ -787,8 +812,8 @@ def mode_debug_speed(cfg: HarnessConfig) -> dict[str, Any]:
         cfg.llvm_luna, proj_dir, llvm_bin, llvm_cache, cfg.sysroot, cfg.jobs, cfg.llvm_debug_flags
     )
 
-    tpde_cold = compile_or_dry(tpde_cmd, cfg=cfg, label="tpde-cold")
-    llvm_cold = compile_or_dry(llvm_cmd, cfg=cfg, label="llvm-cold")
+    tpde_cold = compile_or_dry(tpde_cmd, cfg=cfg, label="tpde-cold", timings=True)
+    llvm_cold = compile_or_dry(llvm_cmd, cfg=cfg, label="llvm-cold", timings=True)
 
     # Verify both produced identical checksums
     checksum_match = True
@@ -810,7 +835,26 @@ def mode_debug_speed(cfg: HarnessConfig) -> dict[str, Any]:
     )
 
     speedup = (llvm_cold.wall_ms / tpde_cold.wall_ms) if tpde_cold.wall_ms > 0.0 else 0.0
-    passed = cfg.dry_run or (checksum_match and speedup >= GATE_DEBUG_SPEEDUP)
+    # Rebuild the edited source with the oracle outside the timed patch.
+    # A valid index by itself cannot detect a stale executable.
+    hot_match = True
+    if not cfg.dry_run:
+        compile_or_dry(llvm_cmd, cfg=cfg, label="llvm-edited-oracle")
+        patched = run_with_rusage([str(tpde_hp_bin)], timeout_s=cfg.timeout_s)
+        oracle = run_with_rusage([str(llvm_bin)], timeout_s=cfg.timeout_s)
+        hot_match = (
+            patched.returncode == 0 and oracle.returncode == 0
+            and parse_checksum(patched.stdout, "compile_scale") == parse_checksum(oracle.stdout, "compile_scale")
+        )
+
+    # Keep process-wall and instrumented backend numbers separate. The
+    # phase sum excludes any uninstrumented intervals between passes.
+    tpde_ms = backend_phase_ms(tpde_cold.stderr, llvm=False)
+    llvm_ms = backend_phase_ms(llvm_cold.stderr, llvm=True)
+    phase_ratio = round(llvm_ms / tpde_ms, 3) if tpde_ms and llvm_ms else None
+    passed = cfg.dry_run or debug_gate_passes(
+        speedup, tpde_hot.wall_ms, checksum_match, hot_match, flpatch_ok,
+    )
 
     return {
         "mode": "debug-speed",
@@ -821,6 +865,10 @@ def mode_debug_speed(cfg: HarnessConfig) -> dict[str, Any]:
         "llvm_cold_max_rss_mib": llvm_cold.max_rss_mib,
         "cold_speedup_x": round(speedup, 2),
         "gate_speedup_x": GATE_DEBUG_SPEEDUP,
+        "tpde_cold_backend_phases_ms": tpde_ms,
+        "llvm_cold_codegen_link_ms": llvm_ms,
+        "backend_phase_speedup_x": phase_ratio,
+        "hotpatch_checksum_match": hot_match,
         "tpde_hotpatch_ms": round(tpde_hot.wall_ms, 2),
         "gate_hotpatch_ms": GATE_HOTPATCH_MS,
         "flpatch_index_valid": flpatch_ok,
@@ -1142,7 +1190,9 @@ def summarize_all_gates(
             "passed": bool(debug_res.get("passed", False)),
             "measured_x": debug_res.get("cold_speedup_x", 0.0),
             "target_x": GATE_DEBUG_SPEEDUP,
+            "backend_phase_speedup_x": debug_res.get("backend_phase_speedup_x"),
             "hotpatch_ms": debug_res.get("tpde_hotpatch_ms", 0.0),
+            "hotpatch_checksum_match": debug_res.get("hotpatch_checksum_match", False),
             "flpatch_index_valid": debug_res.get("flpatch_index_valid", False),
         },
         "max_opt_geomean_5pct": {
@@ -1190,6 +1240,20 @@ def mode_self_test() -> dict[str, Any]:
     gm = geomean([1.2, 1.25, 1.0, 1.1])
     assert abs(gm - ((1.2 * 1.25 * 1.0 * 1.1) ** 0.25)) < 1e-9
     checks["stats_engine"] = True
+
+    native_rows = (
+        "  flow-lower 3.25 ms\n  flow-inline+opt 1.00 ms\n  codegen 2.00 ms\n"
+        "  codegen-rt+cert 2.50 ms\n  hydrate 1.25 ms\n  iir-lower 98.0 ms\n"
+    )
+    assert backend_phase_ms(native_rows, llvm=False) == 10.0
+    assert backend_phase_ms(native_rows * 2, llvm=False) is None
+    assert backend_phase_ms(native_rows, llvm=True) is None
+    assert backend_phase_ms("  fcu.codegen_and_link_total 301.5 ms (50%) x1", llvm=True) == 301.5
+    assert debug_gate_passes(20.0, 4.9, True, True, True)
+    assert not debug_gate_passes(21.0, 5.0, True, True, True)
+    assert not debug_gate_passes(21.0, 4.0, True, False, True)
+    assert not debug_gate_passes(21.0, 4.0, True, True, False)
+    checks["debug_speed_phases_and_hotpatch"] = True
 
     # 2. Checksum parser
     name, iters, chk = parse_checksum("noise\nbench=utf8_validate iters=64 checksum=1234567890123456789\n", "utf8_validate")

@@ -27,12 +27,19 @@ so `TPDE == max-opt == backend_llvm` equivalence is verified automatically on ev
 
 | Mode | Metric / Invariant | Hard Gate |
 |---|---|---|
-| `--mode debug-speed` | Cold compile+hydrate wall clock (`TPDE -O0` vs `LLVM -O0`) + 1-fn hot-patch | Cold speedup **>= 20.0×**; identical checksum; hot-patch latency recorded (`< 5 ms` target via `Wild` Path 1) |
+| `--mode debug-speed` | Cold compile+hydrate wall clock (`TPDE -O0` vs `LLVM -O0`) + 1-fn hot-patch | Cold speedup **>= 20.0×**, cold and edited checksum parity, `LFLP` index magic, hot patch **< 5 ms** |
 | `--mode max-opt-perf` | Interleaved A/B median runtime (`max-opt -O3 --native-target` vs `LLVM -O3 --native-target`) | **Peak >= +20.0%**, **Geometric Mean >= +5.0%**, 100% checksum identity |
 | `--mode streaming-rss` | Path 2 (`--hydrate-mode=parallel`) vs Path 3 (`--hydrate-mode=streaming --hydrate-mem-budget`) & `-j 1` vs `-j N` | **`sha256(Path2) == sha256(Path3)`**, **`sha256(j=1) == sha256(j=N)`**, peak RSS `<= budget * 1.15` |
 | `--mode zero-deps` | `readelf -d / -l / -s / -r` static ELF audit | **0 `libLLVM`**, **0 `libc`/`PT_INTERP`/`crt*.o`** (pure Flurry), **0 `STT_TLS` / `TPOFF`** |
 | `--mode diff-oracle` | 3-way behavioral equivalence on all 6 workloads | **0 exit-code or checksum drift** across `TPDE`, `max-opt`, and `backend_llvm` |
 | `--mode bootstrap-fixed-point` | Stage-0 → Stage-1 → Stage-2 → Stage-3 native self-compile | Stage-1 0 `libLLVM`, Stage-2 pure native, **`sha256(Stage-2) == sha256(Stage-3)`** |
+
+The debug report also shows the sum of instrumented post-IIR phases
+(`flow-lower`, `flow-inline+opt`, `codegen`, `codegen-rt+cert`, `hydrate`)
+alongside LLVM's `fcu.codegen_and_link_total`. This excludes gaps between
+measured phases. Missing or ambiguous telemetry yields `null`. The wall
+clock includes the frontend and remains a separate end-to-end check.
+The edited LLVM rebuild runs outside the measured patch interval.
 
 ## Usage Examples
 
