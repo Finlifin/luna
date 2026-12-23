@@ -285,7 +285,7 @@ impl:origins Analysis {
                     and (self.output.resources.explicit.*
                         or not self.output.resources.result_views.is_empty())
             {
-                self.output.scoped.bind_value(body, local, source, component)!;
+                self.output.scoped.bind_value(self.body.*, local, source, component)!;
             }
         }
         for i in 0usize..node.children {
@@ -324,7 +324,7 @@ impl:origins Analysis {
             self
                 .bind(
                     graph,
-                    node.child(body, i)!,
+                    node.child(self.body.*, i)!,
                     source,
                     depth + 1usize,
                     .payload = field,
@@ -343,10 +343,9 @@ impl:origins Analysis {
         source: ExprId,
         target: ?ExprId,
     ) -> !VerifyErr void {
-        let body = self.body.*;
-        let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
+        let p = self.body.*.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
         for i in p.arms.start_usize()..p.arms.end_usize() {
-            let arm = body.arms_slice().get(i).ok_or(VerifyErr.CfgMalformed)!;
+            let arm = self.body.*.arms_slice().get(i).ok_or(VerifyErr.CfgMalformed)!;
             continue while not arm.reachable;
             if target is id? do {
                 graph.transfer(.register(arm.body), .register(id), id)!;
