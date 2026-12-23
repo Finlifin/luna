@@ -31,6 +31,24 @@ test anonymous_pages {
     }
 }
 
+test unaligned_words_obey_view_bounds {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let pages = Mapping.anonymous(4101usize)! {
+            _ => fail(),
+        }
+        let bytes = pages.writable().unwrap();
+        for i in 0usize..8usize {
+            bytes[4093usize + i].* = (i + 1usize).as(u8);
+        }
+        let view = pages.view().slice(4092usize, 4101usize).unwrap();
+        expect(view.read_u64_le(1usize).unwrap() == 0x0807_0605_0403_0201u64);
+        expect(view.read_u32_le(5usize).unwrap() == 0x0807_0605u32);
+        expect(view.read_u32_le(usize.MAX) matches null);
+        expect(view.read_u64_le(2usize) matches null);
+        expect(view.slice(1usize, 4usize).unwrap().read_u32_le(0usize) matches null);
+    }
+}
+
 test file_writeback {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         -- Private kernel file. The name only lives through memfd_create.

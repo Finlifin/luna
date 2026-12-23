@@ -22,6 +22,16 @@ impl ReadView {
         self.owner.get(self.start + index)
     }
 
+    pub fn read_u32_le(self, offset: usize) -> ?u32 {
+        return null while offset > self.count or 4usize > self.count - offset;
+        self.owner.load_u32_le(self.start + offset)
+    }
+
+    pub fn read_u64_le(self, offset: usize) -> ?u64 {
+        return null while offset > self.count or 8usize > self.count - offset;
+        self.owner.load_u64_le(self.start + offset)
+    }
+
     pub fn slice(self, start: usize, end: usize) -> &self ?Self {
         return null while start > end or end > self.count;
         ReadView { owner: self.owner, start: self.start + start, count: end - start }

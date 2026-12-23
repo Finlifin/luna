@@ -84,6 +84,8 @@ fn key_at(data: ReadView, offset: usize) -> Digest256 {
 }
 
 fn uint(data: ReadView, offset: usize, width: usize) -> u64 {
+    return data.read_u32_le(offset).unwrap().as(u64) while width == 4usize;
+    return data.read_u64_le(offset).unwrap() while width == 8usize;
     var word = 0u64;
     for i in 0usize..width {
         let b = data.get(offset + i).unwrap();

@@ -101,6 +101,20 @@ impl Mapping {
         unsafe { self.base.*.add(index).read() }
     }
 
+    -- These loads may straddle a page boundary. Check the entire width
+    -- before forming a pointer and never require natural alignment.
+    fn load_u32_le(*self, offset: usize) -> ?u32 {
+        return null while offset > self.count.* or 4usize > self.count.* - offset;
+        let word = unsafe { builtin.mem.raw_read_unaligned(u32, self.base.*.addr() + offset) }
+        inline if build.target.is_little_endian() { word } else { word.swap_bytes() }
+    }
+
+    fn load_u64_le(*self, offset: usize) -> ?u64 {
+        return null while offset > self.count.* or 8usize > self.count.* - offset;
+        let word = unsafe { builtin.mem.raw_read_unaligned(u64, self.base.*.addr() + offset) }
+        inline if build.target.is_little_endian() { word } else { word.swap_bytes() }
+    }
+
     pub fn writable(*self) -> &self.buffer() !MapErr Slice<u8> {
         return error MapErr.ReadOnly while self.access.* matches .read_only;
 

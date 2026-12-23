@@ -204,7 +204,10 @@ impl ReadonlyLane {
     }
 
     fn anchored(*self, i: usize) -> bool {
-        let r = self.decode_row(i).unwrap();
+        self.row_anchored(self.decode_row(i).unwrap())
+    }
+
+    fn row_anchored(*self, r: Info) -> bool {
         if data_is_decl(r.tag) {
             return r.data < 0x8000_0000u32;
         }
@@ -225,11 +228,7 @@ impl ReadonlyLane {
 
     fn checked_word(*self, offset: usize) -> !PoolErr u32 {
         let view = self.bytes.checked(offset, 4usize)!;
-        let a = view.get(0usize).unwrap().as(u32);
-        let b = view.get(1usize).unwrap().as(u32);
-        let c = view.get(2usize).unwrap().as(u32);
-        let d = view.get(3usize).unwrap().as(u32);
-        a + b * 256u32 + c * 65_536u32 + d * 16_777_216u32
+        view.read_u32_le(0usize).unwrap()
     }
 
     -- Only use these accessors after ensuring each column in the row.
@@ -239,13 +238,12 @@ impl ReadonlyLane {
 
     fn decode_row(*self, index: usize) -> !PoolErr Info {
         let offset = self.hashes.* + index * 8usize;
-        let low = self.word(offset).as(u64);
-        let high = self.word(offset + 4usize).as(u64);
+        let hash = self.bytes.checked(offset, 8usize)!.read_u64_le(0usize).unwrap();
         Info {
             tag: RawTermTag.try_from(self.byte(index)!).ok_or(PoolErr.InvalidTerm)!,
-            data: self.word(self.data.* + index * 4usize),
-            len: self.word(self.len.* + index * 4usize),
-            hash: low + high * 4_294_967_296u64,
+            data: self.checked_word(self.data.* + index * 4usize)!,
+            len: self.checked_word(self.len.* + index * 4usize)!,
+            hash: hash,
         }
     }
 
@@ -295,7 +293,10 @@ impl ReadonlyLane {
     }
 
     fn validate(*self, index: usize) -> !PoolErr void {
-        let r = self.decode_row(index)!;
+        self.validate_row(index, self.decode_row(index)!)
+    }
+
+    fn validate_row(*self, index: usize, r: Info) -> !PoolErr void {
         return error PoolErr.LocalHandle while r.tag == RawTermTag.val_store_handle;
         return error PoolErr.InvalidReference while data_is_term(r.tag)
             and not self.valid_ref(r.data, index);

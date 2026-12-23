@@ -24,10 +24,6 @@ impl:validate_lane ReadonlyLane {
     }
 
     fn open_row(*self, index: usize) -> !PoolErr Frame {
-        let _ = self.bytes.checked(index, 1usize)!;
-        let _ = self.bytes.checked(self.data.* + index * 4usize, 4usize)!;
-        let _ = self.bytes.checked(self.len.* + index * 4usize, 4usize)!;
-        let _ = self.bytes.checked(self.hashes.* + index * 8usize, 8usize)!;
         let row = self.decode_row(index)!;
         let start = row.data.as(usize);
         let n = row.len.as(usize);
@@ -36,8 +32,8 @@ impl:validate_lane ReadonlyLane {
                 or n > self.extra_count.* - start;
             let _ = self.bytes.checked(self.extra.* + start * 4usize, n * 4usize)!;
         }
-        self.validate(index)!;
-        return error PoolErr.InvalidMapping while self.anchored(index)
+        self.validate_row(index, row)!;
+        return error PoolErr.InvalidMapping while self.row_anchored(row)
             != (index >= self.structural_end.*.as(usize));
         self.require_slot(index)!;
         Frame { index: index, row: row, roles: Roles { tag: row.tag } }
