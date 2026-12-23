@@ -1939,6 +1939,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
                         .local(slot),
                         Place { root: .env_param, ordinal: i.as(u32) },
                         .structural = true,
+                        .capture_entry = true,
                     );
             }
         }

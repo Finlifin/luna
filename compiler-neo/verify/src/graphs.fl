@@ -500,6 +500,9 @@ enum Slot {
 derive Clone, Copy, Eq, Debug for Slot;
 
 struct Link {
+    -- Only the edge from a closure's capture packet has both the
+    -- environment index and the captured local as origin evidence.
+    capture_entry: bool = false,
     projected_result: bool = false,
 
     -- True when this link came from an owned element moved out of a
@@ -651,6 +654,7 @@ impl DependencyGraph {
                 or existing.place != link.place
                 or existing.layout_owner != link.layout_owner;
             var merged = existing;
+            merged.capture_entry = existing.capture_entry and link.capture_entry;
             merged.projected_result = existing.projected_result and link.projected_result;
             merged.transported_element = existing.transported_element and link.transported_element;
             if
@@ -714,6 +718,7 @@ impl DependencyGraph {
         slot: Slot,
         place: Place,
         .structural: bool = false,
+        .capture_entry: bool = false,
         .projected_result: bool = false,
         .transported_element: bool = false,
         .layout_owner: ?Place = null,
@@ -730,6 +735,7 @@ impl DependencyGraph {
                         slot: slot,
                         place: place,
                         projected_result: projected_result,
+                        capture_entry: capture_entry,
                         transported_element: transported_element,
                         structural: structural,
                         layout_owner: layout_owner,

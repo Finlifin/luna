@@ -254,6 +254,7 @@ fn scoped_formal(
     root: places.Root,
     ordinal: u32,
     scope: ?graphs.ClosureScope,
+    .capture_local: ?u32 = null,
 ) -> ?TypeRef {
     let c? = scope else { return formal_type_ref(body, root, ordinal); }
     let words = body.extra_slice();
@@ -269,6 +270,12 @@ fn scoped_formal(
     let ty = body.locals_slice().get(slot.as(usize))?.ty;
     return null while ty.core.raw_u32() != words.get(at + 1usize)?
         or ty.env.raw_u32() != words.get(at + 2usize)?;
+    -- A direct entry edge identifies its capture by the local index
+    -- as well as the environment ordinal. Quotes use only the latter.
+    if capture_local is original? do {
+        return null while original != slot;
+        return ty;
+    }
     let quotes = body.env_params_slice();
     for j in 0usize..quotes.len() {
         return null while quotes[j].hole_index.*.as(u32) == ordinal and quotes[j].local.*.raw_u32() != slot;
@@ -1827,9 +1834,10 @@ fn place_root_type_ref(
     body: *luna_body_ir.BodyIr,
     place: Place,
     .scope: ?graphs.ClosureScope = null,
+    .capture_local: ?u32 = null,
 ) -> ?TypeRef {
     if place.root matches .param or .env_param {
-        return scoped_formal(body, place.root, place.ordinal, scope);
+        return scoped_formal(body, place.root, place.ordinal, scope, .capture_local = capture_local);
     }
     if place.root == .stack {
         let meta? = body.locals_slice().get(place.ordinal.as(usize)) else { return null; }
@@ -1847,10 +1855,13 @@ fn resolve_place_storage(
     .drop_trait: ?DeclId = null,
     .transported_element: bool = false,
     .scope: ?graphs.ClosureScope = null,
+    .capture_local: ?u32 = null,
 ) -> bool {
     return false while not (place.root matches .param or .env_param)
         and not (allow_stack and place.root == .stack);
-    let tref? = place_root_type_ref(body, place, .scope = scope) else { return false; }
+    let tref? = place_root_type_ref(body, place, .scope = scope, .capture_local = capture_local) else {
+        return false;
+    }
     let pool = fc.pool;
     let ty_env = tref.env;
     var cur = peel_type(pool, tref.core);
@@ -3147,7 +3158,15 @@ fn kill_may_invalidate_view(
         return true;
     }
     let raw_p? = scoped_formal(body, p.root, p.ordinal, scope) else { return true; }
-    let raw_q? = scoped_formal(body, q.root, q.ordinal, scope) else { return true; }
+    var capture_local: ?u32 = null;
+    if link.capture_entry and link.structural and q.root == .env_param and q.depth == 0u32 {
+        if link.slot is .local(source) do {
+            capture_local = source.raw_u32();
+        }
+    }
+    let raw_q? = scoped_formal(body, q.root, q.ordinal, scope, .capture_local = capture_local) else {
+        return true;
+    }
     let p_ty = peel_type(fc.pool, raw_p.core);
     let q_ty = peel_type(fc.pool, raw_q.core);
     let p_is_ptr = fc.pool.tag_of(p_ty) == RawTermTag.pointer;
@@ -3214,6 +3233,7 @@ fn kill_may_invalidate_view(
                         .drop_trait = drop_trait,
                         .transported_element = link.transported_element,
                         .scope = scope,
+                        .capture_local = capture_local,
                     )
                 {
                     let p_root = if p_is_opt_ptr {

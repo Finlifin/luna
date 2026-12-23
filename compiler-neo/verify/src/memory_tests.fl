@@ -311,6 +311,68 @@ test closure_alias_checks_resolve_the_active_parameter_and_capture {
     }
 }
 
+-- The first capture and an unrelated runtime quote both have ordinal
+-- zero. The entry edge alone carries the local binding that distinguishes
+-- them. A merge with an ordinary edge must lose that evidence.
+test closure_capture_entry_disambiguates_a_runtime_quote {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(decl, [TermId.ty_usize, TermId.ty_usize].as_slice()));
+    let buffer = pool.intern(
+        RawTermTag.nominal,
+        0u32,
+        [decl.raw_u32(), 0u32, TermId.ty_u32.raw_u32()].as_slice(),
+    );
+    let receiver = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, buffer.raw_u32()));
+    let other = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
+    for referent in [TermId.ty_u32, TermId.ty_u64] {
+        let ptr = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, referent.raw_u32()));
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let source = b.push_local(param(ptr)).unwrap();
+        var meta = param(other);
+        meta.is_env_param = true;
+        meta.is_param = false;
+        let env = b.push_local(meta).unwrap();
+        b
+            .push_env_param(
+                luna_body_ir.RuntimeEnvParam {
+                    local: env, hole_index: 0u16, by_pointer: false, ty: other.core,
+                },
+            )
+            .unwrap();
+        let worker = b.push_local(param(receiver)).unwrap();
+        let init = b.local_read(source).unwrap();
+        let result = b.push_expr(RawOp.capture_read, 0u64, ptr);
+        let packet = [BodyOperand.word(1u32), .word(1u32), .local(worker), .local(source), .ty(ptr), .expr(init)];
+        let words = [ptr.core.raw_u32(), 1u32, receiver.core.raw_u32(), 2u32];
+        let sig = TypeRef.pure_core(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
+        let literal = b.packet_expr(RawOp.closure, .expr(result), packet.as_slice(), sig).unwrap();
+        let body = b.finish(literal).unwrap();
+        let view = luna_body_ir.BodyExprView<.body = body.ref> { id: literal }
+        let .closure(closure) = view else { std.panic.panic("expected closure"); }
+        let c = graphs.ClosureScope { parameters: closure.parameters, captures: closure.captures }
+        let root = Place { root: .param, ordinal: 0u32 }
+        let kill = root.project(0u32, result).unwrap().pointee(result).unwrap();
+        let origin = Place { root: .env_param, ordinal: 0u32 }
+        var graph = graphs.DependencyGraph {}
+        graph.depend(.local(source), origin, .structural = true, .capture_entry = true);
+        let link = graph.edges.get(0usize).unwrap();
+        std.panic.assert(alias_domain.scoped_formal(body.ref, .env_param, 0u32, c).is_none());
+        std.panic.assert_eq(
+            alias_domain.kill_may_invalidate_view(fc, body.ref, kill, link, .scope = c),
+            referent == TermId.ty_u32,
+        );
+        graph.depend(.local(source), origin, .structural = true);
+        let merged = graph.edges.get(0usize).unwrap();
+        std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, kill, merged, .scope = c));
+        var wrong = link;
+        wrong.slot = .local(env);
+        std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, kill, wrong, .scope = c));
+    }
+}
+
 test closure_creation_and_lambda_return_have_distinct_escape_checks {
     std.panic.assert(lambda_escape(true, false, .store = true) matches error VerifyErr.StackEscape(_));
     for outer in [true, false] {
