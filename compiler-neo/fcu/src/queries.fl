@@ -230,7 +230,9 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
     -- Read a local body or demand-decode and cache an upstream .flimg body.
     -- Upstream body chunks remain unverified until first accessed.
-    pub fn body_or_load(*self, id: DeclId) -> &self.decls.storage !FlimgErr ?BodyRead
+    -- A miss may replace the body's backing storage. The declaration
+    -- table owns the newly acquired guard across that replacement.
+    pub fn body_or_load(*self, id: DeclId) -> &self.decls !FlimgErr ?BodyRead
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
