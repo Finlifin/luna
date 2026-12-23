@@ -557,15 +557,34 @@ pub fn verify_group(
         oracle.table.push(Draft.seed());
     }
 
+    var failure: ?VerifyErr = null;
+    var failed = Vec<bool>.new();
+    for _ in 0usize..bodies.len() {
+        failed.push(false);
+    }
     for i in 0usize..groups.order.len() {
         let component = groups.order.get_ref(i).unwrap();
-        stabilize(pt, overlay, bodies, proofs.ref, component, oracle.ref, hir, hirs, assumptions)#!;
-
-        if component.cyclic.* {
-            for j in 0usize..component.members.len() {
-                recursive.set(component.members.get(j).unwrap(), true);
-            }
+        if failure.is_some() and component.blocked(groups.calls.ref, failed.ref) {
+            component.mark(failed.ref);
+            continue;
         }
+        stabilize(pt, overlay, bodies, proofs.ref, component, oracle.ref, hir, hirs, assumptions)#! {
+            err => {
+                if failure.is_none() {
+                    failure = err;
+                }
+                component.mark(failed.ref);
+                continue;
+            },
+        }
+        if component.cyclic.* {
+            component.mark(recursive.ref);
+        }
+    }
+    -- A private group is one publication unit even when errors occur
+    -- in independent components. No partial certificates may escape.
+    if failure is err? do {
+        return error err;
     }
 
     oracle.final_round = true;

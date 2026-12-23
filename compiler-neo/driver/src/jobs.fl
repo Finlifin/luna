@@ -313,6 +313,7 @@ fn analyze_single_worker(
     var interfaces = Vec<Pending>.new();
     var exits = Vec<Pending>.new();
     var invalid_contract = false;
+    var specs = Vec<Pending>.new();
     var consumers = Vec<Pending>.new();
 
     for i in 0usize..inputs.len() {
@@ -325,20 +326,17 @@ fn analyze_single_worker(
                 matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
             continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
-            -- Resolve spec recipes before freezing any runtime footprint.
-            -- A forwarded view can refer to a later file or declaration.
+            let item = Pending { source: i, module: input.hir.module.*.index(), decl: id }
             if owner.modifiers.is_spec {
-                verify_units.register(pt.ref, input, id, .view_phase = true)! {
-                    _ => invalid_contract = true,
-                }
+                specs.push(item);
             }
             if not owner.modifiers.is_spec or verify_units.has_spec_clauses(input, id) {
-                consumers.push(Pending { source: i, module: input.hir.module.*.index(), decl: id });
+                consumers.push(item);
             }
             continue while owner.body.is_none() or owner.item_tag == .fn_decl;
 
             let pkg = if fc.decls.source(id) is src? do { src.pkg.index() } else { usize.MAX }
-            let job = Pending { source: i, module: input.hir.module.*.index(), decl: id, pkg: pkg }
+            let job = Pending { source: i, module: item.module, decl: id, pkg: pkg }
             if verify_units.exit_candidate(input, id) {
                 exits.push(job);
             }
@@ -350,10 +348,15 @@ fn analyze_single_worker(
         }
     }
 
-    for i in 0usize..consumers.len() {
-        let item = consumers.get(i).unwrap();
-        verify_units.register(pt.ref, inputs[item.source].*, item.decl)! {
-            _ => invalid_contract = true,
+    -- Match the parallel registration barriers. Finish collecting source
+    -- indices, publish every spec view, then expand consumer contracts.
+    for view_phase in [true, false] {
+        let queue = if view_phase { specs.as_slice() } else { consumers.as_slice() }
+        for i in 0usize..queue.len() {
+            let item = queue[i].*;
+            verify_units.register(pt.ref, inputs[item.source].*, item.decl, .view_phase = view_phase)! {
+                _ => invalid_contract = true,
+            }
         }
     }
     return error DriverErr.CompilationFailed while invalid_contract;
@@ -944,4 +947,31 @@ test registration_resolves_forwarded_views_across_files_before_contracts {
     std.fs.remove_file(manifest.as_str()).unwrap();
     std.fs.remove_dir(src.as_str()).unwrap();
     std.fs.remove_dir(root.as_str()).unwrap();
+}
+
+test independent_private_errors_are_reported_without_publishing_partial_summaries {
+    let path = std.fmt.format("/tmp/private-scc-{}.fl", std.process.id());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    let source =
+        "fn first() -> *u32 { let n = 1u32; n.ref }\n"
+        "fn dependent() -> *u32 { first() }\n"
+        "fn second() -> *u32 { let m = 2u32; m.ref }";
+    for jobs in [1u16, 4u16] {
+        var opts = requests.SessionOptions.default_options();
+        opts.jobs = jobs;
+        var compiler = engine.DriverEngine.new(opts);
+        compiler.set_overlay(req.path, source).unwrap();
+        let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(failed.exit_code, 1i32);
+        std.panic.assert_eq(failed.diagnostics.len(), 2usize);
+        for i in 0usize..failed.diagnostics.len() {
+            std.panic.assert_eq(failed.diagnostics[i].code.number.*, 7306u16);
+        }
+        compiler
+            .set_overlay(req.path, "fn first() -> u32 { 1u32 } fn dependent() -> u32 { first() } fn second() -> u32 { 2u32 }")
+            .unwrap();
+        let fixed = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(fixed.exit_code, 0i32);
+        std.panic.assert(fixed.diagnostics.is_empty());
+    }
 }

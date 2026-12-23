@@ -19,6 +19,27 @@ struct Component {
     cyclic: bool,
 }
 
+impl Component {
+    -- Tarjan returns callees first. Never let a caller consume the
+    -- unfinished draft of a failed component during diagnostic recovery.
+    fn blocked(*self, calls: *Csr, failed: *Vec<bool>) -> bool {
+        for i in 0usize..self.members.len() {
+            let caller = self.members.get(i).unwrap();
+            for j in 0usize..calls.degree(caller).unwrap() {
+                let callee = calls.neighbor(caller, j).unwrap();
+                return true while failed.get(callee).unwrap();
+            }
+        }
+        false
+    }
+
+    fn mark(*self, flags: *Vec<bool>) {
+        for i in 0usize..self.members.len() {
+            flags.set(self.members.get(i).unwrap(), true);
+        }
+    }
+}
+
 struct Frame {
     node: usize,
     next: usize = 0usize,
@@ -113,6 +134,7 @@ fn components(graph: *Csr, owners: Slice<DeclId>) -> Vec<Component> {
 struct PrivateGroup {
     indices: HashMap<DeclId, usize>,
     order: Vec<Component>,
+    calls: Csr,
 }
 
 -- Recovery and invalidation only. Include nested and unreachable
@@ -207,7 +229,8 @@ fn private_group(fc: *Fcu, bodies: Slice<*BodyIr>, graphs: Slice<*Cfg>) -> !Veri
     }
 
     let frozen = graph.csr();
-    PrivateGroup { indices: indices, order: components(frozen.ref, owners.as_slice()) }
+    let order = components(frozen.ref, owners.as_slice());
+    PrivateGroup { indices: indices, order: order, calls: frozen }
 }
 
 test tarjan_orders_private_cycles_and_self_edges {
