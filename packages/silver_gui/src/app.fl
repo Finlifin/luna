@@ -825,10 +825,10 @@ impl SilverApp {
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(.heap, .external)
-                and kill(self.mounted.buffer())
-                and kill(self.feedback.buffer())
-                and kill(self.widths.buffer())
-                and kill(self.free_nodes.buffer())
+                and kill(self.mounted.storage_view())
+                and kill(self.feedback.storage_view())
+                and kill(self.widths.sub_view(0usize, self.widths.length()))
+                and kill(self.free_nodes.storage_view())
                 and kill(self.bindings.buffer())
                 and kill(self.raster)
                 and kill(self.stream)
@@ -891,10 +891,10 @@ impl SilverApp {
             modify(self)
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.mounted.buffer())
-                and kill(self.feedback.buffer())
-                and kill(self.widths.buffer())
-                and kill(self.free_nodes.buffer())
+                and kill(self.mounted.storage_view())
+                and kill(self.feedback.storage_view())
+                and kill(self.widths.sub_view(0usize, self.widths.length()))
+                and kill(self.free_nodes.storage_view())
                 and kill(self.bindings.buffer())
                 and kill(self.raster)
                 and kill(self.stream)
@@ -1185,7 +1185,13 @@ impl SilverApp {
 
     pub fn step_layout(*self, dt: f32) -> !GuiErr bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.widths.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.widths.sub_view(0usize, self.widths.length()))
+                and kill(.heap)
+                and system(),
     {
         var i = self.widths.len();
         while i > 0usize {
@@ -1218,7 +1224,14 @@ impl SilverApp {
     -- directly and include both the old and new ink in the next presentation.
     pub fn set_label(*self, binding: u32, text: str, color: LinearColor) -> !GuiErr void
     where
-        outcomes modify(self) and read(text) and read(.heap) and write(.heap) and kill(self.mounted.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and read(text)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.mounted.sub_view(0usize, self.mounted.length()))
+                and kill(.heap)
+                and system(),
     {
         let id = self.bound_node(binding)!;
         let idx = id.index();
@@ -1311,10 +1324,10 @@ impl SilverApp {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.mounted.buffer())
-                and kill(self.feedback.buffer())
-                and kill(self.widths.buffer())
-                and kill(self.free_nodes.buffer())
+                and kill(self.mounted.storage_view())
+                and kill(self.feedback.storage_view())
+                and kill(self.widths.sub_view(0usize, self.widths.length()))
+                and kill(self.free_nodes.storage_view())
                 and kill(self.bindings.buffer())
                 and kill(self.scene)
                 and kill(self.atlas)

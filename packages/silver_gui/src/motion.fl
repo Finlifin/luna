@@ -153,11 +153,17 @@ impl Reflow {
     pub fn finish(*self)
     where
         outcomes
-            modify(self) and kill(self.current.buffer()) and kill(self.next.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+            modify(self)
+                and kill(self.current.sub_view(0usize, self.current.length()))
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
+        -- Retire the old tracks before handing their storage to the next pass.
+        self.current.clear();
         -- Disjoint, initialized fields of the same owner.
         unsafe { std.mem.swap(self.current, self.next) }
-        self.next.clear();
         self.ready.* = true;
     }
 
@@ -187,4 +193,22 @@ test reflow_reverses_from_the_current_position {
     assert(rows.place(1usize, 0.0f32) == 21.0f32);
     rows.finish();
     assert(rows.advance(0.01f32, .reduced = true) and not rows.running());
+}
+
+test reflow_retires_absent_keys_and_keeps_new_tracks {
+    var rows = Reflow.new();
+    assert(rows.place(1usize, 10.0f32) == 10.0f32);
+    rows.finish();
+
+    assert(rows.place(2usize, 20.0f32, .entry = 4.0f32) == 24.0f32);
+    rows.finish();
+    assert(rows.running());
+    assert(rows.place(2usize, 30.0f32) == 24.0f32);
+    assert(rows.place(1usize, 40.0f32, .entry = 8.0f32) == 48.0f32);
+    rows.finish();
+
+    rows.finish();
+    assert(not rows.running());
+    assert(rows.place(2usize, 12.0f32, .entry = 2.0f32) == 14.0f32);
+    rows.finish();
 }

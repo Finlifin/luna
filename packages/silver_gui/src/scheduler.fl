@@ -83,8 +83,8 @@ impl FrameScheduler {
                 and write(.heap)
                 and kill(self.frames.buffer())
                 and kill(self.idle.buffer())
-                and kill(self.slots.buffer())
-                and kill(self.spare.buffer())
+                and kill(self.slots.storage_view())
+                and kill(self.spare.sub_view(self.spare.length().saturating_sub(1usize), self.spare.length()))
                 and connect(stack'cell, self)
                 and kill(.heap)
                 and system(),
@@ -210,7 +210,13 @@ impl FrameScheduler {
     pub fn complete(*self, id: SlotId, token: u64)
     where
         outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.normal.buffer()) and kill(self.slots.buffer()) and kill(.heap) and system(),
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.normal.buffer())
+                and kill(self.slots.at_view(id.index))
+                and kill(.heap)
+                and system(),
     {
         return while not self.active(id);
         let slot = self.slots[id.index];
@@ -293,7 +299,13 @@ impl FrameScheduler {
     pub fn pulse(*self, tick: FrameTick)
     where
         outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.urgent.buffer()) and kill(.heap) and system(),
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.frames.sub_view(0usize, self.frames.length()))
+                and kill(self.urgent.buffer())
+                and kill(.heap)
+                and system(),
     {
         for i in 0usize..self.frames.len() {
             let id = self.frames[i].*;
@@ -400,11 +412,11 @@ impl FrameScheduler {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.urgent.buffer())
+                and kill(self.urgent.sub_view(0usize, self.urgent.length()))
                 and kill(self.frames.buffer())
                 and kill(self.idle.buffer())
                 and kill(self.spare.buffer())
-                and kill(self.slots.buffer())
+                and kill(self.slots.sub_view(0usize, self.slots.length()))
                 and kill(.heap)
                 and system(),
     {
@@ -421,11 +433,11 @@ impl FrameScheduler {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.normal.buffer())
+                and kill(self.normal.sub_view(0usize, self.normal.length()))
                 and kill(self.frames.buffer())
                 and kill(self.idle.buffer())
                 and kill(self.spare.buffer())
-                and kill(self.slots.buffer())
+                and kill(self.slots.sub_view(0usize, self.slots.length()))
                 and kill(.heap)
                 and system(),
     {
@@ -454,10 +466,10 @@ impl FrameScheduler {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.idle.buffer())
+                and kill(self.idle.storage_view())
                 and kill(self.frames.buffer())
                 and kill(self.spare.buffer())
-                and kill(self.slots.buffer())
+                and kill(self.slots.sub_view(0usize, self.slots.length()))
                 and kill(.heap)
                 and system(),
     {
@@ -549,11 +561,11 @@ impl FrameScheduler {
                 and read(keys)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.lists.buffer())
-                and kill(self.spare.buffer())
+                and kill(self.lists.at_view(list.index))
+                and kill(self.spare.storage_view())
                 and kill(self.frames.buffer())
                 and kill(self.idle.buffer())
-                and kill(self.slots.buffer())
+                and kill(self.slots.storage_view())
                 and connect(build'cell, self)
                 and kill(.heap)
                 and system(),
@@ -597,11 +609,11 @@ impl FrameScheduler {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.lists.buffer())
-                and kill(self.spare.buffer())
+                and kill(self.lists.at_view(list.index))
+                and kill(self.spare.storage_view())
                 and kill(self.frames.buffer())
                 and kill(self.idle.buffer())
-                and kill(self.slots.buffer())
+                and kill(self.slots.storage_view())
                 and connect(build'cell, self)
                 and kill(.heap)
                 and system(),
@@ -617,7 +629,13 @@ impl FrameScheduler {
     pub fn clear_list(*self, list: ListId)
     where
         outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.lists.buffer()) and kill(self.spare.buffer()) and kill(.heap) and system(),
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.lists.at_view(list.index))
+                and kill(self.spare.buffer())
+                and kill(.heap)
+                and system(),
     {
         for i in 0usize..self.lists[list.index].order.len() {
             let id? = self.lists[list.index].at(i) else { continue; }
