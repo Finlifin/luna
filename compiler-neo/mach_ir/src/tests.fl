@@ -2238,6 +2238,46 @@ test wave3_call_spilled_fixed_def_stores_before_live_across_caller_saved_restore
     verify_allocation(f.ref, target).unwrap();
 }
 
+test parallel_parameter_destinations_survive_until_edge_copies_finish {
+    var strings = StringPool.new();
+    let sym = strings.intern("demo.parallel_params").unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    for tier in 0usize..2usize {
+        var f = MachFunc.new(sym);
+        let entry = f.add_block().unwrap();
+        let join = f.add_block().unwrap();
+        let arg = f.new_vreg(.gpr64).unwrap();
+        let unused = f.new_vreg(.gpr64).unwrap();
+        let used = f.new_vreg(.gpr64).unwrap();
+        let result = f.new_vreg(.gpr64).unwrap();
+        let consume = f.push_inst(
+            1u16,
+            [MachOperand.def_reg(result, .gpr64), MachOperand.use_reg(used, .gpr64)].as_slice(),
+        ).unwrap();
+        f.set_block_contents(
+            entry, Slice<MachInstId>.empty(), [arg].as_slice(), [join].as_slice(),
+            Slice<MachBlockId>.empty(), [arg, arg].as_slice(),
+        ).unwrap();
+        f.set_block_contents(
+            join, [consume].as_slice(), [unused, used].as_slice(), Slice<MachBlockId>.empty(),
+            [entry].as_slice(), Slice<VReg>.empty(),
+        ).unwrap();
+        if tier == 0usize {
+            let _ = allocate_chordal(f.ref, target).unwrap();
+        } else {
+            let first = f.add_spl(.leaf_block(entry)).unwrap();
+            let second = f.add_spl(.leaf_block(join)).unwrap();
+            f.spl_root = f.add_spl(.seq_pair { first: first, second: second }).unwrap();
+            let outcome = allocate_spl_dp(f.ref, target).unwrap();
+            std.panic.assert(outcome matches .solved {
+                total_cost: _, states_explored: _, coalesced_copies: _, frame: _,
+            });
+        }
+        std.panic.assert(f.assigned_loc(unused).unwrap() != f.assigned_loc(used).unwrap());
+        verify_allocation(f.ref, target).unwrap();
+    }
+}
+
 test chordal_dead_block_param_does_not_leak_bank_used_before_fixed_rax {
     -- Regression for #278 Bug A: dead block param assigned `rax` must NOT leak `rax` in
     -- `bank_used` and block a subsequent `fixed_use`/`fixed_def` of `rax`!

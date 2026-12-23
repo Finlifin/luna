@@ -356,6 +356,10 @@ where
             }
         }
 
+        -- All parameters are simultaneous destinations on incoming edges.
+        -- Even an unused one must not overwrite a sibling in the parallel
+        -- copy. Its location becomes free before the first instruction.
+        var dead_params = Array<u32, 4usize>.from_repeat(0u32);
         let n_params = func.block_param_slice(bid).len();
         for pi in 0usize..n_params {
             let pv = func.block_param_slice(bid)[pi].*;
@@ -374,13 +378,16 @@ where
             let pv_avoid = peer_avoid.avoid_mask_for(func, affinity.ref, pv, bk);
             let alloc_mask = target.allocable_mask(bk);
             let pv_forbid =
-                builtin.math.bit_or(bank_used[bk].*, vreg_forbidden.get(pv.index()).unwrap()[bk].*);
+                builtin.math.bit_or(
+                    builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*),
+                    vreg_forbidden.get(pv.index()).unwrap()[bk].*,
+                );
             let free = builtin.math.bit_and(alloc_mask, builtin.math.bit_xor(pv_forbid, u32.MAX));
 
             var chosen: ?PReg = null;
             if fixed is fr? do {
                 let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
-                if builtin.math.bit_and(bank_used[bk].*, fbit) != 0u32 {
+                if builtin.math.bit_and(pv_forbid, fbit) != 0u32 {
                     tx.rollback(func);
                     return .fallback(.pressure_exceeds_regs);
                 }
@@ -411,8 +418,10 @@ where
                     return error RegAllocErr.InvalidSsaForm;
                 },
             }
-            if last_use.get(pv.index()).unwrap() >= 0i32 {
-                let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+            let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+            if last_use.get(pv.index()).unwrap() < 0i32 {
+                dead_params[bk].* = builtin.math.bit_or(dead_params[bk].*, bit);
+            } else {
                 bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
             }
         }
