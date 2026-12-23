@@ -20,6 +20,7 @@ impl:packed_layout PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Alloca
                 and kill(self.cache_view(), .heap, .external)
                 and system(),
     {
+        self.missing.* = null;
         let pool = self.pool.*;
         return error LayoutErr.UnsupportedIncompleteType while not pool.contains(core);
         let tag = pool.tag_of(core);
@@ -67,8 +68,8 @@ test nested_bit_records_have_logical_offsets_and_byte_records_have_no_padding {
     let outer = DeclId.new(1u32).unwrap();
     let first = pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
     let second = pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32());
-    var world = PoolLayoutWorld.new(pool.ref);
     let bits = [TermId.ty_bool, pool.integer_type(5u16, false).unwrap()];
+    var world = PoolLayoutWorld.new(pool.ref);
     world.register(inner, .packed_bit, bits.as_slice());
     let fields = [first, TermId.ty_bool, TermId.ty_bool];
     world.register(outer, .packed_bit, fields.as_slice());
@@ -91,6 +92,7 @@ test transparent_nominals_preserve_the_raw_bit_width_and_niche {
     var pool = pool.SemanticPool.new();
     let inner = DeclId.new(0u32).unwrap();
     let first = pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
+    let opt = pool.alloc_term(RawTermTag.optional, first.raw_u32());
     var world = PoolLayoutWorld.new(pool.ref);
     let repr = [TermId.ty_bool];
     world.register(inner, .transparent, repr.as_slice());
@@ -102,7 +104,6 @@ test transparent_nominals_preserve_the_raw_bit_width_and_niche {
             },
             1u32,
         );
-    let opt = pool.alloc_term(RawTermTag.optional, first.raw_u32());
     std.panic.assert_eq(world.layout_of(opt).unwrap().size, 1u64);
     world.register(inner, .structure, repr.as_slice());
     std.panic.assert(world.try_bit_width(first) matches error LayoutErr.UnsizedType);

@@ -186,15 +186,20 @@ use worlds.{LayoutErr, NicheKind}
 
 test layout_fields_recursion_and_niches {
     var pool = SemanticPool.new();
-    var world = PoolLayoutWorld.new(pool.ref);
     let id = DeclId.new(4u32).unwrap();
     let decl = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
     let opt = pool.alloc_term(RawTermTag.optional, decl.raw_u32());
     let word = [TermId.ty_u32];
+    let fields = [TermId.ty_u8, TermId.ty_u32, TermId.ty_u16];
+    let car = pool.application(RawTermTag.normal_form_type, id, fields.as_slice());
+    let n = pool.alloc_term(RawTermTag.val_int, 8u32);
+    let values = [TermId.ty_u32, n];
+    let arr = pool.application(RawTermTag.normal_form_type, id, values.as_slice());
+
+    var world = PoolLayoutWorld.new(pool.ref);
     world.register(id, .structure, word.as_slice(), .niche = .u32_max);
     std.panic.assert_eq(world.layout_of(TermId.ty_opt_bool).unwrap().size, 1u64);
     std.panic.assert_eq(world.layout_of(opt).unwrap().size, 4u64);
-    let fields = [TermId.ty_u8, TermId.ty_u32, TermId.ty_u16];
     world.register(id, .structure, fields.as_slice());
     let record = world.layout_of(decl).unwrap();
     std.panic.assert_eq(record.size, 12u64);
@@ -208,13 +213,9 @@ test layout_fields_recursion_and_niches {
     std.panic.assert(world.layout_of(decl) matches error LayoutErr.RecursiveByValueCycle);
     world.register(id, .enumeration, word.as_slice());
     std.panic.assert_eq(world.layout_of(decl).unwrap().size, 8u64);
-    let car = pool.application(RawTermTag.normal_form_type, id, fields.as_slice());
     world.register(id, .product, zero.as_slice());
     std.panic.assert_eq(world.layout_of(car).unwrap().size, 12u64);
     world.register(id, .array, zero.as_slice());
-    let n = pool.alloc_term(RawTermTag.val_int, 8u32);
-    let values = [TermId.ty_u32, n];
-    let arr = pool.application(RawTermTag.normal_form_type, id, values.as_slice());
     std.panic.assert_eq(world.layout_of(arr).unwrap().size, 32u64);
     let cached = world.cached_count();
     let closed = TypeRef.pure_core(arr);
@@ -412,9 +413,6 @@ test checked_rows_and_decoding {
     std.panic.assert_eq(p.tag_of(computation), RawTermTag.effect_qualified);
     std.panic.assert(p.extra_is_decl(computation, 2usize));
     std.panic.assert(p.extra_is_term(computation, 4usize));
-    let mut_world = PoolLayoutWorld.new(p.ref);
-    std.panic.assert_eq(mut_world.layout_of(err).unwrap().size, 8u64);
-    std.panic.assert_eq(mut_world.layout_of(computation).unwrap(), mut_world.layout_of(err).unwrap());
     let truncated = [0u32, 1u32, 0u32, 3u32];
     std
         .panic
@@ -431,6 +429,10 @@ test checked_rows_and_decoding {
         );
     let refined = [TermId.ty_u32.raw_u32(), TermId.val_true.raw_u32()];
     let refinement = p.intern_checked(RawTermTag.refinement, 0u32, refined.as_slice()).unwrap();
+
+    let mut_world = PoolLayoutWorld.new(p.ref);
+    std.panic.assert_eq(mut_world.layout_of(err).unwrap().size, 8u64);
+    std.panic.assert_eq(mut_world.layout_of(computation).unwrap(), mut_world.layout_of(err).unwrap());
     std.panic.assert_eq(mut_world.layout_of(refinement).unwrap().size, 4u64);
     std.panic.assert_eq(p.sort(refinement), Sort.ty);
     std.panic.assert_eq(p.sort(TermId.val_true), Sort.comptime_val);
@@ -441,25 +443,26 @@ test checked_rows_and_decoding {
 test nominal_values_injected_layout_and_overflow {
     var p = SemanticPool.new();
     let owner = DeclId.new(8u32).unwrap();
-    let mut_world = PoolLayoutWorld.new(p.ref);
     let fields = Vec<TermId>.new();
-    mut_world.register(owner, .product, fields.as_slice());
     let value =
         [TermId.ty_object.raw_u32(), u32.MAX, 2u32, TermId.ty_u8.raw_u32(), TermId.ty_i32.raw_u32()];
     let args = [p.intern_checked(RawTermTag.val_nominal, 0u32, value.as_slice()).unwrap()];
     let ty = p.application(RawTermTag.normal_form_type, owner, args.as_slice());
-    std.panic.assert_eq(mut_world.layout_of(ty).unwrap().size, 8u64);
     let huge = [2u32, u32.MAX, u32.MAX];
     let dims = [TermId.ty_i64, p.intern_checked(RawTermTag.val_int_big, 0u32, huge.as_slice()).unwrap()];
     let array = p.application(RawTermTag.normal_form_type, owner, dims.as_slice());
-    mut_world.register(owner, .array, fields.as_slice());
-    std.panic.assert(mut_world.layout_of(array) matches error LayoutErr.LayoutOverflow);
     let pointer = p.alloc_term(RawTermTag.optional, TermId.ty_ptr_u8.raw_u32());
-    std.panic.assert_eq(mut_world.layout_of(pointer).unwrap().size, 8u64);
     let custom = [TermId.ty_i16];
-    mut_world.register(owner, .structure, custom.as_slice(), .niche = .option_case_custom);
     let nom = p.application(RawTermTag.nominal, owner, fields.as_slice());
     let opt = p.alloc_term(RawTermTag.optional, nom.raw_u32());
+
+    let mut_world = PoolLayoutWorld.new(p.ref);
+    mut_world.register(owner, .product, fields.as_slice());
+    std.panic.assert_eq(mut_world.layout_of(ty).unwrap().size, 8u64);
+    mut_world.register(owner, .array, fields.as_slice());
+    std.panic.assert(mut_world.layout_of(array) matches error LayoutErr.LayoutOverflow);
+    std.panic.assert_eq(mut_world.layout_of(pointer).unwrap().size, 8u64);
+    mut_world.register(owner, .structure, custom.as_slice(), .niche = .option_case_custom);
     std.panic.assert_eq(mut_world.layout_of(opt).unwrap().size, 2u64);
 }
 
@@ -871,14 +874,9 @@ test imported_declaration_probes_precede_implicit_local_range {
 
 test empty_enum_and_nested_product_concatenation_layout {
     var pool = SemanticPool.new();
-    var world = PoolLayoutWorld.new(pool.ref);
     let head = DeclId.new(7u32).unwrap();
     let none = Vec<TermId>.new();
-    world.register(head, .enumeration, none.as_slice());
     let empty = pool.application(RawTermTag.nominal, head, none.as_slice());
-    let layout = world.layout_of(empty).unwrap();
-    std.panic.assert(layout.is_zst and layout.size == 0u64 and layout.align == 1u32);
-    world.register(head, .product, none.as_slice());
     let ty = TermId.ty_object.raw_u32();
     let fields = [ty, u32.MAX, 2u32, TermId.ty_u8.raw_u32(), TermId.ty_u32.raw_u32()];
     let values = pool.intern_checked(RawTermTag.val_nominal, 0u32, fields.as_slice()).unwrap();
@@ -894,6 +892,12 @@ test empty_enum_and_nested_product_concatenation_layout {
     for i in 0usize..direct.len() {
         std.panic.assert_eq(fields_out.get(i), direct[i].*);
     }
+
+    var world = PoolLayoutWorld.new(pool.ref);
+    world.register(head, .enumeration, none.as_slice());
+    let layout = world.layout_of(empty).unwrap();
+    std.panic.assert(layout.is_zst and layout.size == 0u64 and layout.align == 1u32);
+    world.register(head, .product, none.as_slice());
     let result = world.layout_of(product).unwrap();
     std.panic.assert_eq(result.size, 16u64);
     std.panic.assert_eq(world.field_offset(result, 4usize), 12u64);
@@ -947,16 +951,17 @@ test closure_context_includes_capture_padding_before_callable {
 
 test a_specialized_niche_invalidates_nested_layouts_only_for_its_core {
     var p = SemanticPool.new();
-    var world = PoolLayoutWorld.new(p.ref);
     let head = DeclId.new(17u32).unwrap();
     let params = [p.try_bound(0u32, 0u32, 0u32).unwrap()];
-    world.register(head, .structure, params.as_slice());
     let first = [TermId.ty_u32];
     let second = [TermId.ty_u64];
     let x = p.application(RawTermTag.nominal, head, first.as_slice());
     let y = p.application(RawTermTag.nominal, head, second.as_slice());
     let inner = p.alloc_term(RawTermTag.optional, x.raw_u32());
     let outer = p.alloc_term(RawTermTag.optional, inner.raw_u32());
+
+    var world = PoolLayoutWorld.new(p.ref);
+    world.register(head, .structure, params.as_slice());
     std.panic.assert_eq(world.layout_of(outer).unwrap().size, 12u64);
     world.register_option_case(x);
     std.panic.assert_eq(world.layout_of(x).unwrap().niche, NicheKind.option_case_custom);
@@ -1008,12 +1013,12 @@ test borrowed_dynamic_views_preserve_the_null_niche_and_reference_depth {
     let iface = pool.alloc_term(RawTermTag.trait_object_nullary, head.raw_u32());
     let instance = pool.application(RawTermTag.trait_object, head, args.as_slice());
     let subjects = [iface, instance];
-    var wide = PoolLayoutWorld.new(pool.ref);
-    var narrow = PoolLayoutWorld.new(pool.ref, .pointer_bytes = 4u32);
     for i in 0usize..subjects.len() {
         let view = pool.alloc_term(RawTermTag.pointer, subjects[i].*.raw_u32());
         let ptr = pool.alloc_term(RawTermTag.pointer, view.raw_u32());
         let optional = pool.alloc_term(RawTermTag.optional, view.raw_u32());
+        var wide = PoolLayoutWorld.new(pool.ref);
+        var narrow = PoolLayoutWorld.new(pool.ref, .pointer_bytes = 4u32);
         std.panic.assert_eq(wide.layout_of(view).unwrap().size, 16u64);
         std.panic.assert_eq(narrow.layout_of(view).unwrap().size, 8u64);
         std.panic.assert_eq(wide.layout_of(ptr).unwrap().size, 8u64);
@@ -1216,19 +1221,80 @@ test unsafe_contextual_code_terms_preserve_port_count_and_widening {
 
 test discrete_tag_niche_layout_and_structural_propagation_boundaries {
     var pool = SemanticPool.new();
-    var world = PoolLayoutWorld.new(pool.ref);
-
-    -- 1. Direct discrete_tag enums: SlotId (u16, 0..0xFFFF), NodeId (u32, 0..0xFFFF_FFFF),
-    --    XmmReg (u8, 0..16), and an exhaustive u16 enum.
+    -- Finish interning the inputs before lending the pool to the layout world.
     var slot_tbl = discrete.EncodingTable.new(16u32).unwrap();
     std.panic.assert(slot_tbl.append(discrete.BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));
     let slot_repr = slot_tbl.freeze(pool.ref, TermId.ty_u16).unwrap();
     let slot_decl = DeclId.new(50u32).unwrap();
-    world.register(slot_decl, .enumeration, [TermId.ty_u16].as_slice(), .encoding = slot_repr);
     let slot_ty = pool.alloc_term(RawTermTag.nominal_nullary, slot_decl.raw_u32());
     let opt_slot = pool.alloc_term(RawTermTag.optional, slot_ty.raw_u32());
     let opt_opt_slot = pool.alloc_term(RawTermTag.optional, opt_slot.raw_u32());
 
+    var node_tbl = discrete.EncodingTable.new(32u32).unwrap();
+    std.panic.assert(node_tbl.append(discrete.BitEncoding.range(32u32, 0u128, 0xFFFF_FFFEu128).unwrap()));
+    let node_repr = node_tbl.freeze(pool.ref, TermId.ty_u32).unwrap();
+    let node_decl = DeclId.new(51u32).unwrap();
+    let node_ty = pool.alloc_term(RawTermTag.nominal_nullary, node_decl.raw_u32());
+    let opt_node = pool.alloc_term(RawTermTag.optional, node_ty.raw_u32());
+
+    var reg_tbl = discrete.EncodingTable.new(8u32).unwrap();
+    std.panic.assert(reg_tbl.append(discrete.BitEncoding.range(8u32, 0u128, 15u128).unwrap()));
+    let reg_repr = reg_tbl.freeze(pool.ref, TermId.ty_u8).unwrap();
+    let reg_decl = DeclId.new(52u32).unwrap();
+    let reg_ty = pool.alloc_term(RawTermTag.nominal_nullary, reg_decl.raw_u32());
+    let opt_reg = pool.alloc_term(RawTermTag.optional, reg_ty.raw_u32());
+
+    var full_tbl = discrete.EncodingTable.new(16u32).unwrap();
+    std.panic.assert(full_tbl.append(discrete.BitEncoding.fixed(16u32, 0xFFFFu128).unwrap()));
+    std.panic.assert(full_tbl.append(discrete.BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));
+    let full_repr = full_tbl.freeze(pool.ref, TermId.ty_u16).unwrap();
+    let full_decl = DeclId.new(53u32).unwrap();
+    let full_ty = pool.alloc_term(RawTermTag.nominal_nullary, full_decl.raw_u32());
+    let opt_full = pool.alloc_term(RawTermTag.optional, full_ty.raw_u32());
+
+    let nt_decl = DeclId.new(54u32).unwrap();
+    let nt_ty = pool.alloc_term(RawTermTag.nominal_nullary, nt_decl.raw_u32());
+    let opt_nt = pool.alloc_term(RawTermTag.optional, nt_ty.raw_u32());
+    let pair_decl = DeclId.new(55u32).unwrap();
+    let pair_ty = pool.alloc_term(RawTermTag.nominal_nullary, pair_decl.raw_u32());
+    let opt_pair = pool.alloc_term(RawTermTag.optional, pair_ty.raw_u32());
+    let opt_opt_pair = pool.alloc_term(RawTermTag.optional, opt_pair.raw_u32());
+    let outer_decl = DeclId.new(56u32).unwrap();
+    let outer_ty = pool.alloc_term(RawTermTag.nominal_nullary, outer_decl.raw_u32());
+    let opt_outer = pool.alloc_term(RawTermTag.optional, outer_ty.raw_u32());
+    let gen_decl = DeclId.new(57u32).unwrap();
+    let param = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let gen_slot = pool.application(RawTermTag.nominal, gen_decl, [slot_ty].as_slice());
+    let gen_u16 = pool.application(RawTermTag.nominal, gen_decl, [TermId.ty_u16].as_slice());
+    let opt_gen_slot = pool.alloc_term(RawTermTag.optional, gen_slot.raw_u32());
+    let opt_gen_u16 = pool.alloc_term(RawTermTag.optional, gen_u16.raw_u32());
+    let lift_slot = pool.alloc_term(RawTermTag.lift_op, slot_ty.raw_u32());
+    let opt_lift_slot = pool.alloc_term(RawTermTag.optional, lift_slot.raw_u32());
+    let lift_wrap_decl = DeclId.new(63u32).unwrap();
+    let lift_wrap_ty = pool.alloc_term(RawTermTag.nominal_nullary, lift_wrap_decl.raw_u32());
+    let opt_lift_wrap = pool.alloc_term(RawTermTag.optional, lift_wrap_ty.raw_u32());
+
+    let opt_wrap_decl = DeclId.new(58u32).unwrap();
+    let opt_wrap_ty = pool.alloc_term(RawTermTag.nominal_nullary, opt_wrap_decl.raw_u32());
+    let opt_opt_wrap = pool.alloc_term(RawTermTag.optional, opt_wrap_ty.raw_u32());
+    let union_decl = DeclId.new(59u32).unwrap();
+    let union_ty = pool.alloc_term(RawTermTag.nominal_nullary, union_decl.raw_u32());
+    let opt_union = pool.alloc_term(RawTermTag.optional, union_ty.raw_u32());
+    let bit_decl = DeclId.new(60u32).unwrap();
+    let bit_ty = pool.alloc_term(RawTermTag.nominal_nullary, bit_decl.raw_u32());
+    let opt_bit = pool.alloc_term(RawTermTag.optional, bit_ty.raw_u32());
+    let vol_decl = DeclId.new(61u32).unwrap();
+    let vol_ty = pool.alloc_term(RawTermTag.nominal_nullary, vol_decl.raw_u32());
+    let opt_vol = pool.alloc_term(RawTermTag.optional, vol_ty.raw_u32());
+    let custom_outer_decl = DeclId.new(62u32).unwrap();
+    let custom_outer_ty = pool.alloc_term(RawTermTag.nominal_nullary, custom_outer_decl.raw_u32());
+    let opt_custom_outer = pool.alloc_term(RawTermTag.optional, custom_outer_ty.raw_u32());
+
+    var world = PoolLayoutWorld.new(pool.ref);
+
+    -- 1. Direct discrete_tag enums: SlotId (u16, 0..0xFFFF), NodeId (u32, 0..0xFFFF_FFFF),
+    --    XmmReg (u8, 0..16), and an exhaustive u16 enum.
+    world.register(slot_decl, .enumeration, [TermId.ty_u16].as_slice(), .encoding = slot_repr);
     let slot_layout = world.layout_of(slot_ty).unwrap();
     std.panic.assert_eq(slot_layout.size, 2u64);
     std.panic.assert_eq(slot_layout.niche, NicheKind.discrete_sentinel);
@@ -1241,32 +1307,15 @@ test discrete_tag_niche_layout_and_structural_propagation_boundaries {
     std.panic.assert(world.discrete_niche(opt_slot).is_none());
     std.panic.assert_eq(world.layout_of(opt_opt_slot).unwrap().size, 4u64);
 
-    var node_tbl = discrete.EncodingTable.new(32u32).unwrap();
-    std.panic.assert(node_tbl.append(discrete.BitEncoding.range(32u32, 0u128, 0xFFFF_FFFEu128).unwrap()));
-    let node_repr = node_tbl.freeze(pool.ref, TermId.ty_u32).unwrap();
-    let node_decl = DeclId.new(51u32).unwrap();
     world.register(node_decl, .enumeration, [TermId.ty_u32].as_slice(), .encoding = node_repr);
-    let node_ty = pool.alloc_term(RawTermTag.nominal_nullary, node_decl.raw_u32());
-    let opt_node = pool.alloc_term(RawTermTag.optional, node_ty.raw_u32());
     std.panic.assert_eq(world.layout_of(node_ty).unwrap().niche, NicheKind.discrete_sentinel);
     std.panic.assert_eq(world.discrete_niche(node_ty).unwrap().sentinel, 0xFFFF_FFFFu128);
     std.panic.assert_eq(world.layout_of(opt_node).unwrap().size, 4u64);
 
-    var reg_tbl = discrete.EncodingTable.new(8u32).unwrap();
-    std.panic.assert(reg_tbl.append(discrete.BitEncoding.range(8u32, 0u128, 15u128).unwrap()));
-    let reg_repr = reg_tbl.freeze(pool.ref, TermId.ty_u8).unwrap();
-    let reg_decl = DeclId.new(52u32).unwrap();
     world.register(reg_decl, .enumeration, [TermId.ty_u8].as_slice(), .encoding = reg_repr);
-    let reg_ty = pool.alloc_term(RawTermTag.nominal_nullary, reg_decl.raw_u32());
-    let opt_reg = pool.alloc_term(RawTermTag.optional, reg_ty.raw_u32());
     std.panic.assert_eq(world.layout_of(opt_reg).unwrap().size, 1u64);
     std.panic.assert_eq(world.discrete_niche(reg_ty).unwrap().sentinel, 0xFFu128);
 
-    var full_tbl = discrete.EncodingTable.new(16u32).unwrap();
-    std.panic.assert(full_tbl.append(discrete.BitEncoding.fixed(16u32, 0xFFFFu128).unwrap()));
-    std.panic.assert(full_tbl.append(discrete.BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));
-    let full_repr = full_tbl.freeze(pool.ref, TermId.ty_u16).unwrap();
-    let full_decl = DeclId.new(53u32).unwrap();
     world
         .register(
             full_decl,
@@ -1274,25 +1323,16 @@ test discrete_tag_niche_layout_and_structural_propagation_boundaries {
             [TermId.ty_unit, TermId.ty_u16].as_slice(),
             .encoding = full_repr,
         );
-    let full_ty = pool.alloc_term(RawTermTag.nominal_nullary, full_decl.raw_u32());
-    let opt_full = pool.alloc_term(RawTermTag.optional, full_ty.raw_u32());
     std.panic.assert_eq(world.layout_of(full_ty).unwrap().niche, NicheKind.none);
     std.panic.assert_eq(world.layout_of(opt_full).unwrap().size, 4u64);
 
     -- 2. Structural propagation through transparent newtype, multi-field struct, nested struct, generic struct.
-    let nt_decl = DeclId.new(54u32).unwrap();
     world.register(nt_decl, .transparent, [slot_ty].as_slice());
-    let nt_ty = pool.alloc_term(RawTermTag.nominal_nullary, nt_decl.raw_u32());
-    let opt_nt = pool.alloc_term(RawTermTag.optional, nt_ty.raw_u32());
     std.panic.assert_eq(world.layout_of(opt_nt).unwrap().size, 2u64);
     std.panic.assert_eq(world.discrete_niche(nt_ty).unwrap().bit_offset, 0u32);
     std.panic.assert_eq(world.discrete_niche(nt_ty).unwrap().sentinel, 0xFFFFu128);
 
-    let pair_decl = DeclId.new(55u32).unwrap();
     world.register(pair_decl, .structure, [TermId.ty_u32, slot_ty].as_slice());
-    let pair_ty = pool.alloc_term(RawTermTag.nominal_nullary, pair_decl.raw_u32());
-    let opt_pair = pool.alloc_term(RawTermTag.optional, pair_ty.raw_u32());
-    let opt_opt_pair = pool.alloc_term(RawTermTag.optional, opt_pair.raw_u32());
     std.panic.assert_eq(world.layout_of(pair_ty).unwrap().size, 8u64);
     std.panic.assert_eq(world.layout_of(pair_ty).unwrap().niche, NicheKind.discrete_sentinel);
     let pair_dn = world.discrete_niche(pair_ty).unwrap();
@@ -1302,69 +1342,40 @@ test discrete_tag_niche_layout_and_structural_propagation_boundaries {
     std.panic.assert_eq(world.layout_of(opt_pair).unwrap().size, 8u64);
     std.panic.assert_eq(world.layout_of(opt_opt_pair).unwrap().size, 12u64);
 
-    let outer_decl = DeclId.new(56u32).unwrap();
     world.register(outer_decl, .structure, [TermId.ty_u8, pair_ty].as_slice());
-    let outer_ty = pool.alloc_term(RawTermTag.nominal_nullary, outer_decl.raw_u32());
-    let opt_outer = pool.alloc_term(RawTermTag.optional, outer_ty.raw_u32());
     std.panic.assert_eq(world.layout_of(opt_outer).unwrap().size, 12u64);
     std.panic.assert_eq(world.discrete_niche(outer_ty).unwrap().bit_offset, 64u32);
 
-    let gen_decl = DeclId.new(57u32).unwrap();
-    let param = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     world.register(gen_decl, .structure, [param].as_slice());
-    let gen_slot = pool.application(RawTermTag.nominal, gen_decl, [slot_ty].as_slice());
-    let gen_u16 = pool.application(RawTermTag.nominal, gen_decl, [TermId.ty_u16].as_slice());
-    let opt_gen_slot = pool.alloc_term(RawTermTag.optional, gen_slot.raw_u32());
-    let opt_gen_u16 = pool.alloc_term(RawTermTag.optional, gen_u16.raw_u32());
     std.panic.assert_eq(world.layout_of(opt_gen_slot).unwrap().size, 2u64);
     std.panic.assert_eq(world.layout_of(opt_gen_u16).unwrap().size, 4u64);
 
     -- Forwarding wrappers (lift_op / type_core) preserve the discrete_niche map entry.
-    let lift_slot = pool.alloc_term(RawTermTag.lift_op, slot_ty.raw_u32());
-    let opt_lift_slot = pool.alloc_term(RawTermTag.optional, lift_slot.raw_u32());
     std.panic.assert_eq(world.layout_of(lift_slot).unwrap().niche, NicheKind.discrete_sentinel);
     std.panic.assert_eq(world.discrete_niche(lift_slot).unwrap().sentinel, 0xFFFFu128);
     std.panic.assert_eq(world.layout_of(opt_lift_slot).unwrap().size, 2u64);
-    let lift_wrap_decl = DeclId.new(63u32).unwrap();
     world.register(lift_wrap_decl, .structure, [TermId.ty_u32, lift_slot].as_slice());
-    let lift_wrap_ty = pool.alloc_term(RawTermTag.nominal_nullary, lift_wrap_decl.raw_u32());
-    let opt_lift_wrap = pool.alloc_term(RawTermTag.optional, lift_wrap_ty.raw_u32());
     std.panic.assert_eq(world.layout_of(opt_lift_wrap).unwrap().size, 8u64);
     std.panic.assert_eq(world.discrete_niche(lift_wrap_ty).unwrap().bit_offset, 32u32);
 
     -- 3. Non-propagation boundaries: Optional, Union, packed_bit, volatile, and custom OptionCase.
-    let opt_wrap_decl = DeclId.new(58u32).unwrap();
     world.register(opt_wrap_decl, .structure, [opt_slot].as_slice());
-    let opt_wrap_ty = pool.alloc_term(RawTermTag.nominal_nullary, opt_wrap_decl.raw_u32());
-    let opt_opt_wrap = pool.alloc_term(RawTermTag.optional, opt_wrap_ty.raw_u32());
     std.panic.assert_eq(world.layout_of(opt_wrap_ty).unwrap().niche, NicheKind.none);
     std.panic.assert_eq(world.layout_of(opt_opt_wrap).unwrap().size, 4u64);
 
-    let union_decl = DeclId.new(59u32).unwrap();
     world.register(union_decl, .shared_storage, [slot_ty, TermId.ty_u16].as_slice());
-    let union_ty = pool.alloc_term(RawTermTag.nominal_nullary, union_decl.raw_u32());
-    let opt_union = pool.alloc_term(RawTermTag.optional, union_ty.raw_u32());
     std.panic.assert_eq(world.layout_of(union_ty).unwrap().niche, NicheKind.none);
     std.panic.assert_eq(world.layout_of(opt_union).unwrap().size, 4u64);
 
-    let bit_decl = DeclId.new(60u32).unwrap();
     world.register(bit_decl, .packed_bit, [slot_ty].as_slice());
-    let bit_ty = pool.alloc_term(RawTermTag.nominal_nullary, bit_decl.raw_u32());
-    let opt_bit = pool.alloc_term(RawTermTag.optional, bit_ty.raw_u32());
     std.panic.assert_eq(world.layout_of(bit_ty).unwrap().niche, NicheKind.none);
     std.panic.assert_eq(world.layout_of(opt_bit).unwrap().size, 4u64);
 
-    let vol_decl = DeclId.new(61u32).unwrap();
     world.register(vol_decl, .structure, [slot_ty].as_slice(), .is_volatile = true);
-    let vol_ty = pool.alloc_term(RawTermTag.nominal_nullary, vol_decl.raw_u32());
-    let opt_vol = pool.alloc_term(RawTermTag.optional, vol_ty.raw_u32());
     std.panic.assert_eq(world.layout_of(vol_ty).unwrap().niche, NicheKind.none);
     std.panic.assert_eq(world.layout_of(opt_vol).unwrap().size, 4u64);
 
-    let custom_outer_decl = DeclId.new(62u32).unwrap();
     world.register(custom_outer_decl, .structure, [nt_ty].as_slice());
-    let custom_outer_ty = pool.alloc_term(RawTermTag.nominal_nullary, custom_outer_decl.raw_u32());
-    let opt_custom_outer = pool.alloc_term(RawTermTag.optional, custom_outer_ty.raw_u32());
     world.register_option_case(nt_ty);
     std.panic.assert_eq(world.layout_of(nt_ty).unwrap().niche, NicheKind.option_case_custom);
     std.panic.assert(world.discrete_niche(nt_ty).is_none());

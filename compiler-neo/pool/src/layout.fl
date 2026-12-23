@@ -3,7 +3,6 @@
     A product consumes ordinary staged arguments, including nominal
     values containing a vector of type arguments. No NF body is opened.
 -}
-use index_vec.{Idx, SecondaryTable}
 use luna_base.{DeclId, ExtraSlice, deliver_domain_alloc}
 use pool.SemanticPool;
 use std.collections.HashMap;
@@ -69,7 +68,9 @@ where
 
     pool: *SemanticPool<.A = A, .allocator = allocator>,
     pointer_bytes: u32,
-    defs: SecondaryTable<DeclId, Definition, .A = A, .allocator = allocator>,
+    -- A query may touch just one late declaration in a large mounted unit.
+    defs: HashMap<DeclId, Definition, .A = A, .allocator = allocator>,
+    missing: ?DeclId = null,
     members: Vec<TermId, .A = A, .allocator = allocator>,
     option_cases: HashMap<TermId, bool, .A = A, .allocator = allocator>,
     widths: HashMap<TermId, u32, .A = A, .allocator = allocator>,
@@ -84,7 +85,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         Self {
             pool: pool,
             pointer_bytes: pointer_bytes,
-            defs: SecondaryTable<DeclId, Definition, .A = A, .allocator = alloc>.new(),
+            defs: HashMap<DeclId, Definition, .A = A, .allocator = alloc>.new(),
             members: Vec<TermId, .A = A, .allocator = alloc>.new(),
             option_cases: HashMap<TermId, bool, .A = A, .allocator = alloc>.new(),
             widths: HashMap<TermId, u32, .A = A, .allocator = alloc>.new(),
@@ -132,6 +133,10 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         self.discrete_niches.clear();
     }
 
+    -- Only a failed nominal lookup can request another definition. Other
+    -- layout errors (including incomplete terms) must never trigger a retry.
+    pub fn missing_definition(*self) -> ?DeclId = self.missing.*;
+
     pub fn cached_count(*self) -> usize = self.cache.len();
 
     pub fn discrete_niche(*self, core: TermId) -> ?DiscreteNiche {
@@ -160,6 +165,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(
+                    self.defs.buffer(),
                     self.members.buffer(),
                     self.cache.buffer(),
                     self.widths.buffer(),
@@ -197,6 +203,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(
+                    self.defs.buffer(),
                     self.members.buffer(),
                     self.cache.buffer(),
                     self.widths.buffer(),
@@ -216,11 +223,16 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             encoding: encoding,
             is_volatile: is_volatile,
         }
-        let _ = self.defs.try_insert(Idx<DeclId>.new(decl.index()).unwrap(), def)!;
+        let previous = self.defs.try_insert(decl, def)!;
         self.members.try_extend_from_slice(fields)!;
-        self.cache.clear();
-        self.widths.clear();
-        self.discrete_niches.clear();
+        self.missing.* = null;
+        -- Completed sublayouts cannot have used an absent definition.
+        -- A replacement, however, can change every enclosing layout.
+        if previous.is_some() {
+            self.cache.clear();
+            self.widths.clear();
+            self.discrete_niches.clear();
+        }
     }
 
     fn primitive(*self, p: u32) -> !LayoutErr TypeLayout {
@@ -388,7 +400,9 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             p.extra_word(id, 0usize).ok_or(LayoutErr.UnsupportedIncompleteType)!
         }
 
-        let def? = self.defs.get(Idx<DeclId>.new(head.as(usize)).unwrap()) else {
+        let decl = DeclId.new(head).ok_or(LayoutErr.UnsupportedIncompleteType)!;
+        let def? = self.defs.get(decl) else {
+            self.missing.* = decl;
             return error LayoutErr.UnsupportedIncompleteType;
         }
 
@@ -581,6 +595,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 and kill(self.cache_view(), .heap, .external)
                 and system(),
     {
+        self.missing.* = null;
         return error LayoutErr.UnsupportedIncompleteType while self.pointer_bytes.* != 4u32
             and self.pointer_bytes.* != 8u32;
         self.compute(core)
@@ -668,35 +683,65 @@ impl:products SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quo
 
 test fixed_vector_layout_uses_only_registered_declarations_and_rejects_open_widths {
     var pool = SemanticPool.new();
-    var world = PoolLayoutWorld.new(pool.ref);
     let head = DeclId.new(12u32).unwrap();
-    world.register(head, .vector, Slice<TermId>.empty());
     let count = pool.alloc_term(RawTermTag.val_int, 16u32);
     let pack = pool.application(.normal_form_type, head, [TermId.ty_i32, count].as_slice());
+    let wide = pool.application(.normal_form_type, head, [TermId.ty_f64, count].as_slice());
+    let n = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let open = pool.application(.normal_form_type, head, [TermId.ty_u8, n].as_slice());
+
+    var world = PoolLayoutWorld.new(pool.ref);
+    world.register(head, .vector, Slice<TermId>.empty());
     let shape = world.layout_of(pack).unwrap();
     std.panic.assert_eq(shape.size, 64u64);
     std.panic.assert_eq(shape.align, 64u32);
-    let wide = pool.application(.normal_form_type, head, [TermId.ty_f64, count].as_slice());
     let w = world.layout_of(wide).unwrap();
     std.panic.assert_eq(w.size, 128u64);
     std.panic.assert_eq(w.align, 64u32);
-    let n = pool.try_bound(0u32, 0u32, 1u32).unwrap();
-    let open = pool.application(.normal_form_type, head, [TermId.ty_u8, n].as_slice());
     std.panic.assert(world.layout_of(open) matches error LayoutErr.UnsupportedIncompleteType);
 }
 
 test continuation_primitive_has_word_layout {
     var pool = SemanticPool.new();
+    let pair_decl = DeclId.new(21u32).unwrap();
+    let pair = pool.alloc_term(RawTermTag.nominal_nullary, pair_decl.raw_u32());
+    let head = DeclId.new(20u32).unwrap();
+    let enum_ty = pool.alloc_term(RawTermTag.nominal_nullary, head.raw_u32());
+
     var world = PoolLayoutWorld.new(pool.ref, .pointer_bytes = 8u32);
     let shape = world.layout_of(TermId.ty_continuation).unwrap();
     std.panic.assert_eq(shape.size, 8u64);
     std.panic.assert_eq(shape.align, 8u32);
-    let pair_decl = DeclId.new(21u32).unwrap();
     world.register(pair_decl, .structure, [TermId.ty_u32, TermId.ty_continuation].as_slice());
-    let pair = pool.alloc_term(RawTermTag.nominal_nullary, pair_decl.raw_u32());
-    let head = DeclId.new(20u32).unwrap();
     world.register(head, .enumeration, [TermId.ty_u32, pair].as_slice());
-    let enum_ty = pool.alloc_term(RawTermTag.nominal_nullary, head.raw_u32());
     let enum_shape = world.layout_of(enum_ty).unwrap();
     std.panic.assert(enum_shape.size >= 16u64 and enum_shape.align == 8u32);
+}
+
+test layout_demands_only_by_value_heads_and_reuses_completed_fields {
+    var pool = SemanticPool.new();
+    let outer = DeclId.new(80000u32).unwrap();
+    let inner = DeclId.new(90000u32).unwrap();
+    let item = pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32());
+    let ptr = pool.alloc_term(RawTermTag.pointer, item.raw_u32());
+    let root = pool.application(.nominal, outer, [item].as_slice());
+    let param = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+
+    var world = PoolLayoutWorld.new(pool.ref);
+    std.panic.assert(world.layout_of(root) matches error LayoutErr.UnsupportedIncompleteType);
+    std.panic.assert_eq(world.missing_definition().unwrap(), outer);
+    world.register(outer, .structure, [ptr, param].as_slice());
+    std.panic.assert_eq(world.layout_of(ptr).unwrap().size, 8u64);
+    std.panic.assert(world.missing_definition().is_none());
+    std.panic.assert(world.layout_of(root) matches error LayoutErr.UnsupportedIncompleteType);
+    std.panic.assert_eq(world.missing_definition().unwrap(), inner);
+    let completed = world.cached_count();
+    std.panic.assert(completed > 0usize);
+    world.register(inner, .structure, [TermId.ty_u32].as_slice());
+    std.panic.assert_eq(world.cached_count(), completed);
+    std.panic.assert_eq(world.layout_of(root).unwrap().size, 16u64);
+
+    world.register(inner, .structure, [root].as_slice());
+    std.panic.assert(world.layout_of(root) matches error LayoutErr.RecursiveByValueCycle);
+    std.panic.assert(world.missing_definition().is_none());
 }
