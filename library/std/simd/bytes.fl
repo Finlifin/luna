@@ -172,49 +172,58 @@ pub fn all_ascii(bytes: Slice<u8>) -> bool {
     true
 }
 
+-- Shift the lead-byte lanes to the positions they constrain. Bits past
+-- the vector end are rechecked with the next chunk or the scalar tail.
+^inline_always
+pure fn following(mask: Mask<N>, distance: u32) -> Mask<N> {
+    Mask<N>.from_bitmask(builtin.math.wrapping_shl(mask.to_bitmask(), distance))
+}
+
 pub fn validate_utf8(bytes: Slice<u8>) -> bool {
     let base = bytes.as_addr();
     let len = bytes.len();
     var i: usize = 0usize;
-    while i < len {
-        -- Fast-path: skip full native-width ASCII vectors in a single check.
-        while i + N <= len {
-            let chunk = unsafe { Simd<u8, N>.load_unaligned_addr(base +% i) }
-            break while chunk.msb_mask().any();
+    while len - i >= N {
+        let chunk = unsafe { Simd<u8, N>.load_unaligned_addr(base +% i) }
+        let high = chunk.msb_mask();
+        if high.none() {
             i += N;
-        }
-        break while i >= len;
-        let b0 = unsafe { builtin.mem.raw_read(u8, base +% i) }
-        if b0 < 0x80u8 {
-            i += 1usize;
-            continue;
-        }
-        if b0 >= 0xC2u8 and b0 <= 0xDFu8 {
-            return false while i + 2usize > len;
-            let b1 = unsafe { builtin.mem.raw_read(u8, base +% i +% 1usize) }
-            return false while (b1'bitvec and 0xC0u8'bitvec).as(u8) != 0x80u8;
-            i += 2usize;
-        } else if b0 >= 0xE0u8 and b0 <= 0xEFu8 {
-            return false while i + 3usize > len;
-            let b1 = unsafe { builtin.mem.raw_read(u8, base +% i +% 1usize) }
-            let b2 = unsafe { builtin.mem.raw_read(u8, base +% i +% 2usize) }
-            return false while (b1'bitvec and 0xC0u8'bitvec).as(u8) != 0x80u8 or (b2'bitvec and 0xC0u8'bitvec).as(u8) != 0x80u8;
-            return false while b0 == 0xE0u8 and b1 < 0xA0u8;
-            return false while b0 == 0xEDu8 and b1 >= 0xA0u8;
-            i += 3usize;
-        } else if b0 >= 0xF0u8 and b0 <= 0xF4u8 {
-            return false while i + 4usize > len;
-            let b1 = unsafe { builtin.mem.raw_read(u8, base +% i +% 1usize) }
-            let b2 = unsafe { builtin.mem.raw_read(u8, base +% i +% 2usize) }
-            let b3 = unsafe { builtin.mem.raw_read(u8, base +% i +% 3usize) }
-            return false while (b1'bitvec and 0xC0u8'bitvec).as(u8) != 0x80u8
-                or (b2'bitvec and 0xC0u8'bitvec).as(u8) != 0x80u8
-                or (b3'bitvec and 0xC0u8'bitvec).as(u8) != 0x80u8;
-            return false while b0 == 0xF0u8 and b1 < 0x90u8;
-            return false while b0 == 0xF4u8 and b1 > 0x8Fu8;
-            i += 4usize;
         } else {
-            return false;
+            -- Every lead requires one continuation, E0..F4 two and F0..F4
+            -- three. Exact equality also rejects unexpected continuations
+            -- and a new lead inside an unfinished sequence.
+            let lead = chunk.ge(Simd<u8, N>.splat(0xC0u8));
+            let three = chunk.ge(Simd<u8, N>.splat(0xE0u8));
+            let four = chunk.ge(Simd<u8, N>.splat(0xF0u8));
+            let need = following(lead, 1u32).bit_or(following(three, 2u32)).bit_or(following(four, 3u32));
+            let cont = high.bit_xor(lead);
+            return false while need.to_bitmask() != cont.to_bitmask();
+            let invalid = lead.bit_and(chunk.lt(Simd<u8, N>.splat(0xC2u8))).bit_or(chunk.gt(Simd<u8, N>.splat(0xF4u8)));
+            return false while invalid.any();
+
+            -- Exclude overlong encodings, surrogates and values above U+10FFFF.
+            let low_a0 = chunk.lt(Simd<u8, N>.splat(0xA0u8));
+            let low_90 = chunk.lt(Simd<u8, N>.splat(0x90u8));
+            let e0 = following(chunk.eq(Simd<u8, N>.splat(0xE0u8)), 1u32);
+            let ed = following(chunk.eq(Simd<u8, N>.splat(0xEDu8)), 1u32);
+            let f0 = following(chunk.eq(Simd<u8, N>.splat(0xF0u8)), 1u32);
+            let f4 = following(chunk.eq(Simd<u8, N>.splat(0xF4u8)), 1u32);
+            let bad3 = low_a0.bit_and(e0).bit_or(low_a0.andnot(ed));
+            let bad4 = low_90.bit_and(f0).bit_or(low_90.andnot(f4));
+            return false while bad3.bit_or(bad4).any();
+
+            -- Restart at the lead of the only possible split code point.
+            i += when {
+                four.is_set(N - 3usize) => N - 3usize,
+                three.is_set(N - 2usize) => N - 2usize,
+                lead.is_set(N - 1usize) => N - 1usize,
+                else => N,
+            }
+        }
+    }
+    if i < len {
+        builtin.text.validate_utf8(bytes.slice(i, len).unwrap())! {
+            _ => return false,
         }
     }
     true

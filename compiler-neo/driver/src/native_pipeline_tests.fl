@@ -2074,6 +2074,43 @@ test native_opt_packed_width {
     assert_native_tpde_and_max_opt_exit("opt-packed_width", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_utf8_masks {
+    let source =
+        "use std.prelude.*;\n"
+        "use std.simd.bytes.validate_utf8;\n"
+        "fn agrees(bytes: Slice<u8>) -> bool {\n"
+        "    let expected = builtin.text.validate_utf8(bytes) match {\n"
+        "        _! => true,\n"
+        "        error _ => false,\n"
+        "    }\n"
+        "    validate_utf8(bytes) == expected\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var data = Vec<u8>.with_capacity(136usize);\n"
+        "    for _ in 0usize..136usize { data.ref.push(65u8); }\n"
+        "    for pos in 0usize..68usize {\n"
+        "        for lead in 0usize..256usize {\n"
+        "            let _ = data.ref.set(pos, lead.as(u8));\n"
+        "            let _ = data.ref.set(pos + 2usize, if lead >= 224usize { 128u8 } else { 65u8 });\n"
+        "            let _ = data.ref.set(pos + 3usize, if lead >= 240usize { 191u8 } else { 65u8 });\n"
+        "            let seconds = [65u8, 128u8, 143u8, 144u8, 159u8, 160u8, 191u8, 192u8];\n"
+        "            for k in 0usize..8usize {\n"
+        "                let _ = data.ref.set(pos + 1usize, seconds[k].*);\n"
+        "                return 1i32 while not agrees(data.as_slice());\n"
+        "            }\n"
+        "        }\n"
+        "        let _ = data.ref.set(pos, 240u8);\n"
+        "        let _ = data.ref.set(pos + 1usize, 144u8);\n"
+        "        for width in 1usize..5usize {\n"
+        "            return 2i32 while not agrees(data.as_slice().slice(0usize, pos + width).unwrap());\n"
+        "        }\n"
+        "        let _ = data.ref.set(pos, 65u8);\n"
+        "    }\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-utf8_masks", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
