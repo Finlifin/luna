@@ -858,7 +858,7 @@ where
         rhs: Gpr64,
         cc: FlowCmpKind,
         width_bits: u32,
-    ) -> !AllocErr void
+    ) -> ![AllocErr, X86EncodeErr] void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -873,81 +873,60 @@ where
         self.try_load_f_xmm(x14, lhs, is_f32)!;
         self.try_load_f_xmm(x15, rhs, is_f32)!;
 
-        cc match {
-            .slt or .ult => {
-                -- Ordered `<`: `ucomis*(rhs, lhs)` + `seta` (CF==0 && ZF==0; NaN sets CF=1,ZF=1 -> 0).
-                if is_f32 {
-                    self.try_ucomiss(x15, x14)!;
-                } else {
-                    self.try_ucomisd(x15, x14)!;
-                }
-                self.try_setcc_r8(CondCode.a, dst)!;
-                self.try_movzx_r64_r8(dst, dst)!;
-            },
-            .sle or .ule => {
-                -- Ordered `<=`: `ucomis*(rhs, lhs)` + `setae` (CF==0; NaN sets CF=1 -> 0).
-                if is_f32 {
-                    self.try_ucomiss(x15, x14)!;
-                } else {
-                    self.try_ucomisd(x15, x14)!;
-                }
-                self.try_setcc_r8(CondCode.ae, dst)!;
-                self.try_movzx_r64_r8(dst, dst)!;
-            },
-            .sgt or .ugt => {
-                if is_f32 {
-                    self.try_ucomiss(x14, x15)!;
-                } else {
-                    self.try_ucomisd(x14, x15)!;
-                }
-                self.try_setcc_r8(CondCode.a, dst)!;
-                self.try_movzx_r64_r8(dst, dst)!;
-            },
-            .sge or .uge => {
-                if is_f32 {
-                    self.try_ucomiss(x14, x15)!;
-                } else {
-                    self.try_ucomisd(x14, x15)!;
-                }
-                self.try_setcc_r8(CondCode.ae, dst)!;
-                self.try_movzx_r64_r8(dst, dst)!;
-            },
-            .eq => {
-                -- Ordered `==`: `ZF == 1 && PF == 0` (false on NaN).
-                if is_f32 {
-                    self.try_ucomiss(x14, x15)!;
-                } else {
-                    self.try_ucomisd(x14, x15)!;
-                }
-                self.try_setcc_r8(CondCode.e, dst)!;
-                self.try_setcc_r8(CondCode.np, Gpr64.r11)!;
-                self.try_movzx_r64_r8(dst, dst)!;
-                self.try_movzx_r64_r8(Gpr64.r11, Gpr64.r11)!;
-                self.try_and_rr64(dst, Gpr64.r11)!;
-            },
-            .ne => {
-                -- Unordered `!=`: `ZF == 0 || PF == 1` (true on NaN).
-                if is_f32 {
-                    self.try_ucomiss(x14, x15)!;
-                } else {
-                    self.try_ucomisd(x14, x15)!;
-                }
-                self.try_setcc_r8(CondCode.ne, dst)!;
-                self.try_setcc_r8(CondCode.p, Gpr64.r11)!;
-                self.try_movzx_r64_r8(dst, dst)!;
-                self.try_movzx_r64_r8(Gpr64.r11, Gpr64.r11)!;
-                self.try_or_rr64(dst, Gpr64.r11)!;
-            },
-            _ => {
-                if is_f32 {
-                    self.try_ucomiss(x14, x15)!;
-                } else {
-                    self.try_ucomisd(x14, x15)!;
-                }
-                self.try_setcc_r8(CondCode.from_u8(cc.code_u8()).unwrap_or(CondCode.e), dst)!;
-                self.try_movzx_r64_r8(dst, dst)!;
-            },
+        self.try_emit_float_cmp_xmm(dst, x14, x15, cc, is_f32)!;
+    }
+
+    pub fn try_emit_float_cmp_xmm(
+        *self,
+        dst: Gpr64,
+        lhs: XmmReg,
+        rhs: XmmReg,
+        cc: FlowCmpKind,
+        is_f32: bool,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        -- Compare in the direction that makes unordered fail A and AE.
+        let swap = cc matches .slt or .ult or .sle or .ule;
+        let a = if swap { rhs } else { lhs }
+        let b = if swap { lhs } else { rhs }
+        if is_f32 { self.try_ucomiss(a, b)!; } else { self.try_ucomisd(a, b)!; }
+        let cond = cc match {
+            .slt or .ult or .sgt or .ugt => CondCode.a,
+            .sle or .ule or .sge or .uge => CondCode.ae,
+            .eq => CondCode.e,
+            .ne => CondCode.ne,
+            _ => CondCode.from_u8(cc.code_u8()).unwrap_or(CondCode.e),
         }
+        self.try_setcc_r8(cond, dst)!;
+        if cc == .eq or cc == .ne {
+            let parity = if cc == .eq { CondCode.np } else { CondCode.p }
+            if dst == Gpr64.r11 {
+                -- The spill rewriter can choose our scratch as the result.
+                -- SETcc preserves PF. Replace the result only on unordered.
+                let ordered = self.try_alloc_label()!;
+                self.try_jcc_label(CondCode.np, ordered)!;
+                self.try_setcc_r8(parity, dst)!;
+                self.bind_label(ordered)!;
+            } else {
+                self.try_setcc_r8(parity, Gpr64.r11)!;
+                self.try_movzx_r64_r8(dst, dst)!;
+                self.try_movzx_r64_r8(Gpr64.r11, Gpr64.r11)!;
+                if cc == .eq {
+                    self.try_and_rr64(dst, Gpr64.r11)!;
+                } else {
+                    self.try_or_rr64(dst, Gpr64.r11)!;
+                }
+                return;
+            }
+        }
+        self.try_movzx_r64_r8(dst, dst)!;
     }
 
     pub fn try_emit_float_conv_gp(

@@ -771,13 +771,35 @@ where
             map_enc(code.try_emit_float_unary_gp(dst, src, un_op, width_bits))!;
             true
         },
+        .ucomiss_rr or .ucomisd_rr => {
+            let single = op == .ucomiss_rr;
+            let vector = ops[0usize].*.reg_class == RegClass.vec256;
+            let a = if vector { resolve_operand_ymm(func, ops[0usize].*)!.as_xmm() } else {
+                let scratch = XmmReg.from_u8(14u8).unwrap();
+                code.try_load_f_xmm(scratch, resolve_operand_gpr(func, ops[0usize].*)!, single)!;
+                scratch
+            }
+            let b = if vector { resolve_operand_ymm(func, ops[1usize].*)!.as_xmm() } else {
+                let scratch = XmmReg.from_u8(15u8).unwrap();
+                code.try_load_f_xmm(scratch, resolve_operand_gpr(func, ops[1usize].*)!, single)!;
+                scratch
+            }
+            if single { code.try_ucomiss(a, b)!; } else { code.try_ucomisd(a, b)!; }
+            true
+        },
         .float_cmp => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
-            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
-            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
             let cc = FlowCmpKind.from_code(ops[3usize].*.payload).unwrap_or(FlowCmpKind.eq);
             let width_bits = if ops.len() > 4usize { ops[4usize].*.payload } else { 64u32 }
-            code.try_emit_float_cmp_gp(dst, lhs, rhs, cc, width_bits)!;
+            if ops[1usize].*.reg_class == RegClass.vec256 {
+                let a = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
+                let b = resolve_operand_ymm(func, ops[2usize].*)!.as_xmm();
+                map_enc(code.try_emit_float_cmp_xmm(dst, a, b, cc, width_bits == 32u32))!;
+                return true;
+            }
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
+            map_enc(code.try_emit_float_cmp_gp(dst, lhs, rhs, cc, width_bits))!;
             true
         },
         .float_conv => {

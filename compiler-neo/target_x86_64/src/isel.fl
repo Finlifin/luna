@@ -256,6 +256,8 @@ pub enum X86MachOp {
     float_conv = 226,
     bextr_rrr64 = 227,
     bit_bextr_fallback = 228,
+    ucomiss_rr = 229,
+    ucomisd_rr = 230,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -493,6 +495,8 @@ impl X86MachOp {
             .float_binary => "x86.float_binary",
             .float_unary => "x86.float_unary",
             .float_cmp => "x86.float_cmp",
+            .ucomiss_rr => "x86.ucomiss_rr",
+            .ucomisd_rr => "x86.ucomisd_rr",
             .float_conv => "x86.float_conv",
             .bextr_rrr64 => "x86.bextr_rrr64",
             .bit_bextr_fallback => "x86.bit_bextr_fallback",
@@ -612,7 +616,7 @@ where
         node_cmp_imm: Vec<?i32, .A = A, .allocator = alloc>.new(),
         node_cmp_cc: Vec<u8, .A = A, .allocator = alloc>.new(),
         node_cmp_active: Vec<bool, .A = A, .allocator = alloc>.new(),
-        node_cmp_is_w32: Vec<bool, .A = A, .allocator = alloc>.new(),
+        node_cmp_rr_op: Vec<X86MachOp, .A = A, .allocator = alloc>.new(),
         block_sext32_vals: Vec<u32, .A = A, .allocator = alloc>.new(),
         block_sext32_vregs: Vec<VReg, .A = A, .allocator = alloc>.new(),
         block_zext32_vals: Vec<u32, .A = A, .allocator = alloc>.new(),

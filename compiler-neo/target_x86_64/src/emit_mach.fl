@@ -1027,7 +1027,7 @@ where
                 ipra_mach.gpr_clobber_mask =
                     (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r11.bit_mask()).as(u16);
             },
-            .float_binary or .float_unary or .float_cmp or .float_conv => {
+            .float_binary or .float_unary or .float_cmp or .float_conv or .ucomiss_rr or .ucomisd_rr => {
                 ipra_mach.gpr_clobber_mask =
                     (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r11.bit_mask()).as(u16);
                 ipra_mach.vec_clobber_mask = builtin.math.bit_or(ipra_mach.vec_clobber_mask, 0xC000u32);

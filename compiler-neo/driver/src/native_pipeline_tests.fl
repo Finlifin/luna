@@ -1108,6 +1108,43 @@ test native_opt_sret {
     assert_native_tpde_and_max_opt_exit("opt-sret", source, 42i32);
 }
 
+test native_opt_ordered_float_branches {
+    let source =
+        "fn classify(a: f32, b: f32) -> i32 {\n"
+        "    var bits = 0i32;\n"
+        "    if a < b { bits += 1i32; }\n"
+        "    if a > b { bits += 2i32; }\n"
+        "    if a <= b { bits += 4i32; }\n"
+        "    if a >= b { bits += 8i32; }\n"
+        "    if a == b { bits += 16i32; }\n"
+        "    if a != b { bits += 32i32; }\n"
+        "    bits\n"
+        "}\n"
+        "fn check(a: f64, b: f64) -> i32 {\n"
+        "    return 1i32 while not (a < b);\n"
+        "    return 2i32 while not (b > a);\n"
+        "    return 3i32 while not (a <= b);\n"
+        "    return 4i32 while not (b >= a);\n"
+        "    0i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let q: u32 = 0x7FC00001u32;\n"
+        "    let nan = q'bitvec.as(f32);\n"
+        "    let r: u64 = 0x7FF8000000000001u64;\n"
+        "    let n = r'bitvec.as(f64);\n"
+        "    return 1i32 while classify(1.0f32, 2.0f32) != 37i32;\n"
+        "    return 2i32 while classify(2.0f32, 1.0f32) != 42i32;\n"
+        "    return 3i32 while classify(0.0f32, -0.0f32) != 28i32;\n"
+        "    return 4i32 while classify(nan, 1.0f32) != 32i32;\n"
+        "    return 5i32 while classify(1.0f32, nan) != 32i32;\n"
+        "    return 6i32 while check(-1.0f64, 2.0f64) != 0i32;\n"
+        "    return 7i32 while check(n, 1.0f64) != 1i32;\n"
+        "    return 8i32 while check(1.0f64, n) != 1i32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-ordered-float", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_fp_chain {
     let source =
         "fn chain(a: f64, b: f64, c: f64) -> f64 {\n"

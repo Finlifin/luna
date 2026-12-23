@@ -282,7 +282,7 @@ where
     node_cmp_imm: Vec<?i32, .A = A, .allocator = alloc>,
     node_cmp_cc: Vec<u8, .A = A, .allocator = alloc>,
     node_cmp_active: Vec<bool, .A = A, .allocator = alloc>,
-    node_cmp_is_w32: Vec<bool, .A = A, .allocator = alloc>,
+    node_cmp_rr_op: Vec<X86MachOp, .A = A, .allocator = alloc>,
 
     -- Per-block `movsxd_rr` / `mov_rr32` CSE cache (strictly cleared on every block/region transition).
     block_sext32_vals: Vec<u32, .A = A, .allocator = alloc>,
@@ -371,7 +371,7 @@ where
             self.node_cmp_imm.try_reserve(need)!;
             self.node_cmp_cc.try_reserve(need)!;
             self.node_cmp_active.try_reserve(need)!;
-            self.node_cmp_is_w32.try_reserve(need)!;
+            self.node_cmp_rr_op.try_reserve(need)!;
             for _ in 0usize..need {
                 self.node_to_vreg.try_push(null)!;
                 self.node_const_imm.try_push(null)!;
@@ -390,7 +390,7 @@ where
                 self.node_cmp_imm.try_push(null)!;
                 self.node_cmp_cc.try_push(FlowCmpKind.eq.code_u8())!;
                 self.node_cmp_active.try_push(false)!;
-                self.node_cmp_is_w32.try_push(false)!;
+                self.node_cmp_rr_op.try_push(X86MachOp.cmp_rr64)!;
             }
         }
         if idx >= self.node_is_sext32.len() {

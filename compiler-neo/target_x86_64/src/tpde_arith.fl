@@ -1606,7 +1606,7 @@ where
             }
             let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
             let c_res =
-                self.code.try_emit_float_cmp_gp(dst_reg, l_guard.reg, r_guard.reg, cmp_kind, float_bits);
+                map_tpde_enc(self.code.try_emit_float_cmp_gp(dst_reg, l_guard.reg, r_guard.reg, cmp_kind, float_bits));
             self.regs.unlock_reg(d_guard);
             self.release_use(r_guard);
             self.release_use(l_guard);

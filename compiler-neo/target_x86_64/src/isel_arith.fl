@@ -1728,7 +1728,7 @@ where
         self.node_cmp_imm.set(out_slot, self.node_cmp_imm.get(slot).unwrap());
         self.node_cmp_cc.set(out_slot, if invert { cc.invert().raw_u8() } else { cc.raw_u8() });
         self.node_cmp_active.set(out_slot, true);
-        self.node_cmp_is_w32.set(out_slot, self.node_cmp_is_w32.get(slot).unwrap());
+        self.node_cmp_rr_op.set(out_slot, self.node_cmp_rr_op.get(slot).unwrap());
         true
     }
 
@@ -2947,8 +2947,31 @@ where
             graph.packet_aux(pkt, 0usize).and_then(|c| FlowCmpKind.from_code(c)).unwrap_or(FlowCmpKind.eq);
         let float_bits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
         if float_bits == 32u32 or float_bits == 64u32 {
-            let l_r = self.try_get_val_vreg(raw_lhs_v, RegClass.gpr64)!;
-            let r_r = self.try_get_val_vreg(raw_rhs_v, RegClass.gpr64)!;
+            let left = self.try_get_val_vreg(raw_lhs_v, RegClass.gpr64)!;
+            let right = self.try_get_val_vreg(raw_rhs_v, RegClass.gpr64)!;
+            let vector = self.func.vreg_class(left) == RegClass.vec256
+                or self.func.vreg_class(right) == RegClass.vec256;
+            let cls = if vector { RegClass.vec256 } else { RegClass.gpr64 }
+            let l_r = if vector { self.try_scalar_xmm(insts, left)! } else { left }
+            let r_r = if vector { self.try_scalar_xmm(insts, right)! } else { right }
+            -- UCOMIS sets CF and ZF on unordered inputs. Use A or
+            -- AE with operands exchanged for less-than comparisons so
+            -- NaN makes every ordered relation false. Equality still
+            -- needs the parity flag and stays on the value path.
+            if self.is_branch_only_cmp(out_slot) and self.node_use_count.get(out_slot) == 1u32
+                and (cmp_kind matches .slt or .ult or .sle or .ule or .sgt or .ugt or .sge or .uge)
+            {
+                let swap = cmp_kind matches .slt or .ult or .sle or .ule;
+                let strict = cmp_kind matches .slt or .ult or .sgt or .ugt;
+                let cc = if strict { CondCode.a } else { CondCode.ae }
+                self.try_ensure_node(out_slot)!;
+                self.node_cmp_lhs.set(out_slot, if swap { r_r } else { l_r });
+                self.node_cmp_rhs.set(out_slot, if swap { l_r } else { r_r });
+                self.node_cmp_cc.set(out_slot, cc.raw_u8());
+                self.node_cmp_rr_op.set(out_slot, if float_bits == 32u32 { .ucomiss_rr } else { .ucomisd_rr });
+                self.node_cmp_active.set(out_slot, true);
+                return;
+            }
             let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
             var flags = MachInstFlags.empty();
             flags.defs_flags = true;
@@ -2958,8 +2981,8 @@ where
                     X86MachOp.float_cmp.code(),
                     [
                         MachOperand.def_reg(dst, RegClass.gpr64),
-                        MachOperand.use_reg(l_r, RegClass.gpr64),
-                        MachOperand.use_reg(r_r, RegClass.gpr64),
+                        MachOperand.use_reg(l_r, cls),
+                        MachOperand.use_reg(r_r, cls),
                         MachOperand.imm_i32(cmp_kind.code().as(i32)),
                         MachOperand.imm_i32(float_bits.as(i32)),
                     ]
@@ -3020,7 +3043,7 @@ where
         self.node_cmp_lhs.set(out_slot, l_r);
         self.node_cmp_cc.set(out_slot, cc_raw.as(u8));
         self.node_cmp_active.set(out_slot, true);
-        self.node_cmp_is_w32.set(out_slot, is_w32);
+        self.node_cmp_rr_op.set(out_slot, if is_w32 { .cmp_rr32 } else { .cmp_rr64 });
         let branch_only = self.is_branch_only_cmp(out_slot);
 
         let rhs_imm_opt: ?i32 = if is_sub32 {

@@ -567,8 +567,10 @@ where
             continue while hot.flags.is_dead;
             let pkt? = graph.decode_packet(nid) else { continue; }
 
-            let scalar_fp = hot.op == .float_binary and self.features.avx2.*
-                and xmm_binary(graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX));
+            let scalar_fp = self.features.avx2.* and (
+                (hot.op == .float_binary and xmm_binary(graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX)))
+                or (hot.op == .scalar_cmp and (graph.packet_aux(pkt, 1usize) == 32u32 or graph.packet_aux(pkt, 1usize) == 64u32))
+            );
             let is_gamma_br = hot.op == .gamma_branch
                 or (hot.op == .gamma_switch and self.boolean_case(graph, pkt).is_some());
             let bin_op = if hot.op == .int_binary {

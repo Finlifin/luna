@@ -534,6 +534,34 @@ test sse2_avx2_vex2_vex3_and_avx512_evex_byte_exact {
     std.panic.assert(bad_zero_mask matches error X86EncodeErr.InvalidEvexMask);
 }
 
+test float_equality_spilled_to_scratch_keeps_ordered_result {
+    let kinds = [FlowCmpKind.eq, FlowCmpKind.ne];
+    for i in 0usize..kinds.len() {
+        var code = CodeBuffer.new();
+        let a = XmmReg.from_u8(2u8).unwrap();
+        let b = XmmReg.from_u8(3u8).unwrap();
+        code.try_emit_float_cmp_xmm(Gpr64.r11, a, b, kinds[i].*, i == 0usize)! {
+            _ => std.panic.panic("float compare failed"),
+        }
+        code.resolve_fixups()! {
+            _ => std.panic.panic("unresolved parity branch"),
+        }
+        -- Ordered inputs skip the parity write to r11b and land on MOVZX.
+        let expected = [
+            0x41u8, 0x0Fu8, if i == 0usize { 0x94u8 } else { 0x95u8 }, 0xC3u8,
+            0x0Fu8, 0x8Bu8, 4u8, 0u8, 0u8, 0u8,
+            0x41u8, 0x0Fu8, if i == 0usize { 0x9Bu8 } else { 0x9Au8 }, 0xC3u8,
+            0x45u8, 0x0Fu8, 0xB6u8, 0xDBu8,
+        ];
+        let bytes = code.as_bytes();
+        let off = if i == 0usize { 3usize } else { 4usize }
+        std.panic.assert_eq(bytes.len(), off + expected.len());
+        for j in 0usize..expected.len() {
+            std.panic.assert_eq(bytes[off + j].*, expected[j].*);
+        }
+    }
+}
+
 test unsigned_float_conversion_preserves_the_low_bit_in_spill_registers {
     let kinds = [FlowScalarConvKind.u64_to_f32, FlowScalarConvKind.u64_to_f64];
     for i in 0usize..kinds.len() {
