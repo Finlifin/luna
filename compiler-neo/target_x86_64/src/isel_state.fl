@@ -897,6 +897,64 @@ where
         dst
     }
 
+    -- A private object initialized and projected in one run needs no
+    -- memory traffic. Account for every use before binding any output.
+    -- Store operands must already be scalar registers, and every read
+    -- must follow the definition of its entire word.
+    fn try_promote_local_words(
+        *self, graph: *FlowGraph<.A = FA, .allocator = fa>, row: FlowRegionRow,
+        ni: usize, first: FlowNodeId,
+    ) -> !AllocErr usize
+    where FA: Type, requires FA :- Allocator, quote fa: lift *FA,
+    {
+        let init? = graph.decode_packet(first) else { return 0usize; }
+        let slot? = graph.packet_val_in(init, 0usize) else { return 0usize; }
+        return 0usize while not slot.is_node_out() or graph.packet_aux(init, 1usize) != 8u32;
+        let def = FlowNodeId.from_index(slot.slot_index()).unwrap();
+        let obj? = graph.hot_row(def) else { return 0usize; }
+        return 0usize while obj.op != .stack_slot or obj.flags.is_dead or obj.flags.is_packet
+            or obj.data > 64u64;
+        let count = self.node_use_count.get(def.index()).unwrap_or(0u32).as(usize);
+        return 0usize while count < 2usize or count > 16usize or ni + count > row.nodes.len_usize();
+        let start = row.nodes.start_usize() + ni;
+        var words: Array<?VReg, 8> = [null, null, null, null, null, null, null, null];
+        var stores = 0usize;
+        for k in 0usize..count {
+            let id = FlowNodeId.new(graph.extra_word(start + k).unwrap()).unwrap();
+            let hot? = graph.hot_row(id) else { return 0usize; }
+            return 0usize while hot.flags.is_dead or hot.flags.is_volatile
+                or not (hot.op matches .mem_store or .mem_load or .field_get);
+            let pkt? = graph.decode_packet(id) else { return 0usize; }
+            return 0usize while graph.packet_val_in(pkt, 0usize) != slot;
+            let base = if hot.op == .field_get { 1usize } else { 0usize }
+            let off? = graph.packet_aux(pkt, base) else { return 0usize; }
+            return 0usize while off % 8u32 != 0u32 or off.as(u64) + 8u64 > obj.data
+                or graph.packet_aux(pkt, base + 1usize) != 8u32
+                or (hot.op == .field_get and graph.packet_aux(pkt, 3usize) != 1u32);
+            let word = (off / 8u32).as(usize);
+            if hot.op == .mem_store {
+                return 0usize while stores != k or pkt.val_in.len_usize() != 2usize;
+                let v? = graph.packet_val_in(pkt, 1usize) else { return 0usize; }
+                let reg? = self.lookup_existing_val_vreg(v) else { return 0usize; }
+                return 0usize while v == slot or self.func.vreg_class(reg) != RegClass.gpr64;
+                words[word].* = reg;
+                stores += 1usize;
+            } else {
+                return 0usize while words[word].*.is_none() or pkt.val_in.len_usize() != 1usize
+                    or self.scalar_load_class(id.index(), hot, 8u32) != .gpr64;
+            }
+        }
+        for k in stores..count {
+            let id = FlowNodeId.new(graph.extra_word(start + k).unwrap()).unwrap();
+            let pkt = graph.decode_packet(id).unwrap();
+            let base = if graph.hot_row(id).unwrap().op == .field_get { 1usize } else { 0usize }
+            let off = graph.packet_aux(pkt, base).unwrap();
+            self.try_ensure_node(id.index())!;
+            self.node_to_vreg.set(id.index(), words[(off / 8u32).as(usize)].*);
+        }
+        count
+    }
+
     -- A nonvolatile full-word load immediately following a store to
     -- the same address already has its exact bits in an SSA register.
     -- Preserve the store, and leave subword extension and any intervening
@@ -1778,7 +1836,9 @@ where
                 result = null;
             }
         }
+        var promoted_end = 0usize;
         for ni in 0usize..row.nodes.len_usize() {
+            continue while ni < promoted_end;
             let raw_nid? = graph.extra_word(row.nodes.start_usize() + ni) else { continue; }
             let nid? = FlowNodeId.new(raw_nid) else { continue; }
             let hot? = graph.hot_row(nid) else { continue; }
@@ -1859,6 +1919,13 @@ where
                             let hi = self.try_get_val_vreg(words[1usize].*, RegClass.gpr64)!;
                             pair = (lo, hi);
                             break;
+                        }
+                    }
+                    if hot.op == .mem_store {
+                        let count = self.try_promote_local_words(graph, row, ni, nid)!;
+                        if count != 0usize {
+                            promoted_end = ni + count;
+                            continue;
                         }
                     }
                     let forwarded = self.try_forward_pair(graph, bb.ref, row, ni)!;

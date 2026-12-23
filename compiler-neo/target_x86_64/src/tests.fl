@@ -10394,6 +10394,73 @@ test wave10_switch_dense_jt_sparse_phf_and_branchless_lut_e2e {
     std.panic.assert(out_dlut.code_bytes >= 64usize);
 }
 
+test private_word_projection_requires_complete_nonvolatile_initialization {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    let st = [StateChainId.root_io];
+    -- Three-word value, volatile load, partial store, overlapping
+    -- projection and escaping address.
+    for mode in 0usize..5usize {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let x = g.alloc_region_arg_val().unwrap();
+        let y = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([x.raw_u32(), y.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let slot = g.append_node(FlowNodeHotRow {
+            op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: 24u64,
+        }, cold, RuntimeEnvId.empty);
+        let ptr = FlowValId.out_at(slot.raw_u32()).unwrap();
+        var nodes = Vec<u32>.new();
+        nodes.push(slot.raw_u32());
+        for i in 0u32..3u32 {
+            let width = if mode == 2usize and i == 1u32 { 4u32 } else { 8u32 }
+            let value = if i == 1u32 { y } else { x }
+            let store = g.append_node(FlowNodeHotRow {
+                op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+                data: g.encode_packet([ptr, value].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                    st.as_slice(), [i * 8u32, width].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(store.raw_u32());
+        }
+        var flags = FlowNodeFlags.STATEFUL_PACKET;
+        flags.is_volatile = mode == 1usize;
+        let off = if mode == 3usize { 4u32 } else { 8u32 }
+        let load = g.append_node(FlowNodeHotRow {
+            op: .field_get, flags: flags, region: root, result_ty: ty,
+            data: g.encode_packet([ptr].as_slice(), st.as_slice(), [ty].as_slice(), st.as_slice(),
+                [1u32, off, 8u32, 1u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(load.raw_u32());
+        let result = if mode == 4usize { ptr } else { FlowValId.out_at(load.raw_u32()).unwrap() }
+        row.nodes = g.push_extra_words(nodes.as_slice());
+        row.results = g.push_extra_words([result.raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        var mf = lower_flow_to_mach_x86(g.ref, IselConfig { certified_max_frame: 128u32 })! {
+            _ => std.panic.panic("field projection ISel failed"),
+        }
+        var stores = 0usize;
+        for i in 0usize..mf.inst_count() {
+            let inst = mf.inst_row(MachInstId.from_index(i).unwrap()).unwrap();
+            if inst.opcode == X86MachOp.mov_mr64.code() or inst.opcode == X86MachOp.mov_mr32.code() {
+                stores += 1usize;
+            }
+        }
+        std.panic.assert_eq(stores, if mode == 0usize { 0usize } else { 3usize });
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(mf.ref, target)! { _ => std.panic.panic("projection RA failed"), }
+        verify_allocation(mf.ref, target)! { _ => std.panic.panic("projection verification failed"), }
+    }
+}
+
 test noreturn_calls_end_the_block_without_a_return_edge {
     var pool = SemanticPool.new();
     let never = TypeId.from_term(pool.ref, TermId.ty_noreturn).unwrap();
