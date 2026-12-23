@@ -53,18 +53,18 @@ where
     requires separated(world, info),
 {
     let all_fields = info.fields.as_slice();
-    var fields = Vec<TermId>.new();
     for i in 0usize..info.declarations.len() {
-        let decl? = DeclId.new(i.as(u32)) else { continue; }
+        let decl = if info.selected.is_empty() {
+            DeclId.new(i.as(u32)).unwrap()
+        } else {
+            info.selected[i].*
+        }
         let row = info.declarations[i].*;
         let f_start = row.fields.start_usize();
         let f_end = row.fields.end_usize();
         continue while f_end > all_fields.len();
-        fields.clear();
-        for k in f_start..f_end {
-            fields.push(all_fields[k].*);
-        }
-        world.register(decl, row.kind, fields.as_slice(), .niche = row.niche, .encoding = row.encoding);
+        let fields = all_fields.slice(f_start, f_end).unwrap();
+        world.register(decl, row.kind, fields, .niche = row.niche, .encoding = row.encoding);
     }
 }
 
@@ -255,8 +255,7 @@ fn nominal_decl_for_term(fc: *Fcu, info: *CodegenInfo, term: TermId) -> ?Codegen
         _ => return null,
     }
     let idx = raw.as(usize);
-    return null while idx >= info.declarations.len();
-    info.declarations[idx].*
+    info.declaration(DeclId.new(idx.as(u32))?)
 }
 
 fn layout_member_term(fc: *Fcu, info: *CodegenInfo, base_term: TermId, field_idx: usize) -> TermId {

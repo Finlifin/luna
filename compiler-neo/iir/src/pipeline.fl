@@ -189,6 +189,10 @@ pub struct CodegenOptionCase {
 derive Clone, Copy, Eq, Debug for CodegenOptionCase;
 
 pub struct CodegenInfo {
+    -- Digest snapshots use dense rows. Native snapshots keep the original
+    -- DeclIds in a directory and store only the reachable rows.
+    pub selected: Vec<DeclId> = Vec<DeclId>.new(),
+    pub positions: std.collections.HashMap<DeclId, usize> = std.collections.HashMap<DeclId, usize>.new(),
     pub debug: debug.DebugTable = debug.DebugTable {},
     pub option_cases: Vec<CodegenOptionCase> = Vec<CodegenOptionCase>.new(),
     pub methods: Vec<CodegenMethod> = Vec<CodegenMethod>.new(),
@@ -197,6 +201,15 @@ pub struct CodegenInfo {
     pub declarations: Vec<CodegenDecl>,
     pub fields: Vec<TermId>,
     pub digest: Digest256,
+}
+
+impl CodegenInfo {
+    pub fn declaration(*self, id: DeclId) -> ?CodegenDecl {
+        if self.selected.is_empty() {
+            return self.declarations.get(id.index());
+        }
+        self.declarations.get(self.positions.get(id)?)
+    }
 }
 
 pub struct CodegenConfig {

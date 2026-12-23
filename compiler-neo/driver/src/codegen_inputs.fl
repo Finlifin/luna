@@ -18,6 +18,82 @@ use luna_pool.{NicheKind, TermId}
 use requests.DriverErr;
 use std.prelude.*;
 
+struct Reachable {
+    end: u32,
+    terms: std.collections.HashMap<TermId, bool> = std.collections.HashMap<TermId, bool>.new(),
+    pending: Vec<DeclId> = Vec<DeclId>.new(),
+}
+
+impl Reachable {
+    fn term(*self, fc: *Fcu, ty: TermId) {
+        pipeline_session.collect_term_decls(
+            fc.pool, ty, self.end.*, self.pending, self.terms, .globals = true,
+        );
+    }
+
+    fn unit(*self, fc: *Fcu, u: *IirUnit) {
+        self.pending.push(u.key.decl.*);
+        self.term(fc, u.return_ty.*.term());
+        for i in 0usize..u.params.len() {
+            self.term(fc, u.params[i].ty.*.term());
+        }
+        for i in 0usize..u.locals.len() {
+            self.term(fc, u.locals[i].core.*);
+        }
+        for i in 0usize..u.nominals.len() {
+            self.term(fc, u.nominals[i].*);
+        }
+        for i in 0usize..u.callees.len() {
+            self.pending.push(u.callees[i].decl.*);
+        }
+        self.pending.extend_from_slice(u.statics.as_slice());
+        for i in 0usize..u.deliveries.len() {
+            let item = u.deliveries.get(i).unwrap();
+            if item.source is .from_global_static(storage) do {
+                if DeclId.new(storage.raw_u32()) is decl? do {
+                    self.pending.push(decl);
+                }
+            }
+        }
+        for i in 0usize..u.instance_drops.len() {
+            self.pending.push(u.instance_drops[i].method.*);
+            self.term(fc, u.instance_drops[i].subject.core.*);
+        }
+        for i in 0usize..u.drop_types.len() {
+            self.term(fc, u.drop_types[i].core.*);
+        }
+        for i in 0usize..u.switch_tag_calls.len() {
+            let call = u.switch_tag_calls[i].*;
+            self.pending.push(call.method);
+            self.pending.push(call.iface);
+            self.term(fc, call.subject.core);
+            self.term(fc, call.tag_term);
+        }
+        for i in 0usize..u.pattern_count() {
+            let pat = luna_body_ir.PatId.from_index(i).unwrap();
+            continue while u.pattern_op(pat) != luna_body_ir.RawPatOp.lit_term;
+            let raw = u.pattern_data(pat).unwrap();
+            if TermId.from_raw(raw'bitvec[0..32].as(u32)) is term? do {
+                self.term(fc, term);
+            }
+        }
+        for i in 0usize..u.inst_count() {
+            let id = IirInstId.from_index(i).unwrap();
+            self.term(fc, u.ty_of(id).unwrap().term());
+            let view = IirInstView<.unit = u> { id: id }
+            view match {
+                .lit_term(term) => self.term(fc, term),
+                .static_addr(decl) or .fn_ref(decl) => self.pending.push(decl),
+                .const_addr(addr) => self.pending.push(addr.decl),
+                .call_direct(call) or .intrinsic(call) => self.pending.push(call.target),
+                .record_value(m) or .variant_unit(m) or .variant_value(m) or .union_init(m) =>
+                    self.pending.push(m.decl),
+                _ => {},
+            }
+        }
+    }
+}
+
 fn snapshot(
     fc: *Fcu,
     units: Slice<luna_iir.IirUnit>,
@@ -28,15 +104,50 @@ fn snapshot(
     .compute_digest: bool = true,
 ) -> &fc !DriverErr CodegenInfo {
     let total_decls = fc.decls.first_local().as(usize) + fc.decls.len();
-    var decls = Vec<CodegenDecl>.with_capacity(total_decls);
+    var decls = Vec<CodegenDecl>.with_capacity(if compute_digest { total_decls } else { units.len() });
+    var selected = Vec<DeclId>.new();
+    var positions = std.collections.HashMap<DeclId, usize>.new();
+    var reach = Reachable { end: total_decls.as(u32) }
+    if not compute_digest {
+        for i in 0usize..units.len() {
+            reach.unit(fc, units[i]);
+        }
+        for i in 0usize..methods.len() {
+            let m = methods[i].*;
+            reach.term(fc, m.subject);
+            reach.term(fc, m.interface_type);
+            reach.term(fc, m.signature);
+            reach.pending.push(m.target.decl);
+            reach.pending.push(m.impl_decl);
+            reach.pending.push(m.iface);
+            if m.member is id? do {
+                reach.pending.push(id);
+            }
+        }
+        for i in 0usize..cases.len() {
+            let row = cases[i].*;
+            reach.term(fc, row.subject);
+            reach.pending.push(row.is_some.decl);
+            reach.pending.push(row.make_null.decl);
+        }
+    }
     var fields = Vec<TermId>.new();
     var hash = Blake3Hasher.new();
     if compute_digest {
         hash.write_str("luna.codegen.inputs.v9");
     }
 
-    for i in 0usize..total_decls {
-        let id = DeclId.new(i.as(u32)).ok_or(DriverErr.CompilationFailed)!;
+    while true {
+        let id = if compute_digest {
+            break while decls.len() == total_decls;
+            DeclId.new(decls.len().as(u32)).ok_or(DriverErr.CompilationFailed)!
+        } else {
+            let next? = reach.pending.pop() else { break; }
+            continue while next.index() >= total_decls or positions.contains_key(next);
+            let _ = positions.insert(next, decls.len());
+            selected.push(next);
+            next
+        }
         let meta = fc.metadata(id)! {
             _ => return error DriverErr.CacheCorrupted,
         }
@@ -66,6 +177,18 @@ fn snapshot(
             }
         }
 
+        if not compute_digest {
+            if meta.encoding is repr? do {
+                reach.term(fc, repr.base);
+                reach.term(fc, repr.bits);
+            }
+            if signature is sig? do {
+                reach.term(fc, sig.term());
+            }
+            if value is val? do {
+                reach.term(fc, val.term());
+            }
+        }
         let count = fc.field_count(id);
         let range = ExtraSlice.new(fields.len().as(u32), count.as(u32)).ok_or(DriverErr.CompilationFailed)!;
         if compute_digest {
@@ -77,6 +200,8 @@ fn snapshot(
             fields.push(field);
             if compute_digest {
                 hash.write_u64(fc.pool.content_hash(field));
+            } else {
+                reach.term(fc, field);
             }
         }
 
@@ -160,7 +285,8 @@ fn snapshot(
             collect_debug(fc, units[i], map, debug.ref, hash.ref, full_debug)!;
         }
 
-        let decl = units[i].key.decl.*.index();
+        let id = units[i].key.decl.*;
+        let decl = if compute_digest { id.index() } else { positions.get(id).ok_or(DriverErr.CompilationFailed)! }
         decls[decl].link.* = units[i].link_attrs.*;
     }
 
@@ -195,6 +321,8 @@ fn snapshot(
         option_cases: cases,
         strings: fc.strings,
         declarations: decls,
+        selected: selected,
+        positions: positions,
         fields: fields,
         digest: digest,
     }
@@ -428,4 +556,38 @@ test debug_dump_tracks_instructions_and_visible_stack_variables {
         std.panic.assert_eq(text.contains("DILocalVariable(name: \"value\", arg: 1"), mode == 1usize);
         std.panic.assert_eq(text.contains("DILocalVariable(name: \"delta\""), mode == 1usize);
     }
+}
+
+test native_snapshot_preserves_sparse_ids_and_static_references {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let unused = fc.ref.decls.add();
+    let storage = fc.ref.decls.add();
+    for _ in 0usize..64usize {
+        let _ = fc.ref.decls.add();
+    }
+    let id = fc.ref.decls.add();
+    let key = luna_iir.MonoKey {
+        decl: id,
+        type_args: ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
+    }
+    let physical = luna_iir.PhysicalCodegenKey {
+        decl: id,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: .zero_default_alloc,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    let ty = luna_pool.TypeId.from_term(fc.ref.pool, TermId.ty_u32).unwrap();
+    var unit = IirUnit.new(key, physical, ty);
+    unit.statics.push(storage);
+    unit.statics.push(storage);
+    var units = Vec<IirUnit>.new();
+    units.push(unit);
+    let info = snapshot(
+        fc.ref, units.as_slice(), Vec<luna_iir.CodegenOptionCase>.new(), .compute_digest = false,
+    ).unwrap();
+    std.panic.assert_eq(info.declarations.len(), 2usize);
+    std.panic.assert(info.ref.declaration(unused).is_none());
+    std.panic.assert(info.ref.declaration(storage).is_some());
+    std.panic.assert(info.ref.declaration(id).unwrap().link.is_some());
 }

@@ -304,7 +304,9 @@ fn collect_term_decls(
     upstream_end: u32,
     out: *Vec<DeclId>,
     seen: *std.collections.HashMap<TermId, bool>,
+    .globals: bool = false,
 ) {
+    return while root.is_preinterned() or seen.contains_key(root);
     var stack = Vec<TermId>.new();
     stack.push(root);
     while stack.pop() is id? do {
@@ -312,7 +314,7 @@ fn collect_term_decls(
         continue while seen.contains_key(id);
         let _ = seen.insert(id, true);
         let tag = pool.tag_of(id);
-        if luna_pool.data_is_decl(tag) {
+        if luna_pool.data_is_decl(tag) or (globals and tag == .runtime_global) {
             let raw = pool.data_of(id);
             if raw < upstream_end {
                 if DeclId.new(raw) is d? do {

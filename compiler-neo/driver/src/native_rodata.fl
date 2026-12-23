@@ -90,8 +90,7 @@ fn rodata_nominal_decl(fc: *Fcu, info: *CodegenInfo, term: TermId) -> ?CodegenDe
         _ => return null,
     }
     let idx = raw.as(usize);
-    return null while idx >= info.declarations.len();
-    info.declarations[idx].*
+    info.declaration(DeclId.new(idx.as(u32))?)
 }
 
 fn rodata_member_term(fc: *Fcu, info: *CodegenInfo, base_term: TermId, field_idx: usize) -> TermId {
@@ -351,8 +350,8 @@ impl FrozenCollector {
         if self.table.lookup_static_sym(decl) is existing? do {
             return existing;
         }
-        let effective_ty = if decl.index() < self.info.*.declarations.len() {
-            self.info.*.declarations[decl.index()].*.signature.unwrap_or(pointee_ty)
+        let effective_ty = if self.info.*.declaration(decl) is row? do {
+            row.signature.unwrap_or(pointee_ty)
         } else {
             pointee_ty
         }
@@ -368,8 +367,8 @@ impl FrozenCollector {
             let sym = format_static_decl_sym(self.fc.*, decl, true)!;
             self.table.static_syms.push((decl, sym));
             var enc = FrozenImageEncoder { col: self, bytes: init_bytes, relocs: Vec<DataRelocEntry>.new() }
-            if decl.index() < enc.col.info.*.declarations.len() {
-                if enc.col.info.*.declarations[decl.index()].*.value is term? do {
+            if enc.col.info.*.declaration(decl) is row? do {
+                if row.value is term? do {
                     enc.ref.encode_image(term, effective_ty, 0u32, 0u32)!;
                 }
             }
@@ -402,8 +401,8 @@ impl FrozenCollector {
         -- Immutable `const_addr`: encode from `meta.value` or fallback `source_inst` literal.
         var enc = FrozenImageEncoder { col: self, bytes: init_bytes, relocs: Vec<DataRelocEntry>.new() }
         var encoded = false;
-        if decl.index() < enc.col.info.*.declarations.len() {
-            if enc.col.info.*.declarations[decl.index()].*.value is term? do {
+        if enc.col.info.*.declaration(decl) is row? do {
+            if row.value is term? do {
                 enc.ref.encode_image(term, effective_ty, 0u32, 0u32)!;
                 encoded = true;
             }
@@ -459,8 +458,8 @@ impl FrozenCollector {
             },
             .runtime_global => {
                 if DeclId.new(self.fc.*.pool.data_of(term)) is gdecl? do {
-                    let gty = if gdecl.index() < self.info.*.declarations.len() {
-                        self.info.*.declarations[gdecl.index()].*.signature.unwrap_or(TermId.ty_u64)
+                    let gty = if self.info.*.declaration(gdecl) is row? do {
+                        row.signature.unwrap_or(TermId.ty_u64)
                     } else {
                         TermId.ty_u64
                     }
@@ -752,16 +751,8 @@ impl FrozenImageEncoder {
             },
             .runtime_global => {
                 if DeclId.new(data) is target_decl? do {
-                    let target_ty = if target_decl.index() < self.col.*.info.*.declarations.len() {
-                        self
-                            .col
-                            .*
-                            .info
-                            .*
-                            .declarations[target_decl.index()]
-                            .*
-                            .signature
-                            .unwrap_or(TermId.ty_u64)
+                    let target_ty = if self.col.*.info.*.declaration(target_decl) is row? do {
+                        row.signature.unwrap_or(TermId.ty_u64)
                     } else {
                         TermId.ty_u64
                     }
@@ -820,8 +811,8 @@ impl RodataTable {
             let u = units[ui];
             for si in 0usize..u.statics.len() {
                 let sdecl = u.statics.get(si).unwrap();
-                let sty = if sdecl.index() < info.declarations.len() {
-                    info.declarations[sdecl.index()].*.signature.unwrap_or(TermId.ty_u64)
+                let sty = if info.declaration(sdecl) is row? do {
+                    row.signature.unwrap_or(TermId.ty_u64)
                 } else {
                     TermId.ty_u64
                 }
@@ -831,8 +822,8 @@ impl RodataTable {
                 let item = u.deliveries.get(di).unwrap();
                 if item.source is .from_global_static(gref) do {
                     if DeclId.new(gref.raw_u32()) is gdecl? do {
-                        let gty = if gdecl.index() < info.declarations.len() {
-                            info.declarations[gdecl.index()].*.signature.unwrap_or(TermId.ty_u64)
+                        let gty = if info.declaration(gdecl) is row? do {
+                            row.signature.unwrap_or(TermId.ty_u64)
                         } else {
                             TermId.ty_u64
                         }
