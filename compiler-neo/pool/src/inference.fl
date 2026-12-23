@@ -201,7 +201,12 @@ where
     }
 
     pub spec fn state_view(*self) -> MemoryView {
-        union_view(self.undo_log.buffer(), self.metas.buffer(), self.terms.buffer(), self.args.buffer())
+        union_view(
+            self.undo_log.storage_view(),
+            self.metas.storage_view(),
+            self.terms.storage_view(),
+            self.args.storage_view(),
+        )
     }
 
     pub fn meta_count(*self) -> usize = self.metas.len();
@@ -297,7 +302,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.undo_log.buffer(), self.metas.buffer(), .heap)
+                and kill(self.undo_log.buffer(), self.metas.at_view(meta.index()), .heap)
                 and system(),
     {
         let cur? = self.metas.get(meta.index()) else { return; }

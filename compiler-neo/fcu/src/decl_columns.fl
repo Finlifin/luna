@@ -117,7 +117,7 @@ impl DeclColumns {
     spec fn columns(*self) -> MemoryView {
         union_view(
             self.meta.buffer(),
-            self.sources.buffer(),
+            self.sources.storage_view(),
             self.signatures.buffer(),
             self.values.buffer(),
             self.summaries.buffer(),
