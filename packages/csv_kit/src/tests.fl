@@ -259,6 +259,32 @@ test csv_quote_runs_and_event_bounds {
     std.panic.assert(serialized.ref.as_str() == "'α''β''''γ';tail;\r\n");
 }
 
+test csv_cursor_emits_each_row_after_its_last_field {
+    let input = "x,y\r\n\"b\nc\",\r\nz,";
+    let records = ["x,y", "\"b\nc\",", "z,"];
+    let lines = [1usize, 2usize, 4usize];
+    var cursor = CsvCursor.new(input);
+    for row in 0usize..records.len() {
+        for col in 0usize..2usize {
+            let .field(field) = cursor.ref.next_step().unwrap() else { fail(); }
+            std.panic.assert_eq(field.row_index(), row);
+            std.panic.assert_eq(field.col_index(), col);
+            std.panic.assert_eq(field.is_header(), row == 0usize);
+            if row != 0usize and col == 1usize {
+                std.panic.assert(field.raw_slice(input).unwrap() == "");
+            }
+        }
+        let .row(event) = cursor.ref.next_step().unwrap() else { fail(); }
+        std.panic.assert_eq(event.row_index(), row);
+        std.panic.assert_eq(event.line_number(), lines[row].*);
+        std.panic.assert_eq(event.field_count(), 2usize);
+        std.panic.assert_eq(event.is_header(), row == 0usize);
+        std.panic.assert(event.raw_slice(input).unwrap() == records[row].*);
+    }
+    std.panic.assert(cursor.ref.next_step().unwrap() matches .eof);
+    std.panic.assert(cursor.ref.next_step().unwrap() matches .eof);
+}
+
 test csv_utf8_boundaries_and_line_terminators {
     std.panic.assert(CsvSpan.new(usize.MAX, 2usize).slice_from("α").is_none());
     std.panic.assert(CsvSpan.new(0usize, 1usize).slice_from("α").is_none());

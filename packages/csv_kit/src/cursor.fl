@@ -199,6 +199,16 @@ unsafe fn trim_span_raw(base: *u8, start: usize, end: usize, delimiter: u8) -> T
     (s, e)
 }
 
+-- A completed record keeps its end offset until the next call. Its
+-- start, line and field count stay in the cursor until the row is sent.
+enum CursorPhase {
+    start,
+    fields,
+    row(usize),
+}
+
+derive Clone, Copy for CursorPhase;
+
 pub struct CsvCursor {
     input: str,
     len: usize,
@@ -208,8 +218,7 @@ pub struct CsvCursor {
     row_start: usize,
     row_line: usize,
     col: usize,
-    in_row: bool,
-    pending_row: ?CsvRowEvent,
+    phase: CursorPhase,
     options: CsvOptions,
 }
 
@@ -238,8 +247,7 @@ impl CsvCursor {
             row_start: 0usize,
             row_line: 1usize,
             col: 0usize,
-            in_row: false,
-            pending_row: null,
+            phase: .start,
             options: options,
         }
     }
@@ -321,7 +329,7 @@ impl CsvCursor {
         (ev, end_pos)
     }
 
-    fn finish_field_terminator(*self, pos: usize, line: usize, record_idx: usize, next_col: usize, is_header: bool) -> !CsvErr void {
+    fn finish_field_terminator(*self, pos: usize, line: usize, next_col: usize) -> !CsvErr void {
         var next_pos = pos;
         var next_line = line;
         let terminator = self.input.byte(pos.as(u64));
@@ -339,40 +347,39 @@ impl CsvCursor {
         self.pos.* = next_pos;
         self.col.* = next_col;
         self.line.* = next_line;
-        return while more_fields;
-        self.pending_row.* = CsvRowEvent {
-            row_index: record_idx,
-            line_number: self.row_line.*,
-            start_offset: self.row_start.*.as(u64),
-            end_offset: pos.as(u64),
-            field_count: next_col,
-            is_header: is_header,
+        if not more_fields {
+            self.phase.* = CursorPhase.row(pos);
         }
     }
 
     pub fn next_step(*self) -> !CsvErr CsvStep {
-        if self.pending_row.* is ev? do {
-            self.pending_row.* = null;
-            self.in_row.* = false;
-            self.record_idx.* = self.record_idx.*.wrapping_add(1usize);
-            self.col.* = 0usize;
-            return CsvStep.row(ev);
-        }
-
-        let len = self.len.*;
-        var pos = self.pos.*;
-        if not self.in_row.* {
-            if pos >= len {
-                return CsvStep.eof;
-            }
-            self.in_row.* = true;
-            self.row_start.* = pos;
-            self.row_line.* = self.line.*;
-            self.col.* = 0usize;
-        }
-
         let record_idx = self.record_idx.*;
         let is_header = self.options.has_header.* and record_idx == 0usize;
+        let len = self.len.*;
+        var pos = self.pos.*;
+        self.phase.* match {
+            .row(end) => {
+                let ev = CsvRowEvent {
+                    row_index: record_idx,
+                    line_number: self.row_line.*,
+                    start_offset: self.row_start.*.as(u64),
+                    end_offset: end.as(u64),
+                    field_count: self.col.*,
+                    is_header: is_header,
+                }
+                self.phase.* = .start;
+                self.record_idx.* = record_idx.wrapping_add(1usize);
+                self.col.* = 0usize;
+                return CsvStep.row(ev);
+            },
+            .start => {
+                return CsvStep.eof while pos >= len;
+                self.phase.* = .fields;
+                self.row_start.* = pos;
+                self.row_line.* = self.line.*;
+            },
+            .fields => {},
+        }
         let col = self.col.*;
         let raw_start = pos;
 
@@ -391,7 +398,7 @@ impl CsvCursor {
 
         return error CsvErr.InvalidUtf8 while not self.input.is_char_boundary(field_ev.start_offset())
             or not self.input.is_char_boundary(field_ev.end_offset());
-        self.finish_field_terminator(after_pos, next_line, record_idx, col.wrapping_add(1usize), is_header)!;
+        self.finish_field_terminator(after_pos, next_line, col.wrapping_add(1usize))!;
         CsvStep.field(field_ev)
     }
 }
