@@ -469,7 +469,7 @@ where
                 graph.state_view(),
                 graph.undo_view(),
                 graph.env_view(),
-                visited.buffer(),
+                visited.sub_view(0usize, visited.length()),
                 ae.nodes_view(),
                 ae.gvn_view(),
                 ae.gvn_buckets_view(),

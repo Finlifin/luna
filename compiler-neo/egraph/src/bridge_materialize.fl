@@ -224,11 +224,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    spec fn vals_view(*self) -> MemoryView = self.vals.buffer();
+    spec fn vals_view(*self) -> MemoryView = self.vals.storage_view();
 
-    spec fn undo_view(*self) -> MemoryView = self.undo.buffer();
+    spec fn undo_view(*self) -> MemoryView = self.undo.storage_view();
 
-    spec fn scope_view(*self) -> MemoryView = self.scope_marks.buffer();
+    spec fn scope_view(*self) -> MemoryView = self.scope_marks.storage_view();
 
     fn new() -> Self {
         Self {
@@ -250,7 +250,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.scope_view(), .heap)
+                and kill(self.scope_marks.buffer(), .heap)
                 and system(),
     {
         self.scope_marks.try_push(self.undo.len())
@@ -262,7 +262,12 @@ where
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.vals_view(), self.undo_view(), self.scope_view(), .heap)
+                and kill(
+                    self.vals.sub_view(0usize, self.vals.length()),
+                    self.undo.sub_view(0usize, self.undo.length()),
+                    self.scope_marks.sub_view(self.scope_marks.length().saturating_sub(1usize), self.scope_marks.length()),
+                    .heap,
+                )
                 and system(),
     {
         if self.scope_marks.pop() is mark? do {
@@ -282,7 +287,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.vals_view(), self.undo_view(), .heap)
+                and kill(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer(), .heap)
                 and system(),
     {
         if idx >= self.vals.len() {
@@ -306,7 +311,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.vals_view(), self.undo_view(), .heap)
+                and kill(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer(), .heap)
                 and system(),
     {
         return while self.get(idx).is_some();
@@ -340,11 +345,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+    spec fn buckets_view(*self) -> MemoryView = self.buckets.storage_view();
 
-    spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
+    spec fn entries_view(*self) -> MemoryView = self.entries.storage_view();
 
-    spec fn scope_view(*self) -> MemoryView = self.scope_marks.buffer();
+    spec fn scope_view(*self) -> MemoryView = self.scope_marks.storage_view();
 
     fn new() -> Self {
         Self {
@@ -400,7 +405,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and kill(self.buckets.buffer(), self.entries.sub_view(0usize, self.entries.length()), .heap)
                 and system(),
     {
         var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
@@ -446,7 +451,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.scope_view(), .heap)
+                and kill(self.scope_marks.buffer(), .heap)
                 and system(),
     {
         self.scope_marks.try_push(self.entries.len())
@@ -458,7 +463,12 @@ where
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buckets_view(), self.entries_view(), self.scope_view(), .heap)
+                and kill(
+                    self.buckets.sub_view(0usize, self.buckets.length()),
+                    self.entries.sub_view(0usize, self.entries.length()),
+                    self.scope_marks.sub_view(self.scope_marks.length().saturating_sub(1usize), self.scope_marks.length()),
+                    .heap,
+                )
                 and system(),
     {
         if self.scope_marks.pop() is mark? do {
@@ -499,11 +509,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+    spec fn buckets_view(*self) -> MemoryView = self.buckets.storage_view();
 
-    spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
+    spec fn entries_view(*self) -> MemoryView = self.entries.storage_view();
 
-    spec fn scope_view(*self) -> MemoryView = self.scope_marks.buffer();
+    spec fn scope_view(*self) -> MemoryView = self.scope_marks.storage_view();
 
     fn new() -> Self {
         Self {
@@ -532,7 +542,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and kill(self.buckets.buffer(), self.entries.sub_view(0usize, self.entries.length()), .heap)
                 and system(),
     {
         var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
@@ -578,7 +588,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.scope_view(), .heap)
+                and kill(self.scope_marks.buffer(), .heap)
                 and system(),
     {
         self.scope_marks.try_push(self.entries.len())
@@ -590,7 +600,12 @@ where
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buckets_view(), self.entries_view(), self.scope_view(), .heap)
+                and kill(
+                    self.buckets.sub_view(0usize, self.buckets.length()),
+                    self.entries.sub_view(0usize, self.entries.length()),
+                    self.scope_marks.sub_view(self.scope_marks.length().saturating_sub(1usize), self.scope_marks.length()),
+                    .heap,
+                )
                 and system(),
     {
         if self.scope_marks.pop() is mark? do {
@@ -631,11 +646,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+    spec fn buckets_view(*self) -> MemoryView = self.buckets.storage_view();
 
-    spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
+    spec fn entries_view(*self) -> MemoryView = self.entries.storage_view();
 
-    spec fn scope_view(*self) -> MemoryView = self.scope_marks.buffer();
+    spec fn scope_view(*self) -> MemoryView = self.scope_marks.storage_view();
 
     fn new() -> Self {
         Self {
@@ -664,7 +679,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and kill(self.buckets.buffer(), self.entries.sub_view(0usize, self.entries.length()), .heap)
                 and system(),
     {
         var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
@@ -710,7 +725,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.scope_view(), .heap)
+                and kill(self.scope_marks.buffer(), .heap)
                 and system(),
     {
         self.scope_marks.try_push(self.entries.len())
@@ -722,7 +737,12 @@ where
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buckets_view(), self.entries_view(), self.scope_view(), .heap)
+                and kill(
+                    self.buckets.sub_view(0usize, self.buckets.length()),
+                    self.entries.sub_view(0usize, self.entries.length()),
+                    self.scope_marks.sub_view(self.scope_marks.length().saturating_sub(1usize), self.scope_marks.length()),
+                    .heap,
+                )
                 and system(),
     {
         if self.scope_marks.pop() is mark? do {
@@ -762,9 +782,9 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+    spec fn buckets_view(*self) -> MemoryView = self.buckets.storage_view();
 
-    spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
+    spec fn entries_view(*self) -> MemoryView = self.entries.storage_view();
 
     fn new() -> Self {
         Self {
@@ -792,7 +812,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.buckets_view(), self.entries_view(), .heap)
+                and kill(self.buckets.buffer(), self.entries.sub_view(0usize, self.entries.length()), .heap)
                 and system(),
     {
         var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
@@ -1244,4 +1264,33 @@ where
             _ => return error EGraphErr.InvalidNodeId,
         }
     }
+}
+
+test scoped_remapping_restores_shadowed_values_after_rehash {
+    var map = ScopedU32ToU32Map.new();
+    var dense = ScopedDenseU32Map.new();
+    map.try_insert(3u32, 11u32).unwrap();
+    dense.try_set(3usize, 11u32).unwrap();
+    map.try_push_scope().unwrap();
+    dense.try_push_scope().unwrap();
+    for i in 0u32..130u32 {
+        map.try_insert(i, i + 20u32).unwrap();
+        dense.try_set(i.as(usize), i + 20u32).unwrap();
+    }
+    map.try_push_scope().unwrap();
+    dense.try_push_scope().unwrap();
+    map.try_insert(3u32, 99u32).unwrap();
+    dense.try_set(3usize, 99u32).unwrap();
+    std.panic.assert_eq(map.get(3u32).unwrap(), 99u32);
+    std.panic.assert_eq(dense.get(3usize).unwrap(), 99u32);
+
+    map.pop_scope();
+    dense.pop_scope();
+    std.panic.assert_eq(map.get(3u32).unwrap(), 23u32);
+    std.panic.assert_eq(dense.get(3usize).unwrap(), 23u32);
+    map.pop_scope();
+    dense.pop_scope();
+    std.panic.assert_eq(map.get(3u32).unwrap(), 11u32);
+    std.panic.assert_eq(dense.get(3usize).unwrap(), 11u32);
+    std.panic.assert(map.get(129u32).is_none() and dense.get(129usize).is_none());
 }

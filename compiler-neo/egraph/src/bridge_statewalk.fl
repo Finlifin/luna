@@ -112,11 +112,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    spec fn facts_view(*self) -> MemoryView = self.facts.buffer();
+    spec fn facts_view(*self) -> MemoryView = self.facts.storage_view();
 
-    spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+    spec fn buckets_view(*self) -> MemoryView = self.buckets.storage_view();
 
-    spec fn live_view(*self) -> MemoryView = self.live_indices.buffer();
+    spec fn live_view(*self) -> MemoryView = self.live_indices.storage_view();
 
     fn new() -> Self {
         Self {
@@ -132,7 +132,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.facts_view(), self.buckets_view(), .heap)
+                and kill(self.facts.sub_view(0usize, self.facts.length()), self.buckets.buffer(), .heap)
                 and system(),
     {
         var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
@@ -160,7 +160,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.facts_view(), self.buckets_view(), self.live_view(), .heap)
+                and kill(self.facts_view(), self.buckets_view(), self.live_indices.buffer(), .heap)
                 and system(),
     {
         let cap = self.buckets.len();
@@ -223,7 +223,12 @@ where
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.facts_view(), self.buckets_view(), self.live_view(), .heap)
+                and kill(
+                    self.facts.sub_view(0usize, self.facts.length()),
+                    self.buckets.sub_view(0usize, self.buckets.length()),
+                    self.live_indices.sub_view(0usize, self.live_indices.length()),
+                    .heap,
+                )
                 and system(),
     {
         let cap = self.buckets.len();
