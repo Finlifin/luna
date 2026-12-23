@@ -1415,6 +1415,54 @@ fn main() -> i32 {
 }
 
 #[test]
+fn inline_array_owner_borrows_the_slot_but_keeps_an_incoming_buffer_epoch() {
+    let source = r#"
+use std.prelude.*;
+struct Owner { index: Array<u8, 512usize>, rows: Vec<i32> }
+struct Handle { owner: *Owner, cache: Vec<i32> }
+impl Owner {
+    fn new() -> Self {
+        Self { index: Array<u8, 512usize>.from_repeat(0u8), rows: Vec<i32>.new() }
+    }
+    pub fn grow(*self)
+    where outcomes modify(self) and read(.heap) and write(.heap)
+        and kill(self.rows.buffer()) and kill(.heap) and system()
+    {
+        self.rows.push(1i32);
+    }
+}
+pub fn keep(p: *Owner) -> &p Handle {
+    Handle { owner: p, cache: Vec<i32>.new() }
+}
+fn main() -> i32 {
+    INPUT
+    h.owner.rows.len().as(i32)
+}
+"#;
+    let plain = source.replace(
+        "INPUT",
+        "var o = Owner.new(); let h = keep(o.ref); o.grow();",
+    );
+    let report = check_source("owner_inline_array", &plain);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    let buffered = source.replace(
+        "INPUT",
+        r#"
+    var owners = Vec<Owner>.new();
+    owners.push(Owner.new());
+    let p? = owners.get_ref(0usize) else { return 1i32; };
+    let h = keep(p);
+    owners.push(Owner.new());
+    "#,
+    );
+    assert_has_error_code(
+        &check_source("owner_buffered_array", &buffered),
+        7302,
+        "owner_buffered_array",
+    );
+}
+
+#[test]
 fn issue_0329_old_is_scoped_to_entry_data_in_postconditions() {
     let src = r#"
 verified fn body_assertion() -> i32 {

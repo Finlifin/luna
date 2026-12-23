@@ -20831,7 +20831,8 @@ fn slot_may_alias_self_ptr(fcu: &fcu::Fcu, slot: TermId, view_traits: &[DeclId])
             | semantic_pool::TermData::RefinedCallback { base: inner, .. } => {
                 may_alias_target(fcu, inner, target, depth + 1, visited)
             }
-            semantic_pool::TermData::Tuple(elems) => elems
+            semantic_pool::TermData::Tuple(elems)
+            | semantic_pool::TermData::NormalForm { args: elems, .. } => elems
                 .iter()
                 .any(|&e| may_alias_target(fcu, e, target, depth + 1, visited)),
             semantic_pool::TermData::Record(fields) => fields
@@ -20890,7 +20891,8 @@ fn slot_may_alias_self_ptr(fcu: &fcu::Fcu, slot: TermId, view_traits: &[DeclId])
             }
             false
         }
-        semantic_pool::TermData::Tuple(elems) => elems
+        semantic_pool::TermData::Tuple(elems)
+        | semantic_pool::TermData::NormalForm { args: elems, .. } => elems
             .iter()
             .any(|&e| may_alias_target(fcu, e, slot, 0, &mut visited)),
         semantic_pool::TermData::Record(fields) => fields
@@ -20935,6 +20937,12 @@ fn inline_slot_shape(
         TermData::Record(fields) => fields
             .iter()
             .try_fold(false, |any, &(_, t)| Some(direct(t)? || any)),
+        // A registered array stores its elements inline. Check the element shape once,
+        // regardless of capacity. Empty arrays cannot witness a direct pointer.
+        TermData::NormalForm { head, args, .. } if fcu.protocols.array_nf_decl == Some(head) => {
+            let (elem, count) = semantic_pool::layout::extract_array_nf(&fcu.pool, &args)?;
+            Some(count != 0 && direct(elem)?)
+        }
         TermData::Optional(inner) => direct(inner),
         TermData::Nominal { decl, args } => {
             let header = fcu.decls.nominals.get(decl.0)?;
