@@ -423,17 +423,16 @@ impl Analysis {
         write: bool,
         .discriminant: bool = false,
     ) -> !VerifyErr void {
-        let body = self.body.*;
         let targets = graph.origins(.register(pointer), id)!;
         let read_view =
             not write
                 and not discriminant
-                and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*);
+                and carries_view(self.fc.*, self.body.*.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*);
 
         for i in 0usize..targets.len() {
             let p = targets.get(i).unwrap();
             let action = if write { Action.write } else { Action.read }
-            let direct = not write and p.root == .param and direct_receiver(body, pointer);
+            let direct = not write and p.root == .param and direct_receiver(self.body.*, pointer);
 
             if write {
                 self.check_mutation(id, p)!;
