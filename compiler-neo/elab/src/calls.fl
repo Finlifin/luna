@@ -285,54 +285,6 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         fc.pool.intern(tag, 0u32, words.as_slice())
     }
 
-    fn shift_runtime_holes(*self, t: TermId, offset: u32, depth: u32) -> !ElabErr TermId {
-        return t while offset == 0u32;
-        return error ElabErr.BudgetExhausted while depth >= 128u32;
-        self.unit.*.budgets.spend(1u64)!;
-        let tag = fc.pool.tag_of(t);
-        if tag == RawTermTag.hole {
-            let data = fc.pool.data_of(t);
-            if data / 65_536u32 == 2u32 {
-                let idx = data'bitvec[0..16].as(u32) + offset;
-                return error ElabErr.BudgetExhausted while idx > u16.MAX.as(u32);
-                return fc.pool.runtime_hole(idx.as(u16));
-            }
-            return t;
-        }
-        if data_is_term(tag) {
-            let raw = fc.pool.data_of(t);
-            let sub = self.shift_runtime_holes(TermId.from_raw(raw).unwrap(), offset, depth + 1u32)!;
-            return t while sub.raw_u32() == raw;
-            return fc.pool.alloc_term(tag, sub.raw_u32());
-        }
-        let n = fc.pool.extra_slice(t).len_usize();
-        return t while n == 0usize;
-        var words = Vec<u32>.new();
-        var changed = false;
-        for i in 0usize..n {
-            let old = fc.pool.extra_word(t, i).unwrap();
-            var word = old;
-            if fc.pool.extra_is_term(t, i) {
-                word =
-                    self
-                        .shift_runtime_holes(TermId.from_raw(old).unwrap(), offset, depth + 1u32)!
-                        .raw_u32();
-                changed = changed or word != old;
-            }
-            words.push(word);
-        }
-        return t while not changed;
-        if tag == RawTermTag.error_qualified and words.len() >= 2usize {
-            let success = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
-            var errors = Vec<TermId>.new();
-            for i in 2usize..words.len() {
-                errors.push(TermId.from_raw(words.get(i).unwrap()).unwrap());
-            }
-            return fc.pool.error_result(success, errors.as_slice());
-        }
-        fc.pool.intern(tag, 0u32, words.as_slice())
-    }
-
     -- A signature can depend on ordinary comptime values as well as
     -- types. Only reify values actually mentioned by a dependent term.
     -- Evaluation remains in the original call packet.
@@ -366,8 +318,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         args: Slice<Argument>,
         params: Slice<HirNodeId>,
         first: usize,
-        base_env: RuntimeEnvId,
-        pos_env: *RuntimeEnvId,
+        call_env: *RuntimeEnvId,
     ) -> !ElabErr TermId {
         let decl = source.default_owner;
         let owner = if decl is target? do { source.owner(target) } else { null }
@@ -431,9 +382,18 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         != (if is_type { luna_pool.Sort.ty } else { luna_pool.Sort.comptime_val });
                     args[j].semantic.* = resolved_ty;
                     if resolved_ty.has_runtime_env() {
-                        let offset = (fc.pool.env_len(base_env) + fc.pool.env_len(pos_env.*)).as(u32);
-                        actual = self.shift_runtime_holes(resolved_ty.core, offset, 0u32)!;
-                        pos_env.* = fc.pool.compose_env(pos_env.*, resolved_ty.env);
+                        -- Positional types extend the signature environment.
+                        -- Composition only fills pending slots and cannot
+                        -- concatenate two independently numbered frames.
+                        var slots = Vec<luna_pool.RuntimeAtom>.new();
+                        for k in 0usize..fc.pool.env_len(call_env.*) {
+                            slots.push(fc.pool.env_atom(call_env.*, k).unwrap());
+                        }
+                        let imported = fc.pool.try_rebase_runtime(resolved_ty, slots.as_slice())! {
+                            _ => return error ElabErr.BudgetExhausted,
+                        }
+                        actual = imported.core;
+                        call_env.* = imported.env;
                     } else {
                         actual = resolved_ty.core;
                     }
@@ -1493,21 +1453,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
         }
-        var pos_env = RuntimeEnvId.empty;
-        sig =
-            self
-                .positional_signature(
-                    sig,
-                    clauses.input,
-                    args.as_slice(),
-                    params,
-                    metas.len(),
-                    env,
-                    pos_env.ref,
-                )!;
-        if not pos_env.is_empty() {
-            env = fc.pool.compose_env(env, pos_env);
-        }
+        sig = self.positional_signature(
+            sig, clauses.input, args.as_slice(), params, metas.len(), env.ref,
+        )!;
         if invoke.receiver is receiver? do {
             if not clauses.infer_runtime {
                 let formal = self.signature_term(sig, 2usize)!;
@@ -1516,16 +1464,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         if clauses.infer_runtime {
-            env =
-                self
-                    .infer_runtime_arguments(
-                        n,
-                        sig,
-                        self.value_type(callee).env,
-                        clauses.ref,
-                        args.ref,
-                        .extra_env = pos_env,
-                    )!;
+            env = self.infer_runtime_arguments(n, sig, env, clauses.ref, args.ref)!;
         }
         let result = self.signature_term(sig, 0usize)!;
 

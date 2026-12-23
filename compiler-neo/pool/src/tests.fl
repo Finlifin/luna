@@ -1199,6 +1199,31 @@ test range_payloads_preserve_encoded_addresses {
     }
 }
 
+test rewriting_an_error_label_merges_equal_labels {
+    var pool = SemanticPool.new();
+    let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let row = pool.error_result(TermId.ty_u32, [formal, TermId.ty_u16].as_slice());
+    let args = [TypeRef.pure_core(TermId.ty_u16)];
+    let applied = pool.subst_term(row, args.as_slice());
+    std.panic.assert_eq(applied.core, pool.error_result(TermId.ty_u32, [TermId.ty_u16].as_slice()));
+}
+
+test runtime_import_preserves_existing_slots_and_distinct_identities {
+    var pool = SemanticPool.new();
+    let a = RuntimeAtom.local_slot(4u32);
+    let b = RuntimeAtom.local_slot(9u32);
+    let t = TypeRef.with_env(pool.runtime_hole(0u16), pool.intern_env([b].as_slice()));
+    let imported = pool.try_rebase_runtime(t, [a].as_slice()).unwrap();
+    std.panic.assert_eq(imported.core, pool.runtime_hole(1u16));
+    std.panic.assert_eq(pool.env_atom(imported.env, 0usize).unwrap(), a);
+    std.panic.assert_eq(pool.env_atom(imported.env, 1usize).unwrap(), b);
+    let reused = pool.try_rebase_runtime(t, [b, a].as_slice()).unwrap();
+    std.panic.assert_eq(reused.core, pool.runtime_hole(0u16));
+    std.panic.assert_eq(pool.env_len(reused.env), 2usize);
+    std.panic.assert_eq(pool.try_instantiate(imported, Slice<TypeRef>.empty()).unwrap(), t);
+    std.panic.assert_eq(pool.try_instantiate(reused, Slice<TypeRef>.empty()).unwrap(), t);
+}
+
 test an_enclosing_runtime_binder_survives_call_environment_composition {
     var pool = SemanticPool.new();
     let slot = RuntimeAtom.inherited(1u32, 0u32);

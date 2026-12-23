@@ -531,6 +531,7 @@ impl:types Binder {
         return outer while frame.prefix() == 0usize;
         return error ElabErr.InvalidCall while unit.subst.len() < frame.prefix();
         outer.alias_args = unit.subst.as_slice();
+        outer.alias_scope = self.alias_scope.*;
         outer.frames = self.frames.*;
         outer
     }

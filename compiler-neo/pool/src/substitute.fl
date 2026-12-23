@@ -143,6 +143,16 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 
         return id while not changed;
+        -- Substitution can change label order, merge two labels or
+        -- introduce an inner error row as the success type.
+        if tag == RawTermTag.error_qualified and words.len() >= 2usize {
+            let result = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
+            var errors = Vec<TermId, .A = A, .allocator = alloc>.new();
+            for i in 2usize..words.len() {
+                errors.try_push(TermId.from_raw(words.get(i).unwrap()).unwrap())!;
+            }
+            return pool.try_error_result(result, errors.as_slice());
+        }
         pool.try_intern(tag, 0u32, words.as_slice())
     }
 }
@@ -251,6 +261,28 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             words.try_push(word)!;
         }
         self.try_intern(tag, 0u32, words.as_slice())
+    }
+
+    -- Import a type into a binder that already owns runtime slots. The
+    -- prefix is positional and must not be compacted until the enclosing
+    -- term has been built. Reuse the ordinary rewrite for atom identity,
+    -- global folding and inherited binders.
+    pub fn try_rebase_runtime(
+        *self, ty: TypeRef, prefix: Slice<RuntimeAtom>,
+    ) -> !AllocErr TypeRef
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.bindings_view(), self.intern_view(), .heap, .external)
+                and system(),
+    {
+        return error AllocErr.InvalidLayout while prefix.len() > 65_536usize;
+        var map = Rewrite<A, alloc>.new(false);
+        map.atoms.try_extend_from_slice(prefix)!;
+        let core = map.run(self, ty, Slice<TypeRef>.empty(), 0u32)!;
+        TypeRef.with_env(core, self.try_intern_env(map.atoms.as_slice())!)
     }
 
     -- A standalone constraint of a generic method sits underneath its

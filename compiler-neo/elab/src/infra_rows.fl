@@ -43,7 +43,14 @@ impl:rows Binder {
         let pool = self.fc.*.pool;
         if self.alias_args.* is args? do {
             return error ElabErr.InvalidCall while index.as(usize) >= args.len();
-            let argument = args[index.as(usize)].*.core;
+            let actual = args[index.as(usize)].*;
+            var argument = actual.core;
+            if actual.has_runtime_env() {
+                if self.alias_scope.* is live? do {
+                    let unit = self.evidence.*.ok_or(ElabErr.InvalidType)!;
+                    argument = live.import_type(pool, unit, actual)!;
+                }
+            }
             return pool.try_lift_under_binders(argument, self.frames.*)! {
                 _ => return error ElabErr.BudgetExhausted,
             }

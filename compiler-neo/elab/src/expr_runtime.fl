@@ -12,7 +12,7 @@ use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{EnvDeliverySource, InferTermId, RawTermTag, RuntimeAtom, RuntimeEnvId, TermId, TypeRef}
 use std.prelude.*;
-use unit_elab.ElabErr;
+use unit_elab.{ElabErr, UnitElab}
 
 -- A local origin may occur several times in nested type applications.
 -- Keep formal slots first, then append referenced immutable locals. The
@@ -25,6 +25,58 @@ struct RuntimeScope {
 }
 
 impl RuntimeScope {
+    fn carrier(*self, pool: *luna_pool.SemanticPool, unit: *UnitElab, atom: RuntimeAtom) -> TypeRef {
+        let body = unit.body.body;
+        let formals = body.env_params_slice();
+        atom.kind match {
+            .local_slot => {
+                let idx = atom.payload_a.as(usize);
+                if idx < body.locals_slice().len() {
+                    let base = body.locals_slice()[idx].ty.*;
+                    if atom.payload_b == 1u32 {
+                        TypeRef
+                            .with_env(
+                                pool.alloc_term(RawTermTag.pointer, base.core.raw_u32()),
+                                base.env,
+                            )
+                    } else {
+                        base
+                    }
+                } else {
+                    TypeRef.pure_core(TermId.ty_any)
+                }
+            },
+            .rigid_param => {
+                let idx = atom.payload_b.as(usize);
+                if atom.payload_a == unit.owner.*.raw_u32() and idx < formals.len() {
+                    if formals[idx].local.*.index() < body.locals_slice().len() {
+                        body.locals_slice()[formals[idx].local.*.index()].ty.*
+                    } else {
+                        TypeRef.pure_core(formals[idx].ty.*)
+                    }
+                } else {
+                    TypeRef.pure_core(TermId.ty_any)
+                }
+            },
+            _ => TypeRef.pure_core(TermId.ty_any),
+        }
+    }
+
+    fn import_type(
+        *self, pool: *luna_pool.SemanticPool, unit: *UnitElab, actual: TypeRef,
+    ) -> !ElabErr TermId {
+        let value = pool.try_rebase_runtime(actual, self.atoms.as_slice())! {
+            _ => return error ElabErr.BudgetExhausted,
+        }
+        for i in self.atoms.len()..pool.env_len(value.env) {
+            let atom = pool.env_atom(value.env, i).unwrap();
+            let carrier = self.carrier(pool, unit, atom);
+            self.atoms.push(atom);
+            self.carriers.push(carrier);
+        }
+        value.core
+    }
+
     -- The address of a slot is stable for the slot's lifetime, even if
     -- the value stored there can change. Use the same address marker as
     -- call argument delivery, and retain its pointer carrier for checking.
@@ -118,6 +170,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.runtime_scope = scope.ref;
+        binder.alias_scope = scope.ref;
         binder.pattern_owner = pattern_owner;
         binder.trait_subject = self.probe_receiver.*;
         if self.quote_scope.* is scope_id? do {
@@ -138,35 +191,6 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     let atom = fc.pool.env_atom(instance.env, i).unwrap();
                     scope.atoms.push(atom);
                     let carrier = atom.kind match {
-                        .local_slot => {
-                            let idx = atom.payload_a.as(usize);
-                            if idx < body.locals_slice().len() {
-                                let base = body.locals_slice()[idx].ty.*;
-                                if atom.payload_b == 1u32 {
-                                    TypeRef
-                                        .with_env(
-                                            fc.pool.alloc_term(RawTermTag.pointer, base.core.raw_u32()),
-                                            base.env,
-                                        )
-                                } else {
-                                    base
-                                }
-                            } else {
-                                TypeRef.pure_core(TermId.ty_any)
-                            }
-                        },
-                        .rigid_param => {
-                            let idx = atom.payload_b.as(usize);
-                            if atom.payload_a == self.unit.*.owner.*.raw_u32() and idx < formals.len() {
-                                if formals[idx].local.*.index() < body.locals_slice().len() {
-                                    body.locals_slice()[formals[idx].local.*.index()].ty.*
-                                } else {
-                                    TypeRef.pure_core(formals[idx].ty.*)
-                                }
-                            } else {
-                                TypeRef.pure_core(TermId.ty_any)
-                            }
-                        },
                         .global_singleton => {
                             if DeclId.new(atom.payload_a) is d? do {
                                 if self.signature(d) is gsig! do {
@@ -179,7 +203,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                                 TypeRef.pure_core(TermId.ty_any)
                             }
                         },
-                        _ => TypeRef.pure_core(TermId.ty_any),
+                        _ => scope.ref.carrier(fc.pool, self.unit.*, atom),
                     }
                     scope.carriers.push(carrier);
                 }
@@ -552,15 +576,10 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         *self,
         n: HirNode,
         sig: TermId,
-        receiver: RuntimeEnvId,
+        open_env: RuntimeEnvId,
         clauses: *Clauses,
         args: *Vec<calls.Argument>,
-        .extra_env: RuntimeEnvId = RuntimeEnvId.empty,
     ) -> !ElabErr RuntimeEnvId {
-        var open_env = fc.pool.compose_env(receiver, clauses.env.*);
-        if not extra_env.is_empty() {
-            open_env = fc.pool.compose_env(open_env, extra_env);
-        }
         var atoms = Vec<RuntimeAtom>.new();
         for i in 0usize..fc.pool.env_len(clauses.env.*) {
             atoms.push(fc.pool.env_atom(clauses.env.*, i).unwrap());
@@ -592,10 +611,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             count += 1usize;
         }
         clauses.env.* = fc.pool.intern_env(atoms.as_slice());
-        var env = fc.pool.compose_env(receiver, clauses.env.*);
-        if not extra_env.is_empty() {
-            env = fc.pool.compose_env(env, extra_env);
-        }
+        let env = fc.pool.compose_env(open_env, clauses.env.*);
         for i in 0usize..args.len() {
             let a = args.get(i).unwrap();
             let v? = a.value else { continue; }

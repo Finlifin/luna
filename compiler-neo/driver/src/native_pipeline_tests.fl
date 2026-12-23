@@ -2002,6 +2002,59 @@ test native_opt_arm_binding {
     assert_native_tpde_and_max_opt_exit("opt-arm_binding", source, 42i32);
 }
 
+test native_opt_slice_view {
+    let source =
+        "use std.mem.{Allocator, ArenaAllocator}\n"
+        "use std.string.CowStr;\n"
+        "fn inspect(items: Slice<CowStr<.A = A, .allocator = alloc>>) -> usize\n"
+        "where\n"
+        "    A :- Allocator,\n"
+        "    quote alloc: lift *A,\n"
+        "    outcomes read(items),\n"
+        "{\n"
+        "    items.len()\n"
+        "}\n"
+        "fn visit(arena: *ArenaAllocator) -> i32 {\n"
+        "    let items = [CowStr<.A = ArenaAllocator, .allocator = arena>.empty()];\n"
+        "    let n = inspect<.A = ArenaAllocator, .alloc = arena>(items.as_slice());\n"
+        "    return 1i32 while n != 1usize;\n"
+        "    42i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var arena = ArenaAllocator.new();\n"
+        "    visit(arena.ref)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-slice_view", source, 42i32, .sysroot = "library");
+}
+
+test native_opt_multitype {
+    let source =
+        "struct State {}\n"
+        "struct Item\n"
+        "where quote state: *State\n"
+        "{\n"
+        "    tag: i32,\n"
+        "}\n"
+        "fn second(comptime X: Type, comptime Y: Type, left: X, right: Y) -> Y {\n"
+        "    right\n"
+        "}\n"
+        "fn read(v: Item<s>) -> i32\n"
+        "where quote s: *State\n"
+        "{\n"
+        "    v.tag\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = State {};\n"
+        "    let b = State {};\n"
+        "    let x = Item<a.ref> { tag: 17i32 };\n"
+        "    let y = Item<b.ref> { tag: 25i32 };\n"
+        "    let p = second(Item<a.ref>, Item<b.ref>, x, y);\n"
+        "    let q = second(Item<b.ref>, Item<a.ref>, Item<b.ref> { tag: 1i32 }, Item<a.ref> { tag: 17i32 });\n"
+        "    read<b.ref>(p) + read<a.ref>(q)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-multitype", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
