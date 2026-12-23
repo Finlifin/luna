@@ -279,8 +279,9 @@ where
         phase: phase,
     }
 
+    let result = searcher.ref.probe(q, candidate, 0u32);
     var rank = search.Ranking { inputs: Vec<TypeRef>.new() }
-    searcher.ref.observe(q, candidate, rank.ref, 0u32)! {
+    searcher.ref.publish(rank.ref, result)! {
         .InvalidImage(e) => return .failed(.invalid_image(e)),
         .Allocation => return .failed(.allocation_failed),
         _ => return .failed(.budget_exceeded),

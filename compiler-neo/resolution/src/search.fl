@@ -97,6 +97,15 @@ impl Choice {
     }
 }
 
+-- A probe rolls back both solvers before ranking sees the result. Only
+-- the winning issue can replace the enclosing resource split predicate.
+enum Observation {
+    rejected,
+    failed(SelectOutcome, u32, ?ImplRequirement),
+    pending(WaitKey, u64, u32),
+    ready(Candidate, u32, Vec<TypeRef>, StagePhase),
+}
+
 struct Ranking {
     best: ?Candidate = null,
     depth: u32 = 0u32,
@@ -248,10 +257,10 @@ where
         shape
     }
 
-    fn observe(*self, query: Query, cand: Candidate, rank: *Ranking, depth: u32) -> !TrialErr void {
+    fn probe(*self, query: Query, cand: Candidate, depth: u32) -> !TrialErr Observation {
         let entry = cand.entry;
         let count = cand.assumed.unwrap_or(entry.args).len_usize();
-        return while count != query.args.len();
+        return .rejected while count != query.args.len();
 
         let shape = if cand.assumed.is_some() { Shape {} } else { self.precision(entry)! }
         return error TrialErr.Budget while shape.slots > self.fuel.*;
@@ -264,47 +273,38 @@ where
         self.ptc.*.rollback(scope);
         self.inf.*.rollback(mark);
 
+        let qualifier = self.open_qualifier.*;
+        self.open_qualifier.* = saved_qualifier;
         let args = result! {
-            .Rejected => {
-                self.open_qualifier.* = saved_qualifier;
-                return;
-            },
+            .Rejected => return .rejected,
             .Failed(outcome) => {
-                if foreign_track {
-                    self.open_qualifier.* = saved_qualifier;
-                    return;
-                }
-                if rank.issue.*.is_none() or shape.depth() > rank.issue_depth.* {
-                    rank.issue.* = outcome;
-                    rank.issue_depth.* = shape.depth();
-                } else {
-                    self.open_qualifier.* = saved_qualifier;
-                }
-
-                return;
+                return .rejected while foreign_track;
+                return .failed(outcome, shape.depth(), qualifier);
             },
             .Pending(wait, generation) => {
-                self.open_qualifier.* = saved_qualifier;
-                return while foreign_track;
-                rank.suspend(wait, generation, shape.depth());
-                return;
+                return .rejected while foreign_track;
+                return .pending(wait, generation, shape.depth());
             },
-
-            .Budget => {
-                self.open_qualifier.* = saved_qualifier;
-                return error TrialErr.Budget;
-            },
-            .InvalidImage(e) => {
-                self.open_qualifier.* = saved_qualifier;
-                return error TrialErr.InvalidImage(e);
-            },
-            .Allocation => {
-                self.open_qualifier.* = saved_qualifier;
-                return error TrialErr.Allocation;
-            },
+            e => return error e,
         }
-        self.open_qualifier.* = saved_qualifier;
-        rank.ready(self.unit.*, self.world.*, cand, shape.depth(), args, query.phase)
+        Observation.ready(cand, shape.depth(), args, query.phase)
+    }
+
+    fn publish(*self, rank: *Ranking, result: !TrialErr Observation) -> !TrialErr void {
+        let observation = result!;
+        observation match {
+            .rejected => {},
+            .failed(outcome, depth, qualifier) => {
+                if rank.issue.*.is_none() or depth > rank.issue_depth.* {
+                    rank.issue.* = outcome;
+                    rank.issue_depth.* = depth;
+                    self.open_qualifier.* = qualifier;
+                }
+            },
+            .pending(wait, generation, depth) => rank.suspend(wait, generation, depth),
+            .ready(cand, depth, args, phase) =>
+                rank.ready(self.unit.*, self.world.*, cand, depth, args, phase)!,
+        }
     }
 
     fn choose(*self, query: Query, depth: u32) -> Choice {
@@ -355,7 +355,8 @@ where
             continue while rigid
                 and self.unit.*.pool.contains(c.entry.subject)
                 and congruence.constructor(self.unit.*.pool.tag_of(c.entry.subject));
-            self.observe(query, c, rank.ref, depth)! {
+            let result = self.probe(query, c, depth);
+            self.publish(rank.ref, result)! {
                 .InvalidImage(e) => return Choice.failure(.invalid_image(e)),
                 .Allocation => return Choice.failure(.allocation_failed),
                 _ => return Choice.failure(.budget_exceeded),
