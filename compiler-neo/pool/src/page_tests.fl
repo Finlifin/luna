@@ -110,7 +110,15 @@ struct MountJob {
 unsafe impl Send for MountJob {}
 
 impl Task for MountJob {
-    fn run(self, worker: usize) -> Control {
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes
+            modify(self.target)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.target.mounted.buffer(), .external, .heap)
+                and system(),
+    {
         let pool = self.target;
         let symbol = SymId.new(18u32).unwrap();
         let tag = RawTermTag.val_symbol;
