@@ -266,18 +266,18 @@ fn expand(
             },
         }
         let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
-        return lower_verified(queue, item, bindings, body.ref, local.ref);
+        return lower_verified(queue, item, bindings, body, local);
     }
     if fc.mounted_image_count() > 0usize {
         let owned = load_owned_body(fc, id)! {
             _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
         }
-        return lower_verified(queue, item, bindings, owned.ref, cert.ref);
+        return lower_verified(queue, item, bindings, owned, cert);
     }
     let guard? = fc.decls.body(id) else {
         return error failure(fc, id, "lowering", "the verified body is unavailable");
     }
-    lower_verified(queue, item, bindings, guard.view(), cert.ref)
+    lower_verified(queue, item, bindings, guard, cert)
 }
 
 -- Release the declaration read guard before instantiating a new body.
@@ -312,17 +312,34 @@ fn needs_sources(fc: *Fcu) -> bool {
     false
 }
 
+-- Only a local session with no mounted images may pin the declaration
+-- table across discovery. Lazy loading needs a writer, so that path
+-- owns a snapshot just like a freshly specialized instance.
+trait InstanceBody {
+    fn instance_view(*self) -> &self *luna_body_ir.BodyIr;
+}
+
+impl InstanceBody for luna_body_ir.BodyIr {
+    fn instance_view(*self) -> &self *luna_body_ir.BodyIr = self;
+}
+
+impl InstanceBody for luna_fcu.BodyRead {
+    fn instance_view(*self) -> &self *luna_body_ir.BodyIr = self.view();
+}
+
 -- Discovery, lowering and drop references must all see the same
 -- instance body. Never publish this local certificate over the generic one.
 fn lower_verified(
     queue: *MonoQueue<fc>,
     item: Instance,
     bindings: *Bindings,
-    body: *luna_body_ir.BodyIr,
-    cert: *luna_fcu.Certificate,
-) -> !DriverErr IirUnit where quote fc: *Fcu {
+    body: B,
+    cert: luna_fcu.Certificate,
+) -> !DriverErr IirUnit
+where quote fc: *Fcu, B, requires B :- InstanceBody
+{
     let id = item.key.decl;
-    let edges = queue.discover(item, body, cert)! {
+    let edges = queue.discover(item, body.instance_view(), cert.ref)! {
         e => return error failure(fc, id, "discovery", e.description()),
     }
 
@@ -334,8 +351,8 @@ fn lower_verified(
     var unit = luna_iir
         .lower_body(
             fc,
-            body,
-            cert.summary,
+            body.instance_view(),
+            cert.ref.summary,
             cert.words.as_slice(),
             item.key,
             item.physical,
@@ -363,7 +380,7 @@ fn lower_verified(
         },
     }
 
-    queue.discover_references(item, body, unit.ref, edges.ref)! {
+    queue.discover_references(item, body.instance_view(), unit.ref, edges.ref)! {
         e => return error failure(fc, id, "function reference discovery", e.description()),
     }
 
@@ -382,7 +399,7 @@ fn lower_verified(
     }
     return unit while unit.instance_drops.is_empty();
 
-    queue.discover_drops(body, unit.ref)! {
+    queue.discover_drops(body.instance_view(), unit.ref)! {
         e => return error failure(fc, id, "drop discovery", e.description()),
     }
     unit
