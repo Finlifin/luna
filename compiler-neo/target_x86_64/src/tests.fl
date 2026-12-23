@@ -55,6 +55,7 @@ use luna_flow_ir.{
 use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use luna_mach_ir.{
     EdgeCopy,
+    EditMove,
     MachBlockId,
     MachFunc,
     MachInstFlags,
@@ -11881,6 +11882,62 @@ test entry_abi_args_contiguous_prefix_pinned_across_sched_and_hybrid_ra_e2e {
         _ => std.panic.panic("5-arg emit_mach failed"),
     }
     std.panic.assert(out.code_bytes >= 20usize);
+}
+
+test adjacent_spill_reload_requires_an_unchanged_register {
+    let key = make_test_cgu_key();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    for clobber in [false, true] {
+        var f = MachFunc.new(SymId.empty);
+        let block = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
+        let nop = f.push_inst(X86MachOp.nop.code(), Slice<MachOperand>.empty()).unwrap();
+        var rf = MachInstFlags.empty();
+        rf.is_terminator = true;
+        let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = rf).unwrap();
+        f.set_block_contents(
+            block, [nop, ret].as_slice(), Slice<VReg>.empty(), Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(), Slice<VReg>.empty(),
+        ).unwrap();
+        let slot = f.add_spill_slot(
+            SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill },
+        ).unwrap();
+        let stack = PhysLoc.from_stack(slot.raw_u32()).unwrap();
+        let rax = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
+        let rcx = PhysLoc.from_reg(PReg.gp(1u8).unwrap());
+        -- The allocator may append restores first. Keep same-position
+        -- ordering so a write to RAX prevents stale value forwarding.
+        if clobber {
+            f.try_record_edit(EditMove {
+                block: block, pos_in_block: 1u32, before_inst: true,
+                src: rcx, dst: rax, reg_class: .gpr64,
+            }).unwrap();
+        }
+        f.try_record_edit(EditMove {
+            block: block, pos_in_block: 1u32, before_inst: true,
+            src: stack, dst: rax, reg_class: .gpr64,
+        }).unwrap();
+        f.try_record_edit(EditMove {
+            block: block, pos_in_block: 0u32, before_inst: false,
+            src: rax, dst: stack, reg_class: .gpr64,
+        }).unwrap();
+        let out = emit_mach_func_x86(
+            f.ref, EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+        ).unwrap();
+        var store = false;
+        var load = false;
+        if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+            let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            for i in 0usize..bytes.len() {
+                continue while i + 3usize > bytes.len() or bytes[i].* != 0x48u8;
+                let modrm = bytes[i + 2usize].*;
+                continue while modrm != 0x45u8 and modrm != 0x85u8;
+                if bytes[i + 1usize].* == 0x89u8 { store = true; }
+                if bytes[i + 1usize].* == 0x8Bu8 { load = true; }
+            }
+        }
+        std.panic.assert(store);
+        std.panic.assert_eq(load, clobber);
+    }
 }
 
 test emit_mov_ri32_zero_preserves_live_eflags_across_cmov {

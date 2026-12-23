@@ -25,6 +25,7 @@ use isa.IsaFeatureMask;
 use isel.X86MachOp;
 use luna_base.{Digest128, DiskHandle, deliver_domain_alloc}
 use luna_mach_ir.{
+    EditMove,
     FrameLayout,
     IpraSummary,
     MachBlockId,
@@ -268,12 +269,75 @@ where
     }
 }
 
+-- Group the allocator's edits by instruction once, preserving order
+-- within each group. The three consecutive ranges in this buffer hold
+-- block bases, per-instruction offsets and indices into the edit list.
+-- The empty case allocates nothing. Liveness walks each range backwards
+-- while emission visits it forwards.
+fn try_index_edits(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+) -> !AllocErr Vec<usize, .A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var index = Vec<usize, .A = A, .allocator = alloc>.new();
+    return index while func.edits.is_empty();
+    let n = func.block_count();
+    var end = n + 1usize;
+    for i in 0usize..n {
+        index.try_push(end)!;
+        end += func.block_inst_slice(MachBlockId.from_index(i).unwrap()).len();
+    }
+    index.try_push(end)!;
+    for _ in n + 1usize..end + 1usize { index.try_push(0usize)!; }
+    for i in 0usize..func.edits.len() {
+        let e = func.edits.get(i).unwrap();
+        let block = e.block.index();
+        continue while block >= n;
+        let key = index.get(block).unwrap() + e.pos_in_block.as(usize);
+        continue while key >= index.get(block + 1usize).unwrap();
+        index.set(key, index.get(key).unwrap() + 1usize);
+    }
+    var offset = end + 1usize;
+    for key in n + 1usize..end + 1usize {
+        offset += index.get(key).unwrap();
+        index.set(key, offset);
+    }
+    index.try_reserve(offset - index.len())!;
+    while index.len() < offset { index.try_push(0usize)!; }
+    var i = func.edits.len();
+    while i > 0usize {
+        i -= 1usize;
+        let e = func.edits.get(i).unwrap();
+        let block = e.block.index();
+        continue while block >= n;
+        let key = index.get(block).unwrap() + e.pos_in_block.as(usize);
+        continue while key >= index.get(block + 1usize).unwrap();
+        let at = index.get(key).unwrap() - 1usize;
+        index.set(key, at);
+        index.set(at, i);
+    }
+    index
+}
+
+fn edit_range(index: Slice<usize>, block: usize, pos: usize) -> Tuple<usize, usize> {
+    return (0usize, 0usize) while index.is_empty();
+    let key = index[block].* + pos;
+    (index[key].*, index[key + 1usize].*)
+}
+
 {-
     Exact post-RA backward physical-register liveness fixpoint over `MachFunc.blocks`.
     Conservatively falls back to all-live `(0xFFFF, 0xFFFF_FFFF)` if iteration cap is hit.
 -}
 fn try_compute_block_phys_live_in(
     func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
 ) -> !AllocErr Tuple<Vec<u16, .A = A, .allocator = alloc>, Vec<u32, .A = A, .allocator = alloc>>
 where
     FA: Type,
@@ -313,11 +377,12 @@ where
             var pos = inst_slice.len();
             while pos > 0usize {
                 pos -= 1usize;
-                var ei = func.edits.len();
-                while ei > 0usize {
+                let (start, end) = edit_range(index, bi, pos);
+                var ei = end;
+                while ei > start {
                     ei -= 1usize;
-                    let ed = func.edits.get(ei).unwrap();
-                    if ed.block == b_id and ed.pos_in_block == pos.as(u32) and not ed.before_inst {
+                    let ed = func.edits.get(index[ei].*).unwrap();
+                    if not ed.before_inst {
                         apply_phys_move_backward(ed.src, ed.dst, g_live.ref, v_live.ref);
                     }
                 }
@@ -357,11 +422,11 @@ where
                         }
                     }
                 }
-                var bi_e = func.edits.len();
-                while bi_e > 0usize {
+                var bi_e = end;
+                while bi_e > start {
                     bi_e -= 1usize;
-                    let ed = func.edits.get(bi_e).unwrap();
-                    if ed.block == b_id and ed.pos_in_block == pos.as(u32) and ed.before_inst {
+                    let ed = func.edits.get(index[bi_e].*).unwrap();
+                    if ed.before_inst {
                         apply_phys_move_backward(ed.src, ed.dst, g_live.ref, v_live.ref);
                     }
                 }
@@ -390,6 +455,7 @@ where
 
 fn has_non_noop_edit_at(
     func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
     b_id: MachBlockId,
     pos: usize,
     before_inst: bool,
@@ -399,12 +465,10 @@ where
     requires FA :- Allocator,
     quote fa: lift *FA,
 {
-    for ei in 0usize..func.edits.len() {
-        let ed = func.edits.get(ei).unwrap();
-        return true while ed.block == b_id
-            and ed.pos_in_block == pos.as(u32)
-            and ed.before_inst == before_inst
-            and ed.src != ed.dst;
+    let (start, end) = edit_range(index, b_id.index(), pos);
+    for i in start..end {
+        let ed = func.edits.get(index[i].*).unwrap();
+        return true while ed.before_inst == before_inst and ed.src != ed.dst;
     }
     false
 }
@@ -419,6 +483,7 @@ where
 -}
 fn plan_taken_edge_hoist(
     func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
     b_id: MachBlockId,
     inst_slice: Slice<MachInstId>,
     live_in_gpr: Slice<u16>,
@@ -450,9 +515,9 @@ where
     let fall_bb? = jmp_ops[0usize].*.as_block() else { return null; }
     return null while taken_bb == fall_bb;
     return null while not has_edge_copies_for(func, b_id, taken_bb);
-    return null while has_non_noop_edit_at(func, b_id, jcc_pos, true)
-        or has_non_noop_edit_at(func, b_id, jcc_pos, false)
-        or has_non_noop_edit_at(func, b_id, jmp_pos, true);
+    return null while has_non_noop_edit_at(func, index, b_id, jcc_pos, true)
+        or has_non_noop_edit_at(func, index, b_id, jcc_pos, false)
+        or has_non_noop_edit_at(func, index, b_id, jmp_pos, true);
 
     var taken_dst_gpr = 0u16;
     var taken_dst_vec = 0u32;
@@ -483,7 +548,7 @@ where
     -- Upgrade: hoist BEFORE immediately preceding macro-fusible `cmp`/`test` when disjoint,
     -- preserving hardware `cmp + jcc` macro-fusion on Intel/AMD!
     var hoist_pos = jcc_pos;
-    if jcc_pos >= 1usize and not has_non_noop_edit_at(func, b_id, jcc_pos - 1usize, false) {
+    if jcc_pos >= 1usize and not has_non_noop_edit_at(func, index, b_id, jcc_pos - 1usize, false) {
         let prev_id = inst_slice[jcc_pos - 1usize].*;
         if func.inst_row(prev_id) is prev_row? do {
             if prev_row.flags.defs_flags and prev_row.flags.is_macro_fusible {
@@ -585,6 +650,7 @@ where
 
 fn try_emit_block_body(
     func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
     b_id: MachBlockId,
     bi: usize,
     bb_labels: Slice<LabelId>,
@@ -626,16 +692,28 @@ where
         }
     }
 
-    let hoist_plan = plan_taken_edge_hoist(func, b_id, inst_slice, live_in_gpr, live_in_vec);
+    let hoist_plan = plan_taken_edge_hoist(func, index, b_id, inst_slice, live_in_gpr, live_in_vec);
     var scratch = ScalarScratch {}
+    var stored: ?EditMove = null;
     for pos in 0usize..n_inst {
-        for ei in 0usize..func.edits.len() {
-            let ed = func.edits.get(ei).unwrap();
-            if ed.block == b_id and ed.pos_in_block == pos.as(u32) and ed.before_inst {
-                scratch = ScalarScratch {}
-                try_emit_phys_move(func, code, ed.src, ed.dst, ed.reg_class)!;
+        let (start, end) = edit_range(index, bi, pos);
+        for i in start..end {
+            let ed = func.edits.get(index[i].*).unwrap();
+            continue while not ed.before_inst or ed.src == ed.dst;
+            scratch = ScalarScratch {}
+            -- The preceding post-def spill is still in its source GPR
+            -- until the first real edit or instruction. Keep the store
+            -- for later users, but forward this read without a reload.
+            var src = ed.src;
+            if stored is prev? do {
+                if ed.reg_class == .gpr64 and ed.src == prev.dst and ed.dst.as_reg().is_some() {
+                    src = prev.src;
+                }
+                stored = null;
             }
+            try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
         }
+        stored = null;
         var skip_split_for_hoisted_jcc = false;
         if hoist_plan is (hoist_pos, hoisted_taken_bb)? do {
             if pos == hoist_pos {
@@ -670,11 +748,14 @@ where
         } else {
             scratch = ScalarScratch {}
         }
-        for ei in 0usize..func.edits.len() {
-            let ed = func.edits.get(ei).unwrap();
-            if ed.block == b_id and ed.pos_in_block == pos.as(u32) and not ed.before_inst {
-                scratch = ScalarScratch {}
-                try_emit_phys_move(func, code, ed.src, ed.dst, ed.reg_class)!;
+        for i in start..end {
+            let ed = func.edits.get(index[i].*).unwrap();
+            continue while ed.before_inst or ed.src == ed.dst;
+            scratch = ScalarScratch {}
+            try_emit_phys_move(func, code, ed.src, ed.dst, ed.reg_class)!;
+            stored = null;
+            if ed.reg_class == .gpr64 and ed.src.as_reg().is_some() and ed.dst.as_stack_slot().is_some() {
+                stored = ed;
             }
         }
     }
@@ -933,8 +1014,9 @@ where
         bb_labels.try_push(map_enc(code.try_alloc_label())!)!;
     }
 
+    let index = try_index_edits<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
     let (live_in_gpr, live_in_vec) =
-        try_compute_block_phys_live_in<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
+        try_compute_block_phys_live_in<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func, index.as_slice())!;
 
     let emit_vzeroupper =
         config.features.avx2
@@ -981,6 +1063,7 @@ where
         }
         try_emit_block_body(
             func,
+            index.as_slice(),
             b_id,
             bi,
             bb_labels.as_slice(),
