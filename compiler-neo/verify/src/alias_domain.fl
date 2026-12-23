@@ -2583,6 +2583,42 @@ fn regions_may_alias(
             false
         },
         .direct_slot { ty: sq_ty, owner_ty: sq_owner_ty } => {
+            -- A loaded pointer to a whole generic pointee admits the same
+            -- trait exclusion as a direct pointer formal. Keep interior,
+            -- repacked and carried dependencies on the general path.
+            if
+                same_param
+                    and not p_elems.is_empty()
+                    and sq.traversed_non_owning.*
+                    and sq_ty == sq_owner_ty
+                    and is_type_var(fc.pool, sq_ty)
+                    and sq.env.is_empty()
+                    and sq.owner_env.is_empty()
+                    and builtin.math.bit_and(link.place.indirect, 1u32) != 0u32
+                    and link.place.projection.is_none()
+                    and not link.place.carried
+                    and not link.transported_element
+                    and not link.projected_result
+            {
+                if slot_type(body, link.slot) is raw? do {
+                    let handle = peel_type(fc.pool, raw, .unwrap_optional = true);
+                    if
+                        fc.pool.tag_of(handle) == RawTermTag.pointer
+                            and fc.pool.data_of(handle) == sq_ty.raw_u32()
+                    {
+                        return typed_buffer_may_invalidate_open_env(
+                            fc,
+                            body,
+                            ptc,
+                            p_elems,
+                            sq_ty,
+                            .ty_env = sp_ty_env,
+                            .drop_trait = drop_trait,
+                            .alloc_only = alloc_only,
+                        );
+                    }
+                }
+            }
             var leaf_ptrs = Vec<TermId>.new();
             return true while not collect_pointer_targets(
                 fc,

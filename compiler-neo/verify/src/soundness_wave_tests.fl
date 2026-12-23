@@ -13043,6 +13043,38 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
             },
         );
 
+    -- A loaded pointer to N may alias its sibling buffer if an element
+    -- or an owned subobject can implement the trait. Missing evidence
+    -- never proves disjointness, even for a scalar buffer.
+    let optional_field = pool.alloc_term(RawTermTag.optional, ptr_of(fc, b0_ty).core.raw_u32());
+    for directory in [vec_u32, vec_norm, vec_norm_holder] {
+        let pair_decl = fc.decls.add(.exported = true);
+        std.panic.assert(fc.decls.set_fields(pair_decl, [optional_field, directory].as_slice()));
+        let pair = pool.application(RawTermTag.nominal, pair_decl, [n_rigid].as_slice());
+        var loaded = BodyIrBuilder.new(fc.decls.add());
+        let _receiver = loaded.push_local(param_meta(ptr_of(fc, pair))).unwrap();
+        let handle = loaded.push_local(local_meta(ptr_of(fc, n_rigid))).unwrap();
+        let actual = loaded.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_u64));
+        let packet = loaded.finish(actual).unwrap();
+        let root = Place { root: .param, ordinal: 0u32 }
+        let target = root.project(0u32, actual).unwrap().pointee(actual).unwrap();
+        let storage =
+            root.project(1u32, actual).unwrap().project(0u32, actual).unwrap().pointee(actual).unwrap();
+        let edge = graphs.Link { slot: .local(handle), place: target }
+        std.panic.assert(
+            alias_domain.kill_may_invalidate_view(fc, packet.ref, storage, edge, .drop_trait = drop_trait),
+        );
+        let overlaps = alias_domain.kill_may_invalidate_view(
+            fc,
+            packet.ref,
+            storage,
+            edge,
+            .ptc = ptc.ref,
+            .drop_trait = drop_trait,
+        );
+        std.panic.assert_eq(overlaps, directory != vec_u32);
+    }
+
     -- A quote forwarded only to an inner allocation does not make its
     -- handle an inline element. Storing the type as data remains open.
     for element in [ast_tree_a, evil_tree_a] {
