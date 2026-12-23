@@ -32,17 +32,20 @@ impl Failures {
 
 enum Stage {
     signatures,
-    spec_views(Failures),
-    contracts(Failures),
+    spec_views,
+    contracts,
     bodies,
-    verify_public { failed: Failures, discard: bool },
+    verify_public(bool),
 }
+
+derive Clone, Copy for Stage;
 
 struct UnitJob {
     root: *Fcu,
     source: UnitInput,
     decl: DeclId,
     stage: Stage,
+    failed: Failures,
 }
 
 struct Pending {
@@ -50,6 +53,7 @@ struct Pending {
     module: usize,
     decl: DeclId,
     pkg: usize = usize.MAX,
+    weight: u32 = 1u32,
 }
 
 derive Clone, Copy for Pending;
@@ -75,26 +79,54 @@ impl Task for Job {
     }
 }
 
+-- Stable LPT ties use the original submission index. Sort only indices by
+-- declaration, keeping the SCC publication order and proof slots unchanged.
+struct Slot {
+    decl: DeclId,
+    index: usize,
+}
+
+derive Clone, Copy for Slot;
+
+fn order_slots(slots: Slice<Slot>) {
+    slots.sort_unstable_by(|a, b| a.decl.*.raw_u32().cmp(b.decl.*.raw_u32().ref));
+}
+
+-- Only the coordinator submits whole waves. Workers drive dependencies
+-- through their active PerThread and never re-enter the pool while waiting.
+fn dispatch(pool: ?*ThreadPool<Job>, group: TaskGroup<Job>, weights: Slice<u32>) -> bool {
+    let stats = if pool is threads? do {
+        threads.run_lpt(group, weights)! {
+            _ => return false,
+        }
+    } else {
+        group.run_lpt_inline(weights)! {
+            _ => return false,
+        }
+    }
+    not stats.cancelled() and stats.completed() == weights.len()
+}
+
 fn verify_wave(
     pool: ?*ThreadPool<Job>,
     tasks: Slice<luna_verify.VerificationTask>,
 ) -> !luna_verify.VerifyErr void {
     let trace = timings.verify_enabled();
     let started = if trace { std.time.Instant.now() } else { null }
-    if pool is threads? do {
-        var group = TaskGroup<Job>.new();
-        for i in 0usize..tasks.len() {
-            group.push(Job.member { task: tasks[i], trace: trace });
-        }
-        let stat = threads.run(group)! {
-            _ => return error luna_verify.VerifyErr.CfgMalformed,
-        }
-        return error luna_verify.VerifyErr.CfgMalformed while stat.completed() != tasks.len();
-    } else {
-        for i in 0usize..tasks.len() {
-            tasks[i].run(0usize, .trace = trace);
-        }
+    var slots = Vec<Slot>.with_capacity(tasks.len());
+    for i in 0usize..tasks.len() {
+        slots.push(Slot { decl: tasks[i].owner(), index: i });
     }
+    order_slots(slots.as_slice());
+
+    var group = TaskGroup<Job>.new();
+    var weights = Vec<u32>.with_capacity(tasks.len());
+    for i in 0usize..slots.len() {
+        let task = tasks[slots[i].index.*];
+        weights.push(task.weight());
+        group.push(Job.member { task: task, trace: trace });
+    }
+    return error luna_verify.VerifyErr.CfgMalformed while not dispatch(pool, group, weights.as_slice());
     if trace {
         timings.verify_wave(tasks, started);
     }
@@ -105,41 +137,28 @@ impl UnitJob {
         let fc = self.root;
         var pt = PerThread<fc>.new(worker.as(u8));
         let result = self.stage match {
-            .signatures => {
-                var src = self.source;
-                src.synth_decls = fc.decls;
-                ensure_decl_sig(pt.ref, src, self.decl)
-            },
-            .spec_views(failed) => {
-                verify_units.register(pt.ref, self.source, self.decl, .view_phase = true)! {
-                    _ => failed.report(),
+            .signatures => ensure_decl_sig(pt.ref, self.source, self.decl),
+            .spec_views or .contracts => {
+                let view_phase = self.stage matches .spec_views;
+                verify_units.register(pt.ref, self.source, self.decl, .view_phase = view_phase)! {
+                    _ => self.failed.report(),
                 }
                 return Control.proceed;
             },
-            .contracts(failed) => {
-                verify_units.register(pt.ref, self.source, self.decl)! {
-                    _ => failed.report(),
-                }
-                return Control.proceed;
-            },
-            .bodies => {
-                var src = self.source;
-                src.synth_decls = fc.decls;
-                ensure_fn_body(pt.ref, src, self.decl)
-            },
-            .verify_public { failed, discard } => {
+            .bodies => ensure_fn_body(pt.ref, self.source, self.decl),
+            .verify_public(discard) => {
                 let inputs = [self.source];
                 let batch =
                     [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
                 verify_units.publish(pt.ref, inputs.as_slice(), batch.as_slice(), false, discard)! {
-                    _ => failed.report(),
+                    _ => self.failed.report(),
                 }
                 return Control.proceed;
             },
         }
         let _ = result! {
             _ => {
-                -- Continue siblings to collect every independent diagnostic.
+                self.failed.report();
                 return Control.proceed;
             },
         }
@@ -147,33 +166,49 @@ impl UnitJob {
     }
 }
 
-fn signatures_inline(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
-    var submitted = Vec<DeclId>.new();
-    do {
-        var pt = PerThread<fc>.new(0u8);
-        for i in 0usize..inputs.len() {
-            var source = inputs[i].*;
+fn run_units(
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    pool: ?*ThreadPool<Job>,
+    batch: Slice<Pending>,
+    stage: Stage,
+    failed: Failures,
+) -> !DriverErr void {
+    return while batch.is_empty();
+    var slots = Vec<Slot>.with_capacity(batch.len());
+    for i in 0usize..batch.len() {
+        slots.push(Slot { decl: batch[i].decl.*, index: i });
+    }
+    order_slots(slots.as_slice());
+
+    var group = TaskGroup<Job>.new();
+    var weights = Vec<u32>.with_capacity(batch.len());
+    for i in 0usize..slots.len() {
+        let item = batch[slots[i].index.*].*;
+        var source = inputs[item.source].*;
+        if stage matches .signatures or .bodies or .verify_public(_) {
             source.synth_decls = fc.decls;
-            for j in 0usize..source.range.len_usize() {
-                let owner = source.hir.owners_slice()[j].*;
-                let tag = owner.item_tag;
-                continue while kind_for(tag).is_none() or tag == .const_def or tag == .static_def;
-                let id = source.decl(j).unwrap();
-                submitted.push(id);
-                let _ = ensure_decl_sig(pt.ref, source, id)! {
-                    _ => continue,
-                }
-            }
         }
+        weights.push(item.weight);
+        group
+            .push(
+                Job
+                    .unit(
+                        UnitJob {
+                            root: fc,
+                            source: source,
+                            decl: item.decl,
+                            stage: stage,
+                            failed: failed.share(),
+                        },
+                    ),
+            );
     }
-    for i in 0usize..submitted.len() {
-        let id = submitted.get(i).unwrap();
-        return error DriverErr.CompilationFailed while fc.decls.signature(id).is_none();
-    }
+    return error DriverErr.CompilationFailed while not dispatch(pool, group, weights.as_slice());
 }
 
-fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>) -> !DriverErr void {
-    var submitted = Vec<DeclId>.new();
+fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>) -> !DriverErr void {
+    let failed = Failures.new();
 
     -- Package inputs arrive in dependency order. A signature can execute
     -- a comptime body from a dependency, including its method lookups.
@@ -185,37 +220,32 @@ fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>) -> 
         while end < inputs.len() and inputs[end].hir.*.pkg.* == pkg {
             end += 1usize;
         }
-        var group = TaskGroup<Job>.new();
+        var batch = Vec<Pending>.new();
         for i in start..end {
             let source = inputs[i].*;
             for j in 0usize..source.range.len_usize() {
                 let owner = source.hir.owners_slice()[j].*;
                 let tag = owner.item_tag;
                 continue while kind_for(tag).is_none() or tag == .const_def or tag == .static_def;
-                submitted.push(source.decl(j).unwrap());
-                group
+                batch
                     .push(
-                        Job
-                            .unit(
-                                UnitJob {
-                                    root: fc,
-                                    source: source,
-                                    decl: source.decl(j).unwrap(),
-                                    stage: .signatures,
-                                },
-                            ),
+                        Pending {
+                            source: i,
+                            module: source.hir.module.*.index(),
+                            decl: source.decl(j).unwrap(),
+                        },
                     );
             }
         }
-        let _ = threads.run(group)! {
-            _ => return error DriverErr.CompilationFailed,
+        run_units(fc, inputs, pool, batch.as_slice(), .signatures, failed.share())!;
+        for i in 0usize..batch.len() {
+            if fc.decls.signature(batch[i].decl.*).is_none() {
+                failed.report();
+            }
         }
         start = end;
     }
-    for i in 0usize..submitted.len() {
-        let id = submitted.get(i).unwrap();
-        return error DriverErr.CompilationFailed while fc.decls.signature(id).is_none();
-    }
+    return error DriverErr.CompilationFailed while failed.any();
 }
 
 fn index_impls(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
@@ -338,201 +368,15 @@ fn check_layouts(inputs: Slice<UnitInput>) -> !DriverErr void where quote fc: *F
     }
 }
 
-fn analyze_single_worker(
-    fc: *Fcu,
-    inputs: Slice<UnitInput>,
-    fuel: u64,
-    discard: bool,
-    revision: ?*revisions.Revision,
-) -> !DriverErr void {
-    let refreshing = if revision is edit? do { edit.incremental.* } else { false }
-
-    if refreshing {
-        signatures_inline(fc, inputs)!;
-    } else {
-        let indexed = index_impls(fc, inputs);
-        let checked = signatures_inline(fc, inputs);
-        indexed! {
-            err => {
-                fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
-                return error err;
-            },
-        }
-        checked!;
+-- HIR links are emitted in postorder. The leftmost descendant and the
+-- root bound the body in nodes, independent of comments and source offsets.
+fn body_weight(input: UnitInput, root: luna_hir.HirNodeId) -> u32 {
+    var first = root;
+    while input.hir.child(first, 0usize) is child? do {
+        break while child.index() >= first.index();
+        first = child;
     }
-
-    check_layouts<fc>(inputs)!;
-    constants.initializers(fc, inputs, fuel)!;
-
-    var pt = PerThread<fc>.new(0u8);
-    var local = Vec<Pending>.new();
-    var interfaces = Vec<Pending>.new();
-    var exits = Vec<Pending>.new();
-    var invalid_contract = false;
-    var specs = Vec<Pending>.new();
-    var consumers = Vec<Pending>.new();
-
-    for i in 0usize..inputs.len() {
-        continue while refreshing and not revision.unwrap().changed[i].*;
-        let input = inputs[i].*;
-
-        for j in 0usize..input.range.len_usize() {
-            let owner = input.hir.owners_slice()[j].*;
-            continue while not (owner.item_tag
-                matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
-            continue while derivations.template_member(input, owner)!;
-            let id = input.decl(j).unwrap();
-            let item = Pending { source: i, module: input.hir.module.*.index(), decl: id }
-            if owner.modifiers.is_spec {
-                specs.push(item);
-            }
-            if not owner.modifiers.is_spec or verify_units.has_spec_clauses(input, id) {
-                consumers.push(item);
-            }
-            continue while owner.body.is_none() or owner.item_tag == .fn_decl;
-
-            let pkg = if fc.decls.source(id) is src? do { src.pkg.index() } else { usize.MAX }
-            let job = Pending { source: i, module: item.module, decl: id, pkg: pkg }
-            if verify_units.exit_candidate(input, id) {
-                exits.push(job);
-            }
-            if luna_verify.boundary(fc, id) {
-                interfaces.push(job);
-            } else {
-                local.push(job);
-            }
-        }
-    }
-
-    -- Match the parallel registration barriers. Finish collecting source
-    -- indices, publish every spec view, then expand consumer contracts.
-    for view_phase in [true, false] {
-        let queue = if view_phase { specs.as_slice() } else { consumers.as_slice() }
-        for i in 0usize..queue.len() {
-            let item = queue[i].*;
-            verify_units.register(pt.ref, inputs[item.source].*, item.decl, .view_phase = view_phase)! {
-                _ => invalid_contract = true,
-            }
-        }
-    }
-    return error DriverErr.CompilationFailed while invalid_contract;
-    verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
-    verify_synthesized(fc, inputs)!;
-    local
-        .as_slice()
-        .sort_unstable_by(
-            |a, b|
-                do {
-                    let left_pkg = a.pkg.*;
-                    let right_pkg = b.pkg.*;
-                    if left_pkg != right_pkg {
-                        return left_pkg.cmp(right_pkg.ref);
-                    }
-                    let left = a.module.*;
-                    let right = b.module.*;
-
-                    if left == right {
-                        a.decl.*.raw_u32().cmp(b.decl.*.raw_u32().ref)
-                    } else {
-                        left.cmp(right.ref)
-                    }
-                },
-        );
-    let locals = local.as_slice();
-    let public_jobs = interfaces.as_slice();
-    var start = 0usize;
-
-    var checks = luna_verify.CallbackChecks.new();
-    var unavailable = Vec<usize>.new();
-    while start < local.len() {
-        let pkg = local[start].pkg.*;
-        let start_module = local[start].module.*;
-        var end = start + 1usize;
-
-        while
-            end < local.len()
-                and local[end].pkg.* == pkg
-                and (pkg != usize.MAX or local[end].module.* == start_module)
-        {
-            end += 1usize;
-        }
-
-        let batch = locals.slice(start, end).unwrap();
-        for bi in 0usize..batch.len() {
-            let item = batch[bi].*;
-            var src = inputs[item.source].*;
-            src.synth_decls = fc.decls;
-            let _ = ensure_fn_body(pt.ref, src, item.decl)! {
-                _ => continue,
-            }
-        }
-        var complete = true;
-        for i in 0usize..batch.len() {
-            if fc.decls.body(batch[i].decl.*).is_none() {
-                complete = false;
-                break;
-            }
-        }
-        if complete {
-            verify_units.publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref)! {
-                .CompilationFailed => complete = false,
-                err => return error err,
-            }
-        }
-        if not complete {
-            for bi in 0usize..batch.len() {
-                let m = batch[bi].module.*;
-                if not unavailable.as_slice().contains(m.ref) {
-                    unavailable.push(m);
-                }
-            }
-        }
-        start = end;
-    }
-
-    if unavailable.is_empty() {
-        var diagnostics = Vec<luna_base.CompilerDiag>.new();
-        let checked = checks.finish(fc)# {
-            emit_diag(d) => frontend.record(diagnostics.ref, d),
-        }
-        while diagnostics.pop() is d? do {
-            fc.report(d);
-        }
-        checked! {
-            _ => return error DriverErr.CompilationFailed,
-        }
-    }
-
-    var any_failed = false;
-    for i in 0usize..public_jobs.len() {
-        let item = public_jobs[i].*;
-        var src = inputs[item.source].*;
-        src.synth_decls = fc.decls;
-        let _ = ensure_fn_body(pt.ref, src, item.decl)! {
-            _ => {
-                any_failed = true;
-                continue;
-            },
-        }
-        if fc.decls.body(item.decl).is_none() {
-            any_failed = true;
-            continue;
-        }
-        if not unavailable.is_empty() {
-            let needs_group = luna_verify
-                .uses_local_summary(fc, item.decl, .unavailable = unavailable.as_slice())! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-            continue while needs_group;
-        }
-        let one_input = [src];
-        let one_batch =
-            [Pending { source: 0usize, module: src.hir.module.*.index(), decl: item.decl, pkg: item.pkg }];
-        verify_units.publish(pt.ref, one_input.as_slice(), one_batch.as_slice(), false, discard)! {
-            _ => any_failed = true,
-        }
-    }
-    return error DriverErr.CompilationFailed while not unavailable.is_empty() or any_failed;
+    root.raw_u32() - first.raw_u32() + 1u32
 }
 
 fn analyze(
@@ -546,12 +390,23 @@ fn analyze(
     let workers = (jobs == 0u16).select(1usize, jobs.as(usize));
     return error DriverErr.InvalidRequest while workers > 128usize;
     if workers == 1usize {
-        return analyze_single_worker(fc, inputs, fuel, discard, revision);
+        return analyze_inputs(fc, inputs, workers, null, fuel, discard, revision);
     }
     var threads = ThreadPool<Job>.new(workers)! {
         _ => return error DriverErr.CompilationFailed,
     }
+    analyze_inputs(fc, inputs, workers, threads.ref, fuel, discard, revision)
+}
 
+fn analyze_inputs(
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    workers: usize,
+    pool: ?*ThreadPool<Job>,
+    fuel: u64,
+    discard: bool,
+    revision: ?*revisions.Revision,
+) -> !DriverErr void {
     -- A signature may invoke a comptime method. Freeze the index after
     -- demanding its implementation heads and before submitting consumers.
     -- Even when an index fails, visit independent declarations for their
@@ -560,14 +415,14 @@ fn analyze(
 
     if refreshing {
         -- The revision barrier verified all impl and initializer inputs.
-        signatures(fc, inputs, threads.ref)!;
+        signatures(fc, inputs, pool)!;
     } else {
         let indexed = index_impls(fc, inputs);
 
         -- A failed method obligation does not erase unrelated impl heads.
         -- Keep the fully collected index through the diagnostic pass, then
         -- discard it before any body, constant or layout can consume it.
-        let checked = signatures(fc, inputs, threads.ref);
+        let checked = signatures(fc, inputs, pool);
         indexed! {
             err => {
                 fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
@@ -588,8 +443,8 @@ fn analyze(
     var interfaces = Vec<Pending>.new();
     var exits = Vec<Pending>.new();
     let invalid_contract = Failures.new();
-    var specs = TaskGroup<Job>.new();
-    var contracts = TaskGroup<Job>.new();
+    var specs = Vec<Pending>.new();
+    var contracts = Vec<Pending>.new();
 
     for i in 0usize..inputs.len() {
         continue while refreshing and not revision.unwrap().changed[i].*;
@@ -601,38 +456,17 @@ fn analyze(
                 matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
             continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
+            var job = Pending { source: i, module: input.hir.module.*.index(), decl: id }
             if owner.modifiers.is_spec {
-                specs
-                    .push(
-                        Job
-                            .unit(
-                                UnitJob {
-                                    root: fc,
-                                    source: input,
-                                    decl: id,
-                                    stage: .spec_views(invalid_contract.share()),
-                                },
-                            ),
-                    );
+                specs.push(job);
             }
             if not owner.modifiers.is_spec or verify_units.has_spec_clauses(input, id) {
-                contracts
-                    .push(
-                        Job
-                            .unit(
-                                UnitJob {
-                                    root: fc,
-                                    source: input,
-                                    decl: id,
-                                    stage: .contracts(invalid_contract.share()),
-                                },
-                            ),
-                    );
+                contracts.push(job);
             }
-            continue while owner.body.is_none() or owner.item_tag == .fn_decl;
-
-            let pkg = if fc.decls.source(id) is src? do { src.pkg.index() } else { usize.MAX }
-            let job = Pending { source: i, module: input.hir.module.*.index(), decl: id, pkg: pkg }
+            continue while owner.item_tag == .fn_decl;
+            let body? = owner.body else { continue; }
+            job.pkg = if fc.decls.source(id) is src? do { src.pkg.index() } else { usize.MAX }
+            job.weight = body_weight(input, body);
             if verify_units.exit_candidate(input, id) {
                 exits.push(job);
             }
@@ -650,12 +484,8 @@ fn analyze(
     -- own declaration. The failure flag lives until the group joins.
     -- Consumer contracts expand calls through the published spec paths.
     -- Joining the first group makes that lookup independent of worker order.
-    let _ = threads.run(specs)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
-    let _ = threads.run(contracts)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
+    run_units(fc, inputs, pool, specs.as_slice(), .spec_views, invalid_contract.share())!;
+    run_units(fc, inputs, pool, contracts.as_slice(), .contracts, invalid_contract.share())!;
     return error DriverErr.CompilationFailed while invalid_contract.any();
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
     verify_synthesized(fc, inputs)!;
@@ -699,8 +529,9 @@ fn analyze(
         }
 
         let batch = locals.slice(start, end).unwrap();
-        elaborate(fc, inputs, threads.ref, batch)!;
-        var complete = true;
+        let body_failures = Failures.new();
+        run_units(fc, inputs, pool, batch, .bodies, body_failures.share())!;
+        var complete = not body_failures.any();
         for i in 0usize..batch.len() {
             if fc.decls.body(batch[i].decl.*).is_none() {
                 complete = false;
@@ -709,7 +540,7 @@ fn analyze(
         }
         if complete {
             verify_units
-                .publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref, .pool = threads.ref)! {
+                .publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref, .pool = pool)! {
                 .CompilationFailed => complete = false,
                 err => return error err,
             }
@@ -747,9 +578,9 @@ fn analyze(
     let batch_width = workers * 8usize;
     while start < interfaces.len() {
         let end = (start + batch_width).min(interfaces.len());
-        elaborate(fc, inputs, threads.ref, public_jobs.slice(start, end).unwrap())!;
-
-        var verification_jobs = TaskGroup<Job>.new();
+        let batch = public_jobs.slice(start, end).unwrap();
+        run_units(fc, inputs, pool, batch, .bodies, failed.share())!;
+        var ready = Vec<Pending>.with_capacity(batch.len());
         for i in start..end {
             if fc.decls.body(public_jobs[i].decl.*).is_none() {
                 failed.report();
@@ -765,56 +596,14 @@ fn analyze(
                 }
                 continue while needs_group;
             }
-            let job = public_jobs[i].*;
-            verification_jobs
-                .push(
-                    Job
-                        .unit(
-                            UnitJob {
-                                root: fc,
-                                source: inputs[job.source].*,
-                                decl: job.decl,
-                                stage: .verify_public { failed: failed.share(), discard: discard },
-                            },
-                        ),
-                );
+            ready.push(public_jobs[i].*);
         }
 
         -- Join before elaborating more bodies to bound live IR storage.
-        let _ = threads.run(verification_jobs)! {
-            _ => return error DriverErr.CompilationFailed,
-        }
-
+        run_units(fc, inputs, pool, ready.as_slice(), .verify_public(discard), failed.share())!;
         start = end;
     }
     return error DriverErr.CompilationFailed while not unavailable.is_empty() or failed.any();
-}
-
-fn elaborate(
-    fc: *Fcu,
-    inputs: Slice<UnitInput>,
-    threads: *ThreadPool<Job>,
-    batch: Slice<Pending>,
-) -> !DriverErr void {
-    var group = TaskGroup<Job>.new();
-    for i in 0usize..batch.len() {
-        let item = batch[i].*;
-        group
-            .push(
-                Job
-                    .unit(
-                        UnitJob {
-                            root: fc,
-                            source: inputs[item.source].*,
-                            decl: item.decl,
-                            stage: .bodies,
-                        },
-                    ),
-            );
-    }
-    let _ = threads.run(group)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
 }
 
 test failed_private_groups_do_not_hide_independent_interface_errors {
