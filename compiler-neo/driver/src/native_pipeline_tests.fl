@@ -1110,6 +1110,12 @@ test native_two_word_overflow {
     assert_native_tpde_and_max_opt_exit("two-word-overflow", source, 42i32, .sysroot = "library");
 }
 
+test native_checked_address_and_replacement_cleanup {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/checked_address.fl").unwrap();
+    let src = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_native_tpde_and_max_opt_exit("checked-address", src.as_str(), 42i32, .sysroot = "library");
+}
+
 test native_two_word_radix_limits {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/radix_limits.fl").unwrap();
     let src = String.from_utf8(bytes.as_slice()).unwrap();

@@ -4,7 +4,6 @@ use mem.raw.{
     MemoryView,
     addresses_disjoint,
     align_up_usize,
-    checked_add_usize,
     checked_mul_usize,
     checked_stride_of,
     copy_bytes,
@@ -13,6 +12,7 @@ use mem.raw.{
     raw_read,
     raw_write,
     swap as raw_swap,
+    usize_max,
 }
 use numeric.comparison.{Eq, Ord, Order}
 use primitives.{Type, bool, usize, void}
@@ -41,19 +41,20 @@ pub struct Slice where T {
 
 ^attrs.compilation.inline_always
 fn slot_address(comptime T: Type, base: usize, index: usize) -> usize {
-    -- The layout query resolves at specialization. The dynamic index
-    -- and base still require checked arithmetic.
     let stride = Type.stride_of(T);
     if stride == 0 {
-        return Type.align_of(T);
-    }
-    let offset = checked_mul_usize(index, stride) match {
-        value? => value,
-        null => runtime_abort(),
-    }
-    checked_add_usize(base, offset) match {
-        addr? => addr,
-        null => runtime_abort(),
+        Type.align_of(T)
+    } else {
+        -- Keep the trap at the access and the constant stride at the check.
+        -- Neither the product nor the address may wrap for a real element.
+        if stride > 1usize and index > usize_max() / stride {
+            runtime_abort();
+        }
+        let address = base +% (index *% stride);
+        if address < base {
+            runtime_abort();
+        }
+        address
     }
 }
 
@@ -1467,7 +1468,7 @@ impl Index<usize> for Slice<T> where T {
 
     fn index(*self, idx: usize) -> &self.* *T {
         assumes idx < self.len();
-        unsafe { raw_ptr(T, slot_address(T, self.as_addr(), idx)) }
+        unsafe { raw_ptr(T, slot_address(T, self.raw_addr.*, idx)) }
     }
 }
 

@@ -142,8 +142,7 @@ pub pure fn usize_max() -> usize = 0usize -% 1usize;
 ^attrs.compilation.inline_always
 pub pure fn checked_add_usize(a: usize, b: usize) -> ?usize {
     let sum = a +% b;
-    return null while sum < a;
-    sum
+    if sum < a { null } else { sum }
 }
 
 pub pure fn checked_sub_usize(a: usize, b: usize) -> ?usize {
@@ -153,13 +152,11 @@ pub pure fn checked_sub_usize(a: usize, b: usize) -> ?usize {
     a - b
 }
 
--- Put the usual constant stride in the divisor. The nonzero guard
--- makes the quotient valid at every target width, including 128 bits.
+-- Ask for the unsigned overflow bit directly. In particular a stride of
+-- zero always succeeds and does not require a guarded division.
 ^attrs.compilation.inline_always
 pub pure fn checked_mul_usize(a: usize, b: usize) -> ?usize {
-    return 0usize while b == 0usize;
-    return null while a > usize_max() / b;
-    a *% b
+    if math_ext.mul_overflow(a, b) { null } else { a *% b }
 }
 
 pub pure fn align_up_usize(value: usize, align: usize) -> ?usize {
@@ -230,15 +227,12 @@ where
     outcomes empty_effect(),
 {
     let elem = Type.size_of(T);
-    let byte_offset = checked_mul_usize(count, elem) match {
-        value? => value,
-        null => 0,
-    }
-    let next = checked_add_usize(ptr_addr(ptr), byte_offset) match {
-        value? => value,
-        null => 0,
-    }
-    raw_ptr(T, next)
+    -- Preserve the two different fallbacks: offset overflow selects the
+    -- original pointer, whereas address overflow selects address zero.
+    let base = ptr_addr(ptr);
+    let offset = if elem == 0 or count > usize_max() / elem { 0usize } else { count *% elem }
+    let next = base +% offset;
+    raw_ptr(T, if next < base { 0usize } else { next })
 }
 
 pub unsafe fn ptr_sub(ptr: *T, count: usize) -> &ptr *T
