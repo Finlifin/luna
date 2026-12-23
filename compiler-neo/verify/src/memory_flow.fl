@@ -276,6 +276,7 @@ impl:origins Analysis {
                             .local(local),
                             source,
                             .component = component,
+                            .sum_payload = unwrapped_sum,
                             .preserve = payload.is_none() or component.is_some(),
                         )!;
                 }

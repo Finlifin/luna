@@ -54,6 +54,31 @@ fn operand(
     origins.get(0usize)
 }
 
+-- An element moved out of a typed input retains its own dependencies,
+-- not the address of the receiver. This evidence is valid for forwarding
+-- effects only: it does not restore the field order of a returned value.
+fn transported_argument(
+    graph: *DependencyGraph,
+    value: ExprId,
+    expected: Place,
+) -> !VerifyErr bool {
+    return false while expected.root != .param
+        or expected.carried
+        or expected.projection.is_some()
+        or builtin.math.bit_and(expected.indirect, 1u32) == 0u32
+        or expected.field_from_end(0u32) != 0u32;
+    var found = false;
+    for i in 0usize..graph.edges.len() {
+        let edge = graph.edges[i].*;
+        continue while edge.slot != .register(value);
+        edge.validate(value)!;
+        return false while found or edge.place != expected or not edge.transported_element or not edge.whole_element
+            or edge.layout_owner.is_some() or edge.projected_result;
+        found = true;
+    }
+    found
+}
+
 fn matches_site(
     body: *BodyIr,
     graph: *DependencyGraph,
@@ -75,8 +100,10 @@ fn matches_site(
             let item = facts[i + 1usize + j].*;
             return error VerifyErr.CfgMalformed while item.action != .call_argument
                 or item.place != function;
-            let actual = operand(body, graph, scoped, site.argument(body, j)!)!;
-            same = same and actual == item.target;
+            let value = site.argument(body, j)!;
+            let actual = operand(body, graph, scoped, value)!;
+            same = same and (actual == item.target
+                or (actual.is_none() and transported_argument(graph, value, item.target)!));
         }
         return true while same;
     }
@@ -383,4 +410,31 @@ test callback_result_coverage_requires_every_arm_and_a_bounded_search {
             guards_cover(p, views.as_slice(), 2usize, selected.ref, id, fuel.ref, 0u32)
                 matches error VerifyErr.MemoryBudgetExceeded(_),
         );
+}
+
+test callback_argument_preserves_unique_element_source_only {
+    let id = ExprId.new(0u32).unwrap();
+    let owner = Place { root: .param, ordinal: 0u32 }
+    let first = owner.project(0u32, id).unwrap().pointee(id).unwrap();
+    let other = owner.project(1u32, id).unwrap().pointee(id).unwrap();
+    var g = DependencyGraph {}
+    g.depend(.register(id), first, .transported_element = true);
+    std.panic.assert(transported_argument(g.ref, id, first).unwrap());
+    std.panic.assert(not transported_argument(g.ref, id, other).unwrap());
+    std.panic.assert(not transported_argument(g.ref, id, owner).unwrap());
+    let payload = owner.payload(1u32, 0u32, id).unwrap();
+    let extracted = ExprId.new(1u32).unwrap();
+    let packed = ExprId.new(2u32).unwrap();
+    let mut_path = ExprId.new(3u32).unwrap();
+    g.transfer(.register(id), .register(extracted), id, .component = payload, .sum_payload = true, .preserve = true).unwrap();
+    std.panic.assert(transported_argument(g.ref, extracted, first).unwrap());
+    g.transfer(.register(extracted), .register(packed), id).unwrap();
+    std.panic.assert(not transported_argument(g.ref, packed, first).unwrap());
+    g.transfer(.register(id), .register(mut_path), id, .component = payload, .preserve = true).unwrap();
+    std.panic.assert(not transported_argument(g.ref, mut_path, first).unwrap());
+    var joined = g.copy();
+    joined.depend(.register(id), other, .transported_element = true);
+    std.panic.assert(not transported_argument(joined.ref, id, first).unwrap());
+    g.depend(.register(id), first);
+    std.panic.assert(not transported_argument(g.ref, id, first).unwrap());
 }

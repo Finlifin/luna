@@ -510,6 +510,10 @@ struct Link {
     -- view into the container's backing buffer (`&self.buffer()`).
     transported_element: bool = false,
 
+    -- Element provenance can survive repacking; forwarding a callback
+    -- argument additionally requires the complete, unmodified value.
+    whole_element: bool = false,
+
     -- A complete formal still has its own field order. A new aggregate
     -- merely inherits its operands' origins, not their field numbering.
     structural: bool = false,
@@ -657,6 +661,7 @@ impl DependencyGraph {
             merged.capture_entry = existing.capture_entry and link.capture_entry;
             merged.projected_result = existing.projected_result and link.projected_result;
             merged.transported_element = existing.transported_element and link.transported_element;
+            merged.whole_element = existing.whole_element and link.whole_element;
             if
                 existing.killed.is_none()
                     and (link.killed.is_some()
@@ -721,6 +726,7 @@ impl DependencyGraph {
         .capture_entry: bool = false,
         .projected_result: bool = false,
         .transported_element: bool = false,
+        .whole_element: bool = true,
         .layout_owner: ?Place = null,
         .created: ?ExprId = null,
     ) {
@@ -737,6 +743,7 @@ impl DependencyGraph {
                         projected_result: projected_result,
                         capture_entry: capture_entry,
                         transported_element: transported_element,
+                        whole_element: transported_element and whole_element,
                         structural: structural,
                         layout_owner: layout_owner,
                         created: origin,
@@ -770,6 +777,7 @@ impl DependencyGraph {
         id: ExprId,
         .preserve: bool = false,
         .component: ?Place = null,
+        .sum_payload: bool = false,
         .project: ?u32 = null,
         .layout: bool = false,
     ) -> !VerifyErr void {
@@ -807,6 +815,9 @@ impl DependencyGraph {
                         and not fresh
                         and project.is_none()
                         and not (link.structural and component.is_some()),
+                    .whole_element = link.whole_element and preserve
+                        and (component.is_none()
+                            or (sum_payload and component.unwrap().depth == 2u32)),
                     .structural = preserve and link.structural,
                     .layout_owner = region,
                     .created = if fresh { id } else { link.created },
