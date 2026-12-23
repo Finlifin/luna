@@ -39,7 +39,17 @@ where
     pub fn is_empty(*self) -> bool = self.table.is_empty();
     pub fn lookup(*self, value: *T) -> ?Idx<Tag> = self.table.lookup(value);
 
-    pub fn try_intern(*self, value: T) -> !AllocErr Idx<Tag> {
+    pub fn try_intern(*self, value: T) -> !AllocErr Idx<Tag>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
+                and read(value'reach, .heap)
+                and write(.heap)
+                and connect(value'cell, self)
+                and kill(self.table.storage.insertion_view(), .heap)
+                and value'drop_outcomes
+                and system(),
+    {
         let hash = value_hash(value.ref);
         if self.table.find(hash, value.ref) is id? do {
             return id;
@@ -47,7 +57,17 @@ where
         self.table.storage.insert_new(hash, value)
     }
 
-    pub fn intern(*self, value: T) -> !DecideAllocErr(alloc) Idx<Tag> {
+    pub fn intern(*self, value: T) -> !DecideAllocErr(alloc) Idx<Tag>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
+                and read(value'reach, .heap)
+                and write(.heap)
+                and connect(value'cell, self)
+                and kill(self.table.storage.insertion_view(), .heap)
+                and value'drop_outcomes
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_intern(value))
     }
 

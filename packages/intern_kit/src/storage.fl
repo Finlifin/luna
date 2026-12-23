@@ -31,6 +31,10 @@ pure fn advance(slot: usize, capacity: usize) -> usize {
 impl Storage<Tag, T, A, alloc> where Tag, T, A :- Allocator, quote alloc: lift *A {
     spec fn buffer(*self) -> MemoryView = self.rows.buffer();
 
+    -- Rehashing replaces the probe index independently of dense row
+    -- growth. Only the rows participate in the value pointer view.
+    spec fn insertion_view(*self) -> MemoryView = union_view(self.rows.buffer(), self.slots.buffer());
+
     fn new() -> Self {
         Self { slots: Vec<?Idx<Tag>, .A = A, .allocator = alloc>.new(), rows: IndexVec<Tag, Row<T>, .A = A, .allocator = alloc>.new() }
     }

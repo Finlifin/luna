@@ -106,23 +106,63 @@ where
         self.nodes.insert_new(hash, Node<T, Tag, A, alloc> { label: label, edges: edges })
     }
 
-    pub fn try_intern(*self, label: T, children: Slice<Idx<Tag>>) -> ![AllocErr, HashConsErr] Idx<Tag> {
+    pub fn try_intern(*self, label: T, children: Slice<Idx<Tag>>) -> ![AllocErr, HashConsErr] Idx<Tag>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), label'cell)
+                and read(label'reach, children, .heap)
+                and write(.heap)
+                and connect(label'cell, self)
+                and kill(self.nodes.insertion_view(), .heap)
+                and label'drop_outcomes
+                and system(),
+    {
         let hash = self.digest(label.ref, children)!;
         self.insert_checked(hash, label, children)
     }
 
-    pub fn intern(*self, label: T, children: Slice<Idx<Tag>>) -> !DecideAllocErr(alloc) !HashConsErr Idx<Tag> {
+    pub fn intern(*self, label: T, children: Slice<Idx<Tag>>) -> !DecideAllocErr(alloc) !HashConsErr Idx<Tag>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), label'cell)
+                and read(label'reach, children, .heap)
+                and write(.heap)
+                and connect(label'cell, self)
+                and kill(self.nodes.insertion_view(), .heap)
+                and label'drop_outcomes
+                and system(),
+    {
         let hash = self.digest(label.ref, children)!;
         deliver_alloc<alloc>(self.insert_checked(hash, label, children))
     }
 
-    pub fn try_leaf(*self, label: T) -> !AllocErr Idx<Tag> {
+    pub fn try_leaf(*self, label: T) -> !AllocErr Idx<Tag>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), label'cell)
+                and read(label'reach, .heap)
+                and write(.heap)
+                and connect(label'cell, self)
+                and kill(self.nodes.insertion_view(), .heap)
+                and label'drop_outcomes
+                and system(),
+    {
         let empty = Slice<Idx<Tag>>.empty();
         let hash = Self.seed(label.ref, 0usize).finish();
         self.insert_checked(hash, label, empty)
     }
 
-    pub fn leaf(*self, label: T) -> !DecideAllocErr(alloc) Idx<Tag> {
+    pub fn leaf(*self, label: T) -> !DecideAllocErr(alloc) Idx<Tag>
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), label'cell)
+                and read(label'reach, .heap)
+                and write(.heap)
+                and connect(label'cell, self)
+                and kill(self.nodes.insertion_view(), .heap)
+                and label'drop_outcomes
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_leaf(label))
     }
 
