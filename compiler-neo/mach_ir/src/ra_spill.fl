@@ -7,7 +7,7 @@
 -}
 use errors.RegAllocErr;
 use ids.{MachBlockId, PReg, PhysLoc, VReg}
-use ir.{EditMove, MachFunc, MachOperand, RegClass, RegTargetConfig}
+use ir.{EditMove, MachFunc, MachOperand, RegClass, RegTargetConfig, SpillSlotDesc}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -52,6 +52,55 @@ fn pick_bank_scratch(bk: usize, target: RegTargetConfig, forbidden_mask: u32) ->
             if builtin.math.bit_and(forbidden_mask, 1u32) == 0u32 { PReg.flags_reg() } else { null }
         },
     }
+}
+
+-- Indexed stores can require three independently spilled inputs. Borrow
+-- an allocable register only for the instruction, after existing pre-edits
+-- and before existing restores. Save the entire register even for a narrow
+-- reload: an unrelated live-through value may occupy all 64 bits.
+fn borrow_input_register(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+    forbidden: u32,
+    bid: MachBlockId,
+    pos: u32,
+    restores: *Vec<EditMove>,
+    homes: *Vec<PhysLoc>,
+    ordinal: usize,
+) -> !RegAllocErr PReg
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), restores, homes, .heap)
+            and kill(func.state_view(), homes.buffer(), restores.buffer(), .heap)
+            and system(),
+{
+    let allowed = builtin.math.bit_and(target.gpr_allocable_mask, target.gpr_caller_saved_mask);
+    let mask = builtin.math.bit_and(allowed, builtin.math.bit_xor(forbidden, u32.MAX));
+    return error RegAllocErr.NoAllocatableRegister while mask == 0u32;
+    let reg = PReg.gp(mask.trailing_zeros().as(u8)).unwrap();
+    if ordinal == homes.len() {
+        let slot = func.try_add_spill_slot(
+            SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill },
+        )! {
+            _ => return error RegAllocErr.NoAllocatableRegister,
+        }
+        homes.push(PhysLoc.from_stack(slot.raw_u32()).unwrap());
+    }
+    let home = homes[ordinal].*;
+    let loc = PhysLoc.from_reg(reg);
+    func.try_record_edit(EditMove {
+        block: bid, pos_in_block: pos, before_inst: true,
+        src: loc, dst: home, reg_class: .gpr64,
+    })! {
+        _ => return error RegAllocErr.NoAllocatableRegister,
+    }
+    restores.push(EditMove {
+        block: bid, pos_in_block: pos, before_inst: false,
+        src: home, dst: loc, reg_class: .gpr64,
+    });
+    reg
 }
 
 -- Allocate a temp VReg aliased to `orig_v`, pin it to `dst_pr`, emit a pre-instruction
@@ -163,6 +212,7 @@ where
 {
     var materialized = 0u32;
     var post_def_edits = Vec<EditMove>.new();
+    var borrow_homes = Vec<PhysLoc>.new();
 
     -- Reusable per-instruction scratch tables hoisted outside all block/inst loops.
     var reloaded_orig = Vec<VReg>.new();
@@ -220,6 +270,7 @@ where
 
             -- Pass 2: materialize all spilled/remat USE operands (plus partial-spill `tied_use_vreg`
             -- pairs in both directions) with pre-instruction reloads/moves.
+            var borrowed = 0usize;
             var use_scratch_used = Array<u32, 4usize>.from_repeat(0u32);
             reloaded_orig.clear();
             reloaded_temp.clear();
@@ -408,8 +459,16 @@ where
                 }
 
                 let forbid = builtin.math.bit_or(inst_occupied[bk].*, use_scratch_used[bk].*);
-                let sc? = pick_bank_scratch(bk, target, forbid) else {
-                    return error RegAllocErr.NoAllocatableRegister;
+                let sc = if pick_bank_scratch(bk, target, forbid) is scratch? do {
+                    scratch
+                } else {
+                    return error RegAllocErr.NoAllocatableRegister while bk != 0usize
+                        or op.role != .use_vreg or row.flags.is_call or row.flags.is_terminator;
+                    let reg = borrow_input_register(
+                        func, target, forbid, bid, ii.as(u32), post_def_edits.ref, borrow_homes.ref, borrowed,
+                    )!;
+                    borrowed += 1usize;
+                    reg
                 }
                 let tv =
                     pin_temp_vreg_with_pre_edit(

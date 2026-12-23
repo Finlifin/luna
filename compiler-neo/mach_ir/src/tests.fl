@@ -1751,6 +1751,44 @@ test unison_falls_back_without_overwriting_spilled_or_remat_vregs {
     std.panic.assert_eq(f.assigned_loc(v_remat).unwrap(), remat_loc);
 }
 
+test three_spilled_inputs_preserve_live_through_registers {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let block = f.add_block().unwrap();
+    let target = RegTargetConfig.x86_64_sysv();
+    let live = f.new_vreg(.gpr64).unwrap();
+    let pinned = f.new_vreg(.gpr64).unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+    let rcx = PReg.gp(1u8).unwrap();
+    f.assign_vreg(live, PhysLoc.from_reg(rcx)).unwrap();
+    f.assign_vreg(pinned, PhysLoc.from_reg(rax)).unwrap();
+    var args = Vec<VReg>.new();
+    args.push(live);
+    args.push(pinned);
+    var ops = Vec<MachOperand>.new();
+    ops.push(MachOperand.fixed_use_reg(pinned, .gpr64, rax));
+    for _ in 0usize..3usize {
+        let input = f.new_vreg(.gpr64).unwrap();
+        let slot = f.add_spill_slot(
+            SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill },
+        ).unwrap();
+        f.assign_vreg(input, PhysLoc.from_stack(slot.raw_u32()).unwrap()).unwrap();
+        args.push(input);
+        ops.push(MachOperand.use_reg(input, .gpr64));
+    }
+    let first = f.push_inst(1u16, ops.as_slice()).unwrap();
+    let second = f.push_inst(1u16, ops.as_slice()).unwrap();
+    let last = f.push_inst(2u16, [MachOperand.use_reg(live, .gpr64)].as_slice()).unwrap();
+    f.set_block_contents(
+        block, [first, second, last].as_slice(), args.as_slice(), Slice<MachBlockId>.empty(),
+        Slice<MachBlockId>.empty(), Slice<VReg>.empty(),
+    ).unwrap();
+    std.panic.assert_eq(materialize_spills_and_remats(f.ref, target).unwrap(), 6u32);
+    std.panic.assert_eq(f.spill_slot_count(), 4usize);
+    std.panic.assert_eq(materialize_spills_and_remats(f.ref, target).unwrap(), 0u32);
+    verify_allocation(f.ref, target).unwrap();
+}
+
+
 test wave3_materialize_two_spilled_sources_and_spilled_def_uses_scratch0_and_scratch1 {
     var strings = StringPool.new();
     let sym = strings.intern("demo.wave3_2spill").unwrap();
