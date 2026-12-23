@@ -531,6 +531,35 @@ test sse2_avx2_vex2_vex3_and_avx512_evex_byte_exact {
     std.panic.assert(bad_zero_mask matches error X86EncodeErr.InvalidEvexMask);
 }
 
+test unsigned_float_conversion_preserves_the_low_bit_in_spill_registers {
+    let kinds = [FlowScalarConvKind.u64_to_f32, FlowScalarConvKind.u64_to_f64];
+    for i in 0usize..kinds.len() {
+        var code = CodeBuffer.new();
+        code.try_emit_float_conv_gp(Gpr64.r11, Gpr64.r11, kinds[i].*)! {
+            _ => std.panic.panic("unsigned float conversion failed"),
+        }
+        code.resolve_fixups()! {
+            _ => std.panic.panic("unresolved conversion branch"),
+        }
+        -- The negative signed half of the input range must shift the
+        -- original, then use carry to make odd values sticky. The skip
+        -- target must land at the signed conversion for both precisions.
+        let high = [
+            0x49u8, 0xC1u8, 0xEBu8, 1u8,
+            0x0Fu8, 0x83u8, 4u8, 0u8, 0u8, 0u8,
+            0x49u8, 0x83u8, 0xCBu8, 1u8,
+        ];
+        let bytes = code.as_bytes();
+        let start = 9usize + bytes[5usize].*.as(usize);
+        std.panic.assert_eq(bytes[3usize].*, 0x0Fu8);
+        std.panic.assert_eq(bytes[4usize].*, 0x88u8);
+        for j in 0usize..high.len() {
+            std.panic.assert_eq(bytes[start + j].*, high[j].*);
+        }
+        std.panic.assert_eq(bytes[start + high.len()].*, if i == 0usize { 0xF3u8 } else { 0xF2u8 });
+    }
+}
+
 test forward_and_backward_branch_fixups_and_errors {
     var code = CodeBuffer.new();
     let loop_head = code.alloc_label()! {

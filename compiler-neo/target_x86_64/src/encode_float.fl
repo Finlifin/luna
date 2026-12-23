@@ -1011,19 +1011,30 @@ where
                 self.try_jmp_label(done_lbl)!;
                 self.bind_label(hi_lbl)!;
 
-                -- Round-to-odd `(src >> 1) | (src & 1)` preserves exact IEEE-754 rounding!
-                self.try_mov_rr64(Gpr64.r11, src)!;
-                self.try_shr_ri8(Gpr64.r11, 1u8)!;
-                if dst != src {
-                    self.try_mov_rr64(dst, src)!;
+                -- Round to odd before doubling. A spill can put either
+                -- operand in the usual scratch register. In that case
+                -- recover the discarded bit from CF without a second GPR.
+                let half = if dst == Gpr64.r11 or src == Gpr64.r11 {
+                    if dst != src { self.try_mov_rr64(dst, src)!; }
+                    self.try_shr_ri8(dst, 1u8)!;
+                    let even = self.try_alloc_label()!;
+                    self.try_jcc_label(CondCode.ae, even)!;
+                    self.try_or_ri32(dst, 1i32)!;
+                    self.bind_label(even)!;
+                    dst
+                } else {
+                    self.try_mov_rr64(Gpr64.r11, src)!;
+                    self.try_shr_ri8(Gpr64.r11, 1u8)!;
+                    if dst != src { self.try_mov_rr64(dst, src)!; }
+                    self.try_and_ri32(dst, 1i32)!;
+                    self.try_or_rr64(Gpr64.r11, dst)!;
+                    Gpr64.r11
                 }
-                self.try_and_ri32(dst, 1i32)!;
-                self.try_or_rr64(Gpr64.r11, dst)!;
                 if is_f32 {
-                    self.try_cvtsi2ss_xr64(x14, Gpr64.r11)!;
+                    self.try_cvtsi2ss_xr64(x14, half)!;
                     self.try_addss(x14, x14)!;
                 } else {
-                    self.try_cvtsi2sd_xr64(x14, Gpr64.r11)!;
+                    self.try_cvtsi2sd_xr64(x14, half)!;
                     self.try_addsd(x14, x14)!;
                 }
                 self.bind_label(done_lbl)!;
