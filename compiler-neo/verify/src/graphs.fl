@@ -9,7 +9,16 @@ use passes.{MemoryIssue, VerifyErr}
 use places.{Action, Fact, Place, Root}
 use std.prelude.*;
 
+-- Offsets in BodyIr.extra, independent of the borrowed expression view.
+struct ClosureScope {
+    parameters: luna_base.ExtraSlice,
+    captures: luna_base.ExtraSlice,
+}
+
+derive Clone, Copy for ClosureScope;
+
 struct ResourceGraph {
+    scope: ?ClosureScope = null,
     facts: Vec<Fact> = Vec<Fact>.new(),
     sites: Vec<ExprId> = Vec<ExprId>.new(),
     obligations: Vec<Fact> = Vec<Fact>.new(),
@@ -887,6 +896,7 @@ impl DependencyGraph {
         .ptc: ?*luna_resolution.PtcSolver = null,
     ) {
         self.clear_isolated_place(p);
+        let scope = if resources is res? do { res.scope.* } else { null }
         return while self.edges.is_empty();
         for i in 0usize..self.edges.len() {
             var link = self.edges[i].*;
@@ -906,7 +916,7 @@ impl DependencyGraph {
                     and not link.structural
                     and link.place.covers(p)
                     and link.place.depth < p.depth
-                    and alias_domain.slot_is_direct_pointer_to_place(fc, body, link.slot, link.place, p);
+                    and alias_domain.slot_is_direct_pointer_to_place(fc, body, link.slot, link.place, p, .scope = scope);
             continue while not layout_only
                 and (link.structural or ptr_slot)
                 and link.place.covers(p)
@@ -927,6 +937,7 @@ impl DependencyGraph {
                                 p,
                                 link.place,
                                 .drop_trait = drop_tr,
+                                .scope = scope,
                             )))
                     and alias_domain.transported_element_buffer_disjoint(p, link.place);
 
@@ -939,8 +950,8 @@ impl DependencyGraph {
                     or proof.separated(p, link.place, .fc = fc);
                 if fc is unit? do {
                     if body is ir? do {
-                        continue while alias_domain.param_is_open_by_value(unit, ir, p)
-                            or alias_domain.param_is_open_by_value(unit, ir, link.place);
+                        continue while alias_domain.param_is_open_by_value(unit, ir, p, .scope = scope)
+                            or alias_domain.param_is_open_by_value(unit, ir, link.place, .scope = scope);
                         continue while not alias_domain
                             .kill_may_invalidate_view(
                                 unit,
@@ -950,6 +961,7 @@ impl DependencyGraph {
                                 .ptc = ptc,
                                 .drop_trait = proof.drop_trait.*,
                                 .alloc_only = alloc_only,
+                                .scope = scope,
                             );
                     }
                 }

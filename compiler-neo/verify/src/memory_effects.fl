@@ -315,6 +315,71 @@ fn isolated_direct_disjoint(other: Place, local_ordinal: u32) -> bool {
     other.root == .stack and other.ordinal != local_ordinal
 }
 
+-- A carried argument can inherit a private stack address via any
+-- number of pointer copies. Follow the dependency graph, independent
+-- of how the caller built that argument. Joins intersect the escape
+-- mask but union origins, so both tests must hold on every path.
+fn private_carried_disjoint(
+    fc: *Fcu,
+    body: *BodyIr,
+    graph: *DependencyGraph,
+    actual: ExprId,
+    direct: Place,
+    other: Place,
+) -> bool {
+    return false while direct.root != .stack or direct.depth != 0u32 or direct.ordinal >= 64u32
+        or other.root != .stack or other.ordinal == direct.ordinal or other.indirect == 0u32;
+    let flag = 1u64.wrapping_shl(direct.ordinal);
+    return false while builtin.math.bit_and(graph.unescaped_addr_mask.*, flag) == 0u64;
+    let local? = body.locals_slice().get(direct.ordinal.as(usize)) else { return false; }
+    return false while local.is_param or local.is_env_param or not element_origins.scalar(fc.pool, local.ty.core);
+
+    -- Only the argument itself can package this address. Every other
+    -- carrier must be an ordinary pointer to the same scalar type.
+    var registers = std.collections.HashSet<ExprId>.new();
+    var aliases = std.collections.HashSet<LocalIdx>.new();
+    for i in 0usize..graph.edges.len() {
+        let edge = graph.edges[i].*;
+        continue while edge.place.root != .stack or edge.place.ordinal != direct.ordinal;
+        return false while edge.place != direct or edge.killed.is_some() or edge.invalidated.is_some()
+            or edge.layout_owner.is_some() or edge.transported_element or edge.projected_result;
+        edge.slot match {
+            .payload(_) => return false,
+            .local(slot) => {
+                let meta? = body.locals_slice().get(slot.index()) else { return false; }
+                return false while slot.raw_u32() == other.ordinal or meta.is_mutable
+                    or meta.is_param or meta.is_env_param;
+                let _ = aliases.insert(slot);
+            },
+            .register(id) => {
+                let _ = registers.insert(id);
+                continue while id == actual;
+            },
+        }
+        let core? = alias_domain.slot_type(body, edge.slot) else { return false; }
+        return false while fc.pool.tag_of(core) != RawTermTag.pointer
+            or fc.pool.data_of(core) != local.ty.core.raw_u32();
+    }
+    return false while not registers.contains(actual) or aliases.is_empty();
+
+    -- Reject address-taken aliases and carriers that merge more than
+    -- one origin. An alias of a pointer slot is a second way to publish
+    -- its pointee, even if the original local was never written.
+    for i in 0usize..graph.edges.len() {
+        let edge = graph.edges[i].*;
+        continue while edge.place == direct;
+        if edge.place.root == .stack {
+            let owner? = LocalIdx.new(edge.place.ordinal) else { return false; }
+            return false while aliases.contains(owner);
+        }
+        edge.slot match {
+            .register(id) => return false while registers.contains(id),
+            .local(slot) or .payload(slot) => return false while aliases.contains(slot),
+        }
+    }
+    true
+}
+
 fn isolated_facts(facts: Slice<Fact>) -> bool {
     for i in 0usize..facts.len() {
         let act = facts[i].action.*;
@@ -1301,10 +1366,16 @@ impl Analysis {
                                         p,
                                         t,
                                         .drop_trait = self.output.resources.drop_trait.*,
+                                        .scope = self.output.resources.scope.*,
                                     ));
-                    if not isolated_sep {
-                        self.output.resources.require_separation(p, t, id, .fc = self.fc.*)!;
+                    continue while isolated_sep;
+                    let formal = if p.indirect == 0u32 { f.place } else { f.target }
+                    if formal.carried and formal.root == .param and formal.depth == 0u32 {
+                        let actual = site.argument(self.body.*, formal.ordinal.as(usize))!;
+                        let (direct, other) = if p.indirect == 0u32 { (p, t) } else { (t, p) }
+                        continue while private_carried_disjoint(self.fc.*, self.body.*, graph, actual, direct, other);
                     }
+                    self.output.resources.require_separation(p, t, id, .fc = self.fc.*)!;
                     continue;
                 }
 
@@ -1842,6 +1913,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
         let v = BodyExprView<.body = body> { id: expr }
         let .closure(c) = v else { return error VerifyErr.CfgMalformed; }
         ctx.captures.* = c.captures;
+        ctx.output.resources.scope.* = graphs.ClosureScope { parameters: c.parameters, captures: c.captures }
 
         for i in 0usize..c.parameters.len_usize() {
             let slot =

@@ -128,6 +128,7 @@ fn transported_prefix_is_owning_container(
     kill_place: Place,
     view_place: Place,
     .drop_trait: ?DeclId = null,
+    .scope: ?graphs.ClosureScope = null,
 ) -> bool {
     let unit? = fc else { return false; }
     let ir? = body else { return false; }
@@ -162,7 +163,7 @@ fn transported_prefix_is_owning_container(
         _ => return false,
     }
     var st = PlaceStorage {}
-    return false while not resolve_place_storage(unit, ir, prefix, st.ref, .allow_stack = true);
+    return false while not resolve_place_storage(unit, ir, prefix, st.ref, .allow_stack = true, .scope = scope);
     let .direct_slot { ty, owner_ty: _ } = st.region else { return false; }
     let rt = resolve_in_env(unit.pool, ty, st.env.as_slice());
     let tag = unit.pool.tag_of(rt.core);
@@ -186,6 +187,7 @@ fn slot_is_direct_pointer_to_place(
     slot: graphs.Slot,
     place: Place,
     kill_place: Place,
+    .scope: ?graphs.ClosureScope = null,
 ) -> bool {
     let unit? = fc else { return false; }
     let ir? = body else { return false; }
@@ -199,7 +201,7 @@ fn slot_is_direct_pointer_to_place(
     let slot_pt = peel_type(pool, raw_pt);
     return false while is_opaque_or_raw(pool, slot_pt, true);
     var st = PlaceStorage {}
-    return false while not resolve_place_storage(unit, ir, place, st.ref, .allow_stack = true);
+    return false while not resolve_place_storage(unit, ir, place, st.ref, .allow_stack = true, .scope = scope);
     let .direct_slot { ty, owner_ty: _ } = st.region else { return false; }
     let place_rt = resolve_in_env(pool, ty, st.env.as_slice());
     return false while not place_rt.env.is_empty();
@@ -242,6 +244,36 @@ fn formal_type_ref(body: *luna_body_ir.BodyIr, root: places.Root, ordinal: u32) 
         }
     }
     null
+}
+
+-- Closure parameters and captures are indexed within the closure, not
+-- within its factory. A capture and a runtime quote can share an ordinal
+-- in the flat Place encoding. Do not use either type if that is ambiguous.
+fn scoped_formal(
+    body: *luna_body_ir.BodyIr,
+    root: places.Root,
+    ordinal: u32,
+    scope: ?graphs.ClosureScope,
+) -> ?TypeRef {
+    let c? = scope else { return formal_type_ref(body, root, ordinal); }
+    let words = body.extra_slice();
+    let i = ordinal.as(usize);
+    if root == .param {
+        return null while i >= c.parameters.len_usize();
+        let slot = words.get(c.parameters.start_usize() + i)?;
+        return body.locals_slice().get(slot.as(usize))?.ty;
+    }
+    return null while root != .env_param or i >= c.captures.len_usize() / 4usize;
+    let at = c.captures.start_usize() + 4usize * i;
+    let slot = words.get(at)?;
+    let ty = body.locals_slice().get(slot.as(usize))?.ty;
+    return null while ty.core.raw_u32() != words.get(at + 1usize)?
+        or ty.env.raw_u32() != words.get(at + 2usize)?;
+    let quotes = body.env_params_slice();
+    for j in 0usize..quotes.len() {
+        return null while quotes[j].hole_index.*.as(u32) == ordinal and quotes[j].local.*.raw_u32() != slot;
+    }
+    ty
 }
 
 fn param_type_ref(body: *luna_body_ir.BodyIr, ordinal: u32) -> ?TypeRef =
@@ -604,9 +636,14 @@ fn resolve_unary_child(pool: *SemanticPool, term: TermId, env: Slice<TermId>) ->
     (next.core, next.env.is_empty())
 }
 
-fn param_is_open_by_value(fc: *luna_fcu.Fcu, body: *luna_body_ir.BodyIr, place: Place) -> bool {
+fn param_is_open_by_value(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    place: Place,
+    .scope: ?graphs.ClosureScope = null,
+) -> bool {
     return false while place.depth != 0u32 or place.root != .param;
-    let tref? = param_type_ref(body, place.ordinal) else { return false; }
+    let tref? = scoped_formal(body, place.root, place.ordinal, scope) else { return false; }
     let cur = peel_type(fc.pool, tref.core);
     element_origins.open_parameter(fc.pool, cur) or fc.pool.tag_of(cur) == RawTermTag.rigid_type
 }
@@ -1778,9 +1815,13 @@ fn is_optional_some_tail(place: Place, step: u32) -> bool {
         and place.field_from_end(0u32) == 0u32
 }
 
-fn place_root_type_ref(body: *luna_body_ir.BodyIr, place: Place) -> ?TypeRef {
+fn place_root_type_ref(
+    body: *luna_body_ir.BodyIr,
+    place: Place,
+    .scope: ?graphs.ClosureScope = null,
+) -> ?TypeRef {
     if place.root matches .param or .env_param {
-        return formal_type_ref(body, place.root, place.ordinal);
+        return scoped_formal(body, place.root, place.ordinal, scope);
     }
     if place.root == .stack {
         let meta? = body.locals_slice().get(place.ordinal.as(usize)) else { return null; }
@@ -1797,10 +1838,11 @@ fn resolve_place_storage(
     .allow_stack: bool = false,
     .drop_trait: ?DeclId = null,
     .transported_element: bool = false,
+    .scope: ?graphs.ClosureScope = null,
 ) -> bool {
     return false while not (place.root matches .param or .env_param)
         and not (allow_stack and place.root == .stack);
-    let tref? = place_root_type_ref(body, place) else { return false; }
+    let tref? = place_root_type_ref(body, place, .scope = scope) else { return false; }
     let pool = fc.pool;
     let ty_env = tref.env;
     var cur = peel_type(pool, tref.core);
@@ -2564,23 +2606,24 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
     buf_place: Place,
     local_place: Place,
     .drop_trait: ?DeclId = null,
+    .scope: ?graphs.ClosureScope = null,
 ) -> bool {
     let direct_ok =
         local_place.indirect == 0u32
             and (local_place.root == .stack or (local_place.root == .param and buf_place.root == .stack));
     return false while not direct_ok;
     var sp = PlaceStorage {}
-    return false while not resolve_place_storage(fc, body, buf_place, sp.ref, .allow_stack = true);
+    return false while not resolve_place_storage(fc, body, buf_place, sp.ref, .allow_stack = true, .scope = scope);
     let .typed_buffer { owner: p_owner } = sp.region else { return false; }
     var sq = PlaceStorage {}
-    return false while not resolve_place_storage(fc, body, local_place, sq.ref, .allow_stack = true);
+    return false while not resolve_place_storage(fc, body, local_place, sq.ref, .allow_stack = true, .scope = scope);
     let .direct_slot { ty: sq_ty, owner_ty: sq_owner_ty } = sq.region else { return false; }
     let rt_owner = resolve_in_env(fc.pool, sq_owner_ty, sq.owner_env.as_slice());
     return false while not rt_owner.env.is_empty()
         and term_mentions_bound_index(fc.pool, rt_owner.core, null, 0u32);
     var skip_param_owning = false;
     if local_place.root == .param {
-        let raw_q? = formal_type_ref(body, local_place.root, local_place.ordinal) else { return false; }
+        let raw_q? = scoped_formal(body, local_place.root, local_place.ordinal, scope) else { return false; }
         let q_is_ptr =
             fc.pool.tag_of(peel_type(fc.pool, raw_q.core, .unwrap_optional = true)) == RawTermTag.pointer;
         return false while q_is_ptr and (rt_owner.core == TermId.ty_u8 or rt_owner.core == TermId.ty_void);
@@ -2626,10 +2669,11 @@ fn typed_buffer_disjoint_from_direct_local(
     a: Place,
     b: Place,
     .drop_trait: ?DeclId = null,
+    .scope: ?graphs.ClosureScope = null,
 ) -> bool {
     return false while a.overlaps(b);
-    typed_buffer_disjoint_from_direct_local_ordered(fc, body, a, b, .drop_trait = drop_trait)
-        or typed_buffer_disjoint_from_direct_local_ordered(fc, body, b, a, .drop_trait = drop_trait)
+    typed_buffer_disjoint_from_direct_local_ordered(fc, body, a, b, .drop_trait = drop_trait, .scope = scope)
+        or typed_buffer_disjoint_from_direct_local_ordered(fc, body, b, a, .drop_trait = drop_trait, .scope = scope)
 }
 
 fn impl_entry_has_memory_view_spec(fc: *luna_fcu.Fcu, impl_decl: DeclId) -> bool {
@@ -2976,6 +3020,7 @@ fn kill_may_invalidate_view(
     .ptc: ?*luna_resolution.PtcSolver = null,
     .drop_trait: ?DeclId = null,
     .alloc_only: bool = false,
+    .scope: ?graphs.ClosureScope = null,
 ) -> bool {
     let q = link.place;
     return true while not (p.root matches .param or .env_param)
@@ -2984,8 +3029,8 @@ fn kill_may_invalidate_view(
     if same_param and not sibling_indirect_kill(p, q, .require_direct_view = false) {
         return true;
     }
-    let raw_p? = formal_type_ref(body, p.root, p.ordinal) else { return true; }
-    let raw_q? = formal_type_ref(body, q.root, q.ordinal) else { return true; }
+    let raw_p? = scoped_formal(body, p.root, p.ordinal, scope) else { return true; }
+    let raw_q? = scoped_formal(body, q.root, q.ordinal, scope) else { return true; }
     let p_ty = peel_type(fc.pool, raw_p.core);
     let q_ty = peel_type(fc.pool, raw_q.core);
     let p_is_ptr = fc.pool.tag_of(p_ty) == RawTermTag.pointer;
@@ -3006,13 +3051,14 @@ fn kill_may_invalidate_view(
             and q.root == .env_param
             and q.depth == 0u32
             and link.structural
+            and scope.is_none()
             and param_binds_env_param(fc.pool, body, raw_p.env, q.ordinal)
     {
         return false;
     }
 
     var sp = PlaceStorage {}
-    let has_sp = resolve_place_storage(fc, body, p, sp.ref, .drop_trait = drop_trait);
+    let has_sp = resolve_place_storage(fc, body, p, sp.ref, .drop_trait = drop_trait, .scope = scope);
     if has_sp {
         sp.region match {
             .opaque_buffer => return true,
@@ -3050,6 +3096,7 @@ fn kill_may_invalidate_view(
                         sq.ref,
                         .drop_trait = drop_trait,
                         .transported_element = link.transported_element,
+                        .scope = scope,
                     )
                 {
                     let p_root = if p_is_opt_ptr {
