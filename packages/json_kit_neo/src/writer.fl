@@ -193,14 +193,26 @@ where
             and kill(.heap)
             and system(),
 {
-    let val = v.*;
+    let old_len = out.len();
+    if out.spare_capacity_len() >= 32usize {
+        let dst = unsafe { out.as_ptr().padding_add(old_len) }
+        let n = unsafe { write_num_ptr(dst, v.*) }
+        return error JsonErr.InvalidFloat while n == 0usize;
+        unsafe { out.set_len(old_len.wrapping_add(n)) }
+        return;
+    }
+
+    -- The input can point into the allocation that reserve replaces.
+    -- Finish reading it first and carry only formatted bytes across growth.
+    var scratch = Array<u8, 32>.from_repeat(0u8);
+    let n = unsafe { write_num_ptr(scratch.as_mut_ptr(), v.*) }
     out.try_reserve(32usize) match {
         _! => {},
         error _ => return error JsonErr.OutOfMemory,
     }
-    let old_len = out.len();
-    let dst = unsafe { out.as_ptr().padding_add(old_len) }
-    let n = unsafe { write_num_ptr(dst, val) }
     return error JsonErr.InvalidFloat while n == 0usize;
-    unsafe { out.set_len(old_len.wrapping_add(n)) }
+    unsafe {
+        builtin.mem.copy_bytes(out.spare_capacity_addr(), scratch.as_ptr().addr(), n);
+        out.set_len(old_len.wrapping_add(n));
+    }
 }

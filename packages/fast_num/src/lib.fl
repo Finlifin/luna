@@ -521,7 +521,11 @@ unsafe fn write_u64_digits(dst: *u8, v: u64) -> usize {
 
 {- Formats any integer or float scalar `v: T` into `dst: *u8`. Returns bytes written. -}
 ^inline_always
-pub unsafe fn write_num_ptr(dst: *u8, v: T) -> usize where T: Type {
+pub unsafe fn write_num_ptr(dst: *u8, v: T) -> usize
+where
+    T: Type,
+    outcomes modify(dst) and system(),
+{
     inline if T is do {
         'u8 or 'u16 => write_u32_digits(dst, v.as(u32)),
         'u32 => write_u32_digits(dst, v),

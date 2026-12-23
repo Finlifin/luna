@@ -98,6 +98,20 @@ test utf8_pattern_enum_roundtrip_and_validation {
     );
 }
 
+test neo_number_writer_preserves_prefix_across_growth_and_spare_space {
+    var out = Vec<u8>.new();
+    let large = u64.MAX;
+    write_json_num(u64, out.ref, large.ref)! { _ => fail(), }
+    out.ref.push(0x2Cu8);
+    out.ref.reserve(64usize);
+    let cap = out.capacity();
+    let negative = -19i64;
+    write_json_num(i64, out.ref, negative.ref)! { _ => fail(), }
+    expect(cap == out.capacity());
+    let text = String.from_utf8_vec(out)! { _ => fail(), }
+    expect(text.as_str() == "18446744073709551615,-19");
+}
+
 test neo_primitives_and_strict_numbers {
     expect(
         from_json_str(bool, "true")! {
