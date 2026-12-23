@@ -58,6 +58,19 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    -- Publish the new root only after the SPL table has grown successfully.
+    fn try_sequence_spl(
+        *self,
+        bb: *IselBlockBuilder<A, alloc>,
+        first: SplNodeId,
+        second: SplNodeId,
+    ) -> !X86CodegenErr void {
+        let root = self.func.try_add_spl(SplKind.seq_pair { first: first, second: second })! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        bb.spl_id.* = root;
+    }
+
     {- Emit fused `cmp + cmovcc(cc)` when `cond_v` comes from `scalar_cmp`/`bit_eq`, else `test + cmovne`. -}
     fn try_emit_cond_cmov(
         *self,
@@ -1460,11 +1473,7 @@ where
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
-            bb
-                .spl_id
-                .* = self.func.try_add_spl(SplKind.seq_pair { first: bb.spl_id.*, second: elim_spl })! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
+            self.try_sequence_spl(bb, bb.spl_id.*, elim_spl)!;
             bb.cur_bb.* = join_bb;
             bb.insts.clear();
             bb.params.clear();
@@ -1592,11 +1601,7 @@ where
                     let cont_spl = self.func.try_add_spl(SplKind.leaf_block(cont_bb))! {
                         _ => return error X86CodegenErr.MachIrFailure,
                     }
-                    bb
-                        .spl_id
-                        .* = self.func.try_add_spl(SplKind.seq_pair { first: seq_spl, second: cont_spl })! {
-                        _ => return error X86CodegenErr.MachIrFailure,
-                    }
+                    self.try_sequence_spl(bb, seq_spl, cont_spl)!;
                     bb.cur_bb.* = cont_bb;
                     bb.insts.clear();
                     bb.params.clear();
@@ -1895,11 +1900,7 @@ where
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
-            bb
-                .spl_id
-                .* = self.func.try_add_spl(SplKind.seq_pair { first: bb.spl_id.*, second: gamma_spl })! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
+            self.try_sequence_spl(bb, bb.spl_id.*, gamma_spl)!;
             bb.cur_bb.* = join_bb;
             bb.insts.clear();
             bb.params.* = join_params;
@@ -2483,11 +2484,7 @@ where
                 let sw_spl = self.func.try_add_spl(SplKind.leaf_block(join_bb))! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
-                bb
-                    .spl_id
-                    .* = self.func.try_add_spl(SplKind.seq_pair { first: bb.spl_id.*, second: sw_spl })! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
+                self.try_sequence_spl(bb, bb.spl_id.*, sw_spl)!;
                 bb.cur_bb.* = join_bb;
                 bb.insts.clear();
                 bb.params.clear();
@@ -2764,11 +2761,7 @@ where
                 let sw_spl = self.func.try_add_spl(SplKind.leaf_block(join_bb))! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
-                bb
-                    .spl_id
-                    .* = self.func.try_add_spl(SplKind.seq_pair { first: bb.spl_id.*, second: sw_spl })! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
+                self.try_sequence_spl(bb, bb.spl_id.*, sw_spl)!;
                 bb.cur_bb.* = join_bb;
                 bb.insts.clear();
                 bb.params.clear();
@@ -3403,9 +3396,7 @@ where
         let sw_spl = self.func.try_add_spl(SplKind.leaf_block(join_bb))! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
-        bb.spl_id.* = self.func.try_add_spl(SplKind.seq_pair { first: bb.spl_id.*, second: sw_spl })! {
-            _ => return error X86CodegenErr.MachIrFailure,
-        }
+        self.try_sequence_spl(bb, bb.spl_id.*, sw_spl)!;
         bb.cur_bb.* = join_bb;
         bb.insts.clear();
         bb.params.* = join_params;
@@ -3615,9 +3606,7 @@ where
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
-        bb.spl_id.* = self.func.try_add_spl(SplKind.seq_pair { first: bb.spl_id.*, second: theta_spl })! {
-            _ => return error X86CodegenErr.MachIrFailure,
-        }
+        self.try_sequence_spl(bb, bb.spl_id.*, theta_spl)!;
         bb.cur_bb.* = exit_bb;
         bb.insts.clear();
         bb.params.* = exit_params;

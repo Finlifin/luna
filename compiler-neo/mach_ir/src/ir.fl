@@ -864,7 +864,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
+                and kill(self.spl_nodes.buffer(), .heap)
                 and system(),
     {
         let id? = SplNodeId.from_index(self.spl_nodes.len()) else { return error MachErr.SplIndexOverflow; }
@@ -876,7 +876,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
+                and kill(self.spl_nodes.buffer(), .heap)
                 and system(),
     {
         deliver_domain_alloc<alloc>(MachErr, self.try_add_spl(node))
