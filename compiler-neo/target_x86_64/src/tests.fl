@@ -10394,6 +10394,59 @@ test wave10_switch_dense_jt_sparse_phf_and_branchless_lut_e2e {
     std.panic.assert(out_dlut.code_bytes >= 64usize);
 }
 
+test noreturn_calls_end_the_block_without_a_return_edge {
+    var pool = SemanticPool.new();
+    let never = TypeId.from_term(pool.ref, TermId.ty_noreturn).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    for k in 0usize..2usize {
+        let indirect = k == 1usize;
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let arg = g.alloc_region_arg_val().unwrap();
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([arg.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let st = [StateChainId.root_io];
+        let node = g.append_node(
+            FlowNodeHotRow {
+                op: if indirect { FlowOpKind.apply_indirect } else { FlowOpKind.apply_direct },
+                flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: never,
+                data: g.encode_packet(
+                    [arg].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                    st.as_slice(), [0u32, 0u32].as_slice(),
+                ),
+            }, cold, RuntimeEnvId.empty,
+        );
+        row.nodes = g.push_extra_words([node.raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        var mf = lower_flow_to_mach_x86(g.ref, IselConfig { certified_max_frame: 128u32 })! {
+            _ => std.panic.panic("NoReturn ISel failed"),
+        }
+        var calls = 0usize;
+        var traps = 0usize;
+        for i in 0usize..mf.inst_count() {
+            let inst = mf.inst_row(MachInstId.from_index(i).unwrap()).unwrap();
+            if inst.flags.is_call { calls += 1usize; }
+            std.panic.assert(inst.opcode != X86MachOp.ret.code());
+            if inst.opcode == X86MachOp.ud2.code() {
+                std.panic.assert(inst.flags.is_terminator);
+                std.panic.assert_eq(calls, 1usize);
+                traps += 1usize;
+            }
+        }
+        std.panic.assert_eq(calls, 1usize);
+        std.panic.assert_eq(traps, 1usize);
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(mf.ref, target)! { _ => std.panic.panic("NoReturn RA failed"), }
+        verify_allocation(mf.ref, target)! { _ => std.panic.panic("NoReturn verification failed"), }
+    }
+}
+
 test wave10_sibling_tail_call_direct_indirect_and_negative_safety_e2e {
     var pool = SemanticPool.new();
     let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();

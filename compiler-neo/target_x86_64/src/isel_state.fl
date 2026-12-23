@@ -1881,6 +1881,14 @@ where
                 .runtime_trap => self.try_lower_runtime_trap(bb.ref)!,
                 _ => return error X86CodegenErr.UnsupportedFlowOp,
             }
+            -- A NoReturn call has no fallthrough edge into an enclosing
+            -- join. Keep the call (including argument effects) and seal
+            -- the block, unless sibling tail lowering already did so.
+            if not bb.has_terminator and hot.result_ty.term() == TermId.ty_noreturn
+                and (hot.op matches .apply_direct or .apply_indirect or .apply_dyn)
+            {
+                self.try_lower_runtime_trap(bb.ref)!;
+            }
             break while bb.has_terminator;
         }
 
