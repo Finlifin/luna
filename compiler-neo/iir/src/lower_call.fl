@@ -758,6 +758,16 @@ impl:calls Lower {
         p.push(unit.append(RawIirOp.error_wrap, b, yes, env, f.span));
     }
 
+    -- The row identity survives specialization and recursive lowering.
+    -- Limit the pool borrow to the membership test itself.
+    fn error_row_contains(*self, row: TermId, member: TermId) -> bool {
+        let pool = self.fc.*.pool;
+        for i in 2usize..pool.extra_slice(row).len_usize() {
+            return true while pool.extra_word(row, i) == member.raw_u32();
+        }
+        false
+    }
+
     fn error_op(*self, f: Frame, op: ErrorExpr) -> !IirVerifyErr IirInstId {
         var p = Packet.new();
         let kind = op match {
@@ -811,8 +821,7 @@ impl:calls Lower {
                 -- the single evaluation of the successful expression.
                 let input = self.visit(value)!;
                 let actual = self.out.*.ty_of(input).ok_or(IirVerifyErr.MalformedTypeRef)!;
-                let pool = self.fc.*.pool;
-                if pool.tag_of(actual.term()) != .error_qualified {
+                if self.fc.*.pool.tag_of(actual.term()) != .error_qualified {
                     let original = self.body.*.ty_of(value).ok_or(IirVerifyErr.MalformedTypeRef)!;
                     let checked = self.resolve_type(original)!;
                     return error IirVerifyErr.ErrorEffectAbiMismatch while not checked.abort_oom
@@ -836,14 +845,7 @@ impl:calls Lower {
                     let pos = handlers.start_usize() + 2usize * i;
                     let raw = TermId.from_raw(self.read(pos)!).ok_or(IirVerifyErr.MalformedTypeRef)!;
                     let member = self.specialize(TypeRef.pure_core(raw))!;
-                    var present = false;
-                    for j in 2usize..pool.extra_slice(actual.term()).len_usize() {
-                        if pool.extra_word(actual.term(), j) == member.core.raw_u32() {
-                            present = true;
-                            break;
-                        }
-                    }
-                    continue while not present;
+                    continue while not self.error_row_contains(actual.term(), member.core);
                     active += 1u32;
                     p.ty(member);
 
