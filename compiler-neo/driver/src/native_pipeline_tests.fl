@@ -1235,6 +1235,25 @@ test native_opt_prefix_tag {
     assert_native_tpde_and_max_opt_exit("opt-prefix_tag", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_array_layout {
+    let source =
+        "static GRID: Array<Array<u16, 3>, 2> = [\n"
+        "    [1u16, 2u16, 4u16],\n"
+        "    [8u16, 16u16, 11u16],\n"
+        "];\n"
+        "pub fn main() -> i32 {\n"
+        "    var sum = 0i32;\n"
+        "    var i = 0usize;\n"
+        "    while i < 6usize {\n"
+        "        let item = unsafe { GRID.ref.as(*u16).padding_add(i * 2usize).* }\n"
+        "        sum += item.as(i32);\n"
+        "        i += 1usize;\n"
+        "    }\n"
+        "    sum\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-array_layout", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

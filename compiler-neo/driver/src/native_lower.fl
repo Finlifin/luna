@@ -330,6 +330,25 @@ fn closure_capture_offset(world: *PoolLayoutWorld, fc: *Fcu, core: TermId, at: u
     (at * 8usize).as(i32)
 }
 
+-- Homogeneous storage has a stride, not a list of record field offsets.
+-- Use the element layout (including any tail padding) for every dimension.
+fn sequence_stride(
+    world: *PoolLayoutWorld,
+    fc: *Fcu,
+    info: *CodegenInfo,
+    term: TermId,
+) -> !DriverErr ?u32 {
+    let decl? = nominal_decl_for_term(fc, info, term) else { return null; }
+    return null while decl.kind != .array and decl.kind != .vector;
+    let raw = fc.pool.extra_word(term, 2usize).ok_or(DriverErr.CompilationFailed)!;
+    let elem = TermId.from_raw(raw).ok_or(DriverErr.CompilationFailed)!;
+    let layout = world.layout_of(elem)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    return error DriverErr.CompilationFailed while layout.size > u32.MAX.as(u64);
+    layout.size.as(u32)
+}
+
 fn layout_elem_stride_bytes(
     world: *PoolLayoutWorld,
     fc: *Fcu,

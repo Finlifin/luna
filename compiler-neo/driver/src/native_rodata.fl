@@ -21,7 +21,6 @@ use luna_body_ir.{PatId, RawPatOp}
 use luna_fcu.Fcu;
 use luna_hydrate.{R_X86_64_64, compute_canonical_section_hash}
 use luna_iir.{
-    CodegenDecl,
     CodegenInfo,
     EnvAbiKind,
     IirInstId,
@@ -52,7 +51,8 @@ use luna_pipeline.{
     SectionToc,
     SymbolVisibility,
 }
-use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId, TypeRef}
+use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId}
+use native_lower.{layout_member_term, nominal_decl_for_term, sequence_stride}
 use requests.DriverErr;
 use std.prelude.*;
 
@@ -80,50 +80,6 @@ struct RodataTable {
 
 fn rodata_align_up_8(n: u32) -> u32 {
     (n + 7u32) / 8u32 * 8u32
-}
-
-fn rodata_nominal_decl(fc: *Fcu, info: *CodegenInfo, term: TermId) -> ?CodegenDecl {
-    let pool = fc.pool;
-    let raw = pool.tag_of(term) match {
-        .nominal_nullary => pool.data_of(term),
-        .nominal or .normal_form_type => pool.extra_word(term, 0usize)?,
-        _ => return null,
-    }
-    let idx = raw.as(usize);
-    info.declaration(DeclId.new(idx.as(u32))?)
-}
-
-fn rodata_member_term(fc: *Fcu, info: *CodegenInfo, base_term: TermId, field_idx: usize) -> TermId {
-    let pool = fc.pool;
-    let tag = pool.tag_of(base_term);
-    if tag == RawTermTag.record {
-        if pool.extra_word(base_term, field_idx * 2usize + 2usize) is raw? do {
-            return TermId.from_raw(raw).unwrap_or(TermId.ty_u64);
-        }
-        return TermId.ty_u64;
-    }
-    let d? = rodata_nominal_decl(fc, info, base_term) else { return TermId.ty_u64; }
-    if d.kind == .array or d.kind == .vector {
-        if pool.extra_word(base_term, 2usize) is raw? do {
-            return TermId.from_raw(raw).unwrap_or(TermId.ty_u64);
-        }
-        return TermId.ty_u64;
-    }
-    return TermId.ty_u64 while field_idx >= d.fields.len_usize();
-    let input? = info.fields.get(d.fields.start_usize() + field_idx) else { return TermId.ty_u64; }
-    return input while tag == RawTermTag.nominal_nullary;
-    let count? = pool.extra_word(base_term, 1usize) else { return input; }
-    var args = Vec<TypeRef>.new();
-    for i in 0usize..count.as(usize) {
-        let rw? = pool.extra_word(base_term, 2usize + i) else { continue; }
-        if TermId.from_raw(rw) is at? do {
-            args.push(TypeRef.pure_core(at));
-        }
-    }
-    let inst = pool.try_instantiate(TypeRef.pure_core(input), args.as_slice())! {
-        _ => return input,
-    }
-    inst.core
 }
 
 fn rodata_error_tag(pool: *SemanticPool, row: TermId, err_ty: TermId) -> u32 {
@@ -529,7 +485,7 @@ impl FrozenImageEncoder {
         var base = bit_at;
         var direct = false;
         if variant_idx != u32.MAX {
-            if rodata_nominal_decl(self.col.*.fc.*, self.col.*.info.*, ty) is decl? do {
+            if nominal_decl_for_term(self.col.*.fc.*, self.col.*.info.*, ty) is decl? do {
                 if decl.encoding is repr? do {
                     if repr.frozen_word(self.col.*.fc.*.pool, term) is raw? do {
                         write_le_bits(self.bytes, bit_at, repr.width.min(64u32), raw'bitvec[0..64].as(u64));
@@ -549,36 +505,14 @@ impl FrozenImageEncoder {
             let off_bits = align * 8u32;
             write_le_bits(self.bytes, base, off_bits.min(64u32), variant_idx.as(u64));
             base += off_bits;
-            core = rodata_member_term(self.col.*.fc.*, self.col.*.info.*, ty, variant_idx.as(usize));
+            core = layout_member_term(self.col.*.fc.*, self.col.*.info.*, ty, variant_idx.as(usize));
             direct = self.col.*.fc.*.pool.tag_of(core) != RawTermTag.record;
         }
 
-        let elem_layout = self.col.*.layouts.*.layout_of(core)! {
-            _ => {
-                for i in 0usize..count.as(usize) {
-                    let word_idx = if named { i * 2usize + 2usize } else { i + 3usize }
-                    let child_raw? = self.col.*.fc.*.pool.extra_word(term, word_idx) else { continue; }
-                    let child? = TermId.from_raw(child_raw) else { continue; }
-                    let field_ty = if direct {
-                        core
-                    } else if typed_record {
-                        self
-                            .col
-                            .*
-                            .fc
-                            .*
-                            .pool
-                            .extra_word(term, extra_len - count.as(usize) + i)
-                            .and_then(|r| TermId.from_raw(r))
-                            .unwrap_or(rodata_member_term(self.col.*.fc.*, self.col.*.info.*, core, i))
-                    } else {
-                        rodata_member_term(self.col.*.fc.*, self.col.*.info.*, core, i)
-                    }
-                    let shift = if direct { 0u32 } else { (i * 64usize).as(u32) }
-                    self.encode_image(child, field_ty, base + shift, depth + 1u32)!;
-                }
-                return;
-            },
+        let stride = sequence_stride(self.col.*.layouts.*, self.col.*.fc.*, self.col.*.info.*, core)!;
+        let elem_layout: ?luna_pool.TypeLayout = self.col.*.layouts.*.layout_of(core) match {
+            layout! => layout,
+            error _ => null,
         }
 
         for i in 0usize..count.as(usize) {
@@ -596,17 +530,21 @@ impl FrozenImageEncoder {
                     .pool
                     .extra_word(term, extra_len - count.as(usize) + i)
                     .and_then(|r| TermId.from_raw(r))
-                    .unwrap_or(rodata_member_term(self.col.*.fc.*, self.col.*.info.*, core, i))
+                    .unwrap_or(layout_member_term(self.col.*.fc.*, self.col.*.info.*, core, i))
             } else {
-                rodata_member_term(self.col.*.fc.*, self.col.*.info.*, core, i)
+                layout_member_term(self.col.*.fc.*, self.col.*.info.*, core, i)
             }
-            let shift_bits = if direct {
-                0u32
-            } else if self.col.*.layouts.*.field_offset(elem_layout, i) is off? do {
-                (off * 8u64).as(u32)
+            let offset = if direct {
+                0u64
+            } else if stride is bytes? do {
+                bytes.as(u64) * i.as(u64)
+            } else if elem_layout is layout? do {
+                self.col.*.layouts.*.field_offset(layout, i).unwrap_or(i.as(u64) * 8u64)
             } else {
-                (i * 64usize).as(u32)
+                i.as(u64) * 8u64
             }
+            return error DriverErr.CompilationFailed while offset > (u32.MAX - base).as(u64) / 8u64;
+            let shift_bits = offset.as(u32) * 8u32;
             self.encode_image(child, field_ty, base + shift_bits, depth + 1u32)!;
         }
     }
