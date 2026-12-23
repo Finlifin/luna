@@ -171,11 +171,19 @@ pub fn remove_file(path: str) -> !IoErr void {
     sys.unlink_file(path)
 }
 
+-- Reader.read_to_end passes the spare buffer to read_raw by address.
+-- Forward its external reads and writes, while retaining only heap kills.
 fn read_alloc(path: str) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
 where
     A: Type,
     requires A :- Allocator,
     quote allocator: lift *A,
+    outcomes
+        modify(A.as(Allocator).alloc_state_view(allocator))
+            and verification.read(path, .heap, .external)
+            and verification.write(.heap, .external)
+            and kill(.heap)
+            and system(),
 {
     var file = File.open_str(path)!;
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
@@ -214,6 +222,12 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
+    outcomes
+        modify(A.as(Allocator).alloc_state_view(allocator))
+            and verification.read(path, .heap, .external)
+            and verification.write(.heap, .external)
+            and kill(.heap)
+            and system(),
 {
     let bytes = read_alloc<A, allocator>(path)!;
     String<.A = A, .allocator = allocator>.from_utf8_vec(bytes)!

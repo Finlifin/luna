@@ -451,11 +451,10 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(path)
+                and read(path, .heap, .external)
                 and kill(self.files.buffer())
                 and kill(self.names.buffer())
-                and read(.heap)
-                and write(.heap)
+                and write(.heap, .external)
                 and kill(.heap)
                 and system(),
     {
@@ -470,11 +469,10 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(path)
+                and read(path, .heap, .external)
                 and kill(self.files.buffer())
                 and kill(self.names.buffer())
-                and read(.heap)
-                and write(.heap)
+                and write(.heap, .external)
                 and kill(.heap)
                 and system(),
     {
