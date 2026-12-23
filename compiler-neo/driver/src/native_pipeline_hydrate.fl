@@ -349,19 +349,9 @@ fn hydrate_streaming_elf64(
 where
     requires separated(fc, products),
 {
-    var encoded = Vec<Vec<u8>>.with_capacity(products.len());
+    var pointers = Vec<*CguProduct>.with_capacity(products.len());
     for i in 0usize..products.len() {
-        let raw = encode_flprod(products.get_ref(i).unwrap(), fc.strings)! {
-            e => {
-                let dmsg = std.fmt.format("encode_flprod failed: {}", e'tag_name);
-                return error fail_hydrate(fc, "hydrate streaming", dmsg.as_str());
-            },
-        }
-        encoded.push(raw);
-    }
-    var slices = Vec<Slice<u8>>.with_capacity(encoded.len());
-    for i in 0usize..encoded.len() {
-        slices.push(encoded.get_ref(i).unwrap().as_slice());
+        pointers.push(products.get_ref(i).unwrap());
     }
     let budget_bytes = if opts.hydrate_mem_budget > 0u64 {
         opts.hydrate_mem_budget.as(usize)
@@ -377,7 +367,10 @@ where
     let _stream_out = deliver_domain_alloc<
         DefaultAllocator.default>(
         HydrateErr,
-        link_path_streaming_to_file(slices.as_slice(), fc.strings, output_path, scfg),
+        link_path_streaming_to_file(
+            Slice<Slice<u8>>.empty(), fc.strings, output_path, scfg,
+            .products = pointers.as_slice(),
+        ),
     )! {
         e => {
             if e == HydrateErr.UnresolvedSymbol {
@@ -432,17 +425,18 @@ where
     }
 
     -- Path 1: Try warm in-place `pwrite` hot-patch BEFORE doing any full ELF64 link.
-    var keys = Vec<CguAtomKey>.with_capacity(products.len());
-    for i in 0usize..products.len() {
-        keys.push(products.get_ref(i).unwrap().header.key.*);
-    }
-    let order = sort_indices_by_cgu_key(keys.as_slice())! {
-        e => {
-            let dmsg = std.fmt.format("sort_indices_by_cgu_key failed: {}", e'tag_name);
-            return error fail_hydrate(fc, "hydrate sort", dmsg.as_str());
-        },
-    }
+    var order = Vec<usize>.new();
     if eff_mode == .hotpatch {
+        var keys = Vec<CguAtomKey>.with_capacity(products.len());
+        for i in 0usize..products.len() {
+            keys.push(products.get_ref(i).unwrap().header.key.*);
+        }
+        order = sort_indices_by_cgu_key(keys.as_slice())! {
+            e => {
+                let dmsg = std.fmt.format("sort_indices_by_cgu_key failed: {}", e'tag_name);
+                return error fail_hydrate(fc, "hydrate sort", dmsg.as_str());
+            },
+        }
         return while try_warm_hotpatch_elf(output_path, products, order.as_slice());
     }
 

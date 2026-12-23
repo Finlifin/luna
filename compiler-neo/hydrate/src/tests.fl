@@ -2091,7 +2091,20 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
     let _ = unsafe { linux.close(rfd.as(i32)) }
     let _ = linux.unlink_str(stream_path.as_str());
 
-    -- Assert 100% bit-for-bit identity across ALL FOUR linkers!
+    let resident = unwrap_ok(link_path_streaming_to_file(
+        Slice<Slice<u8>>.empty(), strings.ref, stream_path.as_str(), scfg,
+        .products = prod_ptrs.as_slice(),
+    ));
+    let from_products = std.fs.read_str(stream_path.as_str()).unwrap();
+    std.fs.remove_file(stream_path.as_str()).unwrap();
+    std.panic.assert_eq(resident.build_id, out_p2.build_id);
+    std.panic.assert_eq(from_products.len(), disk_bytes.len());
+    std.panic.assert(resident.peak_payload_bytes <= scfg.mem_budget_bytes);
+    for j in 0usize..disk_bytes.len() {
+        std.panic.assert_eq(from_products[j].*, disk_bytes[j].*);
+    }
+
+    -- Compare the file, encoded and in-memory paths.
     std.panic.assert_eq(out_direct.build_id, out_p2.build_id);
     std.panic.assert_eq(out_p3_mem.elf.build_id, out_p2.build_id);
     std.panic.assert_eq(out_p3_file.build_id, out_p2.build_id);

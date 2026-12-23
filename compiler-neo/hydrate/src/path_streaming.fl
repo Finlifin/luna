@@ -31,7 +31,7 @@ use elf64_emit.{
 use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
 use flpack.{read_flpack_index_from_fd, read_flpack_range_from_fd}
 use luna_base.{Digest256, StringPool, deliver_domain_alloc}
-use luna_pipeline.{CguAtomKey, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, FlpackTocEntry}
+use luna_pipeline.{CguAtomKey, CguProduct, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, FlpackTocEntry}
 use path_parallel.{
     GlobalLinkPlan,
     LinkConfig,
@@ -484,16 +484,63 @@ where
     Produces 100% **bit-for-bit identical bytes on disk** to `link_path_parallel` while
     capping Phase B RAM strictly to `<= max(cfg.max_chunk_bytes, 1 MiB)`!
 -}
+-- Resident products already own validated section descriptors, relocations
+-- and debug fragments. Only a section being relocated needs writable bytes.
+fn native_scratch(product: *CguProduct) -> !HydrateErr usize {
+    let .native_sections { sections, ... } = product.payload else {
+        return error HydrateErr.CorruptProductFormat;
+    }
+    var largest = 0usize;
+    for i in 0usize..sections.len() {
+        let section = sections.get_ref(i).unwrap();
+        continue while section.toc.kind.* == .bss_zero;
+        largest = largest.max(section.bytes.len());
+    }
+    largest
+}
+
+fn write_native(
+    fd: i32,
+    plan: *GlobalLinkPlan,
+    index: usize,
+    product: *CguProduct,
+    arena: *StreamingChunkArena,
+) -> !HydrateErr void {
+    let .native_sections { sections, relocs, ... } = product.payload else {
+        return error HydrateErr.CorruptProductFormat;
+    }
+    let flurry = builtin.math.bit_and(product.header.wire.flags.*, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+    let first = plan.cgu_sec_base.get(index).unwrap();
+    return error HydrateErr.CorruptProductFormat while sections.len() != product.header.section_tocs.len();
+    for i in 0usize..sections.len() {
+        let placed = plan.placed_sections.get(first + i).ok_or(HydrateErr.CorruptProductFormat)!;
+        continue while not placed.alive or placed.leader_sec.index() != first + i or placed.kind == .bss_zero;
+        let src = sections.get_ref(i).unwrap().bytes.as_slice();
+        return error HydrateErr.CorruptProductFormat while src.len() > placed.byte_len.as(usize);
+        arena.reset();
+        -- The window reservation covers every section before this call.
+        return error HydrateErr.BudgetExhausted while src.len() > arena.buf.capacity();
+        arena.buf.extend_from_slice(src);
+        let bytes = arena.buf.as_slice();
+        relocate_section_slice_in_place(bytes, plan, index, i.as(u16), flurry, relocs.as_slice())!;
+        pwrite_all_at(fd, placed.file_off, bytes)! { _ => return error HydrateErr.IoFailed, }
+    }
+    for i in 0usize..relocs.len() {
+        verify_zero_flurry_tls(flurry, "", relocs.get(i).unwrap().kind)!;
+    }
+}
+
 pub fn link_path_streaming_to_file(
     flprod_sources: Slice<Slice<u8>>,
     strings: *StringPool,
     out_path: str,
     cfg: StreamingLinkConfig,
+    .products: Slice<*CguProduct> = Slice<*CguProduct>.empty(),
 ) -> ![AllocErr, HydrateErr] StreamingLinkFileOutput
 where
     outcomes
         modify(strings)
-            and read(flprod_sources, flprod_sources'reach, out_path, cfg'reach, .heap)
+            and read(flprod_sources, flprod_sources'reach, products, products'reach, out_path, cfg'reach, .heap)
             and write(.heap)
             and kill(strings.buffer(), strings.meta_view(), .heap)
             and system(),
@@ -513,28 +560,32 @@ where
     let max_chunk_bytes = cfg.max_chunk_bytes;
     let separate_debug = cfg.separate_debug;
 
-    let n = flprod_sources.len();
+    let direct = not products.is_empty();
+    return error HydrateErr.CorruptProductFormat while direct and not flprod_sources.is_empty();
+    let n = if direct { products.len() } else { flprod_sources.len() }
+    var sizes = Vec<usize>.try_with_capacity(n)!;
 
     -- ── Phase A: Header-Only Streaming Scan (Region 0 ONLY — 0 payload bytes!) ──
-    var decoded_r0 = Vec<DecodedRegion0>.try_with_capacity(n)!;
+    var decoded_r0 = Vec<DecodedRegion0>.try_with_capacity(flprod_sources.len())!;
     var keys = Vec<CguAtomKey>.try_with_capacity(n)!;
     for i in 0usize..n {
+        if direct {
+            let prod = products[i].*;
+            keys.try_push(prod.header.key.*)!;
+            sizes.try_push(native_scratch(prod)!)!;
+            continue;
+        }
         let src = flprod_sources[i].*;
         let wire = decode_flprod_header(src).use(product_to_hydrate)!;
         let r0_len = wire.region0_bytes.as(usize);
         let r0_only? = src.slice(0usize, r0_len) else { return error HydrateErr.CorruptProductFormat; }
         let r0 = decode_flprod_region0(r0_only, strings).use(product_to_hydrate)!;
         keys.try_push(r0.header.key)!;
+        sizes.try_push(wire.region1_bytes.as(usize))!;
         decoded_r0.try_push(r0)!;
     }
 
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
-    var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
-    for i in 0usize..n {
-        let orig_i = order.get(i).unwrap();
-        hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
-    }
-
     let owned_link = LinkConfig {
         base_vaddr: link_base_vaddr,
         entry_symbol: entry_copy.as_str(),
@@ -547,7 +598,19 @@ where
         fast_debug_link: link_fast_debug,
         allow_dynamic_extern_c: link_allow_dyn,
     }
-    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_link)!;
+    let plan = if direct {
+        var headers = Vec<*CguProductHeader>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            headers.try_push(products[order[i].*].*.header)!;
+        }
+        compute_global_link_plan(headers.as_slice(), strings, owned_link)!
+    } else {
+        var headers = Vec<*CguProductHeader>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            headers.try_push(decoded_r0.get_ref(order[i].*).unwrap().header)!;
+        }
+        compute_global_link_plan(headers.as_slice(), strings, owned_link)!
+    }
 
     -- ── Phase B: File-Backed `ftruncate` + Bounded-Window `pwrite` (ZERO full-image RAM!) ──
     let tmp_path = std.fmt.format("{}.hydrate-{}.tmp", out_path_copy.as_str(), std.process.id());
@@ -618,8 +681,7 @@ where
         var win_end = cursor;
         while win_end < n {
             let orig_i = order.get(win_end).unwrap();
-            let win_wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
-            let r1_len = win_wire.region1_bytes.as(usize);
+            let r1_len = sizes[orig_i].*;
             if r1_len > chunk_cap {
                 let _ = unsafe { linux.close(fd) }
                 let _ = linux.unlink_str(tmp_path.as_str());
@@ -654,6 +716,13 @@ where
         var alloc_err: ?AllocErr = null;
         for sorted_i in cursor..win_end {
             let orig_i = order.get(sorted_i).unwrap();
+            if direct {
+                if write_native(fd, plan.ref, sorted_i, products[orig_i].*, arena.ref) is error he do {
+                    window_err = he;
+                    break;
+                }
+                continue;
+            }
             let r0_ref = decoded_r0.get_ref(orig_i).unwrap();
             let wire = r0_ref.header.wire.*;
             let src = flprod_sources[orig_i].*;
@@ -799,13 +868,21 @@ where
     }
 
     -- ── Phase C: Independent Single-Pass Streaming DWARF Pipeline (Region 2) ──
-    var r2_slices = Vec<Slice<u8>>.try_with_capacity(n)!;
+    var r2_slices = Vec<Slice<u8>>.try_with_capacity(flprod_sources.len())!;
+    var native_debug = Vec<Slice<u8>>.try_with_capacity(products.len())!;
     var cu_base_vaddrs = Vec<u64>.try_with_capacity(n)!;
     for sorted_i in 0usize..n {
         let orig_i = order.get(sorted_i).unwrap();
-        let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
-        let r2 = flprod_region2_slice(flprod_sources[orig_i].*, wire).use(product_to_hydrate)!;
-        r2_slices.try_push(r2)!;
+        if direct {
+            let .native_sections { debug_bytes, ... } = products[orig_i].*.payload else {
+                return error HydrateErr.CorruptProductFormat;
+            }
+            native_debug.try_push(debug_bytes.as_slice())!;
+        } else {
+            let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
+            let r2 = flprod_region2_slice(flprod_sources[orig_i].*, wire).use(product_to_hydrate)!;
+            r2_slices.try_push(r2)!;
+        }
         let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
         let base_va = if sec_base < plan.placed_sections.len() {
             plan.placed_sections.get(sec_base).unwrap().vaddr
@@ -817,7 +894,7 @@ where
 
     let (dwarf_out, dwarf_stats) =
         stream_dwarf_regions(
-            r2_slices.as_slice(),
+            if direct { native_debug.as_slice() } else { r2_slices.as_slice() },
             cu_base_vaddrs.as_slice(),
             build_id,
             DwarfStreamConfig { separate_sidecar: separate_debug, ring_buffer_bytes: 4_194_304usize },
