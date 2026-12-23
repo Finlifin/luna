@@ -43,7 +43,9 @@ pub struct MappedFlimg {
 
 -- Fixed-size hashing scratch is independent of image size. Mapping has
 -- no mutable byte-slice API for shared read-only pages.
-fn feed(hash: *Blake3Hasher, data: ReadView, header: bool) {
+fn feed(hash: *Blake3Hasher, data: ReadView, header: bool)
+where requires separated(hash.state_view(), data'reach)
+{
     var block = Array<u8, 1024usize>.from_repeat(0u8);
     var pos = 0usize;
     while pos < data.len() {
