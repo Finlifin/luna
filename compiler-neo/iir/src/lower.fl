@@ -413,6 +413,9 @@ pub fn lower_body(
     .overlay: ?*ImplOverlay = null,
     .edges: ?*discovery.Discovered = null,
     .verification: ?*pipeline.VerificationSite = null,
+    -- Discovery may still append callees and change linkage. Its owner
+    -- must refresh the hash before exposing a pending unit to consumers.
+    .pending_discovery: bool = false,
 ) -> !IirVerifyErr IirUnit
 where
     outcomes
@@ -449,7 +452,7 @@ where
             root,
         )!;
     verify_iir_unit(ir.ref, fc.pool, .site = verification)!;
-    ir.refresh_hash(fc.pool);
+    if not pending_discovery { ir.refresh_hash(fc.pool); }
     ir
 }
 

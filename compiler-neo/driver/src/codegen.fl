@@ -10,6 +10,8 @@ use luna_iir.AllocationContract;
 use luna_iir.{CguPlan, CodegenConfig, IirUnit, Instance, MonoQueue}
 use luna_resolution.ImplOverlay;
 use requests.{DriverErr, SessionOptions}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
+use std.sync.Send;
 use std.prelude.*;
 
 struct Bindings {
@@ -279,6 +281,7 @@ where quote fc: *Fcu, B, requires B :- InstanceBody
             .edges = edges.ref,
             .allocation = bindings.allocation.*,
             .verification = verification.ref,
+            .pending_discovery = true,
         )! {
         e => {
             if verification.started {
@@ -336,6 +339,44 @@ fn gate(fc: *Fcu, unit: *IirUnit, stage: str) -> !DriverErr void {
     }
 }
 
+struct Fingerprint {
+    unit: *IirUnit,
+    pool: *luna_pool.SemanticPool,
+}
+
+-- The queue has drained and every job receives one exclusive unit.
+-- No callbacks or discovery may grow the unit vector before the join.
+unsafe impl Send for Fingerprint {}
+
+impl Task for Fingerprint {
+    fn run(self, worker: usize) -> Control {
+        self.unit.refresh_hash(self.pool);
+        Control.proceed
+    }
+}
+
+fn hash_instances(units: Slice<IirUnit>, pool: *luna_pool.SemanticPool, jobs: u16) -> !DriverErr void {
+    let workers = requests.effective_workers(jobs)!.min(1usize + units.len() / 32usize);
+    if workers > 1usize {
+        if ThreadPool<Fingerprint>.new(workers) is group! do {
+            var tasks = TaskGroup<Fingerprint>.new();
+            var weights = Vec<u32>.with_capacity(units.len());
+            for i in 0usize..units.len() {
+                weights.push(units[i].inst_count().max(1usize).as(u32));
+                tasks.push(Fingerprint { unit: units[i], pool: pool });
+            }
+            let stats = group.run_lpt(tasks, weights.as_slice())! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            return error DriverErr.CompilationFailed while stats.completed() != units.len();
+            return;
+        }
+    }
+    for i in 0usize..units.len() {
+        units[i].refresh_hash(pool);
+    }
+}
+
 fn instances(
     pkg: PackageId,
     selected: ?DeclId,
@@ -383,6 +424,7 @@ fn instances(
     return error DriverErr.InvalidRequest while queue.len() == 0usize;
     var units = Vec<IirUnit>.new();
 
+    let batch_hash = opts.opt_level == 0u8 and dump.is_none() and bindings.pipeline.jobs.is_empty();
     var options = option_cases.Discovery {}
     var dispatch = dynamic_methods.Discovery {}
     while queue.next() is item? do {
@@ -390,6 +432,7 @@ fn instances(
         gate(fc, unit.ref, "IIR verification")!;
 
         if dump is text? do {
+            unit.refresh_hash(fc.pool);
             text.push_str("\n (before ");
             text.push_str(luna_iir.dump_iir(unit.ref, fc.pool).as_str());
             text.push_str(")");
@@ -408,8 +451,13 @@ fn instances(
             }
         }
 
-        unit.refresh_hash(fc.pool);
-        bindings.pipeline.dispatch<fc, unit.ref>()!;
+        -- The optimized path already sealed the unit after its final pass.
+        if not batch_hash {
+            if opts.opt_level == 0u8 and dump.is_none() {
+                unit.refresh_hash(fc.pool);
+            }
+            bindings.pipeline.dispatch<fc, unit.ref>()!;
+        }
         if dump is text? do {
             text.push_str("\n (after ");
             text.push_str(luna_iir.dump_iir(unit.ref, fc.pool).as_str());
@@ -417,6 +465,9 @@ fn instances(
         }
 
         units.push(unit);
+    }
+    if batch_hash {
+        hash_instances(units.as_slice(), fc.pool, opts.jobs)!;
     }
     if methods is entries? do {
         for i in 0usize..dispatch.entries.len() {
