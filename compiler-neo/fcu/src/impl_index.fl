@@ -6,7 +6,7 @@
 use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use ordered_map.OrderedMap;
-use std.collections.HashMap;
+use std.collections.{HashMap, HashSet}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -123,12 +123,17 @@ impl Candidate {
 
 pub struct ImplIndexBuilder {
     candidates: Vec<Candidate>,
+    has_raw_heads: bool = false,
     terms: Vec<TermId>,
     obligations: Vec<ImplRequirement>,
 }
 
 pub struct FrozenImplIndex {
     by_decl: HashMap<DeclId, usize>,
+    positive_traits: Vec<DeclId>,
+    by_subject: HashMap<DeclId, usize>,
+    next_subject: Vec<usize>,
+    has_raw_heads: bool,
     buckets: OrderedMap<Bucket, ExtraSlice>,
     rows: Vec<Candidate>,
     terms: Vec<TermId>,
@@ -221,7 +226,11 @@ impl ImplIndexBuilder {
 
         -- A tag alone cannot select a declaration-backed constructor.
         return false while head >= 11u32 and head <= 17u32;
-        self.insert(Head { tag: head }, e)
+        return false while not self.insert(Head { tag: head }, e);
+
+        -- This entry point has no pool with which to check the subject.
+        self.has_raw_heads.* = true;
+        true
     }
 
     pub fn add_for(*self, pool: *SemanticPool<.A = A, .allocator = a>, e: ImplEntry) -> bool
@@ -257,7 +266,7 @@ impl ImplIndexBuilder {
     }
 
     pub fn freeze(self) -> FrozenImplIndex {
-        let ImplIndexBuilder { candidates, terms, obligations } = self;
+        let ImplIndexBuilder { candidates, terms, obligations, has_raw_heads } = self;
         var rows = candidates;
         rows
             .as_slice()
@@ -292,16 +301,40 @@ impl ImplIndexBuilder {
             let _ = buckets.insert(key, ExtraSlice.new(start.as(u32), (i - start).as(u32)).unwrap());
         }
         var by_decl = HashMap<DeclId, usize>.new();
+        var positive_traits = Vec<DeclId>.new();
+        var seen = HashSet<DeclId>.new();
+        var by_subject = HashMap<DeclId, usize>.new();
+        var next_subject = Vec<usize>.with_capacity(rows.len());
         for j in 0usize..rows.len() {
-            let decl = rows.get(j).unwrap().entry.impl_decl;
+            let entry = rows.get(j).unwrap().entry;
+            if not entry.inherent and not entry.negative and seen.insert(entry.trait_decl) {
+                positive_traits.push(entry.trait_decl);
+            }
+            next_subject.push(rows.len());
+            let decl = entry.impl_decl;
             if by_decl.insert(decl, j).is_some() {
                 -- Multiple rows can represent one owner. Preserve the
                 -- original bucket order for these uncommon lookups.
                 let _ = by_decl.insert(decl, rows.len());
             }
         }
+
+        -- Reverse insertion retains the original forward iteration order.
+        -- Do not use Candidate.key here. Named and inherent impls also
+        -- carry a subject, independent of their dispatch namespace.
+        var end = rows.len();
+        while end > 0usize {
+            end -= 1usize;
+            let decl? = rows.get(end).unwrap().head.decl else { continue; }
+            let next = by_subject.insert(decl, end).unwrap_or(rows.len());
+            next_subject.set(end, next);
+        }
         FrozenImplIndex {
             by_decl: by_decl,
+            positive_traits: positive_traits,
+            by_subject: by_subject,
+            next_subject: next_subject,
+            has_raw_heads: has_raw_heads,
             buckets: buckets,
             rows: rows,
             terms: terms,
@@ -314,6 +347,26 @@ impl FrozenImplIndex {
     pub fn new() -> Self = ImplIndexBuilder.new().freeze();
 
     pub fn len(*self) -> usize = self.rows.len();
+
+    -- Distinct trait ids in first positive, non-inherent row order.
+    -- These are candidates only. No proof is shared between solver contexts.
+    pub fn positive_trait_count(*self) -> usize = self.positive_traits.len();
+
+    pub fn positive_trait(*self, index: usize) -> ?DeclId = self.positive_traits.get(index);
+
+    -- A prefilter for exact nominal declaration equality only. Search
+    -- every row when a raw tag was supplied without a checked head.
+    -- The end sentinel is len(), as for a normal row interval.
+    pub fn first_subject_row(*self, decl: DeclId) -> usize {
+        return 0usize while self.has_raw_heads.*;
+        self.by_subject.get(decl).unwrap_or(self.len())
+    }
+
+    pub fn next_subject_row(*self, row: usize) -> usize {
+        return self.len() while row >= self.len();
+        return row + 1usize while self.has_raw_heads.*;
+        self.next_subject.get(row).unwrap()
+    }
 
     -- Owner is the leading key of every sorted bucket. A query with
     -- an unresolved subject must keep all its constructor families,
@@ -378,4 +431,61 @@ impl FrozenImplIndex {
     pub fn term(*self, index: usize) -> ?TermId = self.terms.get(index);
 
     pub fn requirement(*self, index: usize) -> ?ImplRequirement = self.obligations.get(index);
+}
+
+test frozen_impl_subjects_preserve_row_order_and_trait_candidates {
+    var pool = SemanticPool.new();
+    let target = DeclId.new(10u32).unwrap();
+    let other = DeclId.new(11u32).unwrap();
+    let tr = DeclId.new(20u32).unwrap();
+    let hidden = DeclId.new(21u32).unwrap();
+    let second = DeclId.new(22u32).unwrap();
+    let args = [TermId.ty_u32];
+    let ty = pool.application(RawTermTag.nominal, target, args.as_slice());
+    let unrelated = pool.alloc_term(RawTermTag.nominal_nullary, other.raw_u32());
+    var builder = ImplIndexBuilder.new();
+    var item = ImplEntry {
+        impl_decl: DeclId.new(30u32).unwrap(),
+        trait_decl: tr,
+        subject: ty,
+        phase: .runtime,
+    }
+    std.panic.assert(builder.add_for(pool.ref, item));
+    item.impl_decl = DeclId.new(31u32).unwrap();
+    item.subject = unrelated;
+    std.panic.assert(builder.add_for(pool.ref, item));
+    item.subject = ty;
+    item.impl_decl = DeclId.new(32u32).unwrap();
+    item.trait_decl = hidden;
+    item.negative = true;
+    std.panic.assert(builder.add_for(pool.ref, item));
+    item.negative = false;
+    item.impl_decl = DeclId.new(33u32).unwrap();
+    item.inherent = true;
+    std.panic.assert(builder.add_for(pool.ref, item));
+    item.inherent = false;
+    item.impl_decl = DeclId.new(34u32).unwrap();
+    item.trait_decl = second;
+    item.name = SymId.new(7u32).unwrap();
+    std.panic.assert(builder.add_for(pool.ref, item));
+    let frozen = builder.freeze();
+    std.panic.assert_eq(frozen.positive_trait_count(), 2usize);
+    std.panic.assert_eq(frozen.positive_trait(0usize).unwrap(), tr);
+    std.panic.assert_eq(frozen.positive_trait(1usize).unwrap(), second);
+    var row = frozen.first_subject_row(target);
+    for i in 0usize..frozen.len() {
+        continue while frozen.entry(i).unwrap().subject != ty;
+        std.panic.assert_eq(row, i);
+        row = frozen.next_subject_row(row);
+    }
+    std.panic.assert_eq(row, frozen.len());
+    std.panic.assert_eq(frozen.first_subject_row(tr), frozen.len());
+
+    -- add() admits tag-only dispatch keys. Its subject must remain
+    -- visible even when the tag does not identify a declaration.
+    var raw = ImplIndexBuilder.new();
+    std.panic.assert(raw.add(BLANKET, item));
+    let unknown = raw.freeze();
+    std.panic.assert_eq(unknown.first_subject_row(target), 0usize);
+    std.panic.assert_eq(unknown.next_subject_row(0usize), unknown.len());
 }

@@ -333,21 +333,31 @@ fn collect_open_trait_bounds(
         }
     }
     let solver? = ptc else { return; }
-    var seen = Vec<DeclId>.new();
+    var seen = std.collections.HashSet<DeclId>.new();
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
         let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
-        let count = fc.impl_count(lane)! {
-            _ => continue,
+        let count = if lane == 0u8 {
+            fc.impl_index.positive_trait_count()
+        } else {
+            fc.impl_count(lane)! {
+                _ => continue,
+            }
         }
         for i in 0usize..count {
-            let entry = fc.impl_entry(lane, i)! {
-                _ => break,
+            let tr = if lane == 0u8 {
+                fc.impl_index.positive_trait(i).unwrap()
+            } else {
+                let entry = fc.impl_entry(lane, i)! {
+                    _ => break,
+                }
+                continue while entry.inherent or entry.negative;
+                entry.trait_decl
             }
-            continue while entry.inherent or entry.negative;
-            let tr = entry.trait_decl;
-            continue while seen.as_slice().contains(tr.ref) or out.as_slice().contains(tr.ref);
-            seen.push(tr);
+            continue while out.as_slice().contains(tr.ref);
+            -- The local list is already unique. Mounted images can repeat
+            -- traits from another lane as well as within their own rows.
+            continue while total_lanes > 1usize and not seen.insert(tr);
             let prop = luna_resolution.PtcProp.trait_sat {
                 subject: TypeRef.pure_core(open_ty),
                 trait_decl: tr,
@@ -1076,6 +1086,28 @@ fn impl_member_projects_quote_via_trait(
     false
 }
 
+-- These checks compare exact nominal heads. The frozen local index
+-- can narrow the search, but mapped lanes still need full decoding.
+struct SubjectRows {
+    lane: u8,
+    row: usize,
+    end: usize,
+}
+
+impl SubjectRows {
+    fn new(fc: *luna_fcu.Fcu, lane: u8, decl: DeclId) -> !luna_fcu.FlimgErr Self {
+        let row = if lane == 0u8 { fc.impl_index.first_subject_row(decl) } else { 0usize }
+        Self { lane: lane, row: row, end: fc.impl_count(lane)! }
+    }
+
+    fn next(*self, fc: *luna_fcu.Fcu) -> ?usize {
+        let i = self.row.*;
+        return null while i >= self.end.*;
+        self.row.* = if self.lane.* == 0u8 { fc.impl_index.next_subject_row(i) } else { i + 1usize }
+        i
+    }
+}
+
 -- Proves from `decl`'s own verified `impl` contracts that parameter `arg_idx + 1`
 -- is a `lift *param[arg_idx]` handle: `contracts.fl` only publishes an
 -- `effect_views` entry `(impl_quote(q_pos), tr)` when `q_pos` has carrier type
@@ -1087,10 +1119,10 @@ fn decl_impl_proves_quote_handle(fc: *luna_fcu.Fcu, decl: DeclId, arg_idx: usize
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
         let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
-        let count = fc.impl_count(lane)! {
+        var rows = SubjectRows.new(fc, lane, decl)! {
             _ => continue,
         }
-        for i in 0usize..count {
+        while rows.next(fc) is i? do {
             let entry = fc.impl_entry(lane, i)! {
                 _ => break,
             }
@@ -2952,10 +2984,10 @@ fn nominal_has_memory_view_spec(fc: *luna_fcu.Fcu, raw_ty: TermId, env: Slice<Te
         let total_lanes = 1usize + fc.mounted_image_count();
         for k in 0usize..total_lanes {
             let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
-            let count = fc.impl_count(lane)! {
+            var rows = SubjectRows.new(fc, lane, decl)! {
                 _ => return true,
             }
-            for i in 0usize..count {
+            while rows.next(fc) is i? do {
                 let entry = fc.impl_entry(lane, i)! {
                     _ => return true,
                 }
@@ -2990,10 +3022,10 @@ fn decl_has_direct_memory_view_spec(
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
         let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
-        let count = fc.impl_count(lane)! {
+        var rows = SubjectRows.new(fc, lane, decl)! {
             _ => return true,
         }
-        for i in 0usize..count {
+        while rows.next(fc) is i? do {
             let entry = fc.impl_entry(lane, i)! {
                 _ => return true,
             }
@@ -3442,4 +3474,45 @@ fn kill_may_invalidate_view(
     }
     return false while q_is_ptr and memory_flow.read_only_view_type(fc, p_ty);
     true
+}
+
+test nominal_memory_view_candidates_survive_image_mount {
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let path = std.fmt.format("/tmp/luna-alias-subject-{}.flimg", std.process.id());
+    let owner = DeclId.new(0u32).unwrap();
+    let other = DeclId.new(1u32).unwrap();
+    let key = do {
+        var source = luna_fcu.Fcu.new(target);
+        let fc = source.ref;
+        std.panic.assert_eq(fc.decls.add(), owner);
+        std.panic.assert_eq(fc.decls.add(), other);
+        let iface = fc.decls.add();
+        let method = fc.decls.add();
+        let implementation = fc.decls.add();
+        let subject = fc.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32());
+        let words = [TermId.ty_memory_view.raw_u32(), 0u32];
+        let sig = fc.pool.intern(RawTermTag.function, 0u32, words.as_slice());
+        let signature = luna_pool.TypeId.from_term(fc.pool, sig).unwrap();
+        std.panic.assert(fc.decls.set_signature(method, signature));
+        std.panic.assert(fc.decls.mark_spec(method));
+        std.panic.assert(fc.decls.set_associated(implementation, [method].as_slice()));
+        var table = luna_fcu.ImplIndexBuilder.new();
+        let entry = luna_fcu.ImplEntry {
+            impl_decl: implementation,
+            trait_decl: iface,
+            subject: subject,
+            phase: .runtime,
+        }
+        std.panic.assert(table.add_for(fc.pool, entry));
+        fc.impl_index.* = table.freeze();
+        std.panic.assert(decl_has_direct_memory_view_spec(fc, owner));
+        std.panic.assert(not decl_has_direct_memory_view_spec(fc, other));
+        source.export_flimg(luna_base.PackageId.new(1u16).unwrap(), path.as_str()).unwrap()
+    }
+    var reader = luna_fcu.Fcu.new(target);
+    reader.mount_upstream_flimg(path.as_str(), key).unwrap();
+    std.panic.assert_eq(reader.ref.impl_index.len(), 0usize);
+    std.panic.assert(decl_has_direct_memory_view_spec(reader.ref, owner));
+    std.panic.assert(not decl_has_direct_memory_view_spec(reader.ref, other));
+    std.fs.remove_file(path.as_str()).unwrap();
 }
