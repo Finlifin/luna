@@ -96,11 +96,10 @@ where
                 null => 0.0f64,
             }
             if value <= bound {
-                let cur = self.bucket_counts.get(bi) match {
-                    x? => x,
-                    null => 0u64,
+                self.bucket_counts.get_ref(bi) match {
+                    count? => { count.* = count.*.wrapping_add(1u64); },
+                    null => {},
                 }
-                let _ = self.bucket_counts.set(bi, cur.wrapping_add(1u64));
             }
             bi = bi.wrapping_add(1usize);
         }

@@ -108,6 +108,18 @@ where
     }
 
     -- Span ids are one-based and records are append-only.
+    pub spec fn field_view(*self, id: SpanId) -> MemoryView {
+        self.spans.at_view(id.as_u64().saturating_sub(1u64).as(usize))
+    }
+
+    -- A ring can only add fields to records created by this batch.
+    pub spec fn batch_view(*self) -> MemoryView {
+        union_view(
+            self.spans.buffer(),
+            self.spans.sub_view(self.spans.length(), self.spans.cap()),
+        )
+    }
+
     fn find_span_idx(*self, id: SpanId) -> ?usize {
         let raw = id.as_u64();
         return null while raw == 0u64 or raw > self.spans.len().as(u64);
@@ -205,8 +217,8 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc), ring'cell)
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.spans.buffer())
-                and kill(self.active_stack.buffer())
+                and kill(self.batch_view())
+                and kill(self.active_stack.storage_view())
                 and kill(.heap)
                 and system(),
     {
@@ -236,7 +248,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.active_stack.buffer())
+                and kill(self.active_stack.sub_view(0usize, self.active_stack.length()))
                 and kill(.heap)
                 and system(),
     {
@@ -270,7 +282,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(field'cell, field'reach, .heap)
                 and verification.write(.heap)
-                and kill(self.spans.buffer())
+                and kill(self.field_view(id))
                 and kill(.heap)
                 and system(),
     {
@@ -284,7 +296,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(field'cell, .heap)
                 and verification.write(.heap)
-                and kill(self.spans.buffer())
+                and kill(self.field_view(id))
                 and kill(.heap)
                 and system(),
     {
@@ -396,7 +408,7 @@ impl SpanToken {
             modify(tracer, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(tracer.active_stack.buffer())
+                and kill(tracer.active_stack.sub_view(0usize, tracer.active_stack.length()))
                 and kill(.heap)
                 and system(),
     {

@@ -55,8 +55,8 @@ where
                 and verification.read(.heap)
                 and verification.write(.heap)
                 and kill(self.logger.records.buffer())
-                and kill(self.tracer.spans.buffer())
-                and kill(self.tracer.active_stack.buffer())
+                and kill(self.tracer.batch_view())
+                and kill(self.tracer.active_stack.storage_view())
                 and kill(self.metrics.histograms.buffer())
                 and kill(self.metrics.counters.buffer())
                 and kill(self.metrics.gauges.buffer())
@@ -116,7 +116,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(.heap)
                 and verification.write(.heap)
-                and kill(self.tracer.active_stack.buffer())
+                and kill(self.tracer.active_stack.sub_view(0usize, self.tracer.active_stack.length()))
                 and kill(.heap)
                 and system(),
     {
@@ -131,7 +131,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(field'cell, field'reach, .heap)
                 and verification.write(.heap)
-                and kill(self.tracer.spans.buffer())
+                and kill(self.tracer.field_view(id))
                 and kill(.heap)
                 and system(),
     {
@@ -225,7 +225,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.read(field'cell, .heap)
                 and verification.write(.heap)
-                and kill(self.tracer.spans.buffer())
+                and kill(self.tracer.field_view(id))
                 and kill(.heap)
                 and system(),
     {
