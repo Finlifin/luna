@@ -17,7 +17,7 @@
     5. `node_max_region_out[owner_slot]` so multi-output `gamma`/`theta` nodes emit
        exact `join_bb`/`exit_bb` block parameters for every `region_out` projection.
 -}
-use isel_state.IselState;
+use isel_state.{IselState, xmm_binary}
 use luna_flow_ir.{FlowGraph, FlowIntBinOp, FlowNodeId, FlowOpKind, FlowPacket, FlowRegionId, FlowValId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -541,6 +541,7 @@ where
     {
         let n_nodes = graph.node_count();
         self.node_use_count.try_reserve(n_nodes)!;
+        self.node_fp_use_count.try_reserve(n_nodes)!;
         self.node_branch_use_count.try_reserve(n_nodes)!;
         self.node_shl32_fusible_use_count.try_reserve(n_nodes)!;
         self.node_mask32_fusible_use_count.try_reserve(n_nodes)!;
@@ -549,6 +550,7 @@ where
         self.node_max_region_out.try_reserve(n_nodes)!;
         for _ in 0usize..n_nodes {
             self.node_use_count.try_push(0u32)!;
+            self.node_fp_use_count.try_push(0u32)!;
             self.node_branch_use_count.try_push(0u32)!;
             self.node_shl32_fusible_use_count.try_push(0u32)!;
             self.node_mask32_fusible_use_count.try_push(0u32)!;
@@ -563,6 +565,8 @@ where
             continue while hot.flags.is_dead;
             let pkt? = graph.decode_packet(nid) else { continue; }
 
+            let scalar_fp = hot.op == .float_binary and self.features.avx2.*
+                and xmm_binary(graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX));
             let is_gamma_br = hot.op == .gamma_branch;
             let bin_op = if hot.op == .int_binary {
                 graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c))
@@ -593,6 +597,9 @@ where
                         let s = fv.slot_index();
                         if s < n_nodes {
                             self.node_use_count.set(s, self.node_use_count.get(s).unwrap() + 1u32);
+                            if scalar_fp and vi < 2usize and graph.region_of(FlowNodeId.from_index(s).unwrap()) == hot.region {
+                                self.node_fp_use_count.set(s, self.node_fp_use_count.get(s).unwrap() + 1u32);
+                            }
                             if (is_gamma_br or is_cmov_sel) and vi == 0usize {
                                 self
                                     .node_branch_use_count

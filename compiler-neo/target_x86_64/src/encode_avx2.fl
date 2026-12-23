@@ -445,6 +445,17 @@ where
         self.try_emit_u8(ModRmByte.reg_reg(src.low3(), dst.low3()).to_u8())!;
     }
 
+    fn try_scalar_vex(
+        *self, opcode: u8, single: bool, dst: XmmReg, lhs: XmmReg, rhs: XmmReg,
+    ) -> !AllocErr void {
+        let prefix = if single { VexPp.pf3 } else { VexPp.pf2 }
+        self.try_emit_vex(
+            VexMap.map_0f, prefix, VecLen.l128, 0, dst.bit3(), 0, rhs.bit3(), lhs.low4(),
+        )!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), rhs.low3()).to_u8())!;
+    }
+
     pub fn try_vpcmpeqd_xxx(*self, dst: XmmReg, src1: XmmReg, src2: XmmReg) -> !AllocErr void
     where
         outcomes

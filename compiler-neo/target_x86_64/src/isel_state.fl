@@ -19,6 +19,7 @@ use luna_flow_ir.{
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
     FlowCmpKind,
+    FlowFloatBinOp,
     FlowGraph,
     FlowNodeId,
     FlowRegionId,
@@ -42,6 +43,13 @@ use luna_mach_ir.{
 use luna_pool.{TermId, TypeId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
+
+-- Only operators with a direct three-operand scalar instruction. Min/max
+-- keep the existing NaN policy and remainder uses a separate expansion.
+pure fn xmm_binary(code: u32) -> bool {
+    let op? = FlowFloatBinOp.from_code(code) else { return false; }
+    op matches .add or .sub or .mul or .div
+}
 
 pub pure fn scalar_int_bit_width(ty: TypeId) -> ?u32 {
     let raw = ty.term().raw_u32();
@@ -263,6 +271,7 @@ where
 
     -- Pre-analysis: branch-only `scalar_cmp` elision, single-use `shl 32` / `mask32` / `scaled` / `addr` fusion, and `region_out`.
     node_use_count: Vec<u32, .A = A, .allocator = alloc>,
+    node_fp_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_branch_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_shl32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_mask32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>,

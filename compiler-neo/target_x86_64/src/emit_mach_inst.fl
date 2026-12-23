@@ -1433,13 +1433,36 @@ where
     let ops = func.inst_operands(inst_id);
 
     if op == .float_binary {
-        let dst = resolve_operand_gpr(func, ops[0usize].*)!;
-        let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
-        let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
         let bin_op? = FlowFloatBinOp.from_code(ops[3usize].*.payload) else {
             return error X86CodegenErr.InvalidMachOperand;
         }
         let width = if ops.len() > 4usize { ops[4usize].*.payload } else { 64u32 }
+        if ops[1usize].*.reg_class == RegClass.vec256 {
+            let opcode = bin_op match {
+                .add => 0x58u8,
+                .sub => 0x5Cu8,
+                .mul => 0x59u8,
+                .div => 0x5Eu8,
+                _ => return error X86CodegenErr.InvalidMachOperand,
+            }
+            let lhs = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
+            let rhs = resolve_operand_ymm(func, ops[2usize].*)!.as_xmm();
+            let keep = ops[0usize].*.reg_class == RegClass.vec256;
+            let dst = if keep {
+                resolve_operand_ymm(func, ops[0usize].*)!.as_xmm()
+            } else {
+                XmmReg.from_u8(14u8).unwrap()
+            }
+            code.try_scalar_vex(opcode, width == 32u32, dst, lhs, rhs)!;
+            if not keep {
+                let out = resolve_operand_gpr(func, ops[0usize].*)!;
+                if width == 32u32 { code.try_movd_rx(out, dst)!; } else { code.try_vmovq_rx(out, dst)!; }
+            }
+            return;
+        }
+        let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+        let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+        let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
         if bin_op == .rem {
             map_enc(code.try_emit_float_binary_gp(dst, lhs, rhs, bin_op, width))!;
             return;

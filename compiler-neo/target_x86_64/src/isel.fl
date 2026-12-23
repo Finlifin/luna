@@ -574,6 +574,7 @@ where
         block_zext32_vals: Vec<u32, .A = A, .allocator = alloc>.new(),
         block_zext32_vregs: Vec<VReg, .A = A, .allocator = alloc>.new(),
         node_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),
+        node_fp_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),
         node_branch_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),
         node_shl32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),
         node_mask32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),

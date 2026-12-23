@@ -11,7 +11,7 @@
 -}
 use errors.X86CodegenErr;
 use isel.X86MachOp;
-use isel_state.{IselState, checked_add_disp, pow2_shift_i32, scalar_float_bit_width, scalar_int_bit_width}
+use isel_state.{IselState, xmm_binary, checked_add_disp, pow2_shift_i32, scalar_float_bit_width, scalar_int_bit_width}
 use luna_flow_ir.{
     FlowCmpKind,
     FlowFloatBinOp,
@@ -1735,6 +1735,23 @@ where
         insts.try_push(id)!;
     }
 
+    -- VMOVQ transports the low bits of either scalar width. Let RA
+    -- allocate the input so spills cannot collide with encoding scratch.
+    fn try_scalar_xmm(
+        *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>, src: VReg,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        return src while self.func.vreg_class(src) == RegClass.vec256;
+        let dst = self.func.try_new_vreg(RegClass.vec256)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let ops = [MachOperand.def_reg(dst, RegClass.vec256), MachOperand.use_reg(src, RegClass.gpr64)];
+        let id = self.func.try_push_inst(X86MachOp.vmovq_yr.code(), ops.as_slice())! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+        dst
+    }
+
     fn try_lower_float_binary(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -1764,17 +1781,26 @@ where
                 .unwrap_or_else(|| scalar_float_bit_width(hot.result_ty).unwrap_or(64u32));
         let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
         let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
-        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let uses = self.node_use_count.get(out_slot).unwrap_or(0u32);
+        let keep = self.features.avx2.* and xmm_binary(bin_op.code())
+            and uses != 0u32 and self.node_fp_use_count.get(out_slot) == uses;
+        let vector_inputs = keep or self.func.vreg_class(l_r) == RegClass.vec256
+            or self.func.vreg_class(r_r) == RegClass.vec256;
+        let src_class = if vector_inputs { RegClass.vec256 } else { RegClass.gpr64 }
+        let dst_class = if keep { RegClass.vec256 } else { RegClass.gpr64 }
+        let lhs = if vector_inputs { self.try_scalar_xmm(insts, l_r)! } else { l_r }
+        let rhs = if vector_inputs { self.try_scalar_xmm(insts, r_r)! } else { r_r }
+        let dst = self.try_get_node_vreg(out_slot, dst_class)!;
         var flags = MachInstFlags.empty();
-        flags.defs_flags = true;
+        flags.defs_flags = not vector_inputs;
         let id = self
             .func
             .try_push_inst(
                 X86MachOp.float_binary.code(),
                 [
-                    MachOperand.def_reg(dst, RegClass.gpr64),
-                    MachOperand.use_reg(l_r, RegClass.gpr64),
-                    MachOperand.use_reg(r_r, RegClass.gpr64),
+                    MachOperand.def_reg(dst, dst_class),
+                    MachOperand.use_reg(lhs, src_class),
+                    MachOperand.use_reg(rhs, src_class),
                     MachOperand.imm_i32(bin_op.code().as(i32)),
                     MachOperand.imm_i32(width_bits.as(i32)),
                 ]

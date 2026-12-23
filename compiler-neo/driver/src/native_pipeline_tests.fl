@@ -977,6 +977,27 @@ test native_opt_sret {
     assert_native_tpde_and_max_opt_exit("opt-sret", source, 42i32);
 }
 
+test native_opt_fp_chain {
+    let source =
+        "fn chain(a: f64, b: f64, c: f64) -> f64 {\n"
+        "    let ratio = (a - b) / c;\n"
+        "    let scale = (a + b) * c;\n"
+        "    ratio * scale - ratio\n"
+        "}\n"
+        "fn mixed(a: f32, b: f32) -> f32 {\n"
+        "    let first = a - b;\n"
+        "    let other = first * (a + b);\n"
+        "    if first < 0.0f32 { other - first } else { first + other }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while chain(9.0f64, 3.0f64, 2.0f64) != 69.0f64;\n"
+        "    return 2i32 while mixed(3.0f32, 5.0f32) != -14.0f32;\n"
+        "    return 3i32 while mixed(5.0f32, 3.0f32) != 18.0f32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-fp_chain", source, 42i32);
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"
