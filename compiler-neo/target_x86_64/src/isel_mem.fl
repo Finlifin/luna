@@ -996,6 +996,22 @@ where
         }
         let val_r = self.try_get_val_as_gpr64_or_vec_slot(insts, val_v)!;
 
+        -- Narrow stores consume the low bits. A 64-bit store can only
+        -- embed an immediate that round trips through sign extension.
+        var literal: ?i32 = null;
+        if width_hint == 8u32 {
+            literal = self.node_const_of(val_v);
+        } else if width_hint == 1u32 or width_hint == 2u32 or width_hint == 4u32 {
+            if self.node_const_u64_of(val_v) is raw? do {
+                literal = raw'bitvec[0..32].as(i32);
+            }
+        }
+        let source = if literal is imm? do {
+            MachOperand.imm_i32(imm)
+        } else {
+            MachOperand.use_reg(val_r, RegClass.gpr64)
+        }
+
         -- Fold `ptr_elem` / `int_add` SIB addressing `[base + idx*scale + disp]` directly into scalar store!
         if width_hint <= 8u32 {
             if self.sib_base_of(ptr_v) is sb? do {
@@ -1004,11 +1020,20 @@ where
                     let sc = self.node_sib_scale.get(ptr_slot).unwrap();
                     var flags = MachInstFlags.empty();
                     flags.has_mem_write = true;
-                    let sib_op = width_hint match {
-                        1u32 => X86MachOp.mov_mr8_sib,
-                        2u32 => X86MachOp.mov_mr16_sib,
-                        4u32 => X86MachOp.mov_mr32_sib,
-                        _ => X86MachOp.mov_mr64_sib,
+                    let sib_op = if literal.is_some() {
+                        width_hint match {
+                            1u32 => X86MachOp.mov_mi8_sib,
+                            2u32 => X86MachOp.mov_mi16_sib,
+                            4u32 => X86MachOp.mov_mi32_sib,
+                            _ => X86MachOp.mov_mi64_sib,
+                        }
+                    } else {
+                        width_hint match {
+                            1u32 => X86MachOp.mov_mr8_sib,
+                            2u32 => X86MachOp.mov_mr16_sib,
+                            4u32 => X86MachOp.mov_mr32_sib,
+                            _ => X86MachOp.mov_mr64_sib,
+                        }
                     }
                     let id = self
                         .func
@@ -1017,7 +1042,7 @@ where
                             [
                                 MachOperand.use_reg(sb, RegClass.gpr64),
                                 MachOperand.use_reg(si, RegClass.gpr64),
-                                MachOperand.use_reg(val_r, RegClass.gpr64),
+                                source,
                                 MachOperand.imm_i32(sc.as(i32)),
                                 MachOperand.imm_i32(sdisp),
                             ]
@@ -1047,16 +1072,25 @@ where
         } else {
             var flags = MachInstFlags.empty();
             flags.has_mem_write = true;
-            let st_op = width_hint match {
-                1u32 => X86MachOp.mov_mr8,
-                2u32 => X86MachOp.mov_mr16,
-                4u32 => X86MachOp.mov_mr32,
-                _ => X86MachOp.mov_mr64,
+            let st_op = if literal.is_some() {
+                width_hint match {
+                    1u32 => X86MachOp.mov_mi8,
+                    2u32 => X86MachOp.mov_mi16,
+                    4u32 => X86MachOp.mov_mi32,
+                    _ => X86MachOp.mov_mi64,
+                }
+            } else {
+                width_hint match {
+                    1u32 => X86MachOp.mov_mr8,
+                    2u32 => X86MachOp.mov_mr16,
+                    4u32 => X86MachOp.mov_mr32,
+                    _ => X86MachOp.mov_mr64,
+                }
             }
             let ops =
                 [
                     MachOperand.use_reg(base_r, RegClass.gpr64),
-                    MachOperand.use_reg(val_r, RegClass.gpr64),
+                    source,
                     MachOperand.imm_i32(total_disp),
                 ];
             let id = self

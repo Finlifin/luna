@@ -1108,6 +1108,38 @@ test native_opt_sret {
     assert_native_tpde_and_max_opt_exit("opt-sret", source, 42i32);
 }
 
+test native_opt_immediate_store_widths {
+    let source =
+        "struct Cells {\n"
+        "    small: u8,\n"
+        "    medium: u16,\n"
+        "    word: u32,\n"
+        "    wide: u64,\n"
+        "    signed: i64,\n"
+        "}\n"
+        "fn write(p: *Cells, items: *Array<u64, 3>, i: usize) {\n"
+        "    p.small.* = 0xD1u8;\n"
+        "    p.medium.* = 0xF123u16;\n"
+        "    p.word.* = 0xFFFFFFFFu32;\n"
+        "    p.wide.* = 0x00000000FFFFFFFFu64;\n"
+        "    p.signed.* = -2147483648i64;\n"
+        "    items[i].* = 0u64;\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var cells = Cells { small: 0u8, medium: 0u16, word: 0u32, wide: 0u64, signed: 0i64 }\n"
+        "    var items = [10u64, 11u64, 12u64];\n"
+        "    write(cells.ref, items.ref, 1usize);\n"
+        "    return 1i32 while cells.small != 0xD1u8 or cells.medium != 0xF123u16;\n"
+        "    return 2i32 while cells.word != 0xFFFFFFFFu32;\n"
+        "    return 3i32 while cells.wide != 4294967295u64;\n"
+        "    return 4i32 while cells.signed != -2147483648i64;\n"
+        "    return 5i32 while items[0usize].* != 10u64 or items[2usize].* != 12u64;\n"
+        "    return 6i32 while items[1usize].* != 0u64;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-immediate-stores", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_ordered_float_branches {
     let source =
         "fn classify(a: f32, b: f32) -> i32 {\n"

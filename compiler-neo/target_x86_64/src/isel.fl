@@ -258,6 +258,14 @@ pub enum X86MachOp {
     bit_bextr_fallback = 228,
     ucomiss_rr = 229,
     ucomisd_rr = 230,
+    mov_mi8 = 231,
+    mov_mi16 = 232,
+    mov_mi32 = 233,
+    mov_mi64 = 234,
+    mov_mi8_sib = 235,
+    mov_mi16_sib = 236,
+    mov_mi32_sib = 237,
+    mov_mi64_sib = 238,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -497,6 +505,14 @@ impl X86MachOp {
             .float_cmp => "x86.float_cmp",
             .ucomiss_rr => "x86.ucomiss_rr",
             .ucomisd_rr => "x86.ucomisd_rr",
+            .mov_mi8 => "x86.mov_mi8",
+            .mov_mi16 => "x86.mov_mi16",
+            .mov_mi32 => "x86.mov_mi32",
+            .mov_mi64 => "x86.mov_mi64",
+            .mov_mi8_sib => "x86.mov_mi8_sib",
+            .mov_mi16_sib => "x86.mov_mi16_sib",
+            .mov_mi32_sib => "x86.mov_mi32_sib",
+            .mov_mi64_sib => "x86.mov_mi64_sib",
             .float_conv => "x86.float_conv",
             .bextr_rrr64 => "x86.bextr_rrr64",
             .bit_bextr_fallback => "x86.bit_bextr_fallback",
@@ -556,6 +572,7 @@ where
             or .vmovdqu_ym or .vmovdqa_ym or .vmovdqu_xm or .vmovdqa_xm
             or .lea_disp or .lea_disp32 => 1usize,
             .mov_mr64 or .mov_mr32 or .mov_mr16 or .mov_mr8
+            or .mov_mi64 or .mov_mi32 or .mov_mi16 or .mov_mi8
             or .vmovdqu_my or .vmovdqa_my or .vmovdqu_mx or .vmovdqa_mx => 0usize,
             _ => continue,
         }

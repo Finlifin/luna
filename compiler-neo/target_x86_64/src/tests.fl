@@ -534,6 +534,24 @@ test sse2_avx2_vex2_vex3_and_avx512_evex_byte_exact {
     std.panic.assert(bad_zero_mask matches error X86EncodeErr.InvalidEvexMask);
 }
 
+test store_immediates_preserve_width_and_extended_sib_bits {
+    var code = CodeBuffer.new();
+    let dst = MemAddr.indexed(Gpr64.r8, Gpr64.r12, Scale.x4, 0i32);
+    code.try_mov_mi(dst, -1i32, 1u32)! { _ => std.panic.panic("store byte"), }
+    code.try_mov_mi(dst, 0x1234i32, 2u32)! { _ => std.panic.panic("store word"), }
+    code.try_mov_mi(dst, 0x12345678i32, 4u32)! { _ => std.panic.panic("store dword"), }
+    code.try_mov_mi(dst, -2i32, 8u32)! { _ => std.panic.panic("store qword"), }
+    let bytes = [
+        0x43u8, 0xC6u8, 0x04u8, 0xA0u8, 0xFFu8,
+        0x66u8, 0x43u8, 0xC7u8, 0x04u8, 0xA0u8, 0x34u8, 0x12u8,
+        0x43u8, 0xC7u8, 0x04u8, 0xA0u8, 0x78u8, 0x56u8, 0x34u8, 0x12u8,
+        0x4Bu8, 0xC7u8, 0x04u8, 0xA0u8, 0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    ];
+    assert_bytes_eq(code.as_bytes(), bytes.as_slice());
+    let bad = code.try_mov_mi(dst, 0i32, 3u32);
+    std.panic.assert(bad matches error X86EncodeErr.InvalidImmediateWidth);
+}
+
 test float_equality_spilled_to_scratch_keeps_ordered_result {
     let kinds = [FlowCmpKind.eq, FlowCmpKind.ne];
     for i in 0usize..kinds.len() {

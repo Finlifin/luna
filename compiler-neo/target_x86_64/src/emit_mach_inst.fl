@@ -152,7 +152,7 @@ where
         if dst.as_stack_slot() is si? do {
             let slot? = func.spill_slots.get(si.as(usize)) else { return error X86CodegenErr.InvalidMachOperand; }
             return error X86CodegenErr.InvalidMachOperand while slot.size_bytes < 8u32;
-            map_enc(code.try_mov_mi64_sext32(MemAddr.disp(Gpr64.rbp, slot.rbp_offset), literal.as(i32)))!;
+            map_enc(code.try_mov_mi(MemAddr.disp(Gpr64.rbp, slot.rbp_offset), literal.as(i32), 8u32))!;
             return;
         }
         return error X86CodegenErr.InvalidMachOperand;
@@ -386,6 +386,30 @@ where
                 .mov_rm32_sib => map_enc(code.try_mov_rm32(dst, addr))!,
                 _ => map_enc(code.try_mov_rm64(dst, addr))!,
             }
+            true
+        },
+        .mov_mi8 or .mov_mi16 or .mov_mi32 or .mov_mi64
+        or .mov_mi8_sib or .mov_mi16_sib or .mov_mi32_sib or .mov_mi64_sib => {
+            let bytes = op match {
+                .mov_mi8 or .mov_mi8_sib => 1u32,
+                .mov_mi16 or .mov_mi16_sib => 2u32,
+                .mov_mi32 or .mov_mi32_sib => 4u32,
+                _ => 8u32,
+            }
+            let indexed = op matches .mov_mi8_sib or .mov_mi16_sib or .mov_mi32_sib or .mov_mi64_sib;
+            let slot = if indexed { 2usize } else { 1usize }
+            let imm = ops[slot].*.payload'bitvec.as(i32);
+            let addr = if indexed {
+                let base = resolve_operand_gpr(func, ops[0usize].*)!;
+                let index = resolve_operand_gpr(func, ops[1usize].*)!;
+                let scale? = Scale.from_factor(ops[3usize].*.payload.as(u8)) else {
+                    return error X86CodegenErr.InvalidMachOperand;
+                }
+                MemAddr.indexed(base, index, scale, ops[4usize].*.payload'bitvec.as(i32))
+            } else {
+                resolve_disp_addr(func, ops[0usize].*, ops[2usize].*.payload'bitvec.as(i32))!
+            }
+            map_enc(code.try_mov_mi(addr, imm, bytes))!;
             true
         },
         .mov_mr64 or .mov_mr32 or .mov_mr16 or .mov_mr8 => {
