@@ -76,7 +76,7 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
                 },
 
                 .leaf_arm => {
-                    let reg = b.arms_slice()[raw.as(usize)].body.*.raw_u32();
+                    let reg = self.body.*.arms_slice()[raw.as(usize)].body.*.raw_u32();
                     self.visit(reg)#!;
                     self.copy(i.dst, reg)!;
                     return true while direct;

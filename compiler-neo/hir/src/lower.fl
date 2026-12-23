@@ -247,8 +247,7 @@ where
     }
 
     fn enter(*self, node: AstId, module: ModuleId, parent: ?DeclId, inherited: bool) -> !AllocErr void {
-        let ast = self.ast.*;
-        let tag = ast.tag(node).unwrap_or(AstTag.invalid);
+        let tag = self.ast.*.tag(node).unwrap_or(AstTag.invalid);
         self.validate(node, tag)!;
 
         let view = self.view_plan(node);
@@ -258,8 +257,8 @@ where
         var decl: ?DeclId = null;
         var generic = inherited;
 
-        if item_kind(tag, ast.body(node).is_some()).is_some() {
-            decl = self.resolved.*.tree.decl_for_item(file, ast.first_token(node).unwrap());
+        if item_kind(tag, self.ast.*.body(node).is_some()).is_some() {
+            decl = self.resolved.*.tree.decl_for_item(file, self.ast.*.first_token(node).unwrap());
             if decl.is_none() {
                 self.complain(node, "declaration absent from the resolved source snapshot")!;
             }

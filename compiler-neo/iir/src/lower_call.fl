@@ -430,7 +430,7 @@ impl:calls Lower {
             }
         } else {
             let pool = self.fc.*.pool;
-            var sig = body.ty_of(callee).ok_or(IirVerifyErr.MalformedTypeRef)!.core;
+            var sig = self.body.*.ty_of(callee).ok_or(IirVerifyErr.MalformedTypeRef)!.core;
             while
                 pool.tag_of(sig) == RawTermTag.pure_function
                     or pool.tag_of(sig) == RawTermTag.unsafe_function
