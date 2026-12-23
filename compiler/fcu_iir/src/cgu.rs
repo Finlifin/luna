@@ -208,6 +208,8 @@ pub struct CguDescriptor {
     /// Indices into the caller's `&[IirUnit]` slice (deduplicated by `PhysicalCodegenKey`,
     /// sorted deterministically by `symbol`).
     pub unit_indices: Vec<usize>,
+    /// Bodies available only to the local optimizer, never owned by this CGU.
+    pub inline_imports: Vec<usize>,
     /// Sorted `(mangled_symbol, IirUnit::content_hash)` defined in this CGU.
     pub defined_symbols: Vec<(String, [u8; 32])>,
     /// Sorted external callee ABI signatures referenced from OTHER CGUs.
@@ -435,7 +437,53 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
         let mut owned_statics: Vec<String> = Vec::new();
         let mut owned_vtables: Vec<(String, u64)> = Vec::new();
 
-        for &u_idx in &unit_indices {
+        // O1 has no link-time importer. Walk direct callees in canonical
+        // caller/instruction order, admitting only small, non-interposable
+        // always-inline definitions. Bound compile time even for cycles.
+        let mut bodies = unit_indices.clone();
+        if cfg.opt_level == OptimizationLevel::O1 && cfg.lto_mode == LtoMode::None {
+            let mut seen = FxHashSet::default();
+            let mut budget = 768usize;
+            let mut cursor = 0;
+            while cursor < bodies.len() && budget != 0 && bodies.len() - unit_indices.len() < 48 {
+                let caller = &units[bodies[cursor]];
+                cursor += 1;
+                for &callee in &caller.callees {
+                    let Some(&idx) = mono_to_winner.get(&mono_lookup_key(fcu, callee)) else {
+                        continue;
+                    };
+                    let target = &units[idx];
+                    let attrs = target.link_attrs;
+                    let cost = target.inst_count().max(1);
+                    if attrs.inline_hint != crate::unit::InlineHint::Always
+                        || attrs.abi != crate::unit::CallConv::FlurryFast
+                        || attrs.is_weak
+                        || attrs.is_variadic
+                        || attrs.export_c
+                        || attrs.is_test
+                        || attrs.no_mangle
+                        || attrs.cold
+                        || cost > 96
+                        || cost > budget
+                        || defined_set.contains(target.symbol.as_str())
+                        || !seen.insert(idx)
+                        || crate::has_extra_target_features(
+                            &fcu.target_features,
+                            fcu.decls.target_features(target.key.decl).as_deref(),
+                        )
+                    {
+                        continue;
+                    }
+                    bodies.push(idx);
+                    budget -= cost;
+                    if bodies.len() - unit_indices.len() == 48 {
+                        break;
+                    }
+                }
+            }
+        }
+        let imports = &bodies[unit_indices.len()..];
+        for &u_idx in &bodies {
             let u = &units[u_idx];
             for &st in &u.statics {
                 let sk = fcu
@@ -491,10 +539,19 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
 
         let mut gh = Sha256::new();
         gh.update(b"FLURRY_CGU_GLOBALS_V5");
-        for &idx in &unit_indices {
+        if !imports.is_empty() {
+            gh.update(b"FLURRY_CGU_INLINE_IMPORTS_V1");
+            gh.update_u32(imports.len() as u32);
+            for &idx in imports {
+                gh.update_str(&units[idx].symbol);
+                gh.update(&units[idx].content_hash);
+                gh.update(&units[idx].link_digest);
+            }
+        }
+        for &idx in &bodies {
             gh.update_u8(volatile.any_callee(&units[idx]) as u8);
         }
-        hash_layout_dependencies(fcu, &unit_indices, units, &mut layouts, &mut gh);
+        hash_layout_dependencies(fcu, &bodies, units, &mut layouts, &mut gh);
         gh.update_u32(owned_statics.len() as u32);
         for st in &owned_statics {
             gh.update_str(st);
@@ -521,6 +578,7 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
             kind,
             artifact_kind,
             unit_indices,
+            inline_imports: imports.to_vec(),
             defined_symbols,
             external_decls,
             globals_hash,

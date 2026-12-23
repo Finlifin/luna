@@ -303,7 +303,7 @@ impl CguSymbolResolver {
         let mut caller_callees: FxHashMap<String, Vec<ResolvedCalleeSpec>> =
             FxHashMap::with_capacity_and_hasher(cgu.unit_indices.len(), Default::default());
 
-        for &u_idx in &cgu.unit_indices {
+        for &u_idx in cgu.unit_indices.iter().chain(&cgu.inline_imports) {
             let u = &all_units[u_idx];
             let mut resolved = Vec::with_capacity(u.callees.len());
             for &callee_key in &u.callees {
@@ -679,6 +679,7 @@ mod imp {
     const LLVM_COLD_CALL_CONV: c_uint = 9;
 
     const LLVM_EXTERNAL_LINKAGE: c_int = 0;
+    const LLVM_AVAILABLE_EXTERNALLY_LINKAGE: c_int = 1;
 
     const LLVM_WEAK_ODR_LINKAGE: c_int = 6;
 
@@ -3332,6 +3333,14 @@ mod imp {
             let c_sec = Self::to_cstring(section);
             unsafe {
                 (self.engine.sym.set_section)(fn_val, c_sec.as_ptr());
+            }
+        }
+
+        fn set_available_externally(&mut self, func: LlvmFnId) {
+            if let Some(value) = self.concrete_fn_value(func) {
+                unsafe {
+                    (self.engine.sym.set_linkage)(value, LLVM_AVAILABLE_EXTERNALLY_LINKAGE);
+                }
             }
         }
 
@@ -9394,6 +9403,8 @@ mod imp {
     }
 
     impl LlvmBuilderSink for LlvmCapiBuilderSink {
+        fn set_available_externally(&mut self, _func: LlvmFnId) {}
+
         fn begin_module(&mut self, _name: &str, _target_triple: &str) {}
 
         fn end_module(&mut self) {}

@@ -3967,3 +3967,79 @@ fn deferred_inline_for_requires_a_specialized_body_before_lowering() {
             .any(|d| { d.code == Some(8200) && d.message.contains("inline for") })
     );
 }
+
+#[test]
+fn o1_inline_import_is_optimizer_only_and_tracks_callee_body() {
+    let fcu = Fcu::new(1);
+    let callee = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "helper",
+        "lib.helper",
+        DeclKind::Function,
+        DeclAttrBits::INLINE_ALWAYS,
+    );
+    let caller = reg_decl(
+        &fcu,
+        PackageId(1),
+        ModuleId(1),
+        "entry",
+        "app.entry",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let summary = publish_pure_summary(&fcu);
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let mut lower = |id, n, target| {
+        lower_mono_unit(
+            &mut pt,
+            MonoKey::monomorphic(id),
+            make_add_const_body(id, n, target).as_ref(),
+            &summary,
+        )
+        .unwrap()
+    };
+    let mut units = [lower(callee, 3, None), lower(caller, 4, Some(callee))];
+    let cfg = CguPlannerConfig {
+        opt_level: fcu_iir::cgu::OptimizationLevel::O1,
+        ..Default::default()
+    };
+    let plan = plan_cgus(&fcu, &units, &cfg);
+    let caller_cgu = &plan.cgus[1];
+    assert_eq!(caller_cgu.unit_indices, [1]);
+    assert_eq!(caller_cgu.inline_imports, [0]);
+    assert_eq!(caller_cgu.defined_symbols.len(), 1);
+    let mut sink = RecordingLlvmSink::new();
+    IirToLlvmEmitter::new(&fcu, &mut sink)
+        .emit_cgu(caller_cgu, &units, &cfg.target.triple)
+        .unwrap();
+    let imported: Vec<_> = sink
+        .functions
+        .iter()
+        .filter(|f| f.available_externally)
+        .collect();
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0].symbol, units[0].symbol);
+    assert!(!imported[0].blocks.is_empty());
+    assert_eq!(
+        plan_cgus(&fcu, &[units[1].clone(), units[0].clone()], &cfg).plan_hash,
+        plan.plan_hash
+    );
+    units[0] = lower(callee, 5, None);
+    assert_ne!(
+        plan_cgus(&fcu, &units, &cfg).cgus[1].cache_key,
+        caller_cgu.cache_key
+    );
+    assert!(
+        plan_cgus(&fcu, &units, &Default::default()).cgus[1]
+            .inline_imports
+            .is_empty()
+    );
+    units[0].link_attrs.is_weak = true;
+    assert!(
+        plan_cgus(&fcu, &units, &cfg).cgus[1]
+            .inline_imports
+            .is_empty()
+    );
+}

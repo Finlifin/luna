@@ -307,6 +307,9 @@ pub trait LlvmBuilderSink {
     /// (such as trait-object vtable thunks) deduplicate cleanly at link time.
     fn set_fn_weak_odr(&mut self, _func: LlvmFnId) {}
 
+    /// The canonical definition remains external to this module.
+    fn set_available_externally(&mut self, func: LlvmFnId);
+
     fn add_param_attr(&mut self, func: LlvmFnId, param_index: u32, attr: LlvmParamAttr);
 
     fn add_param_type_attr(
@@ -2863,17 +2866,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         self.sink.begin_module(&cgu.name, target_triple);
 
         // 1. Validate all units in this CGU before emitting a single LLVM instruction.
-        for &idx in &cgu.unit_indices {
+        let bodies = cgu.unit_indices.iter().chain(&cgu.inline_imports).copied();
+        for idx in bodies.clone() {
             verify_iir_unit(self.fcu, &all_units[idx]).map_err(EmitError::VerificationFailed)?;
         }
 
-        self.volatile =
-            VolatileBodies::collect(self.fcu, cgu.unit_indices.iter().map(|&i| &all_units[i]));
-        let calls = crate::concrete_calls::ConcreteCalls::new(
-            self.fcu,
-            all_units,
-            cgu.unit_indices.iter().copied(),
-        );
+        self.volatile = VolatileBodies::collect(self.fcu, bodies.clone().map(|i| &all_units[i]));
+        let calls = crate::concrete_calls::ConcreteCalls::new(self.fcu, all_units, bodies.clone());
 
         let unit_by_symbol: FxHashMap<&str, usize> = all_units
             .iter()
@@ -2883,14 +2882,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         // 2. Resolve external declarations at their typed uses. A CGU dependency
         // contains an ABI hash, not enough information to declare a prototype.
-        for &idx in &cgu.unit_indices {
-            self.emit_unit_body_unchecked(
+        for (position, idx) in bodies.enumerate() {
+            let func = self.emit_unit_body_unchecked(
                 &all_units[idx],
                 all_units,
                 &calls.by_key,
                 &unit_by_symbol,
                 calls.reaches_cycle[idx],
             )?;
+            if position >= cgu.unit_indices.len() {
+                self.sink.set_available_externally(func);
+            }
         }
 
         self.sink.end_module();
@@ -18223,6 +18225,7 @@ pub struct RecordedFn {
     pub ret_ty: LlvmTypeId,
     pub fn_attrs: Vec<LlvmFnAttr>,
     pub section: Option<String>,
+    pub available_externally: bool,
     pub param_attrs: Vec<(u32, LlvmParamAttr)>,
     pub param_type_attrs: Vec<(u32, LlvmTypeParamAttr, LlvmTypeId)>,
     pub blocks: Vec<(LlvmBlockId, String, Vec<RecordedOp>)>,
@@ -18309,6 +18312,7 @@ impl LlvmBuilderSink for RecordingLlvmSink {
             ret_ty,
             fn_attrs: Vec::new(),
             section: None,
+            available_externally: false,
             param_attrs: Vec::new(),
             param_type_attrs: Vec::new(),
             blocks: Vec::new(),
@@ -18333,6 +18337,7 @@ impl LlvmBuilderSink for RecordingLlvmSink {
             ret_ty,
             fn_attrs: Vec::new(),
             section: None,
+            available_externally: false,
             param_attrs: Vec::new(),
             param_type_attrs: Vec::new(),
             blocks: Vec::new(),
@@ -18346,6 +18351,10 @@ impl LlvmBuilderSink for RecordingLlvmSink {
                 f.fn_attrs.push(attr);
             }
         }
+    }
+
+    fn set_available_externally(&mut self, func: LlvmFnId) {
+        self.functions[func.0 as usize].available_externally = true;
     }
 
     fn set_fn_section(&mut self, func: LlvmFnId, section: &str) {

@@ -611,6 +611,7 @@ pub fn emit_single_module_artifact(
         },
         artifact_kind,
         unit_indices,
+        inline_imports: Vec::new(),
         defined_symbols,
         external_decls: Vec::new(),
         globals_hash: [0u8; 32],
