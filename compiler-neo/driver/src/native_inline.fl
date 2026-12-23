@@ -23,6 +23,7 @@ use luna_fcu.Fcu;
 use luna_flow_ir.{
     DEFAULT_INLINE_COST_BUDGET,
     DceConfig,
+    FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SRET,
     FlowGraph,
     FlowNodeColdRow,
@@ -366,6 +367,44 @@ fn private_result_slot(
     initialized
 }
 
+-- Lowering selects direct pair propagation only for identity error tags,
+-- a one-word error payload and no effect-scope or cleanup work. Two such
+-- edges compose when the call result is propagated immediately. A cloned
+-- inner error may then return directly from the caller. On success both
+-- eliminations must still run, with their own success payload widths.
+fn directly_propagates_pair(graph: *FlowGraph, nid: FlowNodeId) -> bool {
+    let hot? = graph.hot_row(nid) else { return false; }
+    return false while hot.op != .err_elim or hot.flags.is_volatile;
+    let pkt? = graph.decode_packet(nid) else { return false; }
+    pkt.val_in.len_usize() == 1usize
+        and graph.packet_aux(pkt, 0usize) == 1u32
+        and graph.packet_aux(pkt, 1usize) == 0u32
+        and graph.packet_aux(pkt, 3usize) == FLOW_RET_ABI_PAIR16
+        and graph.packet_aux(pkt, 4usize).unwrap_or(u32.MAX) <= 8u32
+}
+
+fn forwards_call_error(caller: *FlowGraph, call: FlowNodeId) -> bool {
+    let hot? = caller.hot_row(call) else { return false; }
+    let pkt? = caller.decode_packet(call) else { return false; }
+    return false while caller.packet_aux(pkt, 1usize) != FLOW_RET_ABI_PAIR16;
+    let row? = caller.region_row(hot.region) else { return false; }
+    var seen = false;
+    for i in 0usize..row.nodes.len_usize() {
+        let raw? = caller.extra_word(row.nodes.start_usize() + i) else { return false; }
+        if not seen {
+            seen = raw == call.raw_u32();
+            continue;
+        }
+        let id? = FlowNodeId.new(raw) else { return false; }
+        let next? = caller.hot_row(id) else { return false; }
+        continue while next.flags.is_dead;
+        return false while not directly_propagates_pair(caller, id);
+        let elim? = caller.decode_packet(id) else { return false; }
+        return caller.packet_val_in(elim, 0usize) == FlowValId.out_at(call.raw_u32());
+    }
+    false
+}
+
 -- Check whether a full callee `FlowGraph` (1-region leaf OR multi-region structured
 -- `gamma_branch`/`gamma_switch`/`theta_loop`/`seq_node`/`handle_scope`) is safe to splice
 -- directly into a caller region without invalidating early-return control flow.
@@ -373,6 +412,8 @@ fn private_result_slot(
 -- accessor is spliced. Calls and constant addresses both use local
 -- import indices. Frozen slices have no import map and remain excluded.
 fn is_spliceable_callee_graph(
+    caller: *FlowGraph,
+    call: FlowNodeId,
     callee: *FlowGraph,
     used: *Vec<u32>,
     sret: bool,
@@ -408,6 +449,7 @@ fn is_spliceable_callee_graph(
         destination = arg;
     }
 
+    var checked_forwarding = false;
     for i in 0usize..callee.node_count() {
         let nid = FlowNodeId.from_index(i).unwrap();
         let hot? = callee.hot_row(nid) else { continue; }
@@ -433,7 +475,15 @@ fn is_spliceable_callee_graph(
             used.push(idx);
             continue;
         }
-        return false while hot.op == .err_elim or is_unspliceable_op(hot.op);
+        if hot.op == .err_elim {
+            return false while sret or not directly_propagates_pair(callee, nid);
+            if not checked_forwarding {
+                return false while not forwards_call_error(caller, call);
+                checked_forwarding = true;
+            }
+            continue;
+        }
+        return false while is_unspliceable_op(hot.op);
         if hot.op == .early_exit {
             let pkt? = callee.decode_packet(nid) else { return false; }
             let returns_indirect = callee.packet_aux(pkt, 0usize).unwrap_or(0u32) == FLOW_RET_ABI_SRET;
@@ -1409,7 +1459,7 @@ where
     -- Tiny indirect-return accessors also shed an entire result copy.
     let allow_guard = call_in_loop or callee_summary.hint.* == .always
         or (sret and callee_graph.node_count() <= 16usize);
-    return false while not is_spliceable_callee_graph(callee_graph, used.ref, sret, allow_guard);
+    return false while not is_spliceable_callee_graph(caller, apply_nid, callee_graph, used.ref, sret, allow_guard);
 
     var call_args = Vec<FlowValId>.new();
     for ai in 0usize..apply_pkt.val_in.len_usize() {

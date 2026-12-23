@@ -1742,6 +1742,70 @@ test native_opt_sret_test {
     assert_native_tpde_and_max_opt_exit("opt-sret_test", source, 42i32);
 }
 
+test native_opt_propagate_pair_chain {
+    let source =
+        "enum ParseErr { Empty, Bad(u32) }\n"
+        "fn byte(b: u8, hits: *i32) -> !ParseErr u8 {\n"
+        "    hits.* += 1i32;\n"
+        "    return error ParseErr.Bad(123456u32) while b == 0u8;\n"
+        "    b\n"
+        "}\n"
+        "fn field(b: u8, hits: *i32) -> !ParseErr u32 {\n"
+        "    let x = byte(b, hits)!;\n"
+        "    hits.* += 10i32;\n"
+        "    return error ParseErr.Empty while x == 1u8;\n"
+        "    x.as(u32) + 1u32\n"
+        "}\n"
+        "fn record(b: u8, hits: *i32) -> !ParseErr u64 {\n"
+        "    let y = field(b, hits)!;\n"
+        "    hits.* += 100i32;\n"
+        "    y.as(u64) + 1u64\n"
+        "}\n"
+        "fn recover(b: u8, hits: *i32) -> !ParseErr u64 {\n"
+        "    let y = field(b, hits)! { _ => 9u32, }\n"
+        "    hits.* += 1000i32;\n"
+        "    y.as(u64)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var hits = 0i32;\n"
+        "    let n = record(40u8, hits.ref)! { _ => return 1i32, }\n"
+        "    return 2i32 while hits != 111i32;\n"
+        "    let code = record(0u8, hits.ref) match {\n"
+        "        error ParseErr.Bad(x) => x,\n"
+        "        _ => return 3i32,\n"
+        "    }\n"
+        "    return 4i32 while code != 123456u32 or hits != 112i32;\n"
+        "    let y = record(1u8, hits.ref)! { ParseErr.Empty => 10u64, _ => return 5i32, }\n"
+        "    return 6i32 while y != 10u64 or hits != 123i32;\n"
+        "    let v = recover(0u8, hits.ref)! { _ => return 7i32, }\n"
+        "    return 8i32 while v != 9u64 or hits != 1124i32;\n"
+        "    n.as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-pair-chain", source, 42i32);
+
+    -- Check the actual splice as well as the return value. The consumer
+    -- with a local catch must observe the inner error before returning.
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    let path = std.fmt.format("/tmp/luna-propagate-pair-{}.fl", std.process.id());
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: path.as_str() }
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let (_, tail) = dump.payload.as_str().split_once("(flow-graph (symbol \"record\")").unwrap();
+    let body = if tail.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        tail
+    }
+    std.panic.assert(not body.contains("(op apply_direct)"));
+    std.panic.assert_eq(count_substr(body, "(op err_elim)"), 2usize);
+}
+
 test native_opt_propagate {
     let source =
         "enum LoadErr { Missing, Broken(u32) }\n"
