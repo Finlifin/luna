@@ -19,6 +19,7 @@
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use local_cse.same_expression;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
 use ops.{FlowCmpKind, FlowIntBinOp, FlowOpKind, OverflowMode, SimdMemMode, StateChainKind, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
@@ -420,6 +421,23 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     IntegerTest { lhs: graph.packet_val_in(pkt, 0usize)?, rhs: graph.packet_val_in(pkt, 1usize)?, kind: kind }
 }
 
+-- An inlined guard can rebuild constants and packed projections using
+-- fresh value IDs. Only compare immutable operations, never address loads.
+fn same_guard_value(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, lhs: FlowValId, rhs: FlowValId,
+) -> bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    return true while lhs == rhs;
+    return false while not lhs.is_node_out() or not rhs.is_node_out();
+    let a? = FlowNodeId.from_index(lhs.slot_index()) else { return false; }
+    let b? = FlowNodeId.from_index(rhs.slot_index()) else { return false; }
+    let row? = graph.hot_row(b) else { return false; }
+    return false while row.flags.is_dead or not (row.op matches .const_int or .field_get or .enum_tag_get)
+        or not is_pure_memory_transparent(graph, b, row);
+    same_expression(graph, a, b, row, Slice<?FlowValId>.empty(), .cross_region = true)
+}
+
 -- Prove a predicate on both incoming edges of a guarded theta. Substitute
 -- the exact initial and feedback values for the body's parameters. This
 -- needs no assumptions about trip counts, strides or arithmetic overflow.
@@ -799,7 +817,7 @@ where
     }
 }
 
-fn node_is_pure_mem_transparent_for_dse(
+fn is_pure_memory_transparent(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
     hot: FlowNodeHotRow,
@@ -931,7 +949,7 @@ where
             continue while hot.flags.is_dead;
 
             -- 1. 纯无内存读/无陷阱节点：不干扰 pending stores
-            continue while node_is_pure_mem_transparent_for_dse(graph, nid, hot);
+            continue while is_pure_memory_transparent(graph, nid, hot);
 
             -- 2. 非 volatile 标量或 SIMD 读：仅使非 HO-DOSL 分离链的 pending store 失效
             let is_nonvolatile_read = if not hot.flags.is_volatile and hot.flags.no_trap {

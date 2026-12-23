@@ -29,6 +29,7 @@ fn same_expression(
     right: FlowNodeId,
     hot: FlowNodeHotRow,
     remap: Slice<?FlowValId>,
+    .cross_region: bool = false,
 ) -> bool
 where
     A: Type,
@@ -36,7 +37,8 @@ where
     quote alloc: lift *A,
 {
     let prev? = graph.hot_row(left) else { return false; }
-    return false while prev.op != hot.op or prev.region != hot.region or prev.result_ty != hot.result_ty
+    return false while prev.op != hot.op or (not cross_region and prev.region != hot.region)
+        or prev.result_ty != hot.result_ty
         or prev.flags != hot.flags or graph.env_of(left) != graph.env_of(right);
     return prev.data == hot.data while not hot.flags.is_packet;
     let a? = graph.decode_packet(left) else { return false; }

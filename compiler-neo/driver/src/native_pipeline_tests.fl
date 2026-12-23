@@ -2241,6 +2241,36 @@ test native_opt_guarded_load {
     assert_native_tpde_and_max_opt_exit("opt-guarded_load", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_branch_guard {
+    let source =
+        "struct Flags { low: u32, high: u32 }\n"
+        "derive Clone, Copy for Flags;\n"
+        "fn decide(bits: Flags) -> u32 {\n"
+        "    if bits.low != 0u32 {\n"
+        "        if 0u32 == bits.low { 101u32 } else if bits.high == 0u32 { 2u32 } else { 3u32 }\n"
+        "    } else {\n"
+        "        if 0u32 != bits.low { 102u32 } else { 5u32 }\n"
+        "    }\n"
+        "}\n"
+        "fn mutate(bits: *Flags, other: *Flags) -> u32 {\n"
+        "    if bits.low.* != 0u32 {\n"
+        "        other.low.* = 0u32;\n"
+        "        if bits.low.* != 0u32 { 11u32 } else { 21u32 }\n"
+        "    } else {\n"
+        "        103u32\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var a = Flags { low: 1u32, high: 0u32 }\n"
+        "    var b = Flags { low: 1u32, high: 1u32 }\n"
+        "    let x = decide(a) + decide(b);\n"
+        "    let y = mutate(a.ref, b.ref);\n"
+        "    let z = mutate(a.ref, a.ref);\n"
+        "    (x + y + z + decide(a)).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-branch_guard", source, 42i32, .sysroot = "library");
+}
+
 test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     let source =
         "struct Pair16 { a: u64, b: u64 }\n"

@@ -19,6 +19,8 @@
     - 全程包裹 `Linear FlowTx` 事务并校验 `verify_flow_graph`，失败零污染回滚。
 -}
 use builtin.math.{bit_and, bit_or, bit_xor}
+use dce.{integer_test, same_guard_value}
+use local_cse.same_expression;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
@@ -2174,8 +2176,9 @@ where
             let first = graph.packet_aux(pkt, 0usize)? == current.raw_u32();
             let second = graph.packet_aux(pkt, 1usize)? == current.raw_u32();
             return null while first == second;
-            if outer == cond or same_comparison(graph, outer, cond) {
-                return first;
+            return first while outer == cond;
+            if comparison_agrees(graph, outer, cond) is agrees? do {
+                return first == agrees;
             }
         }
         current = parent;
@@ -2183,34 +2186,36 @@ where
     null
 }
 
-fn same_comparison(
+-- Distinct inlined tests can still compare the same values. Keep exact
+-- comparison matching for floating point: NaNs preclude integer inversion.
+fn comparison_agrees(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     lhs: FlowValId,
     rhs: FlowValId,
-) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+) -> ?bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
-    return false while not lhs.is_node_out() or not rhs.is_node_out();
-    let l? = FlowNodeId.from_index(lhs.slot_index()) else { return false; }
-    let r? = FlowNodeId.from_index(rhs.slot_index()) else { return false; }
-    let a? = graph.hot_row(l) else { return false; }
-    let b? = graph.hot_row(r) else { return false; }
-    return false while a.op.code() != FlowOpKind.scalar_cmp.code()
-        or b.op.code() != FlowOpKind.scalar_cmp.code() or a.result_ty != b.result_ty
+    return null while not lhs.is_node_out() or not rhs.is_node_out();
+    let l = FlowNodeId.from_index(lhs.slot_index())?;
+    let r = FlowNodeId.from_index(rhs.slot_index())?;
+    let a = graph.hot_row(l)?;
+    let b = graph.hot_row(r)?;
+    return null while a.op != .scalar_cmp or b.op != .scalar_cmp or a.result_ty != b.result_ty
         or a.flags.is_dead or b.flags.is_dead or a.flags.is_volatile or b.flags.is_volatile
-        or a.flags.has_state_edge or b.flags.has_state_edge;
-    let pa? = graph.decode_packet(l) else { return false; }
-    let pb? = graph.decode_packet(r) else { return false; }
-    return false while pa.val_in.len_usize() != 2usize or pb.val_in.len_usize() != 2usize
-        or pa.aux.len_usize() != pb.aux.len_usize();
-    for i in 0usize..pa.aux.len_usize() {
-        return false while graph.packet_aux(pa, i) != graph.packet_aux(pb, i);
+        or a.flags.has_state_edge or b.flags.has_state_edge or graph.env_of(l) != graph.env_of(r);
+    return true while same_expression(graph, l, r, b, Slice<?FlowValId>.empty(), .cross_region = true);
+    let x = integer_test(graph, lhs)?;
+    let y = integer_test(graph, rhs)?;
+    let kind = if same_guard_value(graph, x.lhs, y.lhs) and same_guard_value(graph, x.rhs, y.rhs) {
+        x.kind
+    } else if same_guard_value(graph, x.lhs, y.rhs) and same_guard_value(graph, x.rhs, y.lhs) {
+        x.kind.swap_operands()
+    } else {
+        return null;
     }
-    graph.packet_val_in(pa, 0usize) == graph.packet_val_in(pb, 0usize)
-        and graph.packet_val_in(pa, 1usize) == graph.packet_val_in(pb, 1usize)
+    return true while kind == y.kind;
+    return false while kind == y.kind.invert();
+    null
 }
 
 fn try_sccp_single_round(
