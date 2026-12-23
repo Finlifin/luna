@@ -500,6 +500,52 @@ fn main() -> i32 {
 }
 
 #[test]
+fn direct_requests_share_reinstalled_outer_ownership() {
+    let dir = fresh_temp_dir("direct-request-owners");
+    let src = r#"
+struct DropProbe { count: *usize, }
+
+impl Drop for DropProbe {
+    fn drop(*self) {
+        self.count.*.* += 1usize;
+    }
+}
+effect replace_first() -> void;
+effect replace_second() -> void;
+
+fn request_replacements() -> #[replace_first, replace_second] void {
+    replace_first()#;
+    replace_second()#;
+}
+
+pub fn main() -> i32 {
+    var original = 0usize;
+    var first = 0usize;
+    var second = 0usize;
+    do {
+        var held = DropProbe { count: original.ref }
+        let saved = held;
+        request_replacements()# {
+            replace_first() => do {
+                held = DropProbe { count: first.ref }
+            },
+            replace_second() => do {
+                held = DropProbe { count: second.ref }
+            },
+        }
+        return 1i32 while original != 0usize or first != 1usize or second != 0usize;
+    }
+    return 2i32 while original != 1usize or first != 1usize or second != 1usize;
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O3] {
+        let rc = build_and_run_case(&dir, "direct_request_drop", src, opt);
+        assert_eq!(rc, 0, "wrong cross-request lifetime at {opt:?}");
+    }
+}
+
+#[test]
 fn closure_parameter_flags_are_live_at_each_invocation() {
     let dir = fresh_temp_dir("closure-drop-owners");
     let src = r#"

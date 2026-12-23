@@ -826,6 +826,244 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
     }
 
+    /// Carry only bindings that exist at the entry of a repeatable region.
+    /// A probe also visits transient owners whose lifetimes have already ended.
+    fn widen_reentry(
+        &mut self,
+        header_state: &mut FlowState,
+        back_edges: &[Vec<LocalTrack>],
+        expr: ExprId,
+    ) {
+        if back_edges.is_empty() {
+            return;
+        }
+        let owners = header_state.scopes.iter().flat_map(|scope| &scope.locals);
+        for &local in owners {
+            let i = local.index();
+            if i >= header_state.locals.len()
+                || (self.local_is_copy[i] && !header_state.locals[i].is_oneshot_closure)
+            {
+                continue;
+            }
+            let needs_drop = self.local_needs_drop[i];
+            let local_ty = self.body.locals[i].ty.core;
+            match header_state.locals[i].state.clone() {
+                InitState::Moved { move_expr } => {
+                    let reinitialized = back_edges.iter().any(|bl| {
+                        bl.get(i).is_some_and(|t| {
+                            matches!(
+                                t.state,
+                                InitState::Live
+                                    | InitState::MaybeMoved { .. }
+                                    | InitState::PartialMoved { .. }
+                            )
+                        })
+                    });
+                    if reinitialized {
+                        if needs_drop && !header_state.locals[i].drop_flag_emitted {
+                            if let Some(init_e) = header_state.locals[i].init_expr {
+                                self.emit_cleanup_site(
+                                    init_e,
+                                    CleanupAction::SetDropFlag,
+                                    local,
+                                    local_ty,
+                                );
+                            }
+                            let mut clear_sites: SmallVec<[ExprId; 2]> = SmallVec::new();
+                            clear_sites.push(move_expr);
+                            for &s in header_state.locals[i].pending_moves_slice() {
+                                if !clear_sites.contains(&s) {
+                                    clear_sites.push(s);
+                                }
+                            }
+                            for s in clear_sites {
+                                self.emit_cleanup_site(
+                                    s,
+                                    CleanupAction::ClearDropFlag,
+                                    local,
+                                    local_ty,
+                                );
+                            }
+                            header_state.locals[i].clear_pending_moves();
+                            header_state.locals[i].drop_flag_emitted = true;
+                        }
+                        header_state.locals[i].state = InitState::MaybeMoved { move_expr };
+                    }
+                }
+                InitState::Uninitialized => {
+                    let reinitialized = back_edges.iter().any(|bl| {
+                        bl.get(i).is_some_and(|t| {
+                            matches!(
+                                t.state,
+                                InitState::Live
+                                    | InitState::MaybeMoved { .. }
+                                    | InitState::PartialMoved { .. }
+                            )
+                        })
+                    });
+                    if reinitialized {
+                        if needs_drop {
+                            header_state.locals[i].drop_flag_emitted = true;
+                        }
+                        header_state.locals[i].state = InitState::MaybeMoved { move_expr: expr };
+                    }
+                }
+                InitState::PartialMoved {
+                    mut moved_fields,
+                    mut maybe_moved_fields,
+                    first_move,
+                } => {
+                    let mut promoted: SmallVec<[u32; 4]> = SmallVec::new();
+                    for &fi in &moved_fields {
+                        let field_reinit = back_edges.iter().any(|bl| {
+                            bl.get(i).is_some_and(|t| match &t.state {
+                                InitState::Live | InitState::MaybeMoved { .. } => true,
+                                InitState::PartialMoved {
+                                    moved_fields: bm, ..
+                                } => !bm.contains(&fi),
+                                _ => false,
+                            })
+                        });
+                        if field_reinit {
+                            promoted.push(fi);
+                        }
+                    }
+                    if !promoted.is_empty() {
+                        let init_e = header_state.locals[i].init_expr;
+                        for fi in &promoted {
+                            moved_fields.retain(|m| m != fi);
+                            if !maybe_moved_fields.iter().any(|&(mf, _)| mf == *fi) {
+                                let mexpr = header_state.locals[i]
+                                    .field_move_exprs_slice()
+                                    .iter()
+                                    .find(|&&(f, _)| f == *fi)
+                                    .map_or(first_move, |&(_, e)| e);
+                                maybe_moved_fields.push((*fi, mexpr));
+                                if needs_drop
+                                    && !header_state.locals[i].field_drop_flags_slice().contains(fi)
+                                {
+                                    if let Some(ie) = init_e {
+                                        self.emit_cleanup_site_field(
+                                            ie,
+                                            CleanupAction::SetDropFlag,
+                                            Some(*fi),
+                                            local,
+                                            local_ty,
+                                        );
+                                    }
+                                    self.emit_cleanup_site_field(
+                                        mexpr,
+                                        CleanupAction::ClearDropFlag,
+                                        Some(*fi),
+                                        local,
+                                        local_ty,
+                                    );
+                                    header_state.locals[i]
+                                        .extra_mut()
+                                        .field_drop_flags_emitted
+                                        .push(*fi);
+                                }
+                            }
+                        }
+                        header_state.locals[i].state = InitState::PartialMoved {
+                            moved_fields,
+                            maybe_moved_fields,
+                            first_move,
+                        };
+                    }
+                }
+                InitState::Live | InitState::MaybeMoved { .. } => {}
+            }
+        }
+    }
+
+    /// After a direct operation returns, the same computation can request
+    /// any of its operations again. Probe for reinstallations before planning
+    /// conditional replacement and exit drops, including the zero-request path.
+    fn widen_direct_handlers(
+        &mut self,
+        state: &mut FlowState,
+        handlers: body_ir::EffectHandlersSlice<'_>,
+        expr: ExprId,
+    ) {
+        if self.probe_mode
+            || !handlers.iter().any(|h| h.abi == body_ir::EffectAbi::Direct)
+            || !state.scopes.iter().flat_map(|s| &s.locals).any(|l| {
+                let i = l.index();
+                !self.local_is_copy[i]
+                    && matches!(
+                        state.locals[i].state,
+                        InitState::Moved { .. }
+                            | InitState::PartialMoved { .. }
+                            | InitState::Uninitialized
+                    )
+            })
+        {
+            return;
+        }
+
+        // Only the normal return states escape the probe. A lexical exit
+        // must not publish jumps, capture consumption or argument dispositions.
+        let mut probe = AffineChecker {
+            pt: self.pt,
+            unit: self.unit,
+            file: self.file,
+            body: self.body,
+            provider: self.provider,
+            oracle: self.oracle,
+            local_is_copy: self.local_is_copy.clone(),
+            local_is_linear: self.local_is_linear.clone(),
+            local_needs_drop: self.local_needs_drop.clone(),
+            proven_copy_rigids: self.proven_copy_rigids.clone(),
+            proven_linear_rigids: self.proven_linear_rigids.clone(),
+            param_dispositions: self.param_dispositions.clone(),
+            param_callable_multi: self.param_callable_multi.clone(),
+            cleanup_sites: Vec::new(),
+            full_roots: Default::default(),
+            drop_glue_roots: Vec::new(),
+            loop_stack: self.loop_stack.clone(),
+            active_handler_continuations: self.active_handler_continuations.clone(),
+            effect_handler_min_scope_depth: self.effect_handler_min_scope_depth.clone(),
+            capturing_handler_frames: self.capturing_handler_frames.clone(),
+            entry_linear_dp_ops: self.entry_linear_dp_ops.clone(),
+            active_dp_handler_frames: self.active_dp_handler_frames.clone(),
+            unsafe_depth: self.unsafe_depth,
+            probe_mode: true,
+            closure_capture_frames: self.closure_capture_frames.clone(),
+            last_expr_is_oneshot_closure: false,
+            last_expr_is_proven_repeatable: false,
+            last_expr_is_linear_closure: false,
+            last_expr_is_owned_dyn: false,
+            has_drop_across_unwind_point: false,
+            has_implicit_drop: false,
+            first_error: None,
+        };
+        let mut returns = Vec::new();
+        for handler in handlers
+            .iter()
+            .filter(|h| h.abi == body_ir::EffectAbi::Direct)
+        {
+            for arm in handler.arms() {
+                let mut path = state.clone();
+                path.push_scope();
+                probe.bind_pattern(&mut path, arm.pattern, arm.body);
+                if arm.guard.is_some() {
+                    probe.check_expr(&mut path, arm.guard);
+                    if !path.diverged {
+                        returns.push(path.locals.clone());
+                    }
+                }
+                if !path.diverged {
+                    probe.check_expr(&mut path, arm.body);
+                }
+                if !path.diverged {
+                    returns.push(path.locals);
+                }
+            }
+        }
+        self.widen_reentry(state, &returns, expr);
+    }
+
     fn check_expr(&mut self, state: &mut FlowState, expr: ExprId) -> Option<BorrowTarget> {
         if expr.is_none() || expr.index() >= self.body.node_count() || state.diverged {
             return None;
@@ -2093,160 +2331,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             back_edges.push(cont.locals);
                         }
                     }
-                    if !back_edges.is_empty() {
-                        // Only owners already in scope at loop entry carry cleanup obligations
-                        // across iterations. The probe's locals vector also contains slots for
-                        // bindings that ended on fallthrough or continue. Widening those slots
-                        // would suppress SetDropFlag at their next successful initialization.
-                        let owners = state.scopes.iter().flat_map(|scope| &scope.locals);
-                        for &local in owners {
-                            let i = local.index();
-                            if i >= header_state.locals.len()
-                                || (self.local_is_copy[i]
-                                    && !header_state.locals[i].is_oneshot_closure)
-                            {
-                                continue;
-                            }
-                            let needs_drop = self.local_needs_drop[i];
-                            let local_ty = self.body.locals[i].ty.core;
-                            match header_state.locals[i].state.clone() {
-                                InitState::Moved { move_expr } => {
-                                    let reinitialized = back_edges.iter().any(|bl| {
-                                        bl.get(i).is_some_and(|t| {
-                                            matches!(
-                                                t.state,
-                                                InitState::Live
-                                                    | InitState::MaybeMoved { .. }
-                                                    | InitState::PartialMoved { .. }
-                                            )
-                                        })
-                                    });
-                                    if reinitialized {
-                                        if needs_drop && !header_state.locals[i].drop_flag_emitted {
-                                            if let Some(init_e) = header_state.locals[i].init_expr {
-                                                self.emit_cleanup_site(
-                                                    init_e,
-                                                    CleanupAction::SetDropFlag,
-                                                    local,
-                                                    local_ty,
-                                                );
-                                            }
-                                            let mut clear_sites: SmallVec<[ExprId; 2]> =
-                                                SmallVec::new();
-                                            clear_sites.push(move_expr);
-                                            for &s in header_state.locals[i].pending_moves_slice() {
-                                                if !clear_sites.contains(&s) {
-                                                    clear_sites.push(s);
-                                                }
-                                            }
-                                            for s in clear_sites {
-                                                self.emit_cleanup_site(
-                                                    s,
-                                                    CleanupAction::ClearDropFlag,
-                                                    local,
-                                                    local_ty,
-                                                );
-                                            }
-                                            header_state.locals[i].clear_pending_moves();
-                                            header_state.locals[i].drop_flag_emitted = true;
-                                        }
-                                        header_state.locals[i].state =
-                                            InitState::MaybeMoved { move_expr };
-                                    }
-                                }
-                                InitState::Uninitialized => {
-                                    let reinitialized = back_edges.iter().any(|bl| {
-                                        bl.get(i).is_some_and(|t| {
-                                            matches!(
-                                                t.state,
-                                                InitState::Live
-                                                    | InitState::MaybeMoved { .. }
-                                                    | InitState::PartialMoved { .. }
-                                            )
-                                        })
-                                    });
-                                    if reinitialized {
-                                        if needs_drop {
-                                            header_state.locals[i].drop_flag_emitted = true;
-                                        }
-                                        header_state.locals[i].state =
-                                            InitState::MaybeMoved { move_expr: expr };
-                                    }
-                                }
-                                InitState::PartialMoved {
-                                    mut moved_fields,
-                                    mut maybe_moved_fields,
-                                    first_move,
-                                } => {
-                                    let mut promoted: SmallVec<[u32; 4]> = SmallVec::new();
-                                    for &fi in &moved_fields {
-                                        let field_reinit = back_edges.iter().any(|bl| {
-                                            bl.get(i).is_some_and(|t| match &t.state {
-                                                InitState::Live | InitState::MaybeMoved { .. } => {
-                                                    true
-                                                }
-                                                InitState::PartialMoved {
-                                                    moved_fields: bm,
-                                                    ..
-                                                } => !bm.contains(&fi),
-                                                _ => false,
-                                            })
-                                        });
-                                        if field_reinit {
-                                            promoted.push(fi);
-                                        }
-                                    }
-                                    if !promoted.is_empty() {
-                                        let init_e = header_state.locals[i].init_expr;
-                                        for fi in &promoted {
-                                            moved_fields.retain(|m| m != fi);
-                                            if !maybe_moved_fields.iter().any(|&(mf, _)| mf == *fi)
-                                            {
-                                                let mexpr = header_state.locals[i]
-                                                    .field_move_exprs_slice()
-                                                    .iter()
-                                                    .find(|&&(f, _)| f == *fi)
-                                                    .map_or(first_move, |&(_, e)| e);
-                                                maybe_moved_fields.push((*fi, mexpr));
-                                                if needs_drop
-                                                    && !header_state.locals[i]
-                                                        .field_drop_flags_slice()
-                                                        .contains(fi)
-                                                {
-                                                    if let Some(ie) = init_e {
-                                                        self.emit_cleanup_site_field(
-                                                            ie,
-                                                            CleanupAction::SetDropFlag,
-                                                            Some(*fi),
-                                                            local,
-                                                            local_ty,
-                                                        );
-                                                    }
-                                                    self.emit_cleanup_site_field(
-                                                        mexpr,
-                                                        CleanupAction::ClearDropFlag,
-                                                        Some(*fi),
-                                                        local,
-                                                        local_ty,
-                                                    );
-                                                    header_state.locals[i]
-                                                        .extra_mut()
-                                                        .field_drop_flags_emitted
-                                                        .push(*fi);
-                                                }
-                                            }
-                                        }
-                                        header_state.locals[i].state = InitState::PartialMoved {
-                                            moved_fields,
-                                            maybe_moved_fields,
-                                            first_move,
-                                        };
-                                    }
-                                }
-                                InitState::Live | InitState::MaybeMoved { .. } => {}
-                            }
-                        }
-                    }
+                    self.widen_reentry(&mut header_state, &back_edges, expr);
                 }
 
                 let entry_locals = header_state.locals.clone();
@@ -3678,7 +3763,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 // (`computation` if `!comp_diverged`, plus every non-diverging `Capturing` arm)
                 // so a diverging `computation` (e.g. `runtime_abort()`) NEVER leaves
                 // `state.diverged = true` and disables subsequent `E7401`/`E7409` or `Drop` glue!
-                let base_state = if comp_diverged {
+                let mut base_state = if comp_diverged {
                     let mut joined_base = pre_comp_state;
                     self.join_flow_states(&mut joined_base, state, expr);
                     joined_base.diverged = false;
@@ -3686,8 +3771,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 } else {
                     state.clone()
                 };
+                self.widen_direct_handlers(&mut base_state, handlers, expr);
                 let mut joined_exit: Option<FlowState> = if !comp_diverged {
-                    Some(state.clone())
+                    Some(base_state.clone())
                 } else {
                     None
                 };
