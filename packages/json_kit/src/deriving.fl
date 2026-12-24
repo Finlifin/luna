@@ -1,15 +1,15 @@
 use attrs.compilation.{cold, inline_always}
 use builtin.fmt.ByteWriter;
 use builtin.mem.NonNull;
-use codec.{JsonDecode, JsonEncode}
+use codec.{JsonDecode, JsonEncode, cursor_result}
 use dom.write_escaped_json_str;
+use fast_num.parse_i64_fast_inline;
 use meta;
 use reader.{
     JsonCursorAlloc,
     JsonRawReader,
     RawKeySpan,
-    cursor_batch_info,
-    cursor_set_batch_count,
+    publish_position,
     deserialize_finish_reader,
     deserialize_init_reader,
     skip_ws_ptr,
@@ -17,6 +17,7 @@ use reader.{
 use serialization.{ComptimeSchemaFieldOps, Deserialize, DeserializeErr, Schema, SchemaErr, SchemaField, SchemaKind, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
+use std.simd.{Simd, native_lanes, u8x32}
 use writer.{
     JsonRawSink,
     advance_opt_ptr,
@@ -44,18 +45,10 @@ use writer.{
 }
 
 {-
-    State-of-the-art Tier 3 JSON derivation strategies for Tier 2 `serialization`:
-
-    - `without_allocation` & `serialize_json(.wrap_key = null)`:
-      Comptime-baked SWAR `u64` structural framing, single upfront reserve for
-      fixed-width scalar structs, zero-`snprintf` Jeaiii/Schubfach numbers, and
-      speculative AVX-512/AVX2 string escaping via `JsonSink`.
-    - `from_json` & `deserialize_json(.deny_unknown_fields = false, .max_depth = 64usize)`:
-      Single-pass streaming via `JsonRawReader` + `JsonCursorAlloc` (zero subtree
-      re-scanning, zero redundant UTF-8 validation), with comptime optimistic
-      in-order SWAR `u64` key prediction (zero `DecodeSlot` / `DecodePair` on
-      canonical order!) and seamless 100% RFC 8259 out-of-order fallback.
-    - `json_schema`: compile-time `Schema<.json>` reflection.
+    JSON derives precompute field names, masks and framing at compile time.
+    Compact values with matching field order can be written directly to
+    their destinations. Other inputs use the same reader and track which
+    fields need cleanup if decoding fails.
 -}
 
 -- ============================================================================
@@ -755,12 +748,27 @@ pub fn batch_key_p3(p: *u8, e: *u8, word0: u64, word1: u64, word2: u64, mask2: u
 }
 
 ^inline_always
-pub fn batch_decode_val(p: *u8, e: *u8, out: *T) -> &p ?*u8
-where
-    T: Type,
-    requires T :- JsonDecode,
+pub fn batch_decode_val(p: *u8, e: *u8, out: *T, depth: usize, max_depth: usize) -> &p ?*u8
+where T: Type, requires T :- JsonDecode
 {
-    T.try_decode_inline(p, e, out)
+    inline if T == f64 or T == ?f64 {
+        if T.try_decode_at(p, e, out, depth, max_depth) is next? do { return next; }
+        return null while depth >= max_depth;
+        -- A short integer is exact in f64. Keep negative zero on the
+        -- full float path and only initialize the slot on success.
+        var value = 0i64;
+        let next? = unsafe { parse_i64_fast_inline(p, e, value.ref) } else { return null; }
+        return null while value == 0i64 and unsafe { p.* } == 45u8;
+        inline if T == f64 {
+            unsafe { out.write_ptr(value.as(f64)); }
+        } else if T == ?f64 {
+            let some: ?f64 = value.as(f64);
+            unsafe { out.write_ptr(some); }
+        }
+        next
+    } else {
+        T.try_decode_at(p, e, out, depth, max_depth)
+    }
 }
 
 ^inline_always
@@ -778,7 +786,7 @@ where
 {
     return error DeserializeErr.DuplicateField while builtin.math.bit_and(seen_mask.*, bit) != 0u64;
     if next_depth < max_depth {
-        T.try_decode_inline(reader.position(), reader.end_ptr(), fptr) match {
+        T.try_decode_at(reader.position(), reader.end_ptr(), fptr, next_depth, max_depth) match {
             np? => {
                 reader.set_position(np);
                 seen_mask.* = builtin.math.bit_or(seen_mask.*, bit);
@@ -847,92 +855,941 @@ pub fn poll_next_object_key(reader: *JsonRawReader) -> &(reader.pos.*, reader.en
     reader.next_object_key()
 }
 
-^inline_always
-pub fn compute_k0_exact(raw_key: RawKeySpan, fast_key: bool) -> u64 {
-    return 0 while not fast_key;
-    let klen = raw_key.len;
-    return 0 while klen == 0;
-    let sp? = unsafe { raw_key.start_ptr() } else { return 0; }
-    let raw0 = unsafe { sp.read_padding(0, u64, .aligned = false) }
-    if klen < 8 {
-        let sh = 8usize.wrapping_sub(klen).wrapping_shl(3)'bitvec[0..32].as(u32);
-        return raw0.wrapping_shl(sh).wrapping_shr(sh);
-    }
-    raw0
+pure comptime fn lowest_bit(word: u64) -> u64 {
+    meta.math.bit_and<u64>(word, meta.math.wrapping_sub<u64>(0u64, word))
 }
 
-^inline_always
-pub fn swar_key_eq_0(fast_key: bool, klen: usize, reader: *JsonRawReader, raw_key: RawKeySpan, wire_key: str) -> !DeserializeErr bool {
-    return klen == 0usize while fast_key;
-    reader.key_equals(raw_key, wire_key)
+{-
+    A mask is perfect for the declared keys if it separates every pair
+    using only bytes present in both quoted names. This excludes the
+    colon, whitespace and value bytes. Zero selects ordinary dispatch.
+-}
+pure comptime fn field_hash_mask(subject: Type) -> u64 {
+    key_hash_mask(subject, 16u64, 4u64)
 }
 
-^inline_always
-pub fn swar_key_eq_lt8(fast_key: bool, k0_exact: u64, w0: u64, reader: *JsonRawReader, raw_key: RawKeySpan, wire_key: str) -> !DeserializeErr bool {
-    return k0_exact == w0 while fast_key;
-    reader.key_equals(raw_key, wire_key)
-}
-
-^inline_always
-pub fn swar_key_eq_8(
-    fast_key: bool,
-    k0_exact: u64,
-    klen: usize,
-    w0: u64,
-    reader: *JsonRawReader,
-    raw_key: RawKeySpan,
-    wire_key: str,
-) -> !DeserializeErr bool {
-    return k0_exact == w0 and klen == 8usize while fast_key;
-    reader.key_equals(raw_key, wire_key)
-}
-
-^inline_always
-pub fn swar_key_eq_16(
-    fast_key: bool,
-    k0_exact: u64,
-    klen: usize,
-    e_end: *u8,
-    w0: u64,
-    w1: u64,
-    m1: u64,
-    wire_len_sz: usize,
-    reader: *JsonRawReader,
-    raw_key: RawKeySpan,
-    wire_key: str,
-) -> !DeserializeErr bool {
-    if fast_key {
-        return false while k0_exact != w0 or klen != wire_len_sz;
-        let sp? = unsafe { raw_key.start_ptr() } else { return false; }
-        if unsafe { e_end.byte_diff(sp) } >= 16 {
-            let a1 = unsafe { sp.read_padding(8, u64, .aligned = false) }
-            return (a1'bitvec and m1'bitvec).as(u64) == w1;
+pure comptime fn key_hash_mask(subject: Type, limit: u64, bits: u64) -> u64 {
+    let names = meta.reflection.struct_field_names(subject);
+    return 0u64 while names.len() < 5 or names.len() > 16 or not std.simd.has_bmi2();
+    return 0u64 while uniform_key_width(subject) != 0u64;
+    let attrs = meta.reflection.struct_field_attributes(subject);
+    var words: meta.List<u64> = [];
+    var masks: meta.List<u64> = [];
+    var diffs: meta.List<u64> = [];
+    var i: Integer = 0;
+    while i < names.len() {
+        let attr = member_attr_obj(attrs, i);
+        let wire = attr_wire_name(attr, names[i]);
+        return 0u64 while attr_is_skipped(attr) or baked_key_len(wire, 0u8) > limit or str_needs_json_escape(wire);
+        let word = pack_quoted_str_word(wire, 0);
+        let valid = pack_baked_key_mask(pack_quoted_str_len(wire), 0);
+        var j: Integer = 0;
+        while j < i {
+            let shared = meta.math.bit_and<u64>(masks[j], valid);
+            let diff = meta.math.bit_and<u64>(meta.math.bit_xor<u64>(words[j], word), shared);
+            return 0u64 while diff == 0u64;
+            diffs.append(diff);
+            j = j + 1;
         }
-        return unsafe { builtin.mem.compare_bytes(sp.addr(), wire_key.ptr().addr(), wire_len_sz) == 0i32 }
+        words.append(word);
+        masks.append(valid);
+        i = i + 1;
     }
-    reader.key_equals(raw_key, wire_key)
+    choose_hash_bits(diffs, bits)
+}
+
+-- Resolve the pair with the fewest distinguishing bits first. Among
+-- those bits, prefer the one that separates the most remaining pairs.
+pure comptime fn choose_hash_bits(pairs: meta.List<u64>, bits: u64) -> u64 {
+    var diffs = pairs;
+    var mask = 0u64;
+    while not diffs.is_empty() {
+        return 0u64 while meta.math.count_ones<u64>(mask) == bits;
+        var candidates = diffs[0];
+        var pair: Integer = 1;
+        while pair < diffs.len() {
+            if meta.math.count_ones<u64>(diffs[pair]) < meta.math.count_ones<u64>(candidates) {
+                candidates = diffs[pair];
+            }
+            pair = pair + 1;
+        }
+        var best = 0u64;
+        var most: Integer = 0;
+        while candidates != 0u64 {
+            let bit = lowest_bit(candidates);
+            var hits: Integer = 0;
+            var j: Integer = 0;
+            while j < diffs.len() {
+                if meta.math.bit_and<u64>(diffs[j], bit) != 0u64 { hits = hits + 1; }
+                j = j + 1;
+            }
+            if hits > most {
+                best = bit;
+                most = hits;
+            }
+            candidates = candidates - bit;
+        }
+        mask = meta.math.bit_or<u64>(mask, best);
+        var pending: meta.List<u64> = [];
+        var j: Integer = 0;
+        while j < diffs.len() {
+            if meta.math.bit_and<u64>(diffs[j], best) == 0u64 { pending.append(diffs[j]); }
+            j = j + 1;
+        }
+        diffs = pending;
+    }
+    mask
+}
+
+-- Project the bits in increasing order, just like PEXT. A short key
+-- owns every combination of the high bits beyond its closing quote.
+pure comptime fn field_hash_slots(subject: Type, mask: u64) -> meta.List<?Integer> {
+    let names = meta.reflection.struct_field_names(subject);
+    let attrs = meta.reflection.struct_field_attributes(subject);
+    var slots: meta.List<?Integer> = [];
+    let count = comptime_bit_u64(meta.math.count_ones<u64>(mask).as(Integer)).as(Integer);
+    while slots.len() < count { slots.append(null); }
+    var i: Integer = 0;
+    while i < names.len() {
+        let wire = attr_wire_name(member_attr_obj(attrs, i), names[i]);
+        let word = pack_quoted_str_word(wire, 0);
+        let valid = pack_baked_key_mask(pack_quoted_str_len(wire), 0);
+        var remaining = meta.math.bit_and<u64>(mask, valid);
+        var slot: Integer = 0;
+        var stride: Integer = 1;
+        while remaining != 0u64 {
+            let bit = lowest_bit(remaining);
+            if meta.math.bit_and<u64>(word, bit) != 0u64 { slot = slot + stride; }
+            stride = stride * 2;
+            remaining = remaining - bit;
+        }
+        while slot < count {
+            if slots[slot] matches _? {
+                meta.compilation.err("overlapping JSON field hash slots");
+            }
+            if not slots.replace(slot, i) {
+                meta.compilation.err("invalid JSON field hash slot");
+            }
+            slot = slot + stride;
+        }
+        i = i + 1;
+    }
+    slots
+}
+
+{-
+    The compact probe compares the complete quoted wire name and colon.
+    It can therefore select a field without locating the closing quote
+    first. On a miss the cursor still points at the original separator.
+    The full reader handles escapes, whitespace and unknown names.
+    The field count represents an unknown key. Null ends the object.
+-}
+^attrs.compilation.inline_never
+fn read_field_index(comptime T: Type, reader: *JsonRawReader, first: bool) -> !DeserializeErr ?usize
+where requires Type.predicates.is_struct(T)
+{
+    let next = if first { poll_first_object_key(reader)! } else { poll_next_object_key(reader)! }
+    let key? = next else { return null; }
+    const names = meta.reflection.struct_field_names(T);
+    const attrs = meta.reflection.struct_field_attributes(T);
+    const mask = field_hash_mask(T);
+    inline if grouped_record(T) {
+        -- The reader has already validated the colon. Include both
+        -- quotes so a longer unknown key cannot match a known prefix.
+        if not key.has_escape {
+            if unsafe { key.start_ptr() } is start? do {
+                let quoted = unsafe { start.padding_sub(1usize) }
+                if unsafe { reader.end_ptr().byte_diff(quoted) } >= 16usize {
+                    let lo = unsafe { quoted.read_padding(0, u64, .aligned = false) }
+                    let hi = unsafe { quoted.read_padding(8usize, u64, .aligned = false) }
+                    let bit = compact_field_bit(T, false, lo, hi);
+                    return names.len().as(usize) while bit == 0u64;
+                    return bit.trailing_zeros().as(usize);
+                }
+            }
+        }
+    }
+    inline if mask != 0u64 and not grouped_record(T) {
+        const slots = field_hash_slots(T, mask);
+        -- The span starts after the opening quote. All keys share it,
+        -- so the mask never selects bits from that byte.
+        let plain = if key.has_escape { null } else { unsafe { key.start_ptr() } }
+        if plain is start? do {
+            if unsafe { reader.end_ptr().byte_diff(start) } >= 8usize {
+                let word = unsafe { start.read_padding(0, u64, .aligned = false) }
+                let hash = unsafe { std.simd.x86.pext64(word, mask.wrapping_shr(8u32)) }
+                inline for bucket in 0..slots.len() {
+                    const entry = slots.get(bucket).unwrap();
+                    inline if entry is i? do {
+                        if hash == bucket.as(u64) {
+                            const wire = attr_wire_name(member_attr_obj(attrs, i), names.get(i).unwrap());
+                            return i.as(usize) while reader.key_equals(key, wire)!;
+                            return names.len().as(usize);
+                        }
+                    }
+                }
+                return names.len().as(usize);
+            }
+        }
+    }
+    inline if wide_record(T) {
+        -- The reader already consumed the colon, possibly after whitespace.
+        -- Match only the key bytes, retaining decoded equality for escapes.
+        if not key.has_escape {
+            if unsafe { key.start_ptr() } is start? do {
+                let quoted = unsafe { start.padding_sub(1usize) }
+                if unsafe { reader.end_ptr().byte_diff(quoted) } >= 8usize {
+                    let entry = wide_candidate(T, quoted);
+                    let width = unsafe { entry.padding_add(28usize).* }.as(usize);
+                    return names.len().as(usize) while width != key.len.wrapping_add(3usize);
+                    let expected = unsafe { entry.padding_add(1usize) }
+                    if unsafe { builtin.mem.compare_bytes(start.addr(), expected.addr(), key.len) } == 0i32 {
+                        return unsafe { entry.padding_add(29usize).* }.as(usize);
+                    }
+                    return names.len().as(usize);
+                }
+            }
+        }
+    }
+    -- A checked span lets the backend switch on byte length and
+    -- compare each candidate in fixed-width loads.
+    inline if mask == 0u64 and extended_record(T) and not wide_record(T) {
+        if not key.has_escape {
+            if unsafe { key.start_ptr() } is start? do {
+                inline for i in 0..names.len() {
+                    const wire = attr_wire_name(member_attr_obj(attrs, i), names[i]);
+                    const len = pack_raw_str_len(wire).as(usize);
+                    if key.len == len and unsafe { builtin.mem.compare_bytes(start.addr(), wire.ptr().addr(), len) } == 0i32 {
+                        return i.as(usize);
+                    }
+                }
+                return names.len().as(usize);
+            }
+        }
+    }
+    inline for i in 0..names.len() {
+        const attr = member_attr_obj(attrs, i);
+        inline if not attr_is_skipped(attr) {
+            const wire = attr_wire_name(attr, names[i]);
+            return i.as(usize) while reader.key_equals(key, wire)!;
+        }
+    }
+    const count: usize = names.len().as(usize);
+    count
+}
+
+{-
+    In a dense record with one field type and one compact key width,
+    a SIMD lane identifies both the presence bit and the destination.
+    Verify the actual layout at comptime. A zero width keeps the normal
+    field dispatch, including for targets with only two u64 lanes.
+-}
+pub pure comptime fn uniform_key_width(subject: Type) -> u64 {
+    let names = meta.reflection.struct_field_names(subject);
+    return 0u64 while names.len() < 3 or names.len().as(usize) > native_lanes(u64);
+    let attrs = meta.reflection.struct_field_attributes(subject);
+    let types = meta.reflection.struct_field_types(subject);
+    let stride = Type.size_of(types[0]);
+    return 0u64 while stride == 0usize or Type.align_of(subject) < Type.align_of(types[0]);
+    let width = baked_key_len(attr_wire_name(member_attr_obj(attrs, 0), names[0]), 0u8);
+    return 0u64 while width > 8u64;
+    var i: Integer = 0;
+    var offset = 0usize;
+    while i < names.len() {
+        let attr = member_attr_obj(attrs, i);
+        let wire = attr_wire_name(attr, names[i]);
+        return 0u64 while attr_is_skipped(attr) or str_needs_json_escape(wire) or baked_key_len(wire, 0u8) != width;
+        return 0u64 while not (types[i] == types[0]) or Type.field_offset_of(subject, names[i]) != offset;
+        offset = offset + stride;
+        i = i + 1;
+    }
+    width
 }
 
 ^inline_always
-pub fn swar_key_eq_long(
-    fast_key: bool,
-    k0_exact: u64,
-    klen: usize,
-    w0: u64,
-    wire_len_sz: usize,
-    reader: *JsonRawReader,
-    raw_key: RawKeySpan,
-    wire_key: str,
-) -> !DeserializeErr bool {
-    if fast_key {
-        return false while k0_exact != w0 or klen != wire_len_sz;
-        let sp? = unsafe { raw_key.start_ptr() } else { return false; }
-        return unsafe {
-            builtin.mem.compare_bytes(sp.padding_add(8usize).addr(), wire_key.ptr().padding_add(8usize).addr(), wire_len_sz.wrapping_sub(8usize))
-                == 0i32
+fn compact_key_matches(comptime wire: str, lo: u64, hi: u64) -> bool {
+    const size = baked_key_len(wire, 0u8);
+    const word = pack_baked_key_word(wire, 0u8, 0);
+    inline if size <= 8u64 {
+        const mask = pack_baked_key_mask(size, 0);
+        builtin.math.bit_and(lo, mask) == word
+    } else {
+        const tail = pack_baked_key_word(wire, 0u8, 1);
+        const mask = pack_baked_key_mask(size, 1);
+        -- Comparing the masked suffix first keeps long keys out of
+        -- the switch on the unmasked first word.
+        builtin.math.bit_and(hi, mask) == tail and lo == word
+    }
+}
+
+^inline_always
+pub fn next_field_index(comptime T: Type, reader: *JsonRawReader, first: bool) -> &(reader.pos.*, reader.end.*) !DeserializeErr ?usize
+where requires Type.predicates.is_struct(T)
+{
+    let p = reader.position();
+    let rem = unsafe { reader.end_ptr().byte_diff(p) }
+    if rem > 0usize and unsafe { p.* } == 125u8 {
+        reader.set_position(unsafe { p.padding_add(1usize) });
+        return null;
+    }
+    const width = uniform_key_width(T);
+    inline if width != 0u64 {
+        if rem >= 9usize and (first or unsafe { p.* } == 44u8) {
+            let key = unsafe { p.padding_add(first.select(0usize, 1usize)) }
+            let raw = unsafe { key.read_padding(0, u64, .aligned = false) }
+            const names = meta.reflection.struct_field_names(T);
+            const attrs = meta.reflection.struct_field_attributes(T);
+            const mask = pack_baked_key_mask(width, 0);
+            const lanes = native_lanes(u64);
+            var words = Simd<u64, lanes>.splat(0u64);
+            inline for i in 0..names.len() {
+                const wire = attr_wire_name(member_attr_obj(attrs, i), names[i]);
+                const word = pack_baked_key_word(wire, 0u8, 0);
+                words = words.with(i.as(usize), word).unwrap();
+            }
+            const active = comptime_low_bits_u64(names.len());
+            let hits = Simd<u64, lanes>.splat(builtin.math.bit_and(raw, mask)).eq(words).to_bitmask();
+            let matched = builtin.math.bit_and(hits, active);
+            if matched != 0u64 {
+                reader.set_position(unsafe { key.padding_add(width.as(usize)) });
+                return matched.trailing_zeros().as(usize);
+            }
+        }
+    } else if rem >= 17usize and (first or unsafe { p.* } == 44u8) {
+        let key = unsafe { p.padding_add(first.select(0usize, 1usize)) }
+        let lo = unsafe { key.read_padding(0, u64, .aligned = false) }
+        let hi = unsafe { key.read_padding(8usize, u64, .aligned = false) }
+        const names = meta.reflection.struct_field_names(T);
+        const attrs = meta.reflection.struct_field_attributes(T);
+        inline for i in 0..names.len() {
+            const attr = member_attr_obj(attrs, i);
+            const wire = attr_wire_name(attr, names[i]);
+            const size = baked_key_len(wire, 0u8);
+            inline if not attr_is_skipped(attr) and size <= 16u64 and not str_needs_json_escape(wire) {
+                if compact_key_matches(wire, lo, hi) {
+                    reader.set_position(unsafe { key.padding_add(size.as(usize)) });
+                    return i.as(usize);
+                }
+            }
         }
     }
-    reader.key_equals(raw_key, wire_key)
+    read_field_index(T, reader, first)
+}
+
+{-
+    Use a field's declaration bit for matching, type selection and
+    initialization tracking. One mask per distinct type lets all of its
+    fields share a decoder, even when their offsets are not consecutive.
+-}
+pure comptime fn field_type_mask(subject: Type, target: Type) -> u64 {
+    let types = meta.reflection.struct_field_types(subject);
+    var mask = 0u64;
+    var i: Integer = 0;
+    while i < types.len() {
+        if types[i] == target { mask = mask + comptime_bit_u64(i); }
+        i = i + 1;
+    }
+    mask
+}
+
+pure comptime fn grouped_record(subject: Type) -> bool {
+    let names = meta.reflection.struct_field_names(subject);
+    return false while names.len() < 8 or names.len() > 16 or native_lanes(u64) < 8usize;
+    -- Keep the offsets in two immediates. Check alignment before using
+    -- an offset to form a typed pointer in the general decoder.
+    return false while Type.size_of(subject) > 255usize;
+    let types = meta.reflection.struct_field_types(subject);
+    var i: Integer = 0;
+    var count: Integer = 0;
+    while i < types.len() {
+        let t = types[i];
+        return false while Type.align_of(subject) < Type.align_of(t);
+        return false while Type.field_offset_of(subject, names[i]) % Type.align_of(t) != 0usize;
+        if t == i32 or t == u32 or t == f32 or t == i64 or t == u64 or t == f64 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    -- Amortize the vector comparisons over numeric fields. Sparse
+    -- records and the uniform SIMD layout retain their usual probes.
+    count * 2 >= names.len() and field_hash_mask(subject) != 0u64
+}
+
+pure comptime fn field_offsets(subject: Type, start: Integer) -> u64 {
+    let names = meta.reflection.struct_field_names(subject);
+    var table = 0u64;
+    var i = start + 8;
+    while i > start {
+        i = i - 1;
+        if i < names.len() { table = table * 256u64 + Type.field_offset_of(subject, names[i]).as(u64); }
+    }
+    table
+}
+
+-- The perfect hash indexes up to sixteen four-bit lengths. Bias by one
+-- so that a complete sixteen-byte key fits. Only read a slot after
+-- validating the full key, including the colon.
+pure comptime fn hashed_key_widths(subject: Type) -> u64 {
+    let names = meta.reflection.struct_field_names(subject);
+    let attrs = meta.reflection.struct_field_attributes(subject);
+    let slots = field_hash_slots(subject, field_hash_mask(subject));
+    var widths = 0u64;
+    var i = slots.len();
+    while i > 0 {
+        i = i - 1;
+        widths = widths * 16u64;
+        if slots[i] is j? do {
+            let wire = attr_wire_name(member_attr_obj(attrs, j), names[j]);
+            widths = widths + (baked_key_len(wire, 0u8) - 1u64);
+        }
+    }
+    widths
+}
+
+-- Compare both halves in parallel. The hash builder excludes skipped
+-- fields and ambiguous names, so at most one active lane can match.
+^inline_always
+fn compact_field_bit(comptime T: Type, comptime colon: bool, lo: u64, hi: u64) -> u64
+where requires Type.predicates.is_struct(T)
+{
+    const names = meta.reflection.struct_field_names(T);
+    const attrs = meta.reflection.struct_field_attributes(T);
+    const lanes: usize = if names.len() <= 8 { 8usize } else { 16usize }
+    var lows = Simd<u64, lanes>.splat(0u64);
+    var highs = Simd<u64, lanes>.splat(0u64);
+    var low_masks = Simd<u64, lanes>.splat(0u64);
+    var high_masks = Simd<u64, lanes>.splat(0u64);
+    inline for i in 0..names.len() {
+        const wire = attr_wire_name(member_attr_obj(attrs, i), names[i]);
+        const width = if colon { baked_key_len(wire, 0u8) } else { pack_quoted_str_len(wire) }
+        const first = if colon { pack_baked_key_word(wire, 0u8, 0) } else { pack_quoted_str_word(wire, 0) }
+        const second = if colon { pack_baked_key_word(wire, 0u8, 1) } else { pack_quoted_str_word(wire, 1) }
+        const lane = i.as(usize);
+        lows = lows.with(lane, first).unwrap();
+        highs = highs.with(lane, second).unwrap();
+        low_masks = low_masks.with(lane, pack_baked_key_mask(width, 0)).unwrap();
+        high_masks = high_masks.with(lane, pack_baked_key_mask(width, 1)).unwrap();
+    }
+    let a = Simd<u64, lanes>.splat(lo).bit_and(low_masks).eq(lows);
+    let b = Simd<u64, lanes>.splat(hi).bit_and(high_masks).eq(highs);
+    const active = comptime_low_bits_u64(names.len());
+    builtin.math.bit_and(a.bit_and(b).to_bitmask(), active)
+}
+
+{-
+    A signed probe consumes at most eight decimal digits. Its magnitude
+    fits every 32/64-bit integer, and floating targets convert directly
+    from the integer in their own precision. Leave negative zero and
+    negative unsigned inputs to the exact type's normal decoder.
+-}
+^inline_always
+fn try_short_integer(
+    comptime T: Type,
+    start: *u8,
+    end: *u8,
+    bit: u64,
+    target: *u8,
+) -> &start ?*u8 {
+    const floats = field_type_mask(T, f32);
+    const doubles = field_type_mask(T, f64);
+    const wide = field_type_mask(T, i64) + field_type_mask(T, u64) + doubles;
+    const narrow = field_type_mask(T, i32) + field_type_mask(T, u32) + floats;
+    return null while builtin.math.bit_and(bit, wide + narrow) == 0u64;
+    var val = 0i64;
+    let next? = unsafe { parse_i64_fast_inline(start, end, val.ref) } else { return null; }
+    const unsigned = field_type_mask(T, u32) + field_type_mask(T, u64);
+    let neg = unsafe { start.* } == 45u8;
+    let disallowed = (val == 0i64).select(bit, unsigned);
+    return null while builtin.math.bit_and(neg.select(bit, 0u64), disallowed) != 0u64;
+    let num = (builtin.math.bit_and(bit, doubles) != 0u64).select(val.as(f64).to_bits(), val'bitvec.as(u64));
+    let raw = (builtin.math.bit_and(bit, floats) != 0u64).select(val.as(f32).to_bits().as(u64), num);
+    -- BMI2 targets are little-endian. For a narrow field both stores
+    -- address its low word, written last. Neither touches a neighbor.
+    let upper = (builtin.math.bit_and(bit, wide) != 0u64).select(4usize, 0usize);
+    unsafe {
+        target.write_padding(upper, raw'bitvec[32..64].as(u32), .aligned = false);
+        target.write_padding(0, raw'bitvec[0..32].as(u32), .aligned = false);
+    }
+    next
+}
+
+^inline_always
+fn decode_typed_field(
+    comptime T: Type,
+    reader: *JsonRawReader,
+    target: *u8,
+    seen: *u64,
+    bit: u64,
+    depth: usize,
+    max_depth: usize,
+) -> !DeserializeErr void
+where requires Type.predicates.is_struct(T)
+{
+    const names = meta.reflection.struct_field_names(T);
+    inline for i in 0..names.len() {
+        const sym: Symbol = names.get(i).unwrap();
+        inline if Type.predicates.has_field(T, sym) {
+            const F = meta.structs.FieldType(T, sym);
+            const group = field_type_mask(T, F);
+            inline if lowest_bit(group) == comptime_bit_u64(i) {
+                if builtin.math.bit_and(bit, group) != 0u64 {
+                    let ptr = unsafe { target.cast_ptr(F) }
+                    return field_match_and_decode_mask(reader, seen, bit, ptr, depth, max_depth);
+                }
+            }
+        }
+    }
+}
+
+-- Keep the ordered batch loop independent of unordered decoder size.
+^attrs.compilation.inline_never
+fn grouped_fields(
+    reader: *JsonRawReader,
+    at_start: bool,
+    dst: *T,
+    seen: *u64,
+    depth: usize,
+    max_depth: usize,
+) -> &(reader.pos.*, reader.end.*) !DeserializeErr void
+where T: Type, requires Type.predicates.is_struct(T)
+{
+    const names = meta.reflection.struct_field_names(T);
+    const mask = field_hash_mask(T);
+    const widths = hashed_key_widths(T);
+    const low = field_offsets(T, 0);
+    const high = field_offsets(T, 8);
+    let end = reader.end_ptr();
+    var first = at_start;
+    while true {
+        let p = reader.position();
+        var bit = 0u64;
+        if unsafe { end.byte_diff(p) } >= 17usize and unsafe { p.* } == first.select(123u8, 44u8) {
+            let key = unsafe { p.padding_add(1usize) }
+            let lo = unsafe { key.read_padding(0, u64, .aligned = false) }
+            let hi = unsafe { key.read_padding(8usize, u64, .aligned = false) }
+            bit = compact_field_bit(T, true, lo, hi);
+            if bit != 0u64 {
+                let hash = unsafe { std.simd.x86.pext64(lo, mask) }
+                let shift = hash.as(u32).wrapping_shl(2u32);
+                let size = builtin.math.bit_and(widths.wrapping_shr(shift), 15u64).as(usize).wrapping_add(1usize);
+                reader.set_position(unsafe { key.padding_add(size) });
+            }
+        }
+        if bit == 0u64 {
+            if first { reader.expect_lbrace()!; }
+            let idx? = read_field_index(T, reader, first)! else { return; }
+            first = false;
+            if idx == names.len().as(usize) {
+                reader.skip_value(depth, max_depth)!;
+                continue;
+            }
+            bit = 1u64.wrapping_shl(idx.as(u32));
+        }
+        first = false;
+        return error DeserializeErr.DuplicateField while builtin.math.bit_and(seen.*, bit) != 0u64;
+        let offsets = (bit > 255u64).select(high, low);
+        let shift = builtin.math.bit_and(bit.trailing_zeros().as(u32), 7u32).wrapping_shl(3u32);
+        let offset = builtin.math.bit_and(offsets.wrapping_shr(shift), 255u64).as(usize);
+        let target = unsafe { dst.padding_add(offset).cast_ptr(u8) }
+        let next = if depth < max_depth { try_short_integer(T, reader.position(), end, bit, target) } else { null }
+        if next is np? do {
+            reader.set_position(np);
+            seen.* = builtin.math.bit_or(seen.*, bit);
+        } else {
+            decode_typed_field(T, reader, target, seen, bit, depth, max_depth)!;
+        }
+        let pos = reader.position();
+        if unsafe { end.byte_diff(pos) } > 0usize and unsafe { pos.* } == 125u8 {
+            reader.set_position(unsafe { pos.padding_add(1usize) });
+            return;
+        }
+    }
+}
+
+{-
+    Match the separator and the full key before advancing. Keeping the
+    field pointer and presence bit constant at the match site avoids a
+    second dispatch through the field index. A miss consumes nothing.
+-}
+^inline_always
+fn try_compact_field(
+    reader: *JsonRawReader,
+    first: bool,
+    dst: *T,
+    seen: *u64,
+    depth: usize,
+    max_depth: usize,
+) -> !DeserializeErr bool
+where T: Type, requires Type.predicates.is_struct(T)
+{
+    let p = reader.position();
+    let rem = unsafe { reader.end_ptr().byte_diff(p) }
+    return false while rem < 17usize or unsafe { p.* } != first.select(123u8, 44u8);
+    let key = unsafe { p.padding_add(1usize) }
+    let lo = unsafe { key.read_padding(0, u64, .aligned = false) }
+    let hi = unsafe { key.read_padding(8usize, u64, .aligned = false) }
+    const names = meta.reflection.struct_field_names(T);
+    const attrs = meta.reflection.struct_field_attributes(T);
+    inline if names.len() > 8 {
+        -- decode_fields only selects this path with a BMI2 mask. A
+        -- bucket selects a candidate, never proof of the input key.
+        const mask = field_hash_mask(T);
+        const slots = field_hash_slots(T, mask);
+        let hash = unsafe { std.simd.x86.pext64(lo, mask) }
+        inline for bucket in 0..slots.len() {
+            const entry = slots.get(bucket).unwrap();
+            inline if entry is i? do {
+                if hash == bucket.as(u64) {
+                    const sym = names.get(i).unwrap();
+                    const wire = attr_wire_name(member_attr_obj(attrs, i), sym);
+                    return false while not compact_key_matches(wire, lo, hi);
+                    const size = baked_key_len(wire, 0u8);
+                    reader.set_position(unsafe { key.padding_add(size.as(usize)) });
+                    const bit = comptime_bit_u64(i);
+                    let fptr = meta.structs.field_ptr(dst, sym);
+                    field_match_and_decode_mask(reader, seen, bit, fptr, depth, max_depth)!;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    inline for i in 0..names.len() {
+        const sym = names[i];
+        const attr = member_attr_obj(attrs, i);
+        const wire = attr_wire_name(attr, sym);
+        const size = baked_key_len(wire, 0u8);
+        inline if
+            not attr_is_skipped(attr) and size <= 16u64
+                and not str_needs_json_escape(wire) and Type.predicates.has_field(T, sym)
+        {
+            if compact_key_matches(wire, lo, hi) {
+                reader.set_position(unsafe { key.padding_add(size.as(usize)) });
+                const bit = comptime_bit_u64(i);
+                let fptr = meta.structs.field_ptr(dst, sym);
+                field_match_and_decode_mask(reader, seen, bit, fptr, depth, max_depth)!;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+-- Bound the unrolled second pass to records that can lose the
+-- compact path on key width or omitted fields. Keep the existing
+-- homogeneous and grouped decoders for their respective layouts.
+pure comptime fn extended_record(subject: Type) -> bool {
+    let names = meta.reflection.struct_field_names(subject);
+    return false while names.len() < 3 or names.len() > 16;
+    let attrs = meta.reflection.struct_field_attributes(subject);
+    let types = meta.reflection.struct_field_types(subject);
+    var extended = false;
+    var i: Integer = 0;
+    while i < names.len() {
+        let attr = member_attr_obj(attrs, i);
+        let wire = attr_wire_name(attr, names[i]);
+        return false while attr_is_skipped(attr) or str_needs_json_escape(wire);
+        if baked_key_len(wire, 0u8) > 16u64 or Type.predicates.is_optional(types[i]) {
+            extended = true;
+        }
+        i = i + 1;
+    }
+    extended and uniform_key_width(subject) == 0u64 and not grouped_record(subject)
+}
+
+-- Bound the table to 32 slots. With few distinct types we can
+-- dispatch on type masks instead of branching to each field.
+pure comptime fn wide_record(subject: Type) -> bool {
+    let names = meta.reflection.struct_field_names(subject);
+    return false while names.len() < 9 or names.len() > 16 or native_lanes(u8) < 32usize;
+    return false while not extended_record(subject) or field_hash_mask(subject) != 0u64;
+    return false while Type.size_of(subject) > 16383usize;
+    let types = meta.reflection.struct_field_types(subject);
+    var groups: Integer = 0;
+    var i: Integer = 0;
+    while i < names.len() {
+        return false while Type.align_of(subject) < Type.align_of(types[i]);
+        return false while Type.field_offset_of(subject, names[i]) % Type.align_of(types[i]) != 0usize;
+        if lowest_bit(field_type_mask(subject, types[i])) == comptime_bit_u64(i) { groups = groups + 1; }
+        i = i + 1;
+    }
+    groups * 2 <= names.len() and key_hash_mask(subject, 28u64, 5u64) != 0u64
+}
+
+{-
+    Use one contiguous string literal for the entire read-only table.
+    Each 32-byte slot holds up to 28 bytes of quoted key and colon,
+    followed by its width, the field index and two seven-bit digits
+    of the field offset. These metadata bytes are single-byte UTF-8.
+    An empty slot has width zero and never authorizes a field write.
+-}
+pure comptime fn ascii_byte(n: u32) -> str {
+    meta.str_from_char(char.as(meta.ComptimeTryFrom<u32>).try_from(n).unwrap())
+}
+
+pure comptime fn key_table(subject: Type, mask: u64) -> str {
+    let names = meta.reflection.struct_field_names(subject);
+    let attrs = meta.reflection.struct_field_attributes(subject);
+    let slots = field_hash_slots(subject, mask);
+    var table = "";
+    var i: Integer = 0;
+    while i < slots.len() {
+        if slots[i] is index? do {
+            let wire = attr_wire_name(member_attr_obj(attrs, index), names[index]);
+            let width = baked_key_len(wire, 0u8);
+            let offset = Type.field_offset_of(subject, names[index]).as(u32);
+            table = table.concat("\"").concat(wire).concat("\":").concat(" ".repeat(28u64 - width));
+            table = table.concat(ascii_byte(width.as(u32))).concat(ascii_byte(index.as(u32)));
+            table = table.concat(ascii_byte(offset % 128u32)).concat(ascii_byte(offset / 128u32));
+        } else {
+            table = table.concat("\x{00}".repeat(32u64));
+        }
+        i = i + 1;
+    }
+    table
+}
+
+-- Both callers have at least eight readable bytes at the opening quote.
+^inline_always
+fn wide_candidate(comptime T: Type, key: *u8) -> *u8 {
+    const mask = key_hash_mask(T, 28u64, 5u64);
+    const table = key_table(T, mask);
+    let word = unsafe { key.read_padding(0, u64, .aligned = false) }
+    let hash = unsafe { std.simd.x86.pext64(word, mask) }
+    unsafe { table.ptr().padding_add(hash.as(usize).wrapping_shl(5u32)) }
+}
+
+^inline_always
+fn try_wide_field(
+    reader: *JsonRawReader,
+    first: bool,
+    dst: *T,
+    seen: *u64,
+    depth: usize,
+    max_depth: usize,
+) -> !DeserializeErr bool
+where T: Type, requires Type.predicates.is_struct(T)
+{
+    let p = reader.position();
+    let end = reader.end_ptr();
+    return false while unsafe { end.byte_diff(p) } < 33usize or (not first and unsafe { p.* } != 44u8);
+    let key = unsafe { p.padding_add(first.select(0usize, 1usize)) }
+    let entry = wide_candidate(T, key);
+    let width = unsafe { entry.padding_add(28usize).* }.as(usize);
+    let actual = unsafe { u8x32.load_unaligned_addr(key.addr()) }
+    let expected = unsafe { u8x32.load_unaligned_addr(entry.addr()) }
+    let matched = actual.eq(expected).to_bitmask().trailing_ones().as(usize);
+    return false while width == 0usize or matched < width;
+    reader.set_position(member_ws(unsafe { key.padding_add(width) }, end));
+    let index = unsafe { entry.padding_add(29usize).* }
+    let bit = 1u64.wrapping_shl(index.as(u32));
+    let offset = unsafe { entry.padding_add(30usize).*.as(usize) + entry.padding_add(31usize).*.as(usize) * 128usize }
+    let target = unsafe { dst.padding_add(offset).cast_ptr(u8) }
+    decode_typed_field(T, reader, target, seen, bit, depth, max_depth)!;
+    true
+}
+
+^inline_always
+fn wide_field_offset(comptime T: Type, index: usize) -> usize
+where requires Type.predicates.is_struct(T)
+{
+    const names = meta.reflection.struct_field_names(T);
+    var offsets = Simd<u16, 16usize>.splat(0u16);
+    inline for i in 0..names.len() {
+        const offset = Type.field_offset_of(T, names[i]).as(u16);
+        offsets = offsets.with(i.as(usize), offset).unwrap();
+    }
+    offsets.get(index).unwrap().as(usize)
+}
+
+^attrs.compilation.inline_never
+fn member_ws_slow(p: *u8, end: *u8) -> &p *u8 {
+    unsafe { skip_ws_ptr(p, end) }
+}
+
+^inline_always
+fn member_ws(p: *u8, end: *u8) -> &p *u8 {
+    return p while unsafe { end.byte_diff(p) } == 0usize or unsafe { p.* } > 32u8;
+    if unsafe { p.* } == 32u8 and unsafe { end.byte_diff(p) } > 1usize and unsafe { p.padding_add(1usize).* } > 32u8 {
+        return unsafe { p.padding_add(1usize) }
+    }
+    member_ws_slow(p, end)
+}
+
+-- Match the next declared key without moving the cursor on a miss.
+-- A full spelling and both quotes are required, even for common prefixes.
+^inline_always
+fn ordered_value(comptime wire: str, p: *u8, end: *u8, first: bool) -> &p ?*u8 {
+    const size = pack_quoted_str_len(wire);
+    -- Leave unusually long keys to the length dispatch, without
+    -- unrolling an arbitrary number of loads for a user-defined key.
+    inline if size > 32u64 { return null; }
+    const count = baked_key_word_count(size);
+    var q = member_ws(p, end);
+    if not first {
+        return null while unsafe { end.byte_diff(q) } == 0usize or unsafe { q.* } != 44u8;
+        q = unsafe { skip_ws_ptr(q.padding_add(1usize), end) }
+    }
+    return null while unsafe { end.byte_diff(q) } < count.as(usize) * 8usize;
+    inline for j in 0..count {
+        const word = pack_quoted_str_word(wire, j);
+        const mask = pack_baked_key_mask(size, j);
+        let actual = unsafe { q.read_padding(j.as(usize) * 8usize, u64, .aligned = false) }
+        return null while builtin.math.bit_and(actual, mask) != word;
+    }
+    let colon = member_ws(unsafe { q.padding_add(size.as(usize)) }, end);
+    return null while unsafe { end.byte_diff(colon) } == 0usize or unsafe { colon.* } != 58u8;
+    let value = member_ws(unsafe { colon.padding_add(1usize) }, end);
+    return null while unsafe { end.byte_diff(value) } == 0usize;
+    value
+}
+
+-- A projected record may begin with unknown members. As long as no
+-- declared field has been seen, the next key can still begin the run.
+^attrs.compilation.inline_never
+fn ordered_prefix(
+    reader: *JsonRawReader,
+    first: bool,
+    dst: *T,
+    seen: *u64,
+    depth: usize,
+    max_depth: usize,
+) -> &(reader.pos.*, reader.end.*) void
+where T: Type, requires Type.predicates.is_struct(T)
+{
+    const names = meta.reflection.struct_field_names(T);
+    const attrs = meta.reflection.struct_field_attributes(T);
+    return while depth >= max_depth;
+    let end = reader.end_ptr();
+    inline for i in 0..names.len() {
+        const sym = names[i];
+        const wire = attr_wire_name(member_attr_obj(attrs, i), sym);
+        let val? = ordered_value(wire, reader.position(), end, first and i == 0) else { return; }
+        let fptr = meta.structs.field_ptr(dst, sym);
+        let next? = batch_decode_val(val, end, fptr, depth, max_depth) else { return; }
+        reader.set_position(next);
+        const initialized = comptime_low_bits_u64(i + 1);
+        seen.* = initialized;
+    }
+}
+
+^inline_always
+pub fn decode_fields(
+    reader: *JsonRawReader,
+    at_start: bool,
+    dst: *T,
+    seen_mask: *u64,
+    next_depth: usize,
+    max_depth: usize,
+) -> &(reader.pos.*, reader.end.*) !DeserializeErr void
+where T: Type, requires Type.predicates.is_struct(T)
+{
+    inline if grouped_record(T) {
+        return grouped_fields<T>(reader, at_start, dst, seen_mask, next_depth, max_depth);
+    }
+    const field_names = meta.reflection.struct_field_names(T);
+    const field_attrs = meta.reflection.struct_field_attributes(T);
+    const field_count = field_names.len();
+    const first_active = struct_first_active_idx(field_names, field_attrs);
+    -- Short chains are cheaper than an indirect jump on compact input.
+    -- Extend direct decoding to wider records only with a bounded hash.
+    -- Dense uniform records keep the shared SIMD decoder.
+    const direct = if field_count > 8 {
+        field_hash_mask(T) != 0u64
+    } else {
+        uniform_key_width(T) == 0u64 and field_count >= 3
+    }
+    let e = reader.end_ptr();
+    var first = at_start;
+    -- Direct probes consume the opening brace along with the first
+    -- key. Indexed probes start immediately after the brace.
+    inline if not direct {
+        if first { reader.expect_lbrace()!; }
+    }
+    while true {
+        inline if direct {
+            let matched = try_compact_field<T>(reader, first, dst, seen_mask, next_depth, max_depth)!;
+            if matched {
+                let end = reader.position();
+                if unsafe { e.byte_diff(end) } > 0usize and unsafe { end.* } == 125u8 {
+                    reader.set_position(unsafe { end.padding_add(1usize) });
+                    break;
+                }
+                first = false;
+                continue;
+            }
+            if first { reader.expect_lbrace()!; }
+        }
+        -- Indexed records without a direct probe can still match a
+        -- declared run after whitespace. Bound unrolling as for extended
+        -- records, and leave uniform keys to their shared SIMD decoder.
+        inline if extended_record(T) or (
+            not direct and field_count <= 16 and uniform_key_width(T) == 0u64
+                and struct_can_swar_fast(field_names, field_attrs)
+        ) {
+            if seen_mask.* == 0u64 {
+                ordered_prefix<T>(reader, first, dst, seen_mask, next_depth, max_depth);
+                if seen_mask.* != 0u64 {
+                    first = false;
+                    let end = unsafe { skip_ws_ptr(reader.position(), e) }
+                    if unsafe { e.byte_diff(end) } > 0usize and unsafe { end.* } == 125u8 {
+                        reader.set_position(unsafe { end.padding_add(1usize) });
+                        break;
+                    }
+                }
+            }
+        }
+        inline if wide_record(T) {
+            let matched = try_wide_field<T>(reader, first, dst, seen_mask, next_depth, max_depth)!;
+            if matched {
+                first = false;
+                continue;
+            }
+        }
+        let result = inline if direct or wide_record(T) {
+            read_field_index(T, reader, first)
+        } else {
+            next_field_index(T, reader, first)
+        }
+        let index? = result! else { break; }
+        first = false;
+        inline if wide_record(T) {
+            if index < field_count.as(usize) {
+                let bit = 1u64.wrapping_shl(index.as(u32));
+                let offset = wide_field_offset(T, index);
+                let target = unsafe { dst.padding_add(offset).cast_ptr(u8) }
+                decode_typed_field(T, reader, target, seen_mask, bit, next_depth, max_depth)!;
+            }
+        } else if uniform_key_width(T) != 0u64 {
+            const sym: Symbol = field_names[first_active];
+            inline if Type.predicates.has_field(T, sym) {
+                if index < field_count.as(usize) {
+                    const F = meta.structs.FieldType(T, sym);
+                    let bit = 1u64.wrapping_shl(index.as(u32));
+                    -- The layout check proves that slot i has type F
+                    -- and starts exactly i strides from the base.
+                    let offset = index.wrapping_mul(Type.size_of(F));
+                    let slot = unsafe { dst.cast_ptr(F).padding_add(offset) }
+                    field_match_and_decode_mask(reader, seen_mask, bit, slot, next_depth, max_depth)!;
+                }
+            }
+        } else {
+            inline for i in 0..field_count {
+                const sym: Symbol = field_names[i];
+                const attr = member_attr_obj(field_attrs, i);
+                inline if not attr_is_skipped(attr) and Type.predicates.has_field(T, sym) {
+                    if index == i.as(usize) {
+                        const bit = comptime_bit_u64(i);
+                        let fptr = meta.structs.field_ptr(dst, sym);
+                        field_match_and_decode_mask(reader, seen_mask, bit, fptr, next_depth, max_depth)!;
+                    }
+                }
+            }
+        }
+        if index == field_count.as(usize) {
+            reader.skip_value(next_depth, max_depth)!;
+        }
+    }
 }
 
 pub fn slow_field_try_match(
@@ -985,11 +1842,14 @@ pub fn field_drop_if_lt(fptr: *T, drop_idx: usize, init_count: usize) where T: T
 }
 
 ^cold
-pub fn drop_struct_fields_mask(ptr: *T, mask: u64)
+pub fn abort_fields_mask(reader: *JsonRawReader, ptr: *T, mask: u64)
 where
     T: Type,
+    A: Type,
+    quote alloc: lift *A,
     requires Type.predicates.is_struct(T),
 {
+    publish_position<A, alloc, T>(reader);
     return while mask == 0u64;
     const field_names: meta.List<Symbol> = meta.reflection.struct_field_names(T);
     const field_count: Integer = field_names.len();
@@ -1003,11 +1863,14 @@ where
 }
 
 ^cold
-pub fn drop_struct_fields_present(ptr: *T, present: *bool)
+pub fn abort_fields_present(reader: *JsonRawReader, ptr: *T, present: *bool)
 where
     T: Type,
+    A: Type,
+    quote alloc: lift *A,
     requires Type.predicates.is_struct(T),
 {
+    publish_position<A, alloc, T>(reader);
     const field_names: meta.List<Symbol> = meta.reflection.struct_field_names(T);
     const field_count: Integer = field_names.len();
     inline for j in 0..field_count {
@@ -1639,6 +2502,24 @@ pub derive fn serialize_json(.wrap_key: ?str = null) for Serialize<.json> {
 }
 
 {-
+    A standalone decode owns validation and the final EOF check. Pass
+    the validated slice to the same cursor specialization that decodes
+    nested values, so each type has just one generated field loop.
+-}
+^attrs.compilation.inline_never
+pub fn read_document(input: Slice<u8>) -> &input !DeserializeErr T
+where T :- Deserialize<.json>
+{
+    var reader = JsonRawReader.from_validated_slice(input)!;
+    var cursor = JsonCursorAlloc<.Element = T>.new(reader.position(), 0usize, 64usize);
+    let result = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc<.Element = T>, .allocator = cursor.ref>(input);
+    let value = cursor_result(result)!;
+    reader.set_position(cursor.pos);
+    reader.expect_eof()!;
+    value
+}
+
+{-
     Single-pass streaming, SWAR-predicted `Deserialize<.json>` deriver for
     structs and enums.
     Usage: `derive Deserialize<.json>.use(json_kit.from_json) for MyType;`
@@ -1650,9 +2531,13 @@ pub derive fn from_json for Deserialize<.json> {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        let (init_r, depth, max_depth) = deserialize_init_reader<A, allocator>(input, 64usize)!;
         inline when {
+            not (A == JsonCursorAlloc<.Element = Self> or A == JsonCursorAlloc) => {
+                let value = read_document<Self>(input)!;
+                value
+            },
             Type.predicates.is_struct(Self) => {
+                let (init_r, depth, max_depth) = deserialize_init_reader<A, allocator, Self>(input, 64usize)!;
                 var reader = init_r;
                 return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
                 const field_names = meta.reflection.struct_field_names(Self);
@@ -1666,10 +2551,11 @@ pub derive fn from_json for Deserialize<.json> {
                 var out_uninit = unsafe { builtin.mem.MaybeUninit<Self>.uninit() }
                 let out_ptr = unsafe { out_uninit.as_mut_ptr() }
 
-                let (
-                    batch_dst_opt,
-                    batch_limit,
-                ): Tuple<?NonNull<u8>, usize> = inline if A == JsonCursorAlloc { cursor_batch_info<A, allocator>() } else { (null, 0usize) }
+                -- This branch is reachable only for a matching cursor.
+                const E: Type = inline if A == JsonCursorAlloc { void } else { Self }
+                let cursor = unsafe { allocator.as(*JsonCursorAlloc<.Element = E>) }
+                let batch_dst_opt = cursor.batch_dst.*;
+                let batch_limit = cursor.batch_limit.*;
                 let elem_stride = builtin.mem.size_of(Self);
                 let use_batch = batch_dst_opt.is_some() and elem_stride != 0usize;
 
@@ -1730,7 +2616,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             },
                                         }
                                         let np = kp match {
-                                            kp_p? => batch_decode_val(kp_p, e, fptr),
+                                            kp_p? => batch_decode_val(kp_p, e, fptr, next_depth, max_depth),
                                             null => null,
                                         }
                                         np match {
@@ -1766,168 +2652,71 @@ pub derive fn from_json for Deserialize<.json> {
                     elem_init_count = cur_init;
                     batch_ok = false;
                 }
+                if batch_written != 0usize { cursor.batch_count.* = batch_written; }
                 if have_ret {
-                    inline if A == JsonCursorAlloc {
-                        if use_batch and batch_written > 0usize {
-                            cursor_set_batch_count<A, allocator>(batch_written);
-                        }
-                    }
                     let value = unsafe { builtin.mem.read(dst) }
                     reader.set_position(p);
-                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                    deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                     return value;
-                }
-                inline if A == JsonCursorAlloc {
-                    if use_batch and batch_written > 0usize {
-                        cursor_set_batch_count<A, allocator>(batch_written);
-                    }
                 }
 
                 inline if field_count <= 64 {
                     const all_fields_mask: u64 = comptime_low_bits_u64(field_count);
-                    let slow_ptr = dst;
-                    var seen_mask: u64 = 0u64;
-                    var maybe_key: ?RawKeySpan = if elem_init_count == 0usize {
-                        reader.set_position(elem_start);
-                        reader.expect_lbrace()!;
-                        poll_first_object_key(reader.ref)!
+                    var seen_mask = if elem_init_count == 64usize {
+                        all_fields_mask
                     } else {
-                        seen_mask = if elem_init_count >= 64usize {
-                            0xFFFFFFFFFFFFFFFFu64
-                        } else {
-                            1u64.wrapping_shl(elem_init_count'bitvec[0..32].as(u32)).wrapping_sub(1u64)
-                        }
-                        reader.set_position(p);
-                        poll_next_object_key(reader.ref)! {
+                        1u64.wrapping_shl(elem_init_count.as(u32)).wrapping_sub(1u64)
+                    }
+                    reader.set_position(p);
+                    while true {
+                        let first = seen_mask == 0u64;
+                        decode_fields<Self>(reader.ref, first, dst, seen_mask.ref, next_depth, max_depth)! {
                             err => {
-                                drop_struct_fields_mask(dst, seen_mask);
+                                abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
                                 return error err;
                             },
                         }
-                    }
-                    let e_end = reader.end_ptr();
-                    while true {
-                        let raw_key? = maybe_key else { break; }
-                        let klen = raw_key.len;
-                        let fast_key =
-                            not raw_key.has_escape
-                                and (unsafe { raw_key.start_ptr() } match {
-                                    sp? => unsafe { e_end.byte_diff(sp) } >= 8usize,
-                                    null => false,
-                                });
-                        let k0_exact = compute_k0_exact(raw_key, fast_key);
-                        var matched = false;
-                        inline for i in 0..field_count {
-                            const sym: Symbol = field_names[i];
-                            const field_attr: meta.Object = member_attr_obj(field_attrs, i);
-                            inline if not attr_is_skipped(field_attr) {
-                                inline if Type.predicates.has_field(Self, sym) {
-                                    if not matched {
-                                        const wire_key: str = attr_wire_name(field_attr, sym);
-                                        const wire_len_u64: u64 = pack_raw_str_len(wire_key);
-                                        const wire_len_sz: usize = wire_len_u64.as(usize);
-                                        const plain_wire: bool = not str_needs_json_escape(wire_key);
-                                        const bit_i: u64 = comptime_bit_u64(i);
-                                        let is_k_res: !DeserializeErr bool = inline if plain_wire {
-                                            inline when {
-                                                wire_len_u64 == 0 => swar_key_eq_0(fast_key, klen, reader.ref, raw_key, wire_key),
-                                                wire_len_u64 < 8 => {
-                                                    const w0: u64 = pack_raw_str_word(wire_key, 0);
-                                                    swar_key_eq_lt8(fast_key, k0_exact, w0, reader.ref, raw_key, wire_key)
-                                                },
-                                                wire_len_u64 == 8 => {
-                                                    const w0: u64 = pack_raw_str_word(wire_key, 0);
-                                                    swar_key_eq_8(fast_key, k0_exact, klen, w0, reader.ref, raw_key, wire_key)
-                                                },
-                                                wire_len_u64 <= 16 => {
-                                                    const w0: u64 = pack_raw_str_word(wire_key, 0);
-                                                    const w1: u64 = pack_raw_str_word(wire_key, 1);
-                                                    const m1: u64 = pack_baked_key_mask(wire_len_u64, 1);
-                                                    swar_key_eq_16(
-                                                        fast_key,
-                                                        k0_exact,
-                                                        klen,
-                                                        e_end,
-                                                        w0,
-                                                        w1,
-                                                        m1,
-                                                        wire_len_sz,
-                                                        reader.ref,
-                                                        raw_key,
-                                                        wire_key,
-                                                    )
-                                                },
-                                                else => {
-                                                    const w0: u64 = pack_raw_str_word(wire_key, 0);
-                                                    swar_key_eq_long(fast_key, k0_exact, klen, w0, wire_len_sz, reader.ref, raw_key, wire_key)
-                                                },
-                                            }
-                                        } else {
-                                            reader.key_equals(raw_key, wire_key)
+                        if seen_mask != all_fields_mask {
+                            inline for i in 0..field_count {
+                                const sym: Symbol = field_names[i];
+                                const field_attr: meta.Object = member_attr_obj(field_attrs, i);
+                                const bit_i: u64 = comptime_bit_u64(i);
+                                inline if attr_is_skipped(field_attr) {
+                                    inline if Type.predicates.has_field(Self, sym) {
+                                        let fptr = meta.structs.field_ptr(dst, sym);
+                                        if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
+                                            field_write_default(fptr);
+                                            seen_mask = builtin.math.bit_or(seen_mask, bit_i);
                                         }
-                                        let is_k = is_k_res! {
+                                    }
+                                } else {
+                                    inline if Type.predicates.has_field(Self, sym) {
+                                        let fptr = meta.structs.field_ptr(dst, sym);
+                                        field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
                                             err => {
-                                                drop_struct_fields_mask(dst, seen_mask);
+                                                abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
                                                 return error err;
                                             },
-                                        }
-                                        if is_k {
-                                            let fptr = meta.structs.field_ptr(slow_ptr, sym);
-                                            field_match_and_decode_mask(reader.ref, seen_mask.ref, bit_i, fptr, next_depth, max_depth)! {
-                                                err => {
-                                                    drop_struct_fields_mask(dst, seen_mask);
-                                                    return error err;
-                                                },
-                                            }
-                                            matched = true;
-                                        }
+                                        };
                                     }
                                 }
                             }
                         }
-                        if not matched {
-                            reader.skip_value(next_depth, max_depth)! {
-                                err => {
-                                    drop_struct_fields_mask(dst, seen_mask);
-                                    return error err;
-                                },
-                            };
-                        }
-                        maybe_key = poll_next_object_key(reader.ref)! {
-                            err => {
-                                drop_struct_fields_mask(dst, seen_mask);
-                                return error err;
-                            },
-                        }
-                    }
-                    if seen_mask != all_fields_mask {
-                        inline for i in 0..field_count {
-                            const sym: Symbol = field_names[i];
-                            const field_attr: meta.Object = member_attr_obj(field_attrs, i);
-                            const bit_i: u64 = comptime_bit_u64(i);
-                            inline if attr_is_skipped(field_attr) {
-                                inline if Type.predicates.has_field(Self, sym) {
-                                    let fptr = meta.structs.field_ptr(slow_ptr, sym);
-                                    if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
-                                        field_write_default(fptr);
-                                        seen_mask = builtin.math.bit_or(seen_mask, bit_i);
-                                    }
-                                }
-                            } else {
-                                inline if Type.predicates.has_field(Self, sym) {
-                                    let fptr = meta.structs.field_ptr(slow_ptr, sym);
-                                    field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
-                                        err => {
-                                            drop_struct_fields_mask(dst, seen_mask);
-                                            return error err;
-                                        },
-                                    };
-                                }
-                            }
-                        }
+                        break while not use_batch or batch_written >= batch_limit;
+                        let comma = member_ws(reader.position(), e);
+                        break while comma == e or unsafe { comma.* } != 44u8;
+                        let next = member_ws(unsafe { comma.padding_add(1usize) }, e);
+                        break while next == e or unsafe { next.* } != 123u8;
+                        -- Only fully initialized records belong to the vector.
+                        -- The final record is returned by value to the caller.
+                        batch_written += 1usize;
+                        cursor.batch_count.* = batch_written;
+                        dst = unsafe { dst.padding_add(elem_stride) }
+                        seen_mask = 0u64;
+                        reader.set_position(next);
                     }
                     let value = unsafe { builtin.mem.read(dst) }
-                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                    deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                     value
                 } else {
                     if elem_init_count > 0usize {
@@ -1947,7 +2736,7 @@ pub derive fn from_json for Deserialize<.json> {
                     var present_heap = Vec<bool>.new();
                     const fc_sz: usize = field_count.as(usize);
                     present_heap.reserve(fc_sz);
-                    let present_ptr = present_heap.as_ptr();
+                    let present_ptr = unsafe { present_heap.as_ptr() };
                     unsafe {
                         builtin.mem.write_bytes(present_ptr, 0u8, fc_sz);
                         present_heap.set_len(fc_sz);
@@ -1978,7 +2767,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             max_depth,
                                         )! {
                                             err => {
-                                                drop_struct_fields_present(dst, present_ptr);
+                                                abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
                                                 return error err;
                                             },
                                         }
@@ -1989,14 +2778,14 @@ pub derive fn from_json for Deserialize<.json> {
                         if not matched {
                             reader.skip_value(next_depth, max_depth)! {
                                 err => {
-                                    drop_struct_fields_present(dst, present_ptr);
+                                    abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
                                     return error err;
                                 },
                             };
                         }
                         maybe_key = reader.next_object_key()! {
                             err => {
-                                drop_struct_fields_present(dst, present_ptr);
+                                abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
                                 return error err;
                             },
                         }
@@ -2020,7 +2809,7 @@ pub derive fn from_json for Deserialize<.json> {
                                 let fptr = meta.structs.field_ptr(slow_ptr, sym);
                                 slow_field_fill_missing(present_ptr, idx_sz, fptr)! {
                                     err => {
-                                        drop_struct_fields_present(dst, present_ptr);
+                                        abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
                                         return error err;
                                     },
                                 };
@@ -2028,11 +2817,12 @@ pub derive fn from_json for Deserialize<.json> {
                         }
                     }
                     let value = unsafe { builtin.mem.read(dst) }
-                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                    deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                     value
                 }
             },
             Type.predicates.is_enum(Self) => {
+                let (init_r, depth, max_depth) = deserialize_init_reader<A, allocator, Self>(input, 64usize)!;
                 var reader = init_r;
                 const variant_paths = meta.reflection.enum_variant_paths(Self);
                 const variant_shapes = meta.reflection.enum_variant_shapes(Self);
@@ -2070,7 +2860,7 @@ pub derive fn from_json for Deserialize<.json> {
                                                     == v_w0
                                         {
                                             reader.set_position(unsafe { ep.padding_add(v_sz) });
-                                            deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                            deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                             return meta.enums.construct_enum(Self, variant_index, ());
                                         }
                                     }
@@ -2103,11 +2893,11 @@ pub derive fn from_json for Deserialize<.json> {
                                             kp_p? => {
                                                 const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, 0usize);
                                                 var slot = unsafe { builtin.mem.MaybeUninit<FieldType>.uninit() }
-                                                batch_decode_val(kp_p, ee, unsafe { slot.as_mut_ptr() }) match {
+                                                batch_decode_val(kp_p, ee, unsafe { slot.as_mut_ptr() }, depth + 1usize, max_depth) match {
                                                     np? => {
                                                         if unsafe { ee.byte_diff(np) } > 0usize and unsafe { np.* } == 125u8 {
                                                             reader.set_position(unsafe { np.padding_add(1usize) });
-                                                            deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                                            deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                                             return meta.enums.construct_enum(Self, variant_index, (unsafe { slot.assume_init() },));
                                                         }
                                                         unsafe {
@@ -2186,7 +2976,7 @@ pub derive fn from_json for Deserialize<.json> {
                                         let nr = reader.read_null();
                                         nr match {
                                             _! => {
-                                                let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
                                                 fin match {
                                                     _! => return meta.enums.construct_enum(Self, variant_index, ()),
                                                     error _ => {},
@@ -2197,17 +2987,17 @@ pub derive fn from_json for Deserialize<.json> {
                                     },
                                     .adjacent => {
                                         reader_restore_pos(reader.ref, header.after_obj_pos);
-                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                         return meta.enums.construct_enum(Self, variant_index, ());
                                     },
                                     .internal => {
                                         reader_restore_pos(reader.ref, header.after_obj_pos);
-                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                         return meta.enums.construct_enum(Self, variant_index, ());
                                     },
                                     _ => {
                                         return error DeserializeErr.TypeMismatch while not header.is_unit_external;
-                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                         return meta.enums.construct_enum(Self, variant_index, ());
                                     },
                                 }
@@ -2231,7 +3021,7 @@ pub derive fn from_json for Deserialize<.json> {
                                         let tr = decode_single_tuple_val<SingleFT>(reader.ref, single_depth, max_depth);
                                         tr match {
                                             tuple_val! => {
-                                                let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
                                                 fin match {
                                                     _! => return meta.enums.construct_enum(Self, variant_index, tuple_val),
                                                     error _ => {},
@@ -2249,7 +3039,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             .internal => {},
                                             _ => reader.expect_rbrace()!,
                                         }
-                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                         return val;
                                     }
                                 } else {
@@ -2273,7 +3063,7 @@ pub derive fn from_json for Deserialize<.json> {
                                                                     let up = unpack_all_slots(vslots.ref);
                                                                     up match {
                                                                         tuple_val! => {
-                                                                            let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                                            let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
                                                                             fin match {
                                                                                 _! =>
                                                                                     return meta.enums.construct_enum(Self, variant_index, tuple_val),
@@ -2310,7 +3100,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             .internal => {},
                                             _ => reader.expect_rbrace()!,
                                         }
-                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                         return val;
                                     }
                                 }
@@ -2414,7 +3204,7 @@ pub derive fn from_json for Deserialize<.json> {
                                                     let up = unpack_all_slots(vslots.ref);
                                                     up match {
                                                         tuple_val! => {
-                                                            let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                            let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
                                                             fin match {
                                                                 _! => return meta.enums.construct_enum(Self, variant_index, tuple_val),
                                                                 error _ => {},
@@ -2461,7 +3251,7 @@ pub derive fn from_json for Deserialize<.json> {
                                         .internal => {},
                                         _ => reader.expect_rbrace()!,
                                     }
-                                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                    deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                     return val;
                                 }
                             },
@@ -2471,7 +3261,7 @@ pub derive fn from_json for Deserialize<.json> {
                 inline if repr == .untagged {
                     reader.set_position(untagged_start);
                     reader.skip_value(depth, max_depth)!;
-                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                    deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                     error DeserializeErr.TypeMismatch
                 } else {
                     error DeserializeErr.UnknownField
@@ -2498,7 +3288,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("json_kit.deserialize_json only supports structs")
         } else {
-            let (init_r, cur_depth, caller_max) = deserialize_init_reader<A, allocator>(input, max_depth)!;
+            let (init_r, cur_depth, caller_max) = deserialize_init_reader<A, allocator, Self>(input, max_depth)!;
             let eff_max = if caller_max < max_depth { caller_max } else { max_depth }
             var reader = init_r;
             return error DeserializeErr.DepthLimitExceeded while cur_depth >= eff_max;
@@ -2528,7 +3318,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                                     const bit_i: u64 = comptime_bit_u64(i);
                                     let is_key = reader.key_equals(raw_key, wire_key)! {
                                         err => {
-                                            drop_struct_fields_mask(dst, seen_mask);
+                                            abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
                                             return error err;
                                         },
                                     }
@@ -2536,7 +3326,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                                         let fptr = meta.structs.field_ptr(dst, sym);
                                         field_match_and_decode_mask(reader.ref, seen_mask.ref, bit_i, fptr, next_depth, eff_max)! {
                                             err => {
-                                                drop_struct_fields_mask(dst, seen_mask);
+                                                abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
                                                 return error err;
                                             },
                                         }
@@ -2548,12 +3338,12 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     }
                     if not matched {
                         inline if deny_unknown_fields {
-                            drop_struct_fields_mask(dst, seen_mask);
+                            abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
                             return error DeserializeErr.UnknownField;
                         } else {
                             reader.skip_value(next_depth, eff_max)! {
                                 err => {
-                                    drop_struct_fields_mask(dst, seen_mask);
+                                    abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
                                     return error err;
                                 },
                             };
@@ -2561,7 +3351,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     }
                     maybe_key = poll_next_object_key(reader.ref)! {
                         err => {
-                            drop_struct_fields_mask(dst, seen_mask);
+                            abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
                             return error err;
                         },
                     }
@@ -2584,7 +3374,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                                 let fptr = meta.structs.field_ptr(dst, sym);
                                 field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
                                     err => {
-                                        drop_struct_fields_mask(dst, seen_mask);
+                                        abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
                                         return error err;
                                     },
                                 };
@@ -2593,13 +3383,13 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     }
                 }
                 let value = unsafe { builtin.mem.read(dst) }
-                deserialize_finish_reader<A, allocator>(reader.ref)!;
+                deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                 value
             } else {
                 var present_heap = Vec<bool>.new();
                 const fc_sz: usize = field_count.as(usize);
                 present_heap.reserve(fc_sz);
-                let present_ptr = present_heap.as_ptr();
+                let present_ptr = unsafe { present_heap.as_ptr() };
                 unsafe {
                     builtin.mem.write_bytes(present_ptr, 0u8, fc_sz);
                     present_heap.set_len(fc_sz);
@@ -2630,7 +3420,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                                         eff_max,
                                     )! {
                                         err => {
-                                            drop_struct_fields_present(dst, present_ptr);
+                                            abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
                                             return error err;
                                         },
                                     }
@@ -2640,12 +3430,12 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     }
                     if not matched {
                         inline if deny_unknown_fields {
-                            drop_struct_fields_present(dst, present_ptr);
+                            abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
                             return error DeserializeErr.UnknownField;
                         } else {
                             reader.skip_value(next_depth, eff_max)! {
                                 err => {
-                                    drop_struct_fields_present(dst, present_ptr);
+                                    abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
                                     return error err;
                                 },
                             };
@@ -2653,7 +3443,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     }
                     maybe_key = reader.next_object_key()! {
                         err => {
-                            drop_struct_fields_present(dst, present_ptr);
+                            abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
                             return error err;
                         },
                     }
@@ -2677,7 +3467,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                             let fptr = meta.structs.field_ptr(dst, sym);
                             slow_field_fill_missing(present_ptr, idx_sz, fptr)! {
                                 err => {
-                                    drop_struct_fields_present(dst, present_ptr);
+                                    abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
                                     return error err;
                                 },
                             };
@@ -2685,7 +3475,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     }
                 }
                 let value = unsafe { builtin.mem.read(dst) }
-                deserialize_finish_reader<A, allocator>(reader.ref)!;
+                deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                 value
             }
         }

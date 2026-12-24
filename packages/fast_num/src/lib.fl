@@ -7,7 +7,7 @@
       Nigel Tao & Daniel Lemire (SPE 2021; `fast_float`, Apache-2.0 OR MIT).
     - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
-use attrs.compilation.{cold, inline_always}
+use attrs.compilation.{cold, inline_always, inline_never}
 use meta;
 use tests;
 
@@ -1517,7 +1517,7 @@ unsafe fn parse_f64_slow(pos: *u8, end: *u8) -> !NumParseErr Tuple<f64, *u8> {
 }
 
 ^inline_always
-unsafe fn parse_f64_tail_after_8(q_in: *u8, mant_in: u64, frac_in: usize, comptime check_overflow: bool) -> Tuple<*u8, u64, usize, bool> {
+unsafe fn parse_fraction_tail(q_in: *u8, mant_in: u64, frac_in: usize, comptime check_overflow: bool) -> Tuple<*u8, u64, usize, bool> {
     var q = q_in;
     var mant = mant_in;
     var frac_digits = frac_in;
@@ -1679,9 +1679,8 @@ unsafe fn try_parse_decimal_pext_bits(pos: *u8, end: *u8, out_bits: *u64) -> ?*u
     let non_dig = swar_non_digit_mask8(sub);
     let dot_bits = (ctz64(non_dig)'bitvec and 56u64'bitvec).as(u64);
     let dot_sh = dot_bits'bitvec[0..32].as(u32);
-    if dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 46u8 or (sub'bitvec[0..8].as(u8) == 0u8 and dot_bits > 8u64) {
-        return null;
-    }
+    return null while dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 0x2Eu8;
+    return null while dot_bits > 8u64 and sub'bitvec[0..8].as(u8) == 0u8;
     let end_bits = (ctz64(blsr64(non_dig))'bitvec and 120u64'bitvec).as(u64);
     let f_bytes = end_bits.wrapping_sub(dot_bits).wrapping_sub(8u64);
     return null while f_bytes == 0u64;
@@ -1691,7 +1690,7 @@ unsafe fn try_parse_decimal_pext_bits(pos: *u8, end: *u8, out_bits: *u64) -> ?*u
     var q = p.padding_add(end_bits.wrapping_shr(3u32).as(usize));
 
     if end_bits == 64u64 {
-        let (q2, m2, fd2, ok) = parse_f64_tail_after_8(q, mant, frac_digits, true);
+        let (q2, m2, fd2, ok) = parse_fraction_tail(q, mant, frac_digits, true);
         return null while not ok;
         q = q2;
         mant = m2;
@@ -1706,7 +1705,54 @@ unsafe fn try_parse_decimal_pext_bits(pos: *u8, end: *u8, out_bits: *u64) -> ?*u
     q
 }
 
-unsafe fn parse_f64_general(pos: *u8, end: *u8) -> !NumParseErr Tuple<f64, *u8> {
+{-
+    Convert w * 10^q directly to IEEE binary32. The cached power's high
+    word differs from the normalized power by at most one unit. After
+    multiplication by a normalized u64 and truncation the high word is
+    within two units of the exact product. Defer ambiguous midpoints
+    and the edges of the normal range to the exact decimal converter.
+-}
+^inline_always
+unsafe fn decimal_f32(w: u64, q: i32, neg: bool) -> ?f32 {
+    let sign: BitVec<1> = if neg { 1 } else { 0 }
+    return f32.from_bits((sign ++ 0u32'bitvec[0..31]).as(u32)) while w == 0u64;
+    return null while q < -65i32 or q > 38i32;
+    let zeros = w.leading_zeros();
+    let index = q.wrapping_sub(POW5_Q_MIN).as(usize);
+    let high = mul_hi_u64(w.wrapping_shl(zeros), pow5_hi(index));
+    let top = high'bitvec[63..64].as(u32);
+    -- Add the 63 normalization bits and the binary32 exponent bias.
+    var exponent = floor_log2_pow10(q) + 63i32 + 127i32 + top.as(i32) - zeros.as(i32);
+    return null while exponent <= 0i32 or exponent >= 255i32;
+
+    -- The leading bit is in lane 62 or 63. Retain 24 significant bits.
+    let shift = 39u32 + top;
+    let unit = 1u64.wrapping_shl(shift);
+    let half = unit.wrapping_shr(1u32);
+    let tail = builtin.math.bit_and(high, unit.wrapping_sub(1u64));
+    return null while tail.wrapping_sub(half).wrapping_add(2u64) <= 4u64;
+    let rounded = high.wrapping_shr(shift).wrapping_add((tail > half).select(1u64, 0u64));
+    if rounded == 0x1000000u64 {
+        exponent += 1i32;
+        return null while exponent == 255i32;
+    }
+    f32.from_bits((sign ++ exponent'bitvec[0..8] ++ rounded'bitvec[0..23]).as(u32))
+}
+
+^cold
+unsafe fn parse_f32_exact(pos: *u8, next: *u8) -> &(pos, next) !NumParseErr Tuple<f32, *u8> {
+    -- The scanner has validated every byte of this ASCII number.
+    let token = builtin.mem.borrow_str(pos, pos.addr(), next.byte_diff(pos));
+    let value = builtin.text.parse_f32(token)! { _ => return error NumParseErr.SyntaxError, }
+    return error NumParseErr.NumericOverflow while not builtin.math.isfinite(value);
+    (value, next)
+}
+
+-- Keep the complete scanner out of each inlined field probe.
+^inline_never
+unsafe fn parse_float_general(comptime T: Type, pos: *u8, end: *u8) -> !NumParseErr Tuple<T, *u8>
+where requires T == f32 or T == f64
+{
     return error NumParseErr.UnexpectedEof while end.byte_diff(pos) == 0usize;
     var p = pos;
     var neg = false;
@@ -1794,10 +1840,22 @@ unsafe fn parse_f64_general(pos: *u8, end: *u8) -> !NumParseErr Tuple<f64, *u8> 
             p = ep;
             dec_exp = dec_exp.wrapping_add(exp_delta);
         }
-        let bits = eisel_lemire_bits(mant, dec_exp, neg);
-        return (f64.from_bits(bits), p) while bits != EISEL_LEMIRE_FAIL;
+        inline if T == f32 {
+            if decimal_f32(mant, dec_exp, neg) is value? do { return (value, p); }
+            return parse_f32_exact(pos, p);
+        } else {
+            let bits = eisel_lemire_bits(mant, dec_exp, neg);
+            return (f64.from_bits(bits), p) while bits != EISEL_LEMIRE_FAIL;
+        }
     }
-    parse_f64_slow(pos, end)
+    inline if T == f32 {
+        -- The coefficient exceeded the accumulator. Validate the rest
+        -- of the token before giving the original digits to binary32.
+        let (next, _) = skip_rest_of_number_check_float(pos.padding_add(neg.select(1usize, 0usize)), end)!;
+        parse_f32_exact(pos, next)
+    } else {
+        parse_f64_slow(pos, end)
+    }
 }
 
 pub unsafe fn parse_f64_ptr(pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<f64, *u8>
@@ -1810,7 +1868,7 @@ where
         next? => return (f64.from_bits(bits), next),
         null => {},
     }
-    parse_f64_general(pos, end)
+    parse_float_general(f64, pos, end)
 }
 
 unsafe fn parse_json_number_dom_general(pos: *u8, end: *u8) -> !NumParseErr Tuple<bool, u64, *u8> {
@@ -1935,7 +1993,7 @@ pub unsafe fn pow10_u64_at(idx: usize) -> u64 {
 }
 
 {-
-    Zero-sret 64-bit 8-digit SWAR fast paths for `u64` / `u32` / `i64` / `f64`.
+    Zero-sret 64-bit 8-digit SWAR fast paths for integers and binary floats.
 -}
 ^inline_always
 unsafe fn parse_uint_fast_inline_core(comptime is_u32: bool, pos: *u8, end: *u8, out: *u64) -> ?*u8 {
@@ -1981,11 +2039,14 @@ pub unsafe fn parse_u32_fast_inline(pos: *u8, end: *u8, out: *u32) -> &pos ?*u8 
 ^inline_always
 pub unsafe fn parse_i64_fast_inline(pos: *u8, end: *u8, out: *i64) -> &pos ?*u8 {
     return null while end.byte_diff(pos) < 10usize;
-    let w_a = pos.read_padding(0, u64, .aligned = false);
-    let w_b = pos.read_padding(1, u64, .aligned = false);
-    let neg = w_a'bitvec[0..8].as(u8) == 45u8;
-    let dig_start = pos.padding_add(if neg { 1usize } else { 0usize });
-    let sub0 = swar_sub_zero8(if neg { w_b } else { w_a });
+    -- Both loads are in bounds even with a sign and a delimiter.
+    -- Keep the loads independent of the sign test.
+    let word = pos.read_padding(0, u64, .aligned = false);
+    let signed = pos.read_padding(1, u64, .aligned = false);
+    let neg = word'bitvec[0..8].as(u8) == 0x2Du8;
+    let dig_start = pos.padding_add(neg.select(1usize, 0usize));
+    let w = if neg { signed } else { word }
+    let sub0 = swar_sub_zero8(w);
     let nd_bits = (ctz64(swar_non_digit_mask8(sub0))'bitvec and 120u64'bitvec).as(u64);
     return null while nd_bits == 0u64 or (sub0'bitvec[0..8].as(u8) == 0u8 and nd_bits > 8u64);
     let acc = swar_fold_8digits(sub0.wrapping_shl(64u32.wrapping_sub(nd_bits'bitvec[0..32].as(u32))));
@@ -1995,63 +2056,118 @@ pub unsafe fn parse_i64_fast_inline(pos: *u8, end: *u8, out: *i64) -> &pos ?*u8 
     p
 }
 
-unsafe fn parse_f64_long_after_w(p: *u8, end: *u8, neg: bool, sub: u64, dot_bits: u64, out: *f64) -> ?*u8 {
+unsafe fn parse_float_tail(comptime T: Type, p: *u8, end: *u8, neg: bool, sub: u64, dot_bits: u64, out: *T) -> ?*u8
+where requires T == f32 or T == f64
+{
     let q0 = p.padding_add(8usize);
     return null while end.byte_diff(q0) < 13usize;
     let mant0 = swar_fold_8digits(swar_remove_dot(sub, dot_bits'bitvec[0..32].as(u32)));
     let frac0 = 56u64.wrapping_sub(dot_bits).wrapping_shr(3u32).as(usize);
-    let (q, mant, frac_digits, _) = parse_f64_tail_after_8(q0, mant0, frac0, false);
-
-    return null while not is_fast_num_delim(q.*);
-    let dec_exp: i32 = 0i32.wrapping_sub(frac_digits.as(u64)'bitvec[0..32].as(i32));
-    let bits = eisel_lemire_bits(mant, dec_exp, neg);
-    return null while bits == EISEL_LEMIRE_FAIL;
-    out.* = f64.from_bits(bits);
-    q
+    let (q, mant, digits, _) = parse_fraction_tail(q0, mant0, frac0, false);
+    let exp = 0i32.wrapping_sub(digits.as(u64)'bitvec[0..32].as(i32));
+    inline if T == f32 {
+        var next = q;
+        var scale = exp;
+        if is_exp_char(q.*) {
+            let (stop, delta) = parse_exp_part(q, end) match {
+                ok! => ok,
+                error _ => return null,
+            }
+            next = stop;
+            scale = exp.wrapping_add(delta);
+        }
+        return null while end.byte_diff(next) == 0usize or not is_fast_num_delim(next.*);
+        let value? = decimal_f32(mant, scale, neg) else { return null; }
+        out.* = value;
+        next
+    } else {
+        return null while not is_fast_num_delim(q.*);
+        let bits = eisel_lemire_bits(mant, exp, neg);
+        return null while bits == EISEL_LEMIRE_FAIL;
+        out.* = f64.from_bits(bits);
+        q
+    }
 }
 
 ^inline_always
-pub unsafe fn parse_f64_fast_inline(pos: *u8, end: *u8, out: *f64) -> &pos ?*u8 {
+unsafe fn probe_float(comptime T: Type, pos: *u8, end: *u8, out: *T) -> &pos ?*u8
+where requires T == f32 or T == f64
+{
     return null while end.byte_diff(pos) < 10usize;
-    let w0 = pos.read_padding(0, u64, .aligned = false);
-    let w1 = pos.read_padding(1, u64, .aligned = false);
-    let neg = w0'bitvec[0..8].as(u8) == 45u8;
-    let p = pos.padding_add(if neg { 1usize } else { 0usize });
-    let w = if neg { w1 } else { w0 }
+    let w = pos.read_padding(0, u64, .aligned = false);
+    let neg = w'bitvec[0..8].as(u8) == 45u8;
+    -- Ten readable bytes cover the optional sign, eight lanes and a
+    -- delimiter. Specialize the sign on the binary32 field hot path.
+    inline if T == f32 {
+        if neg {
+            let p = pos.padding_add(1usize);
+            return probe_magnitude(T, true, p, end, p.read_padding(0, u64, .aligned = false), out);
+        }
+        probe_magnitude(T, false, pos, end, w, out)
+    } else {
+        let signed = pos.read_padding(1, u64, .aligned = false);
+        let p = pos.padding_add(neg.select(1usize, 0usize));
+        probe_magnitude(T, neg, p, end, if neg { signed } else { w }, out)
+    }
+}
+
+^inline_always
+unsafe fn probe_magnitude(comptime T: Type, neg: bool, p: *u8, end: *u8, w: u64, out: *T) -> &p ?*u8
+where requires T == f32 or T == f64
+{
     let sub = swar_sub_zero8(w);
     let non_dig = swar_non_digit_mask8(sub);
     let dot_bits = (ctz64(non_dig)'bitvec and 56u64'bitvec).as(u64);
     let dot_sh = dot_bits'bitvec[0..32].as(u32);
-    if dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 46u8 or (sub'bitvec[0..8].as(u8) == 0u8 and dot_bits > 8u64) {
-        return null;
-    }
+    return null while dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 0x2Eu8;
+    return null while dot_bits > 8u64 and sub'bitvec[0..8].as(u8) == 0u8;
     let end_bits = (ctz64(blsr64(non_dig))'bitvec and 120u64'bitvec).as(u64);
     let f_bytes = end_bits.wrapping_sub(dot_bits).wrapping_sub(8u64);
     let end_p = p.padding_add(end_bits.wrapping_shr(3u32).as(usize));
-    if f_bytes == 0u64 or not is_fast_num_delim(end_p.*) {
-        return parse_f64_long_after_w(p, end, neg, sub, dot_bits, out) while end_bits == 64u64 and f_bytes > 0u64;
-        return null;
+    return null while f_bytes == 0u64;
+    if not is_fast_num_delim(end_p.*) {
+        return null while end_bits != 64u64;
+        return parse_float_tail(T, p, end, neg, sub, dot_bits, out);
     }
     let merged = swar_remove_dot(sub, dot_sh).wrapping_shl(64u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)));
     let mant = swar_fold_8digits(merged);
-    let scale = pow10_f64_at(f_bytes.wrapping_shr(3u32).as(usize));
-    let mag = mant'bitvec[0..32].as(i32).as(f64) / scale;
-    out.* = if neg { -mag } else { mag }
+    -- The decimal point occupies one of the eight lanes. Both the
+    -- coefficient and the power of ten are exactly representable in T.
+    let places = f_bytes.wrapping_shr(3u32).as(usize);
+    let coefficient = mant'bitvec[0..32].as(i32);
+    inline if T == f32 {
+        let mag = coefficient.as(f32) / pow10_u64_at(places).as(u32).as(f32);
+        out.* = if neg { -mag } else { mag }
+    } else {
+        let mag = coefficient.as(f64) / pow10_f64_at(places);
+        out.* = if neg { -mag } else { mag }
+    }
     end_p
 }
 
+^inline_always
+pub unsafe fn parse_f64_fast_inline(pos: *u8, end: *u8, out: *f64) -> &pos ?*u8 {
+    probe_float(f64, pos, end, out)
+}
+
+-- A failed probe leaves out untouched. The caller must provide a
+-- readable [pos, end) range and a writable output slot.
+^inline_always
+pub unsafe fn parse_f32_fast_inline(pos: *u8, end: *u8, out: *f32) -> &pos ?*u8
+where outcomes read(pos, end) and modify(out) and system()
+{
+    var value = 0.0f32;
+    let next? = probe_float(f32, pos, end, value.ref) else { return null; }
+    out.* = value;
+    next
+}
+
+^inline_always
 pub unsafe fn parse_f32_ptr(pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<f32, *u8>
 where
     outcomes read(pos, end) and system(),
 {
-    let (_, p) = parse_f64_slow(pos, end)!;
-    let raw_slice = Slice<u8>.from_raw_parts(pos.addr(), p.byte_diff(pos));
-    var s_copy = raw_slice;
-    let raw_str = builtin.text.from_utf8_unchecked(s_copy.ref);
-    let parsed = builtin.text.parse_f32(raw_str) match {
-        f! => f,
-        error _ => return error NumParseErr.SyntaxError,
-    }
-    return error NumParseErr.NumericOverflow while not builtin.math.isfinite(parsed.as(f64));
-    (parsed, p)
+    var value = 0.0f32;
+    if parse_f32_fast_inline(pos, end, value.ref) is next? do { return (value, next); }
+    parse_float_general(f32, pos, end)
 }

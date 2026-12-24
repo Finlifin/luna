@@ -1,0 +1,197 @@
+use attrs.compilation.inline_always;
+use builtin.fmt.ByteWriter;
+use codec.{JsonDecode, JsonEncode}
+use reader.{JsonRawReader, read_string_bounded}
+use serialization.{DeserializeErr, SerializeErr}
+use simd;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, RawBlock, deliver_alloc, is_default_allocator}
+use std.prelude.*;
+use std.simd.{native_lanes, u8x32}
+use writer.JsonRawSink;
+
+{-
+    An immutable, independently owned UTF-8 value for typed records.
+    The final byte stores the inline length and whether the JSON scanner
+    has already proved the bytes safe to emit verbatim between quotes.
+    A longer string owns one exact-sized allocation. The first two words
+    store its address and size. Moving a value leaves no self-pointers.
+-}
+pub struct JsonString
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    words: Array<usize, 3>,
+}
+
+const CAPACITY: usize = Type.size_of(Array<usize, 3>) - 1usize;
+const CLEAN: u8 = 128u8;
+const HEAP: u8 = 255u8;
+
+impl JsonString<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub pure fn inline_capacity() -> usize = CAPACITY;
+
+    ^inline_always
+    fn tag(*self) -> u8 {
+        unsafe { self.words.read_padding(CAPACITY, u8, .aligned = false) }
+    }
+
+    pub fn is_inline(*self) -> bool = self.tag() != HEAP;
+
+    pure fn inline_len(tag: u8) -> usize = (tag'bitvec and 127u8'bitvec).as(usize);
+
+    pub fn is_empty(*self) -> bool = Self.inline_len(self.tag()) == 0usize;
+
+    pub fn len(*self) -> usize {
+        let tag = self.tag();
+        if tag == HEAP { self.words[1].* } else { Self.inline_len(tag) }
+    }
+
+    pub fn as_str(*self) -> &self str {
+        let tag = self.tag();
+        if tag == HEAP {
+            let addr = self.words[0].*;
+            return unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, addr), addr, self.words[1].*) }
+        }
+        let ptr = unsafe { self.words.cast_ptr(u8) }
+        unsafe { builtin.mem.borrow_str<u8>(ptr, ptr.addr(), Self.inline_len(tag)) }
+    }
+
+    -- A spill owns its allocation immediately. Callers must initialize
+    -- the entire payload before exposing the value to string operations.
+    unsafe fn spill(len: usize) -> !AllocErr Self {
+        let layout? = Layout.array(u8, len.as(u64)) else { return error AllocErr.InvalidLayout; }
+        let block = alloc.allocate(layout)!;
+        var value = JsonString<.A = A, .allocator = alloc> { words: [block.address(), len, 0usize] }
+        value.words.ref.write_padding(CAPACITY, HEAP, .aligned = false);
+        value
+    }
+
+    -- src points to len bytes of valid UTF-8. Only a successful scan
+    -- of an unescaped JSON string permits the CLEAN flag.
+    ^inline_always
+    unsafe fn copy_text(src: *u8, len: usize, flags: u8) -> !AllocErr Self {
+        if len > CAPACITY {
+            let value = Self.spill(len)!;
+            builtin.mem.copy_bytes_nonoverlapping(value.words[0].*, src.addr(), len);
+            return value;
+        }
+        var value = JsonString<.A = A, .allocator = alloc> { words: [0usize, 0usize, 0usize] }
+        simd.bytes.copy_bytes_short_64(value.words.ref.addr(), src.addr(), len);
+        value.words.ref.write_padding(CAPACITY, len.as(u8) + flags, .aligned = false);
+        value
+    }
+
+    pub fn try_from_str(text: str) -> !AllocErr Self {
+        unsafe { Self.copy_text(text.ptr(), text.len(), 0u8) }
+    }
+
+    pub fn from_str(text: str) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_from_str(text))
+    }
+}
+
+impl Drop for JsonString<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        return while self.is_inline();
+        let layout = Layout.array(u8, self.words[1].*.as(u64)).unwrap();
+        unsafe { alloc.deallocate(RawBlock.from_raw_parts(self.words[0].*, layout)); }
+    }
+}
+
+impl JsonDecode for JsonString<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        let start = reader.position();
+        var value = JsonString<.A = A, .allocator = alloc> { words: [0usize, 0usize, 0usize] }
+        let len = unsafe { read_string_bounded(reader, value.words.ref.cast_ptr(u8), CAPACITY) }!;
+        if len <= CAPACITY {
+            unsafe { value.words.ref.write_padding(CAPACITY, len.as(u8), .aligned = false); }
+            return value;
+        }
+        let owned = unsafe { Self.spill(len) }! {
+            _ => {
+                inline if is_default_allocator(alloc) { builtin.control.runtime_abort() }
+                return error DeserializeErr.AllocFailed;
+            },
+        }
+        reader.set_position(start);
+        let dst = unsafe { builtin.mem.raw_ptr(u8, owned.words[0].*) }
+        let actual = unsafe { read_string_bounded(reader, dst, len) }!;
+        return error DeserializeErr.SyntaxError while actual != len;
+        owned
+    }
+
+    ^inline_always
+    fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8 {
+        var len = 0usize;
+        let next? = unsafe { JsonRawReader.try_scan_clean_string_inline(p, e, len.ref) } else { return null; }
+        let start = unsafe { p.padding_add(1usize) }
+        inline if Type.size_of(usize) == 8usize and native_lanes(u8) >= 32usize {
+            if len <= CAPACITY and unsafe { e.byte_diff(start) } >= 32usize {
+                -- Mask out bytes past the string before moving the value
+                -- into a record. The last byte belongs to the length.
+                var lanes = u8x32.splat(0u8);
+                inline for i in 0..32 {
+                    lanes = lanes.with(i.as(usize), i.as(u8)).unwrap();
+                }
+                let raw = unsafe { u8x32.load_unaligned_addr(start.addr()) }
+                let bytes = lanes.lt(u8x32.splat(len.as(u8))).select(raw, u8x32.splat(0u8));
+                let words = bytes.with(CAPACITY, len.as(u8) + CLEAN).unwrap().bitcast(u64, 4usize);
+                let value = JsonString<.A = A, .allocator = alloc> {
+                    words: [
+                        words.get(0usize).unwrap().as(usize),
+                        words.get(1usize).unwrap().as(usize),
+                        words.get(2usize).unwrap().as(usize),
+                    ],
+                }
+                unsafe { out.write_ptr(value); }
+                return next;
+            }
+        }
+        let text = unsafe { Self.copy_text(start, len, CLEAN) }! {
+            _ => {
+                inline if is_default_allocator(alloc) { builtin.control.runtime_abort() }
+                return null;
+            },
+        }
+        unsafe { out.write_ptr(text); }
+        next
+    }
+}
+
+impl JsonEncode for JsonString<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    ^inline_always
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+        inline if W == JsonRawSink {
+            let tag = self.tag();
+            if tag >= CLEAN and tag != HEAP {
+                let len = Self.inline_len(tag);
+                let src = unsafe { self.words.cast_ptr(u8) }
+                return while unsafe { out.try_write_clean_inline(src, len, CAPACITY + 1usize) };
+            }
+        }
+        let text = self.as_str();
+        text.encode_json(out)
+    }
+}

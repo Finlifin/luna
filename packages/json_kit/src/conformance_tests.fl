@@ -6,12 +6,13 @@
 use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_string}
 use deriving.{deserialize_json, from_json, without_allocation}
 use dom.{JsonBorrowedDoc, JsonDoc, JsonNode, JsonNodeId, parse_json, parse_json_borrowed}
-use errors.JsonErr;
+use errors.{JsonDiagnostic, JsonErr}
 use scanner.{JsonScanner, JsonTokenKind}
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
+use string.JsonString;
 
 fn expect(cond: bool) {
     assumes cond;
@@ -1901,4 +1902,699 @@ test three_way_semantic_equivalence_dom_borrowed_typed {
         _ => fail(),
     }
     assert_dom_borrowed_eq(d_esc2.ref, d_esc2.root_id(), b_esc2.ref, b_esc2.root_id());
+}
+
+struct Branch {
+    leaf: ?SmallStruct,
+}
+
+struct Tree {
+    child: Branch,
+}
+
+derive Deserialize<.json>.use(from_json) for Branch;
+derive Deserialize<.json>.use(from_json) for Tree;
+
+test derived_fields_preserve_depth_in_compact_and_fallback_paths {
+    let compact = "{\"child\":{\"leaf\":{\"a\":42}}}";
+    let spaced = "{ \"child\" : { \"leaf\" : { \"a\" : 42 } } }";
+    std.panic.assert(from_json_str(Tree, compact, .max_depth = 2usize) matches error .DepthLimitExceeded);
+    std.panic.assert(from_json_str(Tree, spaced, .max_depth = 2usize) matches error .DepthLimitExceeded);
+    let tree = from_json_str(Tree, compact, .max_depth = 3usize).unwrap();
+    std.panic.assert(tree.child.leaf.unwrap().a == 42i64);
+    let batch = "[{\"child\":{\"leaf\":{\"a\":42}}}]";
+    std.panic.assert(from_json_str(Vec<Tree>, batch, .max_depth = 3usize) matches error .DepthLimitExceeded);
+}
+
+test member_window_quotes_separators_and_fallback {
+    let input = "{\"a:long-key-with-colon\" \t:\r\n42,\"123456789012345678901234567890123456789012345678901234567890123\":true,\"escaped\\\"key\":null,\"tail\":\"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\"}";
+    let doc = parse_json(input).unwrap();
+    let borrowed = parse_json_borrowed(input).unwrap();
+    let id = doc.get_field(doc.root_id(), "a:long-key-with-colon").unwrap();
+    std.panic.assert(doc.as_i64(id) matches 42i64?);
+    std.panic.assert(doc.get_field(doc.root_id(), "escaped\"key").is_some());
+    assert_dom_borrowed_eq(doc.ref, doc.root_id(), borrowed.ref, borrowed.root_id());
+    let bad = "{\"a:long-key-with-colon\" x:42,\"tail\":\"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\"}";
+    std.panic.assert(parse_json(bad) matches error .UnexpectedToken);
+    std.panic.assert(parse_json_borrowed(bad) matches error .UnexpectedToken);
+}
+
+test typed_diagnostics_preserve_cursor_and_error_tags {
+    var issue: ?JsonDiagnostic = null;
+    let wrong = "{\"child\":{\"leaf\":{\"a\":\"no\"}}}";
+    std.panic.assert(from_json_str(Tree, wrong, .diagnostic = issue.ref) matches error .TypeMismatch);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == 22u64);
+}
+
+test typed_diagnostic_number {
+    var issue: ?JsonDiagnostic = null;
+    let bad = "{\"a\":1e+}";
+    std.panic.assert(from_json_str(SmallStruct, bad, .diagnostic = issue.ref) matches error .SyntaxError);
+    std.panic.assert(issue.unwrap().syntax matches .InvalidNumber?);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == 8u64);
+    issue = null;
+    let ok = from_json_str(SmallStruct, "{\"a\":2}", .diagnostic = issue.ref).unwrap();
+    std.panic.assert(ok.a == 2i64 and issue.is_none());
+}
+
+test typed_diagnostic_utf8 {
+    var issue: ?JsonDiagnostic = null;
+    var bytes = str_to_bytes("[");
+    bytes.push(255u8);
+    std.panic.assert(from_json_slice(i64, bytes.as_slice(), .diagnostic = issue.ref) matches error .InvalidUtf8);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == 1u64);
+}
+
+test partial_batch_reports_the_failing_record {
+    var issue: ?JsonDiagnostic = null;
+    let batch = "[{\"a\":1},{\"a\":2},{\"a\":3},{\"a\":4},{\"a\":5},{\"a\":6},{\"a\":false}]";
+    let result = from_json_str(Vec<SmallStruct>, batch, .diagnostic = issue.ref);
+    std.panic.assert(result matches error .TypeMismatch);
+    let location = issue.unwrap().location.unwrap();
+    std.panic.assert(location.offset == 54u64 and location.found matches 102u8?);
+}
+
+struct IndexedFields {
+    a: i64,
+    ab: i64,
+    abcdefghijklm: i64,
+    abcdefghijklmn: i64,
+}
+
+derive Deserialize<.json>.use(from_json) for IndexedFields;
+
+test compact_field_dispatch_checks_the_entire_separator {
+    -- The two long keys require exactly 16 and 17 bytes with framing.
+    let reversed = "{\"abcdefghijklmn\":4,\"abcdefghijklm\":3,\"ab\":2,\"a\":1}";
+    let fields = from_json_str(IndexedFields, reversed).unwrap();
+    std.panic.assert(fields.a == 1i64 and fields.ab == 2i64);
+    std.panic.assert(fields.abcdefghijklm == 3i64 and fields.abcdefghijklmn == 4i64);
+    let mixed = "{\"ab\" : 2, \"other\":[1,2],\"\\u0061\":1,\"abcdefghijklmn\":4,\"abcdefghijklm\":3}";
+    let escaped = from_json_str(IndexedFields, mixed).unwrap();
+    std.panic.assert(escaped.ab == 2i64 and escaped.a == 1i64);
+    let dup = "{\"ab\":2,\"\\u0061b\":3,\"a\":1,\"abcdefghijklm\":4}";
+    std.panic.assert(from_json_str(IndexedFields, dup) matches error .DuplicateField);
+    let bad = "{\"ab\" 2,\"a\":1,\"abcdefghijklmn\":4,\"abcdefghijklm\":3}";
+    std.panic.assert(from_json_str(IndexedFields, bad) matches error .SyntaxError);
+}
+
+test derived_document_checks_framing_once {
+    var input = str_to_bytes("  {\"a\":-42}\r\n");
+    let value = SmallStruct.as(Deserialize<.json>).deserialize(input.as_slice()).unwrap();
+    std.panic.assert(value.a == -42i64);
+    input.push(49u8);
+    std.panic.assert(SmallStruct.as(Deserialize<.json>).deserialize(input.as_slice()) matches error .TrailingData);
+    input.push(255u8);
+    std.panic.assert(SmallStruct.as(Deserialize<.json>).deserialize(input.as_slice()) matches error .InvalidUtf8);
+}
+
+struct FloatPoint {
+    x: f32,
+    y: f32,
+}
+
+derive Deserialize<.json>.use(from_json) for FloatPoint;
+
+test typed_binary32_scalars_and_fields {
+    std.panic.assert(from_json_str(f32, "-0").unwrap().to_bits() == 0x80000000u32);
+    std.panic.assert(from_json_str(f32, "3.4028236e38") matches error .NumericOverflow);
+    std.panic.assert(from_json_str(f32, "1e-") matches error .SyntaxError);
+    std.panic.assert(from_json_str(f32, "null") matches error .TypeMismatch);
+
+    let bytes = str_to_bytes("{\"x\":1.0000000596046448,\"y\":-0.0}");
+    let point = FloatPoint.as(Deserialize<.json>).deserialize(bytes.as_slice()).unwrap();
+    std.panic.assert(point.x.to_bits() == 0x3F800001u32);
+    std.panic.assert(point.y.to_bits() == 0x80000000u32);
+    let reversed = from_json_str(FloatPoint, "{ \"y\": 1e-45, \"x\": 16777217 }").unwrap();
+    std.panic.assert(reversed.x.to_bits() == 0x4B800000u32 and reversed.y.to_bits() == 1u32);
+    let rows = from_json_str(Vec<FloatPoint>, "[{\"x\":0.1,\"y\":1e-45},{\"x\":-0,\"y\":3.4028235e38}]").unwrap();
+    std.panic.assert(rows.len() == 2usize);
+    std.panic.assert(rows.get_ref(1usize).unwrap().y.to_bits() == 0x7F7FFFFFu32);
+}
+
+test typed_float_array_boundaries {
+    let input = "[[],[1],[-0.0,1e-45],[ 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 ],[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16.5]]";
+    let arrays = from_json_str(Vec<Vec<f32>>, input).unwrap();
+    std.panic.assert(arrays.len() == 5usize);
+    std.panic.assert(arrays.get_ref(0usize).unwrap().len() == 0usize);
+    std.panic.assert(arrays.get_ref(1usize).unwrap().get(0usize).unwrap() == 1.0f32);
+    let pair = arrays.get_ref(2usize).unwrap();
+    std.panic.assert(pair.get(0usize).unwrap().to_bits() == 0x80000000u32);
+    std.panic.assert(pair.get(1usize).unwrap().to_bits() == 1u32);
+    std.panic.assert(arrays.get_ref(3usize).unwrap().len() == 16usize);
+    std.panic.assert(arrays.get_ref(4usize).unwrap().get(16usize).unwrap() == 16.5f32);
+    let doubles = from_json_str(Vec<Vec<f64>>, input).unwrap();
+    std.panic.assert(doubles.get_ref(4usize).unwrap().get(16usize).unwrap() == 16.5f64);
+
+    let grow = "[1.000000059604644775390625,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]";
+    let values = from_json_str(Vec<f32>, grow).unwrap();
+    std.panic.assert(values.len() == 21usize and values.get(20usize).unwrap() == 20.0f32);
+    std.panic.assert(values.get(0usize).unwrap().to_bits() == 0x3F800000u32);
+}
+
+test typed_float_failure_positions {
+    var issue: ?JsonDiagnostic = null;
+    let bad = "[0.5, 3.4028236e38]";
+    std.panic.assert(from_json_str(Vec<f32>, bad, .diagnostic = issue.ref) matches error .NumericOverflow);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == 6u64);
+    std.panic.assert(from_json_str(Vec<f32>, "[1.0, ]") matches error .SyntaxError);
+    std.panic.assert(from_json_str(Vec<f64>, "[1.0,]") matches error .SyntaxError);
+    let trailing = "[[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,]]";
+    std.panic.assert(from_json_str(Vec<Vec<f32>>, trailing) matches error .SyntaxError);
+    std.panic.assert(from_json_str(Vec<f32>, "[1.0 2.0]") matches error .SyntaxError);
+    std.panic.assert(from_json_str(Vec<f32>, "[1.0,") matches error .UnexpectedEof);
+    std.panic.assert(from_json_str(Vec<f64>, "[1,2e+]") matches error .SyntaxError);
+    std.panic.assert(from_json_str(FloatPoint, "{\"x\":1.0x,\"y\":2}") matches error .SyntaxError);
+}
+
+test typed_float_allocator_failure {
+    var bytes = Array<u8, 8>.from_repeat(0u8);
+    let layout = Layout.array(u8, 8u64).unwrap();
+    var fixed = unsafe {
+        FixedBufferAllocator.from_raw_block(RawBlock.from_ptr(bytes.as_mut_ptr(), layout))
+    }
+    let parsed = from_json_str(Vec<f32, .A = FixedBufferAllocator, .allocator = fixed.ref>, "[0.5,1.5,2.5]");
+    std.panic.assert(parsed matches error .AllocFailed);
+}
+
+struct Channels {
+    ^serialization.attrs.rename("r")
+    red: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+derive Deserialize<.json>.use(from_json) for Channels;
+
+test reordered_uniform_fields_preserve_slots_and_cursor {
+    let input = "[{\"r\":1,\"g\":2,\"b\":3,\"a\":4},{\"r\":5,\"a\":8,\"g\":6,\"b\":7},{\"b\":11,\"g\":10,\"a\":12,\"r\":9}]";
+    let rows = from_json_str(Vec<Channels>, input).unwrap();
+    std.panic.assert(rows.len() == 3usize);
+    for i in 0usize..3usize {
+        let row = rows.get_ref(i).unwrap();
+        let base = (i * 4usize).as(f32);
+        std.panic.assert(row.red.* == base + 1.0f32 and row.g.* == base + 2.0f32);
+        std.panic.assert(row.b.* == base + 3.0f32 and row.a.* == base + 4.0f32);
+    }
+    let mixed = "{\"a\":-0,\"Q\":[1,2],\"g\" : 2,\"\\u0072\":1,\"b\":3}";
+    let result = from_json_str(Channels, mixed).unwrap();
+    std.panic.assert(result.red == 1.0f32 and result.g == 2.0f32);
+    std.panic.assert(result.b == 3.0f32 and result.a.to_bits() == 0x80000000u32);
+
+    let duplicate = "{\"r\":1,\"a\":4,\"g\":2,\"\\u0072\":5,\"b\":3}";
+    std.panic.assert(from_json_str(Channels, duplicate) matches error .DuplicateField);
+    std.panic.assert(from_json_str(Channels, "{\"a\":4,\"g\":2,\"r\":1}") matches error .MissingField);
+    std.panic.assert(from_json_str(Channels, "{\"b\" 3,\"a\":4,\"g\":2,\"r\":1}") matches error .SyntaxError);
+    var issue: ?JsonDiagnostic = null;
+    let invalid = "{\"a\":4,\"g\":false,\"r\":1,\"b\":3}";
+    std.panic.assert(from_json_str(Channels, invalid, .diagnostic = issue.ref) matches error .TypeMismatch);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == 11u64);
+}
+
+struct Labels {
+    first: String,
+    other: String,
+    third: String,
+}
+
+derive Deserialize<.json>.use(from_json) for Labels;
+
+test reordered_owned_fields_check_full_width_and_cleanup {
+    let wire = "{\"third\":\"cc\",\"first\":\"aa\",\"other\":\"bb\"}";
+    let labels = from_json_str(Labels, wire).unwrap();
+    std.panic.assert(labels.first.as_str() == "aa" and labels.other.as_str() == "bb");
+    std.panic.assert(labels.third.as_str() == "cc");
+    let dup = "{\"third\":\"cc\",\"first\":\"aa\",\"third\":\"duplicate\",\"other\":\"bb\"}";
+    std.panic.assert(from_json_str(Labels, dup) matches error .DuplicateField);
+}
+
+struct Octet {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+    g: u32,
+    h: u32,
+}
+
+derive Deserialize<.json>.use(from_json) for Octet;
+
+test unordered_fields_use_every_lane {
+    let wire = "{\"h\":8,\"e\":5,\"c\":3,\"d\":4,\"g\":7,\"f\":6,\"a\":1,\"b\":2}";
+    let v = from_json_str(Octet, wire).unwrap();
+    std.panic.assert(v.a == 1u32 and v.b == 2u32 and v.c == 3u32 and v.d == 4u32);
+    std.panic.assert(v.e == 5u32 and v.f == 6u32 and v.g == 7u32 and v.h == 8u32);
+}
+
+struct ScoreCard {
+    id: u32,
+    score: f32,
+    scores: Vec<i64>,
+    ^serialization.attrs.rename("score_label")
+    label: String,
+}
+
+derive Deserialize<.json>.use(from_json) for ScoreCard;
+
+test reordered_mixed_fields_resume_after_partial_prefix {
+    let input = "[{\"id\":1,\"score\":1.5,\"scores\":[2],\"score_label\":\"A\"},{\"id\":2,\"score_label\":\"B\",\"scores\":[3],\"score\":2.5}]";
+    let rows = from_json_str(Vec<ScoreCard>, input).unwrap();
+    std.panic.assert(rows.len() == 2usize);
+    let row = rows.get_ref(1usize).unwrap();
+    std.panic.assert(row.id.* == 2u32 and row.score.* == 2.5f32);
+    std.panic.assert(row.scores.get(0usize).unwrap() == 3i64 and row.label.as_str() == "B");
+
+    let wire = "{\"score_label\":\"C\",\"score_later\":[{}],\"scores\":[4],\"sc\\u006fre\" : -0,\"id\":3}";
+    let card = from_json_str(ScoreCard, wire).unwrap();
+    std.panic.assert(card.label.as_str() == "C" and card.scores.get(0usize).unwrap() == 4i64);
+    std.panic.assert(card.score.to_bits() == 0x80000000u32 and card.id == 3u32);
+    std.panic.assert(from_json_str(ScoreCard, wire, .max_depth = 2usize) matches error .DepthLimitExceeded);
+}
+
+test reordered_mixed_fields_close_after_compact_or_unknown_value {
+    let input = "[{\"scores\":[],\"score\":0,\"id\":1,\"score_label\":\"compact\"},{\"score\":1,\"scores\":[],\"id\":2,\"score_label\":\"slow\",\"other\":[] }]";
+    let rows = from_json_str(Vec<ScoreCard>, input).unwrap();
+    std.panic.assert(rows.len() == 2usize);
+    std.panic.assert(rows.get_ref(0usize).unwrap().label.as_str() == "compact");
+    std.panic.assert(rows.get_ref(1usize).unwrap().label.as_str() == "slow");
+    let partial = "{\"scores\":[1],\"score_label\":\"missing fields\"}";
+    std.panic.assert(from_json_str(ScoreCard, partial) matches error .MissingField);
+}
+
+test reordered_mixed_fields_reject_invalid_keys_and_delimiters {
+    let duplicate = "{\"score_label\":\"C\",\"scores\":[4],\"score_\\u006cabel\":\"D\"}";
+    std.panic.assert(from_json_str(ScoreCard, duplicate) matches error .DuplicateField);
+    let repeated = "{\"id\":1,\"scores\":[4],\"id\":3,\"score_label\":\"D\"}";
+    std.panic.assert(from_json_str(ScoreCard, repeated) matches error .DuplicateField);
+    std.panic.assert(from_json_str(ScoreCard, "}") matches error .TypeMismatch);
+    std.panic.assert(from_json_str(ScoreCard, "{\"scores\":[],}") matches error .SyntaxError);
+    std.panic.assert(from_json_str(ScoreCard, "{\"scores\":[]\"score\":0,\"id\":1}") matches error .SyntaxError);
+    std.panic.assert(from_json_str(ScoreCard, "{\"scores\" [],\"score\":0,\"id\":1}") matches error .SyntaxError);
+}
+
+struct RankedEntry {
+    id: u32,
+    score: f32,
+    scores: Vec<i64>,
+    name: String,
+    active: bool,
+    rank: i32,
+    kind: u8,
+    flags: u64,
+    ^serialization.attrs.rename("owner")
+    owner_name: String,
+}
+
+derive Deserialize<.json>.use(from_json) for RankedEntry;
+
+test mixed_hash_checks_candidates_and_short_key_suffixes {
+    -- The byte after a short key may be whitespace or part of its value.
+    -- Unknown keys can select the same bucket as a known field.
+    let compact = "{\"scores\":[5],\"id\":7,\"scorex\":0,\"score\":-0,\"owner\":\"A\",\"flags\":9,\"rank\":-2,\"active\":true,\"kind\":1,\"name\":\"abc\"}";
+    let a = from_json_str(RankedEntry, compact).unwrap();
+    std.panic.assert(a.id == 7u32 and a.scores.get(0usize).unwrap() == 5i64);
+    std.panic.assert(a.score.to_bits() == 0x80000000u32 and a.rank == -2i32);
+    std.panic.assert(a.owner_name.as_str() == "A" and a.name.as_str() == "abc");
+    std.panic.assert(a.flags == 9u64 and a.active and a.kind == 1u8);
+
+    let spaced = "{\"id\":735,\"name\" : \"xyz\", \"scorex\" : {}, \"scores\" : [], \"active\": false, \"rank\": 4, \"kind\": 2, \"flags\": 1, \"\\u006fwner\": \"B\", \"score\": 1.25}";
+    let b = from_json_str(RankedEntry, spaced).unwrap();
+    std.panic.assert(b.id == 735u32 and b.scores.len() == 0usize and b.score == 1.25f32);
+    std.panic.assert(b.name.as_str() == "xyz" and b.owner_name.as_str() == "B" and not b.active);
+    std.panic.assert(b.rank == 4i32 and b.kind == 2u8 and b.flags == 1u64);
+}
+
+test mixed_hash_preserves_prefix_cleanup_and_errors {
+    let duplicate = "{\"id\":1,\"name\":\"abc\",\"scores\":[1],\"\\u0069d\":2}";
+    std.panic.assert(from_json_str(RankedEntry, duplicate) matches error .DuplicateField);
+    let bad = "{\"scores\":[2],\"id\":false,\"owner\":\"X\"}";
+    var issue: ?JsonDiagnostic = null;
+    std.panic.assert(from_json_str(RankedEntry, bad, .diagnostic = issue.ref) matches error .TypeMismatch);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == 19u64);
+    let malformed = "{\"scores\" [],\"id\":1,\"name\":\"x\"}";
+    std.panic.assert(from_json_str(RankedEntry, malformed) matches error .SyntaxError);
+}
+
+test dom_object_array_allows_whitespace_after_colons {
+    -- Keep enough input after the second object to exercise the direct
+    -- array loop. A handoff must preserve earlier objects and members.
+    let input = "[{\"id\":1},{\"id\":2,\"name\": \t\r\n\"value\",\"pad\":\"012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]";
+    let expected = "[{\"id\":1},{\"id\":2,\"name\":\"value\",\"pad\":\"012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]";
+    let owned = parse_json(input).unwrap();
+    let borrowed = parse_json_borrowed(input).unwrap();
+    std.panic.assert(owned.to_json_string().unwrap().as_str() == expected);
+    std.panic.assert(borrowed.to_compact_json_string().unwrap().as_str() == expected);
+
+    let missing = "[{\"id\": ,\"pad\":\"012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]";
+    std.panic.assert(is_dom_err(parse_json(missing)));
+    std.panic.assert(is_borrowed_err(parse_json_borrowed(missing)));
+}
+
+struct Measurements {
+    user_id: u64,
+    score: f32,
+    rank: i64,
+    joined: u32,
+    country_id: u64,
+    version: f64,
+    status: i32,
+    age: u32,
+    group_id: u64,
+    timestamp: i64,
+    total: i32,
+    ^serialization.attrs.rename("weight")
+    mass: f32,
+}
+
+derive Deserialize<.json>.use(from_json) for Measurements;
+
+test grouped_numeric_fields_keep_width_sign_and_precision {
+    -- Decode a prefix in declaration order, then cross the first eight
+    -- slots in both directions. Adjacent narrow fields must stay intact.
+    let input = "{\"user_id\":11,\"weight\":16777219,\"age\":31,\"group_id\":82,\"total\":-99999999,\"score\":-16777217,\"rank\":-22,\"timestamp\":-87654321,\"status\":-6,\"version\":99999999,\"country_id\":55,\"joined\":44}";
+    let row = from_json_str(Measurements, input).unwrap();
+    std.panic.assert(row.user_id == 11u64 and row.country_id == 55u64 and row.group_id == 82u64);
+    std.panic.assert(row.score == -16777216.0f32 and row.mass == 16777220.0f32);
+    std.panic.assert(row.rank == -22i64 and row.timestamp == -87654321i64);
+    std.panic.assert(row.status == -6i32 and row.total == -99999999i32);
+    std.panic.assert(row.age == 31u32 and row.joined == 44u32 and row.version == 99999999.0f64);
+
+    let other = "{\"version\":-0,\"score\":-0,\"user_id\":18446744073709551615,\"rank\":-9223372036854775808,\"joined\":4294967295,\"country_id\":0,\"status\":2147483647,\"age\":32,\"group_id\":1,\"timestamp\":2,\"total\":-2147483648,\"\\u0077eight\" : 1.25e-1}";
+    let b = from_json_str(Measurements, other).unwrap();
+    std.panic.assert(b.version.to_bits() == 0x8000000000000000u64 and b.score.to_bits() == 0x80000000u32);
+    std.panic.assert(b.user_id == 0xFFFFFFFFFFFFFFFFu64 and b.joined == 0xFFFFFFFFu32);
+    std.panic.assert(b.rank == -9223372036854775808i64 and b.total == -2147483648i32);
+    std.panic.assert(b.status == 2147483647i32 and b.age == 32u32 and b.mass == 0.125f32);
+}
+
+test grouped_fields_handle_ordered_floats_and_spaced_prefixes {
+    let input = "[{\"user_id\":1,\"score\":1,\"rank\":2,\"joined\":3,\"country_id\":4,\"version\":-276,\"status\":5,\"age\":6,\"group_id\":7,\"timestamp\":8,\"total\":9,\"weight\":10},{\"user_id\":2,\"score\":1,\"rank\":2,\"joined\":3,\"country_id\":4,\"version\":-0,\"age_extra\" : 42, \"age\" : 11, \"status\" : 12, \"group_id\" : 13, \"timestamp\" : 14, \"total\" : 15, \"weight\" : 16}]";
+    let rows = from_json_str(Vec<Measurements>, input).unwrap();
+    std.panic.assert(rows.len() == 2usize);
+    std.panic.assert(rows.get_ref(0usize).unwrap().version.* == -276.0f64);
+    let row = rows.get_ref(1usize).unwrap();
+    std.panic.assert(row.version.*.to_bits() == 0x8000000000000000u64);
+    std.panic.assert(row.age.* == 11u32 and row.status.* == 12i32 and row.mass.* == 16.0f32);
+}
+
+test grouped_fields_reject_duplicates_and_invalid_magnitudes {
+    let duplicate = "{\"user_id\":1,\"weight\":2,\"\\u0077eight\":3}";
+    std.panic.assert(from_json_str(Measurements, duplicate) matches error .DuplicateField);
+    let prefix = "{\"user_id\":1,\"version\":9,\"user_id\":2,\"country_id\":5}";
+    std.panic.assert(from_json_str(Measurements, prefix) matches error .DuplicateField);
+    let invalid = "{\"status\":01,\"age\":2,\"weight\":0}";
+    std.panic.assert(from_json_str(Measurements, invalid) matches error .SyntaxError);
+    let negative = "{\"age\":-17,\"timestamp\":8,\"weight\":1}";
+    std.panic.assert(from_json_str(Measurements, negative) matches error .NumericOverflow);
+}
+
+struct SharedPrefixEntry {
+    product_code: u32,
+    product_name: String,
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+    e: u8,
+    f: u8,
+    g: u8,
+}
+
+derive Deserialize<.json>.use(from_json) for SharedPrefixEntry;
+
+test mixed_hash_falls_back_for_indistinguishable_prefixes {
+    let wire = "{\"product_name\":\"P\",\"product_cost\":3,\"product_code\" : 42,\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7}";
+    let item = from_json_str(SharedPrefixEntry, wire).unwrap();
+    std.panic.assert(item.product_name.as_str() == "P" and item.product_code == 42u32);
+    std.panic.assert(item.a == 1u8 and item.g == 7u8);
+}
+
+struct WeatherStation {
+    station: String,
+    ^serialization.attrs.rename("average temperature (C)")
+    average: ?f64,
+    ^serialization.attrs.rename("average temperature (F)")
+    fahrenheit: ?f64,
+    city: ?String,
+    outages: ?u32,
+    active: bool,
+    latitude: f64,
+    longitude: f64,
+    year: u32,
+}
+
+derive Deserialize<.json>.use(from_json) for WeatherStation;
+
+test spaced_members_can_follow_unknown_keys_and_resume_in_any_order {
+    let wire = "{ \"extra\":[{}],\r\n  \"station\" \t: \"A\", \"average temperature (C)\": 12,\n \"average temperature (F)\" : null, \"city\": \"Wien\", \"outages\": null, \"active\": true, \"latitude\": 48, \"longitude\": 16, \"year\": 2025 }";
+    let row = from_json_str(WeatherStation, wire).unwrap();
+    std.panic.assert(row.station.as_str() == "A" and row.average.unwrap() == 12.0f64);
+    std.panic.assert(row.fahrenheit.is_none() and row.outages.is_none() and row.active);
+    std.panic.assert(row.city.unwrap().as_str() == "Wien" and row.year == 2025u32);
+    std.panic.assert(row.latitude == 48.0f64 and row.longitude == 16.0f64);
+
+    let partial = "{\"station\": \"B\", \"average temperature (C)\": -0, \"average temperature (K)\": 500, \"year\":2024, \"longitude\": 0, \"active\":false, \"average temperature (\\u0046)\":32.5, \"latitude\":-8}";
+    let other = from_json_str(WeatherStation, partial).unwrap();
+    std.panic.assert(other.average.unwrap().to_bits() == 0x8000000000000000u64);
+    std.panic.assert(other.fahrenheit.unwrap() == 32.5f64 and other.city.is_none());
+    std.panic.assert(other.longitude == 0.0f64 and other.latitude == -8.0f64 and not other.active);
+}
+
+test spaced_members_validate_separators_duplicates_and_truncated_values {
+    let dup = "{ \"station\": \"A\", \"average temperature (C)\": null, \"average temperature (\\u0043)\": 5 }";
+    std.panic.assert(from_json_str(WeatherStation, dup) matches error .DuplicateField);
+    let nested = "{ \"station\": \"A\", \"average temperature (C)\": null, \"unknown\": [[1]] }";
+    std.panic.assert(from_json_str(WeatherStation, nested, .max_depth = 2usize) matches error .DepthLimitExceeded);
+    std.panic.assert(from_json_str(WeatherStation, "{ \"station\": \"A\" }") matches error .MissingField);
+    std.panic.assert(from_json_str(WeatherStation, "{ \"station\": \"A\", \"average temperature (C)\" 4 }") matches error .SyntaxError);
+    std.panic.assert(from_json_str(WeatherStation, "{ \"station\": \"A\" \"year\": 1 }") matches error .SyntaxError);
+    std.panic.assert(from_json_str(WeatherStation, "{ \"station\": \"A\", \"average temperature (C)\": ") matches error .UnexpectedEof);
+}
+
+struct SensorReading {
+    label: String,
+    value: ?f64,
+    ^serialization.attrs.rename("measurement_timestamp_milliseconds")
+    timestamp: u64,
+}
+
+derive Deserialize<.json>.use(from_json) for SensorReading;
+
+test ordered_members_rejoin_direct_lookup_at_long_keys {
+    let wire = "{ \"label\": \"probe\", \"value\": -125, \"measurement_timestamp_millisecondX\": 3, \"measurement_timestamp_milliseconds\": 1234567890123 }";
+    let sample = from_json_str(SensorReading, wire).unwrap();
+    std.panic.assert(sample.label.as_str() == "probe" and sample.value.unwrap() == -125.0f64);
+    std.panic.assert(sample.timestamp == 1234567890123u64);
+
+    let reversed = "{ \"measurement_timestamp_milliseconds\" : 8, \"label\": \"end\" }";
+    let other = from_json_str(SensorReading, reversed).unwrap();
+    std.panic.assert(other.value.is_none() and other.timestamp == 8u64 and other.label.as_str() == "end");
+}
+
+struct SensorReport {
+    alpha: ?String,
+    bravo: ?String,
+    charlie: ?String,
+    delta: ?String,
+    echo: ?u64,
+    foxtrot: ?u64,
+    golf: ?u64,
+    hotel: ?u64,
+    india: ?u64,
+    ^serialization.attrs.rename("juliet measurement number")
+    number: ?u64,
+}
+
+derive Deserialize<.json>.use(from_json) for SensorReport;
+
+test wide_lookup_checks_full_names_offsets_and_escapes {
+    let wire = "{\"juliet measurement numbeX\":3,\"juliet measurement number\":42,\"golf\":19,\"alpha\":\"A\",\"foxtrot\":1,\"charlie\":\"C\",\"bravo\":null,\"hotel\" : 8,\"india\":7,\"delta\":\"D\",\"echo\":5}";
+    let report = from_json_str(SensorReport, wire).unwrap();
+    std.panic.assert(report.number.unwrap() == 42u64 and report.golf.unwrap() == 19u64);
+    std.panic.assert(report.alpha.unwrap().as_str() == "A" and report.bravo.is_none());
+    std.panic.assert(report.charlie.unwrap().as_str() == "C" and report.delta.unwrap().as_str() == "D");
+    std.panic.assert(report.hotel.unwrap() == 8u64 and report.india.unwrap() == 7u64);
+    std.panic.assert(report.echo.unwrap() == 5u64 and report.foxtrot.unwrap() == 1u64);
+
+    let spaced = "{ \"juliet measurement number\" \t: 9, \"\\u0064elta\":\"end\", \"india\":null }";
+    let row = from_json_str(SensorReport, spaced).unwrap();
+    std.panic.assert(row.number.unwrap() == 9u64 and row.delta.unwrap().as_str() == "end");
+    std.panic.assert(row.india.is_none() and row.alpha.is_none());
+}
+
+test wide_lookup_preserves_prefix_cleanup_and_duplicate_checks {
+    let duplicate = "{\"alpha\":\"one\",\"juliet measurement number\":1,\"\\u0061lpha\":\"two\"}";
+    std.panic.assert(from_json_str(SensorReport, duplicate) matches error .DuplicateField);
+    let repeated = "{\"juliet measurement number\":null,\"juliet measurement number\":0,\"echo\":1}";
+    std.panic.assert(from_json_str(SensorReport, repeated) matches error .DuplicateField);
+    let invalid = "{\"bravo\":\"owned\",\"juliet measurement number\" false,\"delta\":\"other\"}";
+    std.panic.assert(from_json_str(SensorReport, invalid) matches error .SyntaxError);
+    std.panic.assert(from_json_str(SensorReport, "{\"echo\":null,}") matches error .SyntaxError);
+}
+
+fn copy_local_text(text: str) -> JsonString {
+    let source = String.from_str(text);
+    JsonString.from_str(source.as_str())
+}
+
+test owned_json_strings_copy_independently_and_escape_on_output {
+    let short = copy_local_text("a\"b\n");
+    let long = copy_local_text("a longer value that owns its storage");
+    std.panic.assert(short.len() == 4usize and short.is_inline());
+    std.panic.assert(to_json_string(short.ref).unwrap().as_str() == "\"a\\\"b\\n\"");
+    std.panic.assert(long.as_str() == "a longer value that owns its storage");
+}
+
+test owned_json_strings_survive_moves_and_relocation {
+    let wire = "[\"\", \"short\", \"🚲\", \"a\\tb\\u0000\", \"\\uD83D\\uDEB2\", \"12345678901234567890123\", \"123456789012345678901234\", \"a long string with an escaped \\\"quote\\\" in it\", \"tail\"]";
+    let values = from_json_str(Vec<JsonString>, wire).unwrap();
+    let encoded = to_json_string(values.ref).unwrap();
+    var moved = from_json_str(Vec<JsonString>, encoded.as_str()).unwrap();
+    moved.reserve(100usize);
+    std.panic.assert(moved.get_ref(0usize).unwrap().is_empty());
+    std.panic.assert(moved.get_ref(1usize).unwrap().as_str() == "short");
+    std.panic.assert(moved.get_ref(2usize).unwrap().as_str() == "🚲");
+    std.panic.assert(moved.get_ref(3usize).unwrap().as_str() == "a\tb\x{00}");
+    std.panic.assert(moved.get_ref(4usize).unwrap().as_str() == "🚲");
+    std.panic.assert(moved.get_ref(5usize).unwrap().is_inline() == (JsonString.inline_capacity() >= 23usize));
+    std.panic.assert(moved.get_ref(5usize).unwrap().as_str() == "12345678901234567890123");
+    std.panic.assert(moved.get_ref(6usize).unwrap().as_str() == "123456789012345678901234");
+    std.panic.assert(moved.get_ref(7usize).unwrap().as_str() == "a long string with an escaped \"quote\" in it");
+    std.panic.assert(moved.get_ref(8usize).unwrap().as_str() == "tail");
+}
+
+test owned_json_strings_allocate_only_the_decoded_spill {
+    var bytes = Array<u8, 24>.from_repeat(0u8);
+    let layout = Layout.array(u8, 24u64).unwrap();
+    var fixed = unsafe {
+        FixedBufferAllocator.from_raw_block(RawBlock.from_ptr(bytes.as_mut_ptr(), layout))
+    }
+    let short = from_json_str(JsonString<.A = FixedBufferAllocator, .allocator = fixed.ref>, "\"a\\u0062\\n\"").unwrap();
+    std.panic.assert(short.as_str() == "ab\n" and fixed.used() == 0usize);
+    do {
+        let value = from_json_str(JsonString<.A = FixedBufferAllocator, .allocator = fixed.ref>, "\"12345678901234567890123\\u0041\"").unwrap();
+        std.panic.assert(not value.is_inline() and value.len() == 24usize);
+        std.panic.assert(fixed.used() == 24usize and fixed.live_allocations() == 1usize);
+        let moved = value;
+        std.panic.assert(moved.as_str() == "12345678901234567890123A");
+        let oom = from_json_str(JsonString<.A = FixedBufferAllocator, .allocator = fixed.ref>, "\"123456789012345678901234\"");
+        std.panic.assert(oom matches error .AllocFailed);
+    }
+    std.panic.assert(fixed.live_allocations() == 0usize);
+}
+
+test owned_json_strings_reject_invalid_input {
+    std.panic.assert(from_json_str(JsonString, "null") matches error .TypeMismatch);
+    std.panic.assert(from_json_str(JsonString, "\"bad\\q\"") matches error .SyntaxError);
+    std.panic.assert(from_json_str(JsonString, "\"\\uD800\"") matches error .InvalidUtf8);
+    std.panic.assert(from_json_str(JsonString, "\"\\uDC00\"") matches error .InvalidUtf8);
+    std.panic.assert(from_json_str(JsonString, "\"open") matches error .UnexpectedEof);
+    std.panic.assert(from_json_str(JsonString, "\"bad\nline\"") matches error .SyntaxError);
+}
+
+test string_writer_preserves_the_last_active_byte {
+    var prefix = String.from_str("");
+    for _ in 0usize..65usize {
+        let plain = JsonString.from_str(prefix.as_str());
+        let encoded = to_json_string(plain.ref).unwrap();
+        std.panic.assert(encoded.len() == prefix.len() + 2usize);
+        var text = String.from_str(prefix.as_str());
+        text.push_str("\n");
+        let escaped = JsonString.from_str(text.as_str());
+        let wire = to_json_string(escaped.ref).unwrap();
+        std.panic.assert(wire.len() == prefix.len() + 4usize);
+        let decoded = from_json_str(String, wire.as_str()).unwrap();
+        std.panic.assert(decoded.as_str() == text.as_str());
+        prefix.push_str("x");
+    }
+}
+
+struct BatchItem
+where
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- Allocator,
+    quote .storage: lift *A = std.mem.DefaultAllocator.default,
+{
+    label: JsonString<.A = A, .allocator = storage>,
+    number: u32,
+}
+
+derive Deserialize<.json>.use(from_json) for BatchItem<.A = A, .storage = storage>
+where A :- Allocator, quote storage: lift *A;
+
+test batch_error_releases_prefix_and_partial_record {
+    var bytes = Array<u8, 96>.from_repeat(0u8);
+    let layout = Layout.array(u8, 96u64).unwrap();
+    var fixed = unsafe {
+        FixedBufferAllocator.from_raw_block(RawBlock.from_ptr(bytes.as_mut_ptr(), layout))
+    }
+    let wire = "[{\"label\":\"123456789012345678901234\",\"number\":1},{\"number\":2,\"label\":\"123456789012345678901234\"},\n {\"label\":\"123456789012345678901234\",\"number\":3},{\"label\":\"123456789012345678901234\",\"number\":false}]";
+    var issue: ?JsonDiagnostic = null;
+    let result = from_json_str(Vec<BatchItem<.A = FixedBufferAllocator, .storage = fixed.ref>>, wire, .diagnostic = issue.ref);
+    std.panic.assert(result matches error .TypeMismatch);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == wire.byte_length() - 7u64);
+    std.panic.assert(fixed.live_allocations() == 0usize);
+}
+
+struct WrappedCount {
+    number: i64,
+    extra: i64,
+}
+
+impl Deserialize<.json> for WrappedCount {
+    fn deserialize(input: Slice<u8>) -> !std.mem.DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = std.mem.DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+    {
+        let inner = SmallStruct.as(Deserialize<.json>).deserialize<.A = A, .allocator = allocator>(input)!;
+        WrappedCount { number: inner.a, extra: inner.a + 1i64 }
+    }
+}
+
+test delegated_decoder_cannot_use_outer_array_slots {
+    let values = from_json_str(Vec<WrappedCount>, "[{\"a\":5},{\"a\":6},{\"a\":7},{\"a\":8}]").unwrap();
+    std.panic.assert(values.len() == 4usize);
+    for i in 0usize..values.len() {
+        let item = values.get_ref(i).unwrap();
+        std.panic.assert(item.number.* == i.as(i64) + 5i64 and item.extra.* == i.as(i64) + 6i64);
+    }
+}
+
+test nested_record_batches_stop_at_capacity_and_array_boundaries {
+    let input = "[[{\"a\":1},{\"a\":2},{\"a\":3},{\"a\":4}, {\"a\":5},\n{\"b\":0,\"a\":6},{\"a\":7},{\"a\":8},{\"a\":9}],[],[{\"a\":10}]]";
+    let groups = from_json_str(Vec<Vec<SmallStruct>>, input).unwrap();
+    std.panic.assert(groups.len() == 3usize);
+    let first = groups.get_ref(0usize).unwrap();
+    std.panic.assert(first.len() == 9usize);
+    for i in 0usize..9usize {
+        std.panic.assert(first.get_ref(i).unwrap().a.* == i.as(i64) + 1i64);
+    }
+    std.panic.assert(groups.get_ref(1usize).unwrap().len() == 0usize);
+    std.panic.assert(groups.get_ref(2usize).unwrap().get_ref(0usize).unwrap().a.* == 10i64);
+}
+
+struct NestedList {
+    index: u32,
+    entries: Vec<JsonString>,
+}
+
+derive Deserialize<.json>.use(from_json) for NestedList;
+
+test ordered_records_with_nested_lists_validate_empty_spans {
+    let wire = "[{\"index\":1,\"entries\":[]},\n                    {\n                            \"index\" : 2,\r\n                    \"entries\": [ \t\r\n ] },{\"entries\":[\"x\"],\"index\":3}]";
+    let values = from_json_str(Vec<NestedList>, wire).unwrap();
+    std.panic.assert(values.len() == 3usize);
+    let middle = values.get_ref(1usize).unwrap();
+    std.panic.assert(middle.index.* == 2u32 and middle.entries.len() == 0usize);
+    std.panic.assert(values.get_ref(2usize).unwrap().entries.get_ref(0usize).unwrap().as_str() == "x");
+    std.panic.assert(from_json_str(Vec<NestedList>, wire, .max_depth = 2usize) matches error .DepthLimitExceeded);
+    let invalid = "{\"index\":1,\"entries\":[                        \x{0B}]}";
+    std.panic.assert(from_json_str(NestedList, invalid) matches error _);
+    let duplicate = "{\"index\":1,\"entries\":[],\"entries\":[]}";
+    std.panic.assert(from_json_str(NestedList, duplicate) matches error .DuplicateField);
 }

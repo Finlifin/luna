@@ -14,13 +14,14 @@ use fast_num.{
 }
 use luts.{DIGITS_100_U16 as DOM_DIGITS_100_U16, HEX_VAL_LUT as DOM_HEX_LUT, JSON_STR_CLEAN_LUT, UNESC_CHAR_LUT as DOM_UNESCAPE_LUT}
 use parser.{number_has_float_syntax, unescape_json_to_string}
-use scanner.decode_hex4_digit;
+use scanner.{decode_hex4_digit, is_json_ws}
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use simd;
 use simd_json;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.prelude.*;
 use std.simd.{Mask, Simd, blsr64_fast, ctz64_usize, u8x16, u8x32, u8x64}
+use value.{JsonKind, JsonValue}
 use writer.{
     JsonRawSink,
     find_byte_fast,
@@ -1602,6 +1603,16 @@ unsafe fn emit_compact_raw_dispatch(ctx: *EmitCtx, root_idx: usize) -> Tuple<u8,
 -- ============================================================================
 -- Public `JsonDoc` API backed by compact 16B/12B/4B arrays
 -- ============================================================================
+fn node_kind(tag: u32) -> JsonKind {
+    return JsonKind.null_value while tag == TAG_NULL;
+    return JsonKind.boolean while tag == TAG_BOOL;
+    return JsonKind.integer while tag == TAG_INT;
+    return JsonKind.float while tag == TAG_FLOAT;
+    return JsonKind.string while tag == TAG_STRING;
+    return JsonKind.array while is_tag_array(tag);
+    JsonKind.object
+}
+
 pub struct JsonDoc
 where
     .A: Type = DefaultAllocator,
@@ -1612,7 +1623,7 @@ where
     string_slab: String<.A = A, .allocator = allocator>,
     array_items: Vec<u32, .A = A, .allocator = allocator>,
     object_entries: Vec<CompactEntry, .A = A, .allocator = allocator>,
-    root: JsonNodeId,
+    root_handle: JsonNodeId,
     trusted_padded: bool,
 }
 
@@ -1632,7 +1643,7 @@ where
             string_slab: String<.A = A, .allocator = alloc>.new(),
             array_items: Vec<u32, .A = A, .allocator = alloc>.new(),
             object_entries: Vec<CompactEntry, .A = A, .allocator = alloc>.new(),
-            root: JsonNodeId.new(0usize),
+            root_handle: JsonNodeId.new(0usize),
             trusted_padded: false,
         }
     }
@@ -1725,11 +1736,24 @@ where
 
     pub fn set_root(*self, root: JsonNodeId) {
         self.trusted_padded.* = false;
-        self.root.* = root;
+        self.root_handle.* = root;
+    }
+
+    pub fn root(*self) -> &self JsonValue<Self> {
+        JsonValue<Self> { doc: self, id: self.root_id() }
+    }
+
+    pub fn at_pointer(*self, path: str) -> &self !JsonErr JsonValue<Self> {
+        JsonValue<Self> { doc: self, id: self.pointer(path)! }
+    }
+
+    fn kind_at(*self, id: JsonNodeId) -> JsonKind {
+        let node? = self.nodes.get(id.index()) else { return JsonKind.missing; }
+        node_kind(node.tag)
     }
 
     pub fn root_id(*self) -> JsonNodeId {
-        self.root.*
+        self.root_handle.*
     }
 
     pub fn node_count(*self) -> usize {
@@ -1835,6 +1859,16 @@ where
         }
     }
 
+    pub fn object_entry_key(*self, id: JsonNodeId, index: usize) -> &self.string_slab.buffer() ?str {
+        let entry? = self.object_entry_at(id, index) else { return null; }
+        self.span_str(entry.key())
+    }
+
+    pub fn object_entry_value(*self, id: JsonNodeId, index: usize) -> ?JsonNodeId {
+        let entry? = self.object_entry_at(id, index) else { return null; }
+        entry.value()
+    }
+
     pub fn get_field(*self, id: JsonNodeId, key: str) -> ?JsonNodeId {
         let cn? = self.nodes.get(id.index()) else { return null; }
         return null while not is_tag_object(cn.tag);
@@ -1861,11 +1895,11 @@ where
     -}
     pub fn pointer(*self, ptr: str) -> !JsonErr ?JsonNodeId {
         let total = ptr.byte_length();
-        return self.root.* while total == 0u64;
+        return self.root_handle.* while total == 0u64;
         let first? = ptr.byte(0u64) else { return error JsonErr.InvalidPointer; }
         return error JsonErr.InvalidPointer while first != 47u8;
 
-        var current = self.root.*;
+        var current = self.root_handle.*;
         var pos: u64 = 1u64;
         var found_path = true;
 
@@ -2090,7 +2124,7 @@ where
                 resume_off: 0usize,
                 err: EMIT_OK,
             }
-            let (rc, written) = unsafe { emit_compact_raw_dispatch(ctx.ref, self.root.index()) }
+            let (rc, written) = unsafe { emit_compact_raw_dispatch(ctx.ref, self.root_handle.index()) }
             if rc == EMIT_OOM {
                 out.write_byte(0u8)!;
                 return;
@@ -2102,7 +2136,7 @@ where
             }
             return;
         }
-        self.emit_node_impl(self.root.*, out, pretty, indent, 0usize)
+        self.emit_node_impl(self.root_handle.*, out, pretty, indent, 0usize)
     }
 
     fn to_json_string_alloc(*self, pretty: bool, indent: usize) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {
@@ -5134,7 +5168,10 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: *u8, cur: *DomCursors
                             rollback_obj_fast(cur, obj_p0, obj_nl0, obj_start_idx, obj_il0, obj_sl0)
                         }
                     }
-                } else if b == 123u8 or b == 91u8 {
+                } else if b == 123u8 or b == 91u8 or is_json_ws(b) {
+                    -- This loop expects the value immediately after the colon.
+                    -- Let the general reader skip whitespace and check the
+                    -- remaining input before it probes the value.
                     return inline if borrowed {
                         let sk? = cur.sink.* else { return DOM_ERR_ALLOC; }
                         rollback_obj_borrowed_fast(cur, sk, obj_p0, obj_nl0, obj_start_idx, obj_il0, obj_sl0)
@@ -5486,11 +5523,67 @@ unsafe fn parse_int_or_num_rec_dom(p_in: *u8, end: *u8, pow10_f64_base: *f64, ou
             }
         }
     }
-    parse_num_fast_dom(p_in, end, pow10_f64_base, out_tag, out_bits, out_p)
+    var tag = TAG_NULL;
+    var bits = 0u64;
+    var next = p_in;
+    let rc = parse_num_fast_dom(p_in, end, pow10_f64_base, tag.ref, bits.ref, next.ref);
+    return rc while rc != DOM_ERR_OK;
+    out_tag.* = tag;
+    out_bits.* = bits;
+    out_p.* = next;
+    DOM_ERR_OK
+}
+
+struct MemberHead {
+    key_len: u8,
+    value_offset: u8,
+    first: u8,
+}
+
+{-
+    The caller has checked the complete input window and, for owned
+    strings, the destination slab. Only JSON whitespace may separate
+    the quote, colon and value. The value decoder still validates the
+    token. A failed probe never commits a cursor or slab length.
+-}
+^inline_never
+unsafe fn member_window(comptime borrowed: bool, bytes: Simd<u8, N>, p: *u8, dst: *u8) -> ?MemberHead
+where N: usize, requires std.simd.backend.is_valid_lane_count(N), requires Simd<u8, N> :- Copy
+{
+    let special = dom_escape_mask(bytes).to_bitmask();
+    let colons = bytes.eq(Simd<u8, N>.splat(0x3Au8)).to_bitmask();
+    let spaces = bytes.eq(Simd<u8, N>.splat(32u8))
+        .bit_or(bytes.eq(Simd<u8, N>.splat(9u8)))
+        .bit_or(bytes.eq(Simd<u8, N>.splat(10u8)))
+        .bit_or(bytes.eq(Simd<u8, N>.splat(13u8))).to_bitmask();
+    let significant = builtin.math.bit_xor(spaces, 0xFFFFFFFFFFFFFFFFu64);
+    return null while special == 0u64;
+    let len = ctz64_usize(special);
+    return null while len >= N.wrapping_sub(2usize) or p.padding_add(len).* != 0x22u8;
+    let after_key = builtin.math.bit_and(significant, 0xFFFFFFFFFFFFFFFEu64.wrapping_shl(len.as(u32)));
+    let colon = builtin.math.bit_and(after_key, 0u64.wrapping_sub(after_key));
+    return null while builtin.math.bit_and(colon, colons) == 0u64;
+    let values = builtin.math.bit_xor(after_key, colon);
+    return null while values == 0u64;
+    let offset = ctz64_usize(values);
+    return null while offset >= N;
+    inline if not borrowed {
+        bytes.store_unaligned_addr(dst.addr());
+    }
+    MemberHead { key_len: len.as(u8), value_offset: offset.as(u8), first: p.padding_add(offset).* }
 }
 
 ^inline_always
-fn parse_rec_key_fast_owned(p_ref: **u8, slab_p_ref: **u8, cur: *DomCursors, clean_lut: *u8, out_key_hdr: *u64) -> u8 {
+unsafe fn probe_member(comptime borrowed: bool, p: *u8, dst: *u8) -> ?MemberHead {
+    inline when {
+        simd.x86.has_avx512bw() => member_window(borrowed, u8x64.load_unaligned_addr(p.addr()), p, dst),
+        simd.x86.has_avx2() => member_window(borrowed, u8x32.load_unaligned_addr(p.addr()), p, dst),
+        else => null,
+    }
+}
+
+^inline_always
+fn parse_rec_key_fast_owned(p_ref: **u8, slab_p_ref: **u8, cur: *DomCursors, clean_lut: *u8, out_key_hdr: *u64, first: *?u8) -> u8 {
     var p = p_ref.*;
     var slab_p = slab_p_ref.*;
     let end = cur.input_end.*;
@@ -5512,11 +5605,18 @@ fn parse_rec_key_fast_owned(p_ref: **u8, slab_p_ref: **u8, cur: *DomCursors, cle
             out_key_hdr.* = builtin.math.bit_or(k_off, kl_s.as(u64).wrapping_shl(32u32));
             slab_p_ref.* = unsafe { slab_p.padding_add(kl_s) }
             p = unsafe { p.padding_add(kl_s.wrapping_add(2usize)) }
-            p = unsafe { p.padding_add(if p.* == 32u8 { 1usize } else { 0usize }) }
             if unsafe { p.* } <= 32u8 {
                 p = unsafe { skip_ws_dom(p, end) }
             }
             p_ref.* = p;
+            return DOM_ERR_OK;
+        }
+        if unsafe { probe_member(false, p, slab_p) } is h? do {
+            let off = unsafe { slab_p.byte_diff(slab_base) }.as(u64);
+            out_key_hdr.* = builtin.math.bit_or(off, h.key_len.as(u64).wrapping_shl(32u32));
+            slab_p_ref.* = unsafe { slab_p.padding_add(h.key_len.as(usize)) }
+            p_ref.* = unsafe { p.padding_add(h.value_offset.as(usize)) }
+            first.* = h.first;
             return DOM_ERR_OK;
         }
         let klen = unsafe { try_scan_copy_str_fast(p, slab_p, km.ref) }
@@ -5527,7 +5627,6 @@ fn parse_rec_key_fast_owned(p_ref: **u8, slab_p_ref: **u8, cur: *DomCursors, cle
             slab_p_ref.* = unsafe { slab_p.padding_add(klen) }
             if unsafe { p_after_q.* } == 58u8 {
                 p = unsafe { p_after_q.padding_add(1usize) }
-                p = unsafe { p.padding_add(if p.* == 32u8 { 1usize } else { 0usize }) }
                 if unsafe { p.* } <= 32u8 {
                     p = unsafe { skip_ws_dom(p, end) }
                 }
@@ -5658,11 +5757,12 @@ where
 
     while true {
         var key_hdr: u64 = 0u64;
+        var first: ?u8 = null;
         let krc = inline if borrowed {
             let sink? = cur.sink.* else { return DOM_ERR_ALLOC; }
-            parse_rec_key_fast_borrowed(p.ref, cur, sink, clean_lut, key_hdr.ref)
+            parse_rec_key_fast_borrowed(p.ref, cur, sink, clean_lut, key_hdr.ref, first.ref)
         } else {
-            parse_rec_key_fast_owned(p.ref, slab_p.ref, cur, clean_lut, key_hdr.ref)
+            parse_rec_key_fast_owned(p.ref, slab_p.ref, cur, clean_lut, key_hdr.ref, first.ref)
         }
         if krc != DOM_ERR_OK {
             return krc;
@@ -5675,7 +5775,10 @@ where
             return DOM_ERR_OVERFLOW;
         }
 
-        let b = unsafe { p.* }
+        let b = first match {
+            byte? => byte,
+            null => unsafe { p.* },
+        }
         var val_idx = node_idx;
         var val_written = false;
         var node_tag: u32 = TAG_NULL;
@@ -5748,22 +5851,26 @@ where
             }
             if not str_ok {
                 var tp_s = sp_in;
+                var slow_payload = 0u64;
+                var slow_aux = 0u32;
                 inline if borrowed {
                     let sink? = cur.sink.* else { return DOM_ERR_ALLOC; }
-                    let src = parse_rec_str_slow_borrowed(sp_in, s_esc_off, sm, cur, sink, tp_s.ref, node_payload.ref, node_aux.ref);
+                    let src = parse_rec_str_slow_borrowed(sp_in, s_esc_off, sm, cur, sink, tp_s.ref, slow_payload.ref, slow_aux.ref);
                     if src != DOM_ERR_OK {
                         return src;
                     }
                     p = tp_s;
                 } else {
                     var tsp_s = slab_p;
-                    let src = parse_obj_str_slow_owned(sp_in, tsp_s.ref, s_esc_off, sm, cur, tp_s.ref, node_payload.ref, node_aux.ref);
+                    let src = parse_obj_str_slow_owned(sp_in, tsp_s.ref, s_esc_off, sm, cur, tp_s.ref, slow_payload.ref, slow_aux.ref);
                     if src != DOM_ERR_OK {
                         return src;
                     }
                     p = tp_s;
                     slab_p = tsp_s;
                 }
+                node_payload = slow_payload;
+                node_aux = slow_aux;
             }
         } else if b == 45u8 or b.wrapping_sub(48u8) <= 9u8 {
             let nrc = unsafe { parse_int_or_num_rec_dom(p, end, cur.pow10_f64_base.*, node_tag.ref, node_payload.ref, p.ref) }
@@ -6888,7 +6995,7 @@ where
         string_slab: string_slab,
         array_items: items,
         object_entries: entries,
-        root: JsonNodeId.new(res.root_idx.as(usize)),
+        root_handle: JsonNodeId.new(res.root_idx.as(usize)),
         trusted_padded: has_pad64,
     }
 }
@@ -7002,7 +7109,7 @@ where
     unescape_slab: String<.A = A, .allocator = allocator>,
     array_items: Vec<u32, .A = A, .allocator = allocator>,
     object_entries: Vec<CompactEntry, .A = A, .allocator = allocator>,
-    root: JsonNodeId,
+    root_handle: JsonNodeId,
 }
 
 impl JsonBorrowedDoc<.A = A, .allocator = alloc>
@@ -7011,8 +7118,21 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub fn root(*self) -> &self JsonValue<Self> {
+        JsonValue<Self> { doc: self, id: self.root_id() }
+    }
+
+    pub fn at_pointer(*self, path: str) -> &self !JsonErr JsonValue<Self> {
+        JsonValue<Self> { doc: self, id: self.pointer(path)! }
+    }
+
+    fn kind_at(*self, id: JsonNodeId) -> JsonKind {
+        let node? = self.nodes.get(id.index()) else { return JsonKind.missing; }
+        node_kind(node.tag)
+    }
+
     pub fn root_id(*self) -> JsonNodeId {
-        self.root.*
+        self.root_handle.*
     }
 
     pub fn node_count(*self) -> usize {
@@ -7167,10 +7287,10 @@ where
 
     pub fn pointer(*self, ptr: str) -> !JsonErr ?JsonNodeId {
         let total = ptr.byte_length();
-        return self.root.* while total == 0u64;
+        return self.root_handle.* while total == 0u64;
         let first? = ptr.byte(0u64) else { return error JsonErr.InvalidPointer; }
         return error JsonErr.InvalidPointer while first != 47u8;
-        var current = self.root.*;
+        var current = self.root_handle.*;
         var pos: u64 = 1u64;
         var found_path = true;
         while true {
@@ -7304,11 +7424,11 @@ where
         var raw = Vec<u8, .A = A, .allocator = alloc>.new();
         var sink = JsonRawSink.for_vec(raw.ref);
         if sink.is_supported() {
-            let r = self.write_node_compact(self.root.*, sink.ref);
+            let r = self.write_node_compact(self.root_handle.*, sink.ref);
             sink.sync_len(raw.ref);
             detach_ser_alloc_res(r)!;
         } else {
-            detach_ser_alloc_res(self.write_node_compact(self.root.*, raw.ref))!;
+            detach_ser_alloc_res(self.write_node_compact(self.root_handle.*, raw.ref))!;
         }
         unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(raw) }
     }
@@ -7436,7 +7556,7 @@ fn parse_rec_key_slow_borrowed(p_ref: **u8, k_esc_off: usize, km: u64, cur: *Dom
 }
 
 ^inline_always
-fn parse_rec_key_fast_borrowed(p_ref: **u8, cur: *DomCursors, sink: *JsonRawSink, clean_lut: *u8, out_key_hdr: *u64) -> u8 {
+fn parse_rec_key_fast_borrowed(p_ref: **u8, cur: *DomCursors, sink: *JsonRawSink, clean_lut: *u8, out_key_hdr: *u64, first: *?u8) -> u8 {
     var p = p_ref.*;
     let base = cur.slab_base.*;
     let end = cur.input_end.*;
@@ -7451,11 +7571,17 @@ fn parse_rec_key_fast_borrowed(p_ref: **u8, cur: *DomCursors, sink: *JsonRawSink
             let k_off = unsafe { p.byte_diff(base) }.as(u64);
             out_key_hdr.* = builtin.math.bit_or(k_off, kl_s.as(u64).wrapping_shl(32u32));
             p = unsafe { p.padding_add(kl_s.wrapping_add(2usize)) }
-            p = unsafe { p.padding_add(if p.* == 32u8 { 1usize } else { 0usize }) }
             if unsafe { p.* } <= 32u8 {
                 p = unsafe { skip_ws_dom(p, end) }
             }
             p_ref.* = p;
+            return DOM_ERR_OK;
+        }
+        if unsafe { probe_member(true, p, p) } is h? do {
+            let off = unsafe { p.byte_diff(base) }.as(u64);
+            out_key_hdr.* = builtin.math.bit_or(off, h.key_len.as(u64).wrapping_shl(32u32));
+            p_ref.* = unsafe { p.padding_add(h.value_offset.as(usize)) }
+            first.* = h.first;
             return DOM_ERR_OK;
         }
         let klen = unsafe { try_scan_borrowed_str_fast(p, km.ref) }
@@ -7465,7 +7591,6 @@ fn parse_rec_key_fast_borrowed(p_ref: **u8, cur: *DomCursors, sink: *JsonRawSink
             out_key_hdr.* = builtin.math.bit_or(k_off, klen.as(u64).wrapping_shl(32u32));
             if unsafe { p_after_q.* } == 58u8 {
                 p = unsafe { p_after_q.padding_add(1usize) }
-                p = unsafe { p.padding_add(if p.* == 32u8 { 1usize } else { 0usize }) }
                 if unsafe { p.* } <= 32u8 {
                     p = unsafe { skip_ws_dom(p, end) }
                 }
@@ -7593,7 +7718,7 @@ where
         unescape_slab: slab_str,
         array_items: items,
         object_entries: entries,
-        root: JsonNodeId.new(res.root_idx.as(usize)),
+        root_handle: JsonNodeId.new(res.root_idx.as(usize)),
     }
 }
 

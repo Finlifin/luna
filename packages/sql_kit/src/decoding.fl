@@ -1,0 +1,140 @@
+use database.{FromSql, RowAccessor, RowCursor, SqlErr, SqlValueRef}
+use sqlite;
+use std.prelude.*;
+
+pub enum CardinalityErr {
+    NoRows,
+    TooManyRows,
+    ExpectedSingleColumn,
+}
+
+derive Clone, Copy, Debug, Eq for CardinalityErr;
+
+pub trait Decode {
+    fn decode(value: SqlValueRef) -> !SqlErr Self;
+}
+
+impl Decode for i64 {
+    fn decode(value: SqlValueRef) -> !SqlErr Self = i64.as(FromSql<.sqlite>).from_sql(value);
+}
+
+impl Decode for i32 {
+    fn decode(value: SqlValueRef) -> !SqlErr Self {
+        let n = i64.decode(value)!;
+        return error SqlErr.TypeMismatch while n < i32.MIN.as(i64) or n > i32.MAX.as(i64);
+        n.as(i32)
+    }
+}
+
+impl Decode for f64 {
+    fn decode(value: SqlValueRef) -> !SqlErr Self = f64.as(FromSql<.sqlite>).from_sql(value);
+}
+
+impl Decode for bool {
+    fn decode(value: SqlValueRef) -> !SqlErr Self {
+        value match {
+            .bool_val(b) => b,
+            .i64_val(0i64) => false,
+            .i64_val(1i64) => true,
+            .null_val => error SqlErr.NullUnexpected,
+            _ => error SqlErr.TypeMismatch,
+        }
+    }
+}
+
+impl Decode for String {
+    fn decode(value: SqlValueRef) -> !SqlErr Self {
+        value match {
+            .text_val(s) => String.from_str(s),
+            .null_val => error SqlErr.NullUnexpected,
+            _ => error SqlErr.TypeMismatch,
+        }
+    }
+}
+
+impl Decode for ?T where T :- Decode {
+    fn decode(value: SqlValueRef) -> !SqlErr Self {
+        return null while value.is_null();
+        T.as(Decode).decode(value)!
+    }
+}
+
+fn field(comptime T: Type, row: *R, name: str) -> !SqlErr T
+where
+    R :- RowAccessor,
+    requires T :- Decode,
+{
+    let index? = row.column_index(name) else { return error SqlErr.ColumnNotFound; }
+    T.as(Decode).decode(row.column_value(index)!)
+}
+
+fn seed() -> !SqlErr void {
+    ()
+}
+
+fn append(comptime F: Type, row: *R, label: str, prev: !SqlErr P) -> !SqlErr meta.structs.TupleAppend(P, F)
+where
+    R :- RowAccessor,
+    P,
+    requires F :- Decode,
+{
+    let values = prev!;
+    meta.structs.tuple_append(values, field(F, row, label)!)
+}
+
+fn read(comptime T: Type, row: *R) -> !SqlErr T where R :- RowAccessor {
+    inline if T :- Decode {
+        return T.as(Decode).decode(row.column_value(0usize)!);
+    } else {
+        const code: < src: *R |- Any > = do {
+            const names = meta.reflection.struct_field_names(T);
+            const attributes = meta.reflection.struct_field_attributes(T);
+            var acc: < src: *R |- Any > = '(seed());
+            inline for i in 0..names.len() {
+                const sym: Symbol = names[i];
+                inline if Type.predicates.has_field(T, sym) {
+                    const F = meta.structs.FieldType(T, sym);
+                    const attr: meta.Object = attributes.get(i).unwrap_or({});
+                    const label = attr.get(.database_column, str).unwrap_or(sym'tag_name);
+                    let prev: < src: *R |- Any > = acc;
+                    acc = '(append(F, src, label, ~[src = src]<prev>));
+                }
+            }
+            acc
+        }
+        let values = ~[src = row]<code>!;
+        meta.structs.construct_struct(T, values)
+    }
+}
+
+fn exactly_one(comptime T: Type, cursor: sqlite.Cursor) -> ![SqlErr, CardinalityErr] T {
+    return error CardinalityErr.NoRows while not cursor.advance()!;
+    let value = read(T, cursor.ref)!;
+    return error CardinalityErr.TooManyRows while cursor.advance()!;
+    value
+}
+
+fn at_most_one(comptime T: Type, cursor: sqlite.Cursor) -> ![SqlErr, CardinalityErr] ?T {
+    return null while not cursor.advance()!;
+    let value = read(T, cursor.ref)!;
+    return error CardinalityErr.TooManyRows while cursor.advance()!;
+    value
+}
+
+use database.FromRow;
+
+pub derive fn by_column_name for FromRow<.sqlite> {
+    fn from_row(row: *R) -> !SqlErr Self where R :- RowAccessor {
+        read(Self, row)
+    }
+}
+
+impl Decode for Vec<u8> {
+    fn decode(value: SqlValueRef) -> !SqlErr Self {
+        return error SqlErr.NullUnexpected while value.is_null();
+        let bytes? = value.as_bytes() else { return error SqlErr.TypeMismatch; }
+        var out = Vec<u8>.new();
+        out.extend_from_slice(bytes);
+        out
+    }
+}

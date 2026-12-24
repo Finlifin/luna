@@ -1,0 +1,81 @@
+use sql_kit as sql;
+use std.prelude.*;
+
+struct User {
+    pub id: i64,
+    pub name: String,
+}
+
+const App = sql.Schema { users: User }
+
+test {
+    var conn = sql.open(":memory:").unwrap();
+    let _created = conn.execute { "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)" }.unwrap();
+    let db = conn.tables(App);
+    assert(db.users.insert { name: "A" } matches _!);
+    assert(db.users.one { id: 1 } matches _!);
+    assert(db.users.by_id(1).update { name: "B" }.unwrap() == 1u64);
+    assert(db.users.all { id: sql.ge(1), sql.desc(.name), sql.limit(5) }.unwrap().len() == 1usize);
+    assert(db.users.filter { name: "B" }.delete().unwrap() == 1u64);
+}
+
+struct Profile {
+    pub user_id: i64,
+    pub bio: String,
+}
+
+const users = sql.relation(User, "users");
+const profiles = sql.relation(Profile, "profiles");
+const Profiles = sql.Select {
+    sql.from(users),
+    sql.left_join(profiles, profiles.col(.user_id).eq_col(users.col(.id))),
+    sql.select { display: users.col(.name), bio: profiles.col(.bio) },
+    sql.filter { sql.any_of { users.col(.id).equals(.id), users.col(.name).like(.prefix) } },
+    sql.sort(users.col(.id)),
+}
+
+test {
+    var conn = sql.open(":memory:").unwrap();
+    let a = conn.execute { "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)" }.unwrap();
+    let b = conn.execute { "CREATE TABLE profiles(user_id INTEGER, bio TEXT NOT NULL)" }.unwrap();
+    let c = conn.execute { "INSERT INTO users VALUES(1,'Ada'),(2,'Bob'),(3,'Cal')" }.unwrap();
+    let d = conn.execute { "INSERT INTO profiles VALUES(2,'compiler')" }.unwrap();
+    let rows = Profiles.all { conn.ref, id: 1, prefix: "B%" }.unwrap();
+    assert(rows.len() == 2usize);
+    let slice = rows.as_slice();
+    let first = slice.get_ptr(0usize).unwrap();
+    assert(first.display.as_str() == "Ada");
+    assert(first.bio matches null);
+    let second = slice.get_ptr(1usize).unwrap();
+    assert(second.bio matches _?);
+}
+
+const authors = sql.table {
+    "writers",
+    id: sql.primary_key(i64),
+    name: sql.unique(str),
+    email: ?str,
+    active: sql.default_value(true),
+    sql.index { .active, .name },
+}
+const books = sql.table { "books", id: sql.primary_key(i64), author: sql.references(authors, .id), title: str }
+const Library = sql.Schema { authors: authors, books: books }
+const writers = authors.source();
+const WriterNames = sql.Select { sql.from(writers), sql.select { author: writers.col(.name) } }
+
+test {
+    var conn = sql.open(":memory:").unwrap();
+    conn.create(authors).unwrap();
+    conn.create(books).unwrap();
+    let db = conn.tables(Library);
+    assert(conn.create(authors) matches error sql.SqlErr.SyntaxError);
+    assert(db.authors.insert { name: "Ada" } matches _!);
+    assert(WriterNames.all { conn.ref }.unwrap().len() == 1usize);
+    assert(db.books.insert { author: 99, title: "missing" } matches error sql.SqlErr.ConstraintViolation);
+    assert(db.books.insert { author: 1, title: "Notes" } matches _!);
+    let rows = db.authors.all { active: true }.unwrap();
+    let view = rows.as_slice();
+    let author = view.get_ptr(0usize).unwrap();
+    assert(author.name.as_str() == "Ada" and author.email matches null);
+    assert(conn.scalar { i64, "SELECT count(*) FROM sqlite_master WHERE name = 'idx_writers_0'" } matches 1i64!);
+}

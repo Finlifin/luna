@@ -1,0 +1,10 @@
+pub const PACKAGE = {
+    name: "sql_consumer",
+    namespace: "example",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        sql_kit: { namespace: "lang.flurry.packages", path: "../../packages/sql_kit", version: "^0.1.0" },
+    },
+}

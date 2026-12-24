@@ -1,0 +1,291 @@
+use crud.{column, quoted}
+use session.Query;
+use std.prelude.*;
+
+-- Relations, expressions and clauses live only at comptime.
+pub struct Relation {
+    columns: meta.Object,
+    name: str,
+    source: str,
+}
+
+pub comptime fn relation(row: Type, name: str, .alias: str = name) -> Relation {
+    let source = if name == alias { quoted(name) } else { concat(quoted(name), " AS ", quoted(alias)) }
+    describe(row, alias, source)
+}
+
+comptime fn describe(row: Type, alias: str, source: str) -> Relation {
+    let names = meta.reflection.struct_field_names(row);
+    let types = meta.reflection.struct_field_types(row);
+    var columns: meta.Object = {}
+    var i: Integer = 0;
+    while i < names.len() {
+        let key = names[i];
+        let sql = concat(quoted(alias), ".", column(row, key));
+        columns = columns.append(Expr { sql: sql, source: alias, ty: types[i], aggregate: false }, .key = key);
+        i = i + 1;
+    }
+    Relation { columns: columns, name: alias, source: source }
+}
+
+impl Relation {
+    pub comptime fn col(self, key: Symbol) -> Expr {
+        let expr? = self.columns.get(key, Expr) else { meta.compilation.err("unknown column") }
+        expr
+    }
+}
+
+pub struct Expr {
+    sql: str,
+    source: str,
+    ty: Type,
+    aggregate: bool,
+}
+
+pub struct Test {
+    sql: str,
+    sources: meta.List<str>,
+    aggregate: bool,
+}
+
+impl Expr {
+    comptime fn test_param(self, op: str, name: Symbol) -> Test {
+        Test { sql: concat(self.sql, op, ":", meta.symbol_to_str(name)), sources: [self.source], aggregate: self.aggregate }
+    }
+
+    pub comptime fn eq_col(self, other: Expr) -> Test {
+        if self.ty != other.ty and self.ty != ?other.ty and other.ty != ?self.ty {
+            meta.compilation.err("incompatible JOIN columns")
+        }
+        Test { sql: concat(self.sql, " = ", other.sql), sources: [self.source, other.source], aggregate: self.aggregate or other.aggregate }
+    }
+
+    pub comptime fn equals(self, param: Symbol) -> Test = self.test_param(" = ", param);
+    pub comptime fn ge(self, param: Symbol) -> Test = self.test_param(" >= ", param);
+    pub comptime fn gt(self, param: Symbol) -> Test = self.test_param(" > ", param);
+    pub comptime fn lt(self, param: Symbol) -> Test = self.test_param(" < ", param);
+    pub comptime fn le(self, param: Symbol) -> Test = self.test_param(" <= ", param);
+    pub comptime fn like(self, param: Symbol) -> Test = self.test_param(" LIKE ", param);
+    pub comptime fn is_null(self) -> Test = Test { sql: concat(self.sql, " IS NULL"), sources: [self.source], aggregate: self.aggregate }
+}
+
+comptime fn combine(op: str, items: meta.List<Test>) -> Test {
+    if items.len() == 0 {
+        meta.compilation.err("empty SQL condition")
+    }
+    var sql = "";
+    var sources: meta.List<str> = [];
+    var aggregate = false;
+    for item in items {
+        if not sql.is_empty() {
+            sql = concat(sql, op);
+        }
+        sql = concat(sql, item.sql);
+        aggregate = aggregate or item.aggregate;
+        for name in item.sources {
+            sources.append(name);
+        }
+    }
+    Test { sql: concat("(", sql, ")"), sources: sources, aggregate: aggregate }
+}
+
+pub comptime fn any_of(...items: meta.List<Test>) -> Test = combine(" OR ", items);
+pub comptime fn all_of(...items: meta.List<Test>) -> Test = combine(" AND ", items);
+pub comptime fn negate(item: Test) -> Test = Test { sql: concat("NOT (", item.sql, ")"), sources: item.sources, aggregate: item.aggregate }
+pub comptime fn count() -> Expr = Expr { sql: "COUNT(*)", source: "", ty: i64, aggregate: true }
+
+comptime fn numeric(fn_name: str, e: Expr) -> Expr {
+    if e.aggregate {
+        meta.compilation.err("nested SQL aggregate")
+    }
+    let integer = e.ty == i32 or e.ty == ?i32 or e.ty == i64 or e.ty == ?i64;
+    if not integer and e.ty != f64 and e.ty != ?f64 {
+        meta.compilation.err("numeric column required")
+    }
+    let ty = if integer and fn_name == "SUM" { ?i64 } else { ?f64 }
+    Expr { sql: concat(fn_name, "(", e.sql, ")"), source: e.source, ty: ty, aggregate: true }
+}
+
+pub comptime fn sum(e: Expr) -> Expr = numeric("SUM", e);
+pub comptime fn avg(e: Expr) -> Expr = numeric("AVG", e);
+
+pub enum Clause {
+    source(Relation),
+    projection(meta.Object),
+    joined { rel: Relation, on: Test, outer: bool },
+    condition(Test),
+    grouped(meta.List<Expr>),
+    post_group(Test),
+    sort { key: Expr, descending: bool },
+    take_rows(Symbol),
+    skip_rows(Symbol),
+}
+
+pub comptime fn from(r: Relation) -> Clause = .source(r);
+pub comptime fn select(...fields: meta.Object) -> Clause = .projection(fields);
+pub comptime fn join(r: Relation, on: Test) -> Clause = .joined { rel: r, on: on, outer: false }
+pub comptime fn left_join(r: Relation, on: Test) -> Clause = .joined { rel: r, on: on, outer: true }
+pub comptime fn filter(...items: meta.List<Test>) -> Clause = .condition(combine(" AND ", items));
+pub comptime fn group_by(...keys: meta.List<Expr>) -> Clause = .grouped(keys);
+pub comptime fn having(...items: meta.List<Test>) -> Clause = .post_group(combine(" AND ", items));
+pub comptime fn sort(key: Expr, .descending: bool = false) -> Clause = .sort { key: key, descending: descending }
+pub comptime fn take_rows(key: Symbol) -> Clause = .take_rows(key);
+pub comptime fn skip_rows(key: Symbol) -> Clause = .skip_rows(key);
+
+comptime fn known(names: meta.List<str>, name: str) -> bool {
+    for existing in names {
+        if existing == name {
+            return true;
+        }
+    }
+    false
+}
+
+comptime fn check_refs(names: meta.List<str>, pred: Test) {
+    for name in pred.sources {
+        if not name.is_empty() and not known(names, name) {
+            meta.compilation.err("reference outside SQL source list")
+        }
+    }
+}
+
+pub pure comptime fn Select(...parts: meta.List<Clause>) -> Type {
+    var names: meta.List<str> = [];
+    var nullable: meta.List<str> = [];
+    var source = "";
+    var fields: meta.Object = {}
+    var condition = "";
+    var grouping = "";
+    var grouped: meta.List<str> = [];
+    var post = "";
+    var ordering = "";
+    var take = "";
+    var skip = "";
+    for part in parts {
+        part match {
+            .source(r) => {
+                if not source.is_empty() {
+                    meta.compilation.err("duplicate FROM")
+                }
+                source = concat(" FROM ", r.source);
+                names.append(r.name);
+            },
+            .joined { rel, on, outer } => {
+                if source.is_empty() or known(names, rel.name) or on.aggregate {
+                    meta.compilation.err("invalid JOIN")
+                }
+                names.append(rel.name);
+                check_refs(names, on);
+                if outer {
+                    nullable.append(rel.name);
+                }
+                let op = if outer { " LEFT JOIN " } else { " JOIN " }
+                source = concat(source, op, rel.source, " ON ", on.sql);
+            },
+            .projection(items) => {
+                if fields.len() != 0 or items.len() == 0 {
+                    meta.compilation.err("expected one nonempty projection")
+                }
+                fields = items;
+            },
+            _ => (),
+        }
+    }
+    if fields.len() == 0 or source.is_empty() {
+        meta.compilation.err("SELECT needs fields and a source")
+    }
+    for part in parts {
+        part match {
+            .condition(p) => {
+                check_refs(names, p);
+                if p.aggregate {
+                    meta.compilation.err("use HAVING for aggregate predicates")
+                }
+                let sep = if condition.is_empty() { " WHERE " } else { " AND " }
+                condition = concat(condition, sep, p.sql);
+            },
+            .grouped(keys) => {
+                for e in keys {
+                    if e.aggregate or not known(names, e.source) {
+                        meta.compilation.err("invalid grouping key")
+                    }
+                    let sep = if grouping.is_empty() { " GROUP BY " } else { ", " }
+                    grouped.append(e.sql);
+                    grouping = concat(grouping, sep, e.sql);
+                }
+            },
+            .post_group(p) => {
+                check_refs(names, p);
+                let sep = if post.is_empty() { " HAVING " } else { " AND " }
+                post = concat(post, sep, p.sql);
+            },
+            .sort { key, descending } => {
+                if not key.source.is_empty() and not known(names, key.source) {
+                    meta.compilation.err("unknown sort source")
+                }
+                let sep = if ordering.is_empty() { " ORDER BY " } else { ", " }
+                ordering = concat(ordering, sep, key.sql);
+                if descending {
+                    ordering = concat(ordering, " DESC");
+                }
+            },
+            .take_rows(k) => {
+                if not take.is_empty() {
+                    meta.compilation.err("duplicate LIMIT")
+                }
+                take = concat(" LIMIT :", meta.symbol_to_str(k));
+            },
+            .skip_rows(k) => {
+                if not skip.is_empty() {
+                    meta.compilation.err("duplicate OFFSET")
+                }
+                skip = concat(" OFFSET :", meta.symbol_to_str(k));
+            },
+            _ => (),
+        }
+    }
+    if take.is_empty() and not skip.is_empty() {
+        take = " LIMIT -1";
+    }
+    var aggregated = false;
+    var row_name = "Projection";
+    for alias in fields.keys() {
+        let e? = fields.get(alias, Expr) else { meta.compilation.err("expected a SQL expression") }
+        let ty = Projected(e, nullable);
+        row_name = concat(row_name, "_", meta.symbol_to_str(alias), "_", meta.int_to_str(meta.reflection.type_id(ty).as(Integer)));
+        if e.aggregate {
+            aggregated = true;
+        }
+    }
+    if not post.is_empty() and not aggregated and grouped.len() == 0 {
+        meta.compilation.err("HAVING needs grouping or an aggregate")
+    }
+    var projection = "";
+    var b = meta.StructBuilder.new(.name = meta.str_to_symbol(row_name));
+    for alias in fields.keys() {
+        let e? = fields.get(alias, Expr) else { meta.compilation.err("expected a SQL expression") }
+        if not e.source.is_empty() and not known(names, e.source) {
+            meta.compilation.err("unknown projection source")
+        }
+        if (aggregated or grouped.len() > 0) and not e.aggregate and not known(grouped, e.sql) {
+            meta.compilation.err("projection requires a grouping key")
+        }
+        b.add_field(alias, Projected(e, nullable));
+        let sep = if projection.is_empty() { "SELECT " } else { ", " }
+        projection = concat(projection, sep, e.sql, " AS ", quoted(meta.symbol_to_str(alias)));
+    }
+    let sql = concat(projection, source, condition, grouping, post, ordering, take, skip);
+    Query<b.Build(), sql>
+}
+
+comptime fn concat(...parts: meta.List<str>) -> str {
+    var text = "";
+    for part in parts {
+        text = meta.str_concat(text, part);
+    }
+    text
+}
+
+comptime fn Projected(e: Expr, nullable: meta.List<str>) -> Type {
+    if known(nullable, e.source) and not Type.predicates.is_optional(e.ty) { ?e.ty } else { e.ty }
+}

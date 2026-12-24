@@ -1,0 +1,92 @@
+use std.prelude.*;
+
+pub struct Limit {
+    count: i64,
+}
+
+pub struct Offset {
+    count: i64,
+}
+
+pub struct Order {
+    key: str,
+    descending: bool,
+}
+
+derive Clone, Copy for Order;
+
+pub fn limit(count: i64) -> Limit = Limit { count: count }
+pub fn offset(count: i64) -> Offset = Offset { count: count }
+pub fn asc(comptime key: Symbol) -> Order = Order { key: key'tag_name, descending: false }
+pub fn desc(comptime key: Symbol) -> Order = Order { key: key'tag_name, descending: true }
+
+pub struct Ordering {
+    items: Vec<Order>,
+}
+
+pub fn order_by(...items: Ordering) -> &items Ordering = items;
+
+impl VariadicCollector for Ordering {
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
+
+    fn variadic_init() -> Tmp(S) where S {
+        ()
+    }
+
+    fn variadic_collect(_tmp: *Tmp(S), args: S) -> Self where S {
+        var sorts = Vec<Order>.new();
+        inline if Type.predicates.is_tuple(S) {
+            inline for (_idx, item) in args'tuple_indexed {
+                sorts.push(item);
+            }
+        }
+        Ordering { items: sorts }
+    }
+}
+
+pub struct Options {
+    count: ?i64,
+    skip: ?i64,
+    sorts: Vec<Order>,
+    invalid: bool,
+}
+
+impl Options {
+    fn new() -> Self = Self { count: null, skip: null, sorts: Vec<Order>.new(), invalid: false }
+}
+
+impl VariadicCollector for Options {
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
+
+    fn variadic_init() -> Tmp(S) where S {
+        ()
+    }
+
+    fn variadic_collect(_tmp: *Tmp(S), args: S) -> Self where S {
+        var o = Options.new();
+        inline if Type.predicates.is_tuple(S) {
+            inline for (_idx, item) in args'tuple_indexed {
+                inline if item'type == Limit {
+                    o.invalid = o.invalid or o.count.is_some() or item.count < 0i64;
+                    o.count = item.count;
+                } else {
+                    inline if item'type == Offset {
+                        o.invalid = o.invalid or o.skip.is_some() or item.count < 0i64;
+                        o.skip = item.count;
+                    } else {
+                        inline if item'type == Order {
+                            o.sorts.push(item);
+                        } else {
+                            inline if item'type == Ordering {
+                                o.sorts.extend_from_slice(item.items.as_slice());
+                            } else {
+                                meta.compilation.err("unsupported SQL clause")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        o
+    }
+}

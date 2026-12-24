@@ -47,3 +47,86 @@ test integer_prefix_consumes_only_digits {
     std.panic.assert(used == 3usize);
     std.panic.assert(unsafe { fast_num.parse_int_prefix(f64, start, end) } matches error .TypeMismatch);
 }
+
+test inline_number_delimiters_and_rollback {
+    var input = std.string.String.from_str("-123.125,456789");
+    let mut_start = unsafe { input.as_str().ptr() };
+    let end = unsafe { mut_start.padding_add(input.as_str().len()) }
+    var value = 0.0f64;
+    let next? = unsafe { fast_num.parse_f64_fast_inline(mut_start, end, value.ref) } else { std.process.abort() }
+    std.panic.assert(value == -123.125f64 and unsafe { next.* } == 44u8);
+
+    var invalid = std.string.String.from_str("-01.25,456789");
+    let start = unsafe { invalid.as_str().ptr() };
+    let limit = unsafe { start.padding_add(invalid.as_str().len()) }
+    std.panic.assert(unsafe { fast_num.parse_f64_fast_inline(start, limit, value.ref) } matches null);
+    std.panic.assert(value == -123.125f64);
+    var integer = 81i64;
+    std.panic.assert(unsafe { fast_num.parse_i64_fast_inline(start, limit, integer.ref) } matches null);
+    std.panic.assert(integer == 81i64);
+}
+
+test binary32_rounds_once_at_halfway_and_range_boundaries {
+    -- The last digit moves the exact decimal across a binary32 midpoint
+    -- even though both sides have the same nearest binary64 value.
+    std.panic.assert(parse_number(f32, "1.000000059604644775390624").unwrap().to_bits() == 0x3F800000u32);
+    std.panic.assert(parse_number(f32, "1.000000059604644775390625").unwrap().to_bits() == 0x3F800000u32);
+    std.panic.assert(parse_number(f32, "1.000000059604644775390626").unwrap().to_bits() == 0x3F800001u32);
+    std.panic.assert(parse_number(f32, "1.0000000596046448").unwrap().to_bits() == 0x3F800001u32);
+    std.panic.assert(parse_number(f32, "16777217").unwrap().to_bits() == 0x4B800000u32);
+    std.panic.assert(parse_number(f32, "16777219").unwrap().to_bits() == 0x4B800002u32);
+    std.panic.assert(parse_number(f32, "1.999999999").unwrap().to_bits() == 0x40000000u32);
+    std.panic.assert(parse_number(f32, "-0").unwrap().to_bits() == 0x80000000u32);
+    std.panic.assert(parse_number(f32, "-1e-1000").unwrap().to_bits() == 0x80000000u32);
+    std.panic.assert(parse_number(f32, "1e-45").unwrap().to_bits() == 1u32);
+    std.panic.assert(parse_number(f32, "1.17549435e-38").unwrap().to_bits() == 0x00800000u32);
+    std.panic.assert(parse_number(f32, "3.4028235e38").unwrap().to_bits() == 0x7F7FFFFFu32);
+    std.panic.assert(parse_number(f32, "3.4028236e38") matches error .NumericOverflow);
+    std.panic.assert(parse_number(f32, "-1e400") matches error .NumericOverflow);
+    std.panic.assert(parse_number(f32, "01.2") matches error .SyntaxError);
+    std.panic.assert(parse_number(f32, "1e-") matches error .SyntaxError);
+    std.panic.assert(parse_number(f32, "1234567890123456789012.0e+") matches error .SyntaxError);
+    std.panic.assert(parse_number(f32, "true") matches error .TypeMismatch);
+}
+
+test binary32_probe_and_prefix {
+    let text = "-0.00000,1.0000000596046448]";
+    let start = unsafe { text.ptr() };
+    let end = unsafe { start.padding_add(text.len()) }
+    var value = 5.0f32;
+    let sep = unsafe { fast_num.parse_f32_fast_inline(start, end, value.ref) }.unwrap();
+    std.panic.assert(value.to_bits() == 0x80000000u32 and unsafe { sep.* } == 44u8);
+    let second = unsafe { sep.padding_add(1usize) }
+    std.panic.assert(unsafe { fast_num.parse_f32_fast_inline(second, end, value.ref) } matches null);
+    std.panic.assert(value.to_bits() == 0x80000000u32);
+    let (parsed, next) = unsafe { fast_num.parse_f32_ptr(second, end) }.unwrap();
+    std.panic.assert(parsed.to_bits() == 0x3F800001u32 and unsafe { next.* } == 93u8);
+}
+
+test binary32_probe_long_fraction_and_exponent {
+    let text = "1.2500000e+2,-0.1250000,1.2500000e+,12345678901234567890]";
+    let start = unsafe { text.ptr() }
+    let end = unsafe { start.padding_add(text.len()) }
+    var value = 0.0f32;
+    let comma = unsafe { fast_num.parse_f32_fast_inline(start, end, value.ref) }.unwrap();
+    std.panic.assert(value == 125.0f32 and unsafe { comma.* } == 44u8);
+    let second = unsafe { comma.padding_add(1usize) }
+    let sep = unsafe { fast_num.parse_f32_fast_inline(second, end, value.ref) }.unwrap();
+    std.panic.assert(value == -0.125f32 and unsafe { sep.* } == 44u8);
+    let invalid = unsafe { sep.padding_add(1usize) }
+    std.panic.assert(unsafe { fast_num.parse_f32_fast_inline(invalid, end, value.ref) } matches null);
+    std.panic.assert(value == -0.125f32);
+}
+
+test binary32_probe_signed_read_boundary {
+    -- The final byte is the separator after eight magnitude lanes.
+    let text = "-1234.125,";
+    let start = unsafe { text.ptr() }
+    let end = unsafe { start.padding_add(text.len()) }
+    var value = 7.5f32;
+    let short = unsafe { start.padding_add(9usize) }
+    std.panic.assert(unsafe { fast_num.parse_f32_fast_inline(start, short, value.ref) } matches null);
+    std.panic.assert(value == 7.5f32);
+    let sep = unsafe { fast_num.parse_f32_fast_inline(start, end, value.ref) }.unwrap();
+    std.panic.assert(value == -1234.125f32 and unsafe { sep.byte_diff(start) } == 9usize);
+}

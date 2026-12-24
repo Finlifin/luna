@@ -688,6 +688,20 @@ impl JsonRawSink {
         self.cur.* = dp.padding_add(1);
     }
 
+    -- src must contain width initialized bytes disjoint from the width + 1
+    -- destination bytes. Require len < width and no escapes in the first
+    -- len bytes. Speculative bytes stay outside the committed output.
+    ^inline_always
+    pub unsafe fn try_write_clean_inline(*self, src: *u8, len: usize, width: usize) -> bool {
+        let dst = self.cur.*;
+        return false while self.end.*.byte_diff(dst) <= width;
+        dst.* = 34u8;
+        builtin.mem.copy_nonoverlapping(src, dst.padding_add(1usize), width);
+        dst.padding_add(len + 1usize).* = 34u8;
+        self.advance(len + 2usize);
+        true
+    }
+
     pub unsafe fn try_write_escaped_fast(*self, src: *u8, len: usize) -> bool {
         if len == 0 {
             let dst? = self.try_ensure(2) else { return false; }
@@ -699,13 +713,13 @@ impl JsonRawSink {
         inline if simd.x86.has_avx512bw() {
             let cur = self.cur.*;
             let spare = self.end.*.byte_diff(cur);
-            if spare >= 66 and (src.addr()'bitvec and 4095usize'bitvec).as(usize) <= 4032 {
-                let v = u8x64.load_unaligned_addr(src.addr());
+            if spare >= 66 {
+                -- Only the string bytes are readable. Fill inactive lanes
+                -- with spaces so they never contribute an escape.
+                let v = u8x64.load_masked_addr(src.addr(), Mask<64>.first_n(len), u8x64.splat(32u8));
                 cur.* = 34;
                 v.store_unaligned_addr(cur.padding_add(1).addr());
-                let m = escape_mask(v).to_bitmask();
-                let mask = 1u64.wrapping_shl(len.as(u64)'bitvec[0..32].as(u32)).wrapping_sub(1);
-                let active = (m'bitvec and mask'bitvec).as(u64);
+                let active = escape_mask(v).to_bitmask();
                 if active == 0 {
                     cur.padding_add(1usize.wrapping_add(len)).* = 34;
                     self.cur.* = cur.padding_add(len.wrapping_add(2));

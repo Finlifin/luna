@@ -234,6 +234,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "database"
+namespace = "lang.flurry"
+version = "0.2.0"
+path = "../ecosystem/database"
+entry = "src/lib.fl"
+checksum = "sha256:c82a20f567b5c13d43710d4458cddc97dde5cf01df362b758ef152cd3df0aed3"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
 name = "dataflow"
 namespace = "lang.flurry.packages"
 version = "0.1.0"
@@ -1100,6 +1111,31 @@ path = "source_map"
 entry = "src/lib.fl"
 checksum = "sha256:c37192166a218afdc5361eb0a42b1e33ef7b062e2e9edfad9d74d5ba8055e123"
 dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "sql_kit"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "sql_kit"
+entry = "src/lib.fl"
+checksum = "sha256:b31977d597495987c11a96bae0399c980a8859744362ea6ea49553f6dd3fd1a4"
+dependencies = [
+  "database = database 0.2.0 (../ecosystem/database)",
+  "sqlite = sqlite 0.1.0 (sqlite)",
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "sqlite"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "sqlite"
+entry = "src/lib.fl"
+checksum = "sha256:3278b159bf7924f9013b8d6727d5473d1f17a3b2f4ae74a5372513b7660d3a1a"
+dependencies = [
+  "database = database 0.2.0 (../ecosystem/database)",
   "std = std (sysroot)",
 ]
 

@@ -1,0 +1,107 @@
+use database.{RowAccessor, RowCursor, SqlErr}
+use decoding.Decode;
+use sqlite;
+use std.prelude.*;
+
+pub struct Rows where T {
+    cursor: sqlite.Cursor,
+}
+
+impl Rows<T> where T {
+    pub fn next(*self) -> !SqlErr ?T {
+        return null while not self.cursor.advance()!;
+        decoding.read(T, self.cursor)!
+    }
+
+    pub fn close(self) -> !SqlErr void = self.cursor.close();
+
+    pub fn each(self, lambda visit: %c fn(T) -> !Err bool) -> ![Err, SqlErr] void
+    where
+        Err,
+        c: Type.vars.Closure,
+        requires repeatable(visit),
+    {
+        while true {
+            let row? = self.next()! else { break; }
+            break while not visit(row)!;
+        }
+        self.close()
+    }
+}
+
+-- A view can only be visited during the current step. In particular the
+-- result of the visitor cannot borrow the current text or blob.
+pub struct Views where T {
+    cursor: sqlite.Cursor,
+}
+
+impl Views<T> where T {
+    pub fn each(self, lambda visit: %c fn(T) -> !Err bool) -> ![Err, SqlErr] void
+    where
+        Err,
+        c: Type.vars.Closure,
+        requires repeatable(visit) and nonescaping_args(visit),
+    {
+        while (self.cursor.advance()!) {
+            let view = read_view(T, self.cursor.ref)!;
+            break while not visit(view)!;
+        }
+        self.cursor.close()
+    }
+}
+
+fn view_field(comptime T: Type, row: *sqlite.Cursor, label: str) -> &row !SqlErr T {
+    let i? = row.column_index(label) else { return error SqlErr.ColumnNotFound; }
+    let value = row.column_value(i)!;
+    inline if T == ?str {
+        let text = value.as_text();
+        return error SqlErr.TypeMismatch while not value.is_null() and text.is_none();
+        return text;
+    } else {
+        inline if T == ?Slice<u8> {
+            let bytes = value.as_bytes();
+            return error SqlErr.TypeMismatch while not value.is_null() and bytes.is_none();
+            return bytes;
+        } else {
+            inline if T == str {
+                return error SqlErr.NullUnexpected while value.is_null();
+                let text? = value.as_text() else { return error SqlErr.TypeMismatch; }
+                return text;
+            } else {
+                inline if T == Slice<u8> {
+                    return error SqlErr.NullUnexpected while value.is_null();
+                    let bytes? = value.as_bytes() else { return error SqlErr.TypeMismatch; }
+                    return bytes;
+                } else {
+                    inline if T :- Decode { T.as(Decode).decode(value) } else { meta.compilation.err("unsupported SQL view field") }
+                }
+            }
+        }
+    }
+}
+
+fn append_view(comptime F: Type, row: *sqlite.Cursor, label: str, prev: !SqlErr P) -> &(row, prev) !SqlErr meta.structs.TupleAppend(P, F) where P {
+    let values = prev!;
+    meta.structs.tuple_append(values, view_field(F, row, label)!)
+}
+
+fn read_view(comptime T: Type, row: *sqlite.Cursor) -> &row !SqlErr T {
+    const code: < src: *sqlite.Cursor |- Any > = do {
+        const names = meta.reflection.struct_field_names(T);
+        const attributes = meta.reflection.struct_field_attributes(T);
+        var acc: < src: *sqlite.Cursor |- Any > = '(decoding.seed());
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
+            inline if Type.predicates.has_field(T, sym) {
+                const F = meta.structs.FieldType(T, sym);
+                const attr: meta.Object = attributes.get(i).unwrap_or({});
+                const label = attr.get(.database_column, str).unwrap_or(sym'tag_name);
+                let prev: < src: *sqlite.Cursor |- Any > = acc;
+                acc = '(append_view(F, src, label, ~[src = src]<prev>));
+            }
+        }
+        acc
+    }
+    let values = ~[src = row]<code>!;
+    meta.structs.construct_struct(T, values)
+}

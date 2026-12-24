@@ -1,0 +1,316 @@
+use database;
+use std.prelude.*;
+
+struct Person {
+    id: i64,
+    name: String,
+    email: ?String,
+}
+
+test {
+    check_people() match {
+        _! => (),
+        error _ => assert(false),
+    }
+}
+
+fn check_people() -> ![database.SqlErr, decoding.CardinalityErr] void {
+    var db = session.open(":memory:").unwrap();
+    assert(db.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap() == 0u64);
+    assert(db.execute { "INSERT INTO people(id, name) VALUES(:id, :name)", name: "Ada", id: 42i64 }.unwrap() == 1u64);
+    let n = db.one { i64, "SELECT count(*) FROM people" }!;
+    assert(n == 1i64);
+    let person = db.one { Person, "SELECT name, id, email FROM people WHERE id = :id", id: 42i64 }!;
+    assert(person.name.as_str() == "Ada" and person.id == 42i64 and person.email.is_none());
+}
+
+use database.{RowAccessor, RowCursor, SqlErr}
+use decoding.CardinalityErr;
+
+test {
+    check_queries() match {
+        _! => (),
+        error _ => assert(false),
+    }
+}
+
+fn check_queries() -> ![SqlErr, CardinalityErr] void {
+    var db = session.open(":memory:")!;
+    let changes = db.execute { "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }!;
+    let missing: ?str = null;
+    let inserted = db.execute { "INSERT INTO t VALUES(:id, :name, :email)", id: 1, name: String.from_str("O'Neil"), email: missing }!;
+    let rows = db.all { Person, "SELECT * FROM t" }!;
+    assert(rows.len() == 1usize);
+    var more = Vec<Person>.new();
+    db.all_into { more.ref, "SELECT * FROM t WHERE id = :id", id: 1 }!;
+    assert(more.len() == 1usize);
+    let first = db.first { i32, "SELECT 1 UNION ALL SELECT 2" }!;
+    assert(first.unwrap() == 1);
+    let q = db.scalar { i64, "SELECT :x + :x /* :ignored */ -- :y", x: 4i64 }!;
+    assert(q == 8i64);
+    let empty = db.optional { i64, "SELECT 1 WHERE 0" }!;
+    assert(empty.is_none());
+    let nothing = db.optional { ?String, "SELECT NULL" }!;
+    assert(nothing.unwrap().is_none());
+    assert(db.one { i64, "SELECT 1 WHERE 0" } matches error CardinalityErr.NoRows);
+    assert(db.optional { i64, "SELECT 1 UNION ALL SELECT 2" } matches error CardinalityErr.TooManyRows);
+    assert(db.scalar { i64, "SELECT 1, 2" } matches error CardinalityErr.ExpectedSingleColumn);
+    assert(db.one { Person, "SELECT 1 AS id, 'x' AS name" } matches error SqlErr.ColumnNotFound);
+    assert(db.one { String, "SELECT NULL" } matches error SqlErr.NullUnexpected);
+    assert(db.one { i32, "SELECT 2147483648" } matches error SqlErr.TypeMismatch);
+    assert(db.dynamic { "SELECT :bad", id: 3 } matches error SqlErr.InvalidParameter);
+    var cur = db.dynamic { "SELECT :v, ':p'", v: 2 }!;
+    assert(cur.advance()!);
+    assert(cur.column_value(0usize)!.as_i64().unwrap() == 2i64);
+    cur.close()!;
+}
+
+fn save(tx: *session.Session<sqlite.Tx>) -> !SqlErr u64 {
+    tx.execute { "INSERT INTO t VALUES(1)" }
+}
+
+fn abort_tx(tx: *session.Session<sqlite.Tx>) -> !SqlErr void {
+    let touched = tx.execute { "DELETE FROM t" }!;
+    return error SqlErr.TransactionAborted;
+}
+
+use sqlite;
+
+test {
+    var db = session.open(":memory:").unwrap();
+    let changed = db.execute { "CREATE TABLE t(id INTEGER PRIMARY KEY)" }.unwrap();
+    let ok = db.transaction(save);
+    assert(ok matches 1u64!);
+    assert(db.transaction(abort_tx) matches error SqlErr.TransactionAborted);
+    assert(db.scalar { i64, "SELECT count(*) FROM t" } matches 1i64!);
+}
+
+struct Named {
+    ^database.attrs.column("label")
+    name: String,
+}
+
+derive database.FromRow<.sqlite>.use(decoding.by_column_name) for Named;
+
+typealias ByNumber = session.Query<i64, "SELECT :id">;
+
+test {
+    var db = session.open(":memory:").unwrap();
+    assert(ByNumber.one { db.ref, id: 7 } matches 7i64!);
+    var c = db.cursor { "SELECT 'a' AS label" }.unwrap();
+    assert(c.advance().unwrap());
+    let row = Named.as(database.FromRow<.sqlite>).from_row(c.ref).unwrap();
+    assert(row.name.as_str() == "a");
+    c.close().unwrap();
+    let blobs = db.all { Vec<u8>, "SELECT x'0042'" }.unwrap();
+    assert(blobs.len() == 1usize);
+}
+
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+
+test {
+    var bytes = Array<u8, 1>.from_repeat(0u8);
+    let layout = Layout.array(u8, 1u64).unwrap();
+
+    -- Exclusive stack storage stays live through the allocator and every result.
+    var tiny = unsafe { FixedBufferAllocator.from_raw_block(RawBlock.from_ptr(bytes.as_mut_ptr(), layout)) }
+    var db = session.open(":memory:").unwrap();
+    assert(db.all<.A = FixedBufferAllocator, .allocator = tiny.ref> { i64, "SELECT 1" } matches error AllocErr.OutOfMemory);
+}
+
+test {
+    var db = session.open(":memory:").unwrap();
+    let ddl = db.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    let insert = db.execute { "INSERT INTO people(id,name) VALUES(1,'Ada'),(2,'Ada')" }.unwrap();
+    let people = db.table(Person, "people");
+    let found = people.all { name: "Ada", clauses.limit(1i64) }.unwrap();
+    assert(found.len() == 1usize);
+}
+
+use clauses.{asc, desc, limit, offset, order_by}
+use crud.{between, ge, is_null, like}
+
+test {
+    var db = session.open(":memory:").unwrap();
+    let ddl = db.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    let insert = db.execute { "INSERT INTO people(id,name) VALUES(1,'Ada'),(2,'Ada'),(3,'Al')" }.unwrap();
+    let people = db.table(Person, "people");
+    let found = people.all { id: ge(1), name: like("A%"), email: is_null(), order_by { desc(.id), asc(.name) }, limit(1), offset(1) }.unwrap();
+    assert(found.len() == 1usize);
+    assert(found.as_slice().get_ptr(0usize).unwrap().id.* == 2i64);
+    let two = people.all { id: between(1, 2) }.unwrap();
+    assert(two.len() == 2usize);
+    assert(people.all { id: crud.one_of(1, 3, 90) }.unwrap().len() == 2usize);
+    assert(people.all { name: crud.one_of("Ada", "Bob") }.unwrap().len() == 2usize);
+    assert(people.one { id: 1 } matches _!);
+    assert(people.optional { name: "Ada" } matches error CardinalityErr.TooManyRows);
+    assert(people.all { limit(1), limit(2) } matches error SqlErr.InvalidParameter);
+    assert(people.all {}.unwrap().len() == 3usize);
+}
+
+test {
+    run_writes() match {
+        _! => (),
+        error _ => assert(false),
+    }
+}
+
+fn run_writes() -> ![SqlErr, CardinalityErr] void {
+    var db = session.open(":memory:")!;
+    let ddl = db.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT UNIQUE, email TEXT)" }!;
+    let people = db.table(Person, "people");
+    let initial = people.insert { name: "Ada" }!;
+    assert(initial.id == 1i64);
+    assert(people.insert { name: "Ada" } matches error SqlErr.ConstraintViolation);
+    let n = people.by_id(initial.id).update { name: "陈", email: "a@b" }!;
+    assert(n == 1u64);
+    let row = people.one { name: "陈" }!;
+    assert(row.email.unwrap().as_str() == "a@b");
+    let changed = people.filter { name: like("陈%") }.update { id: crud.increment(2) }!;
+    assert(changed == 1u64);
+    assert(people.filter {}.delete() matches error SqlErr.InvalidParameter);
+    assert(people.by_id(3).delete()! == 1u64);
+    assert(people.delete_all()! == 0u64);
+}
+
+const App = schema.Schema { people: Person, archive: Person }
+
+test {
+    var conn = session.open(":memory:").unwrap();
+    let ddl = conn.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    let ddl2 = conn.execute { "CREATE TABLE archive(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    let db = conn.tables(App);
+    assert(db.people.insert { name: "Ada" } matches _!);
+    assert(db.people.all { limit(1) }.unwrap().len() == 1usize);
+    assert(db.archive.all {}.unwrap().is_empty());
+    assert(db.people.one { id: 1 } matches _!);
+}
+
+test {
+    var conn = session.open(":memory:").unwrap();
+    let ddl = conn.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    let db = conn.tables(App);
+    assert(db.people.one {} matches error CardinalityErr.NoRows);
+    assert(db.people.optional {} matches null!);
+    let missing: ?i64 = null;
+    assert(db.people.filter { id: crud.if_present(missing) }.delete() matches error SqlErr.InvalidParameter);
+}
+
+const TxApp = schema.Schema<.E = sqlite.Tx> { people: Person }
+
+test {
+    var conn = session.open(":memory:").unwrap();
+    let ddl = conn.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    var tx = conn.begin().unwrap();
+    do {
+        let db = tx.tables(TxApp);
+        assert(db.people.insert { name: "Ada" } matches _!);
+    }
+    tx.rollback().unwrap();
+    assert(conn.scalar { i64, "SELECT count(*) FROM people" } matches 0i64!);
+}
+
+struct Sale {
+    person: i64,
+    amount: i64,
+}
+
+use projection as sql;
+
+const people_rel = sql.relation(Person, "people", .alias = "p");
+const sales_rel = sql.relation(Sale, "sales", .alias = "s");
+
+const Ranking = sql.Select {
+    sql.from(people_rel),
+    sql.join(sales_rel, sales_rel.col(.person).eq_col(people_rel.col(.id))),
+    sql.select { customer: people_rel.col(.name), total: sql.sum(sales_rel.col(.amount)), sales: sql.count() },
+    sql.filter { sales_rel.col(.amount).ge(.minimum) },
+    sql.group_by { people_rel.col(.id), people_rel.col(.name) },
+    sql.having { sql.count().gt(.threshold) },
+    sql.sort(sql.sum(sales_rel.col(.amount)), .descending = true),
+    sql.take_rows(.max_rows),
+}
+
+test {
+    var conn = session.open(":memory:").unwrap();
+    let a = conn.execute { "CREATE TABLE people(id INTEGER, name TEXT)" }.unwrap();
+    let b = conn.execute { "CREATE TABLE sales(person INTEGER, amount INTEGER)" }.unwrap();
+    let c = conn.execute { "INSERT INTO people VALUES(1,'Ada'),(2,'Bob')" }.unwrap();
+    let d = conn.execute { "INSERT INTO sales VALUES(1,12),(2,9),(1,10)" }.unwrap();
+    let rows = Ranking.all { conn.ref, minimum: 5, threshold: 0, max_rows: 1 }.unwrap();
+    assert(rows.len() == 1usize);
+    let slice = rows.as_slice();
+    let top = slice.get_ptr(0usize).unwrap();
+    assert(top.customer.as_str() == "Ada");
+    assert(top.total.*.unwrap() == 22i64 and top.sales.* == 2i64);
+}
+
+const ranked = Ranking.subquery("ranked");
+const Overall = sql.Select { sql.from(ranked), sql.select { average: sql.avg(ranked.col(.total)), groups: sql.count() } }
+
+test {
+    var conn = session.open(":memory:").unwrap();
+    let a = conn.execute { "CREATE TABLE people(id INTEGER, name TEXT)" }.unwrap();
+    let b = conn.execute { "CREATE TABLE sales(person INTEGER, amount INTEGER)" }.unwrap();
+    let c = conn.execute { "INSERT INTO people VALUES(1,'Ada'),(2,'Bob')" }.unwrap();
+    let d = conn.execute { "INSERT INTO sales VALUES(1,12),(2,9),(1,10)" }.unwrap();
+    let rows = Overall.all { conn.ref, minimum: 5, threshold: 0, max_rows: 2 }.unwrap();
+    let slice = rows.as_slice();
+    let result = slice.get_ptr(0usize).unwrap();
+    assert(result.average.*.unwrap() == 15.5 and result.groups.* == 2i64);
+}
+
+struct EntryView {
+    id: i64,
+    label: str,
+    data: Slice<u8>,
+    extra: ?str,
+}
+
+fn visit_entry(v: EntryView) -> !SqlErr bool {
+    assert(v.id == 1i64 and v.label == "borrowed" and v.data.len() == 2usize and v.extra.is_none());
+    false
+}
+
+test {
+    var db = session.open(":memory:").unwrap();
+    var rows = db.rows { String, "SELECT :x UNION ALL SELECT 'next'", x: "first" }.unwrap();
+    let first = rows.next().unwrap().unwrap();
+    assert(rows.next().unwrap().unwrap().as_str() == "next");
+    assert(rows.next().unwrap().is_none());
+    rows.close().unwrap();
+    assert(first.as_str() == "first");
+    let stream =
+        db.views { EntryView, "SELECT 1 AS id, 'borrowed' AS label, x'007f' AS data, NULL AS extra UNION ALL SELECT 2, 'later', x'01', 'y'" }
+            .unwrap();
+    assert(stream.each(visit_entry) matches _!);
+}
+
+enum VisitErr {
+    Stop,
+}
+
+fn stop_after_two(n: i64) -> !VisitErr bool {
+    return error VisitErr.Stop while n == 2i64;
+    true
+}
+
+struct MaybeView {
+    note: ?str,
+    data: ?Slice<u8>,
+}
+
+fn check_view(v: MaybeView) -> !SqlErr bool {
+    assert(v.note.unwrap() == "note" and v.data.unwrap().len() == 2usize);
+    true
+}
+
+test {
+    var db = session.open(":memory:").unwrap();
+    let rows = db.rows { i64, "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 'bad'" }.unwrap();
+    assert(rows.each(stop_after_two) matches error VisitErr.Stop);
+    let stream = db.views { MaybeView, "SELECT :name AS note, x'0041' AS data", name: "note" }.unwrap();
+    assert(stream.each(check_view) matches _!);
+    let bad = db.views { MaybeView, "SELECT 4 AS note, NULL AS data" }.unwrap();
+    assert(bad.each(check_view) matches error SqlErr.TypeMismatch);
+}

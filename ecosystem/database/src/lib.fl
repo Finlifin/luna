@@ -6,7 +6,7 @@
     connection/transaction protocols, and domain metadata attributes (`attrs`).
 -}
 pub use errors.SqlErr;
-pub use traits.{Connection, FromRow, FromSql, RowAccessor, SqlParamSink, ToSql, Transaction}
+pub use traits.{Connection, Executor, FromRow, FromSql, RowAccessor, RowCursor, SqlParamSink, ToSql, Transaction}
 pub use types.{IsolationLevel, SqlValueRef}
 
 pub mod attrs {

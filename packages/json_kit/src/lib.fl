@@ -9,8 +9,18 @@
 -}
 pub use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_into, to_json_string, to_json_vec, to_json_writer}
 pub use deriving.{deserialize_json, from_json, json_schema, serialize_json, without_allocation}
-pub use dom.{JsonBorrowedDoc, JsonDoc, JsonEntry, JsonNode, JsonNodeId, JsonSpan, parse_json, parse_json_borrowed, write_escaped_json_str}
-pub use errors.JsonErr;
+pub use dom.{
+    JsonBorrowedDoc,
+    JsonDoc,
+    JsonEntry,
+    JsonNode,
+    JsonNodeId,
+    JsonSpan,
+    parse_json,
+    parse_json_borrowed,
+    write_escaped_json_str,
+}
+pub use errors.{JsonDiagnostic, JsonErr, JsonLocation}
 pub use reader.{JsonCursorAlloc, JsonRawReader, RawKeySpan}
 pub use scanner.{JsonScanner, JsonToken, JsonTokenKind, JsonTokenSpan, is_json_ws, on_json_token, scan_json_stream}
 
@@ -29,8 +39,11 @@ pub use serialization.{
     SerializeErr,
 }
 pub use std.string.CowStr as JsonStr;
+pub use string.JsonString;
+pub use value.{JsonDocument, JsonEntries, JsonKind, JsonValue, JsonValues}
 pub use writer.JsonRawSink;
 
+use builtin.fmt.Display;
 use conformance_tests;
 use std.mem.ArenaAllocator;
 use std.prelude.*;
@@ -1043,4 +1056,75 @@ test json_borrowed_dom_zero_copy_and_escapes {
         expect(a.to_bits() == b.to_bits());
         fi = fi.wrapping_add(1usize);
     }
+}
+
+test json_value_navigation {
+    let input = "{\"users\":[{\"name\":\"Ada\",\"id\":7}],\"x\":null,\"x\":false}";
+    let doc = parse_json(input).unwrap();
+    let root = doc.root();
+    let users = root.get("users");
+    std.panic.assert(users.len() matches 1usize?);
+    std.panic.assert(users.at(0usize).get("name").as_str().unwrap() == "Ada");
+    std.panic.assert(users.at(1usize).get("id").is_missing());
+    std.panic.assert(root.kind() matches .object);
+    std.panic.assert(root.key_at(1usize).unwrap() == "x");
+    std.panic.assert(root.value_at(1usize).is_null());
+    std.panic.assert(root.get("x").as_bool() matches false?);
+    std.panic.assert(doc.at_pointer("/users/0/id").unwrap().as_i64() matches 7i64?);
+    let borrowed = parse_json_borrowed(input).unwrap();
+    std.panic.assert(borrowed.root().get("users").at(0usize).get("name").as_str().unwrap() == "Ada");
+    var count = 0usize;
+    for (key, value) in borrowed.root().entries() {
+        if key == "x" {
+            std.panic.assert(value.is_null() == (count == 0usize));
+            count += 1usize;
+        }
+    }
+    std.panic.assert(count == 2usize);
+    var sum = 0i64;
+    for user in users.values() {
+        sum += user.get("id").as_i64().unwrap();
+    }
+    std.panic.assert(sum == 7i64);
+    std.panic.assert(doc.at_pointer("no slash") matches error .InvalidPointer);
+    std.panic.assert(borrowed.at_pointer("/absent").unwrap().is_missing());
+    var arena = ArenaAllocator.new();
+    let extra = parse_json_borrowed<.A = ArenaAllocator, .allocator = arena.ref>("{\"a\\u002fb\":1.5}")! { _ => fail(), }
+    std.panic.assert(extra.root().key_at(0usize).unwrap() == "a/b");
+    std.panic.assert(extra.at_pointer("/a~1b").unwrap().as_f64() matches 1.5f64?);
+}
+
+test json_diagnostic_nested_separator_and_unicode {
+    let input = "{\r\n  \"猫\" 7}";
+    let err = parse_json(input) match {
+        _! => fail(),
+        error e => e,
+    }
+    let report = err.diagnose(input);
+    let loc = report.location.unwrap();
+    std.panic.assert(loc.line == 2u64 and loc.column == 7u64);
+    std.panic.assert(loc.offset == 11u64 and loc.found matches 55u8?);
+    std.panic.assert(report.expected == "a colon");
+    let eof = JsonErr.UnexpectedEof.diagnose("[1,");
+    std.panic.assert(eof.location.unwrap().offset == 3u64);
+    let trailing = JsonErr.TrailingCharacters.diagnose("null  false");
+    std.panic.assert(trailing.location.unwrap().column == 7u64);
+    let depth = JsonErr.DepthLimitExceeded.diagnose("[[]]", .max_depth = 1usize);
+    std.panic.assert(depth.location.unwrap().offset == 1u64);
+    let missing = JsonDiagnostic.from_decode("{}", DeserializeErr.MissingField);
+    std.panic.assert(missing.message == "missing required field");
+}
+
+test diagnostic_points_to_bad_lexeme_and_formats {
+    let esc = JsonErr.InvalidEscape.diagnose("[\"a\\q\"]");
+    std.panic.assert(esc.location.unwrap().offset == 4u64);
+    let hex = JsonErr.InvalidEscape.diagnose("\"\\u12G4\"");
+    std.panic.assert(hex.location.unwrap().offset == 5u64);
+    let number = JsonErr.InvalidNumber.diagnose("[1e+]");
+    std.panic.assert(number.location.unwrap().offset == 4u64);
+    let literal = JsonErr.UnexpectedToken.diagnose("  trxe");
+    std.panic.assert(literal.location.unwrap().offset == 4u64);
+    var out = String.new();
+    number.fmt(out.ref).unwrap();
+    std.panic.assert(out.as_str() == "invalid JSON number at line 1, column 5 (byte 4), expected a JSON number");
 }

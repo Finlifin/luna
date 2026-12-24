@@ -11,3 +11,17 @@
 - `FixedBufferAllocator`：基于调用方传入 `RawBlock` 的非拥有式 bump 分配器，追踪活跃非零分配数量与尾块原地扩展／回收，并在容量耗尽时返回 `AllocErr.OutOfMemory`。
 - `ArenaAllocator<.Backing: Type = DefaultAllocator, quote .backing: lift *Backing = DefaultAllocator.default>`：基于侵入式链表块的组合式区域分配器，从运行时依赖的 `.backing` 分配器申请块，并在 `reset()` 或 `Drop` 时将全部块归还给 `.backing`。
 - `Box<T, .A: Type = DefaultAllocator, quote .allocator: lift *A = DefaultAllocator.default>`：采用运行时依赖类型的单所有权（`Once`）堆分配包装，在 `Drop` 时通过环境参数交付的 `allocator` 释放块而不在容器本体存储分配器指针（零存储开销），并提供 `new`、`into_inner`、`replace`、`set`、`get`、`address`、`layout`。
+
+## 中块复用
+
+普通对齐下，超过 32 KiB 且不超过 512 KiB 的请求使用一个段内连续的 1–8 个 64 KiB 切片。每个 2 MiB 段可分配 31 个切片。段池优先从保留物理页的段满足中块请求。空闲切片仍可用于小块页或相邻原地扩容，段整体解除映射前会从优先列表移除。复用页交给 `allocate_zeroed` 时显式清零。
+
+段池起初为中块保留两个段的预算。在 32 次请求中，预算已用完且连续空间不足的情况达到四次时，预算增加一段，上限为五段，最多覆盖 155 个数据切片（约 9.69 MiB）。整段空闲映射仍只缓存四个。Linux x86-64 上由中块申请触发检查，间隔至少 64 ms。约 500 ms 未被复用的段会退出优先列表并回收空闲页。持续未命中时可提前替换已冷却的段。静止进程不启用后台线程。
+
+- `std.mem.MimAllocator.medium_stats()` 返回全局共享堆的 `MediumStats` 快照。`warm_segments` 是优先段数，`segment_limit` 是当前预算。二者均不等于常驻内存。
+- 对同一段时间内的两次快照取差值，`warm_hits / requests` 给出中块申请命中优先段的比例。`segment_visits / requests` 统计每次中块申请平均访问的链表节点数，包含在部分空闲列表里跳过的优先段。`cold_releases` 统计未保留的中块释放次数，包含缩容尾块。命中优先段不保证所有页都已驻留。
+- `pool_locks` 统计段池加锁次数，包括小块取还页、原地扩容和回收，读取快照本身除外。`contended_locks` 统计首次尝试失败的次数。Linux x86-64 上的 `wait_ticks` 用 TSC 估算首次失败至成功加锁的累计等待，其他目标返回零。这些计数器按 `u64` 回绕。
+- 进程收到内存压力通知或即将长时间休眠时可调用 `std.mem.MimAllocator.trim()`，尽力回收优先段的空闲页、整段空闲映射和大块缓存。此操作不影响活跃块，也不要求调用者停止其他线程。并发分配可以重新填充缓存。Linux x86-64 之外的目标仍依照各自平台的整段释放能力。
+- 申请新段、申请大块或对大块重新映射时遇到 `OutOfMemory`，分配器主动回收一次并重试一次。失败时保留旧块所有权，继续按原有分配器错误契约交付。
+
+在仓库根目录运行 `python3 -B tests/allocator/check.py`，以 stage 0 和本地 sysroot 验证大小边界、清零、缩放和段回收。Linux x86-64 上另验证跨线程释放与并发回收，通过 procfs 检查突发释放后的 RSS 和重复写入时的轻微缺页，并只对独立测试子进程设置地址空间上限来验证内存不足和恢复。

@@ -1,0 +1,82 @@
+-- Standalone native process so no other test can occupy a just-released run.
+use std.mem.{Allocator, Layout, MimAllocator, RawBlock}
+use std.prelude.*;
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+fn layout(bytes: usize, align: usize) -> Layout {
+    let value? = Layout.new(bytes.as(u64), align.as(u64)) else { fail() }
+    value
+}
+
+fn roundtrip(bytes: usize, align: usize) {
+    var heap = MimAllocator {}
+    let request = layout(bytes, align);
+    let a = heap.ref.as(Allocator).allocate(request)! { _ => fail(), }
+    unsafe {
+        builtin.mem.write_bytes(a.ptr(), 91u8, bytes);
+        heap.ref.as(Allocator).deallocate(a);
+    }
+    let b = heap.ref.as(Allocator).allocate_zeroed(request)! { _ => fail(), }
+    if b.address() % align != 0usize { fail() }
+    unsafe {
+        let ptr = b.ptr();
+        for i in 0usize..bytes {
+            if ptr.padding_add(i).* != 0u8 { fail() }
+        }
+        heap.ref.as(Allocator).deallocate(b);
+    }
+}
+
+fn resize() {
+    var heap = MimAllocator {}
+    let full = layout(524288usize, 65536usize);
+    let half = layout(262144usize, 65536usize);
+    let a = heap.ref.as(Allocator).allocate(full)! { _ => fail(), }
+    unsafe {
+        builtin.mem.write_bytes(a.ptr(), 71u8, 524288usize);
+        let b = heap.ref.as(Allocator).reallocate(a, half)! { _ => fail(), }
+        let addr = b.address();
+        let c = heap.ref.as(Allocator).reallocate(b, full)! { _ => fail(), }
+        if c.address() != addr or c.ptr().* != 71u8 or c.ptr().padding_add(262143usize).* != 71u8 { fail() }
+        heap.ref.as(Allocator).deallocate(c);
+    }
+}
+
+fn churn() {
+    var heap = MimAllocator {}
+    var blocks = Vec<RawBlock>.with_capacity(96usize);
+    for pass in 0usize..4usize {
+        for i in 0usize..96usize {
+            let request = layout((1usize + i % 8usize) * 65536usize, 16usize);
+            let b = heap.ref.as(Allocator).allocate(request)! { _ => fail(), }
+            unsafe { b.ptr().* = i.as(u8); }
+            blocks.ref.push(b);
+        }
+        -- Interleave segment eviction and reuse in opposite orders.
+        for j in 0usize..96usize {
+            let idx = if pass % 2usize == 0usize { 95usize - j } else { 0usize }
+            let b? = blocks.ref.remove(idx) else { fail() }
+            let expected = if pass % 2usize != 0usize { j } else { idx }
+            unsafe {
+                if b.ptr().* != expected.as(u8) { fail() }
+                heap.ref.as(Allocator).deallocate(b);
+            }
+        }
+        resize();
+    }
+}
+
+pub fn main() -> i32 {
+    resize();
+    roundtrip(32768usize, 8usize);
+    roundtrip(32769usize, 8usize);
+    roundtrip(17usize, 65536usize);
+    roundtrip(65537usize, 65536usize);
+    roundtrip(524288usize, 65536usize);
+    roundtrip(524289usize, 8usize);
+    churn();
+    0i32
+}

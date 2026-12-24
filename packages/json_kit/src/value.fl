@@ -1,0 +1,200 @@
+use builtin.iterator.emit_item;
+use dom.{JsonBorrowedDoc, JsonDoc, JsonNodeId}
+use std.mem.Allocator;
+use std.prelude.*;
+
+-- A view borrows its document. Strings keep their original backing storage.
+pub struct JsonValue where D: Type {
+    doc: *D,
+    id: ?JsonNodeId,
+}
+
+derive Clone, Copy for JsonValue<D> where D: Type;
+
+pub enum JsonKind {
+    missing,
+    null_value,
+    boolean,
+    integer,
+    float,
+    string,
+    array,
+    object,
+}
+
+derive Clone, Copy, Eq, Debug for JsonKind;
+
+-- Storage contract used by the read-only value view.
+pub trait JsonDocument {
+    fn value_kind(*self, id: JsonNodeId) -> JsonKind;
+    fn value_len(*self, id: JsonNodeId) -> ?usize;
+    fn lookup_field(*self, id: JsonNodeId, key: str) -> ?JsonNodeId;
+    fn lookup_index(*self, id: JsonNodeId, index: usize) -> ?JsonNodeId;
+    fn member_key(*self, id: JsonNodeId, index: usize) -> &self ?str;
+    fn member_id(*self, id: JsonNodeId, index: usize) -> ?JsonNodeId;
+    fn read_bool(*self, id: JsonNodeId) -> ?bool;
+    fn read_i64(*self, id: JsonNodeId) -> ?i64;
+    fn read_f64(*self, id: JsonNodeId) -> ?f64;
+    fn read_str(*self, id: JsonNodeId) -> &self ?str;
+}
+
+derive fn document_view for JsonDocument {
+    fn value_kind(*self, id: JsonNodeId) -> JsonKind {
+        self.kind_at(id)
+    }
+
+    fn value_len(*self, id: JsonNodeId) -> ?usize {
+        let len: ?usize = self.array_len(id);
+        if len is count? do { return count; }
+        self.object_len(id)
+    }
+
+    fn lookup_field(*self, id: JsonNodeId, key: str) -> ?JsonNodeId {
+        self.get_field(id, key)
+    }
+
+    fn lookup_index(*self, id: JsonNodeId, index: usize) -> ?JsonNodeId {
+        self.get_index(id, index)
+    }
+
+    fn member_key(*self, id: JsonNodeId, index: usize) -> &self ?str {
+        self.object_entry_key(id, index)
+    }
+
+    fn member_id(*self, id: JsonNodeId, index: usize) -> ?JsonNodeId {
+        self.object_entry_value(id, index)
+    }
+
+    fn read_bool(*self, id: JsonNodeId) -> ?bool {
+        self.as_bool(id)
+    }
+
+    fn read_i64(*self, id: JsonNodeId) -> ?i64 {
+        self.as_i64(id)
+    }
+
+    fn read_f64(*self, id: JsonNodeId) -> ?f64 {
+        self.as_f64(id)
+    }
+
+    fn read_str(*self, id: JsonNodeId) -> &self ?str {
+        self.as_str(id)
+    }
+}
+
+derive JsonDocument.use(document_view) for JsonDoc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A;
+derive JsonDocument.use(document_view) for JsonBorrowedDoc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A;
+
+impl JsonValue<D> where D :- JsonDocument {
+    pub fn id(self) -> ?JsonNodeId {
+        self.id
+    }
+
+    pub fn is_missing(self) -> bool {
+        self.id matches null
+    }
+
+    pub fn is_null(self) -> bool {
+        self.kind() matches .null_value
+    }
+
+    pub fn kind(self) -> JsonKind {
+        let id? = self.id else { return JsonKind.missing; }
+        self.doc.value_kind(id)
+    }
+
+    pub fn get(self, key: str) -> &self Self {
+        let id? = self.id else { return self; }
+        Self { doc: self.doc, id: self.doc.lookup_field(id, key) }
+    }
+
+    pub fn at(self, index: usize) -> &self Self {
+        let id? = self.id else { return self; }
+        Self { doc: self.doc, id: self.doc.lookup_index(id, index) }
+    }
+
+    pub fn len(self) -> ?usize {
+        let id? = self.id else { return null; }
+        self.doc.value_len(id)
+    }
+
+    -- Arrays yield their elements. Objects yield values in source
+    -- order, including repeated keys. Scalars and missing views are empty.
+    pub fn values(self) -> &self JsonValues<D> {
+        JsonValues<D> { parent: self }
+    }
+
+    pub fn entries(self) -> &self JsonEntries<D> {
+        JsonEntries<D> { parent: self }
+    }
+
+    pub fn key_at(self, index: usize) -> &self ?str {
+        let id? = self.id else { return null; }
+        self.doc.member_key(id, index)
+    }
+
+    pub fn value_at(self, index: usize) -> &self Self {
+        let id? = self.id else { return self; }
+        Self { doc: self.doc, id: self.doc.member_id(id, index) }
+    }
+
+    pub fn as_bool(self) -> ?bool {
+        let id? = self.id else { return null; }
+        self.doc.read_bool(id)
+    }
+
+    pub fn as_i64(self) -> ?i64 {
+        let id? = self.id else { return null; }
+        self.doc.read_i64(id)
+    }
+
+    pub fn as_f64(self) -> ?f64 {
+        let id? = self.id else { return null; }
+        self.doc.read_f64(id)
+    }
+
+    pub fn as_str(self) -> &self ?str {
+        let id? = self.id else { return null; }
+        self.doc.read_str(id)
+    }
+}
+
+pub struct JsonValues where D: Type {
+    parent: JsonValue<D>,
+}
+
+impl Iterator for JsonValues<D> where D :- JsonDocument {
+    assoc Item: Type = JsonValue<D>;
+
+    inline fn iterate(self) -> #emit_item<JsonValue<D>> void {
+        let parent = self.parent;
+        let count = parent.len().unwrap_or(0usize);
+        let array = parent.kind() matches .array;
+        var i = 0usize;
+        while i < count {
+            let child = if array { parent.at(i) } else { parent.value_at(i) }
+            emit_item(child)#;
+            i += 1usize;
+        }
+    }
+}
+
+pub struct JsonEntries where D: Type {
+    parent: JsonValue<D>,
+}
+
+impl Iterator for JsonEntries<D> where D :- JsonDocument {
+    assoc Item: Type = Tuple<str, JsonValue<D>>;
+
+    inline fn iterate(self) -> #emit_item<Tuple<str, JsonValue<D>>> void {
+        let parent = self.parent;
+        let object = parent.kind() matches .object;
+        let count = parent.len().unwrap_or(0usize);
+        var i = 0usize;
+        while object and i < count {
+            let key? = parent.key_at(i) else { break; }
+            emit_item((key, parent.value_at(i)))#;
+            i += 1usize;
+        }
+    }
+}

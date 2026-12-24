@@ -6,7 +6,7 @@
 pub const PACKAGE = {
     namespace: "lang.flurry",
     name: "database",
-    version: "0.1.0",
+    version: "0.2.0",
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Thin database connection, query, transaction, and row mapping protocols for Flurry",

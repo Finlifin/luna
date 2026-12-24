@@ -1,0 +1,154 @@
+use crud.quoted;
+use projection.{Relation, concat, relation}
+use std.prelude.*;
+
+pub struct Definition {
+    pub name: str,
+    pub ddl: str,
+    indexes: meta.List<str>,
+    columns: meta.Object,
+}
+
+pub struct Column {
+    ty: Type,
+    suffix: str,
+    primary: bool,
+    unique: bool,
+}
+
+pub struct Index {
+    keys: meta.List<Symbol>,
+}
+
+comptime fn Owned(t: Type) -> Type {
+    if t == str {
+        return String;
+    }
+    if t == ?str {
+        return ?String;
+    }
+    t
+}
+
+comptime fn storage(t: Type) -> str {
+    if t == i32 or t == i64 or t == bool or t == ?i32 or t == ?i64 or t == ?bool {
+        return " INTEGER";
+    }
+    if t == f64 or t == ?f64 {
+        return " REAL";
+    }
+    if t == String or t == ?String {
+        return " TEXT";
+    }
+    if t == Vec<u8> or t == ?Vec<u8> {
+        return " BLOB";
+    }
+    meta.compilation.err("unsupported SQLite column type")
+}
+
+comptime fn plain(t: Type) -> Column {
+    Column { ty: Owned(t), suffix: "", primary: false, unique: false }
+}
+
+pub comptime fn primary_key(t: Type) -> Column {
+    if Type.predicates.is_optional(t) {
+        meta.compilation.err("primary key cannot be nullable")
+    }
+    var c = plain(t);
+    c.primary = true;
+    c.unique = true;
+    c.suffix = " PRIMARY KEY";
+    c
+}
+
+pub comptime fn unique(t: Type) -> Column {
+    var c = plain(t);
+    c.unique = true;
+    c.suffix = " UNIQUE";
+    c
+}
+
+pub comptime fn default_value(value: bool) -> Column {
+    var c = plain(bool);
+    c.suffix = if value { " DEFAULT 1" } else { " DEFAULT 0" }
+    c
+}
+
+pub comptime fn references(target: Definition, key: Symbol) -> Column {
+    let parent? = target.columns.get(key, Column) else { meta.compilation.err("missing foreign key target") }
+    if not parent.unique {
+        meta.compilation.err("expected a unique foreign key target")
+    }
+    var c = plain(parent.ty);
+    c.suffix = concat(" REFERENCES ", quoted(target.name), "(", quoted(meta.symbol_to_str(key)), ")");
+    c
+}
+
+pub comptime fn index(...keys: meta.List<Symbol>) -> Index = Index { keys: keys }
+
+impl Definition {
+    pub pure comptime fn Row(self) -> Type {
+        var b = meta.StructBuilder.new(.name = meta.str_to_symbol(concat("Row_", self.name)));
+        for key in self.columns.keys() {
+            let col = self.columns.get(key, Column).unwrap();
+            b.add_field(key, col.ty);
+        }
+        b.Build()
+    }
+
+    pub comptime fn source(self) -> Relation = relation(self.Row(), self.name);
+}
+
+pub comptime fn table(name: str, ...indexes: meta.List<Index>, ...fields: meta.Object) -> Definition {
+    if name.is_empty() or fields.len() == 0 {
+        meta.compilation.err("expected a named table with columns")
+    }
+    var columns: meta.Object = {}
+    let target = quoted(name);
+    var text = concat("CREATE TABLE ", target, " (");
+    var has_key = false;
+    for key in fields.keys() {
+        let col = fields.get(key, Type) match {
+            t? => plain(t),
+            null =>
+                fields.get(key, Column) match {
+                    c? => c,
+                    null => meta.compilation.err("expected a column type or descriptor"),
+                },
+        }
+        if col.primary and has_key {
+            meta.compilation.err("duplicate primary key")
+        }
+        has_key = has_key or col.primary;
+        let label = quoted(meta.symbol_to_str(key));
+        if columns.len() > 0 {
+            text = concat(text, ", ");
+        }
+        text = concat(text, label, storage(col.ty));
+        if not Type.predicates.is_optional(col.ty) {
+            text = concat(text, " NOT NULL");
+        }
+        text = concat(text, col.suffix);
+        if col.ty == bool or col.ty == ?bool {
+            text = concat(text, " CHECK (", label, " IN (0, 1))");
+        }
+        columns = columns.append(col, .key = key);
+    }
+    var statements: meta.List<str> = [];
+    for item in indexes {
+        if item.keys.len() == 0 {
+            meta.compilation.err("empty index")
+        }
+        var list = "";
+        for key in item.keys {
+            let _? = columns.get(key, Column) else { meta.compilation.err("unknown index column") }
+            if not list.is_empty() {
+                list = concat(list, ", ");
+            }
+            list = concat(list, quoted(meta.symbol_to_str(key)));
+        }
+        let index_name = quoted(concat("idx_", name, "_", meta.int_to_str(statements.len())));
+        statements.append(concat("CREATE INDEX ", index_name, " ON ", target, " (", list, ")"));
+    }
+    Definition { name: name, ddl: concat(text, ")"), indexes: statements, columns: columns }
+}

@@ -1,0 +1,97 @@
+use std.mem.{Allocator, Layout, MimAllocator, RawBlock}
+use std.prelude.*;
+use std.thread;
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+fn layout(size: usize) -> Layout {
+    let request? = Layout.new(size.as(u64), 16u64) else { fail() }
+    request
+}
+
+fn bytes(index: usize) -> usize {
+    if index % 9usize == 0usize { 960usize } else { (index % 9usize - 1usize) * 65536usize + 49152usize }
+}
+
+fn produce(count: usize) -> Vec<RawBlock> {
+    var heap = MimAllocator {}
+    var blocks = Vec<RawBlock>.with_capacity(count);
+    for i in 0usize..count {
+        let size = bytes(i);
+        let block = heap.ref.as(Allocator).allocate_zeroed(layout(size))! { _ => fail(), }
+        unsafe {
+            let ptr = block.ptr();
+            var offset = 0usize;
+            while offset < size {
+                if ptr.padding_add(offset).* != 0u8 { fail() }
+                ptr.padding_add(offset).* = (i + 1usize).as(u8);
+                offset = offset + 4096usize;
+            }
+        }
+        blocks.ref.push(block);
+    }
+    blocks
+}
+
+fn consume(input: Vec<RawBlock>) -> usize {
+    var blocks = input;
+    var heap = MimAllocator {}
+    let count = blocks.ref.len();
+    for j in 0usize..count {
+        let i = count - 1usize - j;
+        let size = bytes(i);
+        let block? = blocks.ref.pop() else { fail() }
+        let target = if i % 2usize == 0usize { size + 65536usize } else { size / 2usize }
+        unsafe {
+            let next = heap.ref.as(Allocator).reallocate(block, layout(target))! { _ => fail(), }
+            let ptr = next.ptr();
+            var offset = 0usize;
+            while offset < size and offset < target {
+                if ptr.padding_add(offset).* != (i + 1usize).as(u8) { fail() }
+                offset = offset + 4096usize;
+            }
+            heap.ref.as(Allocator).deallocate(next);
+        }
+    }
+    count
+}
+
+fn reclaim(rounds: usize) -> usize {
+    for i in 0usize..rounds {
+        MimAllocator.trim();
+        let stats = MimAllocator.medium_stats();
+        if stats.warm_segments > stats.segment_limit { fail() }
+        thread.yield_now();
+    }
+    rounds
+}
+
+pub fn main() -> i32 {
+    let before = MimAllocator.medium_stats();
+    -- Keep mixed-size blocks alive through every trim and thread exit.
+    let pinned = produce(11usize);
+    for pass in 0usize..16usize {
+        let count = 36usize + pass;
+        let a = thread.spawn_with(count, produce)! { _ => fail(), }
+        let b = thread.spawn_with(count, produce)! { _ => fail(), }
+        -- Both owners exit before other threads resize and free their blocks.
+        let first = a.join()! { _ => fail(), }
+        let second = b.join()! { _ => fail(), }
+        let worker = thread.spawn_with(first, consume)! { _ => fail(), }
+        let pressure = thread.spawn_with(64usize, reclaim)! { _ => fail(), }
+        if consume(second) != count { fail() }
+        let consumed = worker.join()! { _ => fail(), }
+        let trimmed = pressure.join()! { _ => fail(), }
+        if consumed != count or trimmed != 64usize { fail() }
+    }
+    if consume(pinned) != 11usize { fail() }
+    let stats = MimAllocator.medium_stats();
+    if stats.requests <= before.requests or stats.warm_hits > stats.requests { fail() }
+    if stats.segment_visits < stats.warm_hits { fail() }
+    if stats.pool_locks < stats.requests or stats.contended_locks > stats.pool_locks { fail() }
+    MimAllocator.trim();
+    if MimAllocator.medium_stats().warm_segments != 0usize { fail() }
+    0i32
+}

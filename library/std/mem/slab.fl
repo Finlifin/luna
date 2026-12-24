@@ -2,6 +2,7 @@ use asm.x86.X86;
 use mem.allocator.{AllocErr, Allocator, RawBlock}
 use mem.layout.Layout;
 use mem.page;
+use sys;
 use sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
 
 {-
@@ -20,7 +21,7 @@ use sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
     - Dual fast-path allocation: intrusive free-list head pop first, then linear
       bump pointer inside fresh 64 KiB pages.
     - O(1) lock-free in-place `reallocate` when staying in the same size class,
-      and `mremap(MREMAP_MAYMOVE)` for huge (> 32 KiB) allocations.
+      medium runs of 1..8 slices (through 512 KiB), then page mappings.
     - Cache-line-padded bin locks. Small classes have several process-wide
       shards. A live page belongs to exactly one shard, including when the
       allocating thread exits. Lock order is bin lock then segment pool lock.
@@ -46,7 +47,7 @@ const SHARDED_SLOTS: usize = SHARDED_BINS * SHARDS_PER_BIN;
 const BIN_SLOTS: usize = SHARDED_SLOTS + NUM_BINS - SHARDED_BINS;
 const BIN_STRIDE: usize = 64;
 const SEG_POOL_OFFSET: usize = BIN_SLOTS * BIN_STRIDE;
-const LARGE_CACHE_OFFSET: usize = SEG_POOL_OFFSET + 64usize;
+const LARGE_CACHE_OFFSET: usize = SEG_POOL_OFFSET + ((Type.size_of(SegmentPool) + 63usize) / 64usize) * 64usize;
 const LARGE_CACHE_ENTRIES_OFFSET: usize = LARGE_CACHE_OFFSET + 32usize;
 const LARGE_CACHE_ENTRY_STRIDE: usize = 24;
 const MAX_LARGE_CACHE_ENTRIES: usize = 32;
@@ -56,6 +57,11 @@ const MAX_LARGE_CACHE_BYTES: usize = 16777216; -- 16 MiB total cached jumbo-bloc
 const PAGE_META_BASE_OFFSET: usize = 64;     -- after SegmentHeader
 const PAGE_META_STRIDE: usize = 64;          -- 1 cache line per PageMeta
 const MAX_CACHED_EMPTY_SEGS: usize = 4;
+const BASE_WARM_SEGMENTS: usize = 2;
+-- Bound eligible data at 155 slices (9.6875 MiB) even during bursts.
+const MAX_WARM_SEGMENTS: usize = 5;
+const SWEEP_MS: u64 = 64;
+const IDLE_MS: u64 = 500;
 
 -- Atomic ordering tags matching `builtin.atomics`:
 -- 0 = relaxed, 1 = acquire, 2 = release
@@ -80,6 +86,12 @@ struct SegmentPool {
     partial_head: usize,
     empty_head: usize,
     empty_count: usize,
+    warm_head: usize,
+    stats: MediumStats,
+    samples: u32,
+    misses: u32,
+    now_ms: u64,
+    last_sweep_ms: u64,
 }
 
 struct LargeCacheHeader {
@@ -102,6 +114,9 @@ struct SegmentHeader {
     used_pages: u32,
     in_partial_list: u32,
     magic: u32,
+    next_warm: usize,
+    warm: u32,
+    last_hit_ms: u64,
 }
 
 struct PageMeta {
@@ -220,20 +235,22 @@ pure fn run_bitmask(start_idx: usize, run_pages: usize) -> u32 {
 
 -- Find lowest slice index `1..=(32 - run_pages)` whose contiguous `run_pages` bits are all 1.
 pure fn find_contiguous_run(free_mask: u32, run_pages: usize) -> ?usize {
-    if run_pages == 0 or run_pages > 31 {
+    if free_mask == 0u32 or run_pages == 0 or run_pages > 31 {
         return null;
     }
-    let max_start = 32 - run_pages;
-    let base_mask = builtin.math.wrapping_sub(builtin.math.wrapping_shl(1u32, usize_to_u32_raw(run_pages)), 1u32);
-    var s: usize = 1;
-    while s <= max_start {
-        let m = builtin.math.wrapping_shl(base_mask, usize_to_u32_raw(s));
-        if builtin.math.bit_and(free_mask, m) == m {
-            return s;
-        }
-        s = s + 1;
+    -- Bit i survives iff a run of width slices starts at i. Overlap
+    -- the last two windows for non-power-of-two lengths. Slice 0 is
+    -- metadata and is always clear in the free mask.
+    var starts = free_mask;
+    var width = 1usize;
+    while width < run_pages {
+        let remaining = run_pages - width;
+        let shift = if remaining < width { remaining } else { width }
+        starts = builtin.math.bit_and(starts, builtin.math.wrapping_shr(starts, usize_to_u32_raw(shift)));
+        return null while starts == 0u32;
+        width = width + shift;
     }
-    null
+    u32_to_usize_raw(builtin.math.trailing_zeros<u32>(starts))
 }
 
 -- ── Lightweight Atomic TTAS Spinlock ─────────────────────────────────────────
@@ -259,15 +276,43 @@ unsafe fn spin_lock_addr(lock_addr: usize) {
     if builtin.atomics.atomic_cmpxchg<u64>(ptr, expected.ref, 1, ORD_ACQUIRE, ORD_RELAXED) {
         return;
     }
+    spin_lock_slow(ptr);
+}
+
+unsafe fn spin_lock_slow(ptr: *u64) {
     while true {
         while builtin.atomics.atomic_load<u64>(ptr, ORD_RELAXED) != 0 {
             cpu_pause();
         }
-        expected = 0;
+        var expected: u64 = 0;
         if builtin.atomics.atomic_cmpxchg_weak<u64>(ptr, expected.ref, 1, ORD_ACQUIRE, ORD_RELAXED) {
             return;
         }
     }
+}
+
+-- Estimate waiting only after a failed fast path. These are reference
+-- ticks, not CPU cycles. No clock syscall while holding the lock.
+unsafe fn pool_ticks() -> u64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        X86.rdtsc'intrinsic().as(u64)
+    } else {
+        0u64
+    }
+}
+
+unsafe fn lock_pool(pool: *SegmentPool) {
+    var expected: u64 = 0;
+    if not builtin.atomics.atomic_cmpxchg<u64>(pool.lock, expected.ref, 1, ORD_ACQUIRE, ORD_RELAXED) {
+        let start = pool_ticks();
+        spin_lock_slow(pool.lock);
+        let end = pool_ticks();
+        if end > start {
+            pool.stats.wait_ticks.* = pool.stats.wait_ticks.*.wrapping_add(end - start);
+        }
+        pool.stats.contended_locks.* = pool.stats.contended_locks.*.wrapping_add(1u64);
+    }
+    pool.stats.pool_locks.* = pool.stats.pool_locks.*.wrapping_add(1u64);
 }
 
 unsafe fn spin_unlock_addr(lock_addr: usize) {
@@ -306,6 +351,9 @@ fn ensure_global_heap() -> !AllocErr usize {
         unsafe {
             builtin.mem.set_bytes(mapped, 0, GLOBAL_HEAP_BYTES);
         }
+    }
+    unsafe {
+        builtin.mem.raw_ptr(SegmentPool, mapped + SEG_POOL_OFFSET).stats.segment_limit.* = BASE_WARM_SEGMENTS;
     }
     mim_heap_addr.store(usize_to_u64_raw(mapped), AtomicOrdering.release);
     unsafe {
@@ -365,7 +413,7 @@ unsafe fn bin_unlink_page(bin_ptr: *BinState, meta_addr: usize) {
     pm.in_bin_list.* = 0;
 }
 
--- ── SegmentPool Management (caller must NOT hold SegmentPool lock) ───────────
+-- ── SegmentPool Management (caller holds SegmentPool lock) ───────────
 unsafe fn seg_pool_unlink_partial(pool: *SegmentPool, seg_addr: usize) {
     let hdr = builtin.mem.raw_ptr(SegmentHeader, seg_addr);
     let prev = hdr.prev_seg.*;
@@ -398,204 +446,348 @@ unsafe fn seg_pool_link_partial(pool: *SegmentPool, seg_addr: usize) {
     pool.partial_head.* = seg_addr;
 }
 
--- Acquire one fresh 64 KiB page `(seg_addr, page_idx)` from SegmentPool.
-unsafe fn acquire_slab_page(heap_addr: usize) -> !AllocErr Tuple<usize, usize> {
-    let pool_addr = builtin.math.wrapping_add(heap_addr, SEG_POOL_OFFSET);
-    spin_lock_addr(pool_addr);
-    let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
+{-
+    The warm list is a bounded index, independent of the partial and empty
+    lists. Warm slices are free in the ordinary bitmap. They can satisfy a
+    small slab page, a medium run or an in-place extension. A warm reference
+    never counts as a live allocation. All three lists use the pool lock.
+-}
+unsafe fn retain_segment(pool: *SegmentPool, seg: usize) -> bool {
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg);
+    return true while hdr.warm.* != 0;
+    return false while pool.stats.warm_segments.* >= pool.stats.segment_limit.*;
+    hdr.last_hit_ms.* = pool.now_ms.*;
+    hdr.next_warm.* = pool.warm_head.*;
+    hdr.warm.* = 1;
+    pool.warm_head.* = seg;
+    pool.stats.warm_segments.* = pool.stats.warm_segments.* + 1;
+    true
+}
 
-    var seg_addr = pool.partial_head.*;
-    if seg_addr == 0 {
-        let cached = pool.empty_head.*;
-        if cached != 0 {
-            let cached_hdr = builtin.mem.raw_ptr(SegmentHeader, cached);
-            pool.empty_head.* = cached_hdr.next_seg.*;
-            if pool.empty_count.* > 0 {
-                pool.empty_count.* = pool.empty_count.* - 1;
-            }
-            cached_hdr.free_page_mask.* = ALL_DATA_PAGES_MASK;
-            cached_hdr.used_pages.* = 0;
-            cached_hdr.magic.* = SEGMENT_MAGIC;
-            seg_pool_link_partial(pool, cached);
-            seg_addr = cached;
-        } else {
-            -- Release SegmentPool lock during OS mmap syscall so other bins are not blocked.
-            spin_unlock_addr(pool_addr);
-            let fresh_seg = page.map_aligned_region(SEGMENT_SIZE, SEGMENT_SIZE)!;
-            let fresh_hdr = builtin.mem.raw_ptr(SegmentHeader, fresh_seg);
-            fresh_hdr.next_seg.* = 0;
-            fresh_hdr.prev_seg.* = 0;
-            fresh_hdr.free_page_mask.* = ALL_DATA_PAGES_MASK;
-            fresh_hdr.used_pages.* = 1;
-            fresh_hdr.in_partial_list.* = 0;
-            fresh_hdr.magic.* = SEGMENT_MAGIC;
-
-            -- Carve page 1 immediately (clear bit 1 from ALL_DATA_PAGES_MASK).
-            fresh_hdr.free_page_mask.* = builtin.math.bit_xor(ALL_DATA_PAGES_MASK, 2);
-            spin_lock_addr(pool_addr);
-            seg_pool_link_partial(pool, fresh_seg);
-            spin_unlock_addr(pool_addr);
-            return (fresh_seg, 1);
-        }
+unsafe fn forget_segment(pool: *SegmentPool, seg: usize) {
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg);
+    return while hdr.warm.* == 0;
+    var link = pool.warm_head;
+    while link.* != seg {
+        link = builtin.mem.raw_ptr(SegmentHeader, link.*).next_warm;
     }
+    link.* = hdr.next_warm.*;
+    hdr.next_warm.* = 0;
+    hdr.warm.* = 0;
+    pool.stats.warm_segments.* = pool.stats.warm_segments.* - 1;
+}
 
-    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg_addr);
+unsafe fn unlink_empty(pool: *SegmentPool, seg: usize) {
+    var link = pool.empty_head;
+    while link.* != seg {
+        link = builtin.mem.raw_ptr(SegmentHeader, link.*).next_seg;
+    }
+    link.* = builtin.mem.raw_ptr(SegmentHeader, seg).next_seg.*;
+    pool.empty_count.* = pool.empty_count.* - 1;
+}
+
+-- Claim free slices with the pool locked. This also handles a warm segment
+-- in the middle of the empty list and an extension of a live allocation.
+unsafe fn claim_slices(pool: *SegmentPool, seg: usize, bits: u32, count: usize) {
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg);
+    if hdr.used_pages.* == 0 {
+        unlink_empty(pool, seg);
+        seg_pool_link_partial(pool, seg);
+    }
+    hdr.free_page_mask.* = builtin.math.bit_xor(hdr.free_page_mask.*, bits);
+    hdr.used_pages.* = hdr.used_pages.* + usize_to_u32_raw(count);
+    if hdr.free_page_mask.* == 0 {
+        seg_pool_unlink_partial(pool, seg);
+    }
+}
+
+{-
+    Expiry is cooperative. Sample the platform clock outside the pool lock.
+    A failed clock leaves explicit trim and allocation-pressure recovery active.
+-}
+fn medium_clock_ms() -> u64 {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let (sec, ns) = sys.monotonic_now();
+        sec.wrapping_mul(1000u64).wrapping_add(ns.as(u64) / 1000000u64)
+    } else {
+        0u64
+    }
+}
+
+unsafe fn discard_mask(seg: usize, mask: u32) {
+    var remaining = mask;
+    while remaining != 0u32 {
+        let start = u32_to_usize_raw(builtin.math.trailing_zeros<u32>(remaining));
+        var end = start + 1usize;
+        while end < 32usize and builtin.math.bit_and(remaining, run_bitmask(end, 1usize)) != 0u32 {
+            end = end + 1usize;
+        }
+        let count = end - start;
+        page.advise_dontneed(page_data_addr_of(seg, start), count * SLAB_PAGE_SIZE);
+        remaining = builtin.math.bit_xor(remaining, run_bitmask(start, count));
+    }
+}
+
+{-
+    Called with the pool locked and returns with it locked. Claim all free
+    slices before dropping the lock, so competing small pages, allocations,
+    extension and whole-segment unmaps cannot race the kernel discard.
+    Never retain an iterator across the unlocked interval.
+-}
+unsafe fn cool_segment(pool: *SegmentPool, seg: usize) {
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg);
+    forget_segment(pool, seg);
     let mask = hdr.free_page_mask.*;
-    let idx_u32 = builtin.math.trailing_zeros<u32>(mask);
-    let bit = builtin.math.wrapping_shl(1u32, idx_u32);
-    let new_mask = builtin.math.bit_xor(mask, bit);
-    hdr.free_page_mask.* = new_mask;
-    hdr.used_pages.* = hdr.used_pages.* + 1;
-    if new_mask == 0 {
-        seg_pool_unlink_partial(pool, seg_addr);
+    return while mask == 0u32;
+    let count = u32_to_usize_raw(mask.count_ones());
+    claim_slices(pool, seg, mask, count);
+    let lock = pool.addr();
+    spin_unlock_addr(lock);
+    discard_mask(seg, mask);
+    lock_pool(pool);
+    let victim = publish_slices(pool, seg, mask, count);
+    if victim != 0 {
+        spin_unlock_addr(lock);
+        page.unmap_pages(victim, SEGMENT_SIZE);
+        lock_pool(pool);
     }
-    spin_unlock_addr(pool_addr);
-    (seg_addr, u32_to_usize_raw(idx_u32))
 }
 
--- Return an empty 64 KiB page to SegmentPool (caller must NOT hold bin lock).
-unsafe fn release_slab_page(heap_addr: usize, seg_addr: usize, page_idx: usize) {
-    let pool_addr = builtin.math.wrapping_add(heap_addr, SEG_POOL_OFFSET);
-    spin_lock_addr(pool_addr);
-    let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
-    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg_addr);
-
-    let idx_u32 = usize_to_u32_raw(page_idx);
-    let bit = builtin.math.wrapping_shl(1u32, idx_u32);
-    hdr.free_page_mask.* = builtin.math.bit_or(hdr.free_page_mask.*, bit);
-    let new_used = if hdr.used_pages.* > 0 { hdr.used_pages.* - 1 } else { 0 }
-    hdr.used_pages.* = new_used;
-
-    var unmap_seg: usize = 0;
-    if new_used == 0 {
-        if hdr.in_partial_list.* != 0 {
-            seg_pool_unlink_partial(pool, seg_addr);
+unsafe fn oldest_warm(pool: *SegmentPool) -> usize {
+    var seg = pool.warm_head.*;
+    var oldest = seg;
+    while seg != 0usize {
+        let hdr = builtin.mem.raw_ptr(SegmentHeader, seg);
+        if hdr.last_hit_ms.* < builtin.mem.raw_ptr(SegmentHeader, oldest).last_hit_ms.* {
+            oldest = seg;
         }
-        if pool.empty_count.* < MAX_CACHED_EMPTY_SEGS {
-            hdr.next_seg.* = pool.empty_head.*;
-            hdr.prev_seg.* = 0;
-            pool.empty_head.* = seg_addr;
-            pool.empty_count.* = pool.empty_count.* + 1;
+        seg = hdr.next_warm.*;
+    }
+    oldest
+}
+
+-- Cooling drops the lock. A concurrent release can refill a slot.
+unsafe fn shrink_budget(pool: *SegmentPool) {
+    let retained = pool.stats.warm_segments.*;
+    pool.stats.segment_limit.* = if retained > BASE_WARM_SEGMENTS { retained } else { BASE_WARM_SEGMENTS }
+    pool.samples.* = 0;
+    pool.misses.* = 0;
+}
+
+unsafe fn expire_segments(pool: *SegmentPool, now: u64) {
+    return while now <= pool.now_ms.*;
+    pool.now_ms.* = now;
+    return while now - pool.last_sweep_ms.* < SWEEP_MS;
+    pool.last_sweep_ms.* = now;
+    for i in 0usize..MAX_WARM_SEGMENTS {
+        let seg = oldest_warm(pool);
+        break while seg == 0usize;
+        let last = builtin.mem.raw_ptr(SegmentHeader, seg).last_hit_ms.*;
+        break while last >= now or now - last < IDLE_MS;
+        cool_segment(pool, seg);
+        shrink_budget(pool);
+    }
+}
+
+-- Count misses in short demand windows. Do not grow on isolated misses.
+unsafe fn record_demand(pool: *SegmentPool, hit: bool) {
+    pool.samples.* = pool.samples.* + 1;
+    if not hit and pool.stats.warm_segments.* >= pool.stats.segment_limit.* {
+        pool.misses.* = pool.misses.* + 1;
+    }
+    if pool.misses.* >= 4 {
+        if pool.stats.segment_limit.* < MAX_WARM_SEGMENTS {
+            pool.stats.segment_limit.* = pool.stats.segment_limit.* + 1;
         } else {
-            unmap_seg = seg_addr;
-        }
-    } else if hdr.in_partial_list.* == 0 {
-        seg_pool_link_partial(pool, seg_addr);
-    }
-    spin_unlock_addr(pool_addr);
-
-    if unmap_seg != 0 {
-        page.unmap_pages(unmap_seg, SEGMENT_SIZE);
-    }
-}
-
--- Acquire `run_pages` (1..=8) contiguous 64 KiB slices from a 2 MiB segment, avoiding
--- per-allocation `SYS_mmap` VMAs for medium (`32 KiB .. 512 KiB`) allocations!
--- Returns `(data_addr, freshly_mapped)`.
-unsafe fn acquire_slab_run(heap_addr: usize, run_pages: usize) -> !AllocErr Tuple<usize, bool> {
-    let pool_addr = builtin.math.wrapping_add(heap_addr, SEG_POOL_OFFSET);
-    spin_lock_addr(pool_addr);
-    let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
-
-    -- 1. First-fit across partial 2 MiB segments
-    var scan = pool.partial_head.*;
-    while scan != 0 {
-        let hdr = builtin.mem.raw_ptr(SegmentHeader, scan);
-        find_contiguous_run(hdr.free_page_mask.*, run_pages) match {
-            start_idx? => {
-                let bits = run_bitmask(start_idx, run_pages);
-                let new_mask = builtin.math.bit_xor(hdr.free_page_mask.*, bits);
-                hdr.free_page_mask.* = new_mask;
-                hdr.used_pages.* = hdr.used_pages.* + usize_to_u32_raw(run_pages);
-                if new_mask == 0 {
-                    seg_pool_unlink_partial(pool, scan);
+            -- A fragmented or long-lived full segment can occupy a slot
+            -- indefinitely without serving another allocation.
+            let seg = oldest_warm(pool);
+            if seg != 0 {
+                let last = builtin.mem.raw_ptr(SegmentHeader, seg).last_hit_ms.*;
+                if pool.now_ms.* > last and pool.now_ms.* - last >= SWEEP_MS {
+                    cool_segment(pool, seg);
                 }
-                spin_unlock_addr(pool_addr);
-                return (page_data_addr_of(scan, start_idx), false);
-            },
-            null => {
-                scan = hdr.next_seg.*;
-            },
+            }
         }
+        pool.misses.* = 0;
+        pool.samples.* = 0;
+    } else if pool.samples.* >= 32 {
+        pool.misses.* = 0;
+        pool.samples.* = 0;
     }
-
-    -- 2. Reuse a cached empty 2 MiB segment if available
-    let cached = pool.empty_head.*;
-    if cached != 0 {
-        let cached_hdr = builtin.mem.raw_ptr(SegmentHeader, cached);
-        pool.empty_head.* = cached_hdr.next_seg.*;
-        if pool.empty_count.* > 0 {
-            pool.empty_count.* = pool.empty_count.* - 1;
-        }
-        let bits = run_bitmask(1, run_pages);
-        cached_hdr.free_page_mask.* = builtin.math.bit_xor(ALL_DATA_PAGES_MASK, bits);
-        cached_hdr.used_pages.* = usize_to_u32_raw(run_pages);
-        cached_hdr.magic.* = SEGMENT_MAGIC;
-        if cached_hdr.free_page_mask.* != 0 {
-            seg_pool_link_partial(pool, cached);
-        }
-        spin_unlock_addr(pool_addr);
-        return (page_data_addr_of(cached, 1), false);
-    }
-
-    -- 3. Map one fresh 2 MiB naturally aligned segment outside the lock (1 VMA for 31 x 64 KiB slices)
-    spin_unlock_addr(pool_addr);
-    let fresh_seg = page.map_aligned_region(SEGMENT_SIZE, SEGMENT_SIZE)!;
-    let fresh_hdr = builtin.mem.raw_ptr(SegmentHeader, fresh_seg);
-    let bits = run_bitmask(1, run_pages);
-    fresh_hdr.next_seg.* = 0;
-    fresh_hdr.prev_seg.* = 0;
-    fresh_hdr.free_page_mask.* = builtin.math.bit_xor(ALL_DATA_PAGES_MASK, bits);
-    fresh_hdr.used_pages.* = usize_to_u32_raw(run_pages);
-    fresh_hdr.in_partial_list.* = 0;
-    fresh_hdr.magic.* = SEGMENT_MAGIC;
-
-    spin_lock_addr(pool_addr);
-    if fresh_hdr.free_page_mask.* != 0 {
-        seg_pool_link_partial(pool, fresh_seg);
-    }
-    spin_unlock_addr(pool_addr);
-    (page_data_addr_of(fresh_seg, 1), true)
 }
 
--- Release `run_pages` contiguous 64 KiB slices back to their owning 2 MiB segment.
--- Returns physical RAM via `MADV_DONTNEED` WITHOUT splitting the 2 MiB VMA!
-unsafe fn release_slab_run(heap_addr: usize, seg_addr: usize, start_idx: usize, run_pages: usize) {
-    let data_addr = page_data_addr_of(seg_addr, start_idx);
-    page.advise_dontneed(data_addr, run_pages * SLAB_PAGE_SIZE);
+unsafe fn trim_pool(pool: *SegmentPool) {
+    let lock = pool.addr();
+    lock_pool(pool);
+    for i in 0usize..MAX_WARM_SEGMENTS {
+        let seg = pool.warm_head.*;
+        break while seg == 0usize;
+        cool_segment(pool, seg);
+    }
+    var empty = pool.empty_head.*;
+    pool.empty_head.* = 0;
+    pool.empty_count.* = 0;
+    var cursor = empty;
+    while cursor != 0 {
+        forget_segment(pool, cursor);
+        cursor = builtin.mem.raw_ptr(SegmentHeader, cursor).next_seg.*;
+    }
+    shrink_budget(pool);
+    spin_unlock_addr(lock);
+    while empty != 0 {
+        let next = builtin.mem.raw_ptr(SegmentHeader, empty).next_seg.*;
+        page.unmap_pages(empty, SEGMENT_SIZE);
+        empty = next;
+    }
+}
 
+-- No allocation, nested locks or unbounded retry during pressure recovery.
+unsafe fn trim_heap(heap_addr: usize) {
+    trim_pool(builtin.mem.raw_ptr(SegmentPool, heap_addr + SEG_POOL_OFFSET));
+    let lock = heap_addr + LARGE_CACHE_OFFSET;
+    let hdr = builtin.mem.raw_ptr(LargeCacheHeader, lock);
+    for i in 0usize..MAX_LARGE_CACHE_ENTRIES {
+        spin_lock_addr(lock);
+        if hdr.count.* == 0 {
+            spin_unlock_addr(lock);
+            break;
+        }
+        let idx = hdr.count.* - 1usize;
+        let entry = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, idx));
+        let addr = entry.addr.*;
+        let bytes = entry.mapped_bytes.*;
+        hdr.count.* = idx;
+        hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - page.reserved_bytes(addr, bytes);
+        spin_unlock_addr(lock);
+        page.unmap_pages(addr, bytes);
+    }
+}
+
+unsafe fn take_run(pool: *SegmentPool, seg: usize, count: usize) -> ?usize {
+    let mask = builtin.mem.raw_ptr(SegmentHeader, seg).free_page_mask.*;
+    let start? = find_contiguous_run(mask, count) else { return null; }
+    claim_slices(pool, seg, run_bitmask(start, count), count);
+    page_data_addr_of(seg, start)
+}
+
+unsafe fn take_existing_run(pool: *SegmentPool, count: usize, medium: bool) -> ?usize {
+    if medium {
+        pool.stats.requests.* = pool.stats.requests.*.wrapping_add(1u64);
+        var warm = pool.warm_head.*;
+        while warm != 0 {
+            pool.stats.segment_visits.* = pool.stats.segment_visits.*.wrapping_add(1u64);
+            take_run(pool, warm, count) match {
+                addr? => {
+                    builtin.mem.raw_ptr(SegmentHeader, warm).last_hit_ms.* = pool.now_ms.*;
+                    pool.stats.warm_hits.* = pool.stats.warm_hits.*.wrapping_add(1u64);
+                    record_demand(pool, true);
+                    return addr;
+                },
+                null => {},
+            }
+            warm = builtin.mem.raw_ptr(SegmentHeader, warm).next_warm.*;
+        }
+        record_demand(pool, false);
+    }
+    var seg = pool.partial_head.*;
+    while seg != 0 {
+        let hdr = builtin.mem.raw_ptr(SegmentHeader, seg);
+        if medium { pool.stats.segment_visits.* = pool.stats.segment_visits.*.wrapping_add(1u64); }
+        if not medium or hdr.warm.* == 0 {
+            take_run(pool, seg, count) match { addr? => return addr, null => {}, }
+        }
+        seg = hdr.next_seg.*;
+    }
+    let empty = pool.empty_head.*;
+    return null while empty == 0;
+    if medium { pool.stats.segment_visits.* = pool.stats.segment_visits.*.wrapping_add(1u64); }
+    take_run(pool, empty, count)
+}
+
+-- Only a fresh OS mapping can be assumed zero on Linux x86-64.
+unsafe fn acquire_slices(heap_addr: usize, count: usize, medium: bool) -> !AllocErr Tuple<usize, bool> {
     let pool_addr = builtin.math.wrapping_add(heap_addr, SEG_POOL_OFFSET);
-    spin_lock_addr(pool_addr);
     let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
-    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg_addr);
-
-    let bits = run_bitmask(start_idx, run_pages);
-    hdr.free_page_mask.* = builtin.math.bit_or(hdr.free_page_mask.*, bits);
-    let delta = usize_to_u32_raw(run_pages);
-    let new_used = if hdr.used_pages.* >= delta { hdr.used_pages.* - delta } else { 0 }
-    hdr.used_pages.* = new_used;
-
-    var unmap_seg: usize = 0;
-    if new_used == 0 {
-        if hdr.in_partial_list.* != 0 {
-            seg_pool_unlink_partial(pool, seg_addr);
-        }
-        if pool.empty_count.* < MAX_CACHED_EMPTY_SEGS {
-            hdr.next_seg.* = pool.empty_head.*;
-            hdr.prev_seg.* = 0;
-            pool.empty_head.* = seg_addr;
-            pool.empty_count.* = pool.empty_count.* + 1;
-        } else {
-            unmap_seg = seg_addr;
-        }
-    } else if hdr.in_partial_list.* == 0 {
-        seg_pool_link_partial(pool, seg_addr);
-    }
+    let now = if medium { medium_clock_ms() } else { 0u64 }
+    lock_pool(pool);
+    if medium { expire_segments(pool, now); }
+    let found = take_existing_run(pool, count, medium);
     spin_unlock_addr(pool_addr);
+    found match { addr? => return (addr, false), null => {}, }
 
-    if unmap_seg != 0 {
-        page.unmap_pages(unmap_seg, SEGMENT_SIZE);
+    let seg = page.map_aligned_region(SEGMENT_SIZE, SEGMENT_SIZE) match {
+        mapped! => mapped,
+        error AllocErr.OutOfMemory => {
+            trim_heap(heap_addr);
+            page.map_aligned_region(SEGMENT_SIZE, SEGMENT_SIZE)!
+        },
+        error err => return error err,
     }
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg);
+    hdr.free_page_mask.* = builtin.math.bit_xor(ALL_DATA_PAGES_MASK, run_bitmask(1, count));
+    hdr.used_pages.* = usize_to_u32_raw(count);
+    hdr.magic.* = SEGMENT_MAGIC;
+    hdr.next_warm.* = 0;
+    hdr.warm.* = 0;
+    lock_pool(pool);
+    seg_pool_link_partial(pool, seg);
+    spin_unlock_addr(pool_addr);
+    (page_data_addr_of(seg, 1), true)
+}
+
+-- Publish exactly once. Detach an excess empty segment before unlocking
+-- so neither a small bin nor a medium allocation can find it during unmap.
+unsafe fn publish_slices(pool: *SegmentPool, seg: usize, bits: u32, count: usize) -> usize {
+    var victim: usize = 0;
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg);
+    hdr.free_page_mask.* = builtin.math.bit_or(hdr.free_page_mask.*, bits);
+    hdr.used_pages.* = hdr.used_pages.* - usize_to_u32_raw(count);
+    if hdr.used_pages.* == 0 {
+        if hdr.in_partial_list.* != 0 {
+            seg_pool_unlink_partial(pool, seg);
+        }
+        if pool.empty_count.* >= MAX_CACHED_EMPTY_SEGS {
+            -- A reverse-order burst can fill the cache with cold segments
+            -- just before the most useful segments become empty.
+            if hdr.warm.* != 0 {
+                victim = pool.empty_head.*;
+                while victim != 0 {
+                    let candidate = builtin.mem.raw_ptr(SegmentHeader, victim);
+                    break while candidate.warm.* == 0;
+                    victim = candidate.next_seg.*;
+                }
+            }
+            if victim == 0 {
+                forget_segment(pool, seg);
+                return seg;
+            }
+            unlink_empty(pool, victim);
+        }
+        hdr.next_seg.* = pool.empty_head.*;
+        hdr.prev_seg.* = 0;
+        pool.empty_head.* = seg;
+        pool.empty_count.* = pool.empty_count.* + 1;
+    } else if hdr.in_partial_list.* == 0 {
+        seg_pool_link_partial(pool, seg);
+    }
+    victim
+}
+
+unsafe fn release_slices(heap_addr: usize, seg: usize, start: usize, count: usize, medium: bool) {
+    let pool_addr = builtin.math.wrapping_add(heap_addr, SEG_POOL_OFFSET);
+    let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
+    lock_pool(pool);
+    if medium and not retain_segment(pool, seg) {
+        pool.stats.cold_releases.* = pool.stats.cold_releases.*.wrapping_add(1u64);
+        -- Keep these bits occupied until the kernel has finished discarding.
+        spin_unlock_addr(pool_addr);
+        page.advise_dontneed(page_data_addr_of(seg, start), count * SLAB_PAGE_SIZE);
+        lock_pool(pool);
+    }
+    let victim = publish_slices(pool, seg, run_bitmask(start, count), count);
+    spin_unlock_addr(pool_addr);
+    if victim != 0 { page.unmap_pages(victim, SEGMENT_SIZE); }
 }
 
 -- Try to extend a live medium run in-place by claiming adjacent free slices in the same 2 MiB segment.
@@ -608,19 +800,14 @@ unsafe fn try_extend_slab_run(heap_addr: usize, seg_addr: usize, start_idx: usiz
     let extra_bits = run_bitmask(extra_start, extra_pages);
 
     let pool_addr = builtin.math.wrapping_add(heap_addr, SEG_POOL_OFFSET);
-    spin_lock_addr(pool_addr);
     let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
+    lock_pool(pool);
     let hdr = builtin.mem.raw_ptr(SegmentHeader, seg_addr);
     if builtin.math.bit_and(hdr.free_page_mask.*, extra_bits) != extra_bits {
         spin_unlock_addr(pool_addr);
         return false;
     }
-    let new_mask = builtin.math.bit_xor(hdr.free_page_mask.*, extra_bits);
-    hdr.free_page_mask.* = new_mask;
-    hdr.used_pages.* = hdr.used_pages.* + usize_to_u32_raw(extra_pages);
-    if new_mask == 0 and hdr.in_partial_list.* != 0 {
-        seg_pool_unlink_partial(pool, seg_addr);
-    }
+    claim_slices(pool, seg_addr, extra_bits, extra_pages);
     spin_unlock_addr(pool_addr);
     true
 }
@@ -628,7 +815,7 @@ unsafe fn try_extend_slab_run(heap_addr: usize, seg_addr: usize, start_idx: usiz
 fn mim_medium_allocate(layout: Layout, size: usize, zero_needed: bool) -> !AllocErr RawBlock {
     let heap_addr = ensure_global_heap()!;
     let run_pages = medium_run_pages(size);
-    let (addr, fresh) = unsafe { acquire_slab_run(heap_addr, run_pages) }!;
+    let (addr, fresh) = unsafe { acquire_slices(heap_addr, run_pages, true) }!;
     if zero_needed and size > 0 {
         let already_zeroed = inline if build.target.is_linux() and build.target.is_arch(.x86_64) { fresh } else { false }
         if not already_zeroed {
@@ -648,7 +835,7 @@ unsafe fn mim_medium_deallocate(addr: usize, size: usize) {
     let heap_addr = u64_to_usize_raw(heap_u64);
     let seg_addr = segment_of(addr);
     let start_idx = page_index_of(addr, seg_addr);
-    release_slab_run(heap_addr, seg_addr, start_idx, medium_run_pages(size));
+    release_slices(heap_addr, seg_addr, start_idx, medium_run_pages(size), true);
 }
 
 unsafe fn mim_medium_reallocate(block: RawBlock, new_layout: Layout, old_size: usize, new_size: usize) -> !AllocErr RawBlock {
@@ -664,7 +851,7 @@ unsafe fn mim_medium_reallocate(block: RawBlock, new_layout: Layout, old_size: u
         let seg_addr = segment_of(addr);
         let start_idx = page_index_of(addr, seg_addr);
         if new_pages < old_pages {
-            release_slab_run(heap_addr, seg_addr, start_idx + new_pages, old_pages - new_pages);
+            release_slices(heap_addr, seg_addr, start_idx + new_pages, old_pages - new_pages, true);
             return RawBlock.from_raw_parts(addr, new_layout);
         }
         if try_extend_slab_run(heap_addr, seg_addr, start_idx, old_pages, new_pages) {
@@ -889,7 +1076,14 @@ fn mim_large_allocate(layout: Layout, size: usize, align: usize, zero_needed: bo
             null => {},
         }
     }
-    let fresh = page.page_allocate(layout)!;
+    let fresh = page.page_allocate(layout) match {
+        block! => block,
+        error AllocErr.OutOfMemory => {
+            unsafe { trim_heap(heap_addr); }
+            page.page_allocate(layout)!
+        },
+        error err => return error err,
+    }
 
     -- Note: kernel anonymous mmap on x86-64 is already zero-filled; on non-x86-64 zero explicitly.
     inline if not (build.target.is_linux() and build.target.is_arch(.x86_64)) {
@@ -955,7 +1149,14 @@ unsafe fn mim_large_reallocate(block: RawBlock, new_layout: Layout, old_size: us
     }
 
     -- Fall back to the page allocator for remapping or allocate-copy-release.
-    page.page_reallocate(block, new_layout)
+    page.page_reallocate(block, new_layout) match {
+        resized! => resized,
+        error AllocErr.OutOfMemory => {
+            MimAllocator.trim();
+            page.page_reallocate(block, new_layout)
+        },
+        error err => error err,
+    }
 }
 
 -- ── Core MimAllocator Operations ─────────────────────────────────────────────
@@ -981,13 +1182,14 @@ fn allocation_slot(bin: usize) -> usize {
 }
 
 unsafe fn alloc_from_new_page(heap_addr: usize, bin_ptr: *BinState, bin: usize, slot: usize) -> !AllocErr usize {
-    let (seg_addr, page_idx) = acquire_slab_page(heap_addr)!;
+    let (page_start, _) = acquire_slices(heap_addr, 1usize, false)!;
+    let seg_addr = segment_of(page_start);
+    let page_idx = page_index_of(page_start, seg_addr);
     let block_size = bin_to_size(bin);
     if block_size == 0 {
         return error AllocErr.InvalidLayout;
     }
     let capacity = SLAB_PAGE_SIZE / block_size;
-    let page_start = page_data_addr_of(seg_addr, page_idx);
     let meta_addr = page_meta_addr_of(seg_addr, page_idx);
     let pm = builtin.mem.raw_ptr(PageMeta, meta_addr);
 
@@ -1187,7 +1389,7 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
         if pm.in_bin_list.* != 0 and (pm.prev_page.* != 0 or pm.next_page.* != 0) {
             bin_unlink_page(bin_ptr, meta_addr);
             spin_unlock_addr(bin_addr);
-            release_slab_page(heap_addr, seg_addr, page_idx);
+            release_slices(heap_addr, seg_addr, page_idx, 1usize, false);
             return;
         }
         let page_start = page_data_addr_of(seg_addr, page_idx);
@@ -1280,12 +1482,56 @@ pub unsafe fn mim_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr R
     fresh
 }
 
+-- A point-in-time snapshot for the shared MimAllocator heap. The limit
+-- bounds segments eligible for reuse, not resident bytes or live memory.
+pub struct MediumStats {
+    pub warm_segments: usize,
+    pub segment_limit: usize,
+    pub requests: u64,
+    pub warm_hits: u64,
+    pub segment_visits: u64,
+    pub cold_releases: u64,
+    pub pool_locks: u64,
+    pub contended_locks: u64,
+    pub wait_ticks: u64,
+}
+
+derive Clone, Copy for MediumStats;
+
 pub struct MimAllocator {
     const GLOBAL: MimAllocator = MimAllocator {}
     pub const default: *MimAllocator = GLOBAL.ref;
 }
 
 derive Clone, Copy for MimAllocator;
+
+impl MimAllocator {
+    pub fn medium_stats() -> MediumStats {
+        let heap = mim_heap_addr.load(AtomicOrdering.acquire);
+        if heap == 0 {
+            return MediumStats {
+                warm_segments: 0, segment_limit: BASE_WARM_SEGMENTS,
+                requests: 0, warm_hits: 0, segment_visits: 0, cold_releases: 0,
+                pool_locks: 0, contended_locks: 0, wait_ticks: 0,
+            }
+        }
+        unsafe {
+            let lock = u64_to_usize_raw(heap) + SEG_POOL_OFFSET;
+            let pool = builtin.mem.raw_ptr(SegmentPool, lock);
+            spin_lock_addr(lock);
+            let snapshot = pool.stats.*;
+            spin_unlock_addr(lock);
+            snapshot
+        }
+    }
+
+    -- Request immediate pressure relief for the shared heap, including
+    -- during idle periods when no allocation would drive an expiry sweep.
+    pub fn trim() {
+        let heap = mim_heap_addr.load(AtomicOrdering.acquire);
+        if heap != 0 { unsafe { trim_heap(u64_to_usize_raw(heap)); } }
+    }
+}
 
 impl Splice for MimAllocator {
     assoc RuntimeTarget: Type = MimAllocator;

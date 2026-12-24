@@ -1,0 +1,74 @@
+use database.{Executor, RowAccessor, RowCursor, SqlErr, SqlParamSink, SqlValueRef}
+use std.prelude.*;
+
+test {
+    var db = driver.open(":memory:").unwrap();
+    var c = db.prepare("SELECT :n AS num, :t AS text, NULL").unwrap();
+    assert(c.parameter_name(0usize).unwrap().to_str().unwrap() == ":n");
+    assert(c.advance() matches error SqlErr.InvalidParameter);
+    c.bind(0usize, .i64_val(12i64)).unwrap();
+    c.bind(1usize, .text_val("猫\0z")).unwrap();
+    assert(c.advance().unwrap());
+    assert(c.column_index("num").unwrap() == 0usize);
+    assert(c.column_value(0usize).unwrap().as_i64().unwrap() == 12i64);
+    assert(c.column_value(1usize).unwrap().as_text().unwrap() == "猫\0z");
+    assert(c.column_value(2usize).unwrap().is_null());
+    assert(not c.advance().unwrap());
+    assert(c.column_value(0usize) matches error SqlErr.InvalidState);
+    c.close().unwrap();
+}
+
+use database.{Connection, Transaction}
+
+fn run(c: driver.Cursor) -> u64 {
+    assert(not c.advance().unwrap());
+    let n = c.affected().unwrap();
+    c.close().unwrap();
+    n
+}
+
+test {
+    var db = driver.open(":memory:").unwrap();
+    assert(db.prepare("SELECT 1; SELECT 2") matches error SqlErr.SyntaxError);
+    assert(db.prepare("SELECT 1\0; SELECT 2") matches error SqlErr.InvalidText);
+    assert(db.begin_tx(.read_committed) matches error SqlErr.UnsupportedIsolation);
+    assert(run(db.prepare("CREATE TABLE items(id INTEGER PRIMARY KEY)").unwrap()) == 0u64);
+    do {
+        var tx = db.begin_tx(.serializable).unwrap();
+        assert(db.prepare("SELECT 1") matches error SqlErr.InvalidState);
+        assert(run(tx.prepare("INSERT INTO items VALUES(1)").unwrap()) == 1u64);
+    }
+    var tx = db.begin_tx(.serializable).unwrap();
+    assert(run(tx.prepare("INSERT INTO items VALUES(1)").unwrap()) == 1u64);
+    tx.commit().unwrap();
+    var another = db.begin_tx(.serializable).unwrap();
+    assert(run(another.prepare("DELETE FROM items").unwrap()) == 1u64);
+    another.rollback().unwrap();
+    var check = db.prepare("SELECT id FROM items").unwrap();
+    assert(check.advance().unwrap());
+    assert(check.column_value(0usize).unwrap().as_i64() == 1i64);
+    check.close().unwrap();
+}
+
+test {
+    var db = driver.open(":memory:").unwrap();
+    var stmt = db.prepare("SELECT ?, ?, ?, ?, ?, ?").unwrap();
+    assert(db.begin_tx(.serializable) matches error SqlErr.Busy);
+    assert(stmt.bind(1usize, .null_val) matches error SqlErr.InvalidParameter);
+    stmt.bind(0usize, .bytes_val(Slice<u8>.empty())).unwrap();
+    stmt.bind(1usize, .text_val("")).unwrap();
+    stmt.bind(2usize, .f64_val(1.5)).unwrap();
+    stmt.bind(3usize, .bool_val(true)).unwrap();
+    stmt.bind(4usize, .null_val).unwrap();
+    let bytes = Array<u8, 4>.from_repeat(7u8);
+    stmt.bind(5usize, .bytes_val(bytes.as_slice())).unwrap();
+    assert(stmt.advance().unwrap());
+    assert(stmt.column_value(0usize).unwrap().as_bytes().unwrap().is_empty());
+    assert(stmt.column_value(1usize).unwrap().as_text().unwrap() == "");
+    assert(stmt.column_value(2usize).unwrap().as_f64().unwrap() == 1.5);
+    assert(stmt.column_value(3usize).unwrap().as_i64().unwrap() == 1i64);
+    assert(stmt.column_value(4usize).unwrap().is_null());
+    assert(stmt.column_value(5usize).unwrap().as_bytes().unwrap().len() == 4usize);
+    assert(stmt.column_value(6usize) matches error SqlErr.ColumnNotFound);
+    stmt.close().unwrap();
+}

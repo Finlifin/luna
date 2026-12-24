@@ -1,0 +1,27 @@
+use errors.SqlErr;
+use std.prelude.*;
+use traits.{FromSql, SqlParamSink, ToSql}
+use types.SqlValueRef;
+
+struct Slot {
+    value: i64,
+}
+
+impl SqlParamSink for Slot {
+    fn parameter_count(*self) -> usize = 1usize;
+
+    fn bind(*self, index: usize, value: SqlValueRef) -> !SqlErr void {
+        return error SqlErr.InvalidParameter while index != 0usize;
+        self.value.* = i64.as(FromSql<.test_driver>).from_sql(value)!;
+    }
+}
+
+test {
+    var slot = Slot { value: 0i64 }
+    let n = 42i32;
+    n.as(ToSql<.test_driver>).to_sql(slot.ref, 0usize).unwrap();
+    assert(slot.value == 42i64);
+    assert(n.as(ToSql<.test_driver>).to_sql(slot.ref, 1usize) matches error SqlErr.InvalidParameter);
+    assert(slot.bind(0usize, .null_val) matches error SqlErr.NullUnexpected);
+    assert(slot.bind(0usize, .text_val("42")) matches error SqlErr.TypeMismatch);
+}

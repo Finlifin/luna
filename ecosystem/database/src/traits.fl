@@ -1,49 +1,147 @@
-use builtin.{Slice, Symbol, Type, str, u64, usize, void}
+use builtin.{Slice, Symbol, Type, bool, f64, i32, i64, str, u64, u8, usize, void}
 use errors.SqlErr;
-use std.mem.AllocErr;
 use types.{IsolationLevel, SqlValueRef}
 
-{-
-    Dialect-parameterized SQL binding, decoding, row mapping, connection,
-    and transaction protocols.
-
-    Open `Symbol` dialect tags (e.g. `.postgres`, `.sqlite`, `.mysql`) isolate
-    driver instances without registering default derivation strategies in Tier 2.
-    Allocator-bearing row targets (such as structs containing `String<.A, .allocator>`)
-    carry their own runtime-dependent allocator environment directly in `Self`.
--}
+-- Slots and columns are zero based. Binding must copy borrowed data before returning.
 pub trait SqlParamSink {
-    fn push_param(*self, value: SqlValueRef) -> !SqlErr void;
+    fn parameter_count(*self) -> usize;
+    fn bind(*self, index: usize, value: SqlValueRef) -> !SqlErr void;
 }
 
 pub trait RowAccessor {
     fn column_count(*self) -> usize;
     fn column_index(*self, name: str) -> ?usize;
-    fn column_value(*self, index: usize) -> !SqlErr SqlValueRef;
+    fn column_value(*self, index: usize) -> &self !SqlErr SqlValueRef;
+}
+
+-- A successful advance exposes one row until the next advance or close.
+pub trait RowCursor :- RowAccessor + SqlParamSink {
+    fn advance(*self) -> !SqlErr bool;
+    fn affected(*self) -> !SqlErr u64;
+    fn close(self) -> !SqlErr void;
 }
 
 pub trait ToSql where dialect: Symbol {
-    fn to_sql(*self, sink: *S) -> !SqlErr void where S :- SqlParamSink;
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink;
 }
 
 pub trait FromSql where dialect: Symbol {
-    fn from_sql(value: SqlValueRef) -> ![SqlErr, AllocErr] Self;
+    assoc Err: Type = SqlErr;
+
+    fn from_sql(value: SqlValueRef) -> !Err Self;
 }
 
 pub trait FromRow where dialect: Symbol {
-    fn from_row(row: *R) -> ![SqlErr, AllocErr] Self where R :- RowAccessor;
+    assoc Err: Type = SqlErr;
+
+    fn from_row(row: *R) -> !Err Self where R :- RowAccessor;
 }
 
-pub trait Transaction {
+pub trait Executor where dialect: Symbol {
+    assoc Cursor: Type;
+
+    fn prepare(*self, sql: str) -> &self !SqlErr Cursor
+    where
+        requires Cursor :- RowCursor;
+}
+
+pub trait Transaction :- Executor<dialect> where dialect: Symbol {
     fn commit(self) -> !SqlErr void;
     fn rollback(self) -> !SqlErr void;
 }
 
-pub trait Connection where dialect: Symbol {
+pub trait Connection :- Executor<dialect> where dialect: Symbol {
     assoc Tx: Type;
-    assoc RowIter: Type;
 
-    fn execute(*self, sql: str, params: Slice<dyn ToSql<dialect>>) -> !SqlErr u64;
-    fn query(*self, sql: str, params: Slice<dyn ToSql<dialect>>) -> !SqlErr RowIter;
-    fn begin_tx(*self, isolation: IsolationLevel) -> !SqlErr Tx;
+    fn begin_tx(*self, isolation: IsolationLevel) -> &self !SqlErr Tx
+    where
+        requires Tx :- Transaction<dialect>;
+}
+
+impl ToSql<dialect> for i64 where dialect: Symbol {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        sink.bind(index, SqlValueRef.i64_val(self.*))
+    }
+}
+
+impl FromSql<dialect> for i64 where dialect: Symbol {
+    fn from_sql(value: SqlValueRef) -> !SqlErr Self {
+        value match {
+            .i64_val(v) => v,
+            .null_val => error SqlErr.NullUnexpected,
+            _ => error SqlErr.TypeMismatch,
+        }
+    }
+}
+
+impl ToSql<dialect> for i32 where dialect: Symbol {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        sink.bind(index, SqlValueRef.i64_val(self.*.as(i64)))
+    }
+}
+
+impl ToSql<dialect> for bool where dialect: Symbol {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        sink.bind(index, SqlValueRef.bool_val(self.*))
+    }
+}
+
+impl FromSql<dialect> for bool where dialect: Symbol {
+    fn from_sql(value: SqlValueRef) -> !SqlErr Self {
+        value match {
+            .bool_val(v) => v,
+            .null_val => error SqlErr.NullUnexpected,
+            _ => error SqlErr.TypeMismatch,
+        }
+    }
+}
+
+impl ToSql<dialect> for f64 where dialect: Symbol {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        sink.bind(index, SqlValueRef.f64_val(self.*))
+    }
+}
+
+impl FromSql<dialect> for f64 where dialect: Symbol {
+    fn from_sql(value: SqlValueRef) -> !SqlErr Self {
+        value match {
+            .f64_val(v) => v,
+            .null_val => error SqlErr.NullUnexpected,
+            _ => error SqlErr.TypeMismatch,
+        }
+    }
+}
+
+impl ToSql<dialect> for str where dialect: Symbol {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        sink.bind(index, SqlValueRef.text_val(self.*))
+    }
+}
+
+impl ToSql<dialect> for Slice<u8> where dialect: Symbol {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        sink.bind(index, SqlValueRef.bytes_val(self.*))
+    }
+}
+
+use std.mem.Allocator;
+use std.string.String;
+
+impl ToSql<dialect> for String<.A = A, .allocator = a> where dialect: Symbol, A :- Allocator, quote a: lift *A {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        sink.bind(index, SqlValueRef.text_val(self.as_str()))
+    }
+}
+
+impl ToSql<dialect> for SqlValueRef where dialect: Symbol {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        sink.bind(index, self.*)
+    }
+}
+
+impl ToSql<dialect> for ?T where dialect: Symbol, T :- ToSql<dialect> + Copy {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        let v? = self.* else { return sink.bind(index, .null_val); }
+        v.as(ToSql<dialect>).to_sql(sink, index)
+    }
 }

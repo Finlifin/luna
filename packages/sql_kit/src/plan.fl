@@ -1,0 +1,114 @@
+use std.prelude.*;
+
+pure comptime fn keys(P: Type) -> meta.List<Symbol> {
+    if Type.predicates.is_tuple(P) {
+        if builtin.compiler.tuple_len(P).unwrap_or(0usize) != 0usize {
+            meta.compilation.err("expected named SQL arguments")
+        }
+        return [];
+    }
+    if not Type.predicates.is_anonymous_record(P) {
+        return meta.reflection.struct_field_names(P);
+    }
+    meta.reflection.record_field_names(P)
+}
+
+pure comptime fn word(b: u8) -> bool {
+    b match {
+        65u8..=90u8 or 97u8..=122u8 or 48u8..=57u8 or 95u8 or 128u8..=255u8 => true,
+        _ => false,
+    }
+}
+
+-- Ignore quoted identifiers, string literals and comments. Repeated names share a slot.
+pub comptime fn parameters(sql: str) -> meta.List<Symbol> {
+    var slots: meta.List<Symbol> = [];
+    var i = 0u64;
+    let n = sql.byte_length();
+    while i < n {
+        let b = sql.byte(i).unwrap();
+        i = i + 1u64;
+        let next = sql.byte(i).unwrap_or(0u8);
+        when {
+            b == 0u8 => meta.compilation.err("NUL in SQL"),
+            b == 45u8 and next == 45u8 => {
+                while i < n and sql.byte(i).unwrap() != 10u8 {
+                    i = i + 1u64;
+                }
+            },
+            b == 47u8 and next == 42u8 => {
+                i = i + 1u64;
+                while i < n and not (sql.byte(i).unwrap() == 42u8 and sql.byte(i + 1u64).unwrap_or(0u8) == 47u8) {
+                    i = i + 1u64;
+                }
+                if i == n {
+                    meta.compilation.err("unterminated SQL comment")
+                }
+                i = i + 2u64;
+            },
+            b == 39u8 or b == 34u8 or b == 96u8 or b == 91u8 => {
+                let end = if b == 91u8 { 93u8 } else { b }
+                while true {
+                    if i == n {
+                        meta.compilation.err("unterminated SQL quote")
+                    }
+                    let c = sql.byte(i).unwrap();
+                    i = i + 1u64;
+                    if c == end {
+                        break while b == 91u8 or sql.byte(i).unwrap_or(0u8) != end;
+                        i = i + 1u64;
+                    }
+                }
+            },
+            b == 58u8 => {
+                let start = i;
+                while i < n and word(sql.byte(i).unwrap()) {
+                    i = i + 1u64;
+                }
+                if i == start {
+                    meta.compilation.err("expected a name after : in SQL")
+                }
+                let key = meta.str_to_symbol(sql.slice(start, i).unwrap());
+                var seen = false;
+                for existing in slots {
+                    if existing == key {
+                        seen = true;
+                    }
+                }
+                if not seen {
+                    slots.append(key);
+                }
+            },
+            b == 63u8 or b == 64u8 or b == 36u8 => meta.compilation.err("use :name for SQL parameters"),
+            else => (),
+        }
+    }
+    slots
+}
+
+comptime fn checked(sql: str, P: Type) -> meta.List<Symbol> {
+    let slots = parameters(sql);
+    for key in slots {
+        var found = false;
+        for name in keys(P) {
+            if key == name {
+                found = true;
+            }
+        }
+        if not found {
+            meta.compilation.err(meta.str_concat("missing SQL parameter: ", meta.symbol_to_str(key)))
+        }
+    }
+    for key in keys(P) {
+        var used = false;
+        for slot in slots {
+            if slot == key {
+                used = true;
+            }
+        }
+        if not used {
+            meta.compilation.err(meta.str_concat("unused SQL parameter: ", meta.symbol_to_str(key)))
+        }
+    }
+    slots
+}

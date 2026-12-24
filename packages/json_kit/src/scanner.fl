@@ -1,4 +1,4 @@
-use errors.JsonErr;
+use errors.{JsonDiagnostic, JsonErr, JsonLocation}
 use luts.SCAN_CLASS_LUT;
 use simd;
 use simd_json;
@@ -128,6 +128,11 @@ pub pure fn decode_hex4_digit(b: u8) -> ?u32 {
     }
 }
 
+struct ScanPoint {
+    offset: u64,
+    expected: str,
+}
+
 pub struct JsonScanner {
     input: str,
     raw_bytes: ?Slice<u8>,
@@ -194,7 +199,26 @@ unsafe fn validate_unicode_escape_scanner(base: *u8, u_off: usize, len: usize) -
     next
 }
 
-unsafe fn scan_string_end_simd(base: *u8, start: usize, len: usize) -> !JsonErr usize {
+fn token_failure(err: JsonErr, offset: usize, fault: ?*usize) -> JsonErr {
+    if fault is out? do { out.* = offset; }
+    err
+}
+
+unsafe fn unicode_fault(base: *u8, u: usize, len: usize, err: JsonErr) -> usize {
+    return u while err matches .InvalidSurrogate;
+    var pos = u.wrapping_add(1usize);
+    while pos < len and pos <= u.wrapping_add(10usize) {
+        if pos == u.wrapping_add(5usize) {
+            pos = pos.wrapping_add(2usize);
+            continue;
+        }
+        return pos while decode_hex4_digit(base.padding_add(pos).*) matches null;
+        pos += 1usize;
+    }
+    len
+}
+
+unsafe fn scan_string_end_simd(base: *u8, start: usize, len: usize, .fault: ?*usize = null) -> !JsonErr usize {
     var cur = start;
     while true {
         while cur.wrapping_add(8) <= len {
@@ -203,71 +227,75 @@ unsafe fn scan_string_end_simd(base: *u8, start: usize, len: usize) -> !JsonErr 
                 cur = cur.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3));
                 let b = base.padding_add(cur).*;
                 return cur while b == 34;
-                return error JsonErr.ControlCharInString while b < 32;
+                return error token_failure(JsonErr.ControlCharInString, cur, fault) while b < 32;
 
                 -- Inline escape validation (`b == '\\'`)
                 cur = cur.wrapping_add(1);
-                return error JsonErr.UnexpectedEof while cur >= len;
+                return error token_failure(JsonErr.UnexpectedEof, cur, fault) while cur >= len;
                 let esc = base.padding_add(cur).*;
                 if esc == 34 or esc == 92 or esc == 110 or esc == 116 or esc == 114 or esc == 47 or esc == 98 or esc == 102 {
                     cur = cur.wrapping_add(1);
                     continue;
                 }
                 if esc == 117 {
-                    cur = validate_unicode_escape_scanner(base, cur, len)!;
+                    cur = validate_unicode_escape_scanner(base, cur, len)! {
+                        err => return error token_failure(err, unicode_fault(base, cur, len, err), fault),
+                    }
                     continue;
                 }
-                return error JsonErr.InvalidEscape;
+                return error token_failure(JsonErr.InvalidEscape, cur, fault);
             }
             cur = cur.wrapping_add(8);
         }
         while cur < len {
             let b = base.padding_add(cur).*;
             return cur while b == 34;
-            return error JsonErr.ControlCharInString while b < 32;
+            return error token_failure(JsonErr.ControlCharInString, cur, fault) while b < 32;
             if b == 92 {
                 cur = cur.wrapping_add(1);
-                return error JsonErr.UnexpectedEof while cur >= len;
+                return error token_failure(JsonErr.UnexpectedEof, cur, fault) while cur >= len;
                 let esc = base.padding_add(cur).*;
                 if esc == 34 or esc == 92 or esc == 110 or esc == 116 or esc == 114 or esc == 47 or esc == 98 or esc == 102 {
                     cur = cur.wrapping_add(1);
                     continue;
                 }
                 if esc == 117 {
-                    cur = validate_unicode_escape_scanner(base, cur, len)!;
+                    cur = validate_unicode_escape_scanner(base, cur, len)! {
+                        err => return error token_failure(err, unicode_fault(base, cur, len, err), fault),
+                    }
                     continue;
                 }
-                return error JsonErr.InvalidEscape;
+                return error token_failure(JsonErr.InvalidEscape, cur, fault);
             }
             cur = cur.wrapping_add(1);
         }
-        return error JsonErr.UnexpectedEof;
+        return error token_failure(JsonErr.UnexpectedEof, cur, fault);
     }
     error JsonErr.UnexpectedEof
 }
 
-unsafe fn scan_number_end_raw(base: *u8, start: usize, len: usize) -> !JsonErr usize {
+unsafe fn scan_number_end_raw(base: *u8, start: usize, len: usize, .fault: ?*usize = null) -> !JsonErr usize {
     var cur = start;
     if cur < len and base.padding_add(cur).* == 45 {
         cur = cur.wrapping_add(1);
     }
-    return error JsonErr.InvalidNumber while cur >= len;
+    return error token_failure(JsonErr.InvalidNumber, cur, fault) while cur >= len;
     let first = base.padding_add(cur).*;
     if first == 48 {
         cur = cur.wrapping_add(1);
-        return error JsonErr.InvalidNumber while cur < len and base.padding_add(cur).wrapping_sub(48) <= 9;
+        return error token_failure(JsonErr.InvalidNumber, cur, fault) while cur < len and base.padding_add(cur).wrapping_sub(48) <= 9;
     } else if first.wrapping_sub(49) <= 8 {
         cur = cur.wrapping_add(1);
         while cur < len and base.padding_add(cur).wrapping_sub(48) <= 9 {
             cur = cur.wrapping_add(1);
         }
     } else {
-        return error JsonErr.InvalidNumber;
+        return error token_failure(JsonErr.InvalidNumber, cur, fault);
     }
 
     if cur < len and base.padding_add(cur).* == 46 {
         cur = cur.wrapping_add(1);
-        return error JsonErr.InvalidNumber while cur >= len or base.padding_add(cur).wrapping_sub(48) > 9;
+        return error token_failure(JsonErr.InvalidNumber, cur, fault) while cur >= len or base.padding_add(cur).wrapping_sub(48) > 9;
         cur = cur.wrapping_add(1);
         while cur < len and base.padding_add(cur).wrapping_sub(48) <= 9 {
             cur = cur.wrapping_add(1);
@@ -284,7 +312,7 @@ unsafe fn scan_number_end_raw(base: *u8, start: usize, len: usize) -> !JsonErr u
                     cur = cur.wrapping_add(1);
                 }
             }
-            return error JsonErr.InvalidNumber while cur >= len or base.padding_add(cur).wrapping_sub(48) > 9;
+            return error token_failure(JsonErr.InvalidNumber, cur, fault) while cur >= len or base.padding_add(cur).wrapping_sub(48) > 9;
             cur = cur.wrapping_add(1);
             while cur < len and base.padding_add(cur).wrapping_sub(48) <= 9 {
                 cur = cur.wrapping_add(1);
@@ -474,10 +502,97 @@ impl JsonScanner {
 
     pub fn skip_value(*self, depth: usize, .max_depth: usize = 64usize) -> !JsonErr void {
         let sp = self.next_token_span()!;
-        self.skip_value_from_span(sp, depth, max_depth)
+        var point = ScanPoint { offset: 0u64, expected: "" }
+        self.skip_value_from_span(sp, depth, max_depth, false, point.ref)
     }
 
-    fn skip_value_from_span(*self, first_sp: JsonTokenSpan, depth: usize, max_depth: usize) -> !JsonErr void {
+    -- Replay uses the same grammar as skip_value. Normal scanning does
+    -- not maintain line counters, expected-token strings or a path stack.
+    pub fn diagnose(*self, max_depth: usize) -> ?JsonDiagnostic {
+        var point = ScanPoint { offset: 0u64, expected: "a value" }
+        let start = self.next_expected(true, point.ref, "a value")! {
+            err => return self.problem(point, err),
+        }
+        -- Never recurse without a bound when diagnosing untrusted text.
+        let limit = if max_depth > 512usize { 512usize } else { max_depth }
+        self.skip_value_from_span(start, 0usize, limit, true, point.ref)! {
+            err => {
+                return null while limit != max_depth and (err matches .DepthLimitExceeded);
+                return self.problem(point, err);
+            },
+        }
+        self.skip_ws();
+        return null while self.remaining_len() == 0u64;
+        self.problem(ScanPoint { offset: self.position(), expected: "end of input" }, JsonErr.TrailingCharacters)
+    }
+
+    fn problem(*self, point: ScanPoint, err: JsonErr) -> JsonDiagnostic {
+        let input = self.input.*;
+        let expected = err match {
+            .InvalidEscape => "a JSON escape or four hex digits after u",
+            .InvalidNumber => "a JSON number",
+            .InvalidSurrogate => "a Unicode scalar or a valid surrogate pair",
+            .DepthLimitExceeded or .ControlCharInString => "",
+            _ => point.expected,
+        }
+        let loc = JsonLocation.at(input, point.offset);
+        JsonDiagnostic { syntax: err, message: err.message(), location: loc, expected: expected }
+    }
+
+    ^attrs.compilation.inline_always
+    fn next_expected(*self, comptime trace: bool, point: *ScanPoint, expected: str) -> !JsonErr JsonTokenSpan {
+        inline if trace {
+            self.skip_ws();
+            point.offset.* = self.position();
+            point.expected.* = expected;
+        }
+        self.next_token_span()! {
+            err => {
+                inline if trace {
+                    point.offset.* = self.lexical_fault(point.offset.*);
+                }
+                return error err;
+            },
+        }
+    }
+
+    fn lexical_fault(*self, start: u64) -> u64 {
+        let b? = self.input.byte(start) else { return start; }
+        var pos = start.as(usize);
+        if b == 34u8 {
+            let _ = unsafe { scan_string_end_simd(self.base.*, pos.wrapping_add(1usize), self.len.*, .fault = pos.ref) }! {
+                _ => return pos.as(u64),
+            }
+        } else if b == 45u8 or b.wrapping_sub(48u8) <= 9u8 {
+            let _ = unsafe { scan_number_end_raw(self.base.*, pos, self.len.*, .fault = pos.ref) }! {
+                _ => return pos.as(u64),
+            }
+        } else {
+            let literal = b match {
+                116u8 => "true",
+                102u8 => "false",
+                110u8 => "null",
+                _ => return start,
+            }
+            var i = 0u64;
+            while i < literal.byte_length() {
+                let off = start.wrapping_add(i);
+                let byte? = self.input.byte(off) else { return off; }
+                return off while byte != literal.byte(i).unwrap();
+                i += 1u64;
+            }
+        }
+        start
+    }
+
+    fn skip_value_from_span(
+        *self,
+        first_sp: JsonTokenSpan,
+        depth: usize,
+        max_depth: usize,
+        comptime trace: bool,
+        point: *ScanPoint,
+    ) -> !JsonErr void {
         first_sp.kind() match {
             .null_lit => {},
             .bool_true => {},
@@ -487,19 +602,19 @@ impl JsonScanner {
             .lbracket => {
                 return error JsonErr.DepthLimitExceeded while depth >= max_depth;
                 let next_depth = depth.wrapping_add(1usize);
-                let sp = self.next_token_span()!;
+                let sp = self.next_expected(trace, point, "a value or ]")!;
                 return while sp.kind() matches JsonTokenKind.rbracket;
-                self.skip_value_from_span(sp, next_depth, max_depth)!;
+                self.skip_value_from_span(sp, next_depth, max_depth, trace, point)!;
                 while true {
-                    let sep = self.next_token_span()!;
+                    let sep = self.next_expected(trace, point, "a comma or ]")!;
                     sep.kind() match {
                         .rbracket => break,
                         .comma => {
-                            let elem_sp = self.next_token_span()!;
+                            let elem_sp = self.next_expected(trace, point, "a value")!;
                             if (elem_sp.kind() matches JsonTokenKind.rbracket) or (elem_sp.kind() matches JsonTokenKind.eof) {
                                 return error JsonErr.UnexpectedToken;
                             }
-                            self.skip_value_from_span(elem_sp, next_depth, max_depth)!;
+                            self.skip_value_from_span(elem_sp, next_depth, max_depth, trace, point)!;
                         },
                         .eof => return error JsonErr.UnexpectedEof,
                         _ => return error JsonErr.UnexpectedToken,
@@ -509,7 +624,7 @@ impl JsonScanner {
             .lbrace => {
                 return error JsonErr.DepthLimitExceeded while depth >= max_depth;
                 let next_depth = depth.wrapping_add(1usize);
-                let sp = self.next_token_span()!;
+                let sp = self.next_expected(trace, point, "an object key or }")!;
                 return while sp.kind() matches JsonTokenKind.rbrace;
                 var key_sp = sp;
                 while true {
@@ -518,19 +633,19 @@ impl JsonScanner {
                         .eof => return error JsonErr.UnexpectedEof,
                         _ => return error JsonErr.UnexpectedToken,
                     }
-                    let colon_sp = self.next_token_span()!;
+                    let colon_sp = self.next_expected(trace, point, "a colon")!;
                     colon_sp.kind() match {
                         .colon => {},
                         .eof => return error JsonErr.UnexpectedEof,
                         _ => return error JsonErr.UnexpectedToken,
                     }
-                    let val_sp = self.next_token_span()!;
-                    self.skip_value_from_span(val_sp, next_depth, max_depth)!;
-                    let sep = self.next_token_span()!;
+                    let val_sp = self.next_expected(trace, point, "a value")!;
+                    self.skip_value_from_span(val_sp, next_depth, max_depth, trace, point)!;
+                    let sep = self.next_expected(trace, point, "a comma or }")!;
                     sep.kind() match {
                         .rbrace => break,
                         .comma => {
-                            key_sp = self.next_token_span()!;
+                            key_sp = self.next_expected(trace, point, "an object key")!;
                         },
                         .eof => return error JsonErr.UnexpectedEof,
                         _ => return error JsonErr.UnexpectedToken,
