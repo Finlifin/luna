@@ -734,9 +734,29 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let unit = self.unit.*;
         let worker = self.pt.*;
         let phase = self.phase();
+        var norm = requirements
+            .ElabNormalizer<
+                fc> {
+            pt: self.pt.*,
+            input: self.input.*,
+            steps: unit.budgets.steps.*,
+            caller: self.source_owner(),
+            site: self.site.*,
+        }
         let universal = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
             let result =
-                luna_resolution.match_inherent(worker, t, entry, phase, unit.overlay, unit.inf, unit.ptc);
+                luna_resolution
+                    .match_inherent_with_normalizer<
+                        .N = requirements.ElabNormalizer<fc>>(
+                        worker,
+                        t,
+                        entry,
+                        phase,
+                        unit.overlay,
+                        unit.inf,
+                        unit.ptc,
+                        norm.ref,
+                    );
             result match {
                 .applicable(values) => {
                     if inputs.is_empty() {
@@ -822,6 +842,15 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let unit = self.unit.*;
+        var norm = requirements
+            .ElabNormalizer<
+                fc> {
+            pt: self.pt.*,
+            input: self.input.*,
+            steps: unit.budgets.steps.*,
+            caller: self.source_owner(),
+            site: self.site.*,
+        }
         for k in 0usize..fc.mounted_image_count() + 1usize {
             let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
             let group = fc.inherent_bucket_for(lane, t.core)! {
@@ -843,7 +872,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
                 let result =
                     luna_resolution
-                        .match_inherent(
+                        .match_inherent_with_normalizer<
+                            .N = requirements.ElabNormalizer<fc>>(
                             self.pt.*,
                             t,
                             entry,
@@ -851,6 +881,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             unit.overlay,
                             unit.inf,
                             unit.ptc,
+                            norm.ref,
                         );
                 let inputs = result match {
                     .applicable(args) => args,
@@ -1532,6 +1563,24 @@ test positional_method_formals_do_not_alias_the_impl_frame {
         "impl Bag<T> where T { fn empty(*self, comptime U:Type) -> ?Pair<T,U> { null } } "
         "fn run(b:*Bag<X>) -> ?Pair<X,Y> where X,Y { b.empty(Y) }";
     let _ = expr_tests.program(both, code.ref).unwrap();
+}
+
+test inherent_constraints_normalize_nested_closed_arguments {
+    let defs =
+        "pure comptime fn width() -> usize { 4usize } "
+        "pure comptime fn allowed(n:usize) -> bool { n == 4usize } "
+        "struct Packet where N:usize {} "
+        "impl Packet<N> where N:usize, requires allowed(N) { fn size() -> usize { N } } ";
+    var code = 0u16;
+    let valid = std.fmt.format("{}fn run() -> usize {{ Packet<width()>.size() }}", defs);
+    let _ = expr_tests.program(valid.as_str(), code.ref).unwrap();
+    let invalid =
+        std.fmt.format(
+            "{}pure comptime fn other() -> usize {{ 8usize }} "
+            "fn run() -> usize {{ Packet<other()>.size() }}",
+            defs,
+        );
+    std.panic.assert(expr_tests.program(invalid.as_str(), code.ref).is_err());
 }
 
 test unqualified_generic_methods_retain_the_receivers_complete_instance {

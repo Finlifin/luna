@@ -270,6 +270,33 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
+    match_inherent_with_normalizer<.N = NoNormalizer>(
+        pt, subject, entry, phase, world, inf, ptc, null, .fuel = fuel,
+    )
+}
+
+pub fn match_inherent_with_normalizer(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    entry: luna_fcu.ImplEntry,
+    phase: StagePhase,
+    world: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    normalizer: ?*N,
+    .fuel: u32 = 65536u32,
+) -> InherentMatch
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+    .N: Type = NoNormalizer,
+    requires N :- TermNormalizer,
+{
     return .rejected while not entry.inherent or not entry.args.is_empty();
     var searcher = Search<
         OA,
@@ -277,7 +304,8 @@ where
         IA,
         ia,
         PA,
-        pa> { unit: fcu, world: world, inf: inf, ptc: ptc, fuel: fuel }
+        pa,
+        .N = N> { unit: fcu, world: world, inf: inf, ptc: ptc, fuel: fuel, normalizer: normalizer }
     let candidate = overlay.Candidate {
         entry: entry,
         kind: .frozen_impl(entry.impl_decl),
