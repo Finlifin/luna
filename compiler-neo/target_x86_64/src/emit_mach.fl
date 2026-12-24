@@ -152,6 +152,7 @@ where
 struct BlockPlacement {
     destination: usize,
     following: usize,
+    previous: usize,
     detached: bool,
 }
 
@@ -558,6 +559,132 @@ where
         and not has_non_noop_edit_at(func, index, block, n - 2usize, true)
 }
 
+struct BranchPair {
+    taken: MachBlockId,
+    fall: MachBlockId,
+    cc: CondCode,
+}
+
+derive Copy, Clone for BranchPair;
+
+fn terminal_pair(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    insts: Slice<MachInstId>,
+) -> ?BranchPair
+where FA :- Allocator, quote fa: lift *FA
+{
+    let n = insts.len();
+    return null while n < 2usize;
+    let jump = insts[n - 1usize].*;
+    let cond = insts[n - 2usize].*;
+    let tail = func.inst_row(jump)?;
+    let branch = func.inst_row(cond)?;
+    return null while not tail.flags.is_terminator or not branch.flags.is_terminator
+        or tail.opcode != X86MachOp.jmp.code();
+    let ops = func.inst_operands(cond);
+    let dst = func.inst_operands(jump);
+    return null while ops.is_empty() or dst.is_empty();
+    let cc = when {
+        branch.opcode == X86MachOp.jcc_z.code() => CondCode.e,
+        branch.opcode == X86MachOp.jcc_nz.code() => CondCode.ne,
+        branch.opcode == X86MachOp.jcc_cc.code() and ops.len() == 2usize =>
+            CondCode.from_u8(ops[1usize].*.payload.as(u8))?,
+        else => return null,
+    }
+    let taken = ops[0usize].*.as_block()?;
+    let fall = dst[0usize].*.as_block()?;
+    return null while taken.index() >= func.block_count() or fall.index() >= func.block_count();
+    BranchPair { taken: taken, fall: fall, cc: cc }
+}
+
+fn can_invert_pair(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
+    block: MachBlockId,
+    jmp_pos: usize,
+    fall: MachBlockId,
+) -> bool
+where FA :- Allocator, quote fa: lift *FA
+{
+    not has_non_noop_edit_at(func, index, block, jmp_pos - 1usize, false)
+        and not has_non_noop_edit_at(func, index, block, jmp_pos, true)
+        and not has_non_noop_edit_at(func, index, block, jmp_pos, false)
+        and not has_edge_copies_for(func, block, fall)
+}
+
+-- Only splice across explicit transfers. Even an explicit jump can
+-- already encode a fallthrough, including via a forwarded label.
+fn free_boundary(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    placement: Slice<BlockPlacement>,
+    bi: usize,
+) -> bool
+where FA :- Allocator, quote fa: lift *FA
+{
+    let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
+    let n = insts.len();
+    return false while n == 0usize;
+    let last = insts[n - 1usize].*;
+    let row? = func.inst_row(last) else { return false; }
+    return false while not row.flags.is_terminator;
+    return true while row.opcode == X86MachOp.ret.code() or row.opcode == X86MachOp.ud2.code();
+    return false while row.opcode != X86MachOp.jmp.code();
+    let ops = func.inst_operands(last);
+    return false while ops.is_empty();
+    let jump? = ops[0usize].*.as_block() else { return false; }
+    let next = placement[bi].following.*;
+    return false while jump.index() >= placement.len() or placement[jump.index()].destination.* == next;
+    if terminal_pair(func, insts) is pair? do {
+        return false while placement[pair.taken.index()].destination.* == next;
+    }
+    true
+}
+
+-- Join a forward branch to a single movable successor. The source
+-- already jumps down both arms. Preserve the two region heads, loops,
+-- alignment requests and all existing fallthroughs at the old site.
+fn place_branch_successors(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
+    placement: Slice<BlockPlacement>,
+)
+where FA :- Allocator, quote fa: lift *FA
+{
+    let n = placement.len();
+    for bi in 0usize..n {
+        let row = placement[bi].*;
+        continue while row.destination != bi or row.following == n;
+        let source = func.blocks.get(bi).unwrap();
+        continue while source.loop_depth != 0u16 or source.is_loop_header;
+        let block = MachBlockId.from_index(bi).unwrap();
+        let insts = func.block_inst_slice(block);
+        let pair? = terminal_pair(func, insts) else { continue; }
+        let fall = placement[pair.fall.index()].destination.*;
+        let taken = placement[pair.taken.index()].destination.*;
+        continue while fall == taken or row.following == fall or row.following == taken
+            or has_non_noop_edit_at(func, index, block, insts.len() - 1usize, false);
+        for arm in 0usize..2usize {
+            let dst = if arm == 0usize { fall } else { taken }
+            continue while dst <= bi;
+            let moved = placement[dst].*;
+            continue while moved.detached != row.detached or moved.previous == n;
+            let target = func.blocks.get(dst).unwrap();
+            continue while target.align_bytes > 1u8 or target.is_loop_header or target.loop_depth != 0u16
+                or target.is_cold != source.is_cold;
+            continue while not free_boundary(func, placement, moved.previous)
+                or not free_boundary(func, placement, dst);
+            continue while arm != 0usize and not can_invert_pair(func, index, block, insts.len() - 1usize, pair.fall);
+            placement[moved.previous].following.* = moved.following;
+            if moved.following != n { placement[moved.following].previous.* = moved.previous; }
+            placement[bi].following.* = dst;
+            placement[dst].previous.* = bi;
+            placement[dst].following.* = row.following;
+            placement[row.following].previous.* = dst;
+            break;
+        }
+    }
+}
+
 enum BranchPlan {
     ordinary,
     hoist { pos: usize, target: MachBlockId },
@@ -583,48 +710,18 @@ where
     requires FA :- Allocator,
     quote fa: lift *FA,
 {
-    let inst_len = inst_slice.len();
-    return BranchPlan.ordinary while inst_len < 2usize;
-    let jcc_pos = inst_len - 2usize;
-    let jmp_pos = inst_len - 1usize;
-
-    let jcc_id = inst_slice[jcc_pos].*;
-    let jmp_id = inst_slice[jmp_pos].*;
-    let jcc_row? = func.inst_row(jcc_id) else { return BranchPlan.ordinary; }
-    let jmp_row? = func.inst_row(jmp_id) else { return BranchPlan.ordinary; }
-    return BranchPlan.ordinary while not jcc_row.flags.is_terminator or not jmp_row.flags.is_terminator;
-    let jcc_op? = X86MachOp.from_code(jcc_row.opcode) else { return BranchPlan.ordinary; }
-    let jmp_op? = X86MachOp.from_code(jmp_row.opcode) else { return BranchPlan.ordinary; }
-    return BranchPlan.ordinary while not (jcc_op == .jcc_cc or jcc_op == .jcc_nz or jcc_op == .jcc_z) or jmp_op != .jmp;
-
-    let jcc_ops = func.inst_operands(jcc_id);
-    let jmp_ops = func.inst_operands(jmp_id);
-    return BranchPlan.ordinary while jcc_ops.is_empty() or jmp_ops.is_empty();
-    let taken_bb? = jcc_ops[0usize].*.as_block() else { return BranchPlan.ordinary; }
-    let fall_bb? = jmp_ops[0usize].*.as_block() else { return BranchPlan.ordinary; }
+    let pair? = terminal_pair(func, inst_slice) else { return BranchPlan.ordinary; }
+    let jcc_pos = inst_slice.len() - 2usize;
+    let jmp_pos = inst_slice.len() - 1usize;
+    let taken_bb = pair.taken;
+    let fall_bb = pair.fall;
     return BranchPlan.ordinary while taken_bb == fall_bb;
-    -- Invert only when the taken target actually follows this block.
-    -- Copies to that target now execute after the inverted branch.
-    -- The other edge must need no moves, and neither terminator can
-    -- have edits that would disappear or change paths.
+    -- Copies to the taken target now execute after the inverted branch.
+    -- Neither terminator can have edits that would disappear or change paths.
     if placement[taken_bb.index()].*.destination == placement[b_id.index()].*.following
-        and not has_non_noop_edit_at(func, index, b_id, jcc_pos, false)
-        and not has_non_noop_edit_at(func, index, b_id, jmp_pos, true)
-        and not has_non_noop_edit_at(func, index, b_id, jmp_pos, false)
-        and not has_edge_copies_for(func, b_id, fall_bb)
+        and can_invert_pair(func, index, b_id, jmp_pos, fall_bb)
     {
-        let cc = when {
-            jcc_op == .jcc_z => CondCode.e,
-            jcc_op == .jcc_nz => CondCode.ne,
-            else => {
-                return BranchPlan.ordinary while jcc_ops.len() != 2usize;
-                let condition? = CondCode.from_u8(jcc_ops[1usize].*.payload.as(u8)) else {
-                    return BranchPlan.ordinary;
-                }
-                condition
-            },
-        }
-        return BranchPlan.invert { cc: cc.invert(), next: taken_bb, target: fall_bb }
+        return BranchPlan.invert { cc: pair.cc.invert(), next: taken_bb, target: fall_bb }
     }
     return BranchPlan.ordinary while not has_edge_copies_for(func, b_id, taken_bb);
     return BranchPlan.ordinary while has_non_noop_edit_at(func, index, b_id, jcc_pos, true)
@@ -707,6 +804,7 @@ where
 
 fn try_handle_term_edge_split(
     func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
     placement: Slice<BlockPlacement>,
     b_id: MachBlockId,
     bi: usize,
@@ -734,7 +832,8 @@ where
         let target_bb? = ops[0usize].*.as_block() else { return false; }
         try_emit_edge_copies_for(func, b_id, target_bb, code)!;
         return pos + 1usize == inst_len
-            and placement[bi].*.following == placement[target_bb.index()].*.destination;
+            and placement[bi].*.following == placement[target_bb.index()].*.destination
+            and not has_non_noop_edit_at(func, index, b_id, pos, false);
     }
 
     if term_op == .jcc_nz or term_op == .jcc_z or term_op == .jcc_cc {
@@ -943,7 +1042,7 @@ where
         let handled = if skip_split_for_hoisted_jcc {
             false
         } else {
-            try_handle_term_edge_split(func, placement, b_id, bi, pos, n_inst, inst_id, bb_labels, code)!
+            try_handle_term_edge_split(func, index, placement, b_id, bi, pos, n_inst, inst_id, bb_labels, code)!
         }
         if not handled {
             let preserve_flags = flags_live_after.get(pos).unwrap_or(false);
@@ -1282,7 +1381,7 @@ where
     }
     var placement = Vec<BlockPlacement, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     for i in 0usize..n_blocks {
-        placement.try_push(BlockPlacement { destination: i, following: n_blocks, detached: false })!;
+        placement.try_push(BlockPlacement { destination: i, following: n_blocks, previous: n_blocks, detached: false })!;
     }
     var shared_return: ?usize = null;
     -- Each unprocessed block is still a root, even if earlier jumps
@@ -1325,13 +1424,16 @@ where
         } else {
             following = rev;
         }
+        if entry.destination == rev and entry.following != n_blocks {
+            placement[entry.following].previous.* = rev;
+        }
         placement.set(rev, entry);
     }
+    place_branch_successors(func, index.as_slice(), placement.as_slice());
 
     var bb_layout = Vec<BbLayoutEntry, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     var bb_edges = Vec<BbEdgeSummary, .A = A, .allocator = alloc>.new();
     var pending_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();
-    var exits = Vec<usize, .A = A, .allocator = alloc>.new();
     var edits = Vec<LayoutEdit, .A = A, .allocator = alloc>.new();
     var sec_align_log2: u8 = 4u8;
     var sec_align_bytes: u32 = 16u32;
@@ -1360,18 +1462,16 @@ where
             byte_len: 0u32,
             exec_weight: b_meta.exec_weight,
         })!;
-        if placement.get(bi).unwrap().detached {
-            exits.try_push(bi)!;
-        }
     }
 
     -- Layout rows remain keyed by block ID. The late blocks run through
     -- the same encoder as hot blocks so calls and fixups keep their offsets.
-    for ordinal in 0usize..(n_blocks + exits.len()) {
-        let late = ordinal >= n_blocks;
-        let bi = if late { exits.get(ordinal - n_blocks).unwrap() } else { ordinal }
+    var cursor = following;
+    while cursor < n_blocks {
+        let bi = cursor;
         let entry = placement.get(bi).unwrap();
-        continue while entry.destination != bi or entry.detached != late;
+        let late = entry.detached;
+        cursor = if not late and entry.following == n_blocks { next_cold } else { entry.following }
         let b_id = MachBlockId.from_index(bi).unwrap();
         let b_meta = func.blocks.get(bi).unwrap();
         let req_align = when {

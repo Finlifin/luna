@@ -1,0 +1,162 @@
+use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use isa.IsaFeatureMask;
+use isel.X86MachOp;
+use luna_base.SymId;
+use luna_mach_ir.{
+    EdgeCopy, EditMove, MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand,
+    MachSymId, PReg, PhysLoc, RegTargetConfig, VReg,
+}
+use luna_pipeline.HydrateGroupId;
+use std.prelude.*;
+use tests.make_test_cgu_key;
+
+enum LayoutCase {
+    taken_arm,
+    implicit_entry,
+    aligned_target,
+    existing_fallthrough,
+    fall_copy,
+    post_edit,
+    jump_arm,
+    far_target,
+}
+
+derive Clone, Copy, Eq for LayoutCase;
+
+test branch_layout_preserves_existing_edges_and_relaxes_the_new_order {
+    -- Entry branches to either target, bypassing an intervening block.
+    -- Prefer removing the jump or invert to reach the taken arm.
+    let cases = [
+        LayoutCase.taken_arm, LayoutCase.implicit_entry, LayoutCase.aligned_target,
+        LayoutCase.existing_fallthrough, LayoutCase.fall_copy, LayoutCase.post_edit,
+        LayoutCase.jump_arm, LayoutCase.far_target,
+    ];
+    for i in 0usize..cases.len() {
+        let mode = cases[i].*;
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let gap = f.add_block().unwrap();
+        let taken = f.add_block().unwrap();
+        let other = f.add_block().unwrap();
+        if mode == .aligned_target { f.blocks[taken.index()].align_bytes.* = 16u8; }
+        let movable_jump = mode == .jump_arm or mode == .post_edit;
+        if not movable_jump { f.blocks[other.index()].align_bytes.* = 16u8; }
+        let x = f.new_vreg(.gpr64).unwrap();
+        f.assign_vreg(x, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        var flags = MachInstFlags.empty();
+        flags.defs_flags = true;
+        let check = f.push_inst(X86MachOp.test_rr64.code(), [
+            MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64),
+        ].as_slice(), .flags = flags).unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        var cond = term;
+        cond.uses_flags = true;
+        let branch = f.push_inst(X86MachOp.jcc_nz.code(),
+            [MachOperand.branch_target(taken)].as_slice(), .flags = cond).unwrap();
+        let jump = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(other)].as_slice(), .flags = term).unwrap();
+        f.set_block_contents(entry, [check, branch, jump].as_slice(), regs,
+            [taken, other].as_slice(), blocks, regs).unwrap();
+        let test_gap = f.push_inst(X86MachOp.test_rr64.code(), [
+            MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64),
+        ].as_slice(), .flags = flags).unwrap();
+        let through = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(taken)].as_slice(), .flags = term).unwrap();
+        let end_gap = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        if mode == .implicit_entry {
+            f.set_block_contents(gap, [test_gap].as_slice(), regs, [taken].as_slice(), [other].as_slice(), regs).unwrap();
+        } else if mode == .existing_fallthrough {
+            f.set_block_contents(gap, [test_gap, through].as_slice(), regs, [taken].as_slice(), [other].as_slice(), regs).unwrap();
+        } else if mode == .far_target {
+            var body = Vec<MachInstId>.new();
+            var call = MachInstFlags.empty();
+            call.is_call = true;
+            call.has_side_effect = true;
+            for _ in 0usize..30usize {
+                let result = f.new_vreg(.gpr64).unwrap();
+                let rax = PReg.gp(0u8).unwrap();
+                f.assign_vreg(result, PhysLoc.from_reg(rax)).unwrap();
+                body.push(f.push_inst(X86MachOp.call_sym.code(), [
+                    MachOperand.fixed_def_reg(result, .gpr64, rax),
+                    MachOperand.symbol_ref(MachSymId.new(0u32).unwrap()),
+                ].as_slice(), .flags = call).unwrap());
+            }
+            body.push(end_gap);
+            f.set_block_contents(gap, body.as_slice(), regs, blocks, [other].as_slice(), regs).unwrap();
+        } else {
+            f.set_block_contents(gap, [end_gap].as_slice(), regs, blocks, [other].as_slice(), regs).unwrap();
+        }
+        let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        let prevs = [entry, gap];
+        let count = if mode == .implicit_entry or mode == .existing_fallthrough { 2usize } else { 1usize }
+        f.set_block_contents(taken, [ret].as_slice(), regs, blocks,
+            prevs.as_slice().slice(0usize, count).unwrap(), regs).unwrap();
+        let back = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(gap)].as_slice(), .flags = term).unwrap();
+        if movable_jump {
+            f.set_block_contents(other, [test_gap, back].as_slice(), regs,
+                [gap].as_slice(), [entry].as_slice(), regs).unwrap();
+        } else {
+            f.set_block_contents(other, [back].as_slice(), regs, [gap].as_slice(), [entry].as_slice(), regs).unwrap();
+        }
+        if mode == .fall_copy {
+            f.record_edge_copy(EdgeCopy {
+                from_block: entry, to_block: other,
+                src: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
+                dst: PhysLoc.from_reg(PReg.gp(1u8).unwrap()), reg_class: .gpr64,
+            });
+        }
+        if mode == .post_edit {
+            f.try_record_edit(EditMove {
+                block: entry, pos_in_block: 2u32, before_inst: false,
+                src: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
+                dst: PhysLoc.from_reg(PReg.gp(1u8).unwrap()), reg_class: .gpr64,
+            }).unwrap();
+        }
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: RegTargetConfig.x86_64_flurry_fast(),
+            features: IsaFeatureMask.x86_64_v3(),
+        }).unwrap();
+        let head = out.product.header.bb_layout.get(entry.index()).unwrap();
+        let middle = out.product.header.bb_layout.get(gap.index()).unwrap();
+        let next = out.product.header.bb_layout.get(taken.index()).unwrap();
+        let last = out.product.header.bb_layout.get(other.index()).unwrap();
+        let .native_sections { sections, relocs, ... } = out.product.payload.ref else {
+            std.panic.panic("expected native code");
+        }
+        let bytes = sections[0usize].bytes.as_slice();
+        let pos = (head.rel_offset + head.byte_len).as(usize);
+        if mode == .jump_arm {
+            std.panic.assert_eq(pos, last.rel_offset.as(usize));
+            std.panic.assert_eq(bytes[pos - 2usize].*, 0x75u8);
+            std.panic.assert_eq(pos + bytes[pos - 1usize].*.as(usize), next.rel_offset.as(usize));
+            continue;
+        }
+        if not movable_jump { std.panic.assert_eq(last.rel_offset % 16u32, 0u32); }
+        if mode == .taken_arm or mode == .far_target {
+            std.panic.assert_eq(pos, next.rel_offset.as(usize));
+            std.panic.assert(next.rel_offset < middle.rel_offset);
+            if mode == .far_target {
+                std.panic.assert_eq(bytes[pos - 6usize].*, 0x0Fu8);
+                std.panic.assert_eq(bytes[pos - 5usize].*, 0x84u8);
+                std.panic.assert_eq(relocs.len(), 30usize);
+                for j in 0usize..relocs.len() {
+                    let off = relocs[j].offset.*.as(usize);
+                    std.panic.assert_eq(off, middle.rel_offset.as(usize) + 5usize * j + 1usize);
+                    std.panic.assert_eq(bytes[off - 1usize].*, 0xE8u8);
+                }
+            } else {
+                std.panic.assert_eq(bytes[pos - 2usize].*, 0x74u8);
+                std.panic.assert_eq(pos + bytes[pos - 1usize].*.as(usize), last.rel_offset.as(usize));
+            }
+        } else {
+            std.panic.assert(middle.rel_offset < next.rel_offset);
+            std.panic.assert(middle.rel_offset < last.rel_offset);
+        }
+    }
+}
