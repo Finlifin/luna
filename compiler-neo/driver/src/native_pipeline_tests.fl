@@ -1157,6 +1157,41 @@ test native_opt_arithmetic {
     assert_native_tpde_and_max_opt_exit("opt-arithmetic", source, 42i32, .sysroot = "library");
 }
 
+test max_opt_unsigned_and_signed_range_branches {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn digit(x: u8) -> i32 {\n"
+        "    return 1i32 while 47u8 < x and x <= 57u8;\n"
+        "    0i32\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn outside(x: i8) -> i32 {\n"
+        "    return 1i32 while x < -8i8 or x > 5i8;\n"
+        "    0i32\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn high(x: u32) -> i32 {\n"
+        "    return 1i32 while x >= 0x80000000u32 and x < 0x80000004u32;\n"
+        "    0i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var i = 0u32;\n"
+        "    while i < 256u32 {\n"
+        "        let b = i.as(u8);\n"
+        "        let d = digit(b);\n"
+        "        let s = outside(b'bitvec.as(i8));\n"
+        "        return 1i32 while d != (i.wrapping_sub(48u32) < 10u32).select(1i32, 0i32);\n"
+        "        return 2i32 while s != ((i + 8u32) % 256u32 >= 14u32).select(1i32, 0i32);\n"
+        "        i += 1u32;\n"
+        "    }\n"
+        "    return 3i32 while high(0x7FFFFFFFu32) != 0i32;\n"
+        "    return 4i32 while high(0x80000000u32) != 1i32;\n"
+        "    return 5i32 while high(0x80000004u32) != 0i32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("range-branches", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_difference_zero_conditions {
     let source =
         "fn same(a: u64, b: u64) -> i32 {\n"
