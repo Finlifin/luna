@@ -6,7 +6,8 @@
     Shared verbatim by BOTH Track 1 (TPDE) and Track 2 (`emit_mach`) so every
     scalar `f32`/`f64` op, NaN-safe comparison, rounding op, and conversion
     works on every baseline x86-64 CPU (zero SSE4.1 or `libm` dependency!).
-    Scratch registers used: `xmm14`, `xmm15`, and `Gpr64.r11`.
+    Scratch registers used: `xmm14`, `xmm15`, and `r11`. Mach spill
+    destinations in `r11` can also require the second reserved GPR.
 -}
 use encode.CodeBuffer;
 use errors.X86EncodeErr;
@@ -15,6 +16,10 @@ use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowScalarConvKind
 use regs.{CondCode, Gpr64, MemAddr, XmmReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
+
+pure fn scalar_scratch(dst: Gpr64) -> Gpr64 {
+    if dst == Gpr64.r11 { Gpr64.r10 } else { Gpr64.r11 }
+}
 
 impl:float CodeBuffer<.A = A, .allocator = alloc>
 where
@@ -359,6 +364,9 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
+        -- BSF must consume the source before either spill register can
+        -- be reused. MOV preserves the zero flag for the fallback CMOV.
+        let scratch = scalar_scratch(dst);
         when {
             width_bits == 8u32 => {
                 self.try_movzx_r64_r8(Gpr64.r11, src)!;
@@ -371,14 +379,14 @@ where
                 self.try_bsf_rr32(dst, Gpr64.r11)!;
             },
             width_bits == 32u32 => {
-                self.try_mov_ri32(Gpr64.r11, 32u32)!;
                 self.try_bsf_rr32(dst, src)!;
-                self.try_cmovcc_rr64(CondCode.e, dst, Gpr64.r11)!;
+                self.try_mov_ri32(scratch, 32u32)!;
+                self.try_cmovcc_rr64(CondCode.e, dst, scratch)!;
             },
             else => {
-                self.try_mov_ri32(Gpr64.r11, 64u32)!;
                 self.try_bsf_rr64(dst, src)!;
-                self.try_cmovcc_rr64(CondCode.e, dst, Gpr64.r11)!;
+                self.try_mov_ri32(scratch, 64u32)!;
+                self.try_cmovcc_rr64(CondCode.e, dst, scratch)!;
             },
         }
     }
@@ -392,6 +400,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
+        let scratch = scalar_scratch(dst);
         when {
             width_bits == 8u32 => {
                 self.try_movzx_r64_r8(Gpr64.r11, src)!;
@@ -409,16 +418,16 @@ where
             },
             width_bits == 32u32 => {
                 -- 63 ^ 31 == 32 for zero input; msb ^ 31 == 31 - msb for non-zero!
-                self.try_mov_ri32(Gpr64.r11, 63u32)!;
                 self.try_bsr_rr32(dst, src)!;
-                self.try_cmovcc_rr64(CondCode.e, dst, Gpr64.r11)!;
+                self.try_mov_ri32(scratch, 63u32)!;
+                self.try_cmovcc_rr64(CondCode.e, dst, scratch)!;
                 self.try_xor_ri32(dst, 31i32)!;
             },
             else => {
                 -- 127 ^ 63 == 64 for zero input; msb ^ 63 == 63 - msb for non-zero!
-                self.try_mov_ri32(Gpr64.r11, 127u32)!;
                 self.try_bsr_rr64(dst, src)!;
-                self.try_cmovcc_rr64(CondCode.e, dst, Gpr64.r11)!;
+                self.try_mov_ri32(scratch, 127u32)!;
+                self.try_cmovcc_rr64(CondCode.e, dst, scratch)!;
                 self.try_xor_ri32(dst, 63i32)!;
             },
         }
@@ -444,19 +453,20 @@ where
                 )
                 and system(),
     {
+        let bits = scalar_scratch(dst);
         when {
-            width_bits == 8u32 => self.try_movzx_r64_r8(Gpr64.r11, src)!,
-            width_bits == 16u32 => self.try_movzx_r64_r16(Gpr64.r11, src)!,
-            width_bits == 32u32 => self.try_mov_rr32(Gpr64.r11, src)!,
-            else => self.try_mov_rr64(Gpr64.r11, src)!,
+            width_bits == 8u32 => self.try_movzx_r64_r8(bits, src)!,
+            width_bits == 16u32 => self.try_movzx_r64_r16(bits, src)!,
+            width_bits == 32u32 => self.try_mov_rr32(bits, src)!,
+            else => self.try_mov_rr64(bits, src)!,
         }
         self.try_xor_rr32(dst, dst)!;
         let loop_lbl = self.try_alloc_label()!;
         let done_lbl = self.try_alloc_label()!;
         self.bind_label(loop_lbl)!;
-        self.try_test_rr64(Gpr64.r11, Gpr64.r11)!;
+        self.try_test_rr64(bits, bits)!;
         self.try_jcc_label(CondCode.e, done_lbl)!;
-        self.try_shr_ri8(Gpr64.r11, 1u8)!;
+        self.try_shr_ri8(bits, 1u8)!;
         self.try_jcc_label(CondCode.ae, loop_lbl)!; -- JNC: skip increment when shifted-out bit == 0
         self.try_add_ri32(dst, 1i32)!;
         self.try_jmp_label(loop_lbl)!;

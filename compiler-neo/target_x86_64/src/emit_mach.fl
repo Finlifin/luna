@@ -1186,6 +1186,18 @@ where
                 }
             }
         }
+        -- Bit counting and rounding (including truncation in a
+        -- remainder) can need the other reserved spill register when
+        -- the primary scratch itself is the output.
+        if mop matches .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback
+            or .float_binary or .float_unary
+        {
+            let ops = func.inst_operands(iid);
+            if not ops.is_empty() and operand_phys_reg(func, ops[0usize].*) == PReg.gp(11u8) {
+                ipra_mach.gpr_clobber_mask =
+                    (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r10.bit_mask()).as(u16);
+            }
+        }
         mop match {
             .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback or .bit_bextr_fallback => {
                 ipra_mach.gpr_clobber_mask =
@@ -1194,15 +1206,6 @@ where
             .float_binary or .float_unary or .float_cmp or .float_conv or .ucomiss_rr or .ucomisd_rr => {
                 ipra_mach.gpr_clobber_mask =
                     (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r11.bit_mask()).as(u16);
-                -- Rounding (including the truncation in remainder) uses
-                -- r10 when the spill rewriter assigns its output to r11.
-                if mop matches .float_binary or .float_unary {
-                    let ops = func.inst_operands(iid);
-                    if not ops.is_empty() and operand_phys_reg(func, ops[0usize].*) == PReg.gp(11u8) {
-                        ipra_mach.gpr_clobber_mask =
-                            (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r10.bit_mask()).as(u16);
-                    }
-                }
                 ipra_mach.vec_clobber_mask = builtin.math.bit_or(ipra_mach.vec_clobber_mask, 0xC000u32);
             },
             _ => {},

@@ -14588,6 +14588,37 @@ test emit_mach_large_frame_20kib_emits_inline_r11_probe_and_marks_r11_clobber {
     std.panic.assert(checked);
 }
 
+test baseline_bit_counts_keep_spill_sources_until_the_scan {
+    for width in [32u32, 64u32] {
+        for leading in [false, true] {
+            var code = CodeBuffer.new();
+            let scan = if leading {
+                code.try_emit_baseline_lzcnt(Gpr64.r11, Gpr64.r11, width)
+            } else {
+                code.try_emit_baseline_tzcnt(Gpr64.r11, Gpr64.r11, width)
+            }
+            scan! { _ => std.panic.panic("bit scan failed"), }
+            -- BSF/BSR r11,r11 reads the value before MOV r10d,imm.
+            -- CMOVZ r11,r10 uses the flags of the original scan.
+            let fallback = if leading { width * 2u32 - 1u32 } else { width }
+            let prefix = [
+                if width == 32u32 { 0x45u8 } else { 0x4Du8 }, 0x0Fu8,
+                if leading { 0xBDu8 } else { 0xBCu8 }, 0xDBu8,
+                0x41u8, 0xBAu8, fallback.as(u8), 0u8, 0u8, 0u8,
+                0x4Du8, 0x0Fu8, 0x44u8, 0xDAu8,
+            ];
+            assert_bytes_eq(code.as_bytes().slice(0usize, prefix.len()).unwrap(), prefix.as_slice());
+        }
+    }
+    var pop = CodeBuffer.new();
+    pop.try_emit_baseline_popcnt(Gpr64.r11, Gpr64.r11, 64u32)! {
+        _ => std.panic.panic("population count failed"),
+    }
+    -- Move the bits into r10 before clearing the r11d accumulator.
+    let start = [0x4Du8, 0x89u8, 0xDAu8, 0x45u8, 0x31u8, 0xDBu8];
+    assert_bytes_eq(pop.as_bytes().slice(0usize, start.len()).unwrap(), start.as_slice());
+}
+
 test baseline_bitops_tzcnt_lzcnt_popcnt_all_widths_tpde_and_max_opt {
     var pool = SemanticPool.new();
     let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();

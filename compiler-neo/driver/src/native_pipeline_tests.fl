@@ -1322,7 +1322,11 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
     std.panic.assert_eq(run_built_elf(bin_path.as_str()), 89i32);
 }
 
-fn assert_native_tpde_and_max_opt_exit(tag: str, source: str, expected: i32, .sysroot: str = "") {
+fn assert_native_tpde_and_max_opt_exit(
+    tag: str, source: str, expected: i32,
+    .sysroot: str = "",
+    .max_cpu: TargetCpuProfile = TargetCpuProfile.x86_64_v3,
+) {
     let src_path = std.fmt.format("/tmp/luna-w8-{}-{}.fl", tag, std.process.id());
     let backends = [BackendKind.tpde, BackendKind.max_opt];
     let levels = [0u8, 3u8];
@@ -1332,7 +1336,7 @@ fn assert_native_tpde_and_max_opt_exit(tag: str, source: str, expected: i32, .sy
         opts.backend = backends[i].*;
         opts.opt_level = levels[i].*;
         if backends[i].* == BackendKind.max_opt {
-            opts.target_cpu = TargetCpuProfile.x86_64_v3;
+            opts.target_cpu = max_cpu;
         }
         var engine = DriverEngine.new(opts);
         engine.set_overlay(src_path.as_str(), source).unwrap();
@@ -1749,6 +1753,49 @@ test max_opt_float_conversions_saturate_narrow_unsigned_results {
         "    42i32\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("fp-saturate", source, 42i32, .sysroot = "library");
+}
+
+test native_baseline_scalar_spill_pressure {
+    -- Keep more independent results live than the available GPRs.
+    -- Inline barriers hide the inputs but leave allocation unconstrained.
+    let count = 18u32;
+    var src = String.from_str("^attrs.compilation.inline_never\nfn floors(x: f32) -> bool {\n");
+    for i in 0u32..count {
+        std.fmt.format_into(src.ref, "    let v{} = (x - {}.0f32).floor();\n", i, i);
+    }
+    for i in 0u32..count {
+        std.fmt.format_into(src.ref, "    return false while v{} != -{}.0f32;\n", i, i + 1u32);
+    }
+    src.push_str("    true\n}\n");
+    for name in ["count_ones", "leading_zeros", "trailing_zeros"] {
+        std.fmt.format_into(src.ref, "^attrs.compilation.inline_never\nfn check_{}", name);
+        src.push_str("(x: u32) -> bool {\n");
+        for i in 0u32..count {
+            let value = if i == 1u32 { 0u32 } else { 1u32.wrapping_shl(i) }
+            std.fmt.format_into(src.ref, "    let v{} = (x + {}u32).{}();\n", i, value, name);
+        }
+        for i in 0u32..count {
+            let expected = name match {
+                "count_ones" => if i == 1u32 { 0u32 } else { 1u32 },
+                "leading_zeros" => if i == 1u32 { 32u32 } else { 31u32 - i },
+                _ => if i == 1u32 { 32u32 } else { i },
+            }
+            std.fmt.format_into(src.ref, "    return false while v{} != {}u32;\n", i, expected);
+        }
+        src.push_str("    true\n}\n");
+    }
+    src.push_str(
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while not floors(-0.25f32);\n"
+        "    return 2i32 while not check_count_ones(0u32);\n"
+        "    return 3i32 while not check_leading_zeros(0u32);\n"
+        "    return 4i32 while not check_trailing_zeros(0u32);\n"
+        "    42i32\n"
+        "}\n",
+    );
+    assert_native_tpde_and_max_opt_exit(
+        "baseline-spill", src.as_str(), 42i32, .sysroot = "library", .max_cpu = TargetCpuProfile.baseline,
+    );
 }
 
 test max_opt_float_conversions_preserve_rounding_and_zero {
