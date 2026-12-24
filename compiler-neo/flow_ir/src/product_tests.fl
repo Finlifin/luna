@@ -1,0 +1,39 @@
+use graph.{FlowGraph, FlowNodeHotRow}
+use loop_guard_tests.{region, node, set_region, value}
+use luna_base.SymId;
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use ops.{FlowIntBinOp, FlowNodeFlags, OverflowMode}
+use sccp.{SccpConfig, run_flow_sccp_and_copy_prop}
+use std.prelude.*;
+
+test sccp_high_products_distinguish_signed_and_unsigned_identity {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    for op in [FlowIntBinOp.int_mulhi_u, FlowIntBinOp.int_mulhi_u32,
+        FlowIntBinOp.int_mulhi_s, FlowIntBinOp.int_mulhi_s32] {
+        for k in 0u64..3u64 {
+            for swap in [false, true] {
+                var g = FlowGraph.new(tests.test_phys_key(925u32), SymId.empty);
+                let x = g.alloc_region_arg_val().unwrap();
+                let root = region(g.ref, .fn_region, null, [x.raw_u32()].as_slice());
+                g.root_region = root;
+                let c = g.append_node(FlowNodeHotRow {
+                    op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: word, data: k,
+                }, tests.w8_cold(), RuntimeEnvId.empty);
+                let inputs = if swap { [value(c), x] } else { [x, value(c)] }
+                let mul = node(g.ref, root, .int_binary, word, inputs.as_slice(),
+                    [op.code(), OverflowMode.wrapping.code()].as_slice());
+                set_region(g.ref, root, null, [c.raw_u32(), mul.raw_u32()].as_slice(), [value(mul).raw_u32()].as_slice());
+                let _ = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
+                lower_iir.verify_flow_graph(g.ref).unwrap();
+                let product = g.hot_row(mul).unwrap();
+                let unsigned = op == .int_mulhi_u or op == .int_mulhi_u32;
+                if k == 0u64 or (k == 1u64 and unsigned) {
+                    std.panic.assert(product.op == .const_int and product.data == 0u64);
+                } else {
+                    std.panic.assert(product.op == .int_binary);
+                }
+            }
+        }
+    }
+}

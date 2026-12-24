@@ -590,6 +590,29 @@ where
             }
             let rv_id? = graph.packet_val_in(pkt, 1usize) else { return .overdefined; }
             let rl = resolve_val_lat(node_lat, arg_lat, refinements, rv_id);
+            -- The high word of an unsigned product by one is zero,
+            -- even if the other operand is only known at runtime.
+            -- A negative signed multiplicand instead produces all ones.
+            if pkt.val_in.len == 2u32 and pkt.val_out_tys.len == 1u32 {
+                let unsigned_high = bin_op == .int_mulhi_u or bin_op == .int_mulhi_u32;
+                let high = unsigned_high or bin_op == .int_mulhi_s or bin_op == .int_mulhi_s32;
+                if high or bin_op == .int_mul or bin_op == .bit_and {
+                    for side in 0usize..2usize {
+                        let known = if side == 0usize { ll } else { rl }
+                        if known is .const_int { value: k, ty: _ } do {
+                            if k == 0u64 or (unsigned_high and k == 1u64) {
+                                return LatVal.const_int { value: 0u64, ty: hot.result_ty }
+                            }
+                            if bin_op == .int_mul and k == 1u64 {
+                                let other = if side == 0usize { rv_id } else { lv_id }
+                                if val_type_of(graph, other) == hot.result_ty {
+                                    return phi_operand_lat(node_lat, arg_lat, refinements, other);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             (ll, rl) match {
                 (.const_int { value: a, ty: _ }, .const_int { value: b, ty: _ }) => {
                     if eval_int_binary_const(bin_op, a, b, width, is_signed) is out? do {
