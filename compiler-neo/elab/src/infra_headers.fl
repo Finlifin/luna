@@ -759,8 +759,8 @@ test associated_slots_retain_their_phase_after_mount {
         let file =
             expr_tests
                 .frontend(
-                    "pub trait Producer { assoc Item:Type; } "
-                    "pub pure comptime trait Generator { assoc Output:Type; }",
+                    "pub trait Producer { assoc Item:Type; fn ready(self) -> bool; } "
+                    "pub pure comptime trait Generator { assoc Output:Type; comptime fn ready(self) -> bool; }",
                     upstream.ref.strings,
                 );
         let input = UnitInput.new(file.ref, ingest.ingest_file(upstream.ref, file.ref)).unwrap();
@@ -781,5 +781,10 @@ test associated_slots_retain_their_phase_after_mount {
     std.panic.assert(reader.metadata(staged).unwrap().comptime_phase);
     std.panic.assert(not sigs.is_comptime_decl(reader.ref, runtime));
     std.panic.assert(sigs.is_comptime_decl(reader.ref, staged));
+    let regular = reader.associated(runtime, 1usize).unwrap();
+    let computed = reader.associated(staged, 1usize).unwrap();
+    std.panic.assert(not reader.metadata(computed).unwrap().comptime_phase);
+    std.panic.assert(luna_resolution.signature_phase(reader.ref, runtime, regular).unwrap() == .runtime_phase);
+    std.panic.assert(luna_resolution.signature_phase(reader.ref, staged, computed).unwrap() == .comptime_phase);
     std.fs.remove_file(path.as_str()).unwrap();
 }
