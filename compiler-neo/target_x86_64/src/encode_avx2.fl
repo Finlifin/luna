@@ -471,6 +471,26 @@ where
         self.try_emit_u8(ModRmByte.reg_reg(src.low3(), dst.low3()).to_u8())!;
     }
 
+    -- LT_OQ / LE_OQ match UCOMIS on quiet and signaling NaNs. Only
+    -- the low lane participates in the comparison, even after a reload.
+    fn try_scalar_ordered_mask(
+        *self, single: bool, strict: bool, dst: XmmReg, lhs: XmmReg, rhs: XmmReg,
+    ) -> !AllocErr void {
+        self.try_scalar_vex(0xC2u8, single, dst, lhs, rhs)!;
+        self.try_emit_u8(if strict { 0x11u8 } else { 0x12u8 })
+    }
+
+    -- VBLENDVPS / VBLENDVPD copy the selected bits verbatim. The
+    -- high lanes are unused by every consumer of this scalar register.
+    fn try_scalar_blend(
+        *self, single: bool, dst: XmmReg, no: XmmReg, yes: XmmReg, mask: XmmReg,
+    ) -> !AllocErr void {
+        self.try_emit_vex(VexMap.map_0f3a, VexPp.p66, VecLen.l128, 0, dst.bit3(), 0, yes.bit3(), no.low4())!;
+        self.try_emit_u8(if single { 0x4Au8 } else { 0x4Bu8 })!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), yes.low3()).to_u8())!;
+        self.try_emit_u8(mask.low4().as(u8) * 16u8)
+    }
+
     fn try_scalar_vex(
         *self, opcode: u8, single: bool, dst: XmmReg, lhs: XmmReg, rhs: XmmReg,
     ) -> !AllocErr void {

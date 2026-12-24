@@ -18,7 +18,7 @@
        exact `join_bb`/`exit_bb` block parameters for every `region_out` projection.
 -}
 use isel_state.{IselState, scalar_float_bit_width, xmm_binary}
-use luna_flow_ir.{FlowFloatUnOp, FlowScalarConvKind, FlowGraph, FlowIntBinOp, FlowNodeId, FlowOpKind, FlowPacket, FlowRegionId, FlowValId}
+use luna_flow_ir.{FlowCmpKind, FlowFloatUnOp, FlowScalarConvKind, FlowGraph, FlowIntBinOp, FlowNodeId, FlowOpKind, FlowPacket, FlowRegionId, FlowValId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -683,6 +683,35 @@ where
                             }
                         }
                     }
+                }
+            }
+        }
+
+        -- A single-use ordered floating comparison feeding a same-width
+        -- floating select can produce an XMM mask instead of EFLAGS.
+        -- Wait for complete use counts, including all region results.
+        if self.features.avx2.* {
+            for ni in 0usize..n_nodes {
+                let id = FlowNodeId.from_index(ni).unwrap();
+                let hot? = graph.hot_row(id) else { continue; }
+                continue while hot.op != .int_binary or hot.flags.is_dead;
+                let bits? = scalar_float_bit_width(hot.result_ty) else { continue; }
+                let pkt? = graph.decode_packet(id) else { continue; }
+                continue while pkt.val_in.len != 3u32 or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.cmov_select.code();
+                let cond = graph.packet_val_in(pkt, 0usize).unwrap();
+                continue while not cond.is_node_out() or self.node_use_count.get(cond.slot_index()) != 1u32;
+                let origin = FlowNodeId.from_index(cond.slot_index()).unwrap();
+                let cmp? = graph.hot_row(origin) else { continue; }
+                continue while cmp.op != .scalar_cmp or cmp.flags.is_dead or cmp.region != hot.region;
+                let test_pkt? = graph.decode_packet(origin) else { continue; }
+                continue while graph.packet_aux(test_pkt, 1usize) != bits;
+                let cc? = FlowCmpKind.from_code(graph.packet_aux(test_pkt, 0usize).unwrap_or(u32.MAX)) else { continue; }
+                continue while not (cc matches .slt or .ult or .sle or .ule or .sgt or .ugt or .sge or .uge);
+                for k in 0usize..3usize {
+                    let val = graph.packet_val_in(pkt, k).unwrap();
+                    continue while not val.is_node_out();
+                    let index = val.slot_index();
+                    self.node_fp_use_count.set(index, self.node_fp_use_count.get(index).unwrap() + 1u32);
                 }
             }
         }

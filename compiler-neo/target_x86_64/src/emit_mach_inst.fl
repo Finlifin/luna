@@ -867,6 +867,31 @@ where
             map_enc(code.try_emit_float_unary_gp(dst, src, un_op, width_bits))!;
             true
         },
+        .scalar_ordered_mask => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!.as_xmm();
+            let lhs = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
+            let rhs = resolve_operand_ymm(func, ops[2usize].*)!.as_xmm();
+            code.try_scalar_ordered_mask(ops[3usize].*.payload == 32u32, ops[4usize].*.payload != 0u32, dst, lhs, rhs)!;
+            true
+        },
+        .scalar_blend => {
+            let keep = ops[0usize].*.reg_class == RegClass.vec128;
+            let dst = if keep {
+                resolve_operand_ymm(func, ops[0usize].*)!.as_xmm()
+            } else {
+                XmmReg.from_u8(14u8).unwrap()
+            }
+            let no = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
+            let yes = resolve_operand_ymm(func, ops[2usize].*)!.as_xmm();
+            let mask = resolve_operand_ymm(func, ops[3usize].*)!.as_xmm();
+            let single = ops[4usize].*.payload == 32u32;
+            code.try_scalar_blend(single, dst, no, yes, mask)!;
+            if not keep {
+                let out = resolve_operand_gpr(func, ops[0usize].*)!;
+                if single { code.try_movd_rx(out, dst)!; } else { code.try_vmovq_rx(out, dst)!; }
+            }
+            true
+        },
         .ucomiss_rr or .ucomisd_rr => {
             let single = op == .ucomiss_rr;
             let vector = ops[0usize].*.reg_class == RegClass.vec128;

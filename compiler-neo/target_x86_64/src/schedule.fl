@@ -50,6 +50,8 @@ pub fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc {
         },
         .vdivps_yyy or .vdivps_xxx => SchedInstDesc { latency: 11u8, uops: 1u8, port_mask: 0x0003u16'bitvec },
         .vdivpd_yyy or .vdivpd_xxx => SchedInstDesc { latency: 13u8, uops: 1u8, port_mask: 0x0003u16'bitvec },
+        .scalar_ordered_mask => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0003u16'bitvec },
+        .scalar_blend => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0003u16'bitvec },
         .ucomiss_rr or .ucomisd_rr => SchedInstDesc {
             latency: 4u8, uops: 2u8, port_mask: 0x0003u16'bitvec,
         },

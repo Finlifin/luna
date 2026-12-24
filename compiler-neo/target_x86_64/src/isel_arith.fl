@@ -1079,6 +1079,25 @@ where
         }
         let feats = self.features.*;
 
+        if bin_op == .cmov_select and lhs_v.is_node_out() and self.scalar_xmm_only(lhs_v.slot_index()) {
+            let bits = scalar_float_bit_width(hot.result_ty).ok_or(X86CodegenErr.MalformedFlowGraph)!;
+            let mask = self.try_get_val_vreg(lhs_v, RegClass.vec128)!;
+            let yes = self.try_get_val_vreg(graph.packet_val_in(pkt, 1usize).unwrap(), RegClass.gpr64)!;
+            let no = self.try_get_val_vreg(graph.packet_val_in(pkt, 2usize).unwrap(), RegClass.gpr64)!;
+            let t = self.try_scalar_xmm(insts, yes)!;
+            let f = self.try_scalar_xmm(insts, no)!;
+            let cls = if self.scalar_xmm_only(out_slot) { RegClass.vec128 } else { RegClass.gpr64 }
+            let dst = self.try_get_node_vreg(out_slot, cls)!;
+            let ops = [MachOperand.def_reg(dst, cls), MachOperand.use_reg(f, RegClass.vec128),
+                MachOperand.use_reg(t, RegClass.vec128), MachOperand.use_reg(mask, RegClass.vec128),
+                MachOperand.imm_i32(bits.as(i32))];
+            let id = self.func.try_push_inst(X86MachOp.scalar_blend.code(), ops.as_slice())! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            return;
+        }
+
         -- Elide single-use `bit_shl(x, 32)` whose sole consumer is `bit_sar`/`bit_shr(_, 32..63)`.
         if bin_op == .bit_shl and hot.flags.no_trap {
             if graph.packet_val_in(pkt, 1usize) is sh_rhs? do {
@@ -3302,6 +3321,22 @@ where
             let cls = if vector { RegClass.vec128 } else { RegClass.gpr64 }
             let l_r = if vector { self.try_scalar_xmm(insts, left)! } else { left }
             let r_r = if vector { self.try_scalar_xmm(insts, right)! } else { right }
+            if self.scalar_xmm_only(out_slot) {
+                let lhs = self.try_scalar_xmm(insts, l_r)!;
+                let rhs = self.try_scalar_xmm(insts, r_r)!;
+                let swap = cmp_kind matches .sgt or .ugt or .sge or .uge;
+                let strict = cmp_kind matches .slt or .ult or .sgt or .ugt;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec128)!;
+                let ops = [MachOperand.def_reg(dst, RegClass.vec128),
+                    MachOperand.use_reg(if swap { rhs } else { lhs }, RegClass.vec128),
+                    MachOperand.use_reg(if swap { lhs } else { rhs }, RegClass.vec128),
+                    MachOperand.imm_i32(float_bits.as(i32)), MachOperand.imm_i32(strict.select(1i32, 0i32))];
+                let id = self.func.try_push_inst(X86MachOp.scalar_ordered_mask.code(), ops.as_slice())! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+                return;
+            }
             -- UCOMIS sets CF and ZF on unordered inputs. Use A or
             -- AE with operands exchanged for less-than comparisons so
             -- NaN makes every ordered relation false. Equality still

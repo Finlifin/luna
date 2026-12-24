@@ -15795,3 +15795,96 @@ test two_double_division_uses_xmm_without_widening_memory_or_arithmetic {
         key: key, hydrate_group: HydrateGroupId.primary, call_conv: CallingConv.sysv64, features: cpu,
     }).unwrap();
 }
+
+test scalar_blends_encode_ordered_quiet_predicates_and_high_masks {
+    let r1 = XmmReg.from_u8(1u8).unwrap();
+    let r2 = XmmReg.from_u8(2u8).unwrap();
+    let r3 = XmmReg.from_u8(3u8).unwrap();
+    let r4 = XmmReg.from_u8(4u8).unwrap();
+    let r8 = XmmReg.from_u8(8u8).unwrap();
+    let r9 = XmmReg.from_u8(9u8).unwrap();
+    let r10 = XmmReg.from_u8(10u8).unwrap();
+    let r11 = XmmReg.from_u8(11u8).unwrap();
+    let r13 = XmmReg.from_u8(13u8).unwrap();
+    var code = CodeBuffer.new();
+    code.try_scalar_ordered_mask(true, true, r10, r9, r8).unwrap();
+    code.try_scalar_ordered_mask(false, false, r13, r2, r1).unwrap();
+    code.try_scalar_blend(true, r3, r4, r8, r10).unwrap();
+    code.try_scalar_blend(false, r11, r9, r2, r13).unwrap();
+    let bytes = [
+        0xC4u8, 0x41u8, 0x32u8, 0xC2u8, 0xD0u8, 0x11u8,
+        0xC5u8, 0x6Bu8, 0xC2u8, 0xE9u8, 0x12u8,
+        0xC4u8, 0xC3u8, 0x59u8, 0x4Au8, 0xD8u8, 0xA0u8,
+        0xC4u8, 0x63u8, 0x31u8, 0x4Bu8, 0xDAu8, 0xD0u8,
+    ];
+    assert_bytes_eq(code.as_bytes(), bytes.as_slice());
+}
+
+test scalar_select_stays_in_xmm_only_for_ordered_single_use_masks {
+    var pool = SemanticPool.new();
+    let bit = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    let empty = Slice<StateChainId>.empty();
+    for mode in 0usize..5usize {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let a = g.alloc_region_arg_val().unwrap();
+        let b = g.alloc_region_arg_val().unwrap();
+        let ty = TypeId.from_term(pool.ref, if mode == 1usize { TermId.ty_f64 } else { TermId.ty_f32 }).unwrap();
+        let width = if mode == 1usize { 64u32 } else { 32u32 }
+        let cc = if mode == 1usize { FlowCmpKind.sgt } else if mode == 2usize { FlowCmpKind.eq } else { FlowCmpKind.sle }
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
+            args: g.push_extra_words([a.raw_u32(), b.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let pred = g.append_node(FlowNodeHotRow {
+            op: .scalar_cmp, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: bit,
+            data: g.encode_packet([a, b].as_slice(), empty, [bit].as_slice(), empty, [cc.code(), width].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let condition = FlowValId.out_at(pred.raw_u32()).unwrap();
+        let choice = g.append_node(FlowNodeHotRow {
+            op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([condition, a, b].as_slice(), empty, [ty].as_slice(), empty,
+                [FlowIntBinOp.cmov_select.code()].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let scalar = FlowValId.out_at(choice.raw_u32()).unwrap();
+        let sum = g.append_node(FlowNodeHotRow {
+            op: .float_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([scalar, b].as_slice(), empty, [ty].as_slice(), empty,
+                [FlowFloatBinOp.add.code(), width].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let result = FlowValId.out_at(sum.raw_u32()).unwrap();
+        row.nodes = g.push_extra_words([pred.raw_u32(), choice.raw_u32(), sum.raw_u32()].as_slice());
+        row.results = if mode == 3usize {
+            g.push_extra_words([result.raw_u32(), condition.raw_u32()].as_slice())
+        } else { g.push_extra_words([result.raw_u32()].as_slice()) }
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("invalid select test"), }
+        let features = if mode == 4usize { IsaFeatureMask.baseline_x86_64() } else { IsaFeatureMask.x86_64_v3() }
+        let mf = lower_flow_to_mach_x86(g.ref, IselConfig { features: features }).unwrap();
+        var mask = false;
+        var blend = false;
+        var cmov = false;
+        for i in 0usize..mf.inst_count() {
+            let id = MachInstId.from_index(i).unwrap();
+            let code = mf.inst_row(id).unwrap().opcode;
+            let ops = mf.inst_operands(id);
+            if code == X86MachOp.scalar_ordered_mask.code() {
+                mask = true;
+                std.panic.assert_eq(ops[3usize].*.payload, width);
+                std.panic.assert_eq(ops[4usize].*.payload, mode.as(u32));
+            }
+            if code == X86MachOp.scalar_blend.code() {
+                blend = true;
+                for j in 0usize..4usize { std.panic.assert(ops[j].*.reg_class == .vec128); }
+            }
+            if code == X86MachOp.cmovcc_rr64.code() { cmov = true; }
+        }
+        std.panic.assert_eq(mask, mode <= 1usize);
+        std.panic.assert_eq(blend, mode <= 1usize);
+        std.panic.assert_eq(cmov, mode >= 2usize);
+    }
+}
