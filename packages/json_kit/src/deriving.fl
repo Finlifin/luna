@@ -859,6 +859,50 @@ where
     seen_mask.* = builtin.math.bit_or(seen_mask.*, bit);
 }
 
+{-
+    Complete a partially decoded record in declaration order. The caller
+    supplies writable storage for T and a disjoint mask. Bit i must be set
+    exactly when field i owns an initialized value. Unset fields must be
+    writable without dropping an old value. Publish each bit only after
+    writing its default, so the mask is also valid on failure.
+-}
+pub fn fill_missing_fields_mask(dst: *T, seen: *u64) -> !DeserializeErr void
+where
+    T: Type,
+    requires Type.predicates.is_struct(T),
+{
+    const names = meta.reflection.struct_field_names(T);
+    inline if names.len() > 64 {
+        meta.compilation.err("JSON field masks support at most 64 fields")
+    } else {
+        const attributes = meta.reflection.struct_field_attributes(T);
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
+            const bit = comptime_bit_u64(i);
+            inline if Type.predicates.has_field(T, sym) {
+                if builtin.math.bit_and(seen.*, bit) == 0u64 {
+                    const F = meta.structs.FieldType(T, sym);
+                    let field = meta.structs.field_ptr(dst, sym);
+                    inline if attr_is_skipped(member_attr_obj(attributes, i)) {
+                        inline if F :- Default {
+                            field_write_default(field);
+                        } else {
+                            meta.compilation.err("skipped JSON field needs Default")
+                        }
+                    } else {
+                        inline if F :- JsonDecode {
+                            field_write_missing(field)!;
+                        } else {
+                            meta.compilation.err("JSON field needs JsonDecode")
+                        }
+                    }
+                    seen.* = builtin.math.bit_or(seen.*, bit);
+                }
+            }
+        }
+    }
+}
+
 -- Keep the span tied to the input even when the scanner advances the reader.
 ^inline_always
 fn scanned_key(start: *u8, key: ?NonNull<u8>, len: usize) -> &start RawKeySpan {
@@ -1984,6 +2028,7 @@ pub fn field_write_default(out: *T)
 where
     T: Type,
     requires T :- Default,
+    outcomes verification.write(out, .heap) and verification.read(.heap) and kill(.heap) and system(),
 {
     unsafe {
         out.write_ptr(T.default());
@@ -1994,6 +2039,7 @@ pub fn field_write_missing(out: *T) -> !DeserializeErr void
 where
     T: Type,
     requires T :- JsonDecode,
+    outcomes verification.write(out, .heap) and verification.read(.heap) and kill(.heap) and system(),
 {
     let d = T.default_when_missing()!;
     unsafe {
@@ -2762,39 +2808,11 @@ pub derive fn from_json for Deserialize<.json> {
                             },
                         }
                         if seen_mask != all_fields_mask {
-                            inline for i in 0..field_count {
-                                const sym: Symbol = field_names[i];
-                                const field_attr: meta.Object = member_attr_obj(field_attrs, i);
-                                const bit_i: u64 = comptime_bit_u64(i);
-                                inline if attr_is_skipped(field_attr) {
-                                    inline if Type.predicates.has_field(Self, sym) {
-                                        let fptr = meta.structs.field_ptr(dst, sym);
-                                        if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
-                                            const F = meta.structs.FieldType(Self, sym);
-                                            inline if F :- Default {
-                                                field_write_default(fptr);
-                                            } else {
-                                                meta.compilation.err("skipped JSON field needs Default")
-                                            }
-                                            seen_mask = builtin.math.bit_or(seen_mask, bit_i);
-                                        }
-                                    }
-                                } else {
-                                    inline if Type.predicates.has_field(Self, sym) {
-                                        let fptr = meta.structs.field_ptr(dst, sym);
-                                        const F = meta.structs.FieldType(Self, sym);
-                                        inline if F :- JsonDecode {
-                                            field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
-                                                err => {
-                                                    abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
-                                                    return error err;
-                                                },
-                                            };
-                                        } else {
-                                            meta.compilation.err("JSON field needs JsonDecode")
-                                        }
-                                    }
-                                }
+                            fill_missing_fields_mask(dst, seen_mask.ref)! {
+                                err => {
+                                    abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
+                                    return error err;
+                                },
                             }
                         }
                         break while not use_batch or batch_written >= batch_limit;
@@ -3504,39 +3522,11 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     }
                 }
                 if seen_mask != all_fields_mask {
-                    inline for i in 0..field_count {
-                        const sym: Symbol = field_names[i];
-                        const field_attr: meta.Object = member_attr_obj(field_attrs, i);
-                        const bit_i: u64 = comptime_bit_u64(i);
-                        inline if attr_is_skipped(field_attr) {
-                            inline if Type.predicates.has_field(Self, sym) {
-                                let fptr = meta.structs.field_ptr(dst, sym);
-                                if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
-                                    const F = meta.structs.FieldType(Self, sym);
-                                    inline if F :- Default {
-                                        field_write_default(fptr);
-                                    } else {
-                                        meta.compilation.err("skipped JSON field needs Default")
-                                    }
-                                    seen_mask = builtin.math.bit_or(seen_mask, bit_i);
-                                }
-                            }
-                        } else {
-                            inline if Type.predicates.has_field(Self, sym) {
-                                let fptr = meta.structs.field_ptr(dst, sym);
-                                const F = meta.structs.FieldType(Self, sym);
-                                inline if F :- JsonDecode {
-                                    field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
-                                        err => {
-                                            abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
-                                            return error err;
-                                        },
-                                    };
-                                } else {
-                                    meta.compilation.err("JSON field needs JsonDecode")
-                                }
-                            }
-                        }
+                    fill_missing_fields_mask(dst, seen_mask.ref)! {
+                        err => {
+                            abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
+                            return error err;
+                        },
                     }
                 }
                 let value = unsafe { builtin.mem.read(dst) }

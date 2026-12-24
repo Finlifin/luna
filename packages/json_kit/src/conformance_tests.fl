@@ -2785,3 +2785,23 @@ test clean_block_between_escapes_preserves_cursor_and_tail {
     std.panic.assert(cow.is_owned() and cow.equals_str(expected.as_str()));
     std.panic.assert(compact.as_str() == expected.as_str());
 }
+
+struct MissingFields {
+    nickname: ?u32,
+    ^serialization.attrs.skip
+    hidden: u32,
+    required: u32,
+    value: u32,
+}
+
+test failed_defaults_leave_an_exact_initialized_field_mask {
+    var storage = unsafe { builtin.mem.MaybeUninit<MissingFields>.uninit() }
+    let dst = unsafe { storage.as_mut_ptr() }
+    unsafe { dst.value.write_ptr(9u32); }
+    var seen = 8u64;
+    std.panic.assert(deriving.fill_missing_fields_mask(dst, seen.ref) matches error .MissingField);
+    std.panic.assert(seen == 11u64);
+    std.panic.assert(dst.nickname.* matches null);
+    std.panic.assert(dst.hidden.* == 0u32);
+    std.panic.assert(dst.value.* == 9u32);
+}
