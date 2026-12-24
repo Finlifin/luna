@@ -882,6 +882,37 @@ where
     }
 }
 
+-- Scalar accesses sharing an SSA base can be compared in signed
+-- displacement space. Do not infer separation from unequal pointers.
+fn disjoint_scalar_accesses(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    read: FlowNodeId,
+    write: FlowNodeId,
+) -> bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let r? = graph.hot_row(read) else { return false; }
+    let w? = graph.hot_row(write) else { return false; }
+    return false while r.op != .mem_load or w.op != .mem_store
+        or r.flags.is_volatile or w.flags.is_volatile or r.flags.has_dialect_ext or w.flags.has_dialect_ext
+        or not graph.env_of(read).unwrap().is_empty() or not graph.env_of(write).unwrap().is_empty();
+    let load? = graph.decode_packet(read) else { return false; }
+    let store? = graph.decode_packet(write) else { return false; }
+    return false while load.val_in.len != 1u32 or store.val_in.len != 2u32
+        or load.aux.len != 2u32 or store.aux.len != 2u32;
+    let (simple_r, _) = single_state_chain_exact(graph, read);
+    let (simple_w, _) = single_state_chain_exact(graph, write);
+    return false while not simple_r or not simple_w;
+    let rw = graph.packet_aux(load, 1usize).unwrap();
+    let ww = graph.packet_aux(store, 1usize).unwrap();
+    return false while not (rw matches 1u32 or 2u32 or 4u32 or 8u32)
+        or not (ww matches 1u32 or 2u32 or 4u32 or 8u32);
+    return false while graph.packet_val_in(load, 0usize) != graph.packet_val_in(store, 0usize);
+    let x = graph.packet_aux(load, 0usize).unwrap()'bitvec.as(i32).as(i64);
+    let y = graph.packet_aux(store, 0usize).unwrap()'bitvec.as(i32).as(i64);
+    x + rw.as(i64) <= y or y + ww.as(i64) <= x
+}
+
 fn load_is_disjoint_from_store(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     load_nid: FlowNodeId,
@@ -979,7 +1010,8 @@ where
                 for pi in 0usize..pending.len() {
                     let ps = pending[pi].*;
                     continue while not ps.active;
-                    if not load_is_disjoint_from_store(graph, nid, ps.state_chain) {
+                    if not load_is_disjoint_from_store(graph, nid, ps.state_chain)
+                        and not disjoint_scalar_accesses(graph, nid, ps.nid) {
                         var next_ps = ps;
                         next_ps.active = false;
                         pending.set(pi, next_ps);

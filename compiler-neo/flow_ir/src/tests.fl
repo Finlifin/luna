@@ -2552,7 +2552,7 @@ test local_cse_keeps_aliasing_and_volatile_reads {
     let ty = test_type_i32(pool.ref);
     let io = [StateChainId.root_io];
     let cold = w8_cold();
-    for mode in 0usize..5usize {
+    for mode in 0usize..9usize {
         var g = FlowGraph.new(test_phys_key(160u32), SymId.empty);
         let p = g.alloc_region_arg_val().unwrap();
         let q = g.alloc_region_arg_val().unwrap();
@@ -2569,9 +2569,15 @@ test local_cse_keeps_aliasing_and_volatile_reads {
         }, cold, RuntimeEnvId.empty);
         nodes.push(slot.raw_u32());
         let local = FlowValId.out_at(slot.raw_u32()).unwrap();
-        let mutates = mode == 1usize or mode == 2usize;
+        -- Adjacent ranges allow reuse. Partial overlap, an unknown base
+        -- or a volatile store invalidate the proof.
+        let mutates = mode == 1usize or mode == 2usize or mode >= 6usize;
         let source = p;
-        let to = if mode == 1usize { q } else if mode == 2usize { p } else { local }
+        let to = when {
+            mode == 1usize or mode == 7usize => q,
+            mode == 2usize or mode >= 5usize => p,
+            else => local,
+        }
         var flags = FlowNodeFlags.STATEFUL_PACKET;
         flags.is_volatile = mode == 3usize;
         let first = g.append_node(FlowNodeHotRow {
@@ -2582,11 +2588,12 @@ test local_cse_keeps_aliasing_and_volatile_reads {
         }, cold, RuntimeEnvId.empty);
         nodes.push(first.raw_u32());
         let value = FlowValId.out_at(first.raw_u32()).unwrap();
+        let disp = if mode == 6usize { 2u32 } else if mode >= 5usize { 4u32 } else { 0u32 }
         let store = g.append_node(FlowNodeHotRow {
-            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 8usize), region: root, result_ty: ty,
             data: g.encode_packet(
                 [to, value].as_slice(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
-                [0u32, 4u32].as_slice(),
+                [disp, 4u32].as_slice(),
             ),
         }, cold, RuntimeEnvId.empty);
         nodes.push(store.raw_u32());
@@ -8817,6 +8824,26 @@ test wave8_dce_intraprocedural_dse_ho_dosl_and_loop_carried_prune {
     r1_row.results =
         g1.push_extra_words([FlowValId.out_at(ld_disjoint.raw_u32()).unwrap().raw_u32()].as_slice());
     expect_flow_void(g1.try_update_region_row(r1, r1_row));
+
+    -- On a shared chain, only a nontrapping disjoint read may
+    -- observe memory between two writes without keeping the first.
+    for mode in 0usize..4usize {
+        var trial = g1.try_snapshot().unwrap();
+        var read = trial.hot_row(ld_disjoint).unwrap();
+        let off = if mode == 1usize { 0xFFFF_FFFDu32 } else { 0xFFFF_FFFCu32 }
+        read.flags.no_trap = mode != 2usize;
+        read.flags.is_volatile = mode == 3usize;
+        read.data = trial.encode_packet(
+            [p].as_slice(), [ch1].as_slice(), [ty_i32].as_slice(), [ch1].as_slice(),
+            [off, 4u32].as_slice(),
+        );
+        expect_flow_void(trial.try_update_hot_row(ld_disjoint, read));
+        let report = eliminate_dead_flow_nodes(trial.ref, DceConfig.DEFAULT).unwrap();
+        verify_flow_graph(trial.ref).unwrap();
+        std.panic.assert_eq(report.dead_stores_eliminated, (mode == 0usize).select(1u32, 0u32));
+        std.panic.assert_eq(trial.flags_of(st_a1).unwrap().is_dead, mode == 0usize);
+        std.panic.assert(not trial.flags_of(ld_disjoint).unwrap().is_dead);
+    }
 
     let rep1 = eliminate_dead_flow_nodes(g1.ref, DceConfig.DEFAULT).unwrap();
     verify_flow_graph(g1.ref).unwrap();

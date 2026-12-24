@@ -3,6 +3,7 @@
     limits register lifetimes and compile work. Hash collisions only miss
     opportunities: compare complete packets before reusing a definition.
 -}
+use dce.disjoint_scalar_accesses;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId}
@@ -18,6 +19,7 @@ use verify.verify_flow_graph;
 struct Entry {
     node: FlowNodeId,
     position: usize,
+    word: usize,
 }
 derive Clone, Copy for Entry;
 
@@ -207,6 +209,34 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         and (width == 1u32 or width == 2u32 or width == 4u32 or width == 8u32)
 }
 
+-- Revisit short runs only on an exact expression hit invalidated by
+-- a barrier. A repeated scalar read may cross unrelated field stores.
+-- Never carry this proof through a call, region edge or unknown effect.
+fn preserved_read(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    read: FlowNodeId,
+    begin: usize,
+    end: usize,
+) -> bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    return false while begin >= end or end - begin > 16usize;
+    for i in begin..end {
+        let id? = FlowNodeId.new(graph.extra_word(i).unwrap()) else { return false; }
+        let hot = graph.hot_row(id).unwrap();
+        continue while hot.flags.is_dead;
+        return false while hot.flags.is_volatile or hot.flags.has_dialect_ext or hot.op.is_structural();
+        if hot.op == .mem_store {
+            return false while not disjoint_scalar_accesses(graph, read, id);
+        } else if hot.op != .mem_load {
+            return false while hot.flags.has_state_edge or not hot.flags.no_trap
+                or not (hot.op matches .int_binary or .int_unary or .scalar_cmp
+                    or .scalar_conv or .ptr_field or .const_int);
+        }
+    }
+    true
+}
+
 fn try_number_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] usize
@@ -233,7 +263,8 @@ where
         -- promotion can leave many dead nodes between adjacent reads.
         var pos = 0usize;
         for index_in_region in 0usize..row.nodes.len_usize() {
-            let raw = graph.extra_word(row.nodes.start_usize() + index_in_region).ok_or(FlowErr.MalformedPacket)!;
+            let word = row.nodes.start_usize() + index_in_region;
+            let raw = graph.extra_word(word).ok_or(FlowErr.MalformedPacket)!;
             let id = FlowNodeId.new(raw).ok_or(FlowErr.InvalidNodeId)!;
             let hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
             continue while hot.flags.is_dead;
@@ -298,8 +329,10 @@ where
             let index = key.as(usize) % table.len();
             if table.get(index).unwrap() is prior? do {
                 let limit = if load { 48usize } else { 32usize }
-                if prior.position >= start and prior.position < pos and pos - prior.position <= limit
+                if prior.position < pos and pos - prior.position <= limit
                     and same_expression(graph, prior.node, id, hot, values.as_slice())
+                    and (prior.position >= start or (hot.op == .mem_load and not snapshot
+                        and preserved_read(graph, id, prior.word + 1usize, word)))
                 {
                     if snapshot {
                         -- Pay for the all-region proof only on the first
@@ -310,7 +343,7 @@ where
                         let b = uses.get(id.index()).unwrap();
                         let total = a.as(u32) + b.as(u32);
                         if a == 0u8 or b == 0u8 or total > 8u32 {
-                            table.set(index, Entry { node: id, position: pos });
+                            table.set(index, Entry { node: id, position: pos, word: word });
                             continue;
                         }
                         uses.set(prior.node.index(), total.as(u8));
@@ -325,7 +358,7 @@ where
                     continue;
                 }
             }
-            table.set(index, Entry { node: id, position: pos });
+            table.set(index, Entry { node: id, position: pos, word: word });
         }
     }
     return 0usize while removed == 0usize;
