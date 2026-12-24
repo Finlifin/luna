@@ -12,6 +12,7 @@ use luna_resolution.ImplOverlay;
 use requests.{DriverErr, SessionOptions}
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use std.sync.Send;
+use std.collections.HashMap;
 use std.prelude.*;
 
 struct Bindings {
@@ -106,115 +107,165 @@ fn root(queue: *MonoQueue<fc>, id: DeclId) -> !DriverErr void where quote fc: *F
     }
 }
 
+-- Within one discovery run the declaration proof and the choice to
+-- replay are stable. Specialized bodies still need a fresh local proof.
+enum Prepared {
+    replay,
+    sealed(usize),
+}
+
+derive Clone, Copy for Prepared;
+
+struct DeclarationProofs {
+    slots: HashMap<DeclId, Prepared> = HashMap<DeclId, Prepared>.new(),
+    sealed: Vec<luna_fcu.Certificate> = Vec<luna_fcu.Certificate>.new(),
+}
+
 fn expand(
     queue: *MonoQueue<fc>,
     item: Instance,
     bindings: *Bindings,
+    proofs: *DeclarationProofs,
+    allow_reuse: bool,
 ) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
+    let reusable = allow_reuse and (item.key.type_args.len != 0u32
+        or item.key.receiver.is_some() or not (item.key.env_shape matches .empty));
+    if reusable {
+        if proofs.slots.get(id) is known? do {
+            known match {
+                .replay => return specialize(queue, item, bindings),
+                .sealed(index) => return lower_saved(queue, item, bindings, proofs.sealed[index]),
+            }
+        }
+    }
     let saved = fc.certificate(id)! {
         _ => return error DriverErr.CacheCorrupted,
     }
 
     let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
     if deferred(fc, id) {
-        let sources? = bindings.pipeline.sources else {
-            return error failure(fc, id, "specialization", "the declaration source is unavailable");
-        }
-        let actuals? = queue.arguments(item.key) else {
-            return error failure(fc, id, "specialization", "missing monomorphization arguments");
-        }
-        var recv_ty: ?luna_pool.TermId = null;
-        var recv_iface: ?DeclId = null;
-        if item.key.receiver is r? do {
-            recv_ty = r.subject.core;
-            recv_iface = r.iface;
-        }
-        sources.ensure_hydrated(fc, id, .actuals = actuals, .receiver = recv_ty, .iface = recv_iface)!;
-        let input? = sources.input(id) else {
-            return error failure(fc, id, "specialization", "the declaration source is unavailable");
-        }
-        var pt = luna_fcu.PerThread<fc>.new(0u8);
-        -- A freshly elaborated body owns its hidden carrier locals. Reuse
-        -- their physical order for discovery and lowering, without adding
-        -- another copy of the same prefix in IIR.
-        let physical? = queue.carriers(item) else { return error DriverErr.CacheCorrupted; }
-        let hidden? = physical.slice(0usize, item.type_carriers.as(usize)) else {
-            return error DriverErr.CacheCorrupted;
-        }
-        var bound = item;
-        if not hidden.is_empty() {
-            var atoms = Vec<luna_pool.RuntimeAtom>.new();
-            for i in 0usize..hidden.len() {
-                atoms.push(luna_pool.RuntimeAtom {
-                    kind: .rigid_param, payload_a: id.raw_u32(), payload_b: i.as(u32),
-                });
-            }
-            for i in 0usize..fc.pool.env_len(item.runtime) {
-                atoms.push(fc.pool.env_atom(item.runtime, i).unwrap());
-            }
-            bound.runtime = fc.pool.intern_env(atoms.as_slice());
-            bound.carried = luna_base.ExtraSlice.EMPTY;
-            bound.type_carriers = 0u32;
-        }
-        let expanded = luna_elab.elaborate_instance_with_result(
-            pt.ref, input, id, actuals, .runtime = item.runtime,
-            .carriers = hidden, .delivery = bound.runtime,
-        )# {
-            luna_base.emit_diag(diag) => fc.report(diag),
-        }
-        let (body, declared_result) = expanded! {
-            err => {
-                let reason = std.fmt.format("could not instantiate the inline body ({})", err'tag_name);
-                return error failure(fc, id, "specialization", reason.as_str());
-            },
-        }
-        return error failure(
-            fc,
-            id,
-            "specialization",
-            "the inline selector is still open",
-        ) while body.flags.has_inline_control;
-        var scope = luna_elab.body_assumptions<fc>(
-            input, id, .actuals = actuals, .frame = body.impl_frame,
-        )! {
-            _ =>
-                return error failure(
-                    fc,
-                    id,
-                    "specialization",
-                    "could not bind the declaration constraints",
-                ),
-        }
-        var reported = false;
-        let check = luna_verify
-            .verify_fn_unit(
-                pt.ref,
-                id,
-                body.ref,
-                bindings.world,
-                .hir = input.hir,
-                .assumptions = scope.ref,
-                .runtime = bound.runtime,
-            )# {
-            luna_base.emit_diag(diag) => {
-                if diag.severity == .error_sev {
-                    reported = true;
-                }
-                fc.report(diag);
-            },
-        }
-        let proof = check! {
-            err => {
-                if not reported {
-                    return error failure(fc, id, "verification", err'tag_name);
-                }
-                return error DriverErr.CompilationFailed;
-            },
-        }
-        let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
-        return lower_verified(queue, bound, bindings, body, local, .declared_result = declared_result);
+        if reusable { let _ = proofs.slots.insert(id, Prepared.replay); }
+        return specialize(queue, item, bindings);
     }
+    if not reusable { return lower_saved(queue, item, bindings, cert.ref); }
+    let index = proofs.sealed.len();
+    proofs.sealed.push(cert);
+    let _ = proofs.slots.insert(id, Prepared.sealed(index));
+    lower_saved(queue, item, bindings, proofs.sealed[index])
+}
+
+fn specialize(
+    queue: *MonoQueue<fc>,
+    item: Instance,
+    bindings: *Bindings,
+) -> !DriverErr IirUnit where quote fc: *Fcu {
+    let id = item.key.decl;
+    let sources? = bindings.pipeline.sources else {
+        return error failure(fc, id, "specialization", "the declaration source is unavailable");
+    }
+    let actuals? = queue.arguments(item.key) else {
+        return error failure(fc, id, "specialization", "missing monomorphization arguments");
+    }
+    var recv_ty: ?luna_pool.TermId = null;
+    var recv_iface: ?DeclId = null;
+    if item.key.receiver is r? do {
+        recv_ty = r.subject.core;
+        recv_iface = r.iface;
+    }
+    sources.ensure_hydrated(fc, id, .actuals = actuals, .receiver = recv_ty, .iface = recv_iface)!;
+    var pt = luna_fcu.PerThread<fc>.new(0u8);
+    -- A freshly elaborated body owns its hidden carrier locals. Reuse
+    -- their physical order for discovery and lowering, without adding
+    -- another copy of the same prefix in IIR.
+    let physical? = queue.carriers(item) else { return error DriverErr.CacheCorrupted; }
+    let hidden? = physical.slice(0usize, item.type_carriers.as(usize)) else {
+        return error DriverErr.CacheCorrupted;
+    }
+    var bound = item;
+    if not hidden.is_empty() {
+        var atoms = Vec<luna_pool.RuntimeAtom>.new();
+        for i in 0usize..hidden.len() {
+            atoms.push(luna_pool.RuntimeAtom {
+                kind: .rigid_param, payload_a: id.raw_u32(), payload_b: i.as(u32),
+            });
+        }
+        for i in 0usize..fc.pool.env_len(item.runtime) {
+            atoms.push(fc.pool.env_atom(item.runtime, i).unwrap());
+        }
+        bound.runtime = fc.pool.intern_env(atoms.as_slice());
+        bound.carried = luna_base.ExtraSlice.EMPTY;
+        bound.type_carriers = 0u32;
+    }
+    let input? = sources.input(id) else {
+        return error failure(fc, id, "specialization", "the declaration source is unavailable");
+    }
+    let expanded = luna_elab.elaborate_instance_with_result(
+        pt.ref, input, id, actuals, .runtime = item.runtime,
+        .carriers = hidden, .delivery = bound.runtime,
+    )# {
+        luna_base.emit_diag(diag) => fc.report(diag),
+    }
+    let (body, declared_result) = expanded! {
+        err => {
+            let reason = std.fmt.format("could not instantiate the inline body ({})", err'tag_name);
+            return error failure(fc, id, "specialization", reason.as_str());
+        },
+    }
+    return error failure(
+        fc,
+        id,
+        "specialization",
+        "the inline selector is still open",
+    ) while body.flags.has_inline_control;
+    var scope = luna_elab.body_assumptions<fc>(
+        input, id, .actuals = actuals, .frame = body.impl_frame,
+    )! {
+        _ =>
+            return error failure(
+                fc,
+                id,
+                "specialization",
+                "could not bind the declaration constraints",
+            ),
+    }
+    var reported = false;
+    let check = luna_verify
+        .verify_fn_unit(
+            pt.ref,
+            id,
+            body.ref,
+            bindings.world,
+            .hir = input.hir,
+            .assumptions = scope.ref,
+            .runtime = bound.runtime,
+        )# {
+        luna_base.emit_diag(diag) => {
+            if diag.severity == .error_sev {
+                reported = true;
+            }
+            fc.report(diag);
+        },
+    }
+    let proof = check! {
+        err => {
+            if not reported {
+                return error failure(fc, id, "verification", err'tag_name);
+            }
+            return error DriverErr.CompilationFailed;
+        },
+    }
+    let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
+    return lower_verified(queue, bound, bindings, body, local.ref, .declared_result = declared_result);
+}
+
+fn lower_saved(
+    queue: *MonoQueue<fc>,
+    item: Instance,
+    bindings: *Bindings,
+    cert: *luna_fcu.Certificate,
+) -> !DriverErr IirUnit where quote fc: *Fcu {
+    let id = item.key.decl;
     if fc.mounted_image_count() > 0usize {
         let owned = load_owned_body(fc, id)! {
             _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
@@ -281,13 +332,13 @@ fn lower_verified(
     item: Instance,
     bindings: *Bindings,
     body: B,
-    cert: luna_fcu.Certificate,
+    cert: *luna_fcu.Certificate,
     .declared_result: ?luna_pool.TypeRef = null,
 ) -> !DriverErr IirUnit
 where quote fc: *Fcu, B, requires B :- InstanceBody
 {
     let id = item.key.decl;
-    let edges = queue.discover(item, body.instance_view(), cert.ref)! {
+    let edges = queue.discover(item, body.instance_view(), cert)! {
         e => return error failure(fc, id, "discovery", e.description()),
     }
 
@@ -300,7 +351,7 @@ where quote fc: *Fcu, B, requires B :- InstanceBody
         .lower_body(
             fc,
             body.instance_view(),
-            cert.ref.summary,
+            cert.summary,
             cert.words.as_slice(),
             item.key,
             item.physical,
@@ -460,8 +511,9 @@ fn instances(
     let batch_hash = dump.is_none() and bindings.pipeline.jobs.is_empty();
     var options = option_cases.Discovery {}
     var dispatch = dynamic_methods.Discovery {}
+    var proofs = DeclarationProofs {}
     while queue.next() is item? do {
-        var unit = expand(queue.ref, item, bindings)!;
+        var unit = expand(queue.ref, item, bindings, proofs.ref, batch_hash)!;
         gate(fc, unit.ref, "IIR verification")!;
 
         if dump is text? do {
