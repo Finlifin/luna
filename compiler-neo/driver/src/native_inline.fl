@@ -24,6 +24,7 @@ use luna_flow_ir.{
     DEFAULT_INLINE_COST_BUDGET,
     DceConfig,
     FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
     FlowGraph,
     FlowNodeColdRow,
@@ -1353,14 +1354,14 @@ fn trailing_return(graph: *FlowGraph, arm: FlowRegionRow) -> ?FlowNodeId {
     null
 }
 
--- Convert a root-level guard into a value-producing branch. The returning
--- arm contributes its operand. Only the continuing arm receives the suffix,
+-- Merge a root-level guard into the final return. Void arms join only
+-- their state. Only the continuing arm receives the suffix,
 -- so it runs exactly once and never on the return path. This is a view
 -- of a callee for one splice: the surrounding transaction rolls it back.
 fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
     let root? = graph.root_region.* else { return false; }
     let row? = graph.region_row(root) else { return false; }
-    return false while row.results.len_usize() != 1usize;
+    return false while row.results.len_usize() > 1usize;
     let begin = row.nodes.start_usize();
     var end = row.nodes.len_usize();
     while end > 0usize {
@@ -1377,8 +1378,15 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
     let ret? = graph.decode_packet(last) else { return false; }
     let abi? = graph.packet_aux(ret, 0usize) else { return false; }
     let sret = abi == FLOW_RET_ABI_SRET;
-    let arity = if sret { 2usize } else { 1usize }
-    return false while ret.val_in.len_usize() != arity or ret.aux.len_usize() != arity;
+    let no_result = row.results.is_empty();
+    if no_result {
+        let ty = exit.result_ty.term();
+        return false while abi != FLOW_RET_ABI_SCALAR or (ty != TermId.ty_void and ty != TermId.ty_unit)
+            or not ret.state_in.is_empty() or not ret.state_out.is_empty();
+    }
+    let layout_words = if sret { 2usize } else { 1usize }
+    let arity = if no_result { 0usize } else { layout_words }
+    return false while ret.val_in.len_usize() != arity or ret.aux.len_usize() != layout_words;
     -- Both arms produce the address of the value to be copied. Keep the
     -- hidden destination separate from that address and copy exactly once
     -- after the join. Short error payloads cannot share this exit.
@@ -1386,8 +1394,10 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
         return false while graph.packet_aux(ret, 1usize).unwrap() <= 8u32
             or not graph.packet_val_in(ret, 1usize).unwrap().is_region_arg();
     }
-    let tail = graph.packet_val_in(ret, 0usize).unwrap();
-    return false while graph.extra_word(row.results.start_usize()) != tail.raw_u32();
+    if not no_result {
+        let tail = graph.packet_val_in(ret, 0usize).unwrap();
+        return false while graph.extra_word(row.results.start_usize()) != tail.raw_u32();
+    }
 
     var pos = end - 1usize;
     while pos > 0usize {
@@ -1416,7 +1426,7 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
         continue while early.flags.is_dead or early.op != .early_exit or early.flags.is_volatile
             or early.result_ty != exit.result_ty;
         let ep? = graph.decode_packet(stop) else { continue; }
-        continue while ep.val_in.len_usize() != arity or ep.aux.len_usize() != arity
+        continue while ep.val_in.len_usize() != arity or ep.aux.len_usize() != layout_words
             or graph.packet_aux(ep, 0usize) != abi;
         if sret {
             continue while graph.packet_val_in(ep, 1usize) != graph.packet_val_in(ret, 1usize)
@@ -1424,7 +1434,7 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
                 or ep.state_in.len_usize() != 1usize or ret.state_in.len_usize() != 1usize
                 or graph.packet_state_in(ep, 0usize) != graph.packet_state_in(ret, 0usize);
         }
-        let value = graph.packet_val_in(ep, 0usize).unwrap();
+        continue while no_result and (not ep.state_in.is_empty() or not ep.state_out.is_empty());
         let cond = graph.packet_val_in(pkt, 0usize).unwrap();
         let joined = FlowValId.out_at(guard.raw_u32()).unwrap();
 
@@ -1435,32 +1445,37 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
             let word = graph.extra_word(row.state_in.start_usize() + k).unwrap();
             states.push(StateChainId.new(word).unwrap());
         }
-        var returned = Vec<StateChainId>.new();
-        for k in 0usize..ret.state_in.len_usize() {
-            returned.push(graph.packet_state_in(ret, k).unwrap());
+        let results = [exit.result_ty];
+        if not no_result {
+            let value = graph.packet_val_in(ep, 0usize).unwrap();
+            let tail = graph.packet_val_in(ret, 0usize).unwrap();
+            done.results = graph.push_extra_words([value.raw_u32()].as_slice());
+            rest.results = graph.push_extra_words([tail.raw_u32()].as_slice());
+            branch.result_ty = exit.result_ty;
+            var returned = Vec<StateChainId>.new();
+            for k in 0usize..ret.state_in.len_usize() {
+                returned.push(graph.packet_state_in(ret, k).unwrap());
+            }
+            let operands = [joined, graph.packet_val_in(ret, 1usize).unwrap_or(joined)];
+            let layout = [abi, graph.packet_aux(ret, 1usize).unwrap_or(0u32)];
+            exit.data = graph.encode_packet(
+                operands.as_slice().slice(0usize, arity).unwrap(), returned.as_slice(), Slice<TypeId>.empty(),
+                returned.as_slice(), layout.as_slice().slice(0usize, layout_words).unwrap(),
+            );
+            graph.try_update_hot_row(last, exit)! { _ => return error DriverErr.CompilationFailed, }
         }
-        branch.result_ty = exit.result_ty;
         branch.data = graph.encode_packet(
-            [cond].as_slice(), states.as_slice(), [exit.result_ty].as_slice(), states.as_slice(),
-            [left.raw_u32(), right.raw_u32()].as_slice(),
-        );
-        let operands = [joined, graph.packet_val_in(ret, 1usize).unwrap_or(joined)];
-        let layout = [abi, graph.packet_aux(ret, 1usize).unwrap_or(0u32)];
-        exit.data = graph.encode_packet(
-            operands.as_slice().slice(0usize, arity).unwrap(), returned.as_slice(), Slice<TypeId>.empty(),
-            returned.as_slice(), layout.as_slice().slice(0usize, arity).unwrap(),
+            [cond].as_slice(), states.as_slice(), results.as_slice().slice(0usize, row.results.len_usize()).unwrap(),
+            states.as_slice(), [left.raw_u32(), right.raw_u32()].as_slice(),
         );
         early.flags.is_dead = true;
         graph.try_update_hot_row(stop, early)! { _ => return error DriverErr.CompilationFailed, }
         graph.try_update_hot_row(guard, branch)! { _ => return error DriverErr.CompilationFailed, }
-        graph.try_update_hot_row(last, exit)! { _ => return error DriverErr.CompilationFailed, }
         while done.nodes.len > 0u32 {
             let id = graph.extra_word(done.nodes.end_usize() - 1usize).unwrap();
             done.nodes.len -= 1u32;
             break while id == stop.raw_u32();
         }
-        done.results = graph.push_extra_words([value.raw_u32()].as_slice());
-        rest.results = graph.push_extra_words([tail.raw_u32()].as_slice());
         rest.state_in = row.state_in;
         rest.state_out = row.state_out;
         done.state_in = row.state_in;
@@ -1500,7 +1515,7 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
         outer.push(last.raw_u32());
         var updated = row;
         updated.nodes = graph.push_extra_words(outer.as_slice());
-        updated.results = graph.push_extra_words([joined.raw_u32()].as_slice());
+        if not no_result { updated.results = graph.push_extra_words([joined.raw_u32()].as_slice()); }
         graph.try_update_region_row(root, updated)! { _ => return error DriverErr.CompilationFailed, }
         return true;
     }
