@@ -248,3 +248,15 @@ impl Session<E> where E :- Prepare {
         }
     }
 }
+
+use stream.{Rows, Views}
+
+impl Session<E> where E :- Prepare {
+    pub fn rows(*self, comptime T: Type, comptime sql: str, ...params: P) -> &self !SqlErr Rows<T> where P {
+        Rows<T> { cursor: self.cursor(sql, .params = params)! }
+    }
+
+    pub fn views(*self, comptime T: Type, comptime sql: str, ...params: P) -> &self !SqlErr Views<T> where P {
+        Views<T> { cursor: self.cursor(sql, .params = params)! }
+    }
+}

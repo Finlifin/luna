@@ -28,3 +28,4 @@ pub use projection.{
 }
 pub use schema.Schema;
 pub use session.{Prepare, Query, Session, open}
+pub use stream.{Rows, Views}

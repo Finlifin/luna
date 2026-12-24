@@ -45,6 +45,28 @@ let person = db.one { Person, "SELECT * FROM people WHERE id = :id", id: 42i64 }
   on early exit. Pass a callback that returns an error-qualified value.
   Keep transaction control out of raw SQL. See the SQLite driver README.
 
+## Streaming
+
+Use `rows` for owned results. Each successful `next()` returns an optional
+value you can keep after advancing or closing the stream. To borrow SQLite
+text and blobs for one step, use `views` with a struct and a visitor.
+
+```flurry
+struct PersonView { pub id: i64, pub name: str, pub email: ?str }
+
+fn inspect(person: PersonView) -> !sql.SqlErr bool {
+    person.email.is_none()
+}
+
+let people = db.views { PersonView, "SELECT id, name, email FROM people ORDER BY id" }!;
+people.each(inspect)!;
+```
+
+Both streams support `each`. A repeatable callback returns true to continue,
+false to stop or an error to propagate. The call consumes the stream.
+View callbacks must satisfy `nonescaping_args`. Use `str`, `Slice<u8>` or their
+nullable forms for borrowed fields. Other fields use ordinary `Decode`.
+
 ## Extended table calls
 
 ```flurry

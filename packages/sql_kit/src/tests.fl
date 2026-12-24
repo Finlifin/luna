@@ -259,3 +259,58 @@ test {
     let result = slice.get_ptr(0usize).unwrap();
     assert(result.average.*.unwrap() == 15.5 and result.groups.* == 2i64);
 }
+
+struct EntryView {
+    id: i64,
+    label: str,
+    data: Slice<u8>,
+    extra: ?str,
+}
+
+fn visit_entry(v: EntryView) -> !SqlErr bool {
+    assert(v.id == 1i64 and v.label == "borrowed" and v.data.len() == 2usize and v.extra.is_none());
+    false
+}
+
+test {
+    var db = session.open(":memory:").unwrap();
+    var rows = db.rows { String, "SELECT :x UNION ALL SELECT 'next'", x: "first" }.unwrap();
+    let first = rows.next().unwrap().unwrap();
+    assert(rows.next().unwrap().unwrap().as_str() == "next");
+    assert(rows.next().unwrap().is_none());
+    rows.close().unwrap();
+    assert(first.as_str() == "first");
+    let stream =
+        db.views { EntryView, "SELECT 1 AS id, 'borrowed' AS label, x'007f' AS data, NULL AS extra UNION ALL SELECT 2, 'later', x'01', 'y'" }
+            .unwrap();
+    assert(stream.each(visit_entry) matches _!);
+}
+
+enum VisitErr {
+    Stop,
+}
+
+fn stop_after_two(n: i64) -> !VisitErr bool {
+    return error VisitErr.Stop while n == 2i64;
+    true
+}
+
+struct MaybeView {
+    note: ?str,
+    data: ?Slice<u8>,
+}
+
+fn check_view(v: MaybeView) -> !SqlErr bool {
+    assert(v.note.unwrap() == "note" and v.data.unwrap().len() == 2usize);
+    true
+}
+
+test {
+    var db = session.open(":memory:").unwrap();
+    let rows = db.rows { i64, "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 'bad'" }.unwrap();
+    assert(rows.each(stop_after_two) matches error VisitErr.Stop);
+    let stream = db.views { MaybeView, "SELECT :name AS note, x'0041' AS data", name: "note" }.unwrap();
+    assert(stream.each(check_view) matches _!);
+    let bad = db.views { MaybeView, "SELECT 4 AS note, NULL AS data" }.unwrap();
+    assert(bad.each(check_view) matches error SqlErr.TypeMismatch);
+}
