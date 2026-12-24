@@ -277,6 +277,10 @@ pub enum X86MachOp {
     vdivps_yyy = 246,
     vdivpd_yyy = 247,
     bt_rr64 = 248,
+    cmp_rr8 = 249,
+    cmp_rr16 = 250,
+    cmp_ri8 = 251,
+    cmp_ri16 = 252,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -285,6 +289,29 @@ impl X86MachOp {
     pub pure fn code(self) -> u16 = self'bitvec.as(u16);
 
     pub pure fn from_code(raw: u16) -> ?Self = Self.try_from(raw);
+
+    pure fn cmp_register(bits: u32) -> Self {
+        bits match {
+            8u32 => .cmp_rr8,
+            16u32 => .cmp_rr16,
+            32u32 => .cmp_rr32,
+            _ => .cmp_rr64,
+        }
+    }
+
+    pure fn cmp_immediate(self) -> ?Self {
+        self match {
+            .cmp_rr8 => .cmp_ri8,
+            .cmp_rr16 => .cmp_ri16,
+            .cmp_rr32 => .cmp_ri32_w32,
+            .cmp_rr64 => .cmp_ri32,
+            _ => null,
+        }
+    }
+
+    pure fn is_integer_cmp(self) -> bool =
+        self matches .cmp_rr8 or .cmp_rr16 or .cmp_rr32 or .cmp_rr64
+            or .cmp_ri8 or .cmp_ri16 or .cmp_ri32_w32 or .cmp_ri32;
 
     pub pure fn mnemonic(self) -> str {
         self match {
@@ -450,6 +477,10 @@ impl X86MachOp {
             .simd_reduce_mem => "x86.simd_reduce_mem",
             .simd_masked_copy => "x86.simd_masked_copy",
             .cmp_rr32 => "x86.cmp_rr32",
+            .cmp_rr8 => "x86.cmp_rr8",
+            .cmp_rr16 => "x86.cmp_rr16",
+            .cmp_ri8 => "x86.cmp_ri8",
+            .cmp_ri16 => "x86.cmp_ri16",
             .cmp_ri32_w32 => "x86.cmp_ri32_w32",
             .vpbroadcastw_yr => "x86.vpbroadcastw_yr",
             .vpbroadcastd_yr => "x86.vpbroadcastd_yr",

@@ -91,16 +91,14 @@ where
                 if self.node_cmp_lhs.get(cs).unwrap() is clhs? do {
                     let cc_raw = self.node_cmp_cc.get(cs).unwrap();
                     let cmp_rr_op = self.node_cmp_rr_op.get(cs).unwrap();
-                    let is_w32 = cmp_rr_op == .cmp_rr32;
-                    let cmp_imm_op = if is_w32 { X86MachOp.cmp_ri32_w32 } else { X86MachOp.cmp_ri32 }
                     var cmp_flags = MachInstFlags.empty();
-                    cmp_flags.is_macro_fusible = cmp_rr_op == .cmp_rr64 or is_w32;
+                    cmp_flags.is_macro_fusible = cmp_rr_op.is_integer_cmp();
                     cmp_flags.defs_flags = true;
                     if self.node_cmp_imm.get(cs).unwrap() is cimm? do {
                         let cmp_id = self
                             .func
                             .try_push_inst(
-                                cmp_imm_op.code(),
+                                cmp_rr_op.cmp_immediate().unwrap().code(),
                                 [MachOperand.use_reg(clhs, RegClass.gpr64), MachOperand.imm_i32(cimm)]
                                     .as_slice(),
                                 .flags = cmp_flags,
@@ -205,15 +203,15 @@ where
                     let cc = CondCode.from_u8(raw_cc).unwrap_or(CondCode.e);
                     let br_cc = if branch_on_true { cc } else { cc.invert() }
                     let cmp_rr_op = self.node_cmp_rr_op.get(cslot).unwrap();
-                    let is_w32 = cmp_rr_op == .cmp_rr32;
-                    let cmp_imm_op = if is_w32 { X86MachOp.cmp_ri32_w32 } else { X86MachOp.cmp_ri32 }
                     var cmp_flags = MachInstFlags.empty();
-                    cmp_flags.is_macro_fusible = cmp_rr_op == .cmp_rr64 or is_w32;
+                    cmp_flags.is_macro_fusible = cmp_rr_op.is_integer_cmp();
                     cmp_flags.defs_flags = true;
                     if self.node_cmp_imm.get(cslot).unwrap() is imm? do {
-                        if imm == 0i32 and (br_cc == CondCode.e or br_cc == CondCode.ne) {
+                        if imm == 0i32 and (br_cc == CondCode.e or br_cc == CondCode.ne)
+                            and (cmp_rr_op matches .cmp_rr32 or .cmp_rr64)
+                        {
                             -- Macro-fused `test r, r; jz/jnz` (2B `test_rr32` for `vpmovmskb`/`is_zext32`!).
-                            let test_op = if is_w32 { X86MachOp.test_rr32 } else { X86MachOp.test_rr64 }
+                            let test_op = if cmp_rr_op == .cmp_rr32 { X86MachOp.test_rr32 } else { X86MachOp.test_rr64 }
                             let tid = self
                                 .func
                                 .try_push_inst(
@@ -247,7 +245,7 @@ where
                         let cid = self
                             .func
                             .try_push_inst(
-                                cmp_imm_op.code(),
+                                cmp_rr_op.cmp_immediate().unwrap().code(),
                                 [MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.imm_i32(imm)]
                                     .as_slice(),
                                 .flags = cmp_flags,

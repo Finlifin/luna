@@ -1547,13 +1547,13 @@ where
                 let l_norm = when {
                     div_w == 32u32 => self.try_get_or_emit_ext32(insts, lhs_v, l_r, is_signed_div)!,
                     div_w == 8u32
-                        or div_w == 16u32 => self.try_norm_sub32_cmp_reg(insts, l_r, div_w, is_signed_div)!,
+                        or div_w == 16u32 => self.try_extend_div_operand(insts, l_r, div_w, is_signed_div)!,
                     else => l_r,
                 }
                 let r_norm = when {
                     div_w == 32u32 => self.try_get_or_emit_ext32(insts, rhs_v, r_r, is_signed_div)!,
                     div_w == 8u32
-                        or div_w == 16u32 => self.try_norm_sub32_cmp_reg(insts, r_r, div_w, is_signed_div)!,
+                        or div_w == 16u32 => self.try_extend_div_operand(insts, r_r, div_w, is_signed_div)!,
                     else => r_r,
                 }
                 let lt = self.try_copy_gpr(insts, l_norm)!;
@@ -1931,17 +1931,15 @@ where
             }
             insts.try_push(lea)!;
         }
-        -- Only the low input bits are defined for narrow ABI arguments.
-        if a.bits < 32u32 {
-            shifted = self.try_norm_sub32_cmp_reg(insts, shifted, a.bits, false)!;
-        }
+        -- Compare the modular difference at its own width. The low
+        -- byte or word of LEA is independent of any undefined high bits.
         let cc = if outside { CondCode.a } else { CondCode.be }
         self.try_ensure_node(out_slot)!;
         self.node_cmp_lhs.set(out_slot, shifted);
         self.node_cmp_rhs.set(out_slot, null);
         self.node_cmp_imm.set(out_slot, imm);
         self.node_cmp_cc.set(out_slot, cc.raw_u8());
-        self.node_cmp_rr_op.set(out_slot, if wide { .cmp_rr64 } else { .cmp_rr32 });
+        self.node_cmp_rr_op.set(out_slot, X86MachOp.cmp_register(a.bits));
         self.node_cmp_active.set(out_slot, true);
         true
     }
@@ -3080,7 +3078,7 @@ where
         }
     }
 
-    fn try_norm_sub32_cmp_reg(
+    fn try_extend_div_operand(
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         raw_r: VReg,
@@ -3198,7 +3196,7 @@ where
         let cc = self.node_cmp_cc.get(slot).unwrap().as(u32);
         let op = self.node_cmp_rr_op.get(slot).unwrap();
         if self.node_cmp_imm.get(slot).unwrap() is imm? do {
-            let cmp = if op == .cmp_rr32 { X86MachOp.cmp_ri32_w32 } else { X86MachOp.cmp_ri32 }
+            let cmp = op.cmp_immediate().unwrap();
             self.try_materialize_comparison(insts, slot, cmp, lhs, MachOperand.imm_i32(imm), cc)!;
         } else {
             let right = self.node_cmp_rhs.get(slot).unwrap().unwrap();
@@ -3213,7 +3211,7 @@ where
     ) -> ![AllocErr, X86CodegenErr] void {
         let dst = self.try_get_node_vreg(slot, RegClass.gpr64)!;
         var flags = MachInstFlags.empty();
-        flags.is_macro_fusible = op matches .cmp_rr32 or .cmp_rr64 or .cmp_ri32 or .cmp_ri32_w32;
+        flags.is_macro_fusible = op.is_integer_cmp();
         flags.defs_flags = true;
         let cmp = self.func.try_push_inst(op.code(), [lhs, rhs].as_slice(), .flags = flags)! {
             _ => return error X86CodegenErr.MachIrFailure,
@@ -3321,40 +3319,24 @@ where
             (cmp_kind == .eq or cmp_kind == .ne)
                 and self.node_const_u64_of(rhs_v) == 0u64
                 and self.is_zext32_val(lhs_v);
-        let is_w32 = cmp_bits == 32u32 or is_sub32 or is_eq_ne_zext32_zero;
-        let is_signed_cmp = cmp_kind == .slt or cmp_kind == .sge or cmp_kind == .sle or cmp_kind == .sgt;
-
-        let l_raw = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
-        let l_r = if is_sub32 and (is_signed_cmp
-            or self.unsigned_register_width(graph, lhs_v) > cmp_bits)
-        {
-            self.try_norm_sub32_cmp_reg(insts, l_raw, cmp_bits, is_signed_cmp)!
-        } else {
-            l_raw
-        }
+        -- Preserve the width chosen for the comparison, including signed
+        -- ordering on ABI values with undefined high bits. A narrow CMP
+        -- computes the required flags without extending either operand.
+        let is_w32 = cmp_bits == 32u32 or (not is_sub32 and is_eq_ne_zext32_zero);
+        let width = if is_w32 { 32u32 } else { cmp_bits }
+        let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
         self.try_ensure_node(out_slot)!;
         self.node_cmp_lhs.set(out_slot, l_r);
         self.node_cmp_cc.set(out_slot, cc_raw.as(u8));
         self.node_cmp_active.set(out_slot, true);
-        self.node_cmp_rr_op.set(out_slot, if is_w32 { .cmp_rr32 } else { .cmp_rr64 });
+        self.node_cmp_rr_op.set(out_slot, X86MachOp.cmp_register(width));
         let branch_only = self.is_branch_only_cmp(out_slot);
 
         let rhs_imm_opt: ?i32 = if is_sub32 {
             if self.node_const_u64_of(rhs_v) is raw_c? do {
                 let mask = if cmp_bits == 8u32 { 0xFFu64 } else { 0xFFFFu64 }
-                let low = builtin.math.bit_and(raw_c, mask);
-                if is_signed_cmp {
-                    if cmp_bits == 8u32 {
-                        low.as(u8)'bitvec.as(i8).as(i32)
-                    } else {
-                        low.as(u16)'bitvec.as(i16).as(i32)
-                    }
-                } else {
-                    low.as(i32)
-                }
-            } else {
-                null
-            }
+                builtin.math.bit_and(raw_c, mask).as(i32)
+            } else { null }
         } else if is_w32 {
             if self.node_const_of(rhs_v) is imm? do {
                 imm
@@ -3383,14 +3365,7 @@ where
             self.node_cmp_imm.set(out_slot, imm);
             self.node_cmp_rhs.set(out_slot, null);
         } else {
-            let r_raw = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
-            let r_r = if is_sub32 and (is_signed_cmp
-                or self.unsigned_register_width(graph, rhs_v) > cmp_bits)
-            {
-                self.try_norm_sub32_cmp_reg(insts, r_raw, cmp_bits, is_signed_cmp)!
-            } else {
-                r_raw
-            }
+            let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
             self.node_cmp_rhs.set(out_slot, r_r);
             self.node_cmp_imm.set(out_slot, null);
         }

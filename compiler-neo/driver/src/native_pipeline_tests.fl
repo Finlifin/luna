@@ -1293,6 +1293,55 @@ test max_opt_unsigned_and_signed_range_branches {
     assert_native_tpde_and_max_opt_exit("range-branches", source, 42i32, .sysroot = "library");
 }
 
+test max_opt_unsigned_and_signed_range_operands {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn compare_words(a: u16, b: u16) -> u32 {\n"
+        "    let x = a'bitvec.as(i16);\n"
+        "    let y = b'bitvec.as(i16);\n"
+        "    var mask = (x < y).select(1u32, 0u32);\n"
+        "    if a < b { mask += 2u32; }\n"
+        "    if x >= -129i16 and x <= 127i16 { mask += 4u32; }\n"
+        "    if a >= 0xFF80u16 { mask += 8u32; }\n"
+        "    if a == 0u16 { mask += 16u32; }\n"
+        "    mask\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn compare_bytes(a: u8, b: u8) -> u32 {\n"
+        "    let x = a'bitvec.as(i8);\n"
+        "    let y = b'bitvec.as(i8);\n"
+        "    var mask = (x >= y).select(1u32, 0u32);\n"
+        "    if a > b { mask += 2u32; }\n"
+        "    if a == b { mask += 4u32; }\n"
+        "    if x < -1i8 { mask += 8u32; }\n"
+        "    if b == 0u8 { mask += 16u32; }\n"
+        "    mask\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var i = 0u32;\n"
+        "    while i < 65536u32 {\n"
+        "        let j = 65535u32 - i;\n"
+        "        let a = i % 256u32;\n"
+        "        let b = i / 256u32;\n"
+        "        var words = (i >= 32768u32).select(1u32, 0u32);\n"
+        "        if i < j { words += 2u32; }\n"
+        "        if i <= 127u32 or i >= 65407u32 { words += 4u32; }\n"
+        "        if i >= 65408u32 { words += 8u32; }\n"
+        "        if i == 0u32 { words += 16u32; }\n"
+        "        return 1i32 while compare_words(i.as(u16), j.as(u16)) != words;\n"
+        "        var bytes = ((a + 128u32) % 256u32 >= (b + 128u32) % 256u32).select(1u32, 0u32);\n"
+        "        if a > b { bytes += 2u32; }\n"
+        "        if a == b { bytes += 4u32; }\n"
+        "        if a >= 128u32 and a < 255u32 { bytes += 8u32; }\n"
+        "        if b == 0u32 { bytes += 16u32; }\n"
+        "        return 2i32 while compare_bytes(a.as(u8), b.as(u8)) != bytes;\n"
+        "        i += 1u32;\n"
+        "    }\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("narrow-operands", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_difference_zero_conditions {
     let source =
         "fn same(a: u64, b: u64) -> i32 {\n"

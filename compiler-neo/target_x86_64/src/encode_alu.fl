@@ -153,6 +153,68 @@ where
         self.try_emit_u8(ModRmByte.reg_reg(index.low3(), word.low3()).to_u8())!;
     }
 
+    pub fn try_cmp_rr8(*self, lhs: Gpr64, rhs: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        -- Either low byte can require a bare REX to select SPL..DIL.
+        let force = lhs.needs_rex_for_byte_reg() or rhs.needs_rex_for_byte_reg();
+        self.try_emit_rex_opt(0, rhs.hi1(), 0, lhs.hi1(), force)!;
+        self.try_emit_2(0x38u8, ModRmByte.reg_reg(rhs.low3(), lhs.low3()).to_u8())
+    }
+
+    pub fn try_cmp_rr16(*self, lhs: Gpr64, rhs: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0x66u8)!;
+        self.try_alu_rr(false, 0x39u8, lhs, rhs)
+    }
+
+    pub fn try_cmp_ri8(*self, lhs: Gpr64, imm: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(0, 0, 0, lhs.hi1(), lhs.needs_rex_for_byte_reg())!;
+        self.try_emit_3(0x80u8, ModRmByte.reg_reg(7, lhs.low3()).to_u8(), imm)
+    }
+
+    pub fn try_cmp_ri16(*self, lhs: Gpr64, imm: i16) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0x66u8)!;
+        self.try_emit_rex_opt(0, 0, 0, lhs.hi1(), false)!;
+        let modrm = ModRmByte.reg_reg(7, lhs.low3()).to_u8();
+        let lo = imm'bitvec[0..8].as(u8);
+        if fits_i8(imm.as(i32)) {
+            self.try_emit_3(0x83u8, modrm, lo)!;
+        } else {
+            self.try_emit_3(0x81u8, modrm, lo)!;
+            self.try_emit_u8(imm'bitvec[8..16].as(u8))!;
+        }
+    }
+
     pub fn try_cmp_rr64(*self, lhs: Gpr64, rhs: Gpr64) -> !AllocErr void
     where
         outcomes

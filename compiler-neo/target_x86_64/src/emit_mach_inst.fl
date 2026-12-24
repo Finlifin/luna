@@ -991,36 +991,26 @@ where
                 )!;
             true
         },
-        .cmp_rr64 => {
-            code
-                .try_cmp_rr64(
-                    resolve_operand_gpr(func, ops[0usize].*)!,
-                    resolve_operand_gpr(func, ops[1usize].*)!,
-                )!;
+        .cmp_rr8 or .cmp_rr16 or .cmp_rr32 or .cmp_rr64 => {
+            let lhs = resolve_operand_gpr(func, ops[0usize].*)!;
+            let rhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            op match {
+                .cmp_rr8 => code.try_cmp_rr8(lhs, rhs)!,
+                .cmp_rr16 => code.try_cmp_rr16(lhs, rhs)!,
+                .cmp_rr32 => code.try_cmp_rr32(lhs, rhs)!,
+                _ => code.try_cmp_rr64(lhs, rhs)!,
+            }
             true
         },
-        .cmp_rr32 => {
-            code
-                .try_cmp_rr32(
-                    resolve_operand_gpr(func, ops[0usize].*)!,
-                    resolve_operand_gpr(func, ops[1usize].*)!,
-                )!;
-            true
-        },
-        .cmp_ri32 => {
-            code
-                .try_cmp_ri32(
-                    resolve_operand_gpr(func, ops[0usize].*)!,
-                    ops[1usize].*.payload'bitvec.as(i32),
-                )!;
-            true
-        },
-        .cmp_ri32_w32 => {
-            code
-                .try_cmp_ri32_w32(
-                    resolve_operand_gpr(func, ops[0usize].*)!,
-                    ops[1usize].*.payload'bitvec.as(i32),
-                )!;
+        .cmp_ri8 or .cmp_ri16 or .cmp_ri32_w32 or .cmp_ri32 => {
+            let lhs = resolve_operand_gpr(func, ops[0usize].*)!;
+            let imm = ops[1usize].*.payload'bitvec.as(i32);
+            op match {
+                .cmp_ri8 => code.try_cmp_ri8(lhs, imm'bitvec[0..8].as(u8))!,
+                .cmp_ri16 => code.try_cmp_ri16(lhs, imm'bitvec[0..16].as(i16))!,
+                .cmp_ri32_w32 => code.try_cmp_ri32_w32(lhs, imm)!,
+                _ => code.try_cmp_ri32(lhs, imm)!,
+            }
             true
         },
         .test_rr64 => {

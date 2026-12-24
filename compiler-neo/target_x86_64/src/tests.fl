@@ -11335,6 +11335,25 @@ test direct_result_requires_disjoint_private_field_initialization {
     }
 }
 
+test narrow_comparisons_encode_low_bytes_and_word_immediates {
+    var code = CodeBuffer.new();
+    code.try_cmp_rr8(Gpr64.rax, Gpr64.rcx)! { _ => std.panic.panic("cmp al, cl"), }
+    code.try_cmp_rr8(Gpr64.rdi, Gpr64.rax)! { _ => std.panic.panic("cmp dil, al"), }
+    code.try_cmp_rr8(Gpr64.rdx, Gpr64.rsi)! { _ => std.panic.panic("cmp dl, sil"), }
+    code.try_cmp_rr8(Gpr64.r8, Gpr64.r11)! { _ => std.panic.panic("cmp r8b, r11b"), }
+    code.try_cmp_ri8(Gpr64.rbp, 255u8)! { _ => std.panic.panic("cmp bpl, 255"), }
+    code.try_cmp_rr16(Gpr64.r10, Gpr64.r9)! { _ => std.panic.panic("cmp r10w, r9w"), }
+    code.try_cmp_ri16(Gpr64.r8, -128i16)! { _ => std.panic.panic("cmp r8w, -128"), }
+    code.try_cmp_ri16(Gpr64.rsi, 128i16)! { _ => std.panic.panic("cmp si, 128"), }
+    code.try_cmp_ri16(Gpr64.rax, -129i16)! { _ => std.panic.panic("cmp ax, -129"), }
+    assert_bytes_eq(code.as_bytes(), [
+        0x38u8, 0xC8u8, 0x40u8, 0x38u8, 0xC7u8, 0x40u8, 0x38u8, 0xF2u8,
+        0x45u8, 0x38u8, 0xD8u8, 0x40u8, 0x80u8, 0xFDu8, 0xFFu8,
+        0x66u8, 0x45u8, 0x39u8, 0xCAu8, 0x66u8, 0x41u8, 0x83u8, 0xF8u8, 0x80u8,
+        0x66u8, 0x81u8, 0xFEu8, 0x80u8, 0x00u8, 0x66u8, 0x81u8, 0xF8u8, 0x7Fu8, 0xFFu8,
+    ].as_slice());
+}
+
 test dynamic_bit_conditions_keep_the_index_low_bits_and_carry_polarity {
     var code = CodeBuffer.new();
     code.try_bt_rr64(Gpr64.r8, Gpr64.rcx)! { _ => std.panic.panic("encode bt failed"), }

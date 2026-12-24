@@ -463,8 +463,8 @@ where
                 or operand.as_fixed_preg() == PReg.flags_reg());
         }
         let op? = X86MachOp.from_code(row.opcode) else { return false; }
-        return true while row.flags.is_call or (op matches .cmp_rr64 or .cmp_rr32 or .cmp_ri32
-            or .cmp_ri32_w32 or .test_rr64 or .test_rr32 or .ret or .ud2);
+        return true while row.flags.is_call or op.is_integer_cmp()
+            or (op matches .test_rr64 or .test_rr32 or .ret or .ud2);
         return false while row.flags.is_terminator;
     }
     false
@@ -824,6 +824,7 @@ impl ReloadState {
             or .add_rr64 or .sub_rr64 or .imul_rr64 or .and_rr64 or .or_rr64 or .xor_rr64
             or .add_ri32 or .sub_ri32 or .and_ri32 or .or_ri32 or .xor_ri32
             or .add_rr32 or .sub_rr32 or .imul_rr32 or .and_rr32 or .or_rr32 or .xor_rr32
+            or .cmp_rr8 or .cmp_rr16 or .cmp_ri8 or .cmp_ri16
             or .cmp_rr64 or .cmp_rr32 or .cmp_ri32 or .cmp_ri32_w32 or .test_rr64 or .test_rr32 => {},
             _ => {
                 self.known.* = 0u32;
