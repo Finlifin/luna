@@ -210,7 +210,9 @@ where
         unsafe { builtin.mem.raw_ptr(T, slot_address(T, self.as_addr(), index)) }
     }
 
-    pub unsafe fn set_len(*self, new_len: usize) {
+    pub unsafe fn set_len(*self, new_len: usize)
+    where outcomes write(self.raw_len)
+    {
         self.raw_len.* = new_len;
     }
 
