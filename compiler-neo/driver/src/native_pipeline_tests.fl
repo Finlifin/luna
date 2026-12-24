@@ -634,7 +634,39 @@ test native_opt_nested_direct_sret {
     assert_nested_calls(source);
 }
 
-fn assert_nested_calls(source: str) {
+test native_opt_nested_direct_calls_in_one_arm {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn first(p: *i32) {\n"
+        "    p.* = p.* * 10i32 + 3i32;\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn second(p: *i32) {\n"
+        "    p.* = p.* * 10i32 + 6i32;\n"
+        "}\n"
+        "fn record(x: i32, p: *i32) {\n"
+        "    if x < 0i32 {\n"
+        "        first(p);\n"
+        "        second(p);\n"
+        "        return;\n"
+        "    }\n"
+        "    p.* += 6i32;\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn probe(x: i32, p: *i32) {\n"
+        "    record(x, p);\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var state = 0i32;\n"
+        "    probe(-1i32, state.ref);\n"
+        "    return 1i32 while state != 36i32;\n"
+        "    probe(1i32, state.ref);\n"
+        "    state\n"
+        "}\n";
+    assert_nested_calls(source, .symbol = "probe");
+}
+
+fn assert_nested_calls(source: str, .symbol: str = "main") {
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
     opts.backend = BackendKind.max_opt;
@@ -648,15 +680,15 @@ fn assert_nested_calls(source: str) {
     std.panic.assert_eq(run.exit_code, 42i32);
     let dump = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
     std.panic.assert_eq(dump.exit_code, 0i32);
-    let (_, tail) = dump.payload.as_str().split_once("(flow-graph (symbol \"main\")").unwrap();
+    let marker = std.fmt.format("(flow-graph (symbol \"{}\")", symbol);
+    let (_, tail) = dump.payload.as_str().split_once(marker.as_str()).unwrap();
     let body = if tail.split_once("(flow-graph ") is pair? do {
         let (head, _) = pair;
         head
     } else {
         tail
     }
-    -- The addition from adjusted moved into main. Both effectful calls
-    -- survive in order, with the callee imports remapped into main.
+    -- The addition moved into the caller and both effectful calls survived.
     std.panic.assert(body.contains("(val 6)"));
     let (_, after_seed) = body.split_once("(op apply_direct)").unwrap();
     let (_, after_twice) = after_seed.split_once("(op apply_direct)").unwrap();

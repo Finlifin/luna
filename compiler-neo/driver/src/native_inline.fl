@@ -456,6 +456,20 @@ fn can_forward_result(
     true
 }
 
+-- A call behind a root branch can be skipped entirely. Only descend
+-- through conditional regions so a loop cannot multiply that cost.
+fn outer_conditional_arm(graph: *FlowGraph, root: FlowRegionId, start: FlowRegionId) -> ?FlowRegionId {
+    var id = start;
+    for _ in 0usize..graph.region_count() {
+        let row? = graph.region_row(id) else { return null; }
+        return null while row.kind != .gamma;
+        let parent? = row.parent else { return null; }
+        return id while parent == root;
+        id = parent;
+    }
+    null
+}
+
 -- Check whether a full callee `FlowGraph` (1-region leaf OR multi-region structured
 -- `gamma_branch`/`gamma_switch`/`theta_loop`/`seq_node`/`handle_scope`) is safe to splice
 -- directly into a caller region without invalidating early-return control flow.
@@ -473,6 +487,7 @@ fn is_spliceable_callee_graph(
     allow_guard: bool,
     copy_bytes: *u32,
     call_limit: usize,
+    compact: bool,
 ) -> bool
 where requires separated(used, copy_bytes)
 {
@@ -508,6 +523,7 @@ where requires separated(used, copy_bytes)
 
     var checked_forwarding = false;
     var nested_calls = 0usize;
+    var first_region = root_rid;
     for i in 0usize..callee.node_count() {
         let nid = FlowNodeId.from_index(i).unwrap();
         let hot? = callee.hot_row(nid) else { continue; }
@@ -535,7 +551,15 @@ where requires separated(used, copy_bytes)
                     -- Bound the number of newly exposed direct calls.
                     -- A real call stays in the graph with its original ABI,
                     -- after remapping its symbol into the caller's imports.
-                    return false while not allow_wrapper or nested_calls >= call_limit or idx.as(usize) >= callee_imports.len();
+                    return false while not allow_wrapper or idx.as(usize) >= callee_imports.len();
+                    if nested_calls >= call_limit {
+                        -- Two calls confined to one alternative leave the
+                        -- other path call-free. Keep the total size gate.
+                        return false while not compact or nested_calls != 1usize;
+                        let arm? = outer_conditional_arm(callee, root_rid, first_region) else { return false; }
+                        return false while outer_conditional_arm(callee, root_rid, hot.region) != arm;
+                    }
+                    if nested_calls == 0usize { first_region = hot.region; }
                     let target = callee_imports[idx.as(usize)].*;
                     return false while target == caller.symbol.* or target == callee.symbol.*;
                     nested_calls += 1usize;
@@ -1606,7 +1630,7 @@ where
     var copy_bytes = 0u32;
     return false while not is_spliceable_callee_graph(
         caller, apply_nid, callee_graph, callee_imports, allow_wrapper and not callee_summary.is_recursive.*,
-        used.ref, sret, allow_guard, copy_bytes.ref, call_limit,
+        used.ref, sret, allow_guard, copy_bytes.ref, call_limit, callee_summary.inst_cost.* <= MAX_INLINE_SLICE_NODES,
     );
 
     var call_args = Vec<FlowValId>.new();
