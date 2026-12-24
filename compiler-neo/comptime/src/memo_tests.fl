@@ -13,8 +13,8 @@ fn evaluate(
     body: *BodyIr,
     budget: VmBudget,
     dep: Observation,
-    count: *u32,
-) -> !ComptimeErr Tuple<TermId, u64> where quote fc: *Fcu {
+) -> !ComptimeErr Tuple<TermId, u64, u32> where quote fc: *Fcu {
+    var count = 0u32;
     let edges = [dep];
     var cap = budget;
     let args = Vec<TermId>.new();
@@ -29,11 +29,11 @@ fn evaluate(
     )# {
         comptime_host_observe(_req, _k) => std.panic.panic("unexpected host observation"),
         comptime_side_effect(_op) => {
-            count.* += 1u32;
+            count += 1u32;
             ComptimeVal.UNIT
         },
     }
-    return (outcome!, cap.max_steps);
+    return (outcome!, cap.max_steps, count);
 }
 
 test memo_hit_replays_budget_and_hidden_observations {
@@ -43,21 +43,20 @@ test memo_hit_replays_budget_and_hidden_observations {
     let body = execution_tests.binary(RawOp.int_add, 9u64, 11u64);
     let dep = Observation.new(.src_body_hash, 42u64, Digest128.hash_str("one"));
     let changed = [Observation.new(.src_body_hash, 42u64, Digest128.hash_str("two"))];
-    var events = 0u32;
     var budget = VmBudget.default_budget();
     budget.max_steps = 3u64;
-    let (value, remaining) = evaluate(table.ref, pt.ref, body.ref, budget, dep, events.ref).unwrap();
+    let (value, remaining, events) = evaluate(table.ref, pt.ref, body.ref, budget, dep).unwrap();
     std.panic.assert_eq(remaining, 0u64);
+    std.panic.assert_eq(events, 0u32);
     std.panic.assert_eq(table.len(), 1usize);
     budget.max_steps = 2u64;
     std
         .panic
         .assert(
-            evaluate(table.ref, pt.ref, body.ref, budget, dep, events.ref)
+            evaluate(table.ref, pt.ref, body.ref, budget, dep)
                 matches error ComptimeErr.StepBudgetExhausted,
         );
     let cache = table.ref;
-    let counter = events.ref;
     let src = body.ref;
     let unit = AnalUnit.of(.const_val, 8u32);
     let out =
@@ -68,7 +67,8 @@ test memo_hit_replays_budget_and_hidden_observations {
                     do {
                         var limits = VmBudget.default_budget();
                         limits.max_steps = 3u64;
-                        let (hit, left) = evaluate(cache, current, src, limits, dep, counter).unwrap();
+                        let (hit, left, emitted) = evaluate(cache, current, src, limits, dep).unwrap();
+                        std.panic.assert_eq(emitted, 0u32);
                         std.panic.assert_eq(left, 0u64);
                         UnitResult { handle: hit.raw_u32(), digest: dep.digest }
                     },
@@ -92,7 +92,8 @@ test memo_never_swallows_diagnostics {
     var budget = VmBudget.default_budget();
     let dep = Observation.new(.src_body_hash, 42u64, Digest128.hash_str("one"));
     for _ in 0usize..2usize {
-        let _ = evaluate(table.ref, pt.ref, body.ref, budget, dep, events.ref).unwrap();
+        let (_, _, emitted) = evaluate(table.ref, pt.ref, body.ref, budget, dep).unwrap();
+        events += emitted;
     }
     std.panic.assert_eq(events, 2u32);
     std.panic.assert_eq(table.len(), 0usize);

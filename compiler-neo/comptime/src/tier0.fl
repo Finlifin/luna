@@ -140,19 +140,7 @@ fn run(
     if expression.is_none() {
         walk.contracts(body.contracts.requires_exprs.*)#!;
         walk.result_local = body.contracts.result_local.*;
-        let entries = body.contracts.entry_snapshots.*;
-        for i in entries.start_usize()..entries.end_usize() {
-            let reg = walk.extra(i)!;
-            let expr = ExprId.new(reg).ok_or(ComptimeErr.InvalidBody)!;
-            let row = lower.lower(body, expr)!.instruction;
-            return error ComptimeErr.InvalidBody while row.op != RawOp.let_op.code();
-            walk.visit(reg)#!;
-            if vm is machine? do {
-                seal_snapshot(machine, f, row.x)!;
-            } else {
-                let _ = walk.jump(SNAPSHOT, row.x, 0u32)!;
-            }
-        }
+        walk.snapshots(body.contracts.entry_snapshots.*)#!;
     }
 
     walk.visit(root.raw_u32())#!;
@@ -170,12 +158,13 @@ fn run(
         walk.contracts(body.contracts.ensures_exprs.*)#!;
     }
 
+    let result = walk.result;
     if vm is machine? do {
         machine.leave(f);
     } else {
         let _ = walk.jump(HALT, 0u32, 0u32)!;
     }
-    walk.result
+    result
 }
 
 -- A let may share an arena aggregate with the incoming argument.
@@ -228,6 +217,24 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             let addr = self.pos() + 2u32;
             emit(self.bc.*, Inst { op: RET, dst: 0u32, x: reg }, tail.as_slice())!;
             self.returns.push(addr);
+        }
+    }
+
+    fn snapshots(
+        *self,
+        entries: ExtraSlice,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        for i in entries.start_usize()..entries.end_usize() {
+            let reg = self.extra(i)!;
+            let expr = ExprId.new(reg).ok_or(ComptimeErr.InvalidBody)!;
+            let row = lower.lower(self.body.*, expr)!.instruction;
+            return error ComptimeErr.InvalidBody while row.op != RawOp.let_op.code();
+            self.visit(reg)#!;
+            if self.vm.* is machine? do {
+                seal_snapshot(machine, self.frame.*, row.x)!;
+            } else {
+                let _ = self.jump(SNAPSHOT, row.x, 0u32)!;
+            }
         }
     }
 
