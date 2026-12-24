@@ -18,6 +18,7 @@ use dwarf_stream.{DWARF_STREAM_MAGIC, build_gnu_debuglink_section, gnu_debuglink
 use elf64_emit.{
     DEFAULT_BASE_VADDR,
     EHDR_SIZE,
+    ELF_PAGE_SIZE,
     EM_X86_64,
     ET_EXEC,
     PF_R,
@@ -554,6 +555,44 @@ test emit_real_linux_x86_64_exit_group_42_and_prove_path2_equals_path3 {
     std.panic.assert_eq(elf[text_off].*, 0xE8u8);
     let patched_disp = read_u32(elf, text_off + 1usize)'bitvec.as(i32);
     std.panic.assert_eq(patched_disp, 11i32);
+}
+
+test static_link_packs_tables_without_rebasing_code_or_stripping_symbols {
+    var strings = StringPool.new();
+    -- A long symbol puts the string table across a file page boundary.
+    var name = String.new();
+    for _ in 0usize..400usize { name.push_str("abcdefghijklmnop"); }
+    let code = [0x31u8, 0xC0u8, 0xC3u8];
+    let unit = make_native_cgu(
+        strings.ref, 1u32, name.as_str(), code.as_slice(), .text_hot, SECTION_FLAG_EXECUTABLE,
+        Slice<str>.empty(), Slice<CompactReloc>.empty(), IpraFnSummary.empty(), Slice<u8>.empty(),
+    );
+    let inputs = [unit.as_slice()];
+    var cfg = LinkConfig.default_exec();
+    cfg.entry_symbol = name.as_str();
+    let full = unwrap_ok(link_path_parallel(inputs.as_slice(), strings.ref, cfg.with_fast_debug_link()));
+    let packed = unwrap_ok(link_path_parallel(inputs.as_slice(), strings.ref, cfg));
+    let layout = packed.layout;
+    let bytes = packed.bytes.as_slice();
+    std.panic.assert(bytes.len() < full.bytes.len());
+    std.panic.assert_eq(layout.entry_vaddr, full.layout.entry_vaddr);
+    std.panic.assert_eq(layout.text_vaddr, full.layout.text_vaddr);
+    std.panic.assert_eq(layout.data_vaddr, full.layout.data_vaddr);
+    std.panic.assert_eq(layout.text_file_off, full.layout.text_file_off + ELF_PAGE_SIZE);
+    std.panic.assert_eq(layout.data_file_off, full.layout.data_file_off + ELF_PAGE_SIZE);
+    std.panic.assert_eq(read_u64(bytes, 40usize), layout.shdr_file_off);
+    let shdr = layout.shdr_file_off.as(usize);
+    let stride = SHDR_SIZE.as(usize);
+    std.panic.assert_eq(read_u64(bytes, shdr + 6usize * stride + 24usize), layout.symtab_file_off);
+    std.panic.assert_eq(read_u64(bytes, shdr + 7usize * stride + 24usize), layout.strtab_file_off);
+    std.panic.assert_eq(layout.strtab_size, name.len().as(u64) + 2u64);
+    for i in 0usize..layout.strtab_size.as(usize) {
+        std.panic.assert_eq(bytes[layout.strtab_file_off.as(usize) + i].*,
+            full.bytes.get(full.layout.strtab_file_off.as(usize) + i).unwrap());
+    }
+    for i in 0usize..code.len() {
+        std.panic.assert_eq(bytes[layout.text_file_off.as(usize) + i].*, code[i].*);
+    }
 }
 
 test safe_icf_1wl_and_ipra_certified_bound_gate {

@@ -17,6 +17,7 @@ use elf64_emit.{
     DT_STRTAB,
     DT_SYMENT,
     DT_SYMTAB,
+    ELF_PAGE_SIZE,
     Elf64DynData,
     Elf64DynSizes,
     Elf64ImageLayout,
@@ -24,6 +25,7 @@ use elf64_emit.{
     LINUX_LIBC_SONAME,
     LINUX_X86_64_DYNAMIC_INTERP,
     R_X86_64_GLOB_DAT,
+    SHDR_SIZE,
     align_up,
     build_dynamic_shstrtab,
     build_plt_slot_bytes,
@@ -37,7 +39,7 @@ use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
 use link_plan_collect.{CollectedLinkGraph, LinkConfig}
 use luna_base.{Blake3Hasher, Digest256, StringPool, str_as_bytes}
-use luna_pipeline.{CguProductHeader, SectionKind}
+use luna_pipeline.{CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, SectionKind}
 use std.mem.AllocErr;
 use std.prelude.*;
 use symtab.{GlobalSymbolTable, RANK_UNDEF, RANK_WEAK}
@@ -320,6 +322,53 @@ fn group_ipra_patches_by_cgu(
     (grouped, ranges)
 }
 
+{-
+    Non-allocating ELF tables may occupy the gap after the read-only
+    segment. Try every subset in that gap, leaving the rest after RW.
+    Put the two 8-byte-aligned tables first in each group. When a table
+    spans more than the gap, shift RX and RW file offsets by whole pages
+    only. Their virtual addresses, sizes and permissions stay unchanged.
+    Never place metadata in the executable page tail.
+-}
+fn pack_static_tables(layout: Elf64ImageLayout) -> Elf64ImageLayout {
+    return layout while layout.is_dynamic or layout.is_pie;
+    let sizes = [
+        layout.symtab_size, layout.shdr_count.as(u64) * SHDR_SIZE.as(u64),
+        layout.strtab_size, layout.shstrtab_size,
+    ];
+    var best = layout;
+    for mask in 1u32..16u32 {
+        var front = align_up(layout.rodata_file_off + layout.rodata_size, 8u64);
+        var back = layout.symtab_file_off;
+        var offsets = Array<u64, 4usize>.from_repeat(0u64);
+        for i in 0usize..sizes.len() {
+            if builtin.math.bit_and(mask, 1u32.wrapping_shl(i.as(u32))) != 0u32 {
+                offsets[i].* = front;
+                front += sizes[i].*;
+            } else {
+                offsets[i].* = back;
+                back += sizes[i].*;
+            }
+        }
+        let shift = align_up(front, ELF_PAGE_SIZE) - layout.text_file_off;
+        let total = back + shift;
+        continue while total >= best.total_file_bytes;
+        for i in 0usize..sizes.len() {
+            if builtin.math.bit_and(mask, 1u32.wrapping_shl(i.as(u32))) == 0u32 {
+                offsets[i].* += shift;
+            }
+        }
+        best.text_file_off = layout.text_file_off + shift;
+        best.data_file_off = layout.data_file_off + shift;
+        best.symtab_file_off = offsets[0usize].*;
+        best.shdr_file_off = offsets[1usize].*;
+        best.strtab_file_off = offsets[2usize].*;
+        best.shstrtab_file_off = offsets[3usize].*;
+        best.total_file_bytes = total;
+    }
+    best
+}
+
 pub fn layout_collected_link_graph(
     headers: Slice<*CguProductHeader>,
     strings: *StringPool,
@@ -343,9 +392,18 @@ pub fn layout_collected_link_graph(
 
     var placed = Vec<PlacedSection>.try_with_capacity(total_secs)!;
     var gc_dead_count: usize = 0usize;
+    -- The debug/hot-patch path retains its original file layout. The
+    -- presence of a separate DWARF stream need not affect section
+    -- addresses and may only become known during product serialization.
+    var pack_tables = not config.fast_debug_link and entry_gid.is_some();
     for cgu_i in 0usize..cgu_count {
         let h = headers[cgu_i].*;
         let sec_base = cgu_sec_base.get(cgu_i).unwrap();
+        let wire = h.wire.*;
+        if wire.payload_kind != .native_sections
+            or builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) != 0u32 {
+            pack_tables = false;
+        }
         for s in 0usize..h.section_tocs.len() {
             let gidx = sec_base + s;
             let toc = h.section_tocs.get(s).unwrap();
@@ -501,7 +559,7 @@ pub fn layout_collected_link_graph(
     }
 
     let symtab_bytes = ((1usize + emitted_symbols) * 24usize).as(u64);
-    let elf_layout =
+    var elf_layout =
         compute_elf64_layout(
             config.base_vaddr,
             rels.text_size,
@@ -515,6 +573,10 @@ pub fn layout_collected_link_graph(
             config.is_pie,
             .dyn_sizes = dyn_sizes,
         );
+
+    if pack_tables {
+        elf_layout = pack_static_tables(elf_layout);
+    }
 
     -- Assign final frozen (vaddr, file_off) to every section (folded sections point to Leader!)
     for gidx in 0usize..total_secs {
