@@ -541,6 +541,11 @@ where
                 else => {},
             }
         },
+        key_name == "__flurry_cold" => {
+            if val is .flag(enabled) do {
+                if enabled { inline_hint.* = .cold; }
+            }
+        },
         key_name == "__flurry_inline_always" => {
             inline_hint.* = .always;
         },
@@ -801,15 +806,11 @@ where
     ResolvedItemAttrs { plan: merged_plan, inline_hint: hint, is_default_plan: is_default_plan }
 }
 
-test upstream_cache_mounted_inline_policy {
-    let root = semantic.upstream_cache_fixture("mounted-policy");
+fn check_mounted_call_policy(fixture: str, source: str) {
+    let root = semantic.upstream_cache_fixture(fixture);
     let cache = std.fmt.format("{}/cache", root.as_str());
     let path = std.fmt.format("{}/app/src/lib.fl", root.as_str());
-    std.fs.write_str(
-        path.as_str(),
-        "^attrs.compilation.inline_never\nfn step(x: i32) -> i32 { x + 1i32 }\n"
-        "pub fn main() -> i32 { step(41i32) }\n",
-    ).unwrap();
+    std.fs.write_str(path.as_str(), source).unwrap();
     var opts = SessionOptions.default_options();
     opts.backend = .max_opt;
     opts.opt_level = 3u8;
@@ -823,4 +824,20 @@ test upstream_cache_mounted_inline_policy {
         head
     } else { tail }
     std.panic.assert(body.contains("(op apply_direct)"));
+}
+
+test upstream_cache_mounted_inline_policy {
+    check_mounted_call_policy(
+        "mounted-policy",
+        "^attrs.compilation.inline_never\nfn step(x: i32) -> i32 { x + 1i32 }\n"
+        "pub fn main() -> i32 { step(41i32) }\n",
+    );
+}
+
+test upstream_cache_mounted_cold_policy {
+    check_mounted_call_policy(
+        "mounted-cold",
+        "^attrs.compilation.cold\nfn step(x: i32) -> i32 { x + 1i32 }\n"
+        "pub fn main() -> i32 { step(41i32) }\n",
+    );
 }

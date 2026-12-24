@@ -2057,7 +2057,7 @@ struct EarlyBody {
 }
 
 fn snapshot_wrapper(graph: *FlowGraph, summary: *InlineSummary) -> ?FlowGraph {
-    return null while summary.is_recursive.* or summary.hint.* == .never
+    return null while summary.is_recursive.* or (summary.hint.* matches .never or .cold)
         or summary.inst_cost.* > MAX_INLINE_SLICE_NODES
         or graph.node_count() > 2usize * MAX_INLINE_SLICE_NODES.as(usize);
     var calls = 0usize;
