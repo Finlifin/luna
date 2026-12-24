@@ -189,36 +189,7 @@ where
     }
     return while vin.is_empty();
 
-    var sin = Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(pkt.state_in.len_usize())!;
-    for i in 0usize..pkt.state_in.len_usize() {
-        sin.try_push(graph.packet_state_in(pkt, i).ok_or(FlowErr.InvalidStateChain)!)!;
-    }
-    var vout_raw = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_out_tys.len_usize())!;
-    for i in 0usize..pkt.val_out_tys.len_usize() {
-        let raw_t = graph.extra_word(pkt.val_out_tys.start_usize() + i).ok_or(FlowErr.MalformedPacket)!;
-        vout_raw.try_push(raw_t)!;
-    }
-    var sout = Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(pkt.state_out.len_usize())!;
-    for i in 0usize..pkt.state_out.len_usize() {
-        sout.try_push(graph.packet_state_out(pkt, i).ok_or(FlowErr.InvalidStateChain)!)!;
-    }
-    var aux = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.aux.len_usize())!;
-    for i in 0usize..pkt.aux.len_usize() {
-        aux.try_push(graph.packet_aux(pkt, i).ok_or(FlowErr.MalformedPacket)!)!;
-    }
-
-    let next_data =
-        try_encode_packet_raw_tys(
-            graph,
-            vin.as_slice(),
-            sin.as_slice(),
-            vout_raw.as_slice(),
-            sout.as_slice(),
-            aux.as_slice(),
-        )!;
-    var updated = hot;
-    updated.data = next_data;
-    graph.try_update_hot_row(nid, updated)!;
+    graph.try_replace_packet_inputs(nid, vin.as_slice())!;
 }
 
 -- 检查区域内是否仍存在有状态、硬件陷阱（#DE 除余）、内存读（simd_byte_lut/is_addr）或多字聚合节点

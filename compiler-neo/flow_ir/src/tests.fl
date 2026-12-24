@@ -10215,6 +10215,155 @@ test wave8_pre_lospre_theta_loop_hoist_and_high_pressure_refusal {
     std.panic.assert(g.flags_of(post_mul).unwrap().is_dead);
 }
 
+test replace_packet_inputs_keeps_shared_metadata_and_rolls_back {
+    var pool = SemanticPool.new();
+    let ty = test_type_i32(pool.ref);
+    var g = FlowGraph.new(test_phys_key(915u32), SymId.empty);
+    let x = g.alloc_region_arg_val().unwrap();
+    let y = g.alloc_region_arg_val().unwrap();
+    let chain = [StateChainId.root_io];
+    let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+    let root = g.append_region(FlowRegionRow {
+        kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+        args: g.push_extra_words([x.raw_u32(), y.raw_u32()].as_slice()),
+        results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+    });
+    g.root_region = root;
+    let data = g.encode_packet([x].as_slice(), chain.as_slice(), [ty].as_slice(),
+        chain.as_slice(), [12u32, 4u32].as_slice());
+    let hot = FlowNodeHotRow {
+        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty, data: data,
+    }
+    let a = g.append_node(hot, w8_cold(), RuntimeEnvId.empty);
+    let b = g.append_node(hot, w8_cold(), RuntimeEnvId.empty);
+    let before = g.extra_len();
+    let tx = g.begin_tx();
+    let invalid = g.try_replace_packet_inputs(a, [x, y].as_slice());
+    let rejected = invalid match { error FlowErr.MalformedPacket => true, _ => false, }
+    std.panic.assert(rejected);
+    std.panic.assert_eq(g.extra_len(), before);
+    expect_flow_void(g.try_replace_packet_inputs(a, [y].as_slice()));
+    let pkt = g.decode_packet(a).unwrap();
+    std.panic.assert(g.packet_val_in(pkt, 0usize) == y);
+    std.panic.assert(g.packet_val_in(g.decode_packet(b).unwrap(), 0usize) == x);
+    std.panic.assert(g.packet_state_in(pkt, 0usize) == StateChainId.root_io);
+    std.panic.assert(g.packet_state_out(pkt, 0usize) == StateChainId.root_io);
+    std.panic.assert(g.extra_word(pkt.val_out_tys.start_usize()) == ty.term().raw_u32());
+    std.panic.assert(g.packet_aux(pkt, 0usize) == 12u32 and g.packet_aux(pkt, 1usize) == 4u32);
+    tx.rollback(g.ref);
+    std.panic.assert_eq(g.extra_len(), before);
+    std.panic.assert_eq(g.hot_row(a).unwrap().data, data);
+    std.panic.assert(g.packet_val_in(g.decode_packet(a).unwrap(), 0usize) == x);
+    let unknown = [StateChainId.from_index(g.state_chain_count()).unwrap()];
+    for side in 0usize..2usize {
+        var bad = hot;
+        bad.data = g.encode_packet([x].as_slice(),
+            if side == 0usize { unknown.as_slice() } else { chain.as_slice() },
+            [ty].as_slice(), if side == 1usize { unknown.as_slice() } else { chain.as_slice() },
+            [12u32, 4u32].as_slice());
+        let id = g.append_node(bad, w8_cold(), RuntimeEnvId.empty);
+        let size = g.extra_len();
+        let refused = g.try_replace_packet_inputs(id, [y].as_slice()) match {
+            error FlowErr.InvalidStateChain => true,
+            _ => false,
+        }
+        std.panic.assert(refused);
+        std.panic.assert_eq(g.extra_len(), size);
+        std.panic.assert_eq(g.hot_row(id).unwrap().data, bad.data);
+    }
+}
+
+test sccp_boolean_edge_facts_are_local_lazy_and_typed {
+    var pool = SemanticPool.new();
+    let boolean = test_type_bool(pool.ref);
+    let int = test_type_i32(pool.ref);
+    let empty = Slice<StateChainId>.empty();
+    for mode in 0usize..4usize {
+        var g = FlowGraph.new(test_phys_key(914u32), SymId.empty);
+        let x = g.alloc_region_arg_val().unwrap();
+        let y = g.alloc_region_arg_val().unwrap();
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
+            args: g.push_extra_words([x.raw_u32(), y.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let ty = if mode == 2usize { int } else { boolean }
+        let op = if mode == 2usize { FlowOpKind.int_binary } else { FlowOpKind.scalar_cmp }
+        let add = [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()];
+        let lt = [FlowCmpKind.ult.code()];
+        let pred = g.append_node(FlowNodeHotRow {
+            op: op, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([x, y].as_slice(), empty, [ty].as_slice(), empty,
+                if mode == 2usize { add.as_slice() } else { lt.as_slice() }),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let value = FlowValId.out_at(pred.raw_u32()).unwrap();
+        -- The same result slice is deliberately shared between the two
+        -- arms. Replacing an edge must not mutate the sibling's storage.
+        var arm = row;
+        arm.kind = .gamma;
+        arm.args = ExtraSlice.EMPTY;
+        arm.parent = root;
+        let shared = g.push_extra_words([value.raw_u32()].as_slice());
+        arm.results = shared;
+        let yes = g.append_region(arm);
+        let no = g.append_region(arm);
+        let owner = g.append_node(FlowNodeHotRow {
+            op: .gamma_branch, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([value].as_slice(), empty, [ty].as_slice(), empty,
+                [yes.raw_u32(), no.raw_u32()].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        arm.owner_node = owner;
+        expect_flow_void(g.try_update_region_row(yes, arm));
+        if mode == 3usize {
+            let literal = g.append_node(FlowNodeHotRow {
+                op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: no, result_ty: ty, data: 0u64,
+            }, w8_cold(), RuntimeEnvId.empty);
+            arm.nodes = g.push_extra_words([literal.raw_u32()].as_slice());
+            arm.results = g.push_extra_words([FlowValId.out_at(literal.raw_u32()).unwrap().raw_u32()].as_slice());
+        }
+        expect_flow_void(g.try_update_region_row(no, arm));
+        row.nodes = g.push_extra_words([pred.raw_u32(), owner.raw_u32()].as_slice());
+        row.results = g.push_extra_words([FlowValId.out_at(owner.raw_u32()).unwrap().raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(root, row));
+
+        var cfg = SccpConfig.DEFAULT;
+        cfg.enable_path_refinement = mode != 1usize;
+        cfg.enable_trivial_phi_elim = false;
+        let before = g.node_count();
+        let report = run_flow_sccp_and_copy_prop(g.ref, cfg).unwrap();
+        let count = when {
+            mode == 0usize => 2u32,
+            mode == 3usize => 1u32,
+            else => 0u32,
+        }
+        std.panic.assert_eq(report.path_refinements_applied, count);
+        std.panic.assert_eq(g.node_count(), before + count.as(usize));
+        std.panic.assert(g.packet_val_in(g.decode_packet(owner).unwrap(), 0usize) == value);
+        std.panic.assert_eq(g.extra_word(shared.start_usize()).unwrap(), value.raw_u32());
+        for side in 0usize..2usize {
+            let rid = if side == 0usize { yes } else { no }
+            let r = g.region_row(rid).unwrap();
+            let result = FlowValId.new(g.extra_word(r.results.start_usize()).unwrap()).unwrap();
+            if count == 0u32 {
+                std.panic.assert_eq(result, value);
+            } else {
+                let id = FlowNodeId.from_index(result.slot_index()).unwrap();
+                let h = g.hot_row(id).unwrap();
+                std.panic.assert(h.op == .const_int and h.region == rid and h.result_ty == boolean);
+                std.panic.assert_eq(h.data, if side == 0usize { 1u64 } else { 0u64 });
+                std.panic.assert_eq(g.extra_word(r.nodes.start_usize()).unwrap(), id.raw_u32());
+            }
+        }
+        let after = g.node_count();
+        let again = run_flow_sccp_and_copy_prop(g.ref, cfg).unwrap();
+        std.panic.assert_eq(again.path_refinements_applied, 0u32);
+        std.panic.assert_eq(g.node_count(), after);
+    }
+}
+
 test sccp_boolean_selects_preserve_polarity_and_require_boolean_types {
     var pool = SemanticPool.new();
     let b = test_type_bool(pool.ref);

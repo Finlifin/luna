@@ -39,7 +39,6 @@ use ops.{
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
-use unroll.try_encode_packet_raw_tys;
 use verify.verify_flow_graph;
 
 pub const DEFAULT_SCCP_MAX_ROUNDS: u32 = 16u32;
@@ -157,14 +156,21 @@ struct PathRefine {
 
 derive Clone, Copy, Eq, Debug for PathRefine;
 
-struct ScopedArmRefine {
-    arm_rid: FlowRegionId,
-    var_val: FlowValId,
-    const_val: u64,
-    ty: TypeId,
+enum UseTarget {
+    existing { val: FlowValId },
+    literal { bits: u64, ty: TypeId },
 }
 
-derive Clone, Copy, Eq, Debug for ScopedArmRefine;
+derive Clone, Copy for UseTarget;
+
+struct UseRule {
+    source: FlowValId,
+    scope: ?FlowRegionId,
+    target: UseTarget,
+    link: u32,
+}
+
+derive Clone, Copy for UseRule;
 
 struct ValRemapPair {
     old_val: FlowValId,
@@ -1626,225 +1632,168 @@ fn lookup_remap(remaps: Slice<ValRemapPair>, val: FlowValId) -> FlowValId {
     cur
 }
 
-fn try_apply_val_remaps_global(
-    graph: *FlowGraph<.A = A, .allocator = alloc>,
-    remaps: Slice<ValRemapPair>,
-) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+-- Resolve substitutions in the lexical scope of the use. Arguments and
+-- node outputs can share a slot index, so the bucket key alone is never
+-- proof that a substitution applies.
+fn inside_scope(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, region: FlowRegionId, root: FlowRegionId,
+) -> bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A
 {
-    return while remaps.len() == 0usize;
+    var current: ?FlowRegionId = region;
+    for _ in 0usize..graph.region_count() {
+        let r? = current else { return false; }
+        return true while r == root;
+        let row? = graph.region_row(r) else { return false; }
+        current = row.parent;
+    }
+    false
+}
 
-    for i in 0usize..graph.node_count() {
-        let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
-        let hot? = graph.hot_row(nid) else { continue; }
-        continue while hot.flags.is_dead
-            or not hot.flags.is_packet
-            or hot.op.code() == FlowOpKind.region_out.code();
-        let pkt? = graph.decode_packet(nid) else { continue; }
-        continue while pkt.val_in.len_usize() == 0usize;
-
-        var changed = false;
-        var next_vin =
-            Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_in.len_usize())!;
-        for k in 0usize..pkt.val_in.len_usize() {
-            let fv = graph.packet_val_in(pkt, k).ok_or(FlowErr.MalformedPacket)!;
-            let mapped = lookup_remap(remaps, fv);
-            if mapped.raw_u32() != fv.raw_u32() {
-                changed = true;
+fn try_substitute(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rules: *Vec<UseRule, .A = A, .allocator = alloc>, heads: Slice<u32>,
+    region: FlowRegionId, original: FlowValId,
+) -> ![AllocErr, FlowErr] FlowValId
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    var value = original;
+    for _ in 0usize..rules.len() {
+        var link = heads[value.slot_index() % heads.len()].*;
+        var next = value;
+        while link != 0u32 {
+            let index = link.as(usize) - 1usize;
+            var rule = rules.get(index).unwrap();
+            link = rule.link;
+            continue while rule.source != value;
+            if rule.scope is scope? do {
+                continue while not inside_scope(graph, region, scope);
             }
-            next_vin.try_push(mapped)!;
+            rule.target match {
+                .existing { val: val } => next = val,
+                .literal { bits: bits, ty: ty } => {
+                    -- A path fact is frequently unused. Allocate a local
+                    -- definition only on its first dominating substitution.
+                    let arm = rule.scope.ok_or(FlowErr.InvalidRegionId)!;
+                    let id = graph.try_append_node(FlowNodeHotRow {
+                        op: .const_int, flags: FlowNodeFlags.PURE_INLINE,
+                        region: arm, result_ty: ty, data: bits,
+                    }, SYNTHETIC_COLD, RuntimeEnvId.empty)!;
+                    try_insert_node_before(graph, arm, id, null)!;
+                    let v = FlowValId.out_at(id.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                    rule.target = .existing { val: v };
+                    rules.set(index, rule);
+                    return v;
+                },
+            }
+            break;
         }
-        continue while not changed;
+        return value while next == value;
+        value = next;
+    }
+    value
+}
 
-        var st_in =
-            Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(pkt.state_in.len_usize())!;
-        for k in 0usize..pkt.state_in.len_usize() {
-            st_in.try_push(graph.packet_state_in(pkt, k).ok_or(FlowErr.InvalidStateChain)!)!;
+-- One walk over packet inputs and region results for the whole batch.
+-- New constants are inline nodes and do not add any input uses.
+fn try_rewrite_uses(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rules: *Vec<UseRule, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] u32
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    return 0u32 while rules.is_empty();
+    let n = graph.node_count();
+    -- Size the table by actual facts, never by a sparse argument ID.
+    let buckets = (2usize * rules.len()).min(n + 1usize);
+    var heads = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(buckets)!;
+    for _ in 0usize..buckets { heads.try_push(0u32)!; }
+    var i = rules.len();
+    while i > 0usize {
+        i -= 1usize;
+        var rule = rules.get(i).unwrap();
+        let key = rule.source.slot_index() % buckets;
+        rule.link = heads.get(key).unwrap();
+        rules.set(i, rule);
+        heads.set(key, (i + 1usize).as(u32));
+    }
+    var hits = 0u32;
+    var inputs = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+    for j in 0usize..n {
+        let id = FlowNodeId.from_index(j).ok_or(AllocErr.InvalidLayout)!;
+        let hot? = graph.hot_row(id) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.is_packet or hot.op == .region_out;
+        let pkt? = graph.decode_packet(id) else { continue; }
+        inputs.clear();
+        for k in 0usize..pkt.val_in.len_usize() {
+            let old = graph.packet_val_in(pkt, k).ok_or(FlowErr.MalformedPacket)!;
+            let new_v = try_substitute(graph, rules, heads.as_slice(), hot.region, old)!;
+            if inputs.is_empty() {
+                continue while old == new_v;
+                for m in 0usize..k { inputs.try_push(graph.packet_val_in(pkt, m).unwrap())!; }
+            }
+            if new_v != old { hits += 1u32; }
+            inputs.try_push(new_v)!;
         }
-        var out_tys = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_out_tys.len_usize())!;
-        for k in 0usize..pkt.val_out_tys.len_usize() {
-            out_tys
-                .try_push(
-                    graph.extra_word(pkt.val_out_tys.start_usize() + k).ok_or(FlowErr.MalformedPacket)!,
-                )!;
-        }
-        var st_out =
-            Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(pkt.state_out.len_usize())!;
-        for k in 0usize..pkt.state_out.len_usize() {
-            st_out.try_push(graph.packet_state_out(pkt, k).ok_or(FlowErr.InvalidStateChain)!)!;
-        }
-        var aux = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.aux.len_usize())!;
-        for k in 0usize..pkt.aux.len_usize() {
-            aux.try_push(graph.packet_aux(pkt, k).ok_or(FlowErr.MalformedPacket)!)!;
-        }
-
-        let next_data =
-            try_encode_packet_raw_tys(
-                graph,
-                next_vin.as_slice(),
-                st_in.as_slice(),
-                out_tys.as_slice(),
-                st_out.as_slice(),
-                aux.as_slice(),
-            )!;
-        var next_hot = hot;
-        next_hot.data = next_data;
-        graph.try_update_hot_row(nid, next_hot)!;
+        if not inputs.is_empty() { graph.try_replace_packet_inputs(id, inputs.as_slice())!; }
     }
 
+    var outputs = Vec<u32, .A = A, .allocator = alloc>.new();
     for r in 0usize..graph.region_count() {
         let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
-        let rrow? = graph.region_row(rid) else { continue; }
-        continue while rrow.results.len_usize() == 0usize;
-
-        var changed = false;
-        var next_res = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rrow.results.len_usize())!;
-        for k in 0usize..rrow.results.len_usize() {
-            let rw = graph.extra_word(rrow.results.start_usize() + k).ok_or(FlowErr.MalformedPacket)!;
-            if FlowValId.new(rw) is fv? do {
-                let mapped = lookup_remap(remaps, fv);
-                if mapped.raw_u32() != fv.raw_u32() {
-                    changed = true;
-                }
-                next_res.try_push(mapped.raw_u32())!;
-            } else {
-                next_res.try_push(rw)!;
+        let row? = graph.region_row(rid) else { continue; }
+        let res = row.results;
+        outputs.clear();
+        for k in 0usize..res.len_usize() {
+            let raw = graph.extra_word(res.start_usize() + k).ok_or(FlowErr.MalformedPacket)!;
+            var mapped = raw;
+            if FlowValId.new(raw) is old? do {
+                let val = try_substitute(graph, rules, heads.as_slice(), rid, old)!;
+                mapped = val.raw_u32();
             }
+            if outputs.is_empty() {
+                continue while mapped == raw;
+                for m in 0usize..k { outputs.try_push(graph.extra_word(res.start_usize() + m).unwrap())!; }
+            }
+            if mapped != raw { hits += 1u32; }
+            outputs.try_push(mapped)!;
         }
-        continue while not changed;
-
-        let res_slice = graph.try_push_extra_words(next_res.as_slice())!;
-        var next_rrow = rrow;
-        next_rrow.results = res_slice;
-        graph.try_update_region_row(rid, next_rrow)!;
+        if not outputs.is_empty() {
+            -- Resolving a fact may have prepended a constant to this region.
+            var updated = graph.region_row(rid).unwrap();
+            updated.results = graph.try_push_extra_words(outputs.as_slice())!;
+            graph.try_update_region_row(rid, updated)!;
+        }
     }
+    hits
+}
+
+fn try_apply_val_remaps_global(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, remaps: Slice<ValRemapPair>,
+) -> ![AllocErr, FlowErr] void
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    var rules = Vec<UseRule, .A = A, .allocator = alloc>.try_with_capacity(remaps.len())!;
+    for i in 0usize..remaps.len() {
+        let p = remaps[i].*;
+        rules.try_push(UseRule {
+            source: p.old_val, scope: null, target: .existing { val: p.new_val }, link: 0u32,
+        })!;
+    }
+    let _ = try_rewrite_uses(graph, rules.ref)!;
 }
 
 fn try_apply_val_remap_in_region_subtree(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    root_sub_rid: FlowRegionId,
-    old_v: FlowValId,
-    new_v: FlowValId,
+    root: FlowRegionId, old_v: FlowValId, new_v: FlowValId,
 ) -> ![AllocErr, FlowErr] u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where A: Type, requires A :- Allocator, quote alloc: lift *A
 {
-    let n_regs = graph.region_count();
-    var in_sub = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_regs)!;
-    for r in 0usize..n_regs {
-        var cur: ?FlowRegionId = FlowRegionId.from_index(r);
-        var hops: usize = 0usize;
-        var inside = false;
-        while cur is cr? do {
-            if cr.raw_u32() == root_sub_rid.raw_u32() {
-                inside = true;
-                break;
-            }
-            hops += 1usize;
-            break while hops > n_regs;
-            cur = if graph.region_row(cr) is crow? do { crow.parent } else { null }
-        }
-        in_sub.try_push(inside)!;
-    }
-
-    let pair = [ValRemapPair { old_val: old_v, new_val: new_v }];
-    var hits: u32 = 0u32;
-
-    for i in 0usize..graph.node_count() {
-        let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
-        let hot? = graph.hot_row(nid) else { continue; }
-        continue while hot.flags.is_dead
-            or not hot.flags.is_packet
-            or hot.op.code() == FlowOpKind.region_out.code();
-        continue while hot.region.index() >= in_sub.len() or not in_sub[hot.region.index()].*;
-        let pkt? = graph.decode_packet(nid) else { continue; }
-        continue while pkt.val_in.len_usize() == 0usize;
-
-        var changed = false;
-        var next_vin =
-            Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_in.len_usize())!;
-        for k in 0usize..pkt.val_in.len_usize() {
-            let fv = graph.packet_val_in(pkt, k).ok_or(FlowErr.MalformedPacket)!;
-            let mapped = lookup_remap(pair.as_slice(), fv);
-            if mapped.raw_u32() != fv.raw_u32() {
-                changed = true;
-                hits += 1u32;
-            }
-            next_vin.try_push(mapped)!;
-        }
-        continue while not changed;
-
-        var st_in =
-            Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(pkt.state_in.len_usize())!;
-        for k in 0usize..pkt.state_in.len_usize() {
-            st_in.try_push(graph.packet_state_in(pkt, k).ok_or(FlowErr.InvalidStateChain)!)!;
-        }
-        var out_tys = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_out_tys.len_usize())!;
-        for k in 0usize..pkt.val_out_tys.len_usize() {
-            out_tys
-                .try_push(
-                    graph.extra_word(pkt.val_out_tys.start_usize() + k).ok_or(FlowErr.MalformedPacket)!,
-                )!;
-        }
-        var st_out =
-            Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(pkt.state_out.len_usize())!;
-        for k in 0usize..pkt.state_out.len_usize() {
-            st_out.try_push(graph.packet_state_out(pkt, k).ok_or(FlowErr.InvalidStateChain)!)!;
-        }
-        var aux = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.aux.len_usize())!;
-        for k in 0usize..pkt.aux.len_usize() {
-            aux.try_push(graph.packet_aux(pkt, k).ok_or(FlowErr.MalformedPacket)!)!;
-        }
-
-        let next_data =
-            try_encode_packet_raw_tys(
-                graph,
-                next_vin.as_slice(),
-                st_in.as_slice(),
-                out_tys.as_slice(),
-                st_out.as_slice(),
-                aux.as_slice(),
-            )!;
-        var next_hot = hot;
-        next_hot.data = next_data;
-        graph.try_update_hot_row(nid, next_hot)!;
-    }
-
-    for r in 0usize..n_regs {
-        continue while not in_sub[r].*;
-        let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
-        let rrow? = graph.region_row(rid) else { continue; }
-        continue while rrow.results.len_usize() == 0usize;
-
-        var changed = false;
-        var next_res = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rrow.results.len_usize())!;
-        for k in 0usize..rrow.results.len_usize() {
-            let rw = graph.extra_word(rrow.results.start_usize() + k).ok_or(FlowErr.MalformedPacket)!;
-            if FlowValId.new(rw) is fv? do {
-                let mapped = lookup_remap(pair.as_slice(), fv);
-                if mapped.raw_u32() != fv.raw_u32() {
-                    changed = true;
-                    hits += 1u32;
-                }
-                next_res.try_push(mapped.raw_u32())!;
-            } else {
-                next_res.try_push(rw)!;
-            }
-        }
-        continue while not changed;
-
-        let res_slice = graph.try_push_extra_words(next_res.as_slice())!;
-        var next_rrow = rrow;
-        next_rrow.results = res_slice;
-        graph.try_update_region_row(rid, next_rrow)!;
-    }
-
-    hits
+    var rules = Vec<UseRule, .A = A, .allocator = alloc>.new();
+    rules.try_push(UseRule {
+        source: old_v, scope: root, target: .existing { val: new_v }, link: 0u32,
+    })!;
+    try_rewrite_uses(graph, rules.ref)
 }
 
 fn try_mark_node_dead(
@@ -2446,7 +2395,7 @@ where
 
     -- 3. 路径敏感条件细化落盘：对未折叠 `gamma_branch` 在对应臂内用本地常量替换 `x`
     if cfg.enable_path_refinement {
-        var arm_refines = Vec<ScopedArmRefine, .A = A, .allocator = alloc>.new();
+        var arm_refines = Vec<UseRule, .A = A, .allocator = alloc>.new();
         for i in 0usize..n_nodes {
             let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
             let hot? = graph.hot_row(nid) else { continue; }
@@ -2459,6 +2408,21 @@ where
             let empty_ref = Slice<PathRefine>.empty();
             let cl = resolve_val_lat(node_lat.as_slice(), arg_lat.as_slice(), empty_ref, cond_v);
             continue while cl matches .const_int { value: _, ty: _ };
+            -- Only a typed Boolean is known to be exactly one on the
+            -- true edge. A nonzero integer can have any bit pattern.
+            if val_type_of(graph, cond_v) is ty? do {
+                if ty.term() == TermId.ty_bool {
+                    for side in 0usize..2usize {
+                        let arm? = graph.packet_aux(pkt, side).and_then(|w: u32| FlowRegionId.new(w)) else {
+                            continue;
+                        }
+                        let bits = if side == 0usize { 1u64 } else { 0u64 }
+                        arm_refines.try_push(UseRule {
+                            source: cond_v, scope: arm, target: .literal { bits: bits, ty: ty }, link: 0u32,
+                        })!;
+                    }
+                }
+            }
             if
                 detect_branch_eq_refinement(
                     graph,
@@ -2470,37 +2434,20 @@ where
             {
                 let arm_idx = if is_then { 0usize } else { 1usize }
                 if graph.packet_aux(pkt, arm_idx).and_then(|w: u32| FlowRegionId.new(w)) is arm_rid? do {
-                    arm_refines
-                        .try_push(
-                            ScopedArmRefine { arm_rid: arm_rid, var_val: var_v, const_val: cval, ty: cty },
-                        )!;
+                    arm_refines.try_push(UseRule {
+                        source: var_v, scope: arm_rid, target: .literal { bits: cval, ty: cty }, link: 0u32,
+                    })!;
                 }
             }
         }
-        for ri in 0usize..arm_refines.len() {
-            let ar = arm_refines[ri].*;
-            let c_nid =
-                graph
-                    .try_append_node(
-                        FlowNodeHotRow {
-                            op: .const_int,
-                            flags: FlowNodeFlags.PURE_INLINE,
-                            region: ar.arm_rid,
-                            result_ty: ar.ty,
-                            data: ar.const_val,
-                        },
-                        SYNTHETIC_COLD,
-                        RuntimeEnvId.empty,
-                    )!;
-            let c_val = FlowValId.out_at(c_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
-            let hits = try_apply_val_remap_in_region_subtree(graph, ar.arm_rid, ar.var_val, c_val)!;
-            if hits > 0u32 {
-                try_insert_node_before(graph, ar.arm_rid, c_nid, null)!;
-                report.path_refinements_applied.* += 1u32;
-                any_rewrote = true;
-            } else {
-                let _ = try_mark_node_dead(graph, c_nid)!;
+        let hits = try_rewrite_uses(graph, arm_refines.ref)!;
+        if hits != 0u32 {
+            for i in 0usize..arm_refines.len() {
+                if arm_refines.get(i).unwrap().target is .existing { val: _ } do {
+                    report.path_refinements_applied.* += 1u32;
+                }
             }
+            any_rewrote = true;
         }
     }
 

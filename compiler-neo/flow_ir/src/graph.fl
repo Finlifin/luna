@@ -460,6 +460,40 @@ where
         }
     }
 
+    -- Replace the value operands of an existing packet without decoding
+    -- its state, result type or auxiliary words into temporary columns.
+    -- Appending a fresh packet keeps shared extra slices and undo entries
+    -- valid even if the current transaction is rolled back.
+    fn try_replace_packet_inputs(
+        *self, id: FlowNodeId, inputs: Slice<FlowValId>,
+    ) -> ![AllocErr, FlowErr] void {
+        let pkt = self.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+        return error FlowErr.MalformedPacket while inputs.len() != pkt.val_in.len_usize();
+        for i in 0usize..pkt.state_in.len_usize() {
+            let _ = self.packet_state_in(pkt, i).ok_or(FlowErr.InvalidStateChain)!;
+        }
+        for i in 0usize..pkt.state_out.len_usize() {
+            let _ = self.packet_state_out(pkt, i).ok_or(FlowErr.InvalidStateChain)!;
+        }
+        var row = self.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
+        let start = self.extra.len();
+        let base = pkt.val_in.start_usize() - 4usize;
+        let count = pkt.aux.end_usize() - base;
+        return error AllocErr.InvalidLayout while start + count > u32.MAX.as(usize);
+        self.extra.try_reserve(count)!;
+        for i in base..pkt.val_in.start_usize() {
+            let word = self.extra.get(i).unwrap();
+            self.extra.try_push(word)!;
+        }
+        for i in 0usize..inputs.len() { self.extra.try_push(inputs[i].*.raw_u32())!; }
+        for i in pkt.val_in.end_usize()..pkt.aux.end_usize() {
+            let word = self.extra.get(i).unwrap();
+            self.extra.try_push(word)!;
+        }
+        row.data = pack2(start.as(u32), count.as(u32));
+        self.try_update_hot_row(id, row)!;
+    }
+
     pub fn packet_val_in(*self, pkt: FlowPacket, i: usize) -> ?FlowValId {
         return null while i >= pkt.val_in.len_usize();
         FlowValId.new(self.extra.get(pkt.val_in.start_usize() + i)?)
