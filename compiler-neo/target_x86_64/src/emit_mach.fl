@@ -802,6 +802,25 @@ where
     BranchPlan.hoist { pos: hoist_pos, target: taken_bb }
 }
 
+struct SharedEpilogue {
+    anchor: usize,
+    label: LabelId,
+}
+
+derive Clone, Copy for SharedEpilogue;
+
+fn ends_in_return(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    id: MachBlockId,
+) -> bool
+where FA :- Allocator, quote fa: lift *FA
+{
+    let insts = func.block_inst_slice(id);
+    return false while insts.is_empty();
+    let row? = func.inst_row(insts[insts.len() - 1usize].*) else { return false; }
+    row.flags.is_terminator and row.opcode == X86MachOp.ret.code()
+}
+
 fn try_handle_term_edge_split(
     func: *MachFunc<.A = FA, .allocator = fa>,
     index: Slice<usize>,
@@ -812,6 +831,7 @@ fn try_handle_term_edge_split(
     inst_len: usize,
     inst_id: MachInstId,
     bb_labels: Slice<LabelId>,
+    epilogue: ?SharedEpilogue,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
@@ -825,6 +845,20 @@ where
     let row? = func.inst_row(inst_id) else { return false; }
     return false while not row.flags.is_terminator;
     let term_op? = X86MachOp.from_code(row.opcode) else { return false; }
+    if term_op == .ret and pos + 1usize == inst_len {
+        let shared? = epilogue else { return false; }
+        -- All result moves, including edits immediately before RET,
+        -- belong to the original block. Only the function-wide frame
+        -- teardown and the final return are shared.
+        if bi == shared.anchor {
+            code.bind_label(shared.label)! {
+                e => return error X86CodegenErr.EncodeFailure(e),
+            }
+            return false;
+        }
+        map_enc(code.try_jmp_label(shared.label))!;
+        return true;
+    }
     let ops = func.inst_operands(inst_id);
     return false while ops.is_empty();
 
@@ -972,6 +1006,7 @@ fn try_emit_block_body(
     has_frame: bool,
     emit_vzeroupper: bool,
     use_vex: bool,
+    epilogue: ?SharedEpilogue,
     pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
@@ -1042,7 +1077,9 @@ where
         let handled = if skip_split_for_hoisted_jcc {
             false
         } else {
-            try_handle_term_edge_split(func, index, placement, b_id, bi, pos, n_inst, inst_id, bb_labels, code)!
+            try_handle_term_edge_split(
+                func, index, placement, b_id, bi, pos, n_inst, inst_id, bb_labels, epilogue, code,
+            )!
         }
         if not handled {
             let preserve_flags = flags_live_after.get(pos).unwrap_or(false);
@@ -1438,9 +1475,24 @@ where
     var sec_align_log2: u8 = 4u8;
     var sec_align_bytes: u32 = 16u32;
 
+    -- A frame with saved registers or VZEROUPPER has a teardown longer
+    -- than even a near JMP. Keep the hottest return on the direct path.
+    let share_returns = has_frame and (not saved_regs.is_empty() or emit_vzeroupper);
+    var exits = 0usize;
+    var anchor = 0usize;
+    var best_weight = 0u64;
     for bi in 0usize..n_blocks {
         let b_id = MachBlockId.from_index(bi).unwrap();
         let b_meta = func.blocks.get(bi).unwrap();
+        let entry = placement.get(bi).unwrap();
+        if share_returns and entry.destination == bi and ends_in_return(func, b_id) {
+            let weight = if entry.detached or b_meta.is_cold { 0u64 } else { b_meta.exec_weight.as(u64) + 1u64 }
+            if exits == 0usize or weight > best_weight {
+                best_weight = weight;
+                anchor = bi;
+            }
+            exits += 1usize;
+        }
         let succs = func.block_succ_slice(b_id);
         for si in 0usize..succs.len() {
             let target_h = DiskHandle.local_at(succs[si].*.raw_u32()).unwrap();
@@ -1464,6 +1516,9 @@ where
         })!;
     }
 
+    let epilogue: ?SharedEpilogue = if exits > 1usize {
+        SharedEpilogue { anchor: anchor, label: map_enc(code.try_alloc_label())! }
+    } else { null }
     -- Layout rows remain keyed by block ID. The late blocks run through
     -- the same encoder as hot blocks so calls and fixups keep their offsets.
     var cursor = following;
@@ -1508,6 +1563,7 @@ where
             has_frame,
             emit_vzeroupper,
             config.features.avx2,
+            epilogue,
             pending_tables.ref,
             code.ref,
         )!;

@@ -160,3 +160,69 @@ test branch_layout_preserves_existing_edges_and_relaxes_the_new_order {
         }
     }
 }
+
+test shared_frame_teardown_follows_each_return_value_move {
+    -- Both branches establish RAX with a different allocator edit at
+    -- their return. Vary the hot exit to cover jumps in both directions.
+    for first_hot in [true, false] {
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let left = f.add_block(.exec_weight = if first_hot { 9u32 } else { 1u32 }).unwrap();
+        let right = f.add_block(.exec_weight = if first_hot { 1u32 } else { 9u32 }).unwrap();
+        let x = f.new_vreg(.gpr64).unwrap();
+        let rbx = PhysLoc.from_reg(PReg.gp(3u8).unwrap());
+        let rcx = PhysLoc.from_reg(PReg.gp(1u8).unwrap());
+        f.assign_vreg(x, rbx).unwrap();
+        var cmp = MachInstFlags.empty();
+        cmp.defs_flags = true;
+        let check = f.push_inst(X86MachOp.test_rr64.code(), [
+            MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64),
+        ].as_slice(), .flags = cmp).unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        var cond = term;
+        cond.uses_flags = true;
+        let branch = f.push_inst(X86MachOp.jcc_z.code(),
+            [MachOperand.branch_target(right)].as_slice(), .flags = cond).unwrap();
+        let jump = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(left)].as_slice(), .flags = term).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(entry, [check, branch, jump].as_slice(), regs,
+            [left, right].as_slice(), blocks, regs).unwrap();
+        for block in [left, right] {
+            let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+            f.set_block_contents(block, [ret].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+            f.try_record_edit(EditMove {
+                block: block, pos_in_block: 0u32, before_inst: true,
+                src: if block == left { rbx } else { rcx },
+                dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()), reg_class: .gpr64,
+            }).unwrap();
+        }
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary,
+        }).unwrap();
+        let a = out.product.header.bb_layout.get(left.index()).unwrap();
+        let b = out.product.header.bb_layout.get(right.index()).unwrap();
+        let hot = if first_hot { a } else { b }
+        let other = if first_hot { b } else { a }
+        let .native_sections { sections, ... } = out.product.payload.ref else {
+            std.panic.panic("expected native code");
+        }
+        let bytes = sections[0usize].bytes.as_slice();
+        std.panic.assert_eq(out.patch_point_count, 1usize);
+        std.panic.assert_eq(bytes[a.rel_offset.as(usize) + 2usize].*, 0xD8u8);
+        std.panic.assert_eq(bytes[b.rel_offset.as(usize) + 2usize].*, 0xC8u8);
+        let end = (hot.rel_offset + hot.byte_len).as(usize);
+        std.panic.assert_eq(bytes[end - 3usize].*, 0x5Bu8);
+        std.panic.assert_eq(bytes[end - 2usize].*, 0x5Du8);
+        std.panic.assert_eq(bytes[end - 1usize].*, 0xC3u8);
+        let dest = hot.rel_offset.as(i32) + 3i32;
+        let at = other.rel_offset.as(usize) + 3usize;
+        std.panic.assert_eq(other.byte_len, 5u32);
+        std.panic.assert_eq(bytes[at].*, 0xEBu8);
+        let raw = bytes[at + 1usize].*.as(i32);
+        let delta = if raw >= 128i32 { raw - 256i32 } else { raw }
+        std.panic.assert_eq(at.as(i32) + 2i32 + delta, dest);
+    }
+}
