@@ -1,7 +1,8 @@
 {-
     After frame-base folding, aggregate copies expose individual scalar
     lanes. Forward a lane while its defining SSA value is still known.
-    Only private locals whose complete use set is understood participate.
+    Only private locals whose complete use set is understood participate
+    in memory forwarding. Register extensions use independent SSA facts.
 -}
 use isel.X86MachOp;
 use luna_base.ExtraSlice;
@@ -122,6 +123,42 @@ where A :- Allocator, quote alloc: lift *A
     false
 }
 
+pure fn extension_bytes(op: X86MachOp) -> u32 {
+    op match {
+        .movzx_r64_r8 => 1u32,
+        .movzx_r64_r16 => 2u32,
+        .mov_rr32 => 4u32,
+        _ => 0u32,
+    }
+}
+
+-- Only the low bits of the data operand reach a narrow store or
+-- comparison. Redirect that use, leaving the definition intact for
+-- address operands, edge arguments and full-width consumers. Keep
+-- the producer nearby to limit changes to register pressure.
+fn bypass_low_use(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    current: usize, operand: usize, bytes: u32,
+)
+where A :- Allocator, quote alloc: lift *A
+{
+    let arg = func.operands[operand].*;
+    return while arg.role != .use_vreg or arg.reg_class != .gpr64 or arg.flags != 0u8;
+    let value? = arg.as_vreg() else { return; }
+    let id? = func.vreg_def_inst.get(value.index()).unwrap() else { return; }
+    return while id.index() >= current or current - id.index() > 8usize;
+    let row = func.inst_row(id).unwrap();
+    return while row.mem_chain != 0u16 or row.operands.len_usize() != 2usize
+        or row.flags != MachInstFlags.empty();
+    let code? = X86MachOp.from_code(row.opcode) else { return; }
+    return while extension_bytes(code) < bytes;
+    let start = row.operands.start_usize();
+    return while func.operands[start].* != MachOperand.def_reg(value, .gpr64);
+    let src = func.operands[start + 1usize].*;
+    return while src.role != .use_vreg or src.reg_class != .gpr64 or src.flags != 0u8;
+    func.operands.set(operand, src);
+}
+
 -- Run after frame forwarding so packing fields and narrowing reloads
 -- have the same opportunities. Preserve the SSA copy for coalescing.
 fn fold_redundant_extensions(func: *MachFunc<.A = A, .allocator = alloc>)
@@ -129,11 +166,28 @@ where A :- Allocator, quote alloc: lift *A
 {
     for i in 0usize..func.inst_count() {
         var row = func.hot.get(i).unwrap();
-        let width = when {
-            row.opcode == X86MachOp.movzx_r64_r8.code() => 1u32,
-            row.opcode == X86MachOp.movzx_r64_r16.code() => 2u32,
-            row.opcode == X86MachOp.mov_rr32.code() => 4u32,
-            else => continue,
+        let op? = X86MachOp.from_code(row.opcode) else { continue; }
+        let width = extension_bytes(op);
+        if width == 0u32 {
+            let bytes = op match {
+                .mov_mr8 or .mov_mr8_sib or .cmp_rr8 or .cmp_ri8 => 1u32,
+                .mov_mr16 or .mov_mr16_sib or .cmp_rr16 or .cmp_ri16 => 2u32,
+                .mov_mr32 or .mov_mr32_sib or .cmp_rr32 or .cmp_ri32_w32 or .test_rr32 => 4u32,
+                _ => continue,
+            }
+            let base = row.operands.start_usize();
+            let count = row.operands.len_usize();
+            if op.is_integer_cmp() or op == .test_rr32 {
+                continue while count != 2usize;
+                bypass_low_use(func, i, base, bytes);
+                bypass_low_use(func, i, base + 1usize, bytes);
+            } else {
+                let indexed = op matches .mov_mr8_sib or .mov_mr16_sib or .mov_mr32_sib;
+                let data = indexed.select(2usize, 1usize);
+                continue while count <= data;
+                bypass_low_use(func, i, base + data, bytes);
+            }
+            continue;
         }
         continue while row.operands.len_usize() != 2usize or row.mem_chain != 0u16
             or row.flags != MachInstFlags.empty();

@@ -5,7 +5,7 @@ use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC, FlowGraph, FlowNodeColdRow, FlowNodeFlags, FlowNodeHotRow,
     FlowRegionRow, FlowValId, StateChainId, pack_agg_field_desc,
 }
-use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachOperand, RegTargetConfig, allocate_chordal, verify_allocation}
+use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachOperand, RegTargetConfig, VReg, allocate_chordal, verify_allocation}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use std.prelude.*;
 use tests.make_test_cgu_key;
@@ -93,5 +93,63 @@ test zero_extension_proofs_respect_mask_sign_shift_counts_and_register_constrain
         let proved = i == 0usize or i == 4usize or i == 8usize or i == 9usize;
         std.panic.assert_eq(row.flags.is_copy, proved);
         std.panic.assert_eq(row.opcode, if proved { X86MachOp.mov_rr64.code() } else { zx.code() });
+    }
+}
+
+test narrow_operands_bypass_extensions_without_changing_addresses_or_wide_uses {
+    let byte = X86MachOp.movzx_r64_r8;
+    let word = X86MachOp.movzx_r64_r16;
+    let dword = X86MachOp.mov_rr32;
+    let cases = [
+        (byte, X86MachOp.mov_mr8, X86MachOp.cmp_rr8, true),
+        (byte, X86MachOp.mov_mr16, X86MachOp.cmp_rr16, false),
+        (word, X86MachOp.mov_mr8, X86MachOp.cmp_rr8, true),
+        (word, X86MachOp.mov_mr16, X86MachOp.cmp_rr16, true),
+        (word, X86MachOp.mov_mr32, X86MachOp.cmp_rr32, false),
+        (dword, X86MachOp.mov_mr32, X86MachOp.cmp_rr32, true),
+        (dword, X86MachOp.mov_mr64, X86MachOp.cmp_rr64, false),
+    ];
+    for i in 0usize..cases.len() {
+        let (op, store, compare, fits) = cases[i].*;
+        var f = MachFunc.new(SymId.empty);
+        let base = f.add_block().unwrap();
+        let raw = f.new_vreg(.gpr64).unwrap();
+        let value = f.new_vreg(.gpr64).unwrap();
+        let before = MachOperand.use_reg(raw, .gpr64);
+        let after = MachOperand.use_reg(value, .gpr64);
+        let imm = MachOperand.imm_i32(8i32);
+        let ext = f.push_inst(op.code(),
+            [MachOperand.def_reg(value, .gpr64), before].as_slice()).unwrap();
+        var mem = MachInstFlags.empty();
+        mem.has_mem_write = true;
+        let simple = f.push_inst(store.code(), [after, after, imm].as_slice(), .flags = mem).unwrap();
+        let indexed = f.push_inst(X86MachOp.mov_mr8_sib.code(), [
+            after, after, after, MachOperand.imm_i32(2i32), imm,
+        ].as_slice(), .flags = mem).unwrap();
+        var flags = MachInstFlags.empty();
+        flags.defs_flags = true;
+        let cmp = f.push_inst(compare.code(), [after, after].as_slice(), .flags = flags).unwrap();
+        let wide = f.push_inst(X86MachOp.cmp_ri32.code(), [after, imm].as_slice(), .flags = flags).unwrap();
+        let narrow = f.push_inst(X86MachOp.cmp_ri8.code(), [after, imm].as_slice(), .flags = flags).unwrap();
+        let killed = MachOperand.use_reg(value, .gpr64, .kill = true);
+        let last = f.push_inst(X86MachOp.cmp_ri8.code(), [killed, imm].as_slice(), .flags = flags).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(base, [ext, simple, indexed, cmp, wide, narrow, last].as_slice(),
+            [raw].as_slice(), blocks, blocks, regs).unwrap();
+        fold_redundant_extensions(f.ref);
+        let want = if fits { before } else { after }
+        std.panic.assert(f.inst_operands(simple)[0usize].* == after and f.inst_operands(simple)[1usize].* == want);
+        std.panic.assert(f.inst_operands(indexed)[0usize].* == after and f.inst_operands(indexed)[1usize].* == after);
+        std.panic.assert(f.inst_operands(indexed)[2usize].* == before);
+        std.panic.assert(f.inst_operands(cmp)[0usize].* == want and f.inst_operands(cmp)[1usize].* == want);
+        std.panic.assert(f.inst_operands(wide)[0usize].* == after);
+        std.panic.assert(f.inst_operands(narrow)[0usize].* == before and f.inst_operands(narrow)[1usize].* == imm);
+        std.panic.assert(f.inst_operands(last)[0usize].* == killed);
+        std.panic.assert_eq(f.inst_row(ext).unwrap().opcode, op.code());
+        std.panic.assert(f.inst_row(cmp).unwrap().flags.defs_flags);
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(f.ref, target).unwrap();
+        verify_allocation(f.ref, target).unwrap();
     }
 }
