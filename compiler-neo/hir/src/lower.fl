@@ -55,6 +55,19 @@ where
     hir
 }
 
+fn reserve_links(hir: *FileHir<.A = A, .allocator = allocator>, count: usize) -> !AllocErr void
+where A: Type, requires A :- Allocator, quote allocator: lift *A,
+{
+    inline if std.mem.is_default_allocator(allocator) {
+        -- A materialized link usually corresponds to one syntax node.
+        -- Fused nodes need fewer slots and synthetic nodes can grow normally.
+        if count >= 32usize {
+            hir.nodes.try_reserve(count)!;
+            hir.extra.try_reserve(count)!;
+        }
+    }
+}
+
 fn lower_into(
     hir: *FileHir<.A = A, .allocator = allocator>,
     ast: *AstTree<map, file, .A = AA, .allocator = aalloc>,
@@ -77,14 +90,7 @@ where
     requires SA :- Allocator,
     quote salloc: lift *SA,
 {
-    inline if std.mem.is_default_allocator(allocator) {
-        -- A materialized link usually corresponds to one syntax node.
-        -- Fused nodes need fewer slots and synthetic nodes can grow normally.
-        if ast.len() >= 32usize {
-            hir.nodes.try_reserve(ast.len())!;
-            hir.extra.try_reserve(ast.len())!;
-        }
-    }
+    reserve_links(hir, ast.len())!;
     let issues = do {
         var builder = Builder<A, allocator, map, file, AA, aalloc, RA, ralloc, SA, salloc> {
             ast: ast,
