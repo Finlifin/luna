@@ -559,12 +559,17 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         if tag == .cast_expr {
             let value = self.check_place(a)!;
-            let t = self.type_at(self.child(n, 1usize)!)!;
-            let src = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!.core;
+            -- A cast targets the caller's type expression, including its
+            -- runtime origins. A shared core does not make two pointer
+            -- types interchangeable across quote identities.
+            let target = self.local_type(self.child(n, 1usize)!)!;
+            let t = target.core;
+            let operand = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
+            let src = operand.core;
 
             if self.kind(a) == .deref and self.needs_move(self.value_type(value)) {
                 let representation = self.representation(self.value_type(value))!;
-                if representation != ty(t) or self.needs_move(ty(t)) {
+                if representation != target or self.needs_move(target) {
                     return error self
                         .reject(
                             .InvalidExpression,
@@ -579,9 +584,9 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return self.convert_bits(n, value, t);
             }
 
-            return value while src == t;
+            return value while operand == target;
             if self.full_encoding(t, src) {
-                return self.emit(n, RawOp.unary_conv, luna_body_ir.pack_sub(0u8, value.raw_u32()), ty(t));
+                return self.emit(n, RawOp.unary_conv, luna_body_ir.pack_sub(0u8, value.raw_u32()), target);
             }
 
             let src_ptr = fc.pool.tag_of(src) == RawTermTag.pointer;
@@ -599,29 +604,28 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     (src_ptr and (dst_ptr or int_info(fc, t).is_some()))
                         or (int_info(fc, src).is_some() and dst_ptr)
                 {
-                    return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), ty(t));
+                    return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), target);
                 }
             }
 
             if self.encoded_base(src) is base? do {
                 if t == base {
-                    return self.emit(n, RawOp.unary_conv, pack_sub(0u8, value.raw_u32()), ty(t));
+                    return self.emit(n, RawOp.unary_conv, pack_sub(0u8, value.raw_u32()), target);
                 }
                 if (self.allows_scalar_cast(base, true)!) and (self.allows_scalar_cast(t, false)!) {
                     let raw = self.emit(n, RawOp.unary_conv, pack_sub(0u8, value.raw_u32()), ty(base));
-                    return self.emit(n, RawOp.unary_conv, pack_sub(6u8, raw.raw_u32()), ty(t));
+                    return self.emit(n, RawOp.unary_conv, pack_sub(6u8, raw.raw_u32()), target);
                 }
             }
 
             if not self.allows_scalar_cast(src, true)! or not (self.allows_scalar_cast(t, false)!) {
                 let source = self.value_type(value);
-                let dest = TypeRef.with_env(t, source.env);
-                return error ElabErr.TypeMismatch while self.representation(source)! != dest
-                    and self.representation(dest)! != source;
-                return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), dest);
+                return error ElabErr.TypeMismatch while self.representation(source)! != target
+                    and self.representation(target)! != source;
+                return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), target);
             }
 
-            return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), ty(t));
+            return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), target);
         }
         if tag == .refer or tag == .deref {
             return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
@@ -1668,4 +1672,41 @@ test unsafe_pointer_casts_between_pointers_and_integers {
             expr_tests.program("unsafe fn bad(p: *u64) -> f64 { p.as(f64) }", code.ref)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test pointer_casts_distinguish_the_target_runtime_origin {
+    let defs =
+        "struct Bag where quote q:lift *u32 { value:u32, } "
+        "fn use_bag(p:*Bag<q>) -> u32 where quote q:lift *u32 { p.value.* } ";
+    var code = 0u16;
+    let same = std.fmt.format(
+        "{}fn read(p:*Bag<r>) -> u32 where quote q:lift *u32, quote r:lift *u32 {{ "
+        "use_bag<r>(p.as(*Bag<r>)) }}",
+        defs,
+    );
+    let identity = expr_tests.program(same.as_str(), code.ref)! {
+        err => std.panic.panic("identity cast changed origin {} {}", code, err'tag_name),
+    }
+    std.panic.assert(not expr_tests.contains(identity.ref, RawOp.unary_conv));
+
+    let convert = std.fmt.format(
+        "{}unsafe fn read(p:*u8) -> u32 where quote q:lift *u32, quote r:lift *u32 {{ "
+        "const B = Bag<r>; use_bag<r>(p.as(*B)) }}",
+        defs,
+    );
+    let result = expr_tests.program(convert.as_str(), code.ref)! {
+        err => std.panic.panic("cast target lost origin {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(result.ref, RawOp.unary_conv));
+
+    -- The compacted source and target both have a single hole, but
+    -- resolving them against different quotes still requires a cast.
+    let wrong = std.fmt.format(
+        "{}fn read(p:*Bag<r>) where quote q:lift *u32, quote r:lift *u32 {{ "
+        "let bad = p.as(*Bag<q>); }}",
+        defs,
+    );
+    code = 0u16;
+    std.panic.assert(expr_tests.program(wrong.as_str(), code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2263.number);
 }
