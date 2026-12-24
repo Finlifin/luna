@@ -606,9 +606,11 @@ where
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         fv: FlowValId,
+        .scalar_xmm: bool = false,
     ) -> ![AllocErr, X86CodegenErr] VReg {
         let v = self.try_get_val_vreg(fv, RegClass.gpr64)!;
-        if self.func.vreg_class(v) == RegClass.gpr64 {
+        let cls = self.func.vreg_class(v);
+        if cls == RegClass.gpr64 or (scalar_xmm and cls == RegClass.vec128) {
             return v;
         }
         let slot_id = self
@@ -776,7 +778,7 @@ where
 
     -- Dominating SSA values can be read directly in nested regions. Count
     -- only operands that accept XMM. Region results, loop initializers,
-    -- calls and stores still count as uses but require the scalar ABI.
+    -- calls and pair returns still require the scalar ABI.
     fn scalar_xmm_only(*self, slot: usize) -> bool {
         let uses = self.node_use_count.get(slot).unwrap_or(0u32);
         uses != 0u32 and self.node_fp_use_count.get(slot) == uses

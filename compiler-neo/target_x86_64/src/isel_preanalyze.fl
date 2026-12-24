@@ -17,10 +17,31 @@
     5. `node_max_region_out[owner_slot]` so multi-output `gamma`/`theta` nodes emit
        exact `join_bb`/`exit_bb` block parameters for every `region_out` projection.
 -}
-use isel_state.{IselState, xmm_binary}
+use isel_state.{IselState, scalar_float_bit_width, xmm_binary}
 use luna_flow_ir.{FlowFloatUnOp, FlowScalarConvKind, FlowGraph, FlowIntBinOp, FlowNodeId, FlowOpKind, FlowPacket, FlowRegionId, FlowValId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
+
+-- Only the value operand of a width-matched scalar store accepts XMM.
+-- A private pair can disappear into two integer ABI registers during
+-- branch or return lowering. Keep its full-word inputs in that class.
+fn accepts_float_store(
+    graph: *FlowGraph<.A = FA, .allocator = fa>, packet: FlowPacket, value: FlowNodeId,
+) -> bool
+where FA: Type, requires FA :- Allocator, quote fa: lift *FA,
+{
+    let width? = graph.packet_aux(packet, 1usize) else { return false; }
+    let ty? = graph.result_ty_of(value) else { return false; }
+    return false while (width != 4u32 and width != 8u32)
+        or scalar_float_bit_width(ty) != width * 8u32;
+    let ptr? = graph.packet_val_in(packet, 0usize) else { return false; }
+    if width == 8u32 and ptr.is_node_out() {
+        let slot? = FlowNodeId.from_index(ptr.slot_index()) else { return false; }
+        let owner? = graph.hot_row(slot) else { return false; }
+        return false while owner.op == .stack_slot and owner.data == 16u64;
+    }
+    true
+}
 
 fn flow_const_u64(graph: *FlowGraph<.A = FA, .allocator = fa>, fv: FlowValId) -> ?u64
 where
@@ -614,7 +635,9 @@ where
                                 self.projection_links.set(ni, self.projection_links.get(s).unwrap());
                                 self.projection_links.set(s, nid.raw_u32());
                             }
-                            if scalar_fp and vi < 2usize {
+                            if (scalar_fp and vi < 2usize)
+                                or (vi == 1usize and hot.op == .mem_store and self.features.avx2.*
+                                    and accepts_float_store(graph, pkt, FlowNodeId.from_index(s).unwrap())) {
                                 self.node_fp_use_count.set(s, self.node_fp_use_count.get(s).unwrap() + 1u32);
                             }
                             if (is_gamma_br or is_cmov_sel) and vi == 0usize {

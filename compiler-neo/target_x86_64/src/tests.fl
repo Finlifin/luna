@@ -11389,6 +11389,22 @@ test wide_snapshot_defers_distinct_reads_only_in_a_read_only_prefix {
     }
 }
 
+test scalar_xmm_stores_encode_displacement_and_extended_index {
+    var code = CodeBuffer.new();
+    let x2 = XmmReg.from_u8(2u8).unwrap();
+    let x9 = XmmReg.from_u8(9u8).unwrap();
+    code.try_vmov_scalar_mx(MemAddr.disp(Gpr64.rbp, -4i32), x2, true)! {
+        _ => std.panic.panic("encode vmovss failed"),
+    }
+    code.try_vmov_scalar_mx(MemAddr.indexed(Gpr64.r8, Gpr64.r12, Scale.x8, 24i32), x9, false)! {
+        _ => std.panic.panic("encode vmovsd failed"),
+    }
+    assert_bytes_eq(code.as_bytes(), [
+        0xC5u8, 0xFAu8, 0x11u8, 0x55u8, 0xFCu8,
+        0xC4u8, 0x01u8, 0x7Bu8, 0x11u8, 0x4Cu8, 0xE0u8, 0x18u8,
+    ].as_slice());
+}
+
 test repeated_float_fields_share_only_compatible_snapshot_reads {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_f32).unwrap();
@@ -11398,8 +11414,8 @@ test repeated_float_fields_share_only_compatible_snapshot_reads {
         span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
     }
     -- Same floating field twice, an intervening write, volatile read
-    -- and a field that also escapes the floating-point chain.
-    for mode in 0usize..4usize {
+    -- and a field stored to memory with and without an ABI escape.
+    for mode in 0usize..5usize {
         var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
         let ptr = g.alloc_region_arg_val().unwrap();
         let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
@@ -11429,8 +11445,8 @@ test repeated_float_fields_share_only_compatible_snapshot_reads {
             }, cold, RuntimeEnvId.empty);
             nodes.push(field.raw_u32());
             values[k].* = FlowValId.out_at(field.raw_u32()).unwrap();
-            if (mode == 1usize and k == 0usize) or (mode == 3usize and k == 1usize) {
-                let value = if mode == 3usize { values[1usize].* } else { ptr }
+            if (mode == 1usize and k == 0usize) or (mode >= 3usize and k == 1usize) {
+                let value = if mode >= 3usize { values[1usize].* } else { ptr }
                 let write = g.append_node(FlowNodeHotRow {
                     op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: word,
                     data: g.encode_packet([ptr, value].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
@@ -11446,14 +11462,23 @@ test repeated_float_fields_share_only_compatible_snapshot_reads {
         }, cold, RuntimeEnvId.empty);
         nodes.push(sum.raw_u32());
         row.nodes = g.push_extra_words(nodes.as_slice());
-        row.results = g.push_extra_words([FlowValId.out_at(sum.raw_u32()).unwrap().raw_u32()].as_slice());
+        let result = FlowValId.out_at(sum.raw_u32()).unwrap();
+        -- A matching store alone now consumes an XMM register. Export
+        -- the second field as well to force a mixed register-class use.
+        row.results = if mode == 3usize {
+            g.push_extra_words([result.raw_u32(), values[1usize].*.raw_u32()].as_slice())
+        } else { g.push_extra_words([result.raw_u32()].as_slice()) }
         g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
         var mf = lower_flow_to_mach_x86(g.ref, IselConfig { certified_max_frame: 128u32 }).unwrap();
         var reads = 0usize;
         var xmm = 0usize;
+        var xmm_stores = 0usize;
         for i in 0usize..mf.inst_count() {
             let id = MachInstId.from_index(i).unwrap();
             let inst = mf.inst_row(id).unwrap();
+            if inst.flags.has_mem_write and mf.inst_operands(id)[1usize].*.reg_class == .vec128 {
+                xmm_stores += 1usize;
+            }
             continue while not inst.flags.has_mem_read;
             reads += 1usize;
             let cls = mf.inst_operands(id)[0usize].*.reg_class;
@@ -11461,10 +11486,11 @@ test repeated_float_fields_share_only_compatible_snapshot_reads {
             if cls == .vec128 { xmm += 1usize; }
         }
         std.panic.assert_eq(reads, when {
-            mode == 0usize => 1usize,
+            mode == 0usize or mode == 4usize => 1usize,
             mode == 3usize => 2usize,
             else => 4usize,
         });
+        std.panic.assert_eq(xmm_stores, (mode == 4usize).select(1usize, 0usize));
         std.panic.assert_eq(xmm, if mode == 1usize or mode == 2usize { 2usize } else { 1usize });
         let target = RegTargetConfig.x86_64_flurry_fast();
         let _ = allocate_chordal(mf.ref, target).unwrap();

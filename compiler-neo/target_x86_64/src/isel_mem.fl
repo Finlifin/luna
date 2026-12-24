@@ -1002,7 +1002,9 @@ where
                 }
             }
         }
-        let val_r = self.try_get_val_as_gpr64_or_vec_slot(insts, val_v)!;
+        let val_r = self.try_get_val_as_gpr64_or_vec_slot(
+            insts, val_v, .scalar_xmm = self.features.avx2.* and (width_hint == 4u32 or width_hint == 8u32),
+        )!;
 
         -- Narrow stores consume the low bits. A 64-bit store can only
         -- embed an immediate that round trips through sign extension.
@@ -1017,7 +1019,7 @@ where
         let source = if literal is imm? do {
             MachOperand.imm_i32(imm)
         } else {
-            MachOperand.use_reg(val_r, RegClass.gpr64)
+            MachOperand.use_reg(val_r, self.func.vreg_class(val_r).unwrap())
         }
 
         -- Fold `ptr_elem` / `int_add` SIB addressing `[base + idx*scale + disp]` directly into scalar store!

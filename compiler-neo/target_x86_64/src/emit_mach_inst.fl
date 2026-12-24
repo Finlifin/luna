@@ -417,9 +417,15 @@ where
             true
         },
         .mov_mr64 or .mov_mr32 or .mov_mr16 or .mov_mr8 => {
-            let src = resolve_operand_gpr(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
             let addr = resolve_disp_addr(func, ops[0usize].*, disp)!;
+            if ops[1usize].*.reg_class == RegClass.vec128 {
+                return error X86CodegenErr.InvalidMachOperand while op != .mov_mr32 and op != .mov_mr64;
+                let xmm = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
+                map_enc(code.try_vmov_scalar_mx(addr, xmm, op == .mov_mr32))!;
+                return true;
+            }
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
             op match {
                 .mov_mr64 => map_enc(code.try_mov_mr64(addr, src))!,
                 .mov_mr32 => map_enc(code.try_mov_mr32(addr, src))!,
@@ -431,13 +437,19 @@ where
         .mov_mr64_sib or .mov_mr32_sib or .mov_mr16_sib or .mov_mr8_sib => {
             let base = resolve_operand_gpr(func, ops[0usize].*)!;
             let index = resolve_operand_gpr(func, ops[1usize].*)!;
-            let src = resolve_operand_gpr(func, ops[2usize].*)!;
             let scale =
                 Scale
                     .from_factor(if ops.len() > 3usize { ops[3usize].*.payload.as(u8) } else { 1u8 })
                     .unwrap_or(Scale.x1);
             let disp = if ops.len() > 4usize { ops[4usize].*.payload'bitvec.as(i32) } else { 0i32 }
             let addr = MemAddr.indexed(base, index, scale, disp);
+            if ops[2usize].*.reg_class == RegClass.vec128 {
+                return error X86CodegenErr.InvalidMachOperand while op != .mov_mr32_sib and op != .mov_mr64_sib;
+                let xmm = resolve_operand_ymm(func, ops[2usize].*)!.as_xmm();
+                map_enc(code.try_vmov_scalar_mx(addr, xmm, op == .mov_mr32_sib))!;
+                return true;
+            }
+            let src = resolve_operand_gpr(func, ops[2usize].*)!;
             op match {
                 .mov_mr8_sib => map_enc(code.try_mov_mr8(addr, src))!,
                 .mov_mr16_sib => map_enc(code.try_mov_mr16(addr, src))!,
