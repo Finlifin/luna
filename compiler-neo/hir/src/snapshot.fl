@@ -1,0 +1,397 @@
+-- Portable words for a single lowered file. The enclosing resolution
+-- image seals the records and supplies the symbol and source mappings.
+-- No compiler pointers, allocator handles or enum padding are persisted.
+use graph.{HirClauseTag, HirElement, HirNodeId, HirTakeView, Link}
+use ir.{
+    FileHir, HirExprId, HirExprRow, HirExprTag, HirItemId, HirItemTag,
+    HirOwnerRecord, HirPatId, HirPatRow, HirPatTag, HirTakeViewKind,
+}
+use luna_base.{DeclId, Digest128, ExtraSlice, FnModifiers, ItemRelSpan, ModuleId, PackageId, SymId, Visibility}
+use source_map.FileId;
+use std.prelude.*;
+
+fn sym_word(id: ?SymId) -> u32 = if id is s? do { s.raw_u32() } else { u32.MAX }
+fn decl_word(id: ?DeclId) -> u32 = if id is d? do { d.raw_u32() } else { u32.MAX }
+fn node_word(id: ?HirNodeId) -> u32 = if id is n? do { n.raw_u32() } else { u32.MAX }
+fn put_range(out: *Vec<u32>, r: ExtraSlice) {
+    out.push(r.start);
+    out.push(r.len);
+}
+
+fn put_digest(out: *Vec<u32>, d: Digest128) {
+    let bytes = d.bytes;
+    for i in 0usize..4usize {
+        let k = i * 4usize;
+        out.push(u32.from_le_bytes([bytes[k].*, bytes[k + 1usize].*, bytes[k + 2usize].*, bytes[k + 3usize].*]));
+    }
+}
+
+fn put_spans(out: *Vec<u32>, spans: Slice<ItemRelSpan>) {
+    out.push(spans.len().as(u32));
+    for i in 0usize..spans.len() {
+        out.push(spans[i].rel_start.*);
+        out.push(spans[i].rel_len.*);
+    }
+}
+
+pub fn append_hir_words(f: *FileHir, out: *Vec<u32>)
+where
+    outcomes modify(f, out, .heap) and read(.heap) and write(.heap)
+        and kill(out.buffer(), .heap) and system(),
+{
+    out.push(node_word(f.root.*));
+    out.push(sym_word(f.source_name.*));
+    if f.generated_at.* is (name, line)? do {
+        out.push(name.raw_u32());
+        out.push(line);
+    } else { out.push(u32.MAX); }
+    if f.strategy_pkg.* is p? do { out.push(p.raw_u16().as(u32)); } else { out.push(u32.MAX); }
+    out.push(f.line_starts.len().as(u32));
+    out.extend_from_slice(f.line_starts.as_slice());
+    out.push(f.extra.len().as(u32));
+    out.extend_from_slice(f.extra.as_slice());
+    out.push(f.spellings.len().as(u32));
+    for i in 0usize..f.spellings.len() {
+        let (m, s) = f.spellings.get(i).unwrap();
+        out.push(m.raw_u32());
+        out.push(s.raw_u32());
+    }
+    out.push(f.unresolved.len().as(u32));
+    for i in 0usize..f.unresolved.len() {
+        let (n, m) = f.unresolved.get(i).unwrap();
+        out.push(n.raw_u32());
+        out.push(m.raw_u32());
+    }
+    out.push(f.member_attrs.len().as(u32));
+    for i in 0usize..f.member_attrs.len() {
+        let (n, r) = f.member_attrs.get(i).unwrap();
+        out.push(n.raw_u32());
+        put_range(out, r);
+    }
+    out.push(f.origins.len().as(u32));
+    for i in 0usize..f.origins.len() {
+        let (n, start) = f.origins.get(i).unwrap();
+        out.push(n.as(u32));
+        out.push(start);
+    }
+    out.push(f.nodes.len().as(u32));
+    for i in 0usize..f.nodes.len() {
+        let row = f.nodes.get(i).unwrap();
+        let (tag, index) = row.element match {
+            .file_scope => (0u32, 0u32),
+            .item(x) => (1u32, x.raw_u32()),
+            .expr(x) => (2u32, x.raw_u32()),
+            .pattern(x) => (3u32, x.raw_u32()),
+            .clause(x) => (4u32, x.as(u8).as(u32)),
+        }
+        out.push((row.flags'bitvec ++ tag'bitvec[0..16]).as(u32));
+        out.push(index);
+        put_range(out, row.children);
+        out.push(sym_word(row.name));
+        out.push(sym_word(row.token));
+        out.push(row.cold);
+    }
+    out.push(f.views.len().as(u32));
+    for i in 0usize..f.views.len() {
+        let v = f.views.get(i).unwrap();
+        out.push(v.kind.code().as(u32));
+        out.push(v.operand.raw_u32());
+        out.push(v.called.select(1u32, 0u32));
+        if v.output is x? do { out.push(x.raw_u32()); } else { out.push(u32.MAX); }
+    }
+    put_spans(out, f.other_spans.as_slice());
+    out.push(f.owners.len().as(u32));
+    for i in 0usize..f.owners.len() {
+        let o = f.owners.get(i).unwrap();
+        out.push(o.decl_id.raw_u32());
+        out.push(o.item_id.raw_u32());
+        out.push(o.node.raw_u32());
+        out.push(node_word(o.body));
+        out.push(o.item_tag.as(u8).as(u32));
+        out.push(o.name.raw_u32());
+        out.push(o.module.raw_u32());
+        out.push(decl_word(o.lexical_parent));
+        if o.template_module is m? do { out.push(m.raw_u32()); } else { out.push(u32.MAX); }
+        out.push(o.visibility match { .public => 0u32, .package => 1u32, .private_vis => 2u32, });
+        out.push(o.modifiers.to_u16().as(u32));
+        out.push(sym_word(o.named_impl_or_derive));
+        out.push(decl_word(o.mount_parent));
+        put_range(out, o.mount_scopes);
+        out.push(o.is_transparent_body.select(1u32, 0u32));
+        put_digest(out, o.header_hash);
+        put_digest(out, o.body_hash);
+        put_range(out, o.attrs);
+        put_range(out, o.configs);
+    }
+    out.push(f.exprs.len().as(u32));
+    for i in 0usize..f.exprs.len() {
+        let row = f.exprs.get(i).unwrap();
+        out.push(row.tag.as(u8).as(u32));
+        out.push(row.data'bitvec[0..32].as(u32));
+        out.push(row.data'bitvec[32..64].as(u32));
+    }
+    out.push(f.pats.len().as(u32));
+    for i in 0usize..f.pats.len() {
+        let row = f.pats.get(i).unwrap();
+        out.push(row.tag.as(u8).as(u32));
+        out.push(row.data'bitvec[0..32].as(u32));
+        out.push(row.data'bitvec[32..64].as(u32));
+    }
+    put_spans(out, f.expr_spans.as_slice());
+    put_spans(out, f.pat_spans.as_slice());
+}
+
+struct Reader {
+    words: Slice<u32>,
+    symbols: Slice<SymId>,
+    pos: usize = 0usize,
+    bad_symbol: bool = false,
+}
+
+impl Reader {
+    fn word(*self) -> ?u32 {
+        let value = self.words.*.get(self.pos.*)?;
+        self.pos.* += 1usize;
+        value
+    }
+
+    fn tag(*self) -> ?u8 {
+        let raw = self.word()?;
+        return null while raw > u8.MAX.as(u32);
+        raw.as(u8)
+    }
+
+    fn flag(*self) -> ?bool {
+        let raw = self.word()?;
+        return null while raw > 1u32;
+        raw != 0u32
+    }
+
+    fn wide(*self) -> ?u64 {
+        let lo = self.word()?;
+        let hi = self.word()?;
+        (hi'bitvec ++ lo'bitvec).as(u64)
+    }
+
+    fn count(*self) -> ?usize {
+        let count = self.word()?.as(usize);
+        return null while count > self.words.*.len() - self.pos.*;
+        count
+    }
+
+    fn words_into(*self, out: *Vec<u32>) -> bool {
+        let n? = self.count() else { return false; }
+        out.extend_from_slice(self.words.*.slice(self.pos.*, self.pos.* + n).unwrap());
+        self.pos.* += n;
+        true
+    }
+
+    fn symbol(*self) -> ?SymId {
+        let raw = self.word()?;
+        self.symbols.*.get(raw.as(usize))
+    }
+
+    fn opt_symbol(*self) -> ?SymId {
+        let raw = self.word()?;
+        return null while raw == u32.MAX;
+        let value = self.symbols.*.get(raw.as(usize));
+        if value.is_none() { self.bad_symbol.* = true; }
+        value
+    }
+
+    fn node(*self) -> ?HirNodeId = HirNodeId.new(self.word()?.as(usize));
+
+    fn range(*self) -> ?ExtraSlice {
+        let start = self.word()?;
+        ExtraSlice.new(start, self.word()?)
+    }
+
+    fn digest(*self) -> ?Digest128 {
+        var bytes = Digest128.ZERO.bytes;
+        for i in 0usize..4usize {
+            let part = self.word()?.to_le_bytes();
+            for j in 0usize..4usize { bytes[i * 4usize + j].* = part[j].*; }
+        }
+        Digest128 { bytes: bytes }
+    }
+
+    fn spans(*self, target: *Vec<ItemRelSpan>) -> ?usize {
+        let n = self.count()?;
+        return null while n > (self.words.*.len() - self.pos.*) / 2usize;
+        target.reserve(n);
+        for _ in 0usize..n {
+            let start = self.word()?;
+            target.push(ItemRelSpan { rel_start: start, rel_len: self.word()? });
+        }
+        n
+    }
+}
+
+fn take_kind(code: u32) -> ?HirTakeViewKind {
+    code match {
+        0u32 => HirTakeViewKind.builtin_sym,
+        1u32 => HirTakeViewKind.take_old,
+        2u32 => HirTakeViewKind.take_cell,
+        3u32 => HirTakeViewKind.take_ref_cell,
+        4u32 => HirTakeViewKind.take_tuple_enumerate,
+        5u32 => HirTakeViewKind.take_tuple_indexed,
+        6u32 => HirTakeViewKind.take_intrinsic,
+        7u32 => HirTakeViewKind.take_attribute,
+        8u32 => HirTakeViewKind.take_tag_name,
+        9u32 => HirTakeViewKind.take_bitvec,
+        10u32 => HirTakeViewKind.type_of,
+        11u32 => HirTakeViewKind.multi_deref,
+        12u32 => HirTakeViewKind.dst_deref,
+        13u32 => HirTakeViewKind.take_reach,
+        14u32 => HirTakeViewKind.take_call_outcomes,
+        15u32 => HirTakeViewKind.take_call_view,
+        16u32 => HirTakeViewKind.take_drop_outcomes,
+        _ => null,
+    }
+}
+
+fn decode_modifiers(word: u32) -> FnModifiers {
+    FnModifiers {
+        is_pure: word'bitvec[0..1].as(u1) != 0u1,
+        is_comptime: word'bitvec[1..2].as(u1) != 0u1,
+        is_inline: word'bitvec[2..3].as(u1) != 0u1,
+        is_unsafe: word'bitvec[3..4].as(u1) != 0u1,
+        is_spec: word'bitvec[4..5].as(u1) != 0u1,
+        is_verified: word'bitvec[5..6].as(u1) != 0u1,
+        is_atomic: word'bitvec[6..7].as(u1) != 0u1,
+        is_async: word'bitvec[7..8].as(u1) != 0u1,
+        is_quote: word'bitvec[8..9].as(u1) != 0u1,
+        is_open: word'bitvec[9..10].as(u1) != 0u1,
+        is_mutable: word'bitvec[10..11].as(u1) != 0u1,
+        is_negative: word'bitvec[11..12].as(u1) != 0u1,
+        _reserved: word'bitvec[12..16].as(u4),
+    }
+}
+
+pub fn read_hir_words(
+    pkg: PackageId, file: FileId, module: ModuleId, words: Slice<u32>, symbols: Slice<SymId>,
+) -> ?FileHir {
+    var f = FileHir.new(pkg, file, module);
+    var r = Reader { words: words, symbols: symbols }
+    f.root = HirNodeId.new(r.word()?.as(usize));
+    f.source_name = r.opt_symbol();
+    if r.opt_symbol() is name? do { f.generated_at = (name, r.word()?); }
+    let strategy = r.word()?;
+    return null while strategy != u32.MAX and strategy > u16.MAX.as(u32);
+    if strategy != u32.MAX { f.strategy_pkg = PackageId.new(strategy.as(u16))?; }
+    return null while not r.words_into(f.line_starts.ref) or not r.words_into(f.extra.ref);
+    let names = r.count()?;
+    for _ in 0usize..names {
+        let m = ModuleId.new(r.word()?)?;
+        f.spellings.push((m, r.symbol()?));
+    }
+    let unresolved = r.count()?;
+    for _ in 0usize..unresolved {
+        let n = r.node()?;
+        f.unresolved.push((n, ModuleId.new(r.word()?)?));
+    }
+    let attrs = r.count()?;
+    for _ in 0usize..attrs {
+        let n = r.node()?;
+        f.member_attrs.push((n, r.range()?));
+    }
+    let origins = r.count()?;
+    for _ in 0usize..origins {
+        let n = r.word()?.as(usize);
+        f.origins.push((n, r.word()?));
+    }
+    let nodes = r.count()?;
+    return null while nodes > (words.len() - r.pos) / 7usize;
+    f.nodes.reserve(nodes);
+    for _ in 0usize..nodes {
+        let flags = r.word()?;
+        let index = r.word()?;
+        return null while flags'bitvec[0..16].as(u16) == 4u16 and index > u8.MAX.as(u32);
+        let element = flags'bitvec[0..16].as(u16) match {
+            0u16 => HirElement.file_scope,
+            1u16 => HirElement.item(HirItemId.new(index)?),
+            2u16 => HirElement.expr(HirExprId.new(index)?),
+            3u16 => HirElement.pattern(HirPatId.new(index)?),
+            4u16 => HirElement.clause(HirClauseTag.try_from(index.as(u8))?),
+            _ => return null,
+        }
+        let children = r.range()?;
+        return null while children.start_usize() > f.extra.len()
+            or children.len_usize() > f.extra.len() - children.start_usize();
+        let name = r.opt_symbol();
+        let token = r.opt_symbol();
+        f.nodes.push(Link {
+            element: element, children: children, name: name, token: token,
+            flags: flags'bitvec[16..32].as(u16), cold: r.word()?,
+        });
+    }
+    let views = r.count()?;
+    return null while views > (words.len() - r.pos) / 4usize;
+    f.views.reserve(views);
+    for _ in 0usize..views {
+        let kind = take_kind(r.word()?)?;
+        let operand = HirExprId.new(r.word()?)?;
+        let called = r.flag()?;
+        f.views.push(HirTakeView {
+            kind: kind, operand: operand, called: called, output: HirExprId.new(r.word()?),
+        });
+    }
+    let _ = r.spans(f.other_spans.ref)?;
+    let owners = r.count()?;
+    return null while owners > (words.len() - r.pos) / 28usize;
+    f.owners.reserve(owners);
+    for _ in 0usize..owners {
+        let decl_id = DeclId.new(r.word()?)?;
+        let item_id = HirItemId.new(r.word()?)?;
+        let node = r.node()?;
+        let body = HirNodeId.new(r.word()?.as(usize));
+        let item_tag = HirItemTag.try_from(r.tag()?)?;
+        let name = r.symbol()?;
+        let scope = ModuleId.new(r.word()?)?;
+        let parent = DeclId.new(r.word()?);
+        let template_scope = ModuleId.new(r.word()?);
+        let vis = r.word()? match {
+            0u32 => Visibility.public,
+            1u32 => Visibility.package,
+            2u32 => Visibility.private_vis,
+            _ => return null,
+        }
+        let bits = r.word()?;
+        return null while bits > u16.MAX.as(u32);
+        let modifiers = decode_modifiers(bits);
+        let named = r.opt_symbol();
+        let mount = DeclId.new(r.word()?);
+        let scopes = r.range()?;
+        let transparent = r.flag()?;
+        let header_hash = r.digest()?;
+        let body_hash = r.digest()?;
+        let attributes = r.range()?;
+        f.owners.push(HirOwnerRecord {
+            decl_id: decl_id, item_id: item_id, node: node, body: body, item_tag: item_tag, name: name,
+            module: scope, lexical_parent: parent, template_module: template_scope, visibility: vis,
+            modifiers: modifiers, named_impl_or_derive: named, mount_parent: mount, mount_scopes: scopes,
+            is_transparent_body: transparent, header_hash: header_hash, body_hash: body_hash,
+            attrs: attributes, configs: r.range()?,
+        });
+    }
+    let exprs = r.count()?;
+    return null while exprs > (words.len() - r.pos) / 3usize;
+    f.exprs.reserve(exprs);
+    for _ in 0usize..exprs {
+        let tag = HirExprTag.try_from(r.tag()?)?;
+        var data = r.wide()?;
+        if tag == .path { data = symbols.get(data.as(usize))?.raw_u32().as(u64); }
+        f.exprs.push(HirExprRow { tag: tag, data: data });
+    }
+    let pats = r.count()?;
+    return null while pats > (words.len() - r.pos) / 3usize;
+    f.pats.reserve(pats);
+    for _ in 0usize..pats {
+        let tag = HirPatTag.try_from(r.tag()?)?;
+        f.pats.push(HirPatRow { tag: tag, data: r.wide()? });
+    }
+    let ne = r.spans(f.expr_spans.ref)?;
+    let np = r.spans(f.pat_spans.ref)?;
+    return null while ne != exprs or np != pats or r.pos != words.len() or r.bad_symbol;
+    f
+}

@@ -887,3 +887,29 @@ test member_attributes_separate_from_positional_children_and_affect_hashes {
         owner_for("pure comptime fn tag(s: str) -> Object { { k: s } } enum E { ^tag(\"b\") ping }", "E");
     std.panic.assert(e1.header_hash != e2.header_hash);
 }
+
+test stored_templates_preserve_bindings_after_symbol_relocation {
+    var pool = StringPool.new();
+    let hir = build("pub fn inc(x: u32) -> u32 { x + 1u32 }", pool.ref);
+    let original = dump(hir.ref, pool.ref);
+    var words = Vec<u32>.new();
+    snapshot.append_hir_words(hir.ref, words.ref);
+    var other = StringPool.new();
+    let _ = other.intern("other-symbol").unwrap();
+    var symbols = Vec<SymId>.new();
+    symbols.push(SymId.empty);
+    for i in 1usize..pool.len() {
+        let s = pool.get(SymId.new(i.as(u32)).unwrap()).unwrap();
+        symbols.push(other.intern(s).unwrap());
+    }
+    let copy = snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice()).unwrap();
+    std.panic.assert_eq(copy.owner_count(), hir.owner_count());
+    std.panic.assert_eq(copy.owners_slice()[0usize].body_hash.*, hir.owners_slice()[0usize].body_hash.*);
+    std.panic.assert(dump(copy.ref, other.ref).as_str() == original.as_str());
+    let original_strategy = words.get(3usize).unwrap();
+    words.set(3usize, 0x10000u32);
+    std.panic.assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice()).is_none());
+    words.set(3usize, original_strategy);
+    let _ = words.pop();
+    std.panic.assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice()).is_none());
+}

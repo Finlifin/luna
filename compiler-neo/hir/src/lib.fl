@@ -23,3 +23,4 @@ pub use views.{HirExprFamily, HirExprView, HirExprViewPayload, HirExprViewTag, H
 use regression;
 use tests;
 pub use instantiate.{Derivation, DeriveErr}
+pub use snapshot.{append_hir_words, read_hir_words}

@@ -29,30 +29,33 @@ impl HirNodeId {
     pub pure fn raw_u32(self) -> u32 = self.as(u32);
 }
 
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
 pub enum HirClauseTag {
-    requires_clause,
-    ensures_clause,
-    outcomes_clause,
-    outcome_case,
-    clause_parameter,
-    parameter,
-    field,
-    enum_variant,
-    union_variant,
-    match_arm,
-    arm_import,
-    cond_arm,
-    catch_arm,
-    property,
-    configuration,
-    import_path,
-    named_argument,
-    expand_argument,
-    attribute,
-    buffer_token,
-    buffer_dollar,
-    buffer_interp,
-    derivation_guard,
+    requires_clause = 0,
+    ensures_clause = 1,
+    outcomes_clause = 2,
+    outcome_case = 3,
+    clause_parameter = 4,
+    parameter = 5,
+    field = 6,
+    enum_variant = 7,
+    union_variant = 8,
+    match_arm = 9,
+    arm_import = 10,
+    cond_arm = 11,
+    catch_arm = 12,
+    property = 13,
+    configuration = 14,
+    import_path = 15,
+    named_argument = 16,
+    expand_argument = 17,
+    attribute = 18,
+    buffer_token = 19,
+    buffer_dollar = 20,
+    buffer_interp = 21,
+    derivation_guard = 22,
 }
 
 derive Clone, Copy, Eq, Debug for HirClauseTag;
