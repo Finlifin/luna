@@ -82,11 +82,18 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     key
 }
 
+enum ReadScope {
+    prefix,
+    check_loop,
+    stable_loop,
+}
+derive Clone, Copy, Eq for ReadScope;
+
 -- A dominating read is already executed on every path. A conditional
 -- can reuse it in either arm until that arm first clobbers memory, and
 -- after the join only when both arms preserve it. Never speculate a load
 -- or export an arm-local definition into its sibling or parent.
-fn try_number_conditional(
+fn try_number_control(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     owner: FlowNodeId,
     source: FlowRegionId,
@@ -95,19 +102,40 @@ fn try_number_conditional(
     start: usize,
     pos: usize,
     .depth: usize = 0usize,
+    .scope: ReadScope = .prefix,
 ) -> ![AllocErr, FlowErr] Tuple<bool, usize>
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
     -- The table belongs to the dominating region. Descendants only read
     -- it, never publish entries back to a sibling or into the join.
     return (false, 0usize) while depth >= 8usize;
-    let region = graph.hot_row(owner).ok_or(FlowErr.InvalidNodeId)!.region;
+    let control = graph.hot_row(owner).ok_or(FlowErr.InvalidNodeId)!;
+    let region = control.region;
     let branch = graph.decode_packet(owner).ok_or(FlowErr.MalformedPacket)!;
+    -- A write *after* the load can reach the same load on the next
+    -- iteration. Check the complete body and all descendants before
+    -- publishing any remap, even for the first operation of the body.
+    var mode = scope;
+    if control.op == .theta_loop and scope == .prefix {
+        let (stable, _) = try_number_control(
+            graph, owner, source, table, values, start, pos, .depth = depth, .scope = .check_loop,
+        )!;
+        return (false, 0usize) while not stable;
+        mode = .stable_loop;
+    }
+    let arms = control.op match {
+        .theta_loop => 1usize,
+        .gamma_branch => 2usize,
+        .gamma_switch => graph.packet_aux(branch, 0usize).ok_or(FlowErr.MalformedPacket)!.as(usize) + 1usize,
+        _ => return (false, 0usize),
+    }
     var clean = true;
     var removed = 0usize;
-    for arm in 0usize..2usize {
-        let rid = FlowRegionId.new(graph.packet_aux(branch, arm).ok_or(FlowErr.MalformedPacket)!)
-            .ok_or(FlowErr.MalformedPacket)!;
+    for arm in 0usize..arms {
+        let index = if control.op == .gamma_switch { 1usize + 2usize * arm } else { arm }
+        let raw_arm = graph.packet_aux(branch, index).ok_or(FlowErr.MalformedPacket)!;
+        continue while control.op == .gamma_switch and arm == 0usize and raw_arm == 0u32;
+        let rid = FlowRegionId.new(raw_arm).ok_or(FlowErr.MalformedPacket)!;
         let row = graph.region_row(rid).ok_or(FlowErr.MalformedPacket)!;
         if row.parent != region or row.owner_node != owner {
             clean = false;
@@ -120,11 +148,12 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             var hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
             continue while hot.flags.is_dead;
             distance += 1usize;
-            if hot.op == .gamma_branch and hot.flags.is_packet
+            if ((hot.op matches .gamma_branch or .theta_loop) or (mode != .prefix and hot.op == .gamma_switch))
+                and hot.flags.is_packet
                 and not hot.flags.is_volatile and not hot.flags.has_dialect_ext
             {
-                let (preserved, count) = try_number_conditional(
-                    graph, id, source, table, values, start, pos + distance, .depth = depth + 1usize,
+                let (preserved, count) = try_number_control(
+                    graph, id, source, table, values, start, pos + distance, .depth = depth + 1usize, .scope = mode,
                 )!;
                 removed += count;
                 continue while preserved;
@@ -133,7 +162,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             }
             -- A failing bounds arm does not reach the join. It cannot
             -- disturb reads on the continuing path.
-            break while hot.op == .runtime_trap and not hot.flags.is_volatile;
+            break while hot.op == .runtime_trap and not hot.flags.is_volatile and not hot.flags.has_dialect_ext;
+            continue while mode != .prefix and (hot.op matches .field_get or .enum_tag_get or .region_out)
+                and not hot.flags.is_volatile and not hot.flags.has_dialect_ext;
             -- Pure scalar computations in an arm do not clobber a
             -- dominating read. Keep their evaluation (including traps)
             -- in place. Only number addresses and memory reads here.
@@ -146,6 +177,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 clean = false;
                 break;
             }
+            continue while mode == .check_loop;
             -- The arm can recompute a field address before dereferencing
             -- it. Number the projection first so its load sees the same
             -- resolved pointer as the parent, never just a matching offset.
@@ -346,11 +378,11 @@ where
             let projection = hot.op matches .field_get or .enum_tag_get;
             let load = hot.op == .mem_load or projection;
             var snapshot = false;
-            if hot.op == .gamma_branch and hot.flags.is_packet
+            if (hot.op matches .gamma_branch or .theta_loop) and hot.flags.is_packet
                 and not hot.flags.is_volatile and not hot.flags.has_dialect_ext and pos > first
             {
                 let start = if first_load > first { first_load } else { first }
-                let (clean, count) = try_number_conditional(
+                let (clean, count) = try_number_control(
                     graph, id, rid, table.as_slice(), values.ref, start, pos,
                 )!;
                 removed += count;
