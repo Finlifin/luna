@@ -402,6 +402,22 @@ pure fn exact_pow10_f64(exp: i32) -> f64 {
     }
 }
 
+-- Both operands are exact for a mantissa of at most 15 decimal digits
+-- and a decimal exponent in [-22, 22]. Only the final operation rounds.
+pure fn scale_exact_mantissa(mant: u64, exp: i32) -> f64 {
+    let hi: u32 = mant'bitvec[32..64].as(u32);
+    let lo: u32 = mant'bitvec[0..32].as(u32);
+    let base_val: f64 = hi.as(f64) * 4294967296.0 + lo.as(f64);
+    let scaled: f64 = if exp > 0 {
+        base_val * exact_pow10_f64(exp)
+    } else if exp < 0 {
+        base_val / exact_pow10_f64(-exp)
+    } else {
+        base_val
+    }
+    scaled
+}
+
 pure fn exact_pow10_f32(exp: i32) -> f32 {
     -- Powers 10^0..=10^10 are 100% exact in IEEE-754 binary32 (5^10 < 2^24).
     exp match {
@@ -1183,16 +1199,7 @@ pub fn parse_f64(input: str) -> !ParseFloatErr f64 {
     -- (10^|dec_exp| is exact in binary64, so a single FP mul/div is 100% correctly rounded!).
     let fast_exp = scan.fast_dec_exp + raw_exp;
     if not scan.truncated and scan.fast_digits <= 15 and fast_exp >= -22 and fast_exp <= 22 {
-        let hi: u32 = scan.mant'bitvec[32..64].as(u32);
-        let lo: u32 = scan.mant'bitvec[0..32].as(u32);
-        let base_val: f64 = hi.as(f64) * 4294967296.0 + lo.as(f64);
-        let scaled: f64 = if fast_exp > 0 {
-            base_val * exact_pow10_f64(fast_exp)
-        } else if fast_exp < 0 {
-            base_val / exact_pow10_f64(-fast_exp)
-        } else {
-            base_val
-        }
+        let scaled = scale_exact_mantissa(scan.mant, fast_exp);
         return if neg { -scaled } else { scaled }
     }
 
@@ -1270,6 +1277,20 @@ pub fn parse_f32(input: str) -> !ParseFloatErr f32 {
             base_val
         }
         return if neg { -scaled } else { scaled }
+    }
+
+    -- Here 1e-22 <= magnitude < 1e37, entirely inside the normal
+    -- binary32 range. Each binary32 midpoint is exactly representable
+    -- in binary64. A correctly rounded intermediate can land on a
+    -- midpoint but cannot cross it. In that one case use the original
+    -- decimal digits to decide which side wins, including exact ties.
+    if not scan.truncated and fast_exp >= -22 and fast_exp <= 22 {
+        let scaled = scale_exact_mantissa(scan.mant, fast_exp);
+        let discarded = scaled'bitvec[0..29].as(u32);
+        if discarded != 0x10000000u32 {
+            let value = scaled.as(f32);
+            return if neg { -value } else { value }
+        }
     }
 
     -- Exact arbitrary-precision slow path directly to binary32 (zero double-rounding!).

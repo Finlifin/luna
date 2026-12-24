@@ -3071,6 +3071,12 @@ test native_checked_address_and_replacement_cleanup {
     assert_native_tpde_and_max_opt_exit("checked-address", src.as_str(), 42i32, .sysroot = "library");
 }
 
+test native_decimal_rounding_preserves_binary32_midpoints {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/decimal_rounding.fl").unwrap();
+    let src = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_native_tpde_and_max_opt_exit("decimal-rounding", src.as_str(), 42i32, .sysroot = "library");
+}
+
 test native_two_word_radix_limits {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/radix_limits.fl").unwrap();
     let src = String.from_utf8(bytes.as_slice()).unwrap();

@@ -1,0 +1,27 @@
+use builtin.text.parse_f32;
+
+fn check(text: str, bits: u32) -> bool {
+    let value = parse_f32(text)! {
+        _ => return false,
+    }
+    value'bitvec.as(u32) == bits
+}
+
+pub fn main() -> i32 {
+    -- Rounding to binary64 first produces an exact binary32 midpoint.
+    -- The original decimals lie on opposite sides of their midpoints.
+    return 1i32 while not check("289381523188581e-22", 0x32F893ABu32);
+    return 2i32 while not check("281878229202448e-21", 0x3497550Du32);
+    return 3i32 while not check("-281878229202448e-21", 0xB497550Du32);
+    -- Exact ties round to the even neighbor in both directions.
+    return 4i32 while not check("16777217", 0x4B800000u32);
+    return 5i32 while not check("-16777219.0", 0xCB800002u32);
+    return 6i32 while not check("0.123456789", 0x3DFCD6EAu32);
+    return 7i32 while not check("-0.123456789", 0xBDFCD6EAu32);
+    return 8i32 while not check("999999999999999e22", 0x7CF0BDC2u32);
+    return 9i32 while not check("123456789012345e-22", 0x325418DFu32);
+    return 10i32 while not check("1234567890123456e-22", 0x34048F8Bu32);
+    return 11i32 while not check("1.401298464e-45", 1u32);
+    return 12i32 while not check("-0.0", 0x80000000u32);
+    42i32
+}
