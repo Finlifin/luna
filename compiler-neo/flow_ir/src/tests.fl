@@ -10699,8 +10699,8 @@ test packed_dispatch_preserves_case_mapping_and_escaping_values {
     let byte = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
     let empty = Slice<StateChainId>.empty();
     let boolean = test_type_bool(pool.ref);
-    for mode in 0usize..12usize {
-        let compare = mode >= 7usize;
+    for mode in 0usize..14usize {
+        let compare = mode >= 7usize and mode < 12usize;
         let inverted = mode == 8usize;
         var g = FlowGraph.new(test_phys_key(922u32), SymId.empty);
         let pred = g.alloc_region_arg_val().unwrap();
@@ -10754,6 +10754,32 @@ test packed_dispatch_preserves_case_mapping_and_escaping_values {
         expect_flow_void(g.try_update_region_row(yes, arm));
         arm.nodes = g.push_extra_words([absent.raw_u32()].as_slice());
         arm.results = g.push_extra_words([FlowValId.out_at(absent.raw_u32()).unwrap().raw_u32()].as_slice());
+        if mode >= 12usize {
+            -- The outer false edge also fixes the nested predicate.
+            -- The switch becomes threadable only once the nested
+            -- branch has gone and its result is the absent tag.
+            var nested = arm;
+            nested.parent = no;
+            nested.nodes = ExtraSlice.EMPTY;
+            let left = g.append_region(nested);
+            let right = g.append_region(nested);
+            let inner = g.append_node(FlowNodeHotRow {
+                op: .gamma_branch, flags: FlowNodeFlags.PURE_PACKET, region: no, result_ty: word,
+                data: g.encode_packet([pred].as_slice(), empty, [word].as_slice(), empty,
+                    [left.raw_u32(), right.raw_u32()].as_slice()),
+            }, w8_cold(), RuntimeEnvId.empty);
+            nested.owner_node = inner;
+            expect_flow_void(g.try_update_region_row(right, nested));
+            let alternate = g.append_node(FlowNodeHotRow {
+                op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: left,
+                result_ty: word, data: 0x70000u64,
+            }, w8_cold(), RuntimeEnvId.empty);
+            nested.nodes = g.push_extra_words([alternate.raw_u32()].as_slice());
+            nested.results = g.push_extra_words([FlowValId.out_at(alternate.raw_u32()).unwrap().raw_u32()].as_slice());
+            expect_flow_void(g.try_update_region_row(left, nested));
+            arm.nodes = g.push_extra_words([absent.raw_u32(), inner.raw_u32()].as_slice());
+            arm.results = g.push_extra_words([FlowValId.out_at(inner.raw_u32()).unwrap().raw_u32()].as_slice());
+        }
         expect_flow_void(g.try_update_region_row(no, arm));
         let key = g.append_node(FlowNodeHotRow {
             op: .field_get, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: byte,
@@ -10821,10 +10847,12 @@ test packed_dispatch_preserves_case_mapping_and_escaping_values {
         let _ = verify_flow_graph(g.ref).unwrap();
         var cfg = SccpConfig.DEFAULT;
         if mode == 11usize { cfg.enable_path_refinement = false; }
+        if mode == 13usize { cfg.enable_gamma_switch_fold = false; }
         let report = run_flow_sccp_and_copy_prop(g.ref, cfg).unwrap();
         let count = if compare { report.gammas_folded } else { report.switches_folded }
         let _ = verify_flow_graph(g.ref).unwrap();
-        if mode == 0usize or (mode >= 6usize and mode <= 8usize) {
+        if mode >= 12usize { std.panic.assert_eq(report.gammas_folded, 1u32); }
+        if mode == 0usize or mode == 12usize or (mode >= 6usize and mode <= 8usize) {
             std.panic.assert_eq(count, 1u32);
             let pkt = g.decode_packet(owner).unwrap();
             std.panic.assert_eq(g.packet_val_in(pkt, 0usize).unwrap(), pred);

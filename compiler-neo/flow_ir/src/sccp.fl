@@ -2983,7 +2983,8 @@ where
 {
     var report = SccpReport.EMPTY;
     let has_dispatch = try_fold_stack_constants(graph, report.ref)!;
-    if has_dispatch and (cfg.enable_gamma_switch_fold or cfg.enable_path_refinement) {
+    var retry_dispatch = has_dispatch and (cfg.enable_gamma_switch_fold or cfg.enable_path_refinement);
+    if retry_dispatch {
         try_thread_tag_dispatch(graph, cfg, report.ref)!;
     }
     let outer_rounds = if cfg.max_rounds > 8u32 {
@@ -2996,8 +2997,19 @@ where
 
     for _r in 0u32..outer_rounds {
         report.rounds_run += 1u32;
+        let branches = report.gammas_folded;
+        let switches = report.switches_folded;
         let changed = try_sccp_single_round(graph, cfg, report.ref)!;
         break while not changed;
+        -- Splicing a known arm can expose the actual tag of an
+        -- enclosing producer. Rebuild use counts only once, before
+        -- the next round computes fresh lattices and dominance.
+        if retry_dispatch and report.rounds_run < outer_rounds
+            and (branches != report.gammas_folded or switches != report.switches_folded)
+        {
+            try_thread_tag_dispatch(graph, cfg, report.ref)!;
+            retry_dispatch = false;
+        }
     }
 
     report
