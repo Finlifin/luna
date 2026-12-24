@@ -608,6 +608,63 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     null
 }
 
+-- A post-tested theta runs at least once after entering its parent arm.
+-- Move only its first memory access and keep it in that arm. A fault
+-- therefore still follows the zero-trip test, and precedes the same
+-- checked arithmetic. Verify the whole flat body for later clobbers.
+fn first_guarded_read(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    owner: FlowNodeId,
+) -> ?FlowNodeId
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let row = graph.region_row(rid)?;
+    let parent = row.parent?;
+    let arm = graph.region_row(parent)?;
+    return null while arm.kind != .gamma or graph.op_of(arm.owner_node?) != FlowOpKind.gamma_branch;
+    let theta = graph.hot_row(owner)?;
+    return null while theta.op != .theta_loop or theta.region != parent or theta.flags.is_dead
+        or theta.flags.is_volatile or theta.flags.has_dialect_ext or not theta.flags.has_state_edge;
+    let ports = graph.decode_packet(owner)?;
+    return null while graph.packet_aux(ports, 0usize) != rid.raw_u32()
+        or row.results.len_usize() != 1usize + row.args.len_usize()
+        or ports.val_in.len != row.args.len;
+    var candidate: ?FlowNodeId = null;
+    for pos in row.nodes.start_usize()..row.nodes.end_usize() {
+        let id = FlowNodeId.new(graph.extra_word(pos)?)?;
+        let hot = graph.hot_row(id)?;
+        continue while hot.flags.is_dead;
+        return null while hot.region != rid or hot.flags.is_volatile or hot.flags.has_dialect_ext;
+        if hot.op != .mem_load {
+            return null while hot.flags.has_state_edge or not (hot.op.is_inline_const()
+                or (hot.op matches .int_binary or .int_unary or .scalar_cmp or .bool_logic
+                    or .scalar_conv or .ptr_field or .ptr_elem or .float_unary or .float_binary));
+            return null while candidate.is_none() and not dce.is_pure_memory_transparent(graph, id, hot);
+            continue;
+        }
+        continue while candidate.is_some();
+        let pkt = graph.decode_packet(id)?;
+        return null while not hot.flags.has_state_edge or hot.flags.is_cold or hot.flags.no_trap
+            or pkt.val_in.len != 1u32 or pkt.val_out_tys.len != 1u32 or pkt.aux.len != 2u32;
+        let width = graph.packet_aux(pkt, 1usize)?;
+        return null while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
+        let (ok, chain) = dce.single_state_chain_exact(graph, id);
+        let state = chain?;
+        return null while not ok or not (graph.state_chain_kind(state)? matches .mem_disjoint(_));
+        -- The state token is still passed through all existing ports.
+        for edges in [ports.state_in, ports.state_out, row.state_in, row.state_out, arm.state_in, arm.state_out] {
+            var seen = false;
+            for k in edges.start_usize()..edges.end_usize() {
+                if graph.extra_word(k) == state.raw_u32() { seen = true; break; }
+            }
+            return null while not seen;
+        }
+        candidate = id;
+    }
+    candidate
+}
+
 fn try_hoist_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: LospreConfig,
@@ -691,6 +748,12 @@ where
             )!;
             cur_pressure = cur_pressure.saturating_add(additional);
         }
+        -- Charge a must-execute scalar load against the live-ins,
+        -- carried values and prior moves. Keep explicit pressure limits.
+        let room = reserve.as(usize) + lrow.args.len_usize() + hoisted_in_loop.len() < pressure_cap.as(usize);
+        let first_read = if room and writers.is_empty() {
+            first_guarded_read(graph, loop_rid, owner_theta)
+        } else { null }
         for ci in 0usize..cands.len() {
             let nid = cands[ci].*;
             let hot? = graph.hot_row(nid) else { continue; }
@@ -726,11 +789,12 @@ where
                     and not hot.flags.has_state_edge
                     and hot.flags.no_trap;
 
-            -- 硬安全门禁：仅允许无陷阱（no_trap）且非 volatile 的 mem_load 推测外提至 0-trip theta 之前
+            -- Speculative loads need no_trap. Only the first access
+            -- in a proven read-only post-tested body is mandatory.
             let is_load_cand =
                 hot.op.code() == FlowOpKind.mem_load.code()
                     and not hot.flags.is_volatile
-                    and hot.flags.no_trap;
+                    and (hot.flags.no_trap or first_read == nid);
             continue while not is_pure_cand and not is_load_cand;
 
             -- 1. NestingTree 操作数不变性校验（含本轮已外提节点，支持链式不变量外提）
@@ -757,7 +821,7 @@ where
             }
 
             -- 3. LOSPRE 寄存器压力封顶门禁（拒绝会诱发循环内栈 spill 的外提！）
-            if cur_pressure >= pressure_cap and (pressure_cap == 0u16
+            if cur_pressure >= pressure_cap and first_read != nid and (pressure_cap == 0u16
                 or not try_replaces_live_in(graph, nid, parent_rid, hoisted_in_loop.as_slice(), uses.ref)!)
             {
                 report.skipped_high_pressure += 1u32;

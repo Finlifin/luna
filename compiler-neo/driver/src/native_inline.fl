@@ -2469,6 +2469,7 @@ fn optimize_flow_midend(
     }
 
     var rotated = 0usize;
+    var rotated_guards = 0u32;
     -- Number memory reads after address canonicalization and before
     -- the second path-sensitive pass consumes equivalent predicates.
     if profile == .max_opt {
@@ -2486,6 +2487,12 @@ fn optimize_flow_midend(
                 let dmsg = std.fmt.format("run_flow_sccp_and_copy_prop post failed: {}", e'tag_name);
                 return error fail_midend(fc, decl, "max-opt sccp_post", dmsg.as_str());
             },
+        }
+        if rotated != 0usize {
+            let simplified = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
+                e => return error fail_midend(fc, decl, "max-opt rotated guards", e'tag_name),
+            }
+            rotated_guards = simplified.loop_guards_eliminated;
         }
         let post_live = analyze_flow_liveness(graph)! {
             e => {
@@ -2514,7 +2521,7 @@ fn optimize_flow_midend(
         var counters = timings.OptStats {
             slots: _m2r.slots_promoted,
             rotated: rotated.as(u32),
-            loop_guards: _dce_pre.loop_guards_eliminated + _dce_post.loop_guards_eliminated,
+            loop_guards: _dce_pre.loop_guards_eliminated + _dce_post.loop_guards_eliminated + rotated_guards,
             bounds_hoisted: _hoist.bounds_guards_hoisted,
             invariants: _hoist.total_hoisted(),
         }
