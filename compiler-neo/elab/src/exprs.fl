@@ -641,8 +641,6 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return self.named_type_value(id, n, value);
             }
 
-            let domain = binder.ref.clause_domain(name)!;
-
             -- A specialized quote resolves to the same hidden local used
             -- by nested calls and cleanup. Keep the lexical bound term for
             -- bodies that have no instance yet.
@@ -664,7 +662,16 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             or atom.payload_b.as(usize) >= unit.type_carriers.*;
                         let slot = unit.body.body.env_params_slice()
                             .get(atom.payload_b.as(usize)).ok_or(ElabErr.InvalidType)!;
-                        return error ElabErr.InvalidType while slot.ty != domain;
+                        -- Instantiate the whole carrier type at once. Distinct
+                        -- actuals can each use hole zero in their own scope.
+                        let declared = formal.ref.clause_domain(name)!;
+                        let resolved = unit.body.body.instance_type(
+                            fc.pool, ty(declared), unit.subst.as_slice(),
+                        ).ok_or(ElabErr.InvalidType)!;
+                        let expected = sigs.normalize_instance_type<fc>(self.input.*, unit, resolved, 0u32)!;
+                        let local = unit.body.body.locals_slice()
+                            .get(slot.local.index()).ok_or(ElabErr.InvalidType)!;
+                        return error ElabErr.InvalidType while slot.ty != expected.core or local.ty != expected;
                         return unit.body.local_read(slot.local, .span = n.span)! {
                             _ => return error ElabErr.InvalidExpression,
                         }
@@ -678,8 +685,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 } else {
                     raw
                 }
+                let domain = binder.ref.clause_domain(name)!;
                 return self.emit(n, RawOp.lit_term, origin.raw_u32().as(u64), ty(domain));
             }
+            let domain = binder.ref.clause_domain(name)!;
             return self.emit(n, RawOp.comptime_value, value.raw_u32().as(u64), ty(domain));
         }
 

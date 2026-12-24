@@ -1,0 +1,36 @@
+use std.prelude.*;
+
+struct Source
+where quote one: *i32, quote two: *i32
+{
+    offset: i32,
+}
+
+impl Source<one, two>
+where quote one: *i32, quote two: *i32
+{
+    fn value(*self) -> i32 = one.* + two.* + self.offset.*;
+}
+
+struct Read
+where quote one: *i32, quote two: *i32, quote src: *Source<one, two>
+{
+    index: i32,
+}
+
+impl Read<one, two, src>
+where quote one: *i32, quote two: *i32, quote src: *Source<one, two>
+{
+    fn value(*self, comptime add: bool) -> i32 {
+        let x = src.value();
+        inline if add { x + self.index.* } else { x }
+    }
+}
+
+pub fn main() -> i32 {
+    var a = 20i32;
+    var b = 12i32;
+    var src = Source<a.ref, b.ref> { offset: 7i32 }
+    let read = Read<a.ref, b.ref, src.ref> { index: 3i32 }
+    read.value(true)
+}
