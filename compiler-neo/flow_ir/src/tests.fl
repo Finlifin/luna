@@ -14495,3 +14495,80 @@ test simd_private_packets_require_an_exact_dominating_store {
         }
     }
 }
+
+test rotation_preserves_zero_trip_values_and_exposes_the_counted_latch {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let bit = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    var g = FlowGraph.new(test_phys_key(97u32), SymId.empty);
+    let start = g.alloc_region_arg_val().unwrap();
+    let limit = g.alloc_region_arg_val().unwrap();
+    let iv = g.alloc_region_arg_val().unwrap();
+    var parent = FlowRegionRow {
+        kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
+        args: g.push_extra_words([start.raw_u32(), limit.raw_u32()].as_slice()),
+        results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY,
+        state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+    }
+    let root = g.append_region(parent);
+    g.root_region = root;
+    var head = FlowRegionRow {
+        kind: .theta, purity_bound: .p5, owner_node: null, parent: root,
+        args: g.push_extra_words([iv.raw_u32()].as_slice()),
+        results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY,
+        state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+    }
+    let loop_body = g.append_region(head);
+    var arm = FlowRegionRow {
+        kind: .gamma, purity_bound: .p5, owner_node: null, parent: loop_body,
+        args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY,
+        state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+    }
+    let run = g.append_region(arm);
+    let skip = g.append_region(arm);
+    let states = Slice<StateChainId>.empty();
+    let cond = g.append_node(FlowNodeHotRow {
+        op: .scalar_cmp, flags: FlowNodeFlags.PURE_PACKET, region: loop_body, result_ty: bit,
+        data: g.encode_packet([iv, limit].as_slice(), states, [bit].as_slice(), states,
+            [FlowCmpKind.ult.code()].as_slice()),
+    }, w8_cold(), RuntimeEnvId.empty);
+    let pred = FlowValId.out_at(cond.raw_u32()).unwrap();
+    let step = g.append_node(FlowNodeHotRow {
+        op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: run, result_ty: word, data: 1u64,
+    }, w8_cold(), RuntimeEnvId.empty);
+    let inc = g.append_node(FlowNodeHotRow {
+        op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: run, result_ty: word,
+        data: g.encode_packet([iv, FlowValId.out_at(step.raw_u32()).unwrap()].as_slice(),
+            states, [word].as_slice(), states, [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice()),
+    }, w8_cold(), RuntimeEnvId.empty);
+    let branch = g.append_node(FlowNodeHotRow {
+        op: .gamma_branch, flags: FlowNodeFlags.PURE_PACKET, region: loop_body, result_ty: word,
+        data: g.encode_packet([pred].as_slice(), states, [word].as_slice(), states,
+            [run.raw_u32(), skip.raw_u32()].as_slice()),
+    }, w8_cold(), RuntimeEnvId.empty);
+    let owner = g.append_node(FlowNodeHotRow {
+        op: .theta_loop, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: word,
+        data: g.encode_packet([start].as_slice(), states, [word].as_slice(), states,
+            [loop_body.raw_u32(), 1u32].as_slice()),
+    }, w8_cold(), RuntimeEnvId.empty);
+    arm.owner_node = branch;
+    arm.results = g.push_extra_words([iv.raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(skip, arm));
+    arm.nodes = g.push_extra_words([step.raw_u32(), inc.raw_u32()].as_slice());
+    arm.results = g.push_extra_words([FlowValId.out_at(inc.raw_u32()).unwrap().raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(run, arm));
+    head.owner_node = owner;
+    head.nodes = g.push_extra_words([cond.raw_u32(), branch.raw_u32()].as_slice());
+    head.results = g.push_extra_words([pred.raw_u32(), FlowValId.out_at(branch.raw_u32()).unwrap().raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(loop_body, head));
+    parent.nodes = g.push_extra_words([owner.raw_u32()].as_slice());
+    parent.results = g.push_extra_words([FlowValId.out_at(owner.raw_u32()).unwrap().raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(root, parent));
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert_eq(rotate.rotate_pretested_loops(g.ref).unwrap(), 1usize);
+    let empty = g.region_row(skip).unwrap();
+    std.panic.assert_eq(g.extra_word(empty.results.start_usize()).unwrap(), start.raw_u32());
+    let info = unroll.analyze_counted_theta(g.ref, branch).unwrap();
+    std.panic.assert(info.iv_init == start and info.step == 1u64);
+    std.panic.assert_eq(rotate.rotate_pretested_loops(g.ref).unwrap(), 0usize);
+}

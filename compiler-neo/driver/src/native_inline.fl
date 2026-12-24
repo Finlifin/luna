@@ -61,6 +61,7 @@ use luna_flow_ir.{
     is_hot_inline_profitable,
     optimize_tail_calls_and_tre,
     promote_stack_slots_to_ssa,
+    rotate_pretested_loops,
     run_flow_sccp_and_copy_prop,
     slp_vectorize_graph,
     unroll_counted_loops,
@@ -2421,9 +2422,13 @@ fn optimize_flow_midend(
         },
     }
 
+    var rotated = 0usize;
     -- Number memory reads after address canonicalization and before
     -- the second path-sensitive pass consumes equivalent predicates.
     if profile == .max_opt {
+        rotated = rotate_pretested_loops(graph)! {
+            e => return error fail_midend(fc, decl, "max-opt loop rotation", e'tag_name),
+        }
         let _ = eliminate_local_redundancies(graph)! {
             e => return error fail_midend(fc, decl, "max-opt local cse", e'tag_name),
         }
@@ -2462,6 +2467,7 @@ fn optimize_flow_midend(
         }
         var counters = timings.OptStats {
             slots: _m2r.slots_promoted,
+            rotated: rotated.as(u32),
             loop_guards: _dce_pre.loop_guards_eliminated + _dce_post.loop_guards_eliminated,
             bounds_hoisted: _hoist.bounds_guards_hoisted,
             invariants: _hoist.total_hoisted(),

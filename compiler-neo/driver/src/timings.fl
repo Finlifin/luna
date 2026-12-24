@@ -44,6 +44,7 @@ fn opt_enabled() -> bool = enabled_flag(OPT_ENV_CACHE.ref, "LUNA_OPT_STATS");
 struct OptStats {
     slots: u32 = 0u32,
     loop_guards: u32 = 0u32,
+    rotated: u32 = 0u32,
     bounds_hoisted: u32 = 0u32,
     invariants: u32 = 0u32,
     slp: u32 = 0u32,
@@ -60,10 +61,10 @@ impl OptStats {
         eprintln(
             "opt-stats phase={} sym={} decl={} slots_promoted={} loop_guards_eliminated={} bce_hoisted={} "
             "licm_hoisted={} slp_packed={} loop_vectorized={} scan_vectorized={} loop_unrolled={} "
-            "loop_blocked_alias={} loop_blocked_trap_or_purity={}",
+            "loop_blocked_alias={} loop_blocked_trap_or_purity={} loops_rotated={}",
             phase, sym.raw_u32(), decl.raw_u32(), self.slots, self.loop_guards, self.bounds_hoisted,
             self.invariants, self.slp, self.loops, self.scans, self.unrolled, self.blocked_by_alias,
-            self.blocked_by_trap_or_purity,
+            self.blocked_by_trap_or_purity, self.rotated,
         )! {
             _ => {},
         }
