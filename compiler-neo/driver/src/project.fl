@@ -54,21 +54,24 @@ pub struct FileStamp {
     pub path: String,
     pub size: u64,
     pub mtime_secs: i64,
+    pub mtime_nanos: i64 = 0i64,
+    pub ctime_secs: i64 = 0i64,
+    pub ctime_nanos: i64 = 0i64,
     pub inode: u64,
     pub dev: u64,
 }
 
 pub fn stat_file(path: str) -> !DriverErr FileStamp {
-    let meta = std.fs.metadata(path)! {
-        _ => return error DriverErr.IoFailed,
-    }
-    return error DriverErr.IoFailed while not meta.is_file();
+    let meta = native_hotpatch.stat_file_stamp(path).ok_or(DriverErr.IoFailed)!;
     FileStamp {
         path: String.from_str(path),
-        size: meta.len(),
-        mtime_secs: meta.modified_secs(),
-        inode: meta.inode(),
-        dev: meta.dev(),
+        size: meta.size,
+        mtime_secs: meta.mtime_sec,
+        mtime_nanos: meta.mtime_nsec,
+        ctime_secs: meta.ctime_sec,
+        ctime_nanos: meta.ctime_nsec,
+        inode: meta.ino,
+        dev: meta.dev,
     }
 }
 
@@ -83,14 +86,11 @@ pub fn collect_file_stamps(paths: Slice<str>) -> !DriverErr Vec<FileStamp> {
 pub fn stamps_match(stamps: Slice<FileStamp>) -> bool {
     for i in 0usize..stamps.len() {
         let stamp = stamps[i];
-        let meta = std.fs.metadata(stamp.path.as_str())! {
-            _ => return false,
-        }
-        return false while not meta.is_file()
-            or meta.len() != stamp.size.*
-            or meta.modified_secs() != stamp.mtime_secs.*
-            or meta.inode() != stamp.inode.*
-            or meta.dev() != stamp.dev.*;
+        let meta? = native_hotpatch.stat_file_stamp(stamp.path.as_str()) else { return false; }
+        return false while meta.size != stamp.size.*
+            or meta.mtime_sec != stamp.mtime_secs.* or meta.mtime_nsec != stamp.mtime_nanos.*
+            or meta.ctime_sec != stamp.ctime_secs.* or meta.ctime_nsec != stamp.ctime_nanos.*
+            or meta.ino != stamp.inode.* or meta.dev != stamp.dev.*;
     }
     true
 }
@@ -124,20 +124,22 @@ fn read_u64_le(data: Slice<u8>, pos: usize) -> ?u64 {
     v
 }
 
-fn stamps_seal(payload: Slice<u8>) -> Digest256 {
+fn stamps_seal(payload: Slice<u8>, identity: Digest256) -> Digest256 {
     var h = Blake3Hasher.new();
-    h.write_str("luna.flst.v1");
+    h.write_str("luna.flst.v2");
+    let scope = identity.bytes;
+    h.write_bytes(scope.as_slice());
     h.write_bytes(payload);
     h.finish_256()
 }
 
-pub fn encode_stamps(key: Digest256, stamps: Slice<FileStamp>) -> Vec<u8> {
+pub fn encode_stamps(key: Digest256, stamps: Slice<FileStamp>, .identity: Digest256 = Digest256.ZERO) -> Vec<u8> {
     var out = Vec<u8>.new();
     out.push(70u8); -- 'F'
     out.push(76u8); -- 'L'
     out.push(83u8); -- 'S'
     out.push(84u8); -- 'T'
-    push_u32_le(out.ref, 1u32);
+    push_u32_le(out.ref, 2u32);
     var key_bytes = key.bytes;
     out.extend_from_slice(key_bytes.as_slice());
     push_u32_le(out.ref, stamps.len().as(u32));
@@ -150,22 +152,25 @@ pub fn encode_stamps(key: Digest256, stamps: Slice<FileStamp>) -> Vec<u8> {
         push_u64_le(out.ref, stamp.mtime_secs.*'bitvec.as(u64));
         push_u64_le(out.ref, stamp.inode.*);
         push_u64_le(out.ref, stamp.dev.*);
+        push_u64_le(out.ref, stamp.mtime_nanos.*'bitvec.as(u64));
+        push_u64_le(out.ref, stamp.ctime_secs.*'bitvec.as(u64));
+        push_u64_le(out.ref, stamp.ctime_nanos.*'bitvec.as(u64));
     }
-    var seal = stamps_seal(out.as_slice()).bytes;
+    var seal = stamps_seal(out.as_slice(), identity).bytes;
     out.extend_from_slice(seal.as_slice());
     out
 }
 
-pub fn decode_stamps(bytes: Slice<u8>) -> ?Tuple<Digest256, Vec<FileStamp>> {
+pub fn decode_stamps(bytes: Slice<u8>, .identity: Digest256 = Digest256.ZERO) -> ?Tuple<Digest256, Vec<FileStamp>> {
     return null while bytes.len() < 76usize;
     return null while bytes[0usize].* != 70u8
         or bytes[1usize].* != 76u8
         or bytes[2usize].* != 83u8
         or bytes[3usize].* != 84u8;
-    return null while read_u32_le(bytes, 4usize)? != 1u32;
+    return null while read_u32_le(bytes, 4usize)? != 2u32;
 
     let payload_end = bytes.len() - 32usize;
-    let computed = stamps_seal(bytes.slice(0usize, payload_end)?).bytes;
+    let computed = stamps_seal(bytes.slice(0usize, payload_end)?, identity).bytes;
     for i in 0usize..32usize {
         return null while computed[i].* != bytes[payload_end + i].*;
     }
@@ -176,12 +181,13 @@ pub fn decode_stamps(bytes: Slice<u8>) -> ?Tuple<Digest256, Vec<FileStamp>> {
     }
     let key = Digest256 { bytes: key_bytes }
     let count = read_u32_le(bytes, 40usize)?.as(usize);
+    return null while count > (payload_end - 44usize) / 60usize;
     var pos = 44usize;
     var stamps = Vec<FileStamp>.with_capacity(count);
     for _ in 0usize..count {
         let plen = read_u32_le(bytes, pos)?.as(usize);
         pos += 4usize;
-        return null while pos + plen + 32usize > payload_end;
+        return null while pos + plen + 56usize > payload_end;
         let pslice = bytes.slice(pos, pos + plen)?;
         let text = std.text.from_utf8(pslice.ref)! {
             _ => return null,
@@ -191,13 +197,19 @@ pub fn decode_stamps(bytes: Slice<u8>) -> ?Tuple<Digest256, Vec<FileStamp>> {
         let mtime = read_u64_le(bytes, pos + 8usize)?'bitvec.as(i64);
         let inode = read_u64_le(bytes, pos + 16usize)?;
         let dev = read_u64_le(bytes, pos + 24usize)?;
-        pos += 32usize;
+        let mt_ns = read_u64_le(bytes, pos + 32usize)?'bitvec.as(i64);
+        let ct = read_u64_le(bytes, pos + 40usize)?'bitvec.as(i64);
+        let ct_ns = read_u64_le(bytes, pos + 48usize)?'bitvec.as(i64);
+        pos += 56usize;
         stamps
             .push(
                 FileStamp {
                     path: String.from_str(text),
                     size: size,
                     mtime_secs: mtime,
+                    mtime_nanos: mt_ns,
+                    ctime_secs: ct,
+                    ctime_nanos: ct_ns,
                     inode: inode,
                     dev: dev,
                 },
@@ -213,6 +225,7 @@ fn feed_package_tier(
     map: *SourceMap,
     file_start: usize,
     file_end: usize,
+    .metadata_only: bool = false,
 ) {
     feed(hash, pkg.name.as_str());
     feed(hash, pkg.entry_file.as_str());
@@ -226,8 +239,45 @@ fn feed_package_tier(
     for i in file_start..file_end {
         let fid = FileId.from_raw(i.as(u32)).unwrap();
         feed(hash, map.name(fid).unwrap_or(""));
-        feed(hash, map.text(fid).unwrap_or(""));
+        if not metadata_only { feed(hash, map.text(fid).unwrap_or("")); }
     }
+}
+
+
+-- Only memoize a complete, ordered sysroot. File discovery still runs on
+-- every request. A stale stamp, a changed package graph or an overlay
+-- goes through the same content hash as a cold build.
+fn read_sysroot_key(
+    path: str, identity: Digest256, map: *SourceMap, count: usize, before: i64,
+) -> ?Digest256 {
+    let record = native_hotpatch.read_file_exact_bytes(path)?;
+    let (key, stamps) = decode_stamps(record.as_slice(), .identity = identity)?;
+    return null while stamps.len() != count or count == 0usize;
+    for i in 0usize..count {
+        let file = FileId.from_raw(i.as(u32))?;
+        let stamp = stamps[i];
+        return null while map.name(file)? != stamp.path.as_str() or stamp.ctime_secs.* >= before
+            or stamp.mtime_secs.* >= before or map.text(file)?.byte_length() != stamp.size.*;
+    }
+    if stamps_match(stamps.as_slice()) { key } else { null }
+}
+
+fn publish_sysroot_key(
+    path: str, identity: Digest256, key: Digest256, map: *SourceMap, count: usize, before: i64,
+) {
+    var stamps = Vec<FileStamp>.with_capacity(count);
+    for i in 0usize..count {
+        let file = FileId.from_raw(i.as(u32)).unwrap();
+        let name? = map.name(file) else { return; }
+        let stamp = stat_file(name)! { _ => return, }
+        -- Reject same-tick and future timestamps. Do not publish a snapshot
+        -- that may have raced an edit during discovery or file reads.
+        return while stamp.ctime_secs >= before or stamp.mtime_secs >= before
+            or stamp.size != map.text(file).unwrap_or("").byte_length();
+        stamps.push(stamp);
+    }
+    let bytes = encode_stamps(key, stamps.as_slice(), .identity = identity);
+    native_pipeline_hydrate.publish_file_atomic(path, bytes.as_slice(), false)! { _ => return, }
 }
 
 fn absolute(path: str) -> !DriverErr String {
@@ -612,6 +662,17 @@ fn read_project(
     var inputs = Vec<PackageSources>.new();
     var name = String.new();
 
+    var root_ranges = Vec<Tuple<usize, usize, usize>>.new();
+    let disk_cache = inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        vfs.is_none() and req.expression.is_empty() and not opts.no_cache and graph.sysroot_count != 0usize
+            and graph.primary_index >= graph.sysroot_count and map.len() == 0usize
+    } else { false }
+    var before = 0i64;
+    if disk_cache {
+        if std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).ok() is now? do {
+            before = now.as_secs().as(i64);
+        }
+    }
     var primary_start = 0usize;
     var primary_end = 0usize;
     var other_boundaries = Vec<String>.new();
@@ -681,7 +742,7 @@ fn read_project(
             primary_start = file_start;
             primary_end = file_end;
         } else if i < graph.sysroot_count {
-            feed_package_tier(sysroot_hash.ref, pkg, map, file_start, file_end);
+            root_ranges.push((i, file_start, file_end));
         } else {
             feed_package_tier(upstream_hash.ref, pkg, map, file_start, file_end);
         }
@@ -702,7 +763,38 @@ fn read_project(
     -- A file revision changes the image key while preserving the
     -- configuration, package order and file-id namespace.
     let configuration = hash.finish_256();
-    let sysroot_key = sysroot_hash.finish_256();
+    var receipt = String.new();
+    var identity = Digest256.ZERO;
+    var root_end = 0usize;
+    var old_key: ?Digest256 = null;
+    if before > 0i64 and not root_ranges.is_empty() {
+        var namespace = Blake3Hasher.new();
+        let prefix = sysroot_hash.finish_256().bytes;
+        namespace.write_bytes(prefix.as_slice());
+        for i in 0usize..root_ranges.len() {
+            let (pkg_idx, start, end) = root_ranges.get(i).unwrap();
+            feed_package_tier(namespace.ref, graph.packages[pkg_idx], map, start, end, .metadata_only = true);
+            root_end = end;
+        }
+        identity = namespace.finish_256();
+        if semantic.effective_cache_dir(req, opts) is dir? do {
+            let raw = identity.bytes;
+            let hex = crypto_hash.to_hex(raw.as_slice());
+            receipt = std.fmt.format("{}/{}.sysroot.flst", dir.as_str(), hex.as_str());
+            old_key = read_sysroot_key(receipt.as_str(), identity, map, root_end, before);
+        }
+    }
+    let sysroot_key = if old_key is cached? do {
+        cached
+    } else {
+        for i in 0usize..root_ranges.len() {
+            let (pkg_idx, start, end) = root_ranges.get(i).unwrap();
+            feed_package_tier(sysroot_hash.ref, graph.packages[pkg_idx], map, start, end);
+        }
+        let key = sysroot_hash.finish_256();
+        if not receipt.is_empty() { publish_sysroot_key(receipt.as_str(), identity, key, map, root_end, before); }
+        key
+    }
     -- Hash source bytes once. The fixed-width child digests cover all
     -- transitive inputs, while the configuration still describes file
     -- identities independently of their current contents.
@@ -1182,8 +1274,23 @@ test two_tier_keys_and_file_stamps_track_upstream_independently_of_primary {
     let (decoded_key, decoded_stamps) = decode_stamps(encoded.as_slice()).unwrap();
     std.panic.assert_eq(decoded_key, proj3.upstream_key);
     std.panic.assert_eq(decoded_stamps.len(), 2usize);
+    std.panic.assert(decode_stamps(encoded.as_slice(), .identity = proj3.upstream_key).is_none());
     std.panic.assert(stamps_match(decoded_stamps.as_slice()));
 
+    let identity = Digest256.blake3_str("sysroot-source-scope");
+    let receipt = std.fmt.format("{}/inputs.flst", root.as_str());
+    var check_map = SourceMap.new();
+    let _ = check_map.add(dep_lib.as_str(), "pub const value: u32 = 20u32;\n");
+    publish_sysroot_key(receipt.as_str(), identity, proj3.upstream_key, check_map.ref, 1usize, i64.MAX);
+    std.panic.assert(read_sysroot_key(receipt.as_str(), identity, check_map.ref, 1usize, i64.MAX) == proj3.upstream_key);
+    std.panic.assert(read_sysroot_key(receipt.as_str(), identity, check_map.ref, 1usize, 0i64).is_none());
+    std.panic.assert(read_sysroot_key(receipt.as_str(), Digest256.ZERO, check_map.ref, 1usize, i64.MAX).is_none());
+    std.panic.assert(read_sysroot_key(receipt.as_str(), identity, check_map.ref, 2usize, i64.MAX).is_none());
+    let replacement = std.fmt.format("{}/next.fl", root.as_str());
+    std.fs.write_str(replacement.as_str(), "pub const value: u32 = 21u32;\n").unwrap();
+    std.fs.rename(replacement.as_str(), dep_lib.as_str()).unwrap();
+    std.panic.assert(read_sysroot_key(receipt.as_str(), identity, check_map.ref, 1usize, i64.MAX).is_none());
+    std.fs.remove_file(receipt.as_str()).unwrap();
     -- Tampering the sealed stamp blob must be rejected.
     encoded.as_slice()[12usize].* = builtin.math.bit_xor(encoded.as_slice()[12usize].*, 1u8);
     std.panic.assert(decode_stamps(encoded.as_slice()).is_none());
