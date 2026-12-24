@@ -5,7 +5,7 @@
 -}
 use cfg.{Cfg, Region}
 use luna_base.{DeclId, ExtraSlice}
-use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, PatId, RawOp, RawPatOp}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, RawPatOp}
 use luna_fcu.Fcu;
 use luna_pool.{EffectRowId, RawTermTag, TermId}
 use passes.VerifyErr;
@@ -840,6 +840,18 @@ impl Program {
                 Event {}
             },
             .error_op(.propagate(_)) => Event { error_exit: true },
+            .error_op(.handle { after, handlers, ... }) => {
+                -- A suffix catch consumes every miss. Otherwise a missing
+                -- or partial member plan leaves an implicit return edge.
+                return Event {} while after.is_some();
+                for i in 0usize..handlers.len_usize() / 2usize {
+                    let raw = body.extra_slice()[handlers.start_usize() + 2usize * i + 1usize].*;
+                    let plan? = MatchPlanIdx.new(raw) else { return Event { error_exit: true } }
+                    let row = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
+                    return Event { error_exit: true } while not row.is_exhaustive;
+                }
+                Event {}
+            },
             _ => {
                 let (barrier, handle) = effectful(fc, body, graph, id)!;
                 Event { barrier: barrier, barrier_handle: handle }

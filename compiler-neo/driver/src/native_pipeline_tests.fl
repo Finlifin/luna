@@ -3889,6 +3889,66 @@ test native_direct_lexical_return {
     assert_native_tpde_and_max_opt_exit("lexical-return", source, 42i32, .sysroot = "library");
 }
 
+test native_lexical_error_exit_preserves_nested_cleanup {
+    -- A success appends 4. Item, row and root destructors append 3, 2
+    -- and 1. Propagation cuts off iteration before the second 4.
+    let source =
+        "use std.prelude.*;\n"
+        "enum OuterErr { Broken }\n"
+        "enum SourceErr { Missing, Full(u32) }\n"
+        "struct Ticket { trace: *u64, digit: u64 }\n"
+        "impl Drop for Ticket {\n"
+        "    fn drop(*self) {\n"
+        "        let trace = self.trace.*;\n"
+        "        trace.* = trace.* * 10u64 + self.digit.*;\n"
+        "    }\n"
+        "}\n"
+        "struct Batch { a: u64, b: u64, c: u64 }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn read(stop: bool, missing: bool) -> !SourceErr u32 {\n"
+        "    return error SourceErr.Full(71u32) while stop;\n"
+        "    return error SourceErr.Missing while missing;\n"
+        "    4u32\n"
+        "}\n"
+        "fn page(trace: *u64, stop: bool, partial: bool) -> ![OuterErr, SourceErr] Batch {\n"
+        "    let root = Ticket { trace: trace, digit: 1u64 }\n"
+        "    for i in 0usize..2usize {\n"
+        "        let row = Ticket { trace: trace, digit: 2u64 }\n"
+        "        for j in 0usize..2usize {\n"
+        "            let item = Ticket { trace: trace, digit: 3u64 }\n"
+        "            let fail = stop and i == 0usize and j == 1usize;\n"
+        "            let value = if partial {\n"
+        "                read(fail, true)! { SourceErr.Missing => 4u32, }\n"
+        "            } else {\n"
+        "                read(fail, false)!\n"
+        "            }\n"
+        "            trace.* = trace.* * 10u64 + value.as(u64);\n"
+        "        }\n"
+        "    }\n"
+        "    Batch { a: 11u64, b: 22u64, c: 33u64 }\n"
+        "}\n"
+        "fn check(partial: bool) -> i32 {\n"
+        "    var trace = 0u64;\n"
+        "    page(trace.ref, true, partial) match {\n"
+        "        error SourceErr.Full(71u32) => {},\n"
+        "        error _ => return 11i32,\n"
+        "        _! => return 12i32,\n"
+        "    }\n"
+        "    return 13i32 while trace != 43321u64;\n"
+        "    trace = 0u64;\n"
+        "    let batch = page(trace.ref, false, partial)! { _ => return 14i32, }\n"
+        "    return 15i32 while trace != 43432434321u64;\n"
+        "    return 16i32 while batch.a != 11u64 or batch.b != 22u64 or batch.c != 33u64;\n"
+        "    42i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let direct = check(false);\n"
+        "    return direct while direct != 42i32;\n"
+        "    check(true)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("lexical-error", source, 42i32, .sysroot = "library");
+}
+
 test native_spill_loop_entry_preserves_arguments {
     let source =
         "fn parse(input: str) -> i32 { "

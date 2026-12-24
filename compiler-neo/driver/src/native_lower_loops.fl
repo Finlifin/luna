@@ -1877,11 +1877,9 @@ impl:loops FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
-        if self.arm_out_ptr.is_some() {
-            if self.direct_return.* is dest? do {
-                self.publish_direct_return(rid, dest, val_opt_in, span, inst)!;
-                return self.emit_const_unit(rid, span);
-            }
+        if self.lexical_return_channel() is dest? do {
+            self.publish_direct_return(rid, dest, val_opt_in, span, inst)!;
+            return self.emit_const_unit(rid, span);
         }
         var val_opt = val_opt_in;
         if val_opt.is_none() and self.fc.*.pool.tag_of(self.fn_ret_term.*) == RawTermTag.error_qualified {

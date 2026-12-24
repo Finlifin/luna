@@ -600,10 +600,14 @@ impl:calls FlowLowerer {
         include_ok: bool,
         span: ItemRelSpan,
         origin: ?IirInstId,
+        .destination: ?FlowValId = null,
     ) -> !DriverErr FlowValId {
         let pool = self.fc.*.pool;
-        let dst_sz = flow_value_size_bytes(pool, self.layouts.*, dst_row);
-        let out_slot = self.alloc_root_stack_slot(dst_sz, span);
+        let out_slot = if destination is slot? do {
+            slot
+        } else {
+            self.alloc_root_stack_slot(flow_value_size_bytes(pool, self.layouts.*, dst_row), span)
+        }
         let src_tag = self.emit_mem_load(rid, src_slot, 0i32, self.ty_u64.*, false, span, origin);
 
         let n_src = pool.extra_slice(src_row).len_usize();
@@ -707,16 +711,38 @@ impl:calls FlowLowerer {
         self.emit_err_wrap_node(rid, p_opt, tag_u32, payload_w, ty, span, inst)
     }
 
+    -- Direct handler arms return void at the machine boundary. Source
+    -- returns and residual errors both target the enclosing IIR function.
+    fn lexical_return_channel(*self) -> ?FlowValId {
+        return null while self.arm_out_ptr.is_none();
+        self.direct_return.*
+    }
+
+    fn error_return_term(*self) -> TermId {
+        return self.fn_ret_term.* while self.lexical_return_channel().is_none();
+        effective_return_term(self.fc.*.pool, self.unit.*)
+    }
+
     fn emit_propagate_error_exit(
         *self,
         rid: FlowRegionId,
         err_slot: FlowValId,
         src_row: TermId,
         span: ItemRelSpan,
-        origin: ?IirInstId,
+        origin: IirInstId,
     ) -> !DriverErr void {
         let pool = self.fc.*.pool;
-        let target_row = self.fn_ret_term.*;
+        let target_row = self.error_return_term();
+        if self.lexical_return_channel() is dest? do {
+            -- The success types may differ arbitrarily. Write just the
+            -- selected error (including its remapped tag) into the frame
+            -- before publishing the transfer, without copying either slot.
+            let out = self.emit_ptr_offset(rid, dest, 8i32, self.ty_u64.*, span, origin);
+            let _ = self.emit_retag_error_slot(
+                rid, err_slot, src_row, target_row, false, span, origin, .destination = out,
+            )!;
+            return self.finish_direct_return(rid, dest, span, origin);
+        }
         let same_row = error_rows_same_tag_map(pool, src_row, target_row);
         let out_slot = if same_row {
             err_slot
@@ -780,6 +806,7 @@ impl:calls FlowLowerer {
         src_row: TermId,
         ec: Catch,
         ty: TypeId,
+        unwind_drops: ?InstList,
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr void {
@@ -936,7 +963,10 @@ impl:calls FlowLowerer {
                     self.emit_mem_store(fallback_rid, slot, av, ty, 0i32, false, span, last_inst);
                 }
             }
-        } else if pool.tag_of(self.fn_ret_term.*) == RawTermTag.error_qualified {
+        } else if pool.tag_of(self.error_return_term()) == RawTermTag.error_qualified {
+            if unwind_drops is drops? do {
+                self.emit_unwind_cleanup_drops(fallback_rid, drops)!;
+            }
             self.emit_propagate_error_exit(fallback_rid, err_slot, src_row, span, inst)!;
         } else {
             self.emit_runtime_trap(fallback_rid, span, inst);
@@ -988,10 +1018,11 @@ impl:calls FlowLowerer {
         let st_slice = ch_all.slice(0usize, pair.count).unwrap();
 
         if ec.propagates {
-            let same_tags = error_rows_same_tag_map(pool, src_row, self.fn_ret_term.*);
+            let same_tags = error_rows_same_tag_map(pool, src_row, self.error_return_term());
             let err_max = error_row_err_max_payload_bytes(pool, self.layouts.*, src_row);
             let can_fast_prop =
                 unwind_drops.is_none()
+                    and self.lexical_return_channel().is_none()
                     and same_tags
                     and self.effect_scopes.is_empty()
                     and ((self.fn_ret_abi.* == FLOW_RET_ABI_PAIR16 and err_max <= 8u32)
@@ -1072,7 +1103,7 @@ impl:calls FlowLowerer {
         let crid = self.alloc_child_region(rid, .gamma);
         let err_arg = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
         self.set_region_args(crid, [err_arg].as_slice())!;
-        self.lower_catch_region(crid, err_arg, src_row, ec, ty, span, inst)!;
+        self.lower_catch_region(crid, err_arg, src_row, ec, ty, unwind_drops, span, inst)!;
 
         let vin = [src];
         let aux = [0u32, crid.raw_u32(), ok_w, self.fn_ret_abi.*];
@@ -2257,8 +2288,6 @@ impl:calls FlowLowerer {
     fn publish_direct_return(
         *self, rid: FlowRegionId, dest: FlowValId, value: ?FlowValId, span: ItemRelSpan, inst: IirInstId,
     ) -> !DriverErr void {
-        let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
-        let word = self.ty_u64.*;
         let term = effective_return_term(self.fc.*.pool, self.unit.*);
         let ty = TypeId.from_term(self.fc.*.pool, term).ok_or(DriverErr.CompilationFailed)!;
         if value is v? do {
@@ -2267,6 +2296,14 @@ impl:calls FlowLowerer {
             let ok = self.emit_err_wrap_node(rid, null, 0u32, 0u32, ty, span, inst);
             self.emit_mem_store(rid, dest, ok, ty, 8i32, false, span, inst);
         }
+        self.finish_direct_return(rid, dest, span, inst)
+    }
+
+    fn finish_direct_return(
+        *self, rid: FlowRegionId, dest: FlowValId, span: ItemRelSpan, inst: IirInstId,
+    ) -> !DriverErr void {
+        let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+        let word = self.ty_u64.*;
         let marker = self.emit_const_int(rid, word, 1u64, span);
         self.emit_mem_store(rid, dest, marker, word, 0i32, false, span, inst);
         self.emit_restore_all_effect_scopes(rid, span, inst);
@@ -2938,7 +2975,7 @@ impl:calls FlowLowerer {
             .assign_place(st) => {
                 return self.lower_assign_place_with_drops(rid, st, cl.drops, val_span, cl.value);
             },
-            .error_elim(ec) if ec.propagates and self.cleanup_has_unwind_drops(cl.drops) => {
+            .error_elim(ec) if self.cleanup_has_unwind_drops(cl.drops) => {
                 let val = self.lower_error_elim_with_unwind(rid, ec, val_ty, cl.drops, val_span, cl.value)!;
                 self.emit_cleanup_drops(rid, cl.drops)!;
                 return val;
