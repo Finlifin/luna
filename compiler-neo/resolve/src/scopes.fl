@@ -519,7 +519,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 }
 
-pub const FLRES_FORMAT_VERSION: u32 = 3u32;
+pub const FLRES_FORMAT_VERSION: u32 = 4u32;
 
 pub enum FlresErr {
     InvalidMagic,
@@ -561,6 +561,14 @@ pub struct FlresDeferredSource {
 
 derive Clone, Copy, Eq, Debug for FlresDeferredSource;
 
+pub struct TemplateRange {
+    offset: usize,
+    words: usize,
+    digest: Digest256,
+}
+
+derive Clone, Copy for TemplateRange;
+
 pub struct FlresMeta {
     pub abi_hash: Digest128,
     pub upstream_key: Digest256,
@@ -579,6 +587,7 @@ pub struct FlresMeta {
     -- layer interprets the words. Symbol identities follow this remap.
     pub template_symbols: Vec<SymId> = Vec<SymId>.new(),
     pub template_words: Vec<u32> = Vec<u32>.new(),
+    pub deferred_template: ?TemplateRange = null,
     pub module_paths: Vec<SymId>,
 }
 
@@ -988,7 +997,7 @@ fn parallel_chunks(payload: Slice<u8>, count: usize, workers: usize) -> ?Vec<Dig
 
 fn flres_seal(payload: Slice<u8>, jobs: u16) -> Digest256 {
     var h = Blake3Hasher.new();
-    h.write_str("luna.flres.v3");
+    h.write_str("luna.flres.v4");
     h.write_u64(payload.len().as(u64));
     let count = if payload.is_empty() { 0usize } else { (payload.len() - 1usize) / FLRES_CHUNK + 1usize }
     let workers = jobs.as(usize).min(count);
@@ -1210,15 +1219,19 @@ pub fn encode_flres(
     for i in 0usize..meta.template_symbols.len() {
         body.put_u32(strs.ref.intern_sym(meta.template_symbols.get(i).unwrap(), strings)!);
     }
+    return error FlresErr.InvalidRecord while meta.deferred_template.is_some()
+        or meta.template_words.len() > u32.MAX.as(usize);
     body.put_u32(meta.template_words.len().as(u32));
 
-    -- Assemble header + string table + file table + payload + 32B BLAKE3 seal
+    -- A sealed index binds both the byte range and digest of the
+    -- deferred HIR. Signature readers never need to touch that range.
     var out = FlresWriter.new();
     out.put_u8(70u8); -- 'F'
     out.put_u8(76u8); -- 'L'
     out.put_u8(82u8); -- 'R'
     out.put_u8(83u8); -- 'S'
     out.put_u32(FLRES_FORMAT_VERSION);
+    out.put_u32(0u32);
     var abi = meta.abi_hash.*.bytes;
     var ukey = meta.upstream_key.*.bytes;
     var merkle = meta.flimg_merkle.*.bytes;
@@ -1239,8 +1252,14 @@ pub fn encode_flres(
         out.put_u32(files.path_syms.get(i).unwrap());
     }
 
-    out.bytes.reserve(body.bytes.len() + meta.template_words.len() * 4usize + 32usize);
+    out.bytes.reserve(body.bytes.len() + meta.template_words.len() * 4usize + 64usize);
     out.put_slice(body.bytes.as_slice());
+    let end = out.bytes.len();
+    return error FlresErr.InvalidRecord while end > u32.MAX.as(usize) - 64usize;
+    let offset = end + 64usize;
+    let word = offset.as(u32).to_le_bytes();
+    for i in 0usize..4usize { out.bytes.set(8usize + i, word[i].*); }
+    for _ in 0usize..64usize { out.put_u8(0u8); }
     if not meta.template_words.is_empty() {
         inline if build.target.is_little_endian() {
             -- A plain u32 array has no padding. Its native bytes already
@@ -1255,9 +1274,70 @@ pub fn encode_flres(
         }
     }
 
-    var seal = flres_seal(out.bytes.as_slice(), jobs).bytes;
-    out.put_slice(seal.as_slice());
+    let contents = out.bytes.as_slice();
+    let payload = contents.slice(offset, contents.len()).unwrap();
+    let tail = flres_seal(payload, jobs).bytes;
+    for i in 0usize..32usize { out.bytes.set(end + i, tail[i].*); }
+    let seal = flres_seal(out.bytes.as_slice().slice(0usize, end + 32usize).unwrap(), jobs).bytes;
+    for i in 0usize..32usize { out.bytes.set(end + 32usize + i, seal[i].*); }
     out.bytes
+}
+
+fn template_offset(bytes: Slice<u8>) -> !FlresErr usize {
+    var r = FlresReader.new(bytes, bytes.len());
+    r.pos = 8usize;
+    let offset = r.read_u32()!.as(usize);
+    return error FlresErr.Truncated while offset < 156usize;
+    offset
+}
+
+fn decode_template_words(bytes: Slice<u8>, range: TemplateRange, jobs: u16) -> !FlresErr Vec<u32> {
+    return error FlresErr.Truncated while bytes.len() != range.words * 4usize;
+    return error FlresErr.ChecksumMismatch while flres_seal(bytes, jobs) != range.digest;
+    var words = Vec<u32>.with_capacity(range.words);
+    return words while bytes.is_empty();
+    inline if build.target.is_little_endian() {
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(words.as_ptr().addr(), bytes.ptr().addr(), bytes.len());
+            words.set_len(range.words);
+        }
+    } else {
+        var reader = FlresReader.new(bytes, bytes.len());
+        for _ in 0usize..range.words { words.push(reader.read_u32()!); }
+    }
+    words
+}
+
+impl FlresMeta {
+    -- A replacement between opens is harmless. The exact length and
+    -- digest must match the index already consumed by this session.
+    pub fn load_templates(*self, path: str, jobs: u16) -> !FlresErr void
+    where
+        outcomes
+            modify(self)
+                and read(path, .heap, .external)
+                and write(.heap, .external)
+                and kill(self.template_words.buffer(), .heap, .external)
+                and system(),
+    {
+        let range? = self.deferred_template.* else { return; }
+        var file = File.open_str(path)! { _ => return error FlresErr.IoFailed, }
+        let stat = file.stat_raw()! { _ => return error FlresErr.IoFailed, }
+        let length = range.words * 4usize;
+        return error FlresErr.InvalidRecord while stat.size() < 0i64
+            or stat.size().as(u64) != (range.offset + length).as(u64);
+        let _ = file.seek(range.offset.as(i64), 0i32)! { _ => return error FlresErr.IoFailed, }
+        var data = Vec<u8>.new();
+        if length <= 268435456usize {
+            file.as(Reader).read_exact(data.ref, length)! { _ => return error FlresErr.IoFailed, }
+        } else {
+            let _ = file.as(Reader).read_to_end(data.ref)! { _ => return error FlresErr.IoFailed, }
+        }
+        file.close()! { _ => return error FlresErr.IoFailed, }
+        let words = decode_template_words(data.as_slice(), range, jobs)!;
+        self.template_words.* = words;
+        self.deferred_template.* = null;
+    }
 }
 
 pub fn decode_flres(
@@ -1267,6 +1347,7 @@ pub fn decode_flres(
     .expected_abi: ?Digest128 = null,
     .expected_key: ?Digest256 = null,
     .jobs: u16 = 1u16,
+    .defer_templates: bool = false,
 ) -> !FlresErr FlresBundle
 where
     outcomes
@@ -1276,7 +1357,7 @@ where
             and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
             and system(),
 {
-    -- Verify magic, version, and trailing BLAKE3 seal BEFORE allocating from untrusted counts.
+    -- Verify the sealed index before allocating from untrusted counts.
     return error FlresErr.Truncated while bytes.len() < 120usize;
     return error FlresErr.InvalidMagic while bytes[0usize].* != 70u8
         or bytes[1usize].* != 76u8
@@ -1290,14 +1371,16 @@ where
     let version = builtin.math.bit_or(builtin.math.bit_or(v0, v1), builtin.math.bit_or(v2, v3));
     return error FlresErr.UnsupportedVersion while version != FLRES_FORMAT_VERSION;
 
-    let payload_end = bytes.len() - 32usize;
+    let offset = template_offset(bytes)!;
+    return error FlresErr.Truncated while offset > bytes.len();
+    let payload_end = offset - 32usize;
     let computed = flres_seal(bytes.slice(0usize, payload_end).unwrap(), jobs).bytes;
     for i in 0usize..32usize {
         return error FlresErr.ChecksumMismatch while computed[i].* != bytes[payload_end + i].*;
     }
 
     var r = FlresReader.new(bytes, payload_end);
-    r.pos = 8usize;
+    r.pos = 12usize;
     let abi_hash = r.read_digest128()!;
     let upstream_key = r.read_digest256()!;
     let flimg_merkle = r.read_digest256()!;
@@ -1596,26 +1679,15 @@ where
         template_symbols.push(remap_sym(sym_slice, r.read_u32()!)!);
     }
     let nwords = r.read_u32()!.as(usize);
-    return error FlresErr.Truncated while nwords > r.remaining() / 4usize;
-    var template_words = Vec<u32>.with_capacity(nwords);
-    if nwords != 0usize {
-        inline if build.target.is_little_endian() {
-            -- The section need not be naturally aligned. Copy into the
-            -- checked, fresh allocation before constructing a word view.
-            let span_bytes = nwords * 4usize;
-            unsafe {
-                builtin.mem.copy_bytes_nonoverlapping(
-                    template_words.as_ptr().addr(), bytes.ptr().addr() + r.pos, span_bytes,
-                );
-                template_words.set_len(nwords);
-            }
-            r.pos += span_bytes;
-        } else {
-            for _ in 0usize..nwords { template_words.push(r.read_u32()!); }
-        }
-    }
-
+    let digest = r.read_digest256()!;
     return error FlresErr.InvalidRecord while r.pos != payload_end;
+    return error FlresErr.InvalidRecord while nwords > (usize.MAX - offset) / 4usize;
+    let range = TemplateRange { offset: offset, words: nwords, digest: digest }
+    let template_words = if defer_templates {
+        Vec<u32>.new()
+    } else {
+        decode_template_words(bytes.slice(offset, bytes.len()).unwrap(), range, jobs)!
+    }
 
     FlresBundle {
         base: PackageSetBase { tree: tree, next_decl_raw: next_decl_raw, next_scope_raw: next_scope_raw },
@@ -1635,6 +1707,7 @@ where
             package_names: package_names,
             template_symbols: template_symbols,
             template_words: template_words,
+            deferred_template: if defer_templates { range } else { null },
             module_paths: module_paths,
         },
     }
@@ -1656,7 +1729,8 @@ pub fn write_flres_file(
 ) -> !FlresErr void {
     var data = encode_flres(base, meta, sources, strings, .jobs = jobs)!;
     let flags = linux.write_only + linux.create + linux.exclusive;
-    let identity = luna_base.stable_hash64_bytes(data.as_slice().slice(data.len() - 32usize, data.len()).unwrap());
+    let offset = template_offset(data.as_slice())!;
+    let identity = luna_base.stable_hash64_bytes(data.as_slice().slice(offset - 32usize, offset).unwrap());
     for attempt in 0usize..64usize {
         let temp = std.fmt.format("{}.{}-{}-{}.tmp", path, identity, std.process.id(), attempt);
         let file = File.open_with_flags(temp.as_str(), flags, 384u32)! {
@@ -1683,6 +1757,7 @@ pub fn read_flres_file(
     .expected_abi: ?Digest128 = null,
     .expected_key: ?Digest256 = null,
     .jobs: u16 = 1u16,
+    .defer_templates: bool = false,
 ) -> !FlresErr FlresBundle
 where
     outcomes
@@ -1700,7 +1775,16 @@ where
     return error FlresErr.Truncated while stat.size() < 120i64;
     let size = stat.size().as(u64);
     var bytes = Vec<u8>.new();
-    if size <= 268435456u64 {
+    if defer_templates {
+        file.as(Reader).read_exact(bytes.ref, 12usize)! { _ => return error FlresErr.IoFailed, }
+        let offset = template_offset(bytes.as_slice())!;
+        return error FlresErr.Truncated while offset.as(u64) > size;
+        if offset <= 268435456usize {
+            file.as(Reader).read_exact(bytes.ref, offset - 12usize)! { _ => return error FlresErr.IoFailed, }
+        } else {
+            let _ = file.as(Reader).read_to_end(bytes.ref)! { _ => return error FlresErr.IoFailed, }
+        }
+    } else if size <= 268435456u64 {
         file.as(Reader).read_exact(bytes.ref, size.as(usize))! {
             _ => return error FlresErr.IoFailed,
         }
@@ -1712,14 +1796,19 @@ where
         }
     }
     file.close()! { _ => return error FlresErr.IoFailed, }
-    decode_flres(
+    let result = decode_flres(
         bytes.as_slice(),
         sources,
         strings,
         .expected_abi = expected_abi,
         .expected_key = expected_key,
         .jobs = jobs,
-    )
+        .defer_templates = defer_templates,
+    )!;
+    if result.meta.deferred_template is range? do {
+        return error FlresErr.Truncated while (range.offset + range.words * 4usize).as(u64) != size;
+    }
+    result
 }
 
 test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
@@ -1916,6 +2005,24 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
             dst_pool.lookup("inc.fl").unwrap(),
         );
 
+    var deferred = read_flres_file(path.as_str(), dst_map.ref, dst_pool.ref, .defer_templates = true).unwrap();
+    std.panic.assert(deferred.meta.template_words.is_empty());
+    std.panic.assert(deferred.meta.deferred_template.is_some());
+    -- Replace the artifact with a well-formed payload of the same size.
+    -- The held index must reject this generation and stay retryable.
+    meta.template_words.set(1usize, 7u32);
+    write_flres_file(path.as_str(), base.ref, meta.ref, src_map.ref, src_pool.ref).unwrap();
+    std.panic.assert(
+        deferred.ref.meta.load_templates(path.as_str(), 2u16) matches error FlresErr.ChecksumMismatch,
+    );
+    std.panic.assert(deferred.meta.template_words.is_empty());
+    std.panic.assert(deferred.meta.deferred_template.is_some());
+    meta.template_words.set(1usize, 0x12345678u32);
+    write_flres_file(path.as_str(), base.ref, meta.ref, src_map.ref, src_pool.ref).unwrap();
+    deferred.ref.meta.load_templates(path.as_str(), 2u16).unwrap();
+    std.panic.assert(deferred.meta.deferred_template.is_none());
+    std.panic.assert_eq(deferred.ref.meta.template_words[1usize].*, 0x12345678u32);
+
     -- Verify corruption, truncation, bad magic, bad version, ABI mismatch, and key mismatch.
     var raw = encode_flres(base.ref, meta.ref, src_map.ref, src_pool.ref).unwrap();
     std
@@ -1950,6 +2057,11 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
         );
     raw.as_slice()[90usize].* = builtin.math.bit_xor(raw.as_slice()[90usize].*, 1u8);
 
+    let last = raw.len() - 1usize;
+    raw.set(last, 0u8);
+    std.panic.assert(decode_flres(raw.as_slice(), dst_map.ref, dst_pool.ref) matches error FlresErr.ChecksumMismatch);
+    raw.set(last, 255u8);
+
     -- Bad version
     raw.as_slice()[4usize].* = 9u8;
     std
@@ -1958,7 +2070,7 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
             decode_flres(raw.as_slice(), dst_map.ref, dst_pool.ref)
                 matches error FlresErr.UnsupportedVersion,
         );
-    raw.as_slice()[4usize].* = 1u8;
+    raw.as_slice()[4usize].* = FLRES_FORMAT_VERSION.as(u8);
 
     -- Bad magic
     raw.as_slice()[0usize].* = 0u8;
