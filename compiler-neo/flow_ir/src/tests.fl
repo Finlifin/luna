@@ -10369,7 +10369,7 @@ test sccp_boolean_selects_preserve_polarity_and_require_boolean_types {
     let b = test_type_bool(pool.ref);
     let int = test_type_i32(pool.ref);
     let empty = Slice<StateChainId>.empty();
-    for mode in 0usize..6usize {
+    for mode in 0usize..12usize {
         var g = FlowGraph.new(test_phys_key(913u32), SymId.empty);
         let x = g.alloc_region_arg_val().unwrap();
         let y = g.alloc_region_arg_val().unwrap();
@@ -10396,15 +10396,19 @@ test sccp_boolean_selects_preserve_polarity_and_require_boolean_types {
             data: g.encode_packet([x, y].as_slice(), empty, [b].as_slice(), empty, [FlowCmpKind.ult.code()].as_slice()),
         }, w8_cold(), RuntimeEnvId.empty);
         let pred = if mode == 4usize { x } else { FlowValId.out_at(lhs.raw_u32()).unwrap() }
-        let t = when {
-            mode == 0usize or mode >= 4usize => zero,
-            mode == 1usize => rhs,
-            else => one,
-        }
-        let f = when {
-            mode == 0usize or mode >= 4usize => one,
-            mode == 2usize => rhs,
-            else => zero,
+        let (t, f) = when {
+            mode == 1usize => (rhs, zero),
+            mode == 2usize => (one, rhs),
+            mode == 3usize => (one, zero),
+            -- Reuse the predicate on one edge. Check both constants,
+            -- both identity forms and both nonconstant logical forms.
+            mode == 6usize => (zero, lhs),
+            mode == 7usize => (lhs, one),
+            mode == 8usize => (lhs, zero),
+            mode == 9usize => (one, lhs),
+            mode == 10usize => (rhs, lhs),
+            mode == 11usize => (lhs, rhs),
+            else => (zero, one),
         }
         let select = g.append_node(FlowNodeHotRow {
             op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
@@ -10419,13 +10423,17 @@ test sccp_boolean_selects_preserve_polarity_and_require_boolean_types {
         row.results = g.push_extra_words([FlowValId.out_at(select.raw_u32()).unwrap().raw_u32()].as_slice());
         expect_flow_void(g.try_update_region_row(root, row));
         let _ = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
-        if mode == 3usize {
+        if mode == 6usize or mode == 7usize {
+            std.panic.assert(g.op_of(select) == FlowOpKind.const_int);
+            std.panic.assert_eq(g.hot_row(select).unwrap().data, (mode - 6usize).as(u64));
+        } else if mode == 3usize or mode == 8usize or mode == 9usize {
             let result = g.region_row(root).unwrap().results.start_usize();
             std.panic.assert_eq(g.extra_word(result).unwrap(), pred.raw_u32());
-        } else if mode < 3usize {
+        } else if mode < 3usize or mode >= 10usize {
             std.panic.assert(g.op_of(select) == FlowOpKind.bool_logic);
             let pkt = g.decode_packet(select).unwrap();
-            std.panic.assert_eq(g.packet_aux(pkt, 0usize).unwrap(), mode.as(u32));
+            let sub = if mode >= 10usize { mode - 9usize } else { mode }
+            std.panic.assert_eq(g.packet_aux(pkt, 0usize).unwrap(), sub.as(u32));
             std.panic.assert(g.packet_val_in(pkt, 0usize) == pred);
             if mode == 0usize {
                 std.panic.assert_eq(pkt.val_in.len_usize(), 1usize);
@@ -13768,4 +13776,79 @@ test sccp_multi_output_gamma_and_theta_preserves_region_out_owner {
     std.panic.assert_eq(g.packet_val_in(ro_gb_pkt, 0usize).unwrap().raw_u32(), v_gb.raw_u32());
     let ro_th_pkt = g.decode_packet(ro_th).unwrap();
     std.panic.assert_eq(g.packet_val_in(ro_th_pkt, 0usize).unwrap().raw_u32(), v_th.raw_u32());
+}
+
+test sccp_false_latch_runs_effects_once_and_swaps_carried_outputs {
+    var pool = SemanticPool.new();
+    let ty = test_type_i32(pool.ref);
+    let b = test_type_bool(pool.ref);
+    let io = [StateChainId.root_io];
+    let empty = Slice<StateChainId>.empty();
+    for mode in 0usize..2usize {
+        var g = FlowGraph.new(test_phys_key(914u32), SymId.empty);
+        let x = g.alloc_region_arg_val().unwrap();
+        let y = g.alloc_region_arg_val().unwrap();
+        let ptr = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([x.raw_u32(), y.raw_u32(), ptr.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        let a = g.alloc_region_arg_val().unwrap();
+        let c = g.alloc_region_arg_val().unwrap();
+        let body = g.append_region(FlowRegionRow {
+            kind: .theta, purity_bound: .p1, owner_node: null, parent: root,
+            args: g.push_extra_words([a.raw_u32(), c.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        });
+        let store = g.append_node(FlowNodeHotRow {
+            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(true), region: body, result_ty: ty,
+            data: g.encode_packet([ptr, a].as_slice(), io.as_slice(), Slice<TypeId>.empty(),
+                io.as_slice(), [0u32, 4u32].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let pred = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: body, result_ty: b, data: mode.as(u64),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let owner = g.append_node(FlowNodeHotRow {
+            op: .theta_loop, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([x, y].as_slice(), io.as_slice(), [ty, ty].as_slice(),
+                io.as_slice(), [body.raw_u32()].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let first = FlowValId.out_at(owner.raw_u32()).unwrap();
+        let extra = g.append_node(FlowNodeHotRow {
+            op: .region_out, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([first].as_slice(), empty, [ty].as_slice(), empty, [1u32].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        var inner = g.region_row(body).unwrap();
+        inner.owner_node = owner;
+        inner.nodes = g.push_extra_words([store.raw_u32(), pred.raw_u32()].as_slice());
+        inner.results = g.push_extra_words([
+            FlowValId.out_at(pred.raw_u32()).unwrap().raw_u32(), c.raw_u32(), a.raw_u32(),
+        ].as_slice());
+        expect_flow_void(g.try_update_region_row(body, inner));
+        var outer = g.region_row(root).unwrap();
+        outer.nodes = g.push_extra_words([owner.raw_u32(), extra.raw_u32()].as_slice());
+        outer.results = g.push_extra_words([
+            first.raw_u32(), FlowValId.out_at(extra.raw_u32()).unwrap().raw_u32(),
+        ].as_slice());
+        expect_flow_void(g.try_update_region_row(root, outer));
+        verify_flow_graph(g.ref).unwrap();
+        let report = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.mem_store), 1usize);
+        std.panic.assert_eq(report.single_trip_loops_folded, (1usize - mode).as(u32));
+        if mode == 0usize {
+            let results = g.region_row(root).unwrap().results.start_usize();
+            std.panic.assert_eq(g.extra_word(results).unwrap(), y.raw_u32());
+            std.panic.assert_eq(g.extra_word(results + 1usize).unwrap(), x.raw_u32());
+            std.panic.assert(g.hot_row(store).unwrap().region == root);
+            std.panic.assert(g.packet_val_in(g.decode_packet(store).unwrap(), 1usize) == x);
+            std.panic.assert(g.flags_of(extra).unwrap().is_dead);
+        } else {
+            std.panic.assert(g.hot_row(store).unwrap().region == body);
+            std.panic.assert(not g.flags_of(owner).unwrap().is_dead);
+        }
+    }
 }

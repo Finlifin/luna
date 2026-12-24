@@ -74,6 +74,7 @@ pub struct SccpReport {
     pub boolean_selects_reduced: u32,
     pub gammas_folded: u32,
     pub switches_folded: u32,
+    pub single_trip_loops_folded: u32,
     pub trivial_phis_eliminated: u32,
     pub theta_invariants_eliminated: u32,
     pub path_refinements_applied: u32,
@@ -93,6 +94,7 @@ impl SccpReport {
         boolean_selects_reduced: 0u32,
         gammas_folded: 0u32,
         switches_folded: 0u32,
+        single_trip_loops_folded: 0u32,
         trivial_phis_eliminated: 0u32,
         theta_invariants_eliminated: 0u32,
         path_refinements_applied: 0u32,
@@ -104,6 +106,7 @@ impl SccpReport {
             + self.boolean_selects_reduced
             + self.gammas_folded
             + self.switches_folded
+            + self.single_trip_loops_folded
             + self.trivial_phis_eliminated
             + self.theta_invariants_eliminated
             + self.path_refinements_applied
@@ -539,9 +542,20 @@ where
                         );
                     },
                     _ => {
-                        let tl = phi_operand_lat(node_lat, arg_lat, refinements, tv);
-                        let el = phi_operand_lat(node_lat, arg_lat, refinements, ev);
-                        if hot.result_ty.term() == TermId.ty_bool and val_type_of(graph, cv) == hot.result_ty {
+                        -- A repeated Boolean predicate has a known value on
+                        -- each selected edge, even when its producer is effectful.
+                        let boolean = hot.result_ty.term() == TermId.ty_bool and val_type_of(graph, cv) == hot.result_ty;
+                        let tl = if boolean and tv == cv {
+                            LatVal.const_int { value: 1u64, ty: hot.result_ty }
+                        } else {
+                            phi_operand_lat(node_lat, arg_lat, refinements, tv)
+                        }
+                        let el = if boolean and ev == cv {
+                            LatVal.const_int { value: 0u64, ty: hot.result_ty }
+                        } else {
+                            phi_operand_lat(node_lat, arg_lat, refinements, ev)
+                        }
+                        if boolean {
                             if (tl, el) is (
                                 .const_int { value: 1u64, ty: _ }, .const_int { value: 0u64, ty: _ },
                             ) do {
@@ -1945,8 +1959,9 @@ where
     graph.try_update_region_row(rid, next_row)!;
 }
 
--- 将已知命中单臂的 `gamma_branch` / `gamma_switch` 原地拼接至父区域并杀死其余全部未命中臂
-fn try_splice_taken_arm(
+-- Splice a region that executes exactly once. A gamma consumes its selector
+-- before the arm inputs. A theta returns its repeat bit before the carried values.
+fn try_splice_single_region(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     parent_rid: FlowRegionId,
     owner_nid: FlowNodeId,
@@ -1961,9 +1976,14 @@ where
     return false while taken_rid.raw_u32() == parent_rid.raw_u32();
     let pkt? = graph.decode_packet(owner_nid) else { return false; }
     let taken_row? = graph.region_row(taken_rid) else { return false; }
+    let loop_body = graph.op_of(owner_nid) == FlowOpKind.theta_loop;
+    let input_base = if loop_body { 0usize } else { 1usize }
+    let output_base = if loop_body { 1usize } else { 0usize }
     let n_args = taken_row.args.len_usize();
-    return false while pkt.val_in.len_usize() < 1usize + n_args;
-    let n_res = taken_row.results.len_usize();
+    return false while pkt.val_in.len_usize() < input_base + n_args;
+    return false while taken_row.results.len_usize() < output_base;
+    let n_res = taken_row.results.len_usize() - output_base;
+    let result_start = taken_row.results.start_usize() + output_base;
     return false while n_res < pkt.val_out_tys.len_usize();
 
     let owner_out = FlowValId.out_at(owner_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
@@ -1989,11 +2009,11 @@ where
     for ai in 0usize..n_args {
         let arg_w = graph.extra_word(taken_row.args.start_usize() + ai).ok_or(FlowErr.MalformedPacket)!;
         let arg_v = FlowValId.new(arg_w).ok_or(FlowErr.MalformedPacket)!;
-        let in_v = graph.packet_val_in(pkt, 1usize + ai).ok_or(FlowErr.MalformedPacket)!;
+        let in_v = graph.packet_val_in(pkt, input_base + ai).ok_or(FlowErr.MalformedPacket)!;
         remaps.try_push(ValRemapPair { old_val: arg_v, new_val: in_v })!;
     }
     if n_res >= 1usize {
-        let res0_w = graph.extra_word(taken_row.results.start_usize()).ok_or(FlowErr.MalformedPacket)!;
+        let res0_w = graph.extra_word(result_start).ok_or(FlowErr.MalformedPacket)!;
         let res0_v = FlowValId.new(res0_w).ok_or(FlowErr.MalformedPacket)!;
         let resolved0 = lookup_remap(remaps.as_slice(), res0_v);
         remaps.try_push(ValRemapPair { old_val: owner_out, new_val: resolved0 })!;
@@ -2003,7 +2023,7 @@ where
         let out_idx = ro_indices[ri].*;
         let ro_out = FlowValId.out_at(ro_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
         let resk_w =
-            graph.extra_word(taken_row.results.start_usize() + out_idx).ok_or(FlowErr.MalformedPacket)!;
+            graph.extra_word(result_start + out_idx).ok_or(FlowErr.MalformedPacket)!;
         let resk_v = FlowValId.new(resk_w).ok_or(FlowErr.MalformedPacket)!;
         let resolvedk = lookup_remap(remaps.as_slice(), resk_v);
         remaps.try_push(ValRemapPair { old_val: ro_out, new_val: resolvedk })!;
@@ -2243,8 +2263,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     let no? = graph.packet_val_in(pkt, 2usize) else { return false; }
     return false while val_type_of(graph, pred) != hot.result_ty
         or val_type_of(graph, yes) != hot.result_ty or val_type_of(graph, no) != hot.result_ty;
-    let t = flow_const_int_of(graph, yes);
-    let f = flow_const_int_of(graph, no);
+    let t: ?u64 = if yes == pred { 1u64 } else { flow_const_int_of(graph, yes) }
+    let f: ?u64 = if no == pred { 0u64 } else { flow_const_int_of(graph, no) }
     let sub = when {
         t == 0u64 and f == 1u64 => 0u32,
         t.is_none() and f == 0u64 => 1u32,
@@ -2451,7 +2471,7 @@ where
         }
     }
 
-    -- 4. 折叠常量 `gamma_branch` 与常量 `gamma_switch`
+    -- 4. Splice known arms and post-tested loops with a false latch.
     var any_spliced = false;
     for i in 0usize..n_nodes {
         let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
@@ -2459,6 +2479,24 @@ where
         continue while hot.flags.is_dead or hot.flags.is_volatile or not hot.flags.is_packet;
         continue while hot.region.index() >= region_exec.len() or not region_exec[hot.region.index()].*;
 
+        if hot.op == .theta_loop {
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            let raw? = graph.packet_aux(pkt, 0usize) else { continue; }
+            let body? = FlowRegionId.new(raw) else { continue; }
+            let row? = graph.region_row(body) else { continue; }
+            continue while row.kind != .theta or row.parent != hot.region or row.owner_node != nid
+                or row.results.is_empty() or row.args.len_usize() != pkt.val_in.len_usize();
+            let first? = graph.extra_word(row.results.start_usize()) else { continue; }
+            let repeat? = FlowValId.new(first) else { continue; }
+            continue while flow_const_int_of(graph, repeat) != 0u64;
+            let spliced = try_splice_single_region(graph, hot.region, nid, body, Slice<FlowRegionId>.empty())!;
+            if spliced {
+                report.single_trip_loops_folded.* += 1u32;
+                any_rewrote = true;
+                any_spliced = true;
+            }
+            continue;
+        }
         if hot.op.code() == FlowOpKind.gamma_branch.code() {
             let pkt? = graph.decode_packet(nid) else { continue; }
             let cond_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
@@ -2480,7 +2518,7 @@ where
                 }
                 let taken = if take_then { then_rid } else { else_rid }
                 let untaken = [if take_then { else_rid } else { then_rid }];
-                let spliced = try_splice_taken_arm(graph, hot.region, nid, taken, untaken.as_slice())!;
+                let spliced = try_splice_single_region(graph, hot.region, nid, taken, untaken.as_slice())!;
                 if spliced {
                     report.gammas_folded.* += 1u32;
                     any_rewrote = true;
@@ -2528,7 +2566,7 @@ where
                     }
                 }
                 if taken_opt is taken? do {
-                    let spliced = try_splice_taken_arm(graph, hot.region, nid, taken, all_arms.as_slice())!;
+                    let spliced = try_splice_single_region(graph, hot.region, nid, taken, all_arms.as_slice())!;
                     if spliced {
                         report.switches_folded.* += 1u32;
                         any_rewrote = true;

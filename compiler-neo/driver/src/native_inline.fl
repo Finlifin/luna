@@ -2064,7 +2064,8 @@ where
     let changes = run_flow_sccp_and_copy_prop(body.ref, SccpConfig.DEFAULT)! {
         _ => return false,
     }
-    return false while changes.gammas_folded == 0u32 and changes.switches_folded == 0u32;
+    return false while changes.gammas_folded == 0u32 and changes.switches_folded == 0u32
+        and changes.single_trip_loops_folded == 0u32;
     let _ = eliminate_dead_flow_nodes(body.ref, DceConfig.DEFAULT)! { _ => return false, }
     var reduced = build_inline_summary(
         body.ref, summary.hint.*, summary.required_features.*, summary.est_frame_delta_bytes.*, false, 0u32,
