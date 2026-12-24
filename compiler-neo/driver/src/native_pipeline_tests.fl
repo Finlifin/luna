@@ -5611,3 +5611,25 @@ test p13_mounted_hotpatch_retains_only_identical_direct_calls {
     std.panic.assert(matches_disk_build(req, opts));
     semantic.cleanup_upstream_fixture(root.as_str());
 }
+
+test max_opt_inlines_guarded_switch_returns_without_replaying_the_suffix {
+    let path = std.fmt.format("/tmp/luna-switch-return-{}.fl", std.process.id());
+    let source =
+        "enum Mode { first, second, run, }\n"
+        "fn record(mode: Mode, log: *i32) {\n"
+        "    mode match {\n"
+        "        .first => { log.* += 1i32; return; },\n"
+        "        .second => { log.* += 2i32; return; },\n"
+        "        .run => { log.* += 1i32; },\n"
+        "    }\n"
+        "    log.* = log.* * 10i32 + 2i32;\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var log = 0i32;\n"
+        "    record(Mode.first, log.ref);\n"
+        "    record(Mode.second, log.ref);\n"
+        "    record(Mode.run, log.ref);\n"
+        "    log\n"
+        "}\n";
+    assert_inline_result(path.as_str(), source);
+}

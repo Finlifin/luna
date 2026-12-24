@@ -1435,6 +1435,146 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
     false
 }
 
+fn move_guard_suffix(
+    graph: *FlowGraph, root: FlowRegionId, row: FlowRegionRow, guard: FlowNodeId,
+    next: FlowRegionId, last: FlowNodeId, at_root: bool, pos: usize, end: usize,
+) -> !DriverErr bool {
+    let begin = row.nodes.start_usize();
+    var rest = graph.region_row(next).unwrap();
+    var outer = Vec<u32>.new();
+    var suffix = Vec<u32>.new();
+    for k in rest.nodes.start_usize()..rest.nodes.end_usize() {
+        suffix.push(graph.extra_word(k).unwrap());
+    }
+    for k in 0usize..end {
+        let raw = graph.extra_word(begin + k).unwrap();
+        let id = FlowNodeId.new(raw).unwrap();
+        var hot = graph.hot_row(id).unwrap();
+        continue while hot.flags.is_dead;
+        continue while k == pos;
+        if k < pos or hot.op == .stack_slot {
+            outer.push(raw);
+        } else {
+            suffix.push(raw);
+            hot.region = next;
+            graph.try_update_hot_row(id, hot)! { _ => return error DriverErr.CompilationFailed, }
+        }
+    }
+    for ri in 0usize..graph.region_count() {
+        let id = FlowRegionId.from_index(ri).unwrap();
+        var child = graph.region_row(id).unwrap();
+        continue while child.parent != root;
+        let owner? = child.owner_node else { continue; }
+        continue while graph.region_of(owner) != next;
+        child.parent = next;
+        graph.try_update_region_row(id, child)! { _ => return error DriverErr.CompilationFailed, }
+    }
+    rest.nodes = graph.push_extra_words(suffix.as_slice());
+    graph.try_update_region_row(next, rest)! { _ => return error DriverErr.CompilationFailed, }
+    outer.push(guard.raw_u32());
+    if at_root { outer.push(last.raw_u32()); }
+    var updated = row;
+    updated.nodes = graph.push_extra_words(outer.as_slice());
+    if not row.results.is_empty() {
+        let joined = FlowValId.out_at(guard.raw_u32()).unwrap();
+        updated.results = graph.push_extra_words([joined.raw_u32()].as_slice());
+    }
+    graph.try_update_region_row(root, updated)! { _ => return error DriverErr.CompilationFailed, }
+    true
+}
+
+-- A void switch with exactly one continuing alternative does not need
+-- a result phi. Keep every case label and the default, and move the
+-- suffix only into that alternative. Other arms either return directly
+-- or unconditionally trap after their original effects.
+fn fold_void_switch(
+    graph: *FlowGraph, root: FlowRegionId, row: FlowRegionRow, guard: FlowNodeId,
+    last: FlowNodeId, at_root: bool, pos: usize, end: usize,
+) -> !DriverErr bool {
+    var branch = graph.hot_row(guard).unwrap();
+    let packet? = graph.decode_packet(guard) else { return false; }
+    return false while packet.val_in.len != 1u32 or not packet.val_out_tys.is_empty()
+        or not branch.flags.has_state_edge or branch.flags.has_dialect_ext;
+    let count? = graph.packet_aux(packet, 0usize) else { return false; }
+    return false while packet.aux.len_usize() != 2usize + 2usize * count.as(usize)
+        or count == 0u32 or count > 32u32;
+    let exit = graph.hot_row(last).unwrap();
+    var arms = Vec<FlowRegionId>.new();
+    var stops = Vec<?FlowNodeId>.new();
+    var next: ?FlowRegionId = null;
+    var returns = 0usize;
+    for i in 0usize..(count.as(usize) + 1usize) {
+        let raw = graph.packet_aux(packet, 1usize + 2usize * i).unwrap();
+        return false while raw == 0u32;
+        let id? = FlowRegionId.new(raw) else { return false; }
+        let arm? = graph.region_row(id) else { return false; }
+        return false while arm.kind != .gamma or arm.owner_node != guard or arm.parent != root
+            or not arm.args.is_empty() or not arm.results.is_empty() or arms.as_slice().contains(id.ref);
+        arms.push(id);
+        var tail: ?FlowNodeId = null;
+        var cursor = arm.nodes.end_usize();
+        while cursor > arm.nodes.start_usize() {
+            cursor -= 1usize;
+            let node = FlowNodeId.new(graph.extra_word(cursor).unwrap()).unwrap();
+            continue while graph.hot_row(node).unwrap().flags.is_dead;
+            tail = node;
+            break;
+        }
+        if tail is node? do {
+            let hot = graph.hot_row(node).unwrap();
+            return false while hot.region != id;
+            if hot.op == .early_exit {
+                let ep? = graph.decode_packet(node) else { return false; }
+                return false while hot.result_ty != exit.result_ty or hot.flags.is_volatile
+                    or not ep.val_in.is_empty() or ep.aux.len != 1u32
+                    or graph.packet_aux(ep, 0usize) != FLOW_RET_ABI_SCALAR
+                    or not ep.state_in.is_empty() or not ep.state_out.is_empty();
+                stops.push(node);
+                returns += 1usize;
+                continue;
+            }
+            if hot.op == .runtime_trap {
+                stops.push(null);
+                continue;
+            }
+        }
+        return false while next.is_some();
+        next = id;
+        stops.push(null);
+    }
+    let continuation? = next else { return false; }
+    return false while returns == 0usize;
+    var states = Vec<StateChainId>.new();
+    for k in row.state_in.start_usize()..row.state_in.end_usize() {
+        states.push(StateChainId.new(graph.extra_word(k).unwrap()).unwrap());
+    }
+    var aux = Vec<u32>.new();
+    for k in 0usize..packet.aux.len_usize() { aux.push(graph.packet_aux(packet, k).unwrap()); }
+    let cond = graph.packet_val_in(packet, 0usize).unwrap();
+    branch.data = graph.encode_packet(
+        [cond].as_slice(), states.as_slice(), Slice<TypeId>.empty(), states.as_slice(), aux.as_slice(),
+    );
+    graph.try_update_hot_row(guard, branch)! { _ => return error DriverErr.CompilationFailed, }
+    for i in 0usize..arms.len() {
+        let id = arms.get(i).unwrap();
+        var arm = graph.region_row(id).unwrap();
+        if stops.get(i).unwrap() is stop? do {
+            var early = graph.hot_row(stop).unwrap();
+            early.flags.is_dead = true;
+            graph.try_update_hot_row(stop, early)! { _ => return error DriverErr.CompilationFailed, }
+            while arm.nodes.len > 0u32 {
+                let raw = graph.extra_word(arm.nodes.end_usize() - 1usize).unwrap();
+                arm.nodes.len -= 1u32;
+                break while raw == stop.raw_u32();
+            }
+        }
+        arm.state_in = row.state_in;
+        arm.state_out = row.state_out;
+        graph.try_update_region_row(id, arm)! { _ => return error DriverErr.CompilationFailed, }
+    }
+    move_guard_suffix(graph, root, row, guard, continuation, last, at_root, pos, end)
+}
+
 -- Only the continuing arm receives the suffix. The root retains the one
 -- shared return. All changes to the callee roll back after this splice.
 fn fold_region_guard(graph: *FlowGraph, root: FlowRegionId, last: FlowNodeId, at_root: bool) -> !DriverErr bool {
@@ -1479,7 +1619,12 @@ fn fold_region_guard(graph: *FlowGraph, root: FlowRegionId, last: FlowNodeId, at
         pos -= 1usize;
         let guard = FlowNodeId.new(graph.extra_word(begin + pos).unwrap()).unwrap();
         var branch = graph.hot_row(guard).unwrap();
-        continue while branch.flags.is_dead or branch.op != .gamma_branch or branch.flags.is_volatile;
+        continue while branch.flags.is_dead or branch.flags.is_volatile;
+        if branch.op == .gamma_switch and no_result {
+            if (fold_void_switch(graph, root, row, guard, last, at_root, pos, end)!) { return true; }
+            continue;
+        }
+        continue while branch.op != .gamma_branch;
         let pkt? = graph.decode_packet(guard) else { continue; }
         continue while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 2usize
             or not pkt.val_out_tys.is_empty() or not branch.flags.has_state_edge;
@@ -1555,44 +1700,9 @@ fn fold_region_guard(graph: *FlowGraph, root: FlowRegionId, last: FlowNodeId, at
         rest.state_out = row.state_out;
         done.state_in = row.state_in;
         done.state_out = row.state_out;
-        var outer = Vec<u32>.new();
-        var suffix = Vec<u32>.new();
-        for k in rest.nodes.start_usize()..rest.nodes.end_usize() {
-            suffix.push(graph.extra_word(k).unwrap());
-        }
-        for k in 0usize..end {
-            let raw = graph.extra_word(begin + k).unwrap();
-            let id = FlowNodeId.new(raw).unwrap();
-            var hot = graph.hot_row(id).unwrap();
-            continue while hot.flags.is_dead;
-            continue while k == pos;
-            if k < pos or hot.op == .stack_slot {
-                outer.push(raw);
-            } else {
-                suffix.push(raw);
-                hot.region = next;
-                graph.try_update_hot_row(id, hot)! { _ => return error DriverErr.CompilationFailed, }
-            }
-        }
-        for ri in 0usize..graph.region_count() {
-            let id = FlowRegionId.from_index(ri).unwrap();
-            var child = graph.region_row(id).unwrap();
-            continue while child.parent != root;
-            let owner? = child.owner_node else { continue; }
-            continue while graph.region_of(owner) != next;
-            child.parent = next;
-            graph.try_update_region_row(id, child)! { _ => return error DriverErr.CompilationFailed, }
-        }
-        rest.nodes = graph.push_extra_words(suffix.as_slice());
         graph.try_update_region_row(taken, done)! { _ => return error DriverErr.CompilationFailed, }
         graph.try_update_region_row(next, rest)! { _ => return error DriverErr.CompilationFailed, }
-        outer.push(guard.raw_u32());
-        if at_root { outer.push(last.raw_u32()); }
-        var updated = row;
-        updated.nodes = graph.push_extra_words(outer.as_slice());
-        if not no_result { updated.results = graph.push_extra_words([joined.raw_u32()].as_slice()); }
-        graph.try_update_region_row(root, updated)! { _ => return error DriverErr.CompilationFailed, }
-        return true;
+        return move_guard_suffix(graph, root, row, guard, next, last, at_root, pos, end);
     }
     false
 }
