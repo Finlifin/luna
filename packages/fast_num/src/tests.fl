@@ -117,3 +117,16 @@ test binary32_probe_long_fraction_and_exponent {
     std.panic.assert(unsafe { fast_num.parse_f32_fast_inline(invalid, end, value.ref) } matches null);
     std.panic.assert(value == -0.125f32);
 }
+
+test binary32_probe_signed_read_boundary {
+    -- The final byte is the separator after eight magnitude lanes.
+    let text = "-1234.125,";
+    let start = unsafe { text.ptr() }
+    let end = unsafe { start.padding_add(text.len()) }
+    var value = 7.5f32;
+    let short = unsafe { start.padding_add(9usize) }
+    std.panic.assert(unsafe { fast_num.parse_f32_fast_inline(start, short, value.ref) } matches null);
+    std.panic.assert(value == 7.5f32);
+    let sep = unsafe { fast_num.parse_f32_fast_inline(start, end, value.ref) }.unwrap();
+    std.panic.assert(value == -1234.125f32 and unsafe { sep.byte_diff(start) } == 9usize);
+}

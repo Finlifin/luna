@@ -2090,13 +2090,27 @@ unsafe fn probe_float(comptime T: Type, pos: *u8, end: *u8, out: *T) -> &pos ?*u
 where requires T == f32 or T == f64
 {
     return null while end.byte_diff(pos) < 10usize;
-    -- Both loads are in bounds even with a sign and a delimiter.
-    -- Keep the loads independent of the sign test.
-    let word = pos.read_padding(0, u64, .aligned = false);
-    let signed = pos.read_padding(1, u64, .aligned = false);
-    let neg = word'bitvec[0..8].as(u8) == 0x2Du8;
-    let p = pos.padding_add(neg.select(1usize, 0usize));
-    let w = if neg { signed } else { word }
+    let w = pos.read_padding(0, u64, .aligned = false);
+    let neg = w'bitvec[0..8].as(u8) == 45u8;
+    -- Ten readable bytes cover the optional sign, eight lanes and a
+    -- delimiter. Specialize the sign on the binary32 field hot path.
+    inline if T == f32 {
+        if neg {
+            let p = pos.padding_add(1usize);
+            return probe_magnitude(T, true, p, end, p.read_padding(0, u64, .aligned = false), out);
+        }
+        probe_magnitude(T, false, pos, end, w, out)
+    } else {
+        let signed = pos.read_padding(1, u64, .aligned = false);
+        let p = pos.padding_add(neg.select(1usize, 0usize));
+        probe_magnitude(T, neg, p, end, if neg { signed } else { w }, out)
+    }
+}
+
+^inline_always
+unsafe fn probe_magnitude(comptime T: Type, neg: bool, p: *u8, end: *u8, w: u64, out: *T) -> &p ?*u8
+where requires T == f32 or T == f64
+{
     let sub = swar_sub_zero8(w);
     let non_dig = swar_non_digit_mask8(sub);
     let dot_bits = (ctz64(non_dig)'bitvec and 56u64'bitvec).as(u64);
