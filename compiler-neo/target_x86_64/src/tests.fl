@@ -45,6 +45,7 @@ use luna_flow_ir.{
     FlowNodeFlags,
     FlowNodeHotRow,
     FlowOpKind,
+    FlowRegionId,
     FlowRegionRow,
     FlowScalarConvKind,
     FlowValId,
@@ -10890,6 +10891,92 @@ test wave10_switch_dense_jt_sparse_phf_and_branchless_lut_e2e {
         _ => std.panic.panic("dense lut emit failed"),
     }
     std.panic.assert(out_dlut.code_bytes >= 64usize);
+}
+
+test propagate_constructed_error_branches_only_once {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let st = [StateChainId.root_io];
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    -- Mixed leaves, two successes, two errors, and a volatile producer.
+    for mode in 0usize..4usize {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let cond = g.alloc_region_arg_val().unwrap();
+        let x = g.alloc_region_arg_val().unwrap();
+        let y = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([cond.raw_u32(), x.raw_u32(), y.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        var arms = Vec<u32>.new();
+        for side in 0usize..2usize {
+            var arm = FlowRegionRow {
+                kind: .gamma, purity_bound: .p1, owner_node: null, parent: root, args: ExtraSlice.EMPTY,
+                results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+            }
+            let rid = g.append_region(arm);
+            arms.push(rid.raw_u32());
+            let payload = if side == 0usize { x } else { y }
+            let tag = if mode == 2usize or (mode != 1usize and side == 0usize) { 1u32 } else { 0u32 }
+            var flags = FlowNodeFlags.STATEFUL_PACKET;
+            flags.is_volatile = mode == 3usize and side == 0usize;
+            let wrap = g.append_node(FlowNodeHotRow {
+                op: .err_wrap, flags: flags, region: rid, result_ty: ty,
+                data: g.encode_packet([payload].as_slice(), st.as_slice(), [ty].as_slice(),
+                    st.as_slice(), [tag, 8u32, 16u32].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            arm.nodes = g.push_extra_words([wrap.raw_u32()].as_slice());
+            arm.results = g.push_extra_words([FlowValId.out_at(wrap.raw_u32()).unwrap().raw_u32()].as_slice());
+            g.try_update_region_row(rid, arm)! { _ => std.panic.panic("could not update branch"), }
+        }
+        let flags = FlowNodeFlags.STATEFUL_PACKET;
+        let choice = g.append_node(FlowNodeHotRow {
+            op: .gamma_branch, flags: flags, region: root, result_ty: ty,
+            data: g.encode_packet([cond].as_slice(), st.as_slice(), [ty].as_slice(), st.as_slice(), arms.as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        for i in 0usize..arms.len() {
+            let rid = FlowRegionId.new(arms[i].*).unwrap();
+            var arm = g.region_row(rid).unwrap();
+            arm.owner_node = choice;
+            g.try_update_region_row(rid, arm)! { _ => std.panic.panic("could not update branch"), }
+        }
+        let selected = FlowValId.out_at(choice.raw_u32()).unwrap();
+        let check = g.append_node(FlowNodeHotRow {
+            op: .err_elim, flags: flags, region: root, result_ty: ty,
+            data: g.encode_packet([selected].as_slice(), st.as_slice(), [ty].as_slice(), st.as_slice(),
+                [1u32, 0u32, 8u32, FLOW_RET_ABI_PAIR16, 8u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let success = FlowValId.out_at(check.raw_u32()).unwrap();
+        let result = g.append_node(FlowNodeHotRow {
+            op: .err_wrap, flags: flags, region: root, result_ty: ty,
+            data: g.encode_packet([success].as_slice(), st.as_slice(), [ty].as_slice(), st.as_slice(),
+                [0u32, 8u32, 16u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let value = FlowValId.out_at(result.raw_u32()).unwrap();
+        let exit = g.append_node(FlowNodeHotRow {
+            op: .early_exit, flags: flags, region: root, result_ty: ty,
+            data: g.encode_packet([value].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                st.as_slice(), [FLOW_RET_ABI_PAIR16].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        row.nodes = g.push_extra_words([choice.raw_u32(), check.raw_u32(), result.raw_u32(), exit.raw_u32()].as_slice());
+        row.results = g.push_extra_words([value.raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("could not update root"), }
+        var mf = lower_flow_to_mach_x86(g.ref, IselConfig { features: IsaFeatureMask.x86_64_v3() }).unwrap();
+        var branches = 0usize;
+        for bi in 0usize..mf.block_count() {
+            if mf.blocks.get(bi).unwrap().succs.len == 2u32 { branches += 1usize; }
+        }
+        std.panic.assert_eq(branches, if mode == 3usize { 2usize } else { 1usize });
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(mf.ref, target).unwrap();
+        verify_allocation(mf.ref, target).unwrap();
+    }
 }
 
 test error_result_storage_covers_all_variants {

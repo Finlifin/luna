@@ -2180,6 +2180,51 @@ test native_opt_sret_test {
     assert_native_tpde_and_max_opt_exit("opt-sret_test", source, 42i32);
 }
 
+test native_opt_propagate_nested_success_and_failure_edges {
+    let source =
+        "enum ReadErr { End, Invalid(u32) }\n"
+        "\n"
+        "^attrs.compilation.inline_always\n"
+        "fn load(b: u8, hits: *u32) -> !ReadErr u8 {\n"
+        "    hits.* += 1u32;\n"
+        "    return error ReadErr.End while b == 0u8;\n"
+        "    return 40u8 while b == 1u8;\n"
+        "    hits.* += 2u32;\n"
+        "    return error ReadErr.Invalid(123456u32) while b == 2u8;\n"
+        "    b\n"
+        "}\n"
+        "\n"
+        "^attrs.compilation.inline_never\n"
+        "fn parse(b: u8, hits: *u32) -> !ReadErr u32 {\n"
+        "    let v = load(b, hits)!;\n"
+        "    hits.* += 10u32;\n"
+        "    v.as(u32) + 2u32\n"
+        "}\n"
+        "\n"
+        "^attrs.compilation.inline_never\n"
+        "fn recover(b: u8, hits: *u32) -> !ReadErr u32 {\n"
+        "    let v = load(b, hits)! { _ => 77u8, }\n"
+        "    hits.* += 100u32;\n"
+        "    v.as(u32)\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    var hits = 0u32;\n"
+        "    let a = parse(0u8, hits.ref)! { ReadErr.End => 9u32, _ => return 1i32, }\n"
+        "    return 2i32 while a != 9u32 or hits != 1u32;\n"
+        "    let b = parse(1u8, hits.ref)! { _ => return 3i32, }\n"
+        "    return 4i32 while b != 42u32 or hits != 12u32;\n"
+        "    let c = parse(2u8, hits.ref)! { ReadErr.Invalid(n) => n, _ => return 5i32, }\n"
+        "    return 6i32 while c != 123456u32 or hits != 15u32;\n"
+        "    let d = parse(255u8, hits.ref)! { _ => return 7i32, }\n"
+        "    return 8i32 while d != 257u32 or hits != 28u32;\n"
+        "    let e = recover(2u8, hits.ref)! { _ => return 9i32, }\n"
+        "    return 10i32 while e != 77u32 or hits != 131u32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-err-path", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_propagate_pair_chain {
     let source =
         "enum ParseErr { Empty, Bad(u32) }\n"

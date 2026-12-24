@@ -11,7 +11,7 @@
 -}
 use errors.X86CodegenErr;
 use isel.X86MachOp;
-use isel_state.{IselBlockBuilder, IselState, block_has_terminator, try_add_block_pred, try_patch_block_tail}
+use isel_state.{IselBlockBuilder, IselState, Propagation, block_has_terminator, try_add_block_pred, try_patch_block_tail}
 use luna_flow_ir.{
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
@@ -1076,6 +1076,30 @@ where
         }
     }
 
+    fn try_extract_success(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        dst: VReg,
+        word: VReg,
+        width: u32,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        if width == 0u32 {
+            self.try_emit_load_imm64_into(insts, dst, 0u64)!;
+            return;
+        }
+        let op = width match {
+            1u32 => X86MachOp.movzx_r64_r8,
+            2u32 => X86MachOp.movzx_r64_r16,
+            4u32 => X86MachOp.mov_rr32,
+            _ => X86MachOp.mov_rr64,
+        }
+        let copy = self.func.try_push_inst(
+            op.code(),
+            [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(word, RegClass.gpr64)].as_slice(),
+        )! { _ => return error X86CodegenErr.MachIrFailure, }
+        insts.try_push(copy)!;
+    }
+
     fn try_lower_err_elim(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -1084,6 +1108,7 @@ where
         hot: FlowNodeHotRow,
         out_slot: usize,
         pair: ?Tuple<VReg, VReg>,
+        propagated: ?VReg,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -1102,6 +1127,11 @@ where
             let catch_rid_opt = graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r));
             let payload_w = graph.packet_aux(pkt, 2usize).unwrap_or(8u32);
             let ret_abi = graph.packet_aux(pkt, 3usize).unwrap_or(FLOW_RET_ABI_PAIR16);
+
+            if propagated is word? do {
+                self.try_extract_success(bb.insts, dst, word, payload_w)!;
+                return;
+            }
 
             var rf = MachInstFlags.empty();
             rf.has_mem_read = true;
@@ -1357,28 +1387,10 @@ where
             let ok_val = self.func.try_new_vreg(RegClass.gpr64)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
-            if payload_w == 0u32 {
-                let zid = self
-                    .func
-                    .try_push_inst(
-                        X86MachOp.mov_ri32.code(),
-                        [MachOperand.def_reg(ok_val, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                ok_insts.try_push(zid)!;
-            } else if pair is (_, word)? do {
-                let op = payload_w match {
-                    1u32 => X86MachOp.movzx_r64_r8,
-                    2u32 => X86MachOp.movzx_r64_r16,
-                    4u32 => X86MachOp.mov_rr32,
-                    _ => X86MachOp.mov_rr64,
-                }
-                let copy = self.func.try_push_inst(
-                    op.code(),
-                    [MachOperand.def_reg(ok_val, RegClass.gpr64), MachOperand.use_reg(word, RegClass.gpr64)].as_slice(),
-                )! { _ => return error X86CodegenErr.MachIrFailure, }
-                ok_insts.try_push(copy)!;
+            if pair is (_, word)? do {
+                self.try_extract_success(ok_insts.ref, ok_val, word, payload_w)!;
+            } else if payload_w == 0u32 {
+                self.try_emit_load_imm64_into(ok_insts.ref, ok_val, 0u64)!;
             } else if payload_w > 8u32 {
                 let lid = self
                     .func
@@ -1646,6 +1658,7 @@ where
         .in_tail_pos: bool = false,
         .switch_case: ?bool = null,
         .pair_out: ?*?Tuple<VReg, VReg> = null,
+        .propagate: ?*Propagation = null,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -1745,6 +1758,9 @@ where
                     }
                 }
             }
+            let error_bytes = if propagate is path? do { path.error_bytes.* } else { 0u32 }
+            var then_path = Propagation { error_bytes: error_bytes }
+            var else_path = Propagation { error_bytes: error_bytes }
             var then_pair: ?Tuple<VReg, VReg> = null;
             var else_pair: ?Tuple<VReg, VReg> = null;
             let (t_entry, t_exit, t_spl) =
@@ -1755,6 +1771,7 @@ where
                         loop_depth,
                         is_cold,
                         .pair_out = if pair_out.is_some() { then_pair.ref } else { null },
+                        .propagate = if propagate.is_some() { then_path.ref } else { null },
                         .in_tail_pos = in_tail_pos,
                     )!;
             let (e_entry, e_exit, e_spl) =
@@ -1765,6 +1782,7 @@ where
                         loop_depth,
                         is_cold,
                         .pair_out = if pair_out.is_some() { else_pair.ref } else { null },
+                        .propagate = if propagate.is_some() { else_path.ref } else { null },
                         .in_tail_pos = in_tail_pos,
                     )!;
             let join_bb = self
@@ -1825,7 +1843,23 @@ where
             var e_edge = Vec<VReg, .A = A, .allocator = alloc>.new();
             var t_tail_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
             var e_tail_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
-            if pair_out is dest? do {
+            if propagate is path? do {
+                -- An error leaf has a return terminator. A sole surviving
+                -- success already dominates the join and needs no phi.
+                let t = then_path.success;
+                let e = else_path.success;
+                if t.is_some() and e.is_some() {
+                    let word = self.func.try_new_vreg(RegClass.gpr64)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    join_params.try_push(word)!;
+                    t_edge.try_push(t.unwrap())!;
+                    e_edge.try_push(e.unwrap())!;
+                    path.success.* = word;
+                } else {
+                    path.success.* = if t.is_some() { t } else { e }
+                }
+            } else if pair_out is dest? do {
                 let (t_tag, t_payload)? = then_pair else { return error X86CodegenErr.MalformedFlowGraph; }
                 let (e_tag, e_payload)? = else_pair else { return error X86CodegenErr.MalformedFlowGraph; }
                 let tag = self.func.try_new_vreg(RegClass.gpr64)! {
@@ -1976,6 +2010,10 @@ where
             bb.preds.* = join_preds;
             bb.edge_args.clear();
             bb.has_terminator.* = false;
+            -- Keep the structural join sealed when both arms returned.
+            if propagate.is_some() and bb.preds.is_empty() {
+                self.try_lower_runtime_trap(bb)!;
+            }
         }
     }
 

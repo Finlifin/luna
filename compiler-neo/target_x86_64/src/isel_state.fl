@@ -204,6 +204,13 @@ where
     }
 }
 
+-- A propagating elimination can accept the success word alone when
+-- every error leaf has already returned through the enclosing pair ABI.
+struct Propagation {
+    error_bytes: u32,
+    success: ?VReg = null,
+}
+
 -- A private aggregate is constructed in the final result buffer. The
 -- transfer is either its parent field store, an error wrap, or the exit.
 struct ResultPart {
@@ -1485,13 +1492,13 @@ where
     -- A register pair needs no address when its only consumer is the
     -- immediately following return or propagating error check. Region
     -- outputs count as uses, except a root mirror of the explicit return.
-    fn consumes_pair(
+    fn pair_consumer(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         row: FlowRegionRow,
         ni: usize,
         nid: FlowNodeId,
-    ) -> bool
+    ) -> ?FlowNodeId
     where
         FA: Type,
         requires FA :- Allocator,
@@ -1499,36 +1506,39 @@ where
     {
         let v = FlowValId.out_at(nid.raw_u32()).unwrap();
         for i in ni + 1usize..row.nodes.len_usize() {
-            let raw? = graph.extra_word(row.nodes.start_usize() + i) else { return false; }
-            let next? = FlowNodeId.new(raw) else { return false; }
-            let hot? = graph.hot_row(next) else { return false; }
+            let raw? = graph.extra_word(row.nodes.start_usize() + i) else { return null; }
+            let next? = FlowNodeId.new(raw) else { return null; }
+            let hot? = graph.hot_row(next) else { return null; }
             continue while hot.flags.is_dead;
-            return false while hot.flags.is_volatile or not (hot.op matches .early_exit or .err_elim);
-            let packet? = graph.decode_packet(next) else { return false; }
-            return false while graph.packet_val_in(packet, 0usize) != v;
+            return null while hot.flags.is_volatile or not (hot.op matches .early_exit or .err_elim);
+            let packet? = graph.decode_packet(next) else { return null; }
+            return null while graph.packet_val_in(packet, 0usize) != v;
             let uses = self.node_use_count.get(nid.index()).unwrap_or(0u32);
             if hot.op == .early_exit {
                 let mirrored = row.parent.is_none() and row.results.len_usize() == 1usize
                     and graph.extra_word(row.results.start_usize()) == v.raw_u32();
-                return false while uses != mirrored.select(2u32, 1u32);
+                return null while uses != mirrored.select(2u32, 1u32);
                 if graph.packet_aux(packet, 0usize) == FLOW_RET_ABI_SRET {
                     -- A wide error row may return a narrow variant. Only a
                     -- fresh wrapper can be forwarded as two active words.
-                    let producer? = graph.hot_row(nid) else { return false; }
-                    let out? = graph.packet_val_in(packet, 1usize) else { return false; }
-                    return producer.op == .err_wrap and not producer.flags.is_volatile
+                    let producer? = graph.hot_row(nid) else { return null; }
+                    let out? = graph.packet_val_in(packet, 1usize) else { return null; }
+                    return next while producer.op == .err_wrap and not producer.flags.is_volatile
                         and packet.val_in.len_usize() == 2usize and out.is_region_arg()
                         and graph.packet_aux(packet, 1usize).unwrap_or(0u32) >= 16u32;
+                    return null;
                 }
-                return packet.val_in.len_usize() == 1usize
+                return next while packet.val_in.len_usize() == 1usize
                     and graph.packet_aux(packet, 0usize) == FLOW_RET_ABI_PAIR16;
+                return null;
             }
-            return false while packet.val_in.len_usize() != 1usize;
-            return uses == 1u32 and graph.packet_aux(packet, 0usize) == 1u32
+            return null while packet.val_in.len_usize() != 1usize;
+            return next while uses == 1u32 and graph.packet_aux(packet, 0usize) == 1u32
                 and graph.packet_aux(packet, 2usize).unwrap_or(u32.MAX) <= 8u32
                 and graph.packet_aux(packet, 3usize) == FLOW_RET_ABI_PAIR16;
+            return null;
         }
-        false
+        null
     }
 
     -- The stack object must have exactly two full-word writes and
@@ -1810,6 +1820,7 @@ where
         is_cold: bool,
         .threaded_backedge: ?*bool = null,
         .pair_out: ?*?Tuple<VReg, VReg> = null,
+        .propagate: ?*Propagation = null,
         .in_tail_pos: bool = false,
     ) -> ![AllocErr, X86CodegenErr] Tuple<MachBlockId, MachBlockId, SplNodeId>
     where
@@ -1934,6 +1945,7 @@ where
         }
 
         var pair: ?Tuple<VReg, VReg> = null;
+        var propagated = Propagation { error_bytes: 0u32 }
         var merged_copy: ?FlowNodeId = null;
         var result = self.direct_result(graph, row);
         var parts = Vec<ResultPart, .A = A, .allocator = alloc>.new();
@@ -2071,7 +2083,7 @@ where
                         null
                     }
                     var capture: ?*?Tuple<VReg, VReg> = null;
-                    if hot.op == .apply_direct and self.consumes_pair(graph, row, ni, nid) {
+                    if hot.op == .apply_direct and self.pair_consumer(graph, row, ni, nid).is_some() {
                         capture = pair.ref;
                     }
                     self.try_lower_apply_direct(graph, bb.ref, nid, hot, out_slot, tail_abi, capture)!;
@@ -2092,26 +2104,40 @@ where
                         self.try_store_result_tag(bb.insts.ref, addr, tag)!;
                         continue;
                     }
-                    let arm_result = pair_out.is_some() and ni + 1usize == row.nodes.len_usize();
-                    if arm_result or self.consumes_pair(graph, row, ni, nid) {
+                    let last = ni + 1usize == row.nodes.len_usize();
+                    let leaf = last and (pair_out.is_some() or propagate.is_some());
+                    if leaf or self.pair_consumer(graph, row, ni, nid).is_some() {
                         let pkt = graph.decode_packet(nid).unwrap();
                         let width = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
                         if width <= 8u32 and (width == 0u32 or pkt.val_in.len_usize() == 1usize) {
                             let code = graph.packet_aux(pkt, 0usize).unwrap_or(1u32);
-                            let tag = self.try_emit_load_imm64(bb.insts.ref, code.as(u64))!;
-                            let payload = if width == 0u32 {
+                            let empty_error = leaf and code != 0u32 and propagate.is_some()
+                                and propagate.unwrap().error_bytes.* == 0u32;
+                            let payload = if width == 0u32 or empty_error {
                                 self.try_emit_load_imm64(bb.insts.ref, 0u64)!
                             } else {
                                 self.try_get_val_vreg(graph.packet_val_in(pkt, 0usize).unwrap(), RegClass.gpr64)!
                             }
-                            pair = (tag, payload);
+                            if leaf and propagate.is_some() {
+                                if code == 0u32 {
+                                    propagate.unwrap().success.* = payload;
+                                } else {
+                                    let tag = self.try_emit_load_imm64(bb.insts.ref, code.as(u64))!;
+                                    self.try_emit_pair_ret(bb.ref, tag, payload)!;
+                                    break;
+                                }
+                            } else {
+                                let tag = self.try_emit_load_imm64(bb.insts.ref, code.as(u64))!;
+                                pair = (tag, payload);
+                            }
                             continue;
                         }
                     }
                     self.try_lower_err_wrap(graph, bb.insts.ref, nid, hot, out_slot)!;
                 },
                 .err_elim => {
-                    self.try_lower_err_elim(graph, bb.ref, nid, hot, out_slot, pair)!;
+                    self.try_lower_err_elim(graph, bb.ref, nid, hot, out_slot, pair, propagated.success)!;
+                    propagated.success = null;
                     pair = null;
                     self.clear_block_ext32_cache();
                 },
@@ -2147,16 +2173,30 @@ where
                         }
                     }
                     var capture: ?*?Tuple<VReg, VReg> = null;
-                    let arm_result = pair_out.is_some() and ni + 1usize == row.nodes.len_usize();
-                    let projected = not arm_result and latch.is_none() and self.projected_pair(graph, nid);
-                    if projected or arm_result or (latch.is_none() and self.consumes_pair(graph, row, ni, nid)
-                        and self.pair_branch(graph, nid, 0u32))
-                    {
+                    let last = ni + 1usize == row.nodes.len_usize();
+                    var route: ?*Propagation = if last { propagate } else { null }
+                    let arm_result = pair_out.is_some() and last;
+                    let projected = not arm_result and route.is_none() and latch.is_none()
+                        and self.projected_pair(graph, nid);
+                    if projected or arm_result {
                         capture = pair.ref;
+                    } else if route.is_none() and latch.is_none() {
+                        if self.pair_consumer(graph, row, ni, nid) is next? do {
+                            if self.pair_branch(graph, nid, 0u32) {
+                                if graph.op_of(next) == .err_elim {
+                                    let pkt = graph.decode_packet(next).unwrap();
+                                    let width = graph.packet_aux(pkt, 2usize).unwrap_or(8u32);
+                                    propagated.error_bytes = graph.packet_aux(pkt, 4usize).unwrap_or(width);
+                                    route = propagated.ref;
+                                } else {
+                                    capture = pair.ref;
+                                }
+                            }
+                        }
                     }
                     self.try_lower_gamma_branch(
                         graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail, .latch = latch,
-                        .pair_out = capture,
+                        .pair_out = capture, .propagate = route,
                     )!;
                     if projected {
                         self.try_bind_pair_fields(graph, bb.ref, nid, pair.unwrap())!;
