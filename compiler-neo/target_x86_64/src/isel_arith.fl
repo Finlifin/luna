@@ -2097,6 +2097,31 @@ where
         dst
     }
 
+    -- Replace a single-use constant in the same region. A shared or
+    -- dominating value can already be live in a register outside a loop.
+    -- Keep +0 on the zero-idiom path and short double immediates in GPRs.
+    fn try_scalar_literal(
+        *self, graph: *FlowGraph<.A = FA, .allocator = fa>, rhs: FlowValId,
+        user: FlowNodeHotRow, width: u32,
+    ) -> !AllocErr ?MachOperand
+    where FA :- Allocator, quote fa: lift *FA
+    {
+        return null while rhs.is_region_arg() or self.node_use_count.get(rhs.slot_index()) != 1u32;
+        let id? = FlowNodeId.from_index(rhs.slot_index()) else { return null; }
+        let source? = graph.hot_row(id) else { return null; }
+        return null while source.op != .const_float or source.region != user.region
+            or source.flags.is_dead or source.flags.is_packet or source.flags.has_dialect_ext
+            or source.flags.is_volatile or source.data == 0u64 or scalar_float_bit_width(source.result_ty) != width;
+        if width == 32u32 and source.data <= 0xFFFF_FFFFu64 {
+            return MachOperand.imm_i32(source.data'bitvec[0..32].as(i32));
+        }
+        return null while width != 64u32 or source.data <= 0xFFFF_FFFFu64
+            or self.func.imm64_pool.len() >= u32.MAX.as(usize);
+        let index = self.func.imm64_pool.len().as(u32);
+        self.func.imm64_pool.try_push(source.data)!;
+        MachOperand { role: .imm64_idx, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: index }
+    }
+
     fn try_lower_float_binary(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -2125,14 +2150,19 @@ where
                 .packet_aux(pkt, 1usize)
                 .unwrap_or_else(|| scalar_float_bit_width(hot.result_ty).unwrap_or(64u32));
         let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+        let vex = self.features.avx2.* and xmm_binary(bin_op.code());
+        let keep = vex and self.scalar_xmm_only(out_slot);
+        let literal = if vex { self.try_scalar_literal(graph, rhs_v, hot, width_bits)! } else { null }
         let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
-        let keep = self.features.avx2.* and xmm_binary(bin_op.code()) and self.scalar_xmm_only(out_slot);
-        let vector_inputs = keep or self.func.vreg_class(l_r) == RegClass.vec128
+        let vector_inputs = literal.is_some() or keep or self.func.vreg_class(l_r) == RegClass.vec128
             or self.func.vreg_class(r_r) == RegClass.vec128;
         let src_class = if vector_inputs { RegClass.vec128 } else { RegClass.gpr64 }
         let dst_class = if keep { RegClass.vec128 } else { RegClass.gpr64 }
         let lhs = if vector_inputs { self.try_scalar_xmm(insts, l_r)! } else { l_r }
-        let rhs = if vector_inputs { self.try_scalar_xmm(insts, r_r)! } else { r_r }
+        let rhs = if literal is imm? do { imm } else {
+            let reg = if vector_inputs { self.try_scalar_xmm(insts, r_r)! } else { r_r }
+            MachOperand.use_reg(reg, src_class)
+        }
         let dst = self.try_get_node_vreg(out_slot, dst_class)!;
         var flags = MachInstFlags.empty();
         flags.defs_flags = not vector_inputs;
@@ -2143,7 +2173,7 @@ where
                 [
                     MachOperand.def_reg(dst, dst_class),
                     MachOperand.use_reg(lhs, src_class),
-                    MachOperand.use_reg(rhs, src_class),
+                    rhs,
                     MachOperand.imm_i32(bin_op.code().as(i32)),
                     MachOperand.imm_i32(width_bits.as(i32)),
                 ]

@@ -1,0 +1,113 @@
+use emit_mach_inst.{PendingInlineTable, try_emit_pending_inline_tables}
+use encode.CodeBuffer;
+use fixup.LabelId;
+use isa.IsaFeatureMask;
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_flow_ir.{
+    FlowFloatBinOp, FlowGraph, FlowNodeColdRow, FlowNodeFlags, FlowNodeHotRow, FlowRegionRow,
+    FlowValId, StateChainId,
+}
+use luna_mach_ir.{MachFunc, MachInstId}
+use luna_pipeline.BbLayoutEntry;
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use regs.XmmReg;
+use relax.{LayoutEdit, try_record_branches}
+use std.prelude.*;
+use tests.{assert_bytes_eq, make_test_cgu_key}
+
+test scalar_literal_fixups_survive_relaxation_and_preserve_bits {
+    var code = CodeBuffer.new();
+    var tables = Vec<PendingInlineTable>.new();
+    let done = code.alloc_label().unwrap();
+    code.jmp_label(done).unwrap();
+    let x8 = XmmReg.from_u8(8u8).unwrap();
+    let x1 = XmmReg.from_u8(1u8).unwrap();
+    let x0 = XmmReg.from_u8(0u8).unwrap();
+    let x9 = XmmReg.from_u8(9u8).unwrap();
+    for opcode in [0x58u8, 0x5Cu8] {
+        code.try_scalar_vex_literal(opcode, true, x8, x1, 0x8000_0000u64, tables.ref)! {
+            _ => std.panic.panic("failed to encode scalar single"),
+        }
+    }
+    code.try_scalar_vex_literal(0x5Eu8, false, x0, x9, 0x7FF8_1234_ACBD_0001u64, tables.ref)! {
+        _ => std.panic.panic("failed to encode scalar double"),
+    }
+    std.panic.assert_eq(tables.len(), 2usize);
+    code.bind_label(done).unwrap();
+    code.ret();
+    var edits = Vec<LayoutEdit>.new();
+    try_record_branches(edits.ref, code.fixup_table().fixups_slice(), 0usize).unwrap();
+    code.try_relax_mach_branches(edits.as_slice(), Vec<BbLayoutEntry>.new().as_slice()).unwrap();
+    var f = MachFunc.new(SymId.empty);
+    try_emit_pending_inline_tables(f.ref, Slice<LabelId>.empty(), tables.as_slice(), code.ref)! {
+        _ => std.panic.panic("failed to emit scalar literals"),
+    }
+    code.resolve_fixups().unwrap();
+    std.panic.assert(code.relocs().is_empty());
+    assert_bytes_eq(code.as_bytes(), [
+        0xEBu8, 0x18u8,
+        0xC5u8, 0x72u8, 0x58u8, 0x05u8, 18u8, 0u8, 0u8, 0u8,
+        0xC5u8, 0x72u8, 0x5Cu8, 0x05u8, 10u8, 0u8, 0u8, 0u8,
+        0xC5u8, 0xB3u8, 0x5Eu8, 0x05u8, 6u8, 0u8, 0u8, 0u8,
+        0xC3u8, 0x90u8,
+        0u8, 0u8, 0u8, 0x80u8,
+        0x01u8, 0x00u8, 0xBDu8, 0xACu8, 0x34u8, 0x12u8, 0xF8u8, 0x7Fu8,
+    ].as_slice());
+}
+
+test scalar_literal_selection_keeps_shared_zero_and_baseline_values_in_registers {
+    var pool = SemanticPool.new();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    for mode in 0usize..6usize {
+        let wide = mode == 1usize or mode == 3usize;
+        let width = if wide { 64u32 } else { 32u32 }
+        let ty = TypeId.from_term(pool.ref, if wide { TermId.ty_f64 } else { TermId.ty_f32 }).unwrap();
+        let bits = when {
+            mode == 1usize => 0x3FF0_0000_0000_0000u64,
+            mode == 2usize => 0u64,
+            mode == 3usize => 1u64,
+            else => 0x3F80_0000u64,
+        }
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let input = g.alloc_region_arg_val().unwrap();
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p0, owner_node: null, parent: null,
+            args: g.push_extra_words([input.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let literal = g.append_node(FlowNodeHotRow {
+            op: .const_float, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: bits,
+        }, cold, RuntimeEnvId.empty);
+        let rhs = FlowValId.out_at(literal.raw_u32()).unwrap();
+        let lhs = if mode == 4usize { rhs } else { input }
+        let no_state = Slice<StateChainId>.empty();
+        let result = g.append_node(FlowNodeHotRow {
+            op: .float_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([lhs, rhs].as_slice(), no_state, [ty].as_slice(), no_state,
+                [FlowFloatBinOp.sub.code(), width].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        row.nodes = g.push_extra_words([literal.raw_u32(), result.raw_u32()].as_slice());
+        row.results = g.push_extra_words([FlowValId.out_at(result.raw_u32()).unwrap().raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        let features = if mode == 5usize { IsaFeatureMask.baseline_x86_64() } else { IsaFeatureMask.x86_64_v3() }
+        var f = lower_flow_to_mach_x86(g.ref, IselConfig { features: features }).unwrap();
+        var seen = false;
+        for i in 0usize..f.inst_count() {
+            let id = MachInstId.from_index(i).unwrap();
+            continue while f.inst_row(id).unwrap().opcode != X86MachOp.float_binary.code();
+            let arg = f.inst_operands(id)[2usize].*;
+            if mode == 0usize {
+                std.panic.assert(arg.role == .imm32 and arg.payload.as(u64) == bits);
+            } else if mode == 1usize {
+                std.panic.assert(arg.role == .imm64_idx and f.imm64_pool[arg.payload.as(usize)].* == bits);
+            } else { std.panic.assert(arg.is_use()); }
+            seen = true;
+        }
+        std.panic.assert(seen);
+    }
+}

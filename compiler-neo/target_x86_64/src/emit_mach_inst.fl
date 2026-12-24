@@ -20,6 +20,7 @@ pub enum InlineTableKind {
     jump_table { inst_id: MachInstId, table_len: u32 },
     const_lut64 { pool_start: u32, table_len: u32 },
     key_table32 { pool_start: u32, table_len: u32 },
+    scalar_literal { value: u64, narrow: bool },
 }
 
 derive Clone, Copy, Eq, Debug for InlineTableKind;
@@ -1640,14 +1641,25 @@ where
                 _ => return error X86CodegenErr.InvalidMachOperand,
             }
             let lhs = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
-            let rhs = resolve_operand_ymm(func, ops[2usize].*)!.as_xmm();
             let keep = ops[0usize].*.reg_class == RegClass.vec128;
             let dst = if keep {
                 resolve_operand_ymm(func, ops[0usize].*)!.as_xmm()
             } else {
                 XmmReg.from_u8(14u8).unwrap()
             }
-            code.try_scalar_vex(opcode, width == 32u32, dst, lhs, rhs)!;
+            let rhs = ops[2usize].*;
+            if rhs.role matches .imm32 or .imm64_idx {
+                let bits = when {
+                    rhs.role == .imm32 and width == 32u32 => rhs.payload.as(u64),
+                    rhs.role == .imm64_idx and width == 64u32 => {
+                        func.imm64_pool.get(rhs.payload.as(usize)).ok_or(X86CodegenErr.InvalidMachOperand)!
+                    },
+                    else => return error X86CodegenErr.InvalidMachOperand,
+                }
+                map_enc(code.try_scalar_vex_literal(opcode, width == 32u32, dst, lhs, bits, pending_tables))!;
+            } else {
+                code.try_scalar_vex(opcode, width == 32u32, dst, lhs, resolve_operand_ymm(func, rhs)!.as_xmm())!;
+            }
             if not keep {
                 let out = resolve_operand_gpr(func, ops[0usize].*)!;
                 if width == 32u32 { code.try_movd_rx(out, dst)!; } else { code.try_vmovq_rx(out, dst)!; }
@@ -1822,6 +1834,12 @@ where
     for ti in 0usize..pending_tables.len() {
         let tbl = pending_tables[ti].*;
         tbl.kind match {
+            .scalar_literal { value, narrow } => {
+                code.try_align_to(if narrow { 4usize } else { 8usize })!;
+                code.bind_label(tbl.label)! { e => return error X86CodegenErr.EncodeFailure(e), }
+                if narrow { code.try_emit_i32(value'bitvec[0..32].as(i32))!; }
+                else { code.try_emit_u64(value)!; }
+            },
             .jump_table { inst_id, table_len } => {
                 code.try_align_to(4usize)!;
                 code.bind_label(tbl.label)! {

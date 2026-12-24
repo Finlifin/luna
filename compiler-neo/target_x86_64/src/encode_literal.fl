@@ -1,0 +1,45 @@
+-- VEX scalar arithmetic with an immutable, function-local RHS constant.
+use emit_mach_inst.PendingInlineTable;
+use encode.CodeBuffer;
+use errors.X86EncodeErr;
+use fixup.{FixupKind, LabelId}
+use isa.{ModRmByte, VecLen, VexMap, VexPp}
+use regs.XmmReg;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:scalar_literal CodeBuffer<.A = A, .allocator = alloc>
+where A :- Allocator, quote alloc: lift *A
+{
+    fn try_scalar_vex_literal(
+        *self, opcode: u8, single: bool, dst: XmmReg, lhs: XmmReg, bits: u64,
+        tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
+    ) -> ![AllocErr, X86EncodeErr] void {
+        -- Bound the search even when many distinct constants occur.
+        var found: ?LabelId = null;
+        for back in 0usize..tables.len().min(16usize) {
+            let entry = tables[tables.len() - 1usize - back].*;
+            if entry.kind is .scalar_literal { value, narrow } do {
+                if narrow == single and value == bits {
+                    found = entry.label;
+                    break;
+                }
+            }
+        }
+        let label = if found is prior? do { prior } else {
+            let fresh = self.try_alloc_label()!;
+            tables.try_push(PendingInlineTable {
+                label: fresh, kind: .scalar_literal { value: bits, narrow: single },
+            })!;
+            fresh
+        }
+        let prefix = if single { VexPp.pf3 } else { VexPp.pf2 }
+        self.try_emit_vex(VexMap.map_0f, prefix, VecLen.l128, 0, dst.bit3(), 0, 0, lhs.low4())!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_u8(ModRmByte.mem(0b00, dst.low3(), 0b101).to_u8())!;
+        let patch = self.cur_offset_u32()!;
+        self.try_emit_i32(0i32)!;
+        let next = self.cur_offset_u32()!;
+        self.fixups.try_add_fixup(label, patch, next, FixupKind.rel32)!;
+    }
+}
