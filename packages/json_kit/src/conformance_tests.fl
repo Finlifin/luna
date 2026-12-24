@@ -1902,3 +1902,25 @@ test three_way_semantic_equivalence_dom_borrowed_typed {
     }
     assert_dom_borrowed_eq(d_esc2.ref, d_esc2.root_id(), b_esc2.ref, b_esc2.root_id());
 }
+
+struct Branch {
+    leaf: ?SmallStruct,
+}
+
+struct Tree {
+    child: Branch,
+}
+
+derive Deserialize<.json>.use(from_json) for Branch;
+derive Deserialize<.json>.use(from_json) for Tree;
+
+test derived_fields_preserve_depth_in_compact_and_fallback_paths {
+    let compact = "{\"child\":{\"leaf\":{\"a\":42}}}";
+    let spaced = "{ \"child\" : { \"leaf\" : { \"a\" : 42 } } }";
+    std.panic.assert(from_json_str(Tree, compact, .max_depth = 2usize) matches error .DepthLimitExceeded);
+    std.panic.assert(from_json_str(Tree, spaced, .max_depth = 2usize) matches error .DepthLimitExceeded);
+    let tree = from_json_str(Tree, compact, .max_depth = 3usize).unwrap();
+    std.panic.assert(tree.child.leaf.unwrap().a == 42i64);
+    let batch = "[{\"child\":{\"leaf\":{\"a\":42}}}]";
+    std.panic.assert(from_json_str(Vec<Tree>, batch, .max_depth = 3usize) matches error .DepthLimitExceeded);
+}

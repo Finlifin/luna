@@ -755,12 +755,10 @@ pub fn batch_key_p3(p: *u8, e: *u8, word0: u64, word1: u64, word2: u64, mask2: u
 }
 
 ^inline_always
-pub fn batch_decode_val(p: *u8, e: *u8, out: *T) -> &p ?*u8
-where
-    T: Type,
-    requires T :- JsonDecode,
+pub fn batch_decode_val(p: *u8, e: *u8, out: *T, depth: usize, max_depth: usize) -> &p ?*u8
+where T: Type, requires T :- JsonDecode
 {
-    T.try_decode_inline(p, e, out)
+    T.try_decode_at(p, e, out, depth, max_depth)
 }
 
 ^inline_always
@@ -778,7 +776,7 @@ where
 {
     return error DeserializeErr.DuplicateField while builtin.math.bit_and(seen_mask.*, bit) != 0u64;
     if next_depth < max_depth {
-        T.try_decode_inline(reader.position(), reader.end_ptr(), fptr) match {
+        T.try_decode_at(reader.position(), reader.end_ptr(), fptr, next_depth, max_depth) match {
             np? => {
                 reader.set_position(np);
                 seen_mask.* = builtin.math.bit_or(seen_mask.*, bit);
@@ -1730,7 +1728,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             },
                                         }
                                         let np = kp match {
-                                            kp_p? => batch_decode_val(kp_p, e, fptr),
+                                            kp_p? => batch_decode_val(kp_p, e, fptr, next_depth, max_depth),
                                             null => null,
                                         }
                                         np match {
@@ -2103,7 +2101,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             kp_p? => {
                                                 const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, 0usize);
                                                 var slot = unsafe { builtin.mem.MaybeUninit<FieldType>.uninit() }
-                                                batch_decode_val(kp_p, ee, unsafe { slot.as_mut_ptr() }) match {
+                                                batch_decode_val(kp_p, ee, unsafe { slot.as_mut_ptr() }, depth + 1usize, max_depth) match {
                                                     np? => {
                                                         if unsafe { ee.byte_diff(np) } > 0usize and unsafe { np.* } == 125u8 {
                                                             reader.set_position(unsafe { np.padding_add(1usize) });
