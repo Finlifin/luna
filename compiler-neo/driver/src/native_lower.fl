@@ -1138,8 +1138,8 @@ impl FlowLowerer {
         self.lookup_decl_symbol(key.decl)
     }
 
-    -- Extract `(lane_bits, lanes, is_signed)` from a vector type or single-field `Simd<T, N>` wrapper.
-    fn simd_geometry_for_term(*self, term: TermId) -> Tuple<u32, u32, bool> {
+    -- Extract `(lane_bits, lanes, element)` from a vector type or single-field `Simd<T, N>` wrapper.
+    fn simd_geometry_for_term(*self, term: TermId) -> Tuple<u32, u32, TermId> {
         var cur = term;
         for _ in 0usize..4usize {
             if nominal_decl_for_term(self.fc.*, self.info.*, cur) is d? do {
@@ -1149,7 +1149,7 @@ impl FlowLowerer {
                             let elem_b = layout_type_size_bytes(self.layouts.*, elem).max(1u32);
                             let total_b = layout_type_size_bytes(self.layouts.*, cur).max(elem_b);
                             let lanes = (total_b / elem_b).max(1u32);
-                            return (elem_b * 8u32, lanes, is_signed_int_term(elem));
+                            return (elem_b * 8u32, lanes, elem);
                         }
                     }
                 }
@@ -1163,7 +1163,7 @@ impl FlowLowerer {
             break;
         }
         let sz = layout_type_size_bytes(self.layouts.*, term);
-        if sz >= 32u32 { (8u32, 32u32, false) } else { (8u32, 16u32, false) }
+        if sz >= 32u32 { (8u32, 32u32, TermId.ty_u8) } else { (8u32, 16u32, TermId.ty_u8) }
     }
 
     fn rebuild_import_slots(*self, cap: usize) {

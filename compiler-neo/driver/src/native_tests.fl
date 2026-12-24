@@ -705,3 +705,23 @@ test splicing_rebinds_generic_method_arguments_alongside_the_witness {
 test callback_field_proofs_preserve_the_callable_abi {
     native("callback_fields.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
 }
+
+test wide_simd_masks_preserve_lane_boundaries_and_inactive_values {
+    let req = SemanticRequest { path: "compiler-neo/driver/fixtures/simd/wide_memory.fl", sysroot: "library" }
+    for mode in 0u8..2u8 {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        if mode == 0u8 {
+            opts.backend = .tpde;
+            opts.opt_level = 0u8;
+        } else {
+            opts.backend = .max_opt;
+            opts.target_cpu = .x86_64_v3;
+            opts.opt_level = 3u8;
+        }
+        var engine = DriverEngine.new(opts);
+        let reply = engine.execute_semantic(.run_cmd, req).unwrap();
+        std.panic.assert(reply.diagnostics.is_empty());
+        std.panic.assert_eq(reply.exit_code, 42i32);
+    }
+}

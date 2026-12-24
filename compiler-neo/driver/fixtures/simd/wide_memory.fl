@@ -1,0 +1,53 @@
+use std.prelude.*;
+use std.simd.{Mask, Simd, u8x64}
+
+^attrs.compilation.inline_never
+unsafe fn load_window(addr: usize) -> u8x64 {
+    u8x64.load_unaligned_addr(addr)
+}
+
+unsafe fn check_bytes() -> i32 {
+    let input = "#abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+    let src = input.ptr().padding_add(1usize);
+    let full = load_window(src.addr());
+    let bits = 0x8000_0001_8000_0001u64;
+    let selected = Mask<64>.from_bitmask(bits);
+    let fill = u8x64.splat(0xFFu8);
+    let part = u8x64.load_masked_addr(src.addr(), selected, fill);
+    return 1i32 while part.eq(full).to_bitmask() != bits;
+    return 2i32 while part.ne(fill).to_bitmask() != bits;
+    var scratch = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let base = scratch.as_mut_ptr().cast_ptr(u8);
+    let dst = base.padding_add(1usize);
+    fill.store_unaligned_addr(dst.addr());
+    full.store_masked_addr(dst.addr(), selected);
+    for i in 0usize..64usize {
+        let copy = i == 0usize or i == 31usize or i == 32usize or i == 63usize;
+        let expect = if copy { src.padding_add(i).* } else { 0xFFu8 }
+        return 3i32 while dst.padding_add(i).* != expect;
+    }
+    return 4i32 while base.* != 0u8 or base.padding_add(65usize).* != 0u8;
+    let tail = u8x64.load_masked_addr(src.padding_add(31usize).addr(), Mask<64>.from_bitmask(0x1_FFFF_FFFFu64), fill);
+    return 5i32 while tail.get_unchecked(32usize) != 95u8 or tail.get_unchecked(33usize) != 0xFFu8;
+    0i32
+}
+
+unsafe fn check_words() -> i32 {
+    var data = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32];
+    let p = data.as_mut_ptr();
+    let mid = Mask<16>.from_bitmask(0x0180u64);
+    let v = Simd<u32, 16>.load_masked_addr(p.addr(), mid, Simd<u32, 16>.splat(0u32));
+    let add = v.add(Simd<u32, 16>.splat(1u32));
+    add.store_masked_addr(p.addr(), mid);
+    return 6i32 while p.padding_add(28usize).* != 9u32 or p.padding_add(32usize).* != 10u32;
+    return 7i32 while p.padding_add(24usize).* != 7u32 or p.padding_add(36usize).* != 10u32;
+    0i32
+}
+
+pub fn main() -> i32 {
+    let bytes = unsafe { check_bytes() }
+    return bytes while bytes != 0i32;
+    let words = unsafe { check_words() }
+    return words while words != 0i32;
+    42i32
+}
