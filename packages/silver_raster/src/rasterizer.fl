@@ -10,6 +10,7 @@ use silver_text.{GlyphAtlas, GlyphEntry, TextLayout}
 use std.collections.Vec;
 use std.mem.AllocErr;
 use std.prelude.*;
+use std.simd.u8x16;
 use wgpu_kit.{Framebuffer, LinearColor}
 
 -- Radius and edge displacement in physical pixels on the draw stream.
@@ -885,13 +886,39 @@ impl RasterCanvas {
         out.push(53u8);
         out.push(53u8); -- "255"
         out.push(10u8); -- '\n'
-        for py in 0u32..self.height.* {
-            for px in 0u32..self.width.* {
-                let (r, g, b, _) = self.fb.pixel_rgba(px, py);
-                out.push(r);
-                out.push(g);
-                out.push(b);
+        let rgba = self.fb.rgba_bytes();
+        let pixels = rgba.len() / 4usize;
+        let header = out.len();
+        let payload = pixels * 3usize;
+        out.reserve(payload);
+        -- The two buffers are distinct. The RGB result is shorter than
+        -- the allocated RGBA source, and reserve covers the entire suffix.
+        unsafe {
+            let dst = out.as_ptr().padding_add(header);
+            var i = 0usize;
+            inline if std.simd.x86.has_ssse3() {
+                let order = u8x16.from_array([
+                    0u8, 1u8, 2u8, 4u8, 5u8, 6u8, 8u8, 9u8,
+                    10u8, 12u8, 13u8, 14u8, 0u8, 0u8, 0u8, 0u8,
+                ]);
+                -- Keep at least two more pixels for each four-pixel
+                -- shuffle. Its four surplus bytes stay inside the suffix
+                -- and are overwritten by the next block or the tail.
+                while pixels - i >= 6usize {
+                    let v = u8x16.load_unaligned_addr(rgba.as_addr() +% i *% 4usize);
+                    v.swizzle_dyn(order).store_unaligned(dst.padding_add(i *% 3usize));
+                    i += 4usize;
+                }
             }
+            while i < pixels {
+                let j = i *% 4usize;
+                let target = dst.padding_add(i *% 3usize);
+                target.* = rgba[j].*;
+                target.padding_add(1usize).* = rgba[j +% 1usize].*;
+                target.padding_add(2usize).* = rgba[j +% 2usize].*;
+                i += 1usize;
+            }
+            out.set_len(header + payload);
         }
         out
     }
@@ -913,4 +940,28 @@ test mesh_cache_evicts_old_tiles_without_changing_new_samples {
         assert(canvas.tiles.len() <= 12usize);
     }
     assert(first != 0u8 and canvas.pixel_srgb(20u32, 20u32)[0].* == first);
+}
+
+test ppm_copies_rgb_channels_in_row_order_across_vector_tails {
+    for n in 1u32..20u32 {
+        var canvas = RasterCanvas.new(n, 3u32)! { _ => builtin.control.runtime_abort(), }
+        for y in 0u32..3u32 {
+            for x in 0u32..n {
+                canvas.framebuffer().write_srgb(x, y, x.as(u8), y.as(u8), (x * 7u32 + y).as(u8));
+            }
+        }
+        let bytes = canvas.encode_ppm_rgb();
+        let header = std.fmt.format("P6\n{} 3\n255\n", n);
+        let start = header.len();
+        assert(bytes.len() == start + n.as(usize) * 9usize);
+        for k in 0usize..start { assert(bytes[k].* == header.as_bytes()[k].*); }
+        for y in 0u32..3u32 {
+            for x in 0u32..n {
+                let pos = start + (y * n + x).as(usize) * 3usize;
+                assert(bytes[pos].* == x.as(u8));
+                assert(bytes[pos + 1usize].* == y.as(u8));
+                assert(bytes[pos + 2usize].* == (x * 7u32 + y).as(u8));
+            }
+        }
+    }
 }
