@@ -15,7 +15,7 @@
 use abi.{AbiRegSpec, CallingConv}
 use errors.X86CodegenErr;
 use isa.IsaFeatureMask;
-use frame_values.try_forward_frame_values;
+use frame_values.{fold_redundant_extensions, try_forward_frame_values}
 use isel_state.IselState;
 use luna_base.deliver_domain_alloc;
 use luna_flow_ir.{FlowGraph, FlowNodeId, FlowValId}
@@ -775,6 +775,7 @@ where
         }
     }
     try_fold_frame_bases(st.func.ref, .forward = forward)!;
+    fold_redundant_extensions(st.func.ref);
     st.func
 }
 

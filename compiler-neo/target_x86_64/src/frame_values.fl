@@ -76,20 +76,75 @@ where A :- Allocator, quote alloc: lift *A
     pred.index()
 }
 
--- A zero-extending definition already supplies the entire result of
--- reloading its low bytes. A copy can then coalesce with the producer.
+-- A narrow type or an ABI argument alone does not define high bits.
+-- Inspect the actual GPR producer while definitions are still in SSA.
+-- Limit copy chasing so a long chain cannot make this pass quadratic.
 fn zero_extended(func: *MachFunc<.A = A, .allocator = alloc>, src: MachOperand, width: u32) -> bool
 where A :- Allocator, quote alloc: lift *A
 {
-    let value? = src.as_vreg() else { return false; }
-    let id? = func.vreg_def_inst.get(value.index()).unwrap() else { return false; }
-    let row? = func.inst_row(id) else { return false; }
-    let op? = X86MachOp.from_code(row.opcode) else { return false; }
-    op match {
-        .movzx_r64_m8 or .movzx_r64_m8_sib or .movzx_r64_r8 => width >= 1u32,
-        .movzx_r64_m16 or .movzx_r64_m16_sib or .movzx_r64_r16 => width >= 2u32,
-        .mov_rm32 or .mov_rm32_sib or .mov_rr32 => width >= 4u32,
-        _ => false,
+    let mask = width match {
+        1u32 => 255u32,
+        2u32 => 65535u32,
+        4u32 => u32.MAX,
+        _ => return false,
+    }
+    var input = src;
+    for _ in 0usize..4usize {
+        return false while input.role != .use_vreg or input.reg_class != .gpr64;
+        let value? = input.as_vreg() else { return false; }
+        let id? = func.vreg_def_inst.get(value.index()).unwrap() else { return false; }
+        let row? = func.inst_row(id) else { return false; }
+        let op? = X86MachOp.from_code(row.opcode) else { return false; }
+        let args = func.inst_operands(id);
+        return false while args.len() < 2usize or args[0usize].* != MachOperand.def_reg(value, .gpr64);
+        op match {
+            .mov_rr64 => {
+                return false while args.len() != 2usize;
+                input = args[1usize].*;
+            },
+            .movzx_r64_m8 or .movzx_r64_m8_sib or .movzx_r64_r8 or .setcc_r8 => return true,
+            .movzx_r64_m16 or .movzx_r64_m16_sib or .movzx_r64_r16 => return width >= 2u32,
+            .mov_rm32 or .mov_rm32_sib or .mov_rr32 => return width == 4u32,
+            .mov_ri32 => return args[1usize].role.* == .imm32 and args[1usize].payload.* <= mask,
+            .and_ri32 or .and_ri32_w32 or .shr_ri8 or .shr_ri8_w32 => {
+                return false while args.len() != 3usize or args[2usize].role.* != .imm32;
+                let imm = args[2usize].payload.*;
+                -- A wide AND sign-extends its immediate. Shift counts
+                -- wrap at the operand width and zero can be a no-op.
+                return imm <= mask and imm <= 0x7FFF_FFFFu32 while op == .and_ri32;
+                return imm <= mask while op == .and_ri32_w32;
+                let bits = if op == .shr_ri8 { 64u32 } else { 32u32 }
+                return imm != 0u32 and imm < bits and bits - imm <= width * 8u32;
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+-- Run after frame forwarding so packing fields and narrowing reloads
+-- have the same opportunities. Preserve the SSA copy for coalescing.
+fn fold_redundant_extensions(func: *MachFunc<.A = A, .allocator = alloc>)
+where A :- Allocator, quote alloc: lift *A
+{
+    for i in 0usize..func.inst_count() {
+        var row = func.hot.get(i).unwrap();
+        let width = when {
+            row.opcode == X86MachOp.movzx_r64_r8.code() => 1u32,
+            row.opcode == X86MachOp.movzx_r64_r16.code() => 2u32,
+            row.opcode == X86MachOp.mov_rr32.code() => 4u32,
+            else => continue,
+        }
+        continue while row.operands.len_usize() != 2usize or row.mem_chain != 0u16
+            or row.flags != MachInstFlags.empty();
+        let start = row.operands.start_usize();
+        let dst = func.operands[start].*;
+        let src = func.operands[start + 1usize].*;
+        continue while dst.role != .def_vreg or dst.reg_class != .gpr64 or dst.flags != 0u8
+            or src.flags != 0u8 or not zero_extended(func, src, width);
+        row.opcode = X86MachOp.mov_rr64.code();
+        row.flags.is_copy = true;
+        let _ = func.hot.set(i, row);
     }
 }
 
