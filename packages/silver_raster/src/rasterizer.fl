@@ -156,7 +156,7 @@ impl RasterCanvas {
         self.flags.* = flags;
     }
 
-    pub fn framebuffer(*self) -> &self *Framebuffer {
+    pub fn framebuffer(*self) -> &self.fb *Framebuffer {
         self.fb
     }
 
@@ -182,6 +182,10 @@ impl RasterCanvas {
     pub spec fn paint_buffers(*self) -> MemoryView {
         union_view(self.tiles.storage_view(), self.clip_stack.storage_view(), self.image_bytes.storage_view())
     }
+
+    pub spec fn pixel_view(*self) -> MemoryView = self.fb.pixel_view();
+
+    pub spec fn buffers(*self) -> MemoryView = union_view(self.paint_buffers(), self.fb.buffers());
 
     pub fn push_clip(*self, clip: Rect)
     where

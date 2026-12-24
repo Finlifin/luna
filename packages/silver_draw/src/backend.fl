@@ -281,7 +281,7 @@ impl FrameArena {
                 and modify(atlas)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.batch)
+                and kill(self.batch.buffers())
                 and kill(self.tracks.buffer())
                 and kill(self.samples.buffer())
                 and kill(self.regions.storage_view())
@@ -690,8 +690,23 @@ impl DualRenderBackend {
         self.frame_counter.*
     }
 
-    pub fn canvas(*self) -> &self *RasterCanvas {
+    pub spec fn canvas_slot(*self) -> MemoryView = self.canvas;
+
+    pub spec fn canvas_buffers(*self) -> MemoryView = self.canvas.buffers();
+
+    pub spec fn pixel_view(*self) -> MemoryView = self.canvas.pixel_view();
+
+    pub fn canvas(*self) -> &self.canvas *RasterCanvas {
         self.canvas
+    }
+
+    pub fn resize_canvas(*self, width: u32, height: u32) -> !RasterErr void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.canvas_buffers(), .heap) and system(),
+    {
+        return while self.canvas.width() == width and self.canvas.height() == height;
+        let next = RasterCanvas.new(width, height)!;
+        self.canvas.* = next;
     }
 
     pub fn last_sdf_batch(*self) -> &self *SdfInstanceBatch {

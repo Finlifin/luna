@@ -305,6 +305,10 @@ impl SdfInstanceBatch {
         SdfInstanceBatch { layers: Vec<LayerSpec>.new(), instances: Vec<SdfInstance>.new(), clip_stack: Vec<Rect>.new(), last_plan: null }
     }
 
+    pub spec fn buffers(*self) -> MemoryView {
+        union_view(self.layers.buffer(), self.instances.buffer(), self.clip_stack.storage_view())
+    }
+
     pub fn clear(*self)
     where
         outcomes
@@ -367,9 +371,7 @@ impl SdfInstanceBatch {
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
-                and kill(self.layers.buffer())
-                and kill(self.instances.buffer())
-                and kill(self.clip_stack.storage_view())
+                and kill(self.buffers())
                 and system(),
     {
         self.clear();

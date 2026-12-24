@@ -367,7 +367,11 @@ impl Framebuffer {
         self.write(base, color.to_srgb_u8());
     }
 
-    pub fn rgba_bytes(*self) -> &self.pixels.buffer() Slice<u8> = self.pixels.as_slice();
+    pub spec fn pixel_view(*self) -> MemoryView = self.pixels.buffer();
+
+    pub spec fn buffers(*self) -> MemoryView = union_view(self.pixels.buffer(), self.blends.buffer());
+
+    pub fn rgba_bytes(*self) -> &self.pixel_view() Slice<u8> = self.pixels.as_slice();
 
     pub fn pixel_rgba(*self, x: u32, y: u32) -> Tuple<u8, u8, u8, u8> {
         let base = (y.as(usize) * self.width.*.as(usize) + x.as(usize)) * 4usize;

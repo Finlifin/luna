@@ -643,10 +643,9 @@ impl SilverApp {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.backend)
-                and kill(self.raster)
-                and kill(self.stream)
-                and kill(self.atlas)
+                and kill(self.backend.canvas_buffers())
+                and kill(self.stream.command_view())
+                and kill(self.atlas.initialized_entries())
                 and kill(.heap)
                 and system(),
     {
@@ -656,11 +655,10 @@ impl SilverApp {
         if self.raster.gpu.* {
             self.raster.width.* = width;
             self.raster.height.* = height;
-        } else if self.backend.canvas().width() != width or self.backend.canvas().height() != height {
-            let next = RasterCanvas.new(width, height)! {
+        } else {
+            self.backend.resize_canvas(width, height)! {
                 e => return error GuiErr.RenderFailed(RenderErr.RasterFailed(e)),
             }
-            self.backend.canvas().* = next;
         }
         var flags = self.backend.canvas().flags();
         flags.hdr_tone_map = false;
@@ -696,12 +694,12 @@ impl SilverApp {
 
     -- Borrow the completed CPU surface for custom drawing before presentation.
     -- A worker-owned or GPU frame has no writable application-side canvas.
-    pub fn software_canvas(*self) -> &self ?*RasterCanvas {
+    pub fn software_canvas(*self) -> &self.backend.canvas_slot() ?*RasterCanvas {
         return null while self.raster.gpu.* or self.raster.busy.*;
         self.backend.canvas()
     }
 
-    pub fn rgba_bytes(*self) -> &self Slice<u8> = self.backend.canvas().framebuffer().rgba_bytes();
+    pub fn rgba_bytes(*self) -> &self.backend.pixel_view() Slice<u8> = self.backend.canvas().framebuffer().rgba_bytes();
 
     pub fn render_component(*self, component: *T) -> !GuiErr FrameSubmission
     where
@@ -830,7 +828,7 @@ impl SilverApp {
                 and kill(self.widths.sub_view(0usize, self.widths.length()))
                 and kill(self.free_nodes.storage_view())
                 and kill(self.bindings.buffer())
-                and kill(self.raster)
+                and kill(self.raster.even, self.raster.odd)
                 and kill(self.stream)
                 and kill(self.scene)
                 and kill(self.atlas)
@@ -896,7 +894,7 @@ impl SilverApp {
                 and kill(self.widths.sub_view(0usize, self.widths.length()))
                 and kill(self.free_nodes.storage_view())
                 and kill(self.bindings.buffer())
-                and kill(self.raster)
+                and kill(self.raster.even, self.raster.odd)
                 and kill(self.stream)
                 and kill(self.scene)
                 and kill(self.atlas)
@@ -1400,10 +1398,10 @@ impl SilverApp {
                 and modify(animator)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.motion_nodes.buffer())
-                and kill(self.surfaces.buffer())
+                and kill(self.motion_nodes.storage_view())
+                and kill(self.surfaces.storage_view())
                 and kill(self.scene)
-                and kill(self.raster)
+                and kill(self.raster.even, self.raster.odd)
                 and kill(self.stream)
                 and kill(self.atlas)
                 and kill(self.shaper)

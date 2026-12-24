@@ -422,6 +422,7 @@ where
 
     pub spec fn mask_view(*self) -> MemoryView = self.r8_pixels.buffer();
     pub spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
+    pub spec fn initialized_entries(*self) -> MemoryView = self.entries.sub_view(0usize, self.entries.length());
     pub spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
     pub spec fn faces_view(*self) -> MemoryView = self.fonts.faces.buffer();
 

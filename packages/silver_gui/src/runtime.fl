@@ -165,7 +165,7 @@ pub struct StackInstance {
     state: MaybeUninit<CoroutineStep>,
     events_delivered: u64,
     pool_ctx: usize,
-    resume_fn: fn(usize, TypedContinuation<WidgetEvent, CoroutineStep>, WidgetEvent, *MaybeUninit<CoroutineStep>) -> void,
+    resume_fn: refines { nonescaping_args(itself) } (fn(usize, WidgetEvent, *MaybeUninit<CoroutineStep>) -> void),
 }
 
 fn resume_pull_step(k: TypedContinuation<WidgetEvent, CoroutineStep>, ev: WidgetEvent) -> #widget_wait CoroutineStep {
@@ -179,25 +179,25 @@ fn resume_pull_step(k: TypedContinuation<WidgetEvent, CoroutineStep>, ev: Widget
     unsafe { output.assume_init_read() }
 }
 
-fn resume_unpooled(_pool_ctx: usize, k: TypedContinuation<WidgetEvent, CoroutineStep>, ev: WidgetEvent, output: *MaybeUninit<CoroutineStep>) {
+fn resume_unpooled(_pool_ctx: usize, ev: WidgetEvent, step: *MaybeUninit<CoroutineStep>) {
+    let .parked(_, k) = unsafe { step.assume_init_read() } else { builtin.control.runtime_abort(); }
     let next = resume_pull_step(k, ev)# {
         widget_wait(wake, k2) => CoroutineStep.parked(wake, unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) }),
     }
-    unsafe { output.write_linear(next) };
+    unsafe { step.write_linear(next) }
 }
 
-fn resume_pooled(pool_ctx: usize, k: TypedContinuation<WidgetEvent, CoroutineStep>, ev: WidgetEvent, output: *MaybeUninit<CoroutineStep>)
+fn resume_pooled(pool_ctx: usize, ev: WidgetEvent, step: *MaybeUninit<CoroutineStep>)
 where
     P: Type,
     requires P :- StackPool,
 {
+    let .parked(_, k) = unsafe { step.assume_init_read() } else { builtin.control.runtime_abort(); }
     let pool = unsafe { raw_ptr(P, pool_ctx) }
-    let next =
-        (resume_pull_step(k, ev)# {
-            widget_wait(wake, k2) => CoroutineStep.parked(wake, unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) }),
-        })
-            .use(pool);
-    unsafe { output.write_linear(next) };
+    let next = (resume_pull_step(k, ev)# {
+        widget_wait(wake, k2) => CoroutineStep.parked(wake, unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) }),
+    }).use(pool);
+    unsafe { step.write_linear(next) }
 }
 
 -- A mounted instance always owns exactly one step. Take replaces the
@@ -221,6 +221,15 @@ impl StackInstance {
         let prev = unsafe { self.state.assume_init_read() }
         unsafe { self.state.write_linear(CoroutineStep.done) }
         prev
+    }
+
+    -- Transfer the live step to a single in/out slot. While the callback
+    -- runs the instance is parked in done, including on reentrant sends.
+    fn resume_step(*self, ev: WidgetEvent) {
+        var slot = store_step(self.take_step());
+        let rf = self.resume_fn.*;
+        rf(self.pool_ctx.*, ev, slot.ref);
+        unsafe { self.state.write_linear(slot.assume_init_read()) }
     }
 
     pub fn from_step(id: WidgetId, initial: CoroutineStep) -> &initial Self {
@@ -255,7 +264,7 @@ impl StackInstance {
             state: store_step(initial),
             events_delivered: 0u64,
             pool_ctx: unsafe { ptr_addr(pool) },
-            resume_fn: |pctx, k, ev, output| resume_pooled<P>(pctx, k, ev, output),
+            resume_fn: |ctx, ev, step| resume_pooled<P>(ctx, ev, step),
         }
     }
 
@@ -286,36 +295,18 @@ impl StackInstance {
             .completion => assert(ev matches .external_event(_)),
             .event => {},
         }
-        let prev = self.take_step();
-        prev match {
-            .parked(_, k) => {
-                self.events_delivered.* += 1u64;
-                let rf = self.resume_fn.*;
-                var output = unsafe { MaybeUninit<CoroutineStep>.uninit() }
-                rf(self.pool_ctx.*, k, ev, output.ref);
-                unsafe { self.state.write_linear(output.assume_init_read()) }
-                self.is_alive()
-            },
-            .done => false,
-        }
+        return false while not self.is_alive();
+        self.events_delivered.* += 1u64;
+        self.resume_step(ev);
+        self.is_alive()
     }
 
     pub fn unmount(*self) {
-        let prev = self.take_step();
-        prev match {
-            .parked(reason, k) => {
-                if reason == Wake.event {
-                    let rf = self.resume_fn.*;
-                    rf(self.pool_ctx.*, k, WidgetEvent.unmount, self.state);
-                    let next = self.take_step();
-                    next match {
-                        .parked(_, rem) => unsafe { rem.into_linear_raw().abort_raw() },
-                        .done => {},
-                    }
-                } else {
-                    unsafe { k.into_linear_raw().abort_raw() }
-                }
-            },
+        if self.is_alive() and self.wake() == Wake.event {
+            self.resume_step(WidgetEvent.unmount);
+        }
+        self.take_step() match {
+            .parked(_, k) => unsafe { k.into_linear_raw().abort_raw() },
             .done => {},
         }
     }

@@ -34,7 +34,17 @@ where
 
     fn compose(*self, scope: *BindingSet<Self, S, A>) -> #[theme_ctx] UiNode;
 
-    fn present_view(*self, scope: *BindingSet<Self, S, A>, app: *SilverApp, slots: *H) -> !GuiErr ?silver_draw.FrameSubmission {
+    fn present_view(*self, scope: *BindingSet<Self, S, A>, app: *SilverApp, slots: *H) -> !GuiErr ?silver_draw.FrameSubmission
+    where
+        outcomes
+            modify(self, scope, app, slots)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and modify(next_projection'cell)
+                and kill(scope.inputs.buffer(), scope.dirty.buffer(), scope.entries.buffer(), scope.actions.buffer(), scope.cells.buffer())
+                and kill(app, self, .heap, .external)
+                and system(),
+    {
         let theme = app.theme();
         let tree = self.compose(scope)# {
             theme_ctx() => theme,
@@ -72,7 +82,9 @@ where
     H,
     requires Type.predicates.is_tuple(H),
 {
-    pub fn current(*self, app: *SilverApp) -> ?silver_layout.NodeId {
+    pub fn current(*self, app: *SilverApp) -> ?silver_layout.NodeId
+    where outcomes read(self, .heap) and modify(app.bindings) and write(.heap) and system()
+    {
         let token? = self.token.* else { return null; }
         app.bindings.get(token)
     }
@@ -110,7 +122,17 @@ where
 }
 
 impl Handle<.label> {
-    pub fn set_text(*self, app: *SilverApp, text: String) -> !GuiErr void {
+    pub fn set_text(*self, app: *SilverApp, text: String) -> !GuiErr void
+    where
+        outcomes
+            read(self, .heap)
+                and modify(app, text'reach)
+                and write(.heap)
+                and kill(app.mounted.storage_view(), app.shaper.advance_view())
+                and kill(app.atlas.entries_view(), app.atlas.buckets_view(), app.atlas.faces_view())
+                and kill(.heap)
+                and system(),
+    {
         let id? = self.current(app) else { return error GuiErr.NotMounted; }
         app.update_text(id, text, null)
     }
@@ -123,11 +145,14 @@ pub struct CellEffect {
 
 enum Projection where M {
     surface,
-    value(fn(*M) -> f32),
-    text(fn(*M) -> String, ?(fn(*M) -> LinearColor)),
-    cell(fn(*M, usize) -> String, fn(*M, usize) -> CellEffect),
-    view(fn(*M, usize) -> #[theme_ctx] UiNode),
-    width(fn(*M) -> f32),
+    value(refines { nonescaping_args(itself) } (fn(*M) -> f32)),
+    text(refines { nonescaping_args(itself) } (fn(*M) -> String), ?(refines { nonescaping_args(itself) } (fn(*M) -> LinearColor))),
+    cell(
+        refines { nonescaping_args(itself) } (fn(*M, usize) -> String),
+        refines { nonescaping_args(itself) } (fn(*M, usize) -> CellEffect),
+    ),
+    view(refines { nonescaping_args(itself) } (fn(*M, usize) -> #[theme_ctx] UiNode)),
+    width(refines { nonescaping_args(itself) } (fn(*M) -> f32)),
 }
 
 struct Entry where M {
@@ -229,7 +254,7 @@ where
     }
 
     -- Retain the node, its input capture and its animation across value updates.
-    pub fn value(*self, input: S, node: UiNode, project: fn(*M) -> f32) -> &node UiNode
+    pub fn value(*self, input: S, node: UiNode, project: refines { nonescaping_args(itself) } (fn(*M) -> f32)) -> &node UiNode
     where
         outcomes
             modify(self)
@@ -265,7 +290,12 @@ where
         self.attach(node, 0usize, Projection<M>.surface)
     }
 
-    pub fn bind(*self, input: S, project: fn(*M, usize) -> #[theme_ctx] UiNode, .index: usize = 0usize) -> UiNode
+    pub fn bind(
+        *self,
+        input: S,
+        project: refines { nonescaping_args(itself) } (fn(*M, usize) -> #[theme_ctx] UiNode),
+        .index: usize = 0usize,
+    ) -> UiNode
     where
         outcomes
             modify(self)
@@ -283,7 +313,13 @@ where
     }
 
     -- Fixed labels update ink locally. Intrinsic text also invalidates layout.
-    pub fn text(*self, input: S, node: UiNode, content: fn(*M) -> String, .color: ?(fn(*M) -> LinearColor) = null) -> &node UiNode
+    pub fn text(
+        *self,
+        input: S,
+        node: UiNode,
+        content: refines { nonescaping_args(itself) } (fn(*M) -> String),
+        .color: ?(refines { nonescaping_args(itself) } (fn(*M) -> LinearColor)) = null,
+    ) -> &node UiNode
     where
         outcomes
             modify(self)
@@ -308,7 +344,7 @@ where
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() - 1usize });
     }
 
-    pub fn width(*self, input: S, node: UiNode, project: fn(*M) -> f32) -> &node UiNode
+    pub fn width(*self, input: S, node: UiNode, project: refines { nonescaping_args(itself) } (fn(*M) -> f32)) -> &node UiNode
     where
         outcomes
             modify(self)
@@ -332,8 +368,8 @@ where
         *self,
         slot: usize,
         template_node: UiNode,
-        content: fn(*M, usize) -> String,
-        effect_of: fn(*M, usize) -> CellEffect,
+        content: refines { nonescaping_args(itself) } (fn(*M, usize) -> String),
+        effect_of: refines { nonescaping_args(itself) } (fn(*M, usize) -> CellEffect),
     ) -> &template_node UiNode
     where
         outcomes
@@ -530,7 +566,9 @@ where
         self.rebuild.* = true;
     }
 
-    fn flush(*self, model: *M, app: *SilverApp) -> !GuiErr void {
+    fn flush(*self, model: *M, app: *SilverApp) -> !GuiErr void
+    where requires separated(model, app)
+    {
         let theme = app.theme();
         for block in 0usize..self.dirty.len() {
             continue while not self.dirty[block].any_dirty();
@@ -617,11 +655,12 @@ where
 
     pub fn flush(*self, app: *SilverApp) -> !GuiErr void
     where
+        requires separated(self, app),
         outcomes
             modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
                 and system()
                 and modify(app)
                 and kill(app)
@@ -695,7 +734,9 @@ where
     fn tick(*self, dt: f32) -> bool = self.model.tick(dt);
     fn inputs_ready(*self) -> bool = self.model.inputs_ready();
 
-    fn advance(*self, dt: f32, app: *SilverApp) -> !GuiErr bool {
+    fn advance(*self, dt: f32, app: *SilverApp) -> !GuiErr bool
+    where requires separated(self, app)
+    {
         let running = self.model.sample_inputs(dt, self.scope);
         if self.scope.pending.* or self.scope.rebuild.* {
             self.flush(app)!;
@@ -703,5 +744,9 @@ where
         running
     }
 
-    fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void = self.flush(app);
+    fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void
+    where requires separated(self, app)
+    {
+        self.flush(app)
+    }
 }

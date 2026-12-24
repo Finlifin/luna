@@ -51,6 +51,7 @@ pub trait DesktopController {
 
     fn advance(*self, dt: f32, app: *SilverApp) -> !GuiErr bool
     where
+        requires separated(self, app),
         outcomes modify(self, app) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
     {
         self.tick(dt)
@@ -58,6 +59,7 @@ pub trait DesktopController {
 
     fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void
     where
+        requires separated(self, app),
         outcomes modify(self, app) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system();
 }
 
@@ -72,6 +74,7 @@ fn controller(view: *T, app: *SilverApp, win: *DesktopWindow, state: *DriverStat
 where
     T: Type,
     requires T :- DesktopController,
+    requires separated(view, app),
 {
     while true {
         let ev = pull_event()#;
@@ -102,6 +105,7 @@ fn model_motion(view: *T, app: *SilverApp, state: *DriverState) -> #widget_wait 
 where
     T: Type,
     requires T :- DesktopController,
+    requires separated(view, app),
 {
     while true {
         let tick = runtime.next_frame()#;
@@ -273,7 +277,10 @@ where
         self.run_with(null)
     }
 
-    pub fn run_with(*self, control: ?(fn(*SilverLoopDriver) -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] void)) -> i32
+    pub fn run_with(
+        *self,
+        control: ?(refines { nonescaping_args(itself) } (fn(*SilverLoopDriver) -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] void)),
+    ) -> i32
     where
         outcomes
             modify(self)
@@ -361,7 +368,9 @@ where
         if status != 0i32 { status } else { result }
     }
 
-    fn drive(*self, driver: *SilverLoopDriver) -> #AsyncRuntimeOps i32 {
+    fn drive(*self, driver: *SilverLoopDriver) -> #AsyncRuntimeOps i32
+    where requires separated(self, driver)
+    {
         let win = self.win;
         let app = self.app;
         let view = self.view;

@@ -430,9 +430,11 @@ impl UiNode {
     }
 
     fn identify(*self, id: Identity) {
-        let decoration = self.take_decoration();
-        decoration.as_ptr().identity.* = id;
-        self.decoration.* = decoration;
+        if self.decoration is decoration? do {
+            decoration.as_ptr().identity.* = id;
+        } else {
+            self.decoration.* = Box<Decoration>.new(Decoration { identity: id, animation: null, inks: InkSpans.new() });
+        }
     }
 
     pub fn interactive(self, behavior: interaction.Interaction) -> &self Self {
