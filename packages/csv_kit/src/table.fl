@@ -79,8 +79,10 @@ where
     pub fn get(*self, row: usize, col: usize) -> &self.text_slab.buffer() ?str {
         let record = self.rows.get(row)?;
         return null while col >= record.cell_count();
-        let idx = record.start_cell().checked_add(col)?;
-        self.cells.get(idx)?.slice_from(self.text_slab.as_str())
+        -- The row and its spans are private. Both parsing and replacement
+        -- append complete UTF-8 strings before publishing the slab offsets.
+        let span = self.cells.get(record.start_cell() + col)?;
+        self.text_slab.as_str().slice(span.start().as(u64), (span.start() + span.len()).as(u64))
     }
 
     -- Keep existing records and field indexes stable. Append the replacement
@@ -111,7 +113,13 @@ where
 
     fn push_field_event(*self, input: str, ev: CsvFieldEvent, quote_char: u8) -> !AllocErr CsvSpan {
         let start = self.text_slab.len();
-        ev.write_unescaped(input, self.text_slab, .quote_char = quote_char)!;
+        if ev.has_escaped_quote() {
+            ev.write_unescaped(input, self.text_slab, .quote_char = quote_char)!;
+        } else {
+            -- This event belongs to the cursor over this exact input.
+            let text = input.slice(ev.start_offset(), ev.end_offset()).unwrap();
+            self.text_slab.try_push_str(text)!;
+        }
         CsvSpan.new(start, self.text_slab.len() - start)
     }
 

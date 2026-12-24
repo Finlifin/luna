@@ -288,6 +288,9 @@ test csv_cursor_emits_each_row_after_its_last_field {
 test csv_utf8_boundaries_and_line_terminators {
     std.panic.assert(CsvSpan.new(usize.MAX, 2usize).slice_from("α").is_none());
     std.panic.assert(CsvSpan.new(0usize, 1usize).slice_from("α").is_none());
+    std.panic.assert(CsvSpan.new(1usize, 1usize).slice_from("α").is_none());
+    let wide = parse_csv("α,β\n甲,乙").unwrap();
+    std.panic.assert(wide.ref.get_by_name(0usize, "β").unwrap() == "乙");
     std.panic.assert(parse_csv("α", .delimiter = 0xB1u8) matches error CsvErr.InvalidUtf8);
     let input = "x,y\r\n1,2\r3,4\n5,6";
     let table = parse_csv(input).unwrap();
