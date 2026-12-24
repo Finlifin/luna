@@ -1,7 +1,7 @@
 # sqlite
 
-Native SQLite 3 driver for `database` 0.2. Link with the host SQLite library
-(`-lsqlite3`, SQLite 3.37 or later). Run `luna test packages/sqlite`.
+Native SQLite 3 driver for `database` 0.2. Loads the host SQLite library
+(`libsqlite3.so.0` or `sqlite3.dll`, SQLite 3.37 or later). Run `luna test packages/sqlite`.
 
 ```flurry
 use database.{Executor, RowAccessor, RowCursor, SqlParamSink}
