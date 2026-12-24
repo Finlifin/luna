@@ -591,6 +591,40 @@ test float_equality_spilled_to_scratch_keeps_ordered_result {
     }
 }
 
+test float_rounding_keeps_the_original_when_spilled_to_scratch {
+    for op in [FlowFloatUnOp.floor, FlowFloatUnOp.ceil, FlowFloatUnOp.trunc, FlowFloatUnOp.round] {
+        for width in [32u32, 64u32] {
+            var code = CodeBuffer.new();
+            code.try_emit_float_unary_gp(Gpr64.r11, Gpr64.r11, op, width)! {
+                _ => std.panic.panic("float rounding failed"),
+            }
+            code.resolve_fixups()! { _ => std.panic.panic("unresolved rounding branch"), }
+            let bytes = code.as_bytes();
+            -- Preserve the original in r10 before r11 becomes the
+            -- magnitude. Both the zero and large-value branches must
+            -- reach the final MOV r11,r10, including for -0 and NaNs.
+            let save = [if width == 32u32 { 0x45u8 } else { 0x4Du8 }, 0x89u8, 0xDAu8];
+            let commit = [0x4Du8, 0x89u8, 0xD3u8];
+            let end = bytes.len() - commit.len();
+            assert_bytes_eq(bytes.slice(0usize, save.len()).unwrap(), save.as_slice());
+            assert_bytes_eq(bytes.slice(end, bytes.len()).unwrap(), commit.as_slice());
+            var exits = 0usize;
+            for i in save.len()..(end - 5usize) {
+                continue while bytes[i].* != 0x0Fu8;
+                continue while bytes[i + 1usize].* != 0x84u8 and bytes[i + 1usize].* != 0x83u8;
+                let delta = bytes[i + 2usize].*.as(usize) + bytes[i + 3usize].*.as(usize) * 256usize;
+                if i + 6usize + delta == end { exits += 1usize; }
+            }
+            std.panic.assert_eq(exits, 2usize);
+        }
+    }
+    var neg = CodeBuffer.new();
+    neg.try_emit_float_unary_gp(Gpr64.r11, Gpr64.r11, .neg, 64u32)! {
+        _ => std.panic.panic("float negation failed"),
+    }
+    assert_bytes_eq(neg.as_bytes(), [0x49u8, 0x0Fu8, 0xBAu8, 0xFBu8, 63u8].as_slice());
+}
+
 test float_to_unsigned_preserves_the_high_half_in_spill_registers {
     let kinds = [FlowScalarConvKind.f32_to_u64, FlowScalarConvKind.f64_to_u64];
     for i in 0usize..kinds.len() {

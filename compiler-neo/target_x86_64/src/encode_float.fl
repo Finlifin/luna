@@ -539,7 +539,7 @@ where
 
     fn try_emit_float_round_kernel(
         *self,
-        dst: Gpr64,
+        output: Gpr64,
         src: Gpr64,
         op: FlowFloatUnOp,
         is_f32: bool,
@@ -547,6 +547,12 @@ where
         let x14 = XmmReg.from_u8(14u8).unwrap();
         let x15 = XmmReg.from_u8(15u8).unwrap();
         let done_lbl = self.try_alloc_label()!;
+
+        -- Mach spill rewriting may place the result in r11. Keep its
+        -- original sign and special values in the other reserved GPR
+        -- until the scratch operations on r11 have finished. TPDE never
+        -- allocates r11 as a destination, so it retains its live r10.
+        let dst = if output == Gpr64.r11 { Gpr64.r10 } else { output }
 
         -- Preserve original bits in `dst` for fast-return on `|x| >= 2^23` (`f32`) / `2^52` (`f64`),
         -- zero, NaN, and +/-Inf (all of which are exact fixed points of floor/ceil/trunc/round!).
@@ -689,6 +695,7 @@ where
             self.try_or_rr64(dst, Gpr64.r11)!;
         }
         self.bind_label(done_lbl)!;
+        if output != dst { self.try_mov_rr64(output, dst)!; }
     }
 
     pub fn try_emit_float_unary_gp(
@@ -726,8 +733,7 @@ where
                 if is_f32 {
                     self.try_xor_ri32_w32(dst, 0x8000_0000u32'bitvec.as(i32))!;
                 } else {
-                    self.try_mov_ri64(Gpr64.r11, 0x8000_0000_0000_0000u64)!;
-                    self.try_xor_rr64(dst, Gpr64.r11)!;
+                    self.try_btc_ri8(dst, 63u8)!;
                 }
             },
             .sqrt => {
@@ -775,7 +781,8 @@ where
         if op == .rem {
             -- `a % b = a - trunc(a / b) * b`.
             -- Save `lhs` / `rhs` in SysV red-zone slots `[rsp - 8]` / `[rsp - 16]` so
-            -- `dst == lhs` / `dst == rhs` aliasing is safe and only reserved `xmm14`/`xmm15`/`r11` are clobbered.
+            -- `dst == lhs` / `dst == rhs` aliasing is safe even when
+            -- truncation needs both reserved spill registers.
             let rz_lhs = MemAddr.disp(Gpr64.rsp, -8i32);
             let rz_rhs = MemAddr.disp(Gpr64.rsp, -16i32);
             self.try_mov_mr64(rz_lhs, lhs)!;
