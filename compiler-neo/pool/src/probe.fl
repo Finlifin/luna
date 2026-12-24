@@ -5,7 +5,7 @@
     compare every candidate with its fully relocated payload. Declaration
     anchors and their transitive children retain the local disk ordinal.
 -}
-use encoding.{PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term}
+use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term}
 use luna_base.StableHasher;
 use readonly.ReadonlyLane;
 use std.prelude.*;
@@ -92,8 +92,7 @@ pub fn term_capacity(count: usize) -> usize {
 }
 
 impl:probe ReadonlyLane {
-    fn probe_disk(*self, i: usize) -> u64 {
-        let row = self.decode_row(i).unwrap();
+    fn probe_disk(*self, row: Info) -> u64 {
         var probe = TermProbe.new(row.tag, row.len, self.structural_end.*);
         if row.len == 0u32 {
             probe.push_disk(row.data);
@@ -122,8 +121,8 @@ impl:probe ReadonlyLane {
 
     -- A handle obtained from a declaration must be reachable through
     -- the same index as an equivalent freshly interned structural key.
-    fn require_slot(*self, index: usize) -> !PoolErr void {
-        let hash = self.probe_disk(index);
+    fn require_slot(*self, index: usize, row: Info) -> !PoolErr void {
+        let hash = self.probe_disk(row);
         let cap = self.capacity.*;
         var pos = hash.as(usize) % cap;
         for _ in 0usize..cap {
@@ -142,7 +141,9 @@ impl:probe ReadonlyLane {
         let ctrl = self.control(slot)!;
         return while ctrl == EMPTY;
         let i = self.occupant(slot)!;
-        let hash = self.probe_disk(i);
+        -- ensure_slot follows ensure_row for this exact occupant. The
+        -- eager provider checks the index only after validating all rows.
+        let hash = self.probe_disk(self.ready_disk_row(i));
         return error PoolErr.InvalidMapping while hash'bitvec[57..64].as(u8) != ctrl;
         var start = hash.as(usize) % cap;
         while start != slot {

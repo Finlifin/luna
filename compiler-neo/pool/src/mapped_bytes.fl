@@ -59,6 +59,12 @@ impl Image {
         builtin.math.bit_and(bits, mask(chunk)) != 0u64
     }
 
+    fn verify_chunks(*self, first: usize, last: usize) -> !PoolErr void {
+        for chunk in first..=last {
+            self.verify(chunk)!;
+        }
+    }
+
     fn verify(*self, chunk: usize) -> !PoolErr void {
         return error PoolErr.InvalidMapping while chunk >= self.count.*;
         return while self.is_verified(chunk);
@@ -113,6 +119,7 @@ impl MappedBytes {
     -- Arc pins the owner while any window or borrowed view is live.
     -- The descriptor and all columns are immutable. Only the atomic
     -- checksum words are updated by readers.
+    ^attrs.compilation.inline_always
     fn owner(*self) -> *Image = unsafe { self.image.as_ptr() }
 
     pub spec fn buffer(*self) -> MemoryView = self.image.pointee();
@@ -134,12 +141,14 @@ impl MappedBytes {
 
     -- Only for columns covered by an acquired row-ready bit or the
     -- eagerly validated provider. Never expose an unchecked public view.
+    ^attrs.compilation.inline_always
     fn verified_range(*self, start: usize, length: usize) -> &self ReadView {
         std.panic.assert(start <= self.length.* and length <= self.length.* - start);
         let begin = self.start.* + start;
         self.owner().bytes.view().slice(begin, begin + length).unwrap()
     }
 
+    ^attrs.compilation.inline_always
     pub fn checked(*self, start: usize, length: usize) -> &self !PoolErr ReadView {
         return error PoolErr.InvalidMapping while start > self.length.* or length > self.length.* - start;
         let owner = self.owner();
@@ -149,9 +158,7 @@ impl MappedBytes {
             let low = owner.chunk_at(begin.max(owner.first.*) - owner.first.*);
             let high = owner.chunk_at(end - 1usize - owner.first.*);
             if low != high or not owner.is_verified(low) {
-                for chunk in low..=high {
-                    owner.verify(chunk)!;
-                }
+                owner.verify_chunks(low, high)!;
             }
         }
         owner.bytes.view().slice(begin, end).ok_or(PoolErr.InvalidMapping)

@@ -191,9 +191,9 @@ impl ReadonlyLane {
             return lane;
         }
         for i in 64usize..count {
-            lane.validate(i)!;
-
-            let anchor = lane.anchored(i);
+            let row = lane.decode_row(i)!;
+            lane.validate_row(i, row)!;
+            let anchor = lane.row_anchored(row);
             if indexed_prefix is boundary? do {
                 return error PoolErr.InvalidMapping while anchor != (i >= boundary.as(usize));
             } else {
@@ -207,10 +207,6 @@ impl ReadonlyLane {
             lane.check_index()!;
         }
         lane
-    }
-
-    fn anchored(*self, i: usize) -> bool {
-        self.row_anchored(self.decode_row(i).unwrap())
     }
 
     fn row_anchored(*self, r: Info) -> bool {
@@ -237,9 +233,6 @@ impl ReadonlyLane {
         view.read_u32_le(0usize).unwrap()
     }
 
-    -- Only use these accessors after ensuring each column in the row.
-    fn word(*self, offset: usize) -> u32 = self.checked_word(offset).unwrap();
-
     fn byte(*self, index: usize) -> !PoolErr u8 = self.bytes.checked(index, 1usize)!.get(0usize).unwrap();
 
     fn decode_row(*self, index: usize) -> !PoolErr Info {
@@ -253,9 +246,13 @@ impl ReadonlyLane {
         }
     }
 
+    -- open_row authenticates the entire payload before inspecting its
+    -- shape or walking children. Eager raw mappings have no checksum
+    -- table and validate the payload bounds before the first read.
+    ^attrs.compilation.inline_always
     fn raw_extra(*self, row: Info, index: usize) -> u32 {
         return 0u32 while index >= row.len.as(usize);
-        self.word(self.extra.* + 4usize * (row.data.as(usize) + index))
+        self.ready_word(self.extra.* + 4usize * (row.data.as(usize) + index))
     }
 
     fn valid_ref(*self, ref_id: u32, current: usize) -> bool {
@@ -296,10 +293,6 @@ impl ReadonlyLane {
         let raw? = live.checked_sub(self.decl_base.*) else { return null; }
         return null while raw.as(usize) >= self.decl_count.* or raw >= 0x8000_0000u32;
         raw
-    }
-
-    fn validate(*self, index: usize) -> !PoolErr void {
-        self.validate_row(index, self.decode_row(index)!)
     }
 
     fn validate_row(*self, index: usize, r: Info) -> !PoolErr void {
@@ -353,7 +346,8 @@ impl ReadonlyLane {
         }
     }
 
-    -- Only called after ensure_row or during installation of a validated prefix.
+    -- Only read authenticated columns (or an eager raw mapping).
+    ^attrs.compilation.inline_always
     fn ready_word(*self, start: usize) -> u32 {
         self.bytes.verified_range(start, 4usize).read_u32_le(0usize).unwrap()
     }
@@ -384,16 +378,23 @@ impl ReadonlyLane {
         self.relocate_data(id.lane(), self.ready_tag(i), self.ready_word(self.data.* + i * 4usize))
     }
 
-    fn lookup(*self, id: TermId) -> ?Info {
-        let i = id.local_idx().as(usize);
-        return null while i < 64usize or i >= self.count.*;
-        let tag = self.ready_tag(i);
+    -- Probe hashes use disk identities, while semantic lookups relocate
+    -- the same authenticated row into the mounted declaration namespace.
+    fn ready_disk_row(*self, i: usize) -> Info {
         Info {
-            tag: tag,
-            data: self.relocate_data(id.lane(), tag, self.ready_word(self.data.* + i * 4usize)),
+            tag: self.ready_tag(i),
+            data: self.ready_word(self.data.* + i * 4usize),
             len: self.ready_word(self.len.* + i * 4usize),
             hash: self.ready_hash(i),
         }
+    }
+
+    fn lookup(*self, id: TermId) -> ?Info {
+        let i = id.local_idx().as(usize);
+        return null while i < 64usize or i >= self.count.*;
+        var row = self.ready_disk_row(i);
+        row.data = self.relocate_data(id.lane(), row.tag, row.data);
+        row
     }
 
     fn read(*self, id: TermId, row: Info, i: usize, kind: Word) -> ?u32 {
@@ -412,10 +413,9 @@ impl ReadonlyLane {
     }
 
     fn candidate(*self, lane: u8, i: u32, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
-        return null while self.byte(i.as(usize)).unwrap() != tag.code();
         let id = TermId.pack(lane, i).unwrap();
         let r = self.lookup(id).unwrap();
-        return null while r.len.as(usize) != words.len();
+        return null while r.tag != tag or r.len.as(usize) != words.len();
         return null while words.is_empty() and r.data != data;
         var fields = Roles { tag: tag }
         for j in 0usize..words.len() {

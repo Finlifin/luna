@@ -18,6 +18,7 @@ struct Frame {
 fn bit(index: usize) -> u64 = 1u64.wrapping_shl((index % 64usize).as(u32));
 
 impl:validate_lane ReadonlyLane {
+    ^attrs.compilation.inline_always
     fn ready(*self, index: usize) -> bool {
         let flags = self.valid_rows[index / 64usize].load(.acquire);
         builtin.math.bit_and(flags, bit(index)) != 0u64
@@ -35,7 +36,7 @@ impl:validate_lane ReadonlyLane {
         self.validate_row(index, row)!;
         return error PoolErr.InvalidMapping while self.row_anchored(row)
             != (index >= self.structural_end.*.as(usize));
-        self.require_slot(index)!;
+        self.require_slot(index, row)!;
         Frame { index: index, row: row, roles: Roles { tag: row.tag } }
     }
 
@@ -56,9 +57,14 @@ impl:validate_lane ReadonlyLane {
         null
     }
 
+    ^attrs.compilation.inline_always
     fn ensure_row(*self, index: usize) -> !PoolErr void {
         return error PoolErr.InvalidReference while index < 64usize or index >= self.count.*;
         return while self.valid_rows.is_empty() or self.ready(index);
+        self.validate_reachable(index)
+    }
+
+    fn validate_reachable(*self, index: usize) -> !PoolErr void {
         var parents = Vec<Frame>.new();
         var top = self.open_row(index)!;
         while true {

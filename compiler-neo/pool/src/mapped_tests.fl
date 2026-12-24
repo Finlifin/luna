@@ -219,3 +219,20 @@ test mounted_lane_pins_the_image_and_checks_candidate_indices {
         std.panic.assert(other.try_mapped_term(128u8, 65u32) matches error PoolErr.InvalidMapping);
     }
 }
+
+test checked_subwindows_validate_every_intersecting_chunk {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var owner = mapped(.corrupt = true);
+        let section = owner.window(FIRST, SIZE).unwrap();
+        let crossing = section.window(WIDTH - 1usize, 2usize).unwrap();
+        std.panic.assert_eq(crossing.checked(0usize, 1usize).unwrap().len(), 1usize);
+        std.panic.assert(owner.is_verified(0usize));
+        std.panic.assert(not owner.is_verified(1usize));
+        for _ in 0usize..2usize {
+            std.panic.assert(crossing.checked(0usize, 2usize) matches error PoolErr.ChunkChecksumMismatch);
+            std.panic.assert(not owner.is_verified(1usize));
+            std.panic.assert(not owner.is_verified(2usize));
+        }
+        std.panic.assert(crossing.checked(0usize, 3usize) matches error PoolErr.InvalidMapping);
+    }
+}
