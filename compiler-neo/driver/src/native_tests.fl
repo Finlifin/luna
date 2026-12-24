@@ -576,6 +576,15 @@ test nested_comptime_result_is_preserved_across_explicit_returns {
     );
 }
 
+test specialized_empty_error_row_evaluates_its_operand_once {
+    native(
+        "empty_error_row.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "library",
+    );
+}
+
 test static_symbol_name_is_a_runtime_string {
     native(
         "symbol_name.fl",

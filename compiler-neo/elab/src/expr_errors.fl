@@ -959,6 +959,53 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         false
     }
 
+    -- A specialization can erase the last error label. Recover the
+    -- checked operand at this propagation site before accepting a plain
+    -- value. A newly selected inline branch has no such evidence.
+    fn propagation_template(*self, n: HirNode) -> ?TypeRef {
+        let unit = self.unit.*;
+        return null while not unit.normalized_instance.* or unit.owner.* != self.source_owner()
+            or n.span == luna_base.ItemRelSpan.SYNTHETIC;
+        let loaded = fc.body_or_load(unit.owner.*)! { _ => return null, }
+        let guard? = loaded else { return null; }
+        let body = guard.view();
+        var found: ?TypeRef = null;
+        for i in 0usize..body.expr_count() {
+            continue while body.ops_slice()[i].* != RawOp.error_propagate
+                or body.spans_slice()[i].* != n.span;
+            let input = ExprId.new(body.data_slice()[i].*.as(u32))?;
+            let row = self.value_operand(body.ty_of(input)?)?;
+            return null while fc.pool.tag_of(row.core) != .deferred_error_result;
+            return null while found.is_some() and found != row;
+            found = row;
+        }
+        found
+    }
+
+    fn erased_propagation(*self, n: HirNode, actual: TypeRef) -> !ElabErr bool {
+        let prior? = self.propagation_template(n) else { return false; }
+        let pool = fc.pool;
+        let unit = self.unit.*;
+        var row = prior;
+        if row.has_runtime_env() and not unit.declared_runtime.*.is_empty() {
+            var atoms = Vec<luna_pool.RuntimeAtom>.new();
+            for i in 0usize..pool.env_len(row.env) {
+                var atom = pool.env_atom(row.env, i).unwrap();
+                if atom.kind == .rigid_param and atom.payload_a == unit.owner.*.raw_u32() {
+                    atom = pool.env_atom(unit.declared_runtime.*, atom.payload_b.as(usize))
+                        .ok_or(ElabErr.InvalidType)!;
+                }
+                atoms.push(atom);
+            }
+            row = TypeRef.with_env(row.core, pool.intern_env(atoms.as_slice()));
+        }
+        let instance = unit.body.body.instance_type(pool, row, unit.subst.as_slice())
+            .ok_or(ElabErr.InvalidType)!;
+        let reduced = self.call_rows(instance, 0u32)!;
+        return false while pool.tag_of(reduced) matches .deferred_error_result or .error_qualified;
+        self.component(instance, reduced) == actual
+    }
+
     fn propagate(*self, n: HirNode) -> !ElabErr ExprId {
         let value = self.check(self.child(n, 0usize)!, null, .deliver_value = true)!;
         return value while self.propagates_remainder(value);
@@ -967,6 +1014,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- A lambda without a result expectation gets its type from the
         -- tail. Retain the obligation until that type is known.
         let operand = self.value_operand(row).ok_or(ElabErr.InvalidType)!;
+        if not (fc.pool.tag_of(operand.core) matches .error_qualified or .deferred_error_result) {
+            return value while self.erased_propagation(n, operand)!;
+        }
         if
             self.returns.*.is_none()
                 and not self.frames.is_empty()
@@ -1929,6 +1979,13 @@ test error_value_calls_an_associated_constructor_or_reads_a_field {
                 code.ref,
             );
     std.panic.assert(mismatch matches error _);
+}
+
+test bare_operand_has_no_propagation_evidence {
+    var code = 0u16;
+    let source = "enum ReadErr { Failed, } fn run() -> !ReadErr i32 { let x = 42i32!; x }";
+    std.panic.assert(expr_tests.program(source, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2241.number);
 }
 
 test deferred_row_propagation_covers_each_conditional_branch {

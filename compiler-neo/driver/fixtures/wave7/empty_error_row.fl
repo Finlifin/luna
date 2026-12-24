@@ -1,0 +1,24 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator, ArenaAllocator, DecideAllocErr, DefaultAllocator}
+
+fn next(counter: *i32) -> !DecideAllocErr(alloc) i32
+where A :- Allocator, quote alloc: lift *A
+{
+    counter.* += 1i32;
+    42i32
+}
+
+fn attempt(counter: *i32, comptime enable: bool) -> !AllocErr i32
+where A :- Allocator, quote alloc: lift *A
+{
+    let x = next<A, alloc>(counter)!;
+    inline if enable { x } else { 0i32 }
+}
+
+pub fn main() -> i32 {
+    var counter = 0i32;
+    let x = attempt<DefaultAllocator, DefaultAllocator.default>(counter.ref, true)! { _ => return 1i32, }
+    var arena = ArenaAllocator.new();
+    let y = attempt<ArenaAllocator, arena.ref>(counter.ref, true)! { _ => return 2i32, }
+    if counter == 2i32 and x == y { x } else { 3i32 }
+}
