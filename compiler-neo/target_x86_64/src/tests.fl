@@ -31,6 +31,7 @@ use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86, mark_immediate_remats, 
 use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PurityTier, SymId}
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
+    FLOW_RET_ABI_GPRS,
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SRET,
     FlowAtomicOp,
@@ -11195,6 +11196,68 @@ test error_result_storage_covers_all_variants {
         let target = RegTargetConfig.x86_64_flurry_fast();
         let _ = allocate_chordal(mf.ref, target).unwrap();
         verify_allocation(mf.ref, target).unwrap();
+    }
+}
+
+test private_result_registers_respect_width_and_convention {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let st = [StateChainId.root_io];
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    let key = make_test_cgu_key();
+    for size in [16u32, 17u32, 24u32, 25u32, 32u32, 33u32] {
+        var g = FlowGraph.new(key.physical, SymId.empty);
+        let source = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([source.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let exit = g.append_node(FlowNodeHotRow {
+            op: .early_exit, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([source].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                st.as_slice(), [FLOW_RET_ABI_GPRS, size, size].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        row.nodes = g.push_extra_words([exit.raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        for cc in [CallingConv.flurry_fast, CallingConv.sysv64] {
+            let tpde = compile_flow_tpde(g.ref, TpdeConfig {
+                key: key, hydrate_group: HydrateGroupId.primary, call_conv: cc,
+            });
+            let isel = lower_flow_to_mach_x86(g.ref, IselConfig { call_conv: cc });
+            if cc == .sysv64 or size < 17u32 or size > 32u32 {
+                std.panic.assert(tpde matches error X86CodegenErr.MalformedFlowGraph);
+                std.panic.assert(isel matches error X86CodegenErr.MalformedFlowGraph);
+                continue;
+            }
+            let _ = tpde.unwrap();
+            var mf = isel.unwrap();
+            let expected = [0u8, 2u8, 1u8, 6u8];
+            let words = if size <= 24u32 { 3usize } else { 4usize }
+            let block = mf.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+            let ret = block[block.len() - 1usize].*;
+            std.panic.assert_eq(mf.inst_row(ret).unwrap().opcode, X86MachOp.ret.code());
+            let ops = mf.inst_operands(ret);
+            std.panic.assert_eq(ops.len(), words);
+            for i in 0usize..words {
+                std.panic.assert(ops[i].*.as_fixed_preg() == PReg.gp(expected[i].*));
+            }
+            for i in 0usize..block.len() {
+                let id = block[i].*;
+                let inst = mf.inst_row(id).unwrap();
+                std.panic.assert(not inst.flags.has_mem_write);
+                continue while not inst.flags.has_mem_read;
+                std.panic.assert(mf.inst_operands(id)[2usize].*.payload + 8u32 <= size);
+            }
+            let target = RegTargetConfig.x86_64_flurry_fast();
+            let _ = allocate_chordal(mf.ref, target).unwrap();
+            verify_allocation(mf.ref, target).unwrap();
+        }
     }
 }
 

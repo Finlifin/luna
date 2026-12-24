@@ -56,6 +56,7 @@ use native_pipeline;
 use native_pipeline_codegen;
 use native_pipeline_hydrate;
 use native_pipeline_lower;
+use native_return_abi;
 use native_pipeline_tests;
 use native_rodata;
 use native_rt;

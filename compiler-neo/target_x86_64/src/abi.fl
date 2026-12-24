@@ -60,6 +60,11 @@ pub pure fn gp_mask_6(a: Gpr64, b: Gpr64, c: Gpr64, d: Gpr64, e: Gpr64, f: Gpr64
 }
 
 impl AbiRegSpec {
+    fn private_result_words(*self, size: u32) -> ?usize {
+        return null while self.cc.* != .flurry_fast or size <= 16u32 or size > 32u32;
+        ((size + 7u32) / 8u32).as(usize)
+    }
+
     -- Allocatable GPRs exclude `rsp` (stack pointer) and `rbp` (frame pointer).
     pub pure fn default_gp_allocatable() -> BitVec<16> {
         let reserved = gp_mask_2(Gpr64.rsp, Gpr64.rbp);
@@ -102,7 +107,7 @@ impl AbiRegSpec {
             red_zone_bytes: 0u8,
             ipra_shrinkable: true,
             gp_args: [Gpr64.rdi, Gpr64.rsi, Gpr64.rdx, Gpr64.rcx, Gpr64.r8, Gpr64.r9, Gpr64.r10, Gpr64.rax],
-            gp_rets: [Gpr64.rax, Gpr64.rdx, Gpr64.rcx, Gpr64.r8],
+            gp_rets: [Gpr64.rax, Gpr64.rdx, Gpr64.rcx, Gpr64.rsi],
             gp_allocatable: Self.default_gp_allocatable(),
             gp_callee_saved: callee,
             gp_caller_saved: caller,

@@ -13,6 +13,7 @@
 use errors.X86CodegenErr;
 use fixup.LabelId;
 use luna_flow_ir.{
+    FLOW_RET_ABI_GPRS,
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
@@ -122,7 +123,9 @@ where
         -- then stage any overflow stack args (`ai >= gp_arg_count`) into a 16B-aligned
         -- outgoing stack area (`[rsp + 8 * (ai - gp_arg_count)]`) before loading register args!
         self.try_spill_caller_saved()!;
-        let ret_abi = graph.packet_aux(pkt, 1usize).unwrap_or(FLOW_RET_ABI_SCALAR);
+        let ret_abi = if hot.op == .apply_direct {
+            graph.packet_aux(pkt, 1usize).unwrap_or(FLOW_RET_ABI_SCALAR)
+        } else { FLOW_RET_ABI_SCALAR }
         let total_args = pkt.val_in.len_usize();
         let gp_cap = self.abi.gp_arg_count.*.as(usize);
         let reg_args = total_args.min(gp_cap);
@@ -155,11 +158,18 @@ where
             self.code.try_add_ri32(Gpr64.rsp, stack_bytes.as(i32))!;
         }
         self.regs.locked.* = self.regs.locked.* and not arg_lock_mask;
-        if ret_abi == FLOW_RET_ABI_PAIR16 {
-            let pair_off = self.alloc_frame_slot(16u32, 8u32);
-            map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, pair_off), Gpr64.rax))!;
-            map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, pair_off + 8i32), Gpr64.rdx))!;
-            map_tpde_enc(self.code.try_lea(Gpr64.rax, MemAddr.disp(Gpr64.rbp, pair_off)))!;
+        if ret_abi == FLOW_RET_ABI_PAIR16 or ret_abi == FLOW_RET_ABI_GPRS {
+            let n = if ret_abi == FLOW_RET_ABI_PAIR16 { 2usize } else {
+                self.abi.private_result_words(graph.packet_aux(pkt, 2usize).unwrap_or(0u32))
+                    .ok_or(X86CodegenErr.MalformedFlowGraph)!
+            }
+            let start = self.alloc_frame_slot(n.as(u32) * 8u32, 8u32);
+            for i in 0usize..n {
+                let addr = MemAddr.disp(Gpr64.rbp, start + (i * 8usize).as(i32));
+                let reg = if n == 2usize and i == 1usize { Gpr64.rdx } else { self.abi.gp_rets[i].* }
+                map_tpde_enc(self.code.try_mov_mr64(addr, reg))!;
+            }
+            map_tpde_enc(self.code.try_lea(Gpr64.rax, MemAddr.disp(Gpr64.rbp, start)))!;
         }
         self.bind_slot_reg(out_slot, Gpr64.rax, true, false);
         self.last_written_slot.* = out_slot;
@@ -310,7 +320,10 @@ where
             } else {
                 null
             }
-            if sret_opt is sret_v? do {
+            if ret_abi == FLOW_RET_ABI_GPRS {
+                let bytes? = graph.err_elim_error_bytes(pkt) else { return error X86CodegenErr.MalformedFlowGraph; }
+                self.try_return_gprs(bytes, graph.packet_aux(pkt, 5usize).unwrap_or(0u32))!;
+            } else if sret_opt is sret_v? do {
                 let bytes? = graph.err_elim_error_bytes(pkt) else { return error X86CodegenErr.MalformedFlowGraph; }
                 self.code.try_mov_rr64(Gpr64.rsi, Gpr64.r11)!;
                 self.try_materialize_slot_into(self.val_slot_of(sret_v), Gpr64.rdi)!;
@@ -742,6 +755,26 @@ where
         }
     }
 
+    -- Max-opt can select TPDE per function for baseline vector code.
+    -- r11 holds the result address and is never one of the return words.
+    fn try_return_gprs(*self, bytes: u32, total: u32) -> ![AllocErr, X86CodegenErr] void {
+        let n = self.abi.private_result_words(total).ok_or(X86CodegenErr.MalformedFlowGraph)!;
+        return error X86CodegenErr.MalformedFlowGraph while bytes < 8u32 or bytes > total;
+        for i in 0usize..n {
+            let off = i.as(u32) * 8u32;
+            let reg = self.abi.gp_rets[i].*;
+            if off >= bytes {
+                self.code.try_xor_rr32(reg, reg)!;
+                continue;
+            }
+            let disp = off.min(bytes - 8u32);
+            map_tpde_enc(self.code.try_mov_rm64(reg, MemAddr.disp(Gpr64.r11, disp.as(i32))))!;
+            if off != disp {
+                self.code.try_shr_ri8(reg, ((off - disp) * 8u32).as(u8))!;
+            }
+        }
+    }
+
     fn try_emit_early_exit(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -760,7 +793,11 @@ where
                 } else {
                     null
                 }
-                if ret_abi == FLOW_RET_ABI_PAIR16 {
+                if ret_abi == FLOW_RET_ABI_GPRS {
+                    self.try_materialize_slot_into(self.val_slot_of(ret_v), Gpr64.r11)!;
+                    let bytes = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                    self.try_return_gprs(bytes, graph.packet_aux(pkt, 2usize).unwrap_or(0u32))!;
+                } else if ret_abi == FLOW_RET_ABI_PAIR16 {
                     -- 16B register-pair return ABI (`!E T` with payload <= 8B, `str`, 16B structs).
                     self.try_materialize_slot_into(self.val_slot_of(ret_v), Gpr64.r11)!;
                     map_tpde_enc(self.code.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.r11, 0i32)))!;

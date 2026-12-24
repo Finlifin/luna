@@ -354,6 +354,11 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
                     d_spl.as_slice(),
                 )!;
             let d_vec = [p_vec];
+            let p_returns = add_dag_stage(
+                dag.ref, fc, "flow_private_returns", "luna.pass.flow_private_returns.v1",
+                StageKind.flow, StageKind.flow, d_vec.as_slice(),
+            )!;
+            let d_returns = [p_returns];
             let p_isel =
                 add_dag_stage(
                     dag.ref,
@@ -362,7 +367,7 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
                     "luna.pass.x86_64_isel.v1",
                     StageKind.flow,
                     StageKind.mach,
-                    d_vec.as_slice(),
+                    d_returns.as_slice(),
                 )!;
             let d_isel = [p_isel];
             let p_cprop =
@@ -1147,6 +1152,11 @@ where
         optimize_flow_midend(su.graph, default_plan.ref, synth_prof, req_features)!;
     }
 
+    if backend == .max_opt and opts.opt_level >= 3u8 {
+        native_return_abi.specialize(
+            fc, layout_world.ref, units.as_slice(), lowered.ref, effect_synth.synth_units.ref, rodata.ref,
+        )!;
+    }
     atom_set.canonicalize();
     timings.add_flow_inline_opt_us(prof, t_opt);
     LoweredSession {

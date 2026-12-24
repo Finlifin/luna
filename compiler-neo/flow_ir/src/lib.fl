@@ -83,6 +83,7 @@ pub use nesting.{NestNodeRow, NestingTree, NestingTreeDisplay, build_nesting_tre
 pub use ops.{
     EarlyExitKind,
     FLOW_AGG_PACK_MAGIC,
+    FLOW_RET_ABI_GPRS,
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,

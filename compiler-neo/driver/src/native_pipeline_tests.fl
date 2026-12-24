@@ -1586,6 +1586,129 @@ test native_opt_guard {
     assert_native_tpde_and_max_opt_exit("opt-guard", source, 134i32, .sysroot = "library");
 }
 
+fn assert_return_graph(source: str, symbol: str, expected: str, count: usize) {
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    let path = std.fmt.format("/tmp/luna-abi-{}-{}.fl", symbol, std.process.id());
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let request = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), request).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let marker = std.fmt.format("(flow-graph (symbol \"{}\")", symbol);
+    let (_, tail) = dump.payload.as_str().split_once(marker.as_str()).unwrap();
+    let body = if tail.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        tail
+    }
+    std.panic.assert_eq(count_substr(body, expected), count);
+}
+
+test native_opt_private_returns_args {
+    let source =
+        "struct Batch { a: u64, b: u64, c: u64 }\n"
+        "struct Packet { a: u64, b: u64, c: u64, d: u64 }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn first(x: u64) -> Batch {\n"
+        "    Batch { a: x, b: x + 1u64, c: x + 2u64 }\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn second(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64) -> Packet {\n"
+        "    Packet { a: a + b, b: c + d + e, c: f + g, d: h + i }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let x = first(4u64);\n"
+        "    let y = second(1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64);\n"
+        "    return 1i32 while x.a != 4u64 or x.b != 5u64 or x.c != 6u64;\n"
+        "    return 2i32 while y.a != 3u64 or y.b != 12u64 or y.c != 13u64 or y.d != 17u64;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("private-args", source, 42i32, .sysroot = "library");
+    assert_return_graph(source, "first", "(return-abi gprs (bytes 24))", 1usize);
+    assert_return_graph(source, "second", "(return-abi gprs (bytes 32))", 1usize);
+    assert_return_graph(source, "main", "(return-abi gprs", 2usize);
+}
+
+test native_opt_private_returns_partial_word {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn short(p: *Array<u8, 19>) -> Array<u8, 19> { p.* }\n"
+        "pub fn main() -> i32 {\n"
+        "    var data: Array<u8, 19> = [\n"
+        "        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8,\n"
+        "        10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8,\n"
+        "    ];\n"
+        "    let x = short(data.ref);\n"
+        "    data[18usize].* = 0u8;\n"
+        "    for i in 0usize..19usize {\n"
+        "        return 1i32 while x[i].* != i.as(u8);\n"
+        "    }\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("private-partial_word", source, 42i32, .sysroot = "library");
+    assert_return_graph(source, "short", "(return-abi gprs (bytes 19))", 1usize);
+}
+
+test native_opt_private_returns_propagation {
+    let source =
+        "struct Batch { a: u64, b: u64, c: u64 }\n"
+        "enum ReadErr { Empty, Invalid(u64) }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn read(x: u64) -> !ReadErr Batch {\n"
+        "    return error ReadErr.Empty while x == 0u64;\n"
+        "    return error ReadErr.Invalid(33u64) while x == 1u64;\n"
+        "    Batch { a: x, b: x + 1u64, c: x + 2u64 }\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn relay(x: u64) -> !ReadErr Batch {\n"
+        "    let b = read(x)!;\n"
+        "    Batch { a: b.a, b: b.b, c: b.c }\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn score(x: u64) -> u64 {\n"
+        "    let b = relay(x)! {\n"
+        "        ReadErr.Empty => return 0u64,\n"
+        "        ReadErr.Invalid(n) => return n,\n"
+        "    }\n"
+        "    b.a + b.b + b.c\n"
+        "}\n"
+        "pub fn main() -> i32 { (score(0u64) + score(1u64) + score(2u64)).as(i32) }\n";
+    assert_native_tpde_and_max_opt_exit("private-propagation", source, 42i32, .sysroot = "library");
+    assert_return_graph(source, "relay", "(return-abi gprs (bytes 32))", 3usize);
+}
+
+test native_opt_private_returns_escape {
+    let source =
+        "struct Batch { a: u64, b: u64, c: u64 }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn escaped(x: u64) -> Batch {\n"
+        "    Batch { a: x, b: x + 1u64, c: x + 2u64 }\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn apply(f: fn(u64) -> Batch) -> u64 {\n"
+        "    let x = f(1u64);\n"
+        "    x.a + x.b + x.c\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "pub fn visible(x: u64) -> Batch {\n"
+        "    Batch { a: x, b: x + 2u64, c: x + 4u64 }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let x = escaped(7u64);\n"
+        "    let y = visible(2u64);\n"
+        "    (x.a + x.b + x.c + y.a + y.b + y.c + apply(escaped)).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("private-escape", source, 42i32, .sysroot = "library");
+    assert_return_graph(source, "escaped", "(return-abi sret)", 1usize);
+    assert_return_graph(source, "apply", "(op apply_indirect)", 1usize);
+    assert_return_graph(source, "visible", "(return-abi sret)", 1usize);
+    assert_return_graph(source, "main", "(return-abi gprs", 0usize);
+}
+
 test native_opt_error_variant_returns {
     let source =
         "enum ReadErr { Missing, Invalid(u64) }\n"

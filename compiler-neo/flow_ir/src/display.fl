@@ -11,7 +11,7 @@ use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{StringPool, str_as_bytes}
 use luna_pool.SemanticPool;
-use ops.{FlowOpKind, StateChainKind, purity_name}
+use ops.{FLOW_RET_ABI_GPRS, FLOW_RET_ABI_SRET, FlowOpKind, StateChainKind, purity_name}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -280,6 +280,22 @@ fn write_node_sexpr(
                     }
                 }
                 output.write_str(")")!;
+            }
+            if hot.op == .apply_direct or hot.op == .apply_indirect or hot.op == .early_exit
+                or (hot.op == .err_elim and graph.packet_aux(pkt, 0usize) == 1u32)
+            {
+                let pos = hot.op match {
+                    .apply_direct => 1usize,
+                    .err_elim => 3usize,
+                    _ => 0usize,
+                }
+                if graph.packet_aux(pkt, pos) == FLOW_RET_ABI_GPRS {
+                    let sz = graph.packet_aux(pkt, if hot.op == .err_elim { 5usize } else { 2usize });
+                    let layout = std.fmt.format(" (return-abi gprs (bytes {}))", sz.unwrap_or(0u32));
+                    output.write_str(layout.as_str())!;
+                } else if graph.packet_aux(pkt, pos) == FLOW_RET_ABI_SRET {
+                    output.write_str(" (return-abi sret)")!;
+                }
             }
             if hot.op == .err_wrap {
                 let layout = std.fmt.format(

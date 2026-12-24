@@ -1,0 +1,262 @@
+{-
+    Specialize whole-program direct calls only after inlining and final
+    simplification. A physical symbol must have one private definition,
+    no address references and a compatible ABI at every surviving use.
+    Do not publish this convention in IIR, summaries or hotpatch units.
+-}
+use luna_base.{ExtraSlice, SymId}
+use luna_body_ir.pack2;
+use luna_fcu.Fcu;
+use luna_flow_ir.{
+    FLOW_RET_ABI_GPRS, FLOW_RET_ABI_SRET, FlowGraph, FlowNodeId, FlowPacket,
+    FlowRegionId, FlowValId, verify_flow_graph,
+}
+use luna_iir.IirUnit;
+use luna_pool.PoolLayoutWorld;
+use native_lower.{SyntheticFlowUnit, effective_return_term, ret_abi_for_term}
+use native_pipeline_lower.LoweredFlowUnit;
+use native_rodata.RodataTable;
+use requests.DriverErr;
+use std.collections.HashMap;
+use std.prelude.*;
+
+struct Candidate {
+    bytes: u32,
+    arity: usize,
+    called: bool = false,
+}
+
+derive Clone, Copy for Candidate;
+
+fn definition(
+    fc: *Fcu, world: *PoolLayoutWorld, unit: *IirUnit, item: *LoweredFlowUnit,
+) -> ?Candidate {
+    let link = unit.link_attrs.*;
+    return null while link.call_conv != .flurry_fast or link.is_variadic or link.is_weak
+        or link.export_c or link.no_mangle or link.is_test or not (item.atom_key.role.* matches .normal_fn)
+        or item.plan.is_naked.* or not item.plan.multiversion.is_empty();
+    let meta = fc.decls.metadata(unit.key.decl.*)?;
+    return null while meta.exported or meta.public_member;
+    let term = effective_return_term(fc.pool, unit);
+    let (abi, bytes) = ret_abi_for_term(fc.pool, world, term);
+    return null while abi != FLOW_RET_ABI_SRET or bytes <= 16u32 or bytes > 32u32;
+    let g = item.flow;
+    let root = g.region_row(g.root_region.*?)?;
+    return null while root.args.is_empty();
+    let hidden = FlowValId.new(g.extra_word(root.args.start_usize())?)?;
+    return null while not hidden.is_region_arg();
+    var exits = false;
+    for i in 0usize..g.node_count() {
+        let id = FlowNodeId.from_index(i)?;
+        let hot = g.hot_row(id)?;
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let p = g.decode_packet(id)?;
+        let exit = hot.op == .early_exit;
+        let propagate = hot.op == .err_elim and g.packet_aux(p, 0usize) == 1u32;
+        if exit or propagate {
+            return null while p.val_in.len_usize() != 2usize or g.packet_val_in(p, 1usize) != hidden
+                or g.packet_val_in(p, 0usize) == hidden;
+            let size = if exit {
+                return null while p.aux.len_usize() != 2usize or g.packet_aux(p, 0usize) != FLOW_RET_ABI_SRET;
+                g.packet_aux(p, 1usize)?
+            } else {
+                return null while p.aux.len_usize() != 5usize or g.packet_aux(p, 3usize) != FLOW_RET_ABI_SRET;
+                g.err_elim_error_bytes(p)?
+            }
+            return null while size < 8u32 or size > bytes;
+            exits = true;
+        } else {
+            for j in 0usize..p.val_in.len_usize() {
+                return null while g.packet_val_in(p, j) == hidden;
+            }
+        }
+    }
+    return null while not exits;
+    for r in 0usize..g.region_count() {
+        let row = g.region_row(FlowRegionId.from_index(r)?)?;
+        for j in row.results.start_usize()..row.results.end_usize() {
+            return null while g.extra_word(j) == hidden.raw_u32();
+        }
+    }
+    Candidate { bytes: bytes, arity: root.args.len_usize() }
+}
+
+-- Count every port, including region results, to ensure that deleting a
+-- hidden result buffer cannot change an independently observable address.
+fn count_uses(g: *FlowGraph) -> Vec<u32> {
+    var uses = Vec<u32>.with_capacity(g.node_count());
+    for _ in 0usize..g.node_count() { uses.push(0u32); }
+    for i in 0usize..g.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot = g.hot_row(id).unwrap();
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let p = g.decode_packet(id).unwrap();
+        for j in 0usize..p.val_in.len_usize() {
+            let v = g.packet_val_in(p, j).unwrap();
+            if v.is_node_out() { uses[v.slot_index()].* += 1u32; }
+        }
+    }
+    for i in 0usize..g.region_count() {
+        let row = g.region_row(FlowRegionId.from_index(i).unwrap()).unwrap();
+        for j in row.results.start_usize()..row.results.end_usize() {
+            let v = FlowValId.new(g.extra_word(j).unwrap()).unwrap();
+            if v.is_node_out() { uses[v.slot_index()].* += 1u32; }
+        }
+    }
+    uses
+}
+
+fn private_call(g: *FlowGraph, p: FlowPacket, c: Candidate, uses: Slice<u32>) -> bool {
+    return false while p.val_in.len_usize() != c.arity or p.aux.len_usize() != 2usize
+        or g.packet_aux(p, 1usize) != FLOW_RET_ABI_SRET;
+    let dst? = g.packet_val_in(p, 0usize) else { return false; }
+    return false while not dst.is_node_out() or uses[dst.slot_index()].* != 1u32;
+    let id = FlowNodeId.from_index(dst.slot_index()).unwrap();
+    let hot = g.hot_row(id).unwrap();
+    hot.op == .stack_slot and not hot.flags.is_dead and not hot.flags.is_volatile
+        and hot.data == ((c.bytes + 7u32) / 8u32 * 8u32).as(u64)
+}
+
+fn references(plan: *HashMap<SymId, Candidate>, imports: Slice<SymId>) -> bool {
+    for i in 0usize..imports.len() {
+        return true while plan.contains_key(imports[i].*);
+    }
+    false
+}
+
+fn inspect(
+    plan: *HashMap<SymId, Candidate>, g: *FlowGraph, imports: Slice<SymId>, fast: bool,
+) {
+    return while not references(plan, imports);
+    var uses = Vec<u32>.new();
+    for i in 0usize..g.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot = g.hot_row(id).unwrap();
+        if hot.op matches .fn_addr or .static_addr or .const_addr {
+            let idx = hot.data.as(usize);
+            if idx < imports.len() { let _ = plan.remove(imports[idx].*); }
+            continue;
+        }
+        continue while hot.flags.is_dead or not (hot.op matches .apply_direct or .intrinsic_call
+            or .eff_request or .eff_resume or .eff_stack_pool or .osdc_drop_call);
+        let p = g.decode_packet(id).unwrap();
+        let idx = g.packet_aux(p, 0usize).unwrap_or(u32.MAX).as(usize);
+        continue while idx >= imports.len();
+        let sym = imports[idx].*;
+        let c? = plan.get(sym) else { continue; }
+        if uses.is_empty() { uses = count_uses(g); }
+        if fast and hot.op == .apply_direct and private_call(g, p, c, uses.as_slice()) {
+            plan.get_mut(sym.ref).unwrap().called.* = true;
+        } else {
+            let _ = plan.remove(sym);
+        }
+    }
+}
+
+-- Copy packet columns without mutating shared extra slices. The new
+-- packet gains one size word and loses exactly one pointer operand.
+fn rewrite_packet(
+    g: *FlowGraph, id: FlowNodeId, p: FlowPacket, skip: usize, abi: usize, bytes: u32,
+) -> !DriverErr void {
+    let base = p.val_in.start_usize() - 4usize;
+    var words = Vec<u32>.with_capacity(p.aux.end_usize() - base);
+    words.push(p.val_in.len - 1u32);
+    for i in base + 1usize..p.aux.end_usize() {
+        continue while i == p.val_in.start_usize() + skip;
+        words.push(if i == p.aux.start_usize() + abi { FLOW_RET_ABI_GPRS } else { g.extra_word(i).unwrap() });
+    }
+    words.push(bytes);
+    let span = g.push_extra_words(words.as_slice());
+    var hot = g.hot_row(id).unwrap();
+    hot.data = pack2(span.start, span.len);
+    g.try_update_hot_row(id, hot)! { _ => return error DriverErr.CompilationFailed, }
+}
+
+fn rewrite(
+    plan: *HashMap<SymId, Candidate>, g: *FlowGraph, imports: Slice<SymId>, own: ?Candidate,
+) -> !DriverErr void {
+    var changed = false;
+    if own is c? do {
+        if c.called {
+            let rid = g.root_region.*.unwrap();
+            var row = g.region_row(rid).unwrap();
+            row.args = ExtraSlice.new(row.args.start + 1u32, row.args.len - 1u32).unwrap();
+            g.try_update_region_row(rid, row)! { _ => return error DriverErr.CompilationFailed, }
+            changed = true;
+        }
+    }
+    return while not changed and not references(plan, imports);
+    for i in 0usize..g.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot = g.hot_row(id).unwrap();
+        continue while hot.flags.is_dead;
+        if hot.op == .apply_direct {
+            let p = g.decode_packet(id).unwrap();
+            let idx = g.packet_aux(p, 0usize).unwrap().as(usize);
+            continue while idx >= imports.len();
+            let c? = plan.get(imports[idx].*) else { continue; }
+            continue while not c.called;
+            let v = g.packet_val_in(p, 0usize).unwrap();
+            let slot = FlowNodeId.from_index(v.slot_index()).unwrap();
+            var dead = g.hot_row(slot).unwrap();
+            dead.flags.is_dead = true;
+            g.try_update_hot_row(slot, dead)! { _ => return error DriverErr.CompilationFailed, }
+            rewrite_packet(g, id, p, 0usize, 1usize, c.bytes)!;
+            changed = true;
+        } else if hot.op == .early_exit or hot.op == .err_elim {
+            let c? = own else { continue; }
+            continue while not c.called;
+            let p = g.decode_packet(id).unwrap();
+            continue while hot.op == .err_elim and g.packet_aux(p, 0usize) != 1u32;
+            let abi = if hot.op == .early_exit { 0usize } else { 3usize }
+            rewrite_packet(g, id, p, 1usize, abi, c.bytes)!;
+        }
+    }
+    if changed {
+        verify_flow_graph(g)! { _ => return error DriverErr.CompilationFailed, }
+    }
+}
+
+fn specialize(
+    fc: *Fcu, world: *PoolLayoutWorld, units: Slice<IirUnit>, items: *Vec<LoweredFlowUnit>,
+    helpers: *Vec<SyntheticFlowUnit>, data: *RodataTable,
+) -> !DriverErr void {
+    var plan = HashMap<SymId, Candidate>.new();
+    var seen = HashMap<SymId, bool>.with_capacity(items.len());
+    for i in 0usize..items.len() {
+        let item = items[i];
+        if seen.insert(item.sym.*, true).is_some() {
+            let _ = plan.remove(item.sym.*);
+            continue;
+        }
+        let unit = units[item.unit_idx.*];
+        if definition(fc, world, unit, item) is c? do {
+            let _ = plan.insert(item.sym.*, c);
+        }
+    }
+    return while plan.is_empty();
+    for i in 0usize..data.entries.len() {
+        let relocs = data.entries[i].relocs;
+        for j in 0usize..relocs.len() { let _ = plan.remove(relocs[j].target_sym.*); }
+    }
+    for i in 0usize..helpers.len() {
+        let h = helpers[i];
+        let _ = plan.remove(h.sym.*);
+        inspect(plan.ref, h.graph, h.import_syms.as_slice(), not h.is_rt_helper.*);
+    }
+    for i in 0usize..items.len() {
+        let item = items[i];
+        let fast = units[item.unit_idx.*].link_attrs.call_conv.* == .flurry_fast;
+        inspect(plan.ref, item.flow, item.import_syms.as_slice(), fast);
+    }
+    return while plan.is_empty();
+    for i in 0usize..items.len() {
+        let item = items[i];
+        let own = plan.get(item.sym.*);
+        rewrite(plan.ref, item.flow, item.import_syms.as_slice(), own)!;
+    }
+    for i in 0usize..helpers.len() {
+        let h = helpers[i];
+        rewrite(plan.ref, h.graph, h.import_syms.as_slice(), null)!;
+    }
+}
