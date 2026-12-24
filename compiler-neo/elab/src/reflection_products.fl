@@ -90,6 +90,29 @@ fn result_type(fc: *Fcu, input: UnitInput, result: TermId, prefix: TermId, eleme
     offset == 3usize and h.node(call).unwrap().children.len == 3u32
 }
 
+-- The element can remain a parameter even after the prefix's arity is
+-- known. Reconstruct the observed type with the ordinary binder and compare
+-- the complete product, without reducing an arbitrary open type function.
+fn observed_product(
+    fc: *Fcu,
+    input: UnitInput,
+    unit: *UnitElab,
+    observation: TypeRef,
+    product: TypeRef,
+) -> !ElabErr bool {
+    let pool = fc.pool;
+    let call = observation.core;
+    return false while observation.has_runtime_env() or product.has_runtime_env()
+        or pool.tag_of(call) != RawTermTag.comptime_call
+        or pool.tag_of(product.core) != RawTermTag.normal_form_type
+        or pool.extra_slice(call).len_usize() != 6usize;
+    let prefix? = TermId.from_raw(pool.extra_word(call, 4usize).unwrap()) else { return false; }
+    let element? = TermId.from_raw(pool.extra_word(call, 5usize).unwrap()) else { return false; }
+    return false while expr_methods.is_abstract_type_tag(pool.tag_of(prefix))
+        or not result_type(fc, input, call, prefix, element);
+    append_type(fc, unit, input, prefix, element)! == product.core
+}
+
 fn definition(
     state: *Expressions<fc, Phase>,
     n: HirNode,
@@ -118,7 +141,7 @@ fn specialize(
     let left = reflection_projections.argument(args, 0usize)!;
     let right = reflection_projections.argument(args, 1usize)!;
     let tag = fc.pool.tag_of(state.value_operand(state.value_type(left)).ok_or(ElabErr.InvalidType)!.core);
-    return null while tag matches .bound or .bound_large or .comptime_call;
+    return null while expr_methods.is_abstract_type_tag(tag);
     let expected = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
     append(state, state.unit.*.body, n.span, left, right, expected)!
 }
@@ -209,6 +232,28 @@ fn product_template(run: str) -> !ElabErr luna_body_ir.BodyIr {
         "struct Row { x:u32, y:bool, } ";
     let source = std.fmt.format("{}{}", defs, run);
     expr_iteration.loop_source(source.as_str())
+}
+
+test reflected_append_preserves_open_elements_and_associated_prefixes {
+    let single =
+        product_template(
+            "fn run(x:T) -> Extend(Product<>,T) where T { "
+            "let empty:Product<> = (); let value = append(empty,x); value }",
+        )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(single.ref, RawOp.tuple));
+    let _ =
+        product_template(
+            "trait Source { assoc Fields:Type; fn fields(*self) -> Fields; } "
+            "fn run(s:*S,x:T) -> Extend(S.Fields,T) where S :- Source,T { append(s.fields(),x) }",
+        )
+            .unwrap();
+    let wrong = product_template(
+        "fn run(x:T) -> Extend(Product<>,T) where T { let empty:Product<> = (); append(empty,true) }",
+    );
+    std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+    let scalar = product_template("fn run(x:T) -> Extend(u8,T) where T { append(1u8,x) }");
+    std.panic.assert(scalar matches error ElabErr.InvalidType);
 }
 
 test reflected_append_recovers_fields_at_splice {

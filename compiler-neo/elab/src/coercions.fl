@@ -267,11 +267,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let target = self.value_operand(raw_target).ok_or(ElabErr.InvalidType)!;
         return true while actual == target or actual.core == TermId.ty_noreturn;
         return true while target.core == TermId.ty_any and not target.has_runtime_env();
-        if
-            self.proven_envs_compatible(actual, target)
-                and self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool)
-                    matches .proved(_)
-        {
+        if (self.proven_equal(actual, target)!) {
             return true;
         }
         if
@@ -356,14 +352,23 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         false
     }
 
+    fn proven_equal(*self, actual: TypeRef, target: TypeRef) -> !ElabErr bool {
+        return false while not self.proven_envs_compatible(actual, target);
+        return true while self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool)
+            matches .proved(_);
+        if fc.pool.tag_of(target.core) == RawTermTag.comptime_call {
+            return reflection_products.observed_product(fc, self.input.*, self.unit.*, target, actual);
+        }
+        if fc.pool.tag_of(actual.core) == RawTermTag.comptime_call {
+            return reflection_products.observed_product(fc, self.input.*, self.unit.*, actual, target);
+        }
+        false
+    }
+
     fn equal_operand(*self, n: HirNode, e: ExprId, actual: TypeRef, target: TypeRef) -> !ElabErr ?ExprId {
         -- Equality of the complete carriers takes precedence over
         -- wrapping a payload. The proof never erases a runtime origin.
-        if
-            self.proven_envs_compatible(actual, target)
-                and self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool)
-                    matches .proved(_)
-        {
+        if (self.proven_equal(actual, target)!) {
             -- Preserve the proven type on the result even after the
             -- supporting branch assumption has left scope.
             return self.unit.*.body.block(Slice<ExprId>.empty(), e, target, .span = n.span)! {
