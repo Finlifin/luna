@@ -9,7 +9,10 @@
     - For a mounted package set, reuse an unchanged build only after
       read_project has hashed its complete input graph. Bind this receipt
       to the emitted image and its patch index. Hydrated upstream source
-      IDs and generated files do not belong to that graph.
+      IDs and generated files do not belong to that graph. After normal
+      verification a mounted patch may retain an existing internal call
+      at its original displacement only when every binding, ABI and
+      call-site offset matches the sealed index.
     - On Linux x86-64, exact nanosecond `mtime`/`ctime` timestamps from `stat_str`
       shrink the racy-clean window from 1 second to 1 nanosecond so untouched files
       and directories skip reads and `read_dir` scans even within the same second.
@@ -76,7 +79,7 @@ const SNAP_MAGIC_0: u8 = 70u8; -- 'F'
 const SNAP_MAGIC_1: u8 = 76u8; -- 'L'
 const SNAP_MAGIC_2: u8 = 72u8; -- 'H'
 const SNAP_MAGIC_3: u8 = 80u8; -- 'P'
-const SNAP_VERSION: u32 = 5u32;
+const SNAP_VERSION: u32 = 6u32;
 
 const SNAP_OFF_FLPATCH_DIGEST: usize = 40usize;
 const SNAP_OFF_SAVED_SEC: usize = 56usize;
@@ -85,7 +88,8 @@ const SNAP_HEADER_PATCH_BYTES: usize = 32usize;
 const SNAP_FILE_STAT_OFF: usize = 16usize;
 const SNAP_FILE_META_BYTES: usize = 72usize;
 
-const SNAP_OWNER_BYTES: usize = 117usize;
+const SNAP_OWNER_BYTES: usize = 133usize;
+const SNAP_OWNER_OFF_CALLS: usize = 117usize;
 const SNAP_OWNER_OFF_CGU_IDX: usize = 0usize;
 const SNAP_OWNER_OFF_FLAGS: usize = 4usize;
 const SNAP_OWNER_OFF_META_DIGEST: usize = 5usize;
@@ -190,6 +194,7 @@ struct SnapOwner {
     pos_indep_abi_hash: Digest128,
     augment_hash: Digest128,
     cgu_digest: Digest256,
+    calls: Digest128,
 }
 
 derive Clone, Copy, Eq for SnapOwner;
@@ -274,6 +279,8 @@ struct PendingLeafPatch {
 }
 
 struct CompiledLeafPatch {
+    calls: Digest128,
+    call_offsets: Vec<usize>,
     pos_indep_abi_hash: Digest128,
     augment_hash: Digest128,
     digest: Digest256,
@@ -945,6 +952,7 @@ fn read_snap_owner_at(buf: Slice<u8>, ooff: usize) -> ?SnapOwner {
         pos_indep_abi_hash: pos_indep_abi_hash,
         augment_hash: augment_hash,
         cgu_digest: cgu_digest,
+        calls: read_d128_slice_at(buf, ooff + SNAP_OWNER_OFF_CALLS)?,
     }
 }
 
@@ -1076,6 +1084,7 @@ fn serialize_snapshot(snap: *HotpatchSnapshot, owners: Slice<SnapOwner>) -> Vec<
         push_d128(buf.ref, o.pos_indep_abi_hash);
         push_d128(buf.ref, o.augment_hash);
         push_d256(buf.ref, o.cgu_digest);
+        push_d128(buf.ref, o.calls);
     }
     buf
 }
@@ -1213,6 +1222,94 @@ fn is_eligible_hotpatch_build(
     is_eligible_hotpatch_req(cmd, req, opts) and proj.roots.len() == 1usize
 }
 
+-- A mounted patch can keep an existing internal call only if the
+-- original binding is still unambiguous and has the same physical ABI.
+-- External, generated and weak imports are linked by the normal path.
+struct PatchTargets {
+    entries: std.collections.HashMap<SymId, Digest128> = std.collections.HashMap<SymId, Digest128>.new(),
+}
+
+impl PatchTargets {
+    fn add(*self, name: SymId, unit: *IirUnit) {
+        return while name == SymId.empty;
+        let key = unit.physical_key.*;
+        var h = FastHasher128.new();
+        h.write_u32(key.decl.raw_u32());
+        let erased = key.erased_abi_args.bytes;
+        h.write_bytes(erased.as_slice());
+        let dispatch = key.dispatch_hash.bytes;
+        h.write_bytes(dispatch.as_slice());
+        h.write_str(key.env_abi_kind'tag_name);
+        let abi = unit.abi_sig_hash.*.bytes;
+        h.write_bytes(abi.as_slice());
+        let digest = h.finish_128();
+        if self.entries.insert(name, digest).is_some() {
+            let _ = self.entries.insert(name, Digest128.ZERO);
+        }
+    }
+
+    fn call_sites(
+        *self, prod: *CguProduct, offsets: *Vec<usize>,
+    ) -> ?Digest128 {
+        return null while prod.header.key.*.kind != .fn_unit;
+        prod.payload match {
+            .native_sections { sections, relocs, debug_bytes: _ } => {
+                return null while sections.len() != 1usize or relocs.is_empty();
+                let text = sections.get_ref(0usize)?;
+                return null while not native_pipeline_hydrate.is_text_section_kind(text.toc.*.kind);
+                var h = FastHasher128.new();
+                h.write_str("flhp/internal-call-sites/v1");
+                h.write_u64(relocs.len().as(u64));
+                var end = 0usize;
+                for i in 0usize..relocs.len() {
+                    let r = relocs.get(i)?;
+                    let pos = r.offset.as(usize);
+                    -- CALL rel32 using R_X86_64_PC32 or R_X86_64_PLT32.
+                    -- Require complete, non-overlapping operands.
+                    return null while r.section_idx != 0u16 or r.addend != -4i32
+                        or (r.kind != 2u8 and r.kind != 4u8) or pos <= end
+                        or pos + 4usize > text.bytes.len() or text.bytes.get(pos - 1usize) != 0xe8u8;
+                    let .imported { index } = r.target else { return null; }
+                    let imp = prod.header.imports.get(index.as(usize))?;
+                    return null while imp.is_extern_c or imp.is_weak_extern;
+                    let target = self.entries.get(imp.symbol)?;
+                    return null while target == Digest128.ZERO;
+                    let bytes = target.bytes;
+                    h.write_bytes(bytes.as_slice());
+                    h.write_u32(r.offset);
+                    h.write_u32(r.kind.as(u32));
+                    offsets.push(pos);
+                    end = pos + 4usize;
+                }
+                h.finish_128()
+            },
+            _ => null,
+        }
+    }
+}
+
+-- The output and its patch index have already been checked against the
+-- same receipt. Relative bytes stay valid only at the exact same address.
+fn restore_calls(
+    compiled: *CompiledLeafPatch, original: Digest128, entry: FlpatchEntryView, image: Slice<u8>,
+) -> bool {
+    return false while compiled.calls.* != original;
+    return compiled.call_offsets.is_empty() while original == Digest128.ZERO;
+    return false while compiled.call_offsets.is_empty() or entry.file_off > image.len().as(u64);
+    let base = entry.file_off.as(usize);
+    return false while compiled.code_bytes.len().as(u64) > entry.alloc_cap
+        or compiled.code_bytes.len() > image.len() - base;
+    for i in 0usize..compiled.call_offsets.len() {
+        let pos = compiled.call_offsets.get(i).unwrap();
+        return false while pos == 0usize or pos + 4usize > compiled.code_bytes.len()
+            or image[base + pos - 1usize].* != 0xe8u8;
+        for j in 0usize..4usize {
+            compiled.code_bytes.set(pos + j, image[base + pos + j].*);
+        }
+    }
+    true
+}
+
 fn product_is_single_leaf_text(prod: *CguProduct) -> bool {
     return false while prod.header.key.*.kind != .fn_unit;
     prod.payload match {
@@ -1235,6 +1332,7 @@ fn build_snap_owner(
     session: *native_pipeline_lower.LoweredSession,
     products: *Vec<CguProduct>,
     low_to_cgu: Slice<u32>,
+    targets: *PatchTargets,
 ) -> SnapOwner {
     let name_str = fc.strings.get(owner.name).unwrap_or("");
     let meta_digest = compute_owner_meta_digest(owner, name_str);
@@ -1245,6 +1343,7 @@ fn build_snap_owner(
     var pos_abi = Digest128.ZERO;
     var aug_hash = Digest128.ZERO;
     var cgu_digest = Digest256.ZERO;
+    var calls = Digest128.ZERO;
 
     if mapped_low != DECL_LOW_NONE and mapped_low != DECL_LOW_MULTI {
         let li = mapped_low.as(usize);
@@ -1269,6 +1368,11 @@ fn build_snap_owner(
                         and u.key.env_shape.* matches .empty);
                 if independent and product_is_single_leaf_text(prod) {
                     flags = bit_or(flags, OWNER_FLAG_PATCHABLE_LEAF);
+                } else if independent and not targets.entries.is_empty() and is_runtime_function(owner) {
+                    var offsets = Vec<usize>.new();
+                    if targets.call_sites(prod, offsets.ref) is signature? do {
+                        calls = signature;
+                    }
                 }
             }
         }
@@ -1283,6 +1387,7 @@ fn build_snap_owner(
         pos_indep_abi_hash: pos_abi,
         augment_hash: aug_hash,
         cgu_digest: cgu_digest,
+        calls: calls,
     }
 }
 
@@ -1679,6 +1784,13 @@ fn persist_hotpatch_snapshot(
     }
 
     var snap_files = Vec<SnapFile>.with_capacity(sources.len());
+    var targets = PatchTargets {}
+    if not isolated {
+        for li in 0usize..n_low {
+            let item = session.lowered[li];
+            targets.add(item.sym.*, session.units[item.unit_idx.*]);
+        }
+    }
     var snap_owners = Vec<SnapOwner>.with_capacity(n_decls);
 
     for fi in 0usize..sources.len() {
@@ -1700,7 +1812,7 @@ fn persist_hotpatch_snapshot(
             let mapped_low = decl_to_low.get(di).unwrap();
             snap_owners
                 .push(
-                    build_snap_owner(fc, src.owner, mapped_low, session, products, low_to_cgu.as_slice()),
+                    build_snap_owner(fc, src.owner, mapped_low, session, products, low_to_cgu.as_slice(), targets.ref),
                 );
         }
 
@@ -2468,7 +2580,7 @@ where
             return false while not is_runtime_function(src.owner)
                 or not src.owner.attrs.is_empty() or not src.owner.configs.is_empty()
                 or bindings.pipeline.needs_arguments(id)
-                or bit_and(old.flags, OWNER_FLAG_PATCHABLE_LEAF) == 0u8
+                or (bit_and(old.flags, OWNER_FLAG_PATCHABLE_LEAF) == 0u8 and old.calls == Digest128.ZERO)
                 or bit_and(old.flags, OWNER_FLAG_IS_ENTRY) != 0u8 or old.cgu_idx == u32.MAX;
             if src.owner.lexical_parent is local? do {
                 let table? = bindings.pipeline.sources else { return false; }
@@ -2486,9 +2598,10 @@ where
             return false while entry.interface_hash != old.interface_hash
                 or entry.file_off == 0u64 or entry.alloc_cap == 0u64;
             let result = native_pipeline_lower.compile_single_leaf_for_hotpatch<fc>(
-                proj.primary.*, id, opts, bindings,
+                proj.primary.*, id, opts, bindings, .preserve_calls = old.calls != Digest128.ZERO,
             )! { _ => return false, }
-            let compiled? = result else { return false; }
+            var compiled? = result else { return false; }
+            return false while not restore_calls(compiled.ref, old.calls, entry, image.as_slice());
             let cm = ChangedLeafMeta {
                 ord: ordinal - 1usize, snap_owner_idx: owner, cgu_idx: old.cgu_idx.as(usize),
                 new_body_hash: src.owner.body_hash, interface_hash: old.interface_hash,

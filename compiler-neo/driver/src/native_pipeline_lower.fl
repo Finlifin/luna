@@ -1232,16 +1232,17 @@ where
 }
 
 {-
-    Compile a single dirty self-contained leaf `DeclId` through the real IIR -> FlowIR
-    -> TPDE pipeline for `< 5ms` incremental Path-1 hot-patching (`native_hotpatch`).
-    Returns `null` (triggering clean full-project fallback) if the function pulls in
-    any callee, rodata, outbound symbol relocation, or multiple sections.
+    Lower a single changed function through the ordinary IIR, FlowIR
+    and TPDE pipeline. Isolated patches require a self-contained leaf.
+    A mounted caller may also request a fingerprint of existing direct
+    calls, which must match the old bindings before publication.
 -}
 fn compile_single_leaf_for_hotpatch(
     pkg: PackageId,
     target_decl: DeclId,
     opts: SessionOptions,
     bindings: *Bindings,
+    .preserve_calls: bool = false,
 ) -> !DriverErr ?native_hotpatch.CompiledLeafPatch
 where
     quote fc: *Fcu,
@@ -1261,7 +1262,7 @@ where
                 .cases = option_cases.ref,
                 .methods = methods.ref,
             )!;
-    return null while units.len() != 1usize;
+    return null while units.is_empty() or (not preserve_calls and units.len() != 1usize);
     let u = units[0usize];
     return null while u.key.decl.* != target_decl;
 
@@ -1269,8 +1270,8 @@ where
         codegen_inputs
             .snapshot(fc, units.as_slice(), option_cases, .methods = methods, .compute_digest = false)!;
     -- Skip the global C import scan only in this isolated lowering.
-    -- Any import or emitted relocation below forces a normal rebuild.
-    let unit_syms_tbl = UnitSymTable.from_units(fc, units.as_slice(), .relocation_free_patch = true);
+    -- Existing direct calls require ordinary symbol resolution.
+    let unit_syms_tbl = UnitSymTable.from_units(fc, units.as_slice(), .relocation_free_patch = not preserve_calls);
     let ptr_bytes = 8u32;
     var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);
@@ -1329,7 +1330,7 @@ where
             rodata.ref,
             false,
         )!;
-    return null while not low.import_syms.is_empty();
+    return null while not preserve_calls and not low.import_syms.is_empty();
 
     let profile = plan.profile.unwrap_or(.debug);
     pre_inline_clean_flow(low.graph.ref, profile, ptr_bytes)!;
@@ -1349,7 +1350,7 @@ where
         _ => return null,
     }
     var prod = out.product;
-    -- This local patch path rejected imports before lowering.
+    -- Any import without a concrete internal target is rejected below.
     let extern_c = SymSet.with_capacity(0usize);
     finalize_user_product_pre_seal(
         fc,
@@ -1365,11 +1366,23 @@ where
     let pos_abi = native_hotpatch.compute_pos_indep_abi_hash(fc.pool, u);
     let pwire = prod.header.wire;
     let frame_bytes = prod.header.ipra.actual_frame_bytes;
+    var calls = Digest128.ZERO;
+    var offsets = Vec<usize>.new();
+    if preserve_calls {
+        var targets = native_hotpatch.PatchTargets {}
+        for i in 0usize..units.len() {
+            let unit = units[i];
+            let name? = unit_syms_tbl.lookup_key(unit.physical_key.*) else { return null; }
+            targets.add(name, unit);
+        }
+        let signature? = targets.call_sites(prod.ref, offsets.ref) else { return null; }
+        calls = signature;
+    }
     var code_bytes = Vec<u8>.new();
     var patchable = false;
     prod.payload match {
         .native_sections { sections, relocs, debug_bytes: _ } => {
-            if sections.len() == 1usize and relocs.is_empty() {
+            if sections.len() == 1usize and (preserve_calls or relocs.is_empty()) {
                 let s0 = sections.get_ref(0usize).unwrap();
                 if is_text_section_kind(s0.toc.*.kind) {
                     code_bytes.extend_from_slice(s0.bytes.as_slice());
@@ -1382,6 +1395,7 @@ where
     return null while not patchable;
 
     native_hotpatch.CompiledLeafPatch {
+        calls: calls, call_offsets: offsets,
         pos_indep_abi_hash: pos_abi,
         augment_hash: aug_hash,
         digest: pwire.cgu_digest,
