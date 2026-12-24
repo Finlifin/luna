@@ -2346,12 +2346,6 @@ fn optimize_flow_midend(
         },
     }
 
-    if profile == .max_opt {
-        let _ = eliminate_local_redundancies(graph)! {
-            e => return error fail_midend(fc, decl, "max-opt local cse", e'tag_name),
-        }
-    }
-
     let _dce_pre = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
         e => {
             let dmsg = std.fmt.format("eliminate_dead_flow_nodes pre failed: {}", e'tag_name);
@@ -2397,6 +2391,14 @@ fn optimize_flow_midend(
             let dmsg = std.fmt.format("optimize_tail_calls_and_tre failed: {}", e'tag_name);
             return error fail_midend(fc, decl, "max-opt tco", dmsg.as_str());
         },
+    }
+
+    -- Number memory reads after address canonicalization and before
+    -- the second path-sensitive pass consumes equivalent predicates.
+    if profile == .max_opt {
+        let _ = eliminate_local_redundancies(graph)! {
+            e => return error fail_midend(fc, decl, "max-opt local cse", e'tag_name),
+        }
     }
 
     if profile == .max_opt or profile == .release_safe {
