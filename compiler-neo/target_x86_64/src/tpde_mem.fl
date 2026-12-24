@@ -683,6 +683,8 @@ where
                     self.code.try_mfence()!;
                 }
             },
+            .load_fence => self.code.lfence()!,
+            .store_fence => self.code.sfence()!,
             .compiler_fence => {},
             .load => {
                 -- x86-64 TSO: aligned 1/2/4/8-byte loads are atomic & acquire/seq_cst when seq_cst stores use XCHG.

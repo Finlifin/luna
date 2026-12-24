@@ -791,6 +791,14 @@ where
         self.try_emit_u8(0x90u8)!;
     }
 
+    -- RDTSC writes EDX:EAX. Both writes clear the upper register halves.
+    -- The caller owns RAX, RDX and the flags changed by the recombination.
+    fn try_read_cycle_counter(*self) -> !AllocErr void {
+        self.try_emit_2(0x0Fu8, 0x31u8)!;
+        self.try_shl_ri8(Gpr64.rdx, 32u8)!;
+        self.try_or_rr64(Gpr64.rax, Gpr64.rdx)!;
+    }
+
     -- Intel SDM: `0F AE F0` (`MFENCE`).
     pub fn try_mfence(*self) -> !AllocErr void
     where

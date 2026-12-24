@@ -10,6 +10,7 @@ use errors.FlowErr;
 use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId}
 use ops.{FlowAtomicOp, FlowAtomicOrdering, FlowCpuHint, FlowOpKind, SimdMemMode, SimdSubOp}
+use luna_pool.TermId;
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -139,6 +140,16 @@ where
                 }
                 aop match {
                     .fence or .compiler_fence => {},
+                    .load_fence or .store_fence => {
+                        let expected = if aop == .load_fence { FlowAtomicOrdering.acquire } else {
+                            FlowAtomicOrdering.release
+                        }
+                        return error FlowErr.MalformedPacket while width_b != 0u32
+                            or _ord != expected or not hot.flags.has_state_edge or pkt.aux.len != 3u32
+                            or pkt.val_in.len != 0u32 or pkt.val_out_tys.len != 0u32
+                            or pkt.state_in.len != 1u32 or pkt.state_out.len != 1u32
+                            or graph.packet_state_in(pkt, 0usize) != graph.packet_state_out(pkt, 0usize);
+                    },
                     .load => {
                         return error FlowErr.MalformedPacket while pkt.val_in.len_usize() < 1usize;
                         return error FlowErr.MalformedPacket while width_b != 1u32
@@ -168,6 +179,14 @@ where
                     },
                 }
             }
+            if hot.op == .read_cycle_counter {
+                return error FlowErr.MalformedPacket while pkt.aux.len != 0u32
+                    or pkt.val_in.len != 0u32 or pkt.val_out_tys.len != 1u32
+                    or hot.result_ty.term() != TermId.ty_u64 or not hot.flags.has_state_edge
+                    or graph.extra_word(pkt.val_out_tys.start_usize()) != TermId.ty_u64.raw_u32()
+                    or pkt.state_in.len != 1u32 or pkt.state_out.len != 1u32
+                    or graph.packet_state_in(pkt, 0usize) != graph.packet_state_out(pkt, 0usize);
+            }
             if hot.op.code() == FlowOpKind.cpu_hint.code() {
                 return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 1usize;
                 let hint_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
@@ -182,7 +201,8 @@ where
                 or hot.op.code() == FlowOpKind.simd_mem.code()
                 or hot.op.code() == FlowOpKind.region_out.code()
                 or hot.op.code() == FlowOpKind.atomic_op.code()
-                or hot.op.code() == FlowOpKind.cpu_hint.code();
+                or hot.op.code() == FlowOpKind.cpu_hint.code()
+                or hot.op == .read_cycle_counter;
         }
     }
 }

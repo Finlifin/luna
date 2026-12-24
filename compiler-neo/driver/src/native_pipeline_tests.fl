@@ -3347,6 +3347,27 @@ test native_opt_utf8_masks {
     assert_native_tpde_and_max_opt_exit("opt-utf8_masks", source, 42i32, .sysroot = "library");
 }
 
+test native_x86_cycle_counter_and_hardware_fences {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn stamp(value: u64) -> u64 {\n"
+        "    unsafe {\n"
+        "        std.simd.x86.lfence();\n"
+        "        let now = std.simd.x86.rdtsc();\n"
+        "        std.simd.x86.sfence();\n"
+        "        std.simd.x86.mfence();\n"
+        "        now +% value\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = stamp(0u64);\n"
+        "    let b = stamp(0u64);\n"
+        "    return 1i32 while a == 0u64 or b == 0u64 or a == b;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("counter-fences", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_guarded_packed_dispatch {
     let source =
         "fn extract(text: str, index: u64) -> u32 {\n"

@@ -6200,6 +6200,37 @@ test wave5_hoist_large_and_multiuse_const_int_with_gpr_headroom_gate {
     std.panic.assert_eq(g.extra_word(rr_after.nodes.start_usize() + 3usize).unwrap(), theta_nid.raw_u32());
 }
 
+test cycle_counter_requires_a_state_chain_and_a_word_result {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let byte = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let st = [StateChainId.root_io];
+    for mode in 0usize..4usize {
+        var g = FlowGraph.new(test_phys_key(973u32), SymId.empty);
+        let chain = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+            state_in: chain, state_out: chain,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let out_ty = if mode == 1usize { byte } else { word }
+        let flags = if mode == 2usize { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.STATEFUL_PACKET }
+        let id = g.append_node(FlowNodeHotRow {
+            op: .read_cycle_counter, flags: flags, region: root, result_ty: word,
+            data: g.encode_packet(Slice<FlowValId>.empty(), st.as_slice(), [out_ty].as_slice(),
+                if mode == 3usize { Slice<StateChainId>.empty() } else { st.as_slice() }, Slice<u32>.empty()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        row.nodes = g.push_extra_words([id.raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(root, row));
+        verify_flow_graph(g.ref) match {
+            _! => std.panic.assert_eq(mode, 0usize),
+            error e => std.panic.assert(mode != 0usize and e == FlowErr.MalformedPacket),
+        }
+    }
+}
+
 test wave8_atomic_cpu_hint_simd_and_agg_pack_contracts {
     -- 1. Enum round-trips & helpers
     std.panic.assert_eq(FlowOpKind.atomic_op.code(), 69u8);

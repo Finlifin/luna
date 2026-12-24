@@ -1706,6 +1706,7 @@ where
                     or hot.op.code() == FlowOpKind.early_exit.code()
                     or hot.op.code() == FlowOpKind.atomic_op.code()
                     or hot.op.code() == FlowOpKind.cpu_hint.code()
+                    or hot.op.code() == FlowOpKind.read_cycle_counter.code()
                     or hot.op.code() == FlowOpKind.err_elim.code()
                     or hot.op.code() == FlowOpKind.eff_request.code()
                     or hot.op.code() == FlowOpKind.eff_resume.code()

@@ -3054,14 +3054,32 @@ impl:intrinsics FlowLowerer {
         }
         let extra = self.unit.*.extra_slice();
         let bstart = call.bindings.start_usize();
-        let op_opt = if call.bindings.len >= 3u32 {
+        let target_decl_name = self.fc.*.metadata(call.target) match {
+            dmeta! => self.fc.*.strings.get(dmeta.name).unwrap_or(""),
+            error _ => "",
+        }
+        -- Prefer the resolved operation. Older packets only carry the
+        -- intrinsic enum's variant index. Decode that form once here.
+        let op_opt: ?IntrinsicOperation = if call.bindings.len >= 3u32 {
             IntrinsicOperation.from_code(extra[bstart + 2usize].*)
+        } else if target_decl_name == "X86" and call.bindings.len == 2u32 {
+            let index = extra[bstart + 1usize].*;
+            if syscall_stub_name_for_arity(index) is stub_name? do {
+                let sym = self.runtime_symbol(stub_name)!;
+                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
+            }
+            index match {
+                7u32 => .x86_pause,
+                8u32 => .x86_rdtsc,
+                9u32 => .x86_lfence,
+                10u32 => .x86_sfence,
+                11u32 => .x86_mfence,
+                12u32 => .x86_prefetch_t0,
+                _ => null,
+            }
         } else {
             null
         }
-
-        -- 1. `X86` architectural intrinsics (`syscall0..6`, `pause`, `lfence`/`sfence`/`mfence`, `prefetch_t0`).
-        -- Match canonical `IntrinsicOperation` codes directly first so upstream/aliased decls never fall through.
         if op_opt is xop? do {
             let direct_sc: ?str = xop match {
                 .x86_syscall0 => "flurry_syscall0",
@@ -3077,87 +3095,32 @@ impl:intrinsics FlowLowerer {
                 let sym = self.runtime_symbol(stub_name)!;
                 return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
             }
+            if xop == .x86_rdtsc {
+                if not args.is_empty() or ty.term() != TermId.ty_u64 {
+                    return error codegen.failure(self.fc.*, self.unit.*.key.decl.*,
+                        "native intrinsic", "rdtsc requires no arguments and returns u64", .at = span);
+                }
+                let st = [self.state_plan.io_chain.*];
+                let (_, result) = self.emit_packet(
+                    rid, .read_cycle_counter, FlowNodeFlags.STATEFUL_PACKET, ty,
+                    Slice<FlowValId>.empty(), st.as_slice(), [ty].as_slice(), st.as_slice(),
+                    Slice<u32>.empty(), span, inst,
+                );
+                return result;
+            }
             if xop == .x86_pause {
                 return self.emit_cpu_hint_packet(rid, .pause, null, 0i32, span, inst);
             }
-            if xop == .x86_lfence or xop == .x86_sfence {
-                return self
-                    .emit_atomic_packet(
-                        rid,
-                        .compiler_fence,
-                        0u32,
-                        FlowAtomicOrdering.acq_rel.code(),
-                        null,
-                        ty,
-                        Slice<FlowValId>.empty(),
-                        false,
-                        span,
-                        inst,
-                    );
-            }
-            if xop == .x86_mfence {
-                return self
-                    .emit_atomic_packet(
-                        rid,
-                        .fence,
-                        0u32,
-                        FlowAtomicOrdering.seq_cst.code(),
-                        null,
-                        ty,
-                        Slice<FlowValId>.empty(),
-                        false,
-                        span,
-                        inst,
-                    );
+            if xop matches .x86_lfence or .x86_sfence or .x86_mfence {
+                let (op, order) = xop match {
+                    .x86_lfence => (FlowAtomicOp.load_fence, FlowAtomicOrdering.acquire),
+                    .x86_sfence => (FlowAtomicOp.store_fence, FlowAtomicOrdering.release),
+                    _ => (FlowAtomicOp.fence, FlowAtomicOrdering.seq_cst),
+                }
+                return self.emit_atomic_packet(rid, op, 0u32, order.code(), null, ty,
+                    Slice<FlowValId>.empty(), false, span, inst);
             }
             if xop == .x86_prefetch_t0 and args.len() >= 1usize {
-                return self.emit_cpu_hint_packet(rid, .prefetch_t0, args[0usize].*, 0i32, span, inst);
-            }
-        }
-        let target_decl_name = self.fc.*.metadata(call.target) match {
-            dmeta! => self.fc.*.strings.get(dmeta.name).unwrap_or(""),
-            error _ => "",
-        }
-        if target_decl_name == "X86" and call.bindings.len >= 2u32 {
-            let var_idx = extra[bstart + 1usize].*;
-            if syscall_stub_name_for_arity(var_idx) is stub_name? do {
-                let sym = self.runtime_symbol(stub_name)!;
-                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
-            }
-            if var_idx == 7u32 {
-                return self.emit_cpu_hint_packet(rid, .pause, null, 0i32, span, inst);
-            }
-            if var_idx == 9u32 or var_idx == 10u32 {
-                return self
-                    .emit_atomic_packet(
-                        rid,
-                        .compiler_fence,
-                        0u32,
-                        FlowAtomicOrdering.acq_rel.code(),
-                        null,
-                        ty,
-                        Slice<FlowValId>.empty(),
-                        false,
-                        span,
-                        inst,
-                    );
-            }
-            if var_idx == 11u32 {
-                return self
-                    .emit_atomic_packet(
-                        rid,
-                        .fence,
-                        0u32,
-                        FlowAtomicOrdering.seq_cst.code(),
-                        null,
-                        ty,
-                        Slice<FlowValId>.empty(),
-                        false,
-                        span,
-                        inst,
-                    );
-            }
-            if var_idx == 12u32 and args.len() >= 1usize {
                 return self.emit_cpu_hint_packet(rid, .prefetch_t0, args[0usize].*, 0i32, span, inst);
             }
         }
@@ -3197,6 +3160,12 @@ impl:intrinsics FlowLowerer {
             if cont_ctrl is v? do {
                 return v;
             }
+        }
+
+        if target_decl_name == "X86" or (op_opt.is_some() and op_opt.unwrap().family() == "X86") {
+            let detail = if op_opt is op? do { op.member() } else { "unknown X86 variant" }
+            return error codegen.failure(self.fc.*, self.unit.*.key.decl.*,
+                "native X86 intrinsic lowering", detail, .at = span);
         }
 
         let target_sym = self.lookup_decl_symbol(call.target);

@@ -184,9 +184,10 @@ pub enum FlowOpKind {
     osdc_drop_call = 67,
     runtime_trap = 68,
 
-    -- 原子内存操作与 CPU 架构提示 (69..70)
+    -- 原子内存操作与 CPU 架构操作 (69..71)
     atomic_op = 69,
     cpu_hint = 70,
+    read_cycle_counter = 71,
 
     -- 第三方方言扩展与中端模式原语 (72..73)
     byte_scan_vec = 72,
@@ -296,6 +297,7 @@ impl FlowOpKind {
             .runtime_trap => "runtime_trap",
             .atomic_op => "atomic_op",
             .cpu_hint => "cpu_hint",
+            .read_cycle_counter => "read_cycle_counter",
             .byte_scan_vec => "byte_scan_vec",
             .dialect_ext => "dialect_ext",
         }
@@ -784,6 +786,8 @@ pub enum FlowAtomicOp {
     fetch_sub = 6,
     fence = 7,
     compiler_fence = 8,
+    load_fence = 9,
+    store_fence = 10,
 }
 
 impl Clone for FlowAtomicOp {
@@ -841,12 +845,14 @@ impl FlowAtomicOp {
             .fetch_sub => "atomic_fetch_sub",
             .fence => "atomic_fence",
             .compiler_fence => "atomic_compiler_fence",
+            .load_fence => "load_fence",
+            .store_fence => "store_fence",
         }
     }
 
     pub pure fn has_value_result(self) -> bool {
         self match {
-            .store or .fence or .compiler_fence => false,
+            .store or .fence or .compiler_fence or .load_fence or .store_fence => false,
             _ => true,
         }
     }

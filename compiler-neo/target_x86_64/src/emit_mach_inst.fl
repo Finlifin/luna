@@ -886,6 +886,18 @@ where
             code.try_pause()!;
             true
         },
+        .rdtsc => {
+            code.try_read_cycle_counter()!;
+            true
+        },
+        .lfence => {
+            code.lfence()!;
+            true
+        },
+        .sfence => {
+            code.sfence()!;
+            true
+        },
         .mfence => {
             code.try_mfence()!;
             true

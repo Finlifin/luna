@@ -281,6 +281,9 @@ pub enum X86MachOp {
     cmp_rr16 = 250,
     cmp_ri8 = 251,
     cmp_ri16 = 252,
+    rdtsc = 253,
+    lfence = 254,
+    sfence = 255,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -461,6 +464,9 @@ impl X86MachOp {
             .load_stack_arg => "x86.load_stack_arg",
             .pause_hint => "x86.pause",
             .mfence => "x86.mfence",
+            .lfence => "x86.lfence",
+            .sfence => "x86.sfence",
+            .rdtsc => "x86.rdtsc",
             .prefetch_m => "x86.prefetch",
             .xchg_mr64 => "x86.xchg_mr64",
             .xchg_mr32 => "x86.xchg_mr32",

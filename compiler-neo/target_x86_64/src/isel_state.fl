@@ -2218,6 +2218,7 @@ where
                 or .variant_make
                 or .union_make => self.try_lower_agg_make(graph, bb.insts.ref, nid, hot, out_slot)!,
                 .atomic_op => self.try_lower_atomic_op(graph, bb.insts.ref, nid, out_slot)!,
+                .read_cycle_counter => self.try_lower_cycle_counter(bb.insts.ref, out_slot)!,
                 .cpu_hint => self.try_lower_cpu_hint(graph, bb.insts.ref, nid)!,
                 .seq_node or .handle_scope => {
                     let is_handle = hot.op == .handle_scope;

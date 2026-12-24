@@ -611,6 +611,13 @@ where
                 .theta_loop => self.try_emit_theta_loop(graph, nid, out_slot)!,
                 .early_exit => self.try_emit_early_exit(graph, nid)!,
                 .atomic_op => self.try_emit_atomic_op(graph, nid, out_slot)!,
+                .read_cycle_counter => {
+                    self.try_spill_reg(Gpr64.rax)!;
+                    self.try_spill_reg(Gpr64.rdx)!;
+                    self.code.try_read_cycle_counter()!;
+                    self.bind_slot_reg(out_slot, Gpr64.rax, true, false);
+                    self.last_written_slot.* = out_slot;
+                },
                 .cpu_hint => self.try_emit_cpu_hint(graph, nid)!,
                 .runtime_trap => self.code.try_ud2()!,
                 _ => self.code.try_nop()!,
