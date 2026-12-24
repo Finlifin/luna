@@ -137,6 +137,12 @@ where FA :- Allocator, quote fa: lift *FA
     let pair = terminal_pair(func, insts)?;
     let load = adjacent_load(func, index, block, insts, pos)?;
     return null while load.reg == .rbp or load.reg == .rsp or pair.taken == pair.fall;
+    -- Keep the original access width. A zero extension preserves CF
+    -- and ZF for an unsigned compare when both inputs fit that width.
+    -- Other flags, in particular SF for a high byte, can change.
+    let narrowed = load.bits < bits;
+    return null while load.bits > bits
+        or (narrowed and not (pair.cc matches .e or .ne or .a or .ae or .b or .be));
     -- The dataflow proof uses the CFG, while the encoder follows
     -- operands. Require those two views of the successors to agree.
     if triple {
@@ -156,16 +162,19 @@ where FA :- Allocator, quote fa: lift *FA
         return null while not ((cc == CondCode.b.raw_u8().as(u32) and pair.cc == .e)
             or (cc == CondCode.e.raw_u8().as(u32) and pair.cc == .b));
     } else {
-        return null while succs.len() != 2usize or load.bits != bits;
+        return null while succs.len() != 2usize;
         return null while not ((succs[0usize].* == pair.taken and succs[1usize].* == pair.fall)
             or (succs[1usize].* == pair.taken and succs[0usize].* == pair.fall));
     }
+    -- CMP against zero also replaces a self TEST. It defines AF
+    -- where TEST left it undefined, so neither edge may read flags.
+    let self_test = op == .test_rr64 or op == .test_rr32;
     let bit = load.reg.bit_mask().as(u16);
     for i in 0usize..succs.len() {
         let dest = succs[i].*;
         return null while builtin.math.bit_and(live_in[dest.index()].*, bit) != 0u16
             or has_edge_copies_for(func, block, dest)
-            or (load.bits != bits and not kills_incoming_flags(func, dest));
+            or ((narrowed or self_test) and not kills_incoming_flags(func, dest));
     }
     for i in (pos + 1usize)..n {
         return null while has_non_noop_edit_at(func, index, block, i, true)
@@ -177,18 +186,28 @@ where FA :- Allocator, quote fa: lift *FA
     if op matches .cmp_ri32 or .cmp_ri32_w32 or .cmp_ri8 or .cmp_ri16 {
         return null while left != load.reg or args[1usize].role.* != .imm32
             or (triple and args[1usize].payload.* != 1u32);
-        return MemoryCompare { position: pos, load: load, operand: .immediate(args[1usize].payload.*'bitvec.as(i32)) }
+        let imm = args[1usize].payload.*;
+        if narrowed {
+            -- CMP r64, imm32 sign-extends a negative immediate. Its
+            -- unsigned value then exceeds every zero-extended dword.
+            let limit = load.bits match {
+                8u8 => 255u32,
+                16u8 => 65535u32,
+                32u8 => 0x7FFF_FFFFu32,
+                _ => return null,
+            }
+            return null while imm > limit;
+        }
+        return MemoryCompare { position: pos, load: load, operand: .immediate(imm'bitvec.as(i32)) }
     }
     return null while not args[1usize].*.is_use();
     let right = preg_to_gpr(operand_phys_reg(func, args[1usize].*)?)?;
-    if op == .test_rr64 or op == .test_rr32 {
-        -- CMP against zero agrees on all Jcc flags. Require the flags
-        -- to die on both arms because TEST leaves AF undefined.
-        return null while left != load.reg or right != load.reg
-            or not kills_incoming_flags(func, pair.taken) or not kills_incoming_flags(func, pair.fall);
+    if self_test {
+        return null while left != load.reg or right != load.reg;
         return MemoryCompare { position: pos, load: load, operand: .immediate(0i32) }
     }
-    return null while left == right;
+    -- A second register has no high-bit proof after allocation.
+    return null while narrowed or left == right;
     return MemoryCompare { position: pos, load: load, operand: .memory_left(right) } while left == load.reg;
     return MemoryCompare { position: pos, load: load, operand: .memory_right(left) } while right == load.reg;
     null

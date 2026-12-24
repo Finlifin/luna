@@ -100,3 +100,85 @@ test tag_compare_checks_all_three_edges_before_narrowing_the_load {
         }
     }
 }
+
+test zero_extended_branches_only_compare_values_in_the_original_load_range {
+    let byte = X86MachOp.movzx_r64_m8;
+    let word = X86MachOp.movzx_r64_m16;
+    let dword = X86MachOp.mov_rm32;
+    let cmp = X86MachOp.cmp_ri32;
+    let cases = [
+        (byte, cmp, CondCode.e, 255i32, true),
+        (byte, cmp, CondCode.a, 128i32, true),
+        (byte, cmp, CondCode.ne, 256i32, false),
+        (byte, cmp, CondCode.l, 1i32, false),
+        (byte, cmp, CondCode.s, 0i32, false),
+        (byte, X86MachOp.cmp_rr64, CondCode.e, 0i32, false),
+        (byte, X86MachOp.test_rr32, CondCode.ne, 0i32, true),
+        (byte, X86MachOp.test_rr64, CondCode.ns, 0i32, false),
+        (word, cmp, CondCode.b, 65535i32, true),
+        (word, cmp, CondCode.e, 65536i32, false),
+        (dword, cmp, CondCode.be, -1i32, false),
+        (dword, cmp, CondCode.ae, 127i32, true),
+    ];
+    for i in 0usize..cases.len() {
+        let (read, compare, cc, imm, folded) = cases[i].*;
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let hit = f.add_block().unwrap();
+        let miss = f.add_block().unwrap();
+        let ptr = f.new_vreg(.gpr64).unwrap();
+        let val = f.new_vreg(.gpr64).unwrap();
+        f.assign_vreg(ptr, PhysLoc.from_reg(PReg.gp(7u8).unwrap())).unwrap();
+        f.assign_vreg(val, PhysLoc.from_reg(PReg.gp(9u8).unwrap())).unwrap();
+        var memory = MachInstFlags.empty();
+        memory.has_mem_read = true;
+        let p = MachOperand.use_reg(ptr, .gpr64);
+        let x = MachOperand.use_reg(val, .gpr64);
+        let load = f.push_inst(read.code(), [
+            MachOperand.def_reg(val, .gpr64), p, MachOperand.imm_i32(8i32),
+        ].as_slice(), .flags = memory).unwrap();
+        var flags = MachInstFlags.empty();
+        flags.defs_flags = true;
+        let other = compare match {
+            .test_rr64 or .test_rr32 => x,
+            .cmp_rr64 => p,
+            _ => MachOperand.imm_i32(imm),
+        }
+        let check = f.push_inst(compare.code(), [x, other].as_slice(), .flags = flags).unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        var cond = term;
+        cond.uses_flags = true;
+        let branch = f.push_inst(X86MachOp.jcc_cc.code(), [
+            MachOperand.branch_target(hit), MachOperand.imm_i32(cc.raw_u8().as(i32)),
+        ].as_slice(), .flags = cond).unwrap();
+        let jump = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(miss)].as_slice(), .flags = term).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(entry, [load, check, branch, jump].as_slice(), regs,
+            [hit, miss].as_slice(), blocks, regs).unwrap();
+        for dest in [hit, miss] {
+            let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+            f.set_block_contents(dest, [ret].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+        }
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary,
+        }).unwrap();
+        let start = out.product.header.bb_layout.get(entry.index()).unwrap().rel_offset.as(usize);
+        let .native_sections { sections, ... } = out.product.payload.ref else {
+            std.panic.panic("expected native code");
+        }
+        let b = sections[0usize].bytes.as_slice();
+        if not folded {
+            -- Every unfused load above writes R9D.
+            std.panic.assert_eq(b[start].*, 0x44u8);
+        } else if read == word {
+            assert_bytes_eq(b.slice(start, start + 5usize).unwrap(), [0x66u8, 0x83u8, 0x7Fu8, 8u8, 255u8].as_slice());
+        } else {
+            let opcode = if read == byte { 0x80u8 } else { 0x83u8 }
+            assert_bytes_eq(b.slice(start, start + 4usize).unwrap(),
+                [opcode, 0x7Fu8, 8u8, imm'bitvec[0..8].as(u8)].as_slice());
+        }
+    }
+}
