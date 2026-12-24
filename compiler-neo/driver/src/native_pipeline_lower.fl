@@ -1268,7 +1268,9 @@ where
     let info =
         codegen_inputs
             .snapshot(fc, units.as_slice(), option_cases, .methods = methods, .compute_digest = false)!;
-    let unit_syms_tbl = UnitSymTable.from_units(fc, units.as_slice());
+    -- Skip the global C import scan only in this isolated lowering.
+    -- Any import or emitted relocation below forces a normal rebuild.
+    let unit_syms_tbl = UnitSymTable.from_units(fc, units.as_slice(), .relocation_free_patch = true);
     let ptr_bytes = 8u32;
     var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);

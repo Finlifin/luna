@@ -1129,6 +1129,13 @@ test p13_mounted_hotpatch_validates_leaf_edits_before_publication {
     std.panic.assert_eq(engine.execute_semantic(cmd, req).unwrap().exit_code, 0i32);
     std.panic.assert_eq(run_built_elf(bin.as_str()), 32i32);
     std.panic.assert(matches_disk_build(req, opts));
+
+    -- Adding a dependency to a leaf needs normal symbol resolution.
+    let linked = std.fmt.format("{}{}{{ helper(x) + 10u32 }}", caller, signature);
+    std.fs.write_str(source.as_str(), linked.as_str()).unwrap();
+    std.panic.assert_eq(engine.execute_semantic(cmd, req).unwrap().exit_code, 0i32);
+    std.panic.assert_eq(run_built_elf(bin.as_str()), 42i32);
+    std.panic.assert(matches_disk_build(req, opts));
     semantic.cleanup_upstream_fixture(root.as_str());
 }
 

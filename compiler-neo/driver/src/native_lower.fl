@@ -766,7 +766,7 @@ struct UnitSymTable {
 }
 
 impl UnitSymTable {
-    fn from_units(fc: *Fcu, units: Slice<IirUnit>) -> Self {
+    fn from_units(fc: *Fcu, units: Slice<IirUnit>, .relocation_free_patch: bool = false) -> Self {
         var max_decl = 0usize;
         var recs = Vec<UnitSymRecord>.with_capacity(units.len());
         var candidates = native_rt.SymSet.with_capacity(units.len());
@@ -780,7 +780,12 @@ impl UnitSymTable {
             let raw_sym = u.symbol.*;
             continue while raw_sym == SymId.empty;
             let keep_raw = u.link_attrs.no_mangle.* or u.link_attrs.export_c.*;
-            if not keep_raw { candidates.ref.insert(raw_sym); }
+            -- A leaf patch only replaces an existing body at its current
+            -- address. It never contributes symbols to a link or resolves
+            -- imports. Full builds must reserve external names as usual.
+            if not keep_raw and not (relocation_free_patch and units.len() == 1usize) {
+                candidates.ref.insert(raw_sym);
+            }
             recs
                 .push(
                     UnitSymRecord {
