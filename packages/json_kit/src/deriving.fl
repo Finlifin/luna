@@ -839,6 +839,125 @@ pub fn poll_next_object_key(reader: *JsonRawReader) -> &(reader.pos.*, reader.en
     reader.next_object_key()
 }
 
+pure comptime fn lowest_bit(word: u64) -> u64 {
+    meta.math.bit_and<u64>(word, meta.math.wrapping_sub<u64>(0u64, word))
+}
+
+{-
+    A mask is perfect for the declared keys if it separates every pair
+    using only bytes present in both quoted names. This excludes the
+    colon, whitespace and value bytes. Zero selects ordinary dispatch.
+-}
+pure comptime fn field_hash_mask(subject: Type) -> u64 {
+    let names = meta.reflection.struct_field_names(subject);
+    return 0u64 while names.len() < 5 or names.len() > 16 or not std.simd.has_bmi2();
+    return 0u64 while uniform_key_width(subject) != 0u64;
+    let attrs = meta.reflection.struct_field_attributes(subject);
+    var words: meta.List<u64> = [];
+    var masks: meta.List<u64> = [];
+    var diffs: meta.List<u64> = [];
+    var i: Integer = 0;
+    while i < names.len() {
+        let attr = member_attr_obj(attrs, i);
+        let wire = attr_wire_name(attr, names[i]);
+        return 0u64 while attr_is_skipped(attr) or baked_key_len(wire, 0u8) > 16u64 or str_needs_json_escape(wire);
+        let word = pack_quoted_str_word(wire, 0);
+        let valid = pack_baked_key_mask(pack_quoted_str_len(wire), 0);
+        var j: Integer = 0;
+        while j < i {
+            let shared = meta.math.bit_and<u64>(masks[j], valid);
+            let diff = meta.math.bit_and<u64>(meta.math.bit_xor<u64>(words[j], word), shared);
+            return 0u64 while diff == 0u64;
+            diffs.append(diff);
+            j = j + 1;
+        }
+        words.append(word);
+        masks.append(valid);
+        i = i + 1;
+    }
+    choose_hash_bits(diffs)
+}
+
+-- Resolve the pair with the fewest distinguishing bits first. Among
+-- those bits, prefer the one that separates the most remaining pairs.
+pure comptime fn choose_hash_bits(pairs: meta.List<u64>) -> u64 {
+    var diffs = pairs;
+    var mask = 0u64;
+    while not diffs.is_empty() {
+        -- Cap the generated switch at sixteen slots.
+        return 0u64 while meta.math.count_ones<u64>(mask) == 4u64;
+        var candidates = diffs[0];
+        var pair: Integer = 1;
+        while pair < diffs.len() {
+            if meta.math.count_ones<u64>(diffs[pair]) < meta.math.count_ones<u64>(candidates) {
+                candidates = diffs[pair];
+            }
+            pair = pair + 1;
+        }
+        var best = 0u64;
+        var most: Integer = 0;
+        while candidates != 0u64 {
+            let bit = lowest_bit(candidates);
+            var hits: Integer = 0;
+            var j: Integer = 0;
+            while j < diffs.len() {
+                if meta.math.bit_and<u64>(diffs[j], bit) != 0u64 { hits = hits + 1; }
+                j = j + 1;
+            }
+            if hits > most {
+                best = bit;
+                most = hits;
+            }
+            candidates = candidates - bit;
+        }
+        mask = meta.math.bit_or<u64>(mask, best);
+        var pending: meta.List<u64> = [];
+        var j: Integer = 0;
+        while j < diffs.len() {
+            if meta.math.bit_and<u64>(diffs[j], best) == 0u64 { pending.append(diffs[j]); }
+            j = j + 1;
+        }
+        diffs = pending;
+    }
+    mask
+}
+
+-- Project the bits in increasing order, just like PEXT. A short key
+-- owns every combination of the high bits beyond its closing quote.
+pure comptime fn field_hash_slots(subject: Type, mask: u64) -> meta.List<?Integer> {
+    let names = meta.reflection.struct_field_names(subject);
+    let attrs = meta.reflection.struct_field_attributes(subject);
+    var slots: meta.List<?Integer> = [];
+    let count = comptime_bit_u64(meta.math.count_ones<u64>(mask).as(Integer)).as(Integer);
+    while slots.len() < count { slots.append(null); }
+    var i: Integer = 0;
+    while i < names.len() {
+        let wire = attr_wire_name(member_attr_obj(attrs, i), names[i]);
+        let word = pack_quoted_str_word(wire, 0);
+        let valid = pack_baked_key_mask(pack_quoted_str_len(wire), 0);
+        var remaining = meta.math.bit_and<u64>(mask, valid);
+        var slot: Integer = 0;
+        var stride: Integer = 1;
+        while remaining != 0u64 {
+            let bit = lowest_bit(remaining);
+            if meta.math.bit_and<u64>(word, bit) != 0u64 { slot = slot + stride; }
+            stride = stride * 2;
+            remaining = remaining - bit;
+        }
+        while slot < count {
+            if slots[slot] matches _? {
+                meta.compilation.err("overlapping JSON field hash slots");
+            }
+            if not slots.replace(slot, i) {
+                meta.compilation.err("invalid JSON field hash slot");
+            }
+            slot = slot + stride;
+        }
+        i = i + 1;
+    }
+    slots
+}
+
 {-
     The compact probe compares the complete quoted wire name and colon.
     It can therefore select a field without locating the closing quote
@@ -854,6 +973,30 @@ where requires Type.predicates.is_struct(T)
     let key? = next else { return null; }
     const names = meta.reflection.struct_field_names(T);
     const attrs = meta.reflection.struct_field_attributes(T);
+    const mask = field_hash_mask(T);
+    inline if mask != 0u64 {
+        const slots = field_hash_slots(T, mask);
+        -- The span starts after the opening quote. All keys share it,
+        -- so the mask never selects bits from that byte.
+        let plain = if key.has_escape { null } else { unsafe { key.start_ptr() } }
+        if plain is start? do {
+            if unsafe { reader.end_ptr().byte_diff(start) } >= 8usize {
+                let word = unsafe { start.read_padding(0, u64, .aligned = false) }
+                let hash = unsafe { std.simd.x86.pext64(word, mask.wrapping_shr(8u32)) }
+                inline for bucket in 0..slots.len() {
+                    const entry = slots.get(bucket).unwrap();
+                    inline if entry is i? do {
+                        if hash == bucket.as(u64) {
+                            const wire = attr_wire_name(member_attr_obj(attrs, i), names.get(i).unwrap());
+                            return i.as(usize) while reader.key_equals(key, wire)!;
+                            return names.len().as(usize);
+                        }
+                    }
+                }
+                return names.len().as(usize);
+            }
+        }
+    }
     inline for i in 0..names.len() {
         const attr = member_attr_obj(attrs, i);
         inline if not attr_is_skipped(attr) {
@@ -987,6 +1130,30 @@ where T: Type, requires Type.predicates.is_struct(T)
     let hi = unsafe { key.read_padding(8usize, u64, .aligned = false) }
     const names = meta.reflection.struct_field_names(T);
     const attrs = meta.reflection.struct_field_attributes(T);
+    inline if names.len() > 8 {
+        -- decode_fields only selects this path with a BMI2 mask. A
+        -- bucket selects a candidate, never proof of the input key.
+        const mask = field_hash_mask(T);
+        const slots = field_hash_slots(T, mask);
+        let hash = unsafe { std.simd.x86.pext64(lo, mask) }
+        inline for bucket in 0..slots.len() {
+            const entry = slots.get(bucket).unwrap();
+            inline if entry is i? do {
+                if hash == bucket.as(u64) {
+                    const sym = names.get(i).unwrap();
+                    const wire = attr_wire_name(member_attr_obj(attrs, i), sym);
+                    return false while not compact_key_matches(wire, lo, hi);
+                    const size = baked_key_len(wire, 0u8);
+                    reader.set_position(unsafe { key.padding_add(size.as(usize)) });
+                    const bit = comptime_bit_u64(i);
+                    let fptr = meta.structs.field_ptr(dst, sym);
+                    field_match_and_decode_mask(reader, seen, bit, fptr, depth, max_depth)!;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     inline for i in 0..names.len() {
         const sym = names[i];
         const attr = member_attr_obj(attrs, i);
@@ -1023,9 +1190,14 @@ where T: Type, requires Type.predicates.is_struct(T)
     const field_attrs = meta.reflection.struct_field_attributes(T);
     const field_count = field_names.len();
     const first_active = struct_first_active_idx(field_names, field_attrs);
-    -- Limit duplication of typed decoders for larger records. Dense
-    -- uniform records already share one decoder across all SIMD lanes.
-    const direct = uniform_key_width(T) == 0u64 and field_count >= 3 and field_count <= 8;
+    -- Short chains are cheaper than an indirect jump on compact input.
+    -- Extend direct decoding to wider records only with a bounded hash.
+    -- Dense uniform records keep the shared SIMD decoder.
+    const direct = if field_count > 8 {
+        field_hash_mask(T) != 0u64
+    } else {
+        uniform_key_width(T) == 0u64 and field_count >= 3
+    }
     let e = reader.end_ptr();
     var first = at_start;
     -- Direct probes consume the opening brace along with the first

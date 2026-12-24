@@ -2193,3 +2193,67 @@ test reordered_mixed_fields_reject_invalid_keys_and_delimiters {
     std.panic.assert(from_json_str(ScoreCard, "{\"scores\":[]\"score\":0,\"id\":1}") matches error .SyntaxError);
     std.panic.assert(from_json_str(ScoreCard, "{\"scores\" [],\"score\":0,\"id\":1}") matches error .SyntaxError);
 }
+
+struct RankedEntry {
+    id: u32,
+    score: f32,
+    scores: Vec<i64>,
+    name: String,
+    active: bool,
+    rank: i32,
+    kind: u8,
+    flags: u64,
+    ^serialization.attrs.rename("owner")
+    owner_name: String,
+}
+
+derive Deserialize<.json>.use(from_json) for RankedEntry;
+
+test mixed_hash_checks_candidates_and_short_key_suffixes {
+    -- The byte after a short key may be whitespace or part of its value.
+    -- Unknown keys can select the same bucket as a known field.
+    let compact = "{\"scores\":[5],\"id\":7,\"scorex\":0,\"score\":-0,\"owner\":\"A\",\"flags\":9,\"rank\":-2,\"active\":true,\"kind\":1,\"name\":\"abc\"}";
+    let a = from_json_str(RankedEntry, compact).unwrap();
+    std.panic.assert(a.id == 7u32 and a.scores.get(0usize).unwrap() == 5i64);
+    std.panic.assert(a.score.to_bits() == 0x80000000u32 and a.rank == -2i32);
+    std.panic.assert(a.owner_name.as_str() == "A" and a.name.as_str() == "abc");
+    std.panic.assert(a.flags == 9u64 and a.active and a.kind == 1u8);
+
+    let spaced = "{\"id\":735,\"name\" : \"xyz\", \"scorex\" : {}, \"scores\" : [], \"active\": false, \"rank\": 4, \"kind\": 2, \"flags\": 1, \"\\u006fwner\": \"B\", \"score\": 1.25}";
+    let b = from_json_str(RankedEntry, spaced).unwrap();
+    std.panic.assert(b.id == 735u32 and b.scores.len() == 0usize and b.score == 1.25f32);
+    std.panic.assert(b.name.as_str() == "xyz" and b.owner_name.as_str() == "B" and not b.active);
+    std.panic.assert(b.rank == 4i32 and b.kind == 2u8 and b.flags == 1u64);
+}
+
+test mixed_hash_preserves_prefix_cleanup_and_errors {
+    let duplicate = "{\"id\":1,\"name\":\"abc\",\"scores\":[1],\"\\u0069d\":2}";
+    std.panic.assert(from_json_str(RankedEntry, duplicate) matches error .DuplicateField);
+    let bad = "{\"scores\":[2],\"id\":false,\"owner\":\"X\"}";
+    var issue: ?JsonDiagnostic = null;
+    std.panic.assert(from_json_str(RankedEntry, bad, .diagnostic = issue.ref) matches error .TypeMismatch);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == 19u64);
+    let malformed = "{\"scores\" [],\"id\":1,\"name\":\"x\"}";
+    std.panic.assert(from_json_str(RankedEntry, malformed) matches error .SyntaxError);
+}
+
+struct SharedPrefixEntry {
+    product_code: u32,
+    product_name: String,
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+    e: u8,
+    f: u8,
+    g: u8,
+}
+
+derive Deserialize<.json>.use(from_json) for SharedPrefixEntry;
+
+test mixed_hash_falls_back_for_indistinguishable_prefixes {
+    let wire = "{\"product_name\":\"P\",\"product_cost\":3,\"product_code\" : 42,\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7}";
+    let item = from_json_str(SharedPrefixEntry, wire).unwrap();
+    std.panic.assert(item.product_name.as_str() == "P" and item.product_code == 42u32);
+    std.panic.assert(item.a == 1u8 and item.g == 7u8);
+}
