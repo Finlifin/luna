@@ -482,7 +482,7 @@ where
         return RegClass.gpr64 while scalar_float_bit_width(hot.result_ty) != width * 8u32;
         let uses = self.node_use_count.get(out_slot).unwrap_or(0u32);
         if uses != 0u32 and self.node_fp_use_count.get(out_slot) == uses {
-            RegClass.vec256
+            RegClass.vec128
         } else {
             RegClass.gpr64
         }

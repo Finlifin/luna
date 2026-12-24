@@ -1844,11 +1844,11 @@ where
     fn try_scalar_xmm(
         *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>, src: VReg,
     ) -> ![AllocErr, X86CodegenErr] VReg {
-        return src while self.func.vreg_class(src) == RegClass.vec256;
-        let dst = self.func.try_new_vreg(RegClass.vec256)! {
+        return src while self.func.vreg_class(src) == RegClass.vec128;
+        let dst = self.func.try_new_vreg(RegClass.vec128)! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
-        let ops = [MachOperand.def_reg(dst, RegClass.vec256), MachOperand.use_reg(src, RegClass.gpr64)];
+        let ops = [MachOperand.def_reg(dst, RegClass.vec128), MachOperand.use_reg(src, RegClass.gpr64)];
         let id = self.func.try_push_inst(X86MachOp.vmovq_yr.code(), ops.as_slice())! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
@@ -1888,10 +1888,10 @@ where
         let uses = self.node_use_count.get(out_slot).unwrap_or(0u32);
         let keep = self.features.avx2.* and xmm_binary(bin_op.code())
             and uses != 0u32 and self.node_fp_use_count.get(out_slot) == uses;
-        let vector_inputs = keep or self.func.vreg_class(l_r) == RegClass.vec256
-            or self.func.vreg_class(r_r) == RegClass.vec256;
-        let src_class = if vector_inputs { RegClass.vec256 } else { RegClass.gpr64 }
-        let dst_class = if keep { RegClass.vec256 } else { RegClass.gpr64 }
+        let vector_inputs = keep or self.func.vreg_class(l_r) == RegClass.vec128
+            or self.func.vreg_class(r_r) == RegClass.vec128;
+        let src_class = if vector_inputs { RegClass.vec128 } else { RegClass.gpr64 }
+        let dst_class = if keep { RegClass.vec128 } else { RegClass.gpr64 }
         let lhs = if vector_inputs { self.try_scalar_xmm(insts, l_r)! } else { l_r }
         let rhs = if vector_inputs { self.try_scalar_xmm(insts, r_r)! } else { r_r }
         let dst = self.try_get_node_vreg(out_slot, dst_class)!;
@@ -2949,9 +2949,9 @@ where
         if float_bits == 32u32 or float_bits == 64u32 {
             let left = self.try_get_val_vreg(raw_lhs_v, RegClass.gpr64)!;
             let right = self.try_get_val_vreg(raw_rhs_v, RegClass.gpr64)!;
-            let vector = self.func.vreg_class(left) == RegClass.vec256
-                or self.func.vreg_class(right) == RegClass.vec256;
-            let cls = if vector { RegClass.vec256 } else { RegClass.gpr64 }
+            let vector = self.func.vreg_class(left) == RegClass.vec128
+                or self.func.vreg_class(right) == RegClass.vec128;
+            let cls = if vector { RegClass.vec128 } else { RegClass.gpr64 }
             let l_r = if vector { self.try_scalar_xmm(insts, left)! } else { left }
             let r_r = if vector { self.try_scalar_xmm(insts, right)! } else { right }
             -- UCOMIS sets CF and ZF on unordered inputs. Use A or

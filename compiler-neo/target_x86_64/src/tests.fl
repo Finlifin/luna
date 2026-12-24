@@ -1813,6 +1813,13 @@ test wave3_new_encoders_intel_sdm_byte_exact {
         [0xC5u8, 0xFDu8, 0x6Fu8, 0x07u8, 0xC5u8, 0xFAu8, 0x6Fu8, 0x0Eu8].as_slice(),
     );
 
+    -- A scalar allocation edit must not dirty the upper vector lanes.
+    code.clear();
+    code.try_vmovdqu_xx(xmm0, xmm1)! {
+        _ => std.panic.panic("try_vmovdqu_xx failed"),
+    }
+    assert_bytes_eq(code.as_bytes(), [0xC5u8, 0xFAu8, 0x6Fu8, 0xC1u8].as_slice());
+
     -- vpcmpgtb / vpandn / vpaddb / vpsubb ymm0, ymm1, ymm2
     code.clear();
     code.try_vpcmpgtb_yyy(ymm0, ymm1, ymm2)! {
@@ -10868,7 +10875,9 @@ test repeated_float_fields_share_only_compatible_snapshot_reads {
             let inst = mf.inst_row(id).unwrap();
             continue while not inst.flags.has_mem_read;
             reads += 1usize;
-            if mf.inst_operands(id)[0usize].*.reg_class == .vec256 { xmm += 1usize; }
+            let cls = mf.inst_operands(id)[0usize].*.reg_class;
+            std.panic.assert(cls != .vec256);
+            if cls == .vec128 { xmm += 1usize; }
         }
         std.panic.assert_eq(reads, when {
             mode == 0usize => 1usize,

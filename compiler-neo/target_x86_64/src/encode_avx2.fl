@@ -391,6 +391,20 @@ where
         deliver_domain_alloc<alloc>(X86EncodeErr, self.try_vmovdqu_my(dst, src))
     }
 
+    pub fn try_vmovdqu_xx(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_vex(VexMap.map_0f, VexPp.pf3, VecLen.l128, 0, dst.bit3(), 0, src.bit3(), 0)!;
+        self.try_emit_u8(0x6Fu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
     pub fn try_vmovdqu_yy(*self, dst: YmmReg, src: YmmReg) -> !AllocErr void
     where
         outcomes

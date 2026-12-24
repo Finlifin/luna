@@ -2280,6 +2280,39 @@ test native_opt_void_pair {
     assert_native_tpde_and_max_opt_exit("opt-void_pair", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_arm_binding_float {
+    let source =
+        "effect step(v: i32) -> i32;\n"
+        "effect sample(x: i32) -> i32;\n"
+        "fn twice() -> #step i32 {\n"
+        "    step(2i32)# + step(3i32)#\n"
+        "}\n"
+        "fn read() -> #sample i32 {\n"
+        "    sample(1i32)#\n"
+        "}\n"
+        "fn add(p: *f32) {\n"
+        "    p.* += 0.5f32;\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var calls = 0.0f64;\n"
+        "    let total = twice()# {\n"
+        "        step(v) => {\n"
+        "            let scale = v.as(f32) * 1.5f32;\n"
+        "            let wide = scale.as(f64) * 2.0f64;\n"
+        "            var local = v.as(f32);\n"
+        "            add(local.ref);\n"
+        "            calls += 1.0f64;\n"
+        "            let nested = read()# {\n"
+        "                sample(x) => (scale + local).as(i32) + x,\n"
+        "            };\n"
+        "            nested + wide.as(i32)\n"
+        "        },\n"
+        "    };\n"
+        "    total + calls.as(i32) + 10i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-arm-binding-float", source, 42i32);
+}
+
 test native_opt_arm_binding {
     let source =
         "effect step(v: i32) -> i32;\n"
