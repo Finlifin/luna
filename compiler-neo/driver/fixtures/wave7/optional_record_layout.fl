@@ -1,0 +1,38 @@
+use builtin.OptionCase;
+
+struct Slot where T {
+    value: T,
+}
+
+unsafe impl OptionCase for Slot<u32> {
+    pure fn option_case_is_some(*self) -> bool {
+        self.value.* != 77u32
+    }
+
+    unsafe fn option_case_null() -> Self {
+        Slot<u32> { value: 77u32 }
+    }
+}
+
+struct Record where T {
+    slot: ?Slot<T>,
+    other: u32,
+}
+
+fn read(r: Record<u32>) -> u32 {
+    let n = r.slot match {
+        v? => v.value,
+        null => 2u32,
+    }
+    r.other + n
+}
+
+pub fn main() -> i32 {
+    if Type.size_of(?Slot<u32>) != 4usize { return 1; }
+    if Type.size_of(Record<u32>) != 8usize { return 2; }
+    if Type.size_of(?Slot<u64>) != 16usize { return 3; }
+    if Type.size_of(??Slot<u32>) != 8usize { return 4; }
+    let a = read(Record<u32> { slot: null, other: 8u32 });
+    let b = read(Record<u32> { slot: Slot<u32> { value: 29u32 }, other: 3u32 });
+    (a + b).as(i32)
+}

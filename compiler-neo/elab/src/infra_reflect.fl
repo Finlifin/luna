@@ -53,7 +53,9 @@ fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = nu
     }
 
     let target = fc.target.*;
-    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
+    var world = PoolLayoutWorld.new(
+        fc.pool, .pointer_bytes = target.pointer_bytes().as(u32), .query_option_cases = input.is_some(),
+    );
     let answer = resolve_layout(fc, world.ref, id, input)?;
     if selector == 3u32 {
         if head(fc, id) is d? do {
@@ -420,12 +422,37 @@ fn align_up(n: u64, a: u32) -> ?u64 {
     n.checked_add((width - n % width) % width)
 }
 
+-- Use the runtime protocol and the same concrete subject as codegen.
+-- A query is observational: never publish an inference witness here.
+fn custom_optional(input: UnitInput, subject: TermId) -> ?bool where quote fc: *Fcu {
+    var overlay = ingest.protocol_overlay<fc>(input);
+    let iface? = overlay.lookup(.option_case) else { return false; }
+    var pt = PerThread<fc>.new(0u8);
+    var inf = luna_pool.InferenceArena.new();
+    var solver = luna_resolution.PtcSolver.new();
+    let selected = luna_resolution.select_trait_impl(
+        pt.ref, TypeRef.pure_core(subject), iface, Slice<TypeRef>.empty(), .runtime_phase,
+        overlay.ref, inf.ref, solver.ref,
+    );
+    selected match {
+        .no_matching_impl => false,
+        .selected(_) => true,
+        _ => null,
+    }
+}
+
 -- Let the layout engine discover dependencies after substitution. Pointer
 -- targets and unused type arguments never require a declaration query.
 fn resolve_layout(fc: *Fcu, world: *PoolLayoutWorld, id: TermId, input: ?UnitInput) -> ?TypeLayout {
     while true {
         if world.try_layout_of(id) is answer! do {
             return answer;
+        }
+        if world.missing_option_case() is child? do {
+            let source = input?;
+            let present = custom_optional<fc>(source, child)?;
+            world.register_option_case(child, .present = present);
+            continue;
         }
         let decl = world.missing_definition()?;
         layouts.load_definition(fc, world, decl, input)! {
@@ -983,7 +1010,7 @@ fn query(
     }
 
     if op == RawOp.type_layout.code() {
-        let size? = layout(fc, t, selector, key) else { return failed(); }
+        let size? = layout(fc, t, selector, key, .input = input) else { return failed(); }
         let result? = ComptimeVal.from_u64(size, .size = true) else { return failed(); }
 
         return HostObserveReply.ready(result);
@@ -1018,7 +1045,7 @@ fn query(
             }
 
             if op == RawOp.field_offset_of.code() {
-                let offset? = layout(fc, t, 4u32, i.as(u32)) else { return failed(); }
+                let offset? = layout(fc, t, 4u32, i.as(u32), .input = input) else { return failed(); }
                 let value? = ComptimeVal.from_u64(offset, .size = true) else { return failed(); }
 
                 return HostObserveReply.ready(value);
@@ -1115,7 +1142,7 @@ fn query(
             .ready(ComptimeVal.from_term_id(word))
         },
 
-        23u32 => .ready(ComptimeVal.from_bool(layout(fc, t, 0u32, u32.MAX).is_none())),
+        23u32 => .ready(ComptimeVal.from_bool(layout(fc, t, 0u32, u32.MAX, .input = input).is_none())),
         24u32 => {
             return failed() while fc.pool.tag_of(t) != RawTermTag.val_symbol;
 

@@ -725,6 +725,9 @@ impl FrozenImageEncoder {
                             let sentinel = inner_layout.niche match {
                                 .bool_niche => 2u64,
                                 .u32_max => u32.MAX.as(u64),
+                                -- A custom constructor can choose any sentinel.
+                                -- An immutable image cannot call it at load time.
+                                .option_case_custom => return error DriverErr.CompilationFailed,
                                 _ => 0u64,
                             }
                             write_le_bits(self.bytes, bit_at, width_bits.max(8u32), sentinel);

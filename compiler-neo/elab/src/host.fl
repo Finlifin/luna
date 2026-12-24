@@ -383,7 +383,7 @@ where
         },
 
         .type_layout(t) => {
-            let size? = infra_reflect.layout(fc, t, 0u32, u32.MAX) else { return failed(); }
+            let size? = infra_reflect.layout(fc, t, 0u32, u32.MAX, .input = input) else { return failed(); }
             let n? = ComptimeVal.from_u64(size, .size = true) else { return failed(); }
             .ready(n)
         },

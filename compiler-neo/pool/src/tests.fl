@@ -1450,3 +1450,21 @@ test wide_layout_batches_missing_heads_without_following_pointers {
     std.panic.assert(count == 128usize);
     std.panic.assert(world.layout_of(value).unwrap().size == 264u64);
 }
+
+test optional_layout_requests_distinguish_negative_answers_from_missing_witnesses {
+    var p = SemanticPool.new();
+    let inner = p.alloc_term(RawTermTag.optional, TermId.ty_u32.raw_u32());
+    let outer = p.alloc_term(RawTermTag.optional, inner.raw_u32());
+    var world = PoolLayoutWorld.new(p.ref, .query_option_cases = true);
+    std.panic.assert(world.layout_of(outer) matches error LayoutErr.UnsupportedIncompleteType);
+    std.panic.assert_eq(world.missing_option_case(), inner);
+    std.panic.assert(world.missing_definition().is_none());
+    world.register_option_case(inner, .present = false);
+    std.panic.assert(world.layout_of(outer) matches error LayoutErr.UnsupportedIncompleteType);
+    std.panic.assert_eq(world.missing_option_case(), TermId.ty_u32);
+    world.register_option_case(TermId.ty_u32);
+    std.panic.assert_eq(world.layout_of(outer).unwrap().size, 8u64);
+    std.panic.assert(world.missing_option_case().is_none());
+    world.register_option_case(TermId.ty_u32, .present = false);
+    std.panic.assert_eq(world.layout_of(outer).unwrap().size, 12u64);
+}

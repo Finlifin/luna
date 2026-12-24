@@ -52,6 +52,9 @@ fn populate_layout_world(world: *PoolLayoutWorld, info: *CodegenInfo)
 where
     requires separated(world, info),
 {
+    for i in 0usize..info.option_cases.len() {
+        world.register_option_case(info.option_cases.get(i).unwrap().subject);
+    }
     let all_fields = info.fields.as_slice();
     for i in 0usize..info.declarations.len() {
         let decl = if info.selected.is_empty() {

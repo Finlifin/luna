@@ -71,6 +71,8 @@ where
     -- A query may touch just one late declaration in a large mounted unit.
     defs: HashMap<DeclId, Definition, .A = A, .allocator = allocator>,
     missing: ?DeclId = null,
+    query_option_cases: bool = false,
+    missing_case: ?TermId = null,
     remaining_siblings: usize = 0usize,
     siblings: Vec<DeclId, .A = A, .allocator = allocator>,
     members: Vec<TermId, .A = A, .allocator = allocator>,
@@ -83,10 +85,15 @@ where
 }
 
 impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    pub fn new(pool: *SemanticPool<.A = A, .allocator = alloc>, .pointer_bytes: u32 = 8u32) -> &pool Self {
+    pub fn new(
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        .pointer_bytes: u32 = 8u32,
+        .query_option_cases: bool = false,
+    ) -> &pool Self {
         Self {
             pool: pool,
             pointer_bytes: pointer_bytes,
+            query_option_cases: query_option_cases,
             defs: HashMap<DeclId, Definition, .A = A, .allocator = alloc>.new(),
             siblings: Vec<DeclId, .A = A, .allocator = alloc>.new(),
             members: Vec<TermId, .A = A, .allocator = alloc>.new(),
@@ -115,7 +122,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
     -- A specialized implementation applies to a concrete core, never
     -- to all instantiations of its head. Invalidate enclosing layouts too.
-    pub fn register_option_case(*self, core: TermId) -> !DecideAllocErr(alloc) void
+    pub fn register_option_case(*self, core: TermId, .present: bool = true) -> !DecideAllocErr(alloc) void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -131,14 +138,17 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 )
                 and system(),
     {
-        let _ = self.option_cases.insert(core, true)!;
+        let _ = self.option_cases.insert(core, present)!;
         self.cache.clear();
         self.widths.clear();
         self.discrete_niches.clear();
     }
 
-    -- Only a failed nominal lookup can request another definition. Other
-    -- layout errors (including incomplete terms) must never trigger a retry.
+    -- Trait selection belongs to elaboration. Suspend only when a
+    -- concrete optional is actually reached by the by-value walk.
+    pub fn missing_option_case(*self) -> ?TermId = self.missing_case.*;
+
+    -- Only a failed nominal lookup can request another definition.
     pub fn missing_definition(*self) -> ?DeclId = self.missing.*;
 
     -- Heads of adjacent by-value fields after substitution. Never descend
@@ -576,6 +586,10 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             .primitive_bitvec => self.bitvec(d),
             .optional => {
                 let child = TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!;
+                if self.query_option_cases.* and not self.option_cases.contains_key(child) {
+                    self.missing_case.* = child;
+                    return error LayoutErr.UnsupportedIncompleteType;
+                }
                 var inner = self.compute(child)!;
 
                 if inner.niche == NicheKind.none {
@@ -629,7 +643,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         let result = self.shape(id);
         let _ = self.active.pop();
         var layout = result!;
-        if self.option_cases.get(id).is_some() {
+        if self.option_cases.get(id).unwrap_or(false) {
             layout.niche = .option_case_custom;
             let _ = self.discrete_niches.remove(id);
         }
@@ -647,6 +661,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 and system(),
     {
         self.missing.* = null;
+        self.missing_case.* = null;
         self.siblings.clear();
         self.remaining_siblings.* = 0usize;
         return error LayoutErr.UnsupportedIncompleteType while self.pointer_bytes.* != 4u32

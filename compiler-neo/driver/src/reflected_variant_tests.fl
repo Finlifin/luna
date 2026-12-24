@@ -36,3 +36,7 @@ test native_reflected_enum_operations_preserve_tag_and_payload_order {
 test native_inline_indices_substitute_in_dependent_method_results {
     expect_example("compiler-neo/driver/fixtures/wave7/inline_index_type.fl", 42i32);
 }
+
+test native_optional_record_layout_selects_the_concrete_witness {
+    expect_example("compiler-neo/driver/fixtures/wave7/optional_record_layout.fl", 42i32);
+}
