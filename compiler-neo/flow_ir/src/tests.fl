@@ -10841,6 +10841,107 @@ test packed_dispatch_preserves_case_mapping_and_escaping_values {
     }
 }
 
+test sccp_reuses_the_nonempty_guard_for_the_last_index {
+    var pool = SemanticPool.new();
+    let boolean = test_type_bool(pool.ref);
+    let none = Slice<StateChainId>.empty();
+    -- In the nonempty arm the last index is in range. An inverse
+    -- comparison is false. Signed inputs, mismatched bounds and
+    -- larger decrements do not give the same proof.
+    for mode in 0usize..7usize {
+        let ty = TypeId.from_term(pool.ref, if mode == 2usize { TermId.ty_i64 } else { TermId.ty_usize }).unwrap();
+        let use_or = mode == 1usize;
+        var g = FlowGraph.new(test_phys_key(938u32), SymId.empty);
+        let ptr = g.alloc_region_arg_val().unwrap();
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
+            args: g.push_extra_words([ptr.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let x = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([ptr].as_slice(), none, [ty].as_slice(), none, [0u32, 8u32].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let input = FlowValId.out_at(x.raw_u32()).unwrap();
+        let limit = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty,
+            data: if mode == 3usize { 9u64 } else { 0u64 },
+        }, w8_cold(), RuntimeEnvId.empty);
+        let first = if use_or { FlowCmpKind.ne } else { FlowCmpKind.eq }
+        let outer = g.append_node(FlowNodeHotRow {
+            op: .scalar_cmp, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: boolean,
+            data: g.encode_packet([input, FlowValId.out_at(limit.raw_u32()).unwrap()].as_slice(),
+                none, [boolean].as_slice(), none, [first.code()].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        var arm = row;
+        arm.kind = .gamma;
+        arm.parent = root;
+        arm.args = ExtraSlice.EMPTY;
+        let here = g.append_region(arm);
+        let away = g.append_region(arm);
+        let one = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: here, result_ty: ty,
+            data: if mode == 4usize { 2u64 } else { 1u64 },
+        }, w8_cold(), RuntimeEnvId.empty);
+        let checked = mode == 5usize;
+        var flags = FlowNodeFlags.PURE_PACKET;
+        flags.no_trap = not checked;
+        let ovf = if checked { OverflowMode.checked_trap } else { OverflowMode.wrapping }
+        let dec = g.append_node(FlowNodeHotRow {
+            op: .int_binary, flags: flags, region: here, result_ty: ty,
+            data: g.encode_packet([input, FlowValId.out_at(one.raw_u32()).unwrap()].as_slice(), none,
+                [ty].as_slice(), none, [FlowIntBinOp.int_sub.code(), ovf.code()].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let prev = FlowValId.out_at(dec.raw_u32()).unwrap();
+        let pair = if use_or { [input, prev] } else { [prev, input] }
+        let cmp = if use_or { FlowCmpKind.ule } else { FlowCmpKind.ult }
+        let inner = g.append_node(FlowNodeHotRow {
+            op: .scalar_cmp, flags: FlowNodeFlags.PURE_PACKET, region: here, result_ty: boolean,
+            data: g.encode_packet(pair.as_slice(), none, [boolean].as_slice(), none, [cmp.code()].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let observed = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: FlowNodeFlags.PURE_PACKET, region: here, result_ty: boolean,
+            data: g.encode_packet([ptr].as_slice(), none, [boolean].as_slice(), none, [1u32, 1u32].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let other = FlowValId.out_at(observed.raw_u32()).unwrap();
+        let logic = g.append_node(FlowNodeHotRow {
+            op: .bool_logic, flags: FlowNodeFlags.PURE_PACKET, region: here, result_ty: boolean,
+            data: g.encode_packet([FlowValId.out_at(inner.raw_u32()).unwrap(), other].as_slice(),
+                none, [boolean].as_slice(), none, [if use_or { 2u32 } else { 1u32 }].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let then_arm = if use_or { here } else { away }
+        let else_arm = if use_or { away } else { here }
+        let guard = FlowValId.out_at(outer.raw_u32()).unwrap();
+        let owner = g.append_node(FlowNodeHotRow {
+            op: .gamma_branch, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: boolean,
+            data: g.encode_packet([guard].as_slice(), none, [boolean].as_slice(), none,
+                [then_arm.raw_u32(), else_arm.raw_u32()].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        arm.owner_node = owner;
+        arm.results = g.push_extra_words([guard.raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(away, arm));
+        arm.nodes = g.push_extra_words([one.raw_u32(), dec.raw_u32(),
+            inner.raw_u32(), observed.raw_u32(), logic.raw_u32()].as_slice());
+        let value = FlowValId.out_at(logic.raw_u32()).unwrap();
+        arm.results = g.push_extra_words([value.raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(here, arm));
+        row.nodes = g.push_extra_words([x.raw_u32(), limit.raw_u32(), outer.raw_u32(), owner.raw_u32()].as_slice());
+        row.results = g.push_extra_words([FlowValId.out_at(owner.raw_u32()).unwrap().raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(root, row));
+        var cfg = SccpConfig.DEFAULT;
+        cfg.enable_path_refinement = mode != 6usize;
+        let _ = run_flow_sccp_and_copy_prop(g.ref, cfg).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        let outputs = g.region_row(here).unwrap().results;
+        let expected = if mode <= 1usize or checked { other } else { value }
+        std.panic.assert_eq(g.extra_word(outputs.start_usize()).unwrap(), expected.raw_u32());
+        std.panic.assert(not g.hot_row(observed).unwrap().flags.is_dead);
+        if checked { std.panic.assert(not g.flags_of(dec).unwrap().is_dead); }
+    }
+}
+
 test sccp_reuses_only_lossless_unsigned_guards {
     var pool = SemanticPool.new();
     let boolean = test_type_bool(pool.ref);

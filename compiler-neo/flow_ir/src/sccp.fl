@@ -19,7 +19,7 @@
     - 全程包裹 `Linear FlowTx` 事务并校验 `verify_flow_graph`，失败零污染回滚。
 -}
 use builtin.math.{bit_and, bit_or, bit_xor}
-use dce.{flow_const_int_of, integer_test, is_pure_memory_transparent, same_guard_value, single_state_chain_exact}
+use dce.{IntegerTest, flow_const_int_of, integer_test, is_pure_memory_transparent, same_guard_value, single_state_chain_exact}
 use local_cse.same_expression;
 use errors.FlowErr;
 use tag_dispatch.try_thread_tag_dispatch;
@@ -2304,6 +2304,47 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     null
 }
 
+-- For unsigned x, x - 1 < x is equivalent to x != 0. Only fold a
+-- use of the comparison under the matching guard. The subtraction
+-- stays at its original position, including its possible zero trap.
+fn unsigned_decrement_agrees(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, outer: IntegerTest, inner: IntegerTest,
+) -> ?bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    return null while not (inner.kind matches .ult or .uge or .ugt or .ule);
+    let swap = inner.kind == .ugt or inner.kind == .ule;
+    let base = if swap { inner.lhs } else { inner.rhs }
+    let prev = if swap { inner.rhs } else { inner.lhs }
+    return null while not prev.is_node_out();
+    let relation = if outer.lhs == base {
+        return null while flow_const_int_of(graph, outer.rhs) != 0u64;
+        outer.kind
+    } else {
+        return null while outer.rhs != base or flow_const_int_of(graph, outer.lhs) != 0u64;
+        outer.kind.swap_operands()
+    }
+    return null while not (relation matches .eq or .ne or .ugt or .ule);
+    let ty = val_type_of(graph, base)?;
+    let (bits, signed) = scalar_int_info(ty)?;
+    return null while signed or bits < 8u32;
+    let id = FlowNodeId.from_index(prev.slot_index())?;
+    let hot = graph.hot_row(id)?;
+    return null while hot.op != .int_binary or hot.result_ty != ty or hot.flags.is_dead
+        or hot.flags.is_volatile or hot.flags.has_dialect_ext or hot.flags.has_state_edge;
+    let pkt = graph.decode_packet(id)?;
+    return null while pkt.val_in.len != 2u32 or pkt.aux.len != 2u32
+        or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.int_sub.code()
+        or graph.packet_val_in(pkt, 0usize) != base;
+    let one = graph.packet_val_in(pkt, 1usize)?;
+    return null while val_type_of(graph, one) != ty or flow_const_int_of(graph, one) != 1u64;
+    let mode = graph.packet_aux(pkt, 1usize)?;
+    return null while mode != OverflowMode.wrapping.code() and mode != OverflowMode.elided_proven.code()
+        and mode != OverflowMode.checked_trap.code();
+    let positive = relation == .ne or relation == .ugt;
+    positive == (inner.kind == .ult or inner.kind == .ugt)
+}
+
 -- Distinct inlined tests can still compare the same values. Keep exact
 -- comparison matching for floating point: NaNs preclude integer inversion.
 fn comparison_agrees(
@@ -2335,7 +2376,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     {
         x.kind
     } else {
-        return null;
+        return unsigned_decrement_agrees(graph, x, y);
     }
     return true while kind == y.kind;
     return false while kind == y.kind.invert();
