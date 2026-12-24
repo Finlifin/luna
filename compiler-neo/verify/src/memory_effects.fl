@@ -2535,7 +2535,11 @@ fn analyze(
 
     -- Closure bodies have independent entry states. Keep per-call flags
     -- but never charge a latent write to the factory's footprint.
-    for i in 1usize..cfg.regions.len() {
+    let successors = cfg.closure_successors()!;
+    var position = 0usize;
+    for ordinal in 1usize..cfg.regions.len() {
+        let i = if successors.is_empty() { ordinal } else { successors[position].* }
+        position = i;
         ctx.escaping_exit = false;
         ctx.output.resources.drop_trait = drop_trait;
         let region = cfg.regions[i].*;

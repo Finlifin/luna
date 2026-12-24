@@ -87,6 +87,33 @@ impl Cfg {
         self.regions[index].closure.* == region.closure
     }
 
+    -- Regions are discovered breadth first. Insert each closure immediately
+    -- before its enclosing body to obtain a stable postorder. Region zero
+    -- anchors the circular list. Flat functions already have the right order.
+    fn closure_successors(*self) -> !VerifyErr Vec<usize> {
+        let n = self.regions.len();
+        var next = Vec<usize>.new();
+        return next while n <= 2usize;
+        let last = self.regions[n - 1usize].closure.*.ok_or(VerifyErr.CfgMalformed)!;
+        return next while self.owner[last.index()].* == 0usize;
+
+        var prev = Vec<usize>.with_capacity(n);
+        next.reserve(n);
+        prev.push(0usize);
+        next.push(0usize);
+        for i in 1usize..n {
+            let literal = self.regions[i].closure.*.ok_or(VerifyErr.CfgMalformed)!;
+            let parent = self.owner[literal.index()].*.ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while parent >= i;
+            let before = prev[parent].*;
+            next[before].* = i;
+            prev[parent].* = i;
+            prev.push(before);
+            next.push(parent);
+        }
+        next
+    }
+
     fn visit(*self, body: *BodyIr, first: Slice<ExprId>) -> !VerifyErr void {
         var work = Worklist.new(self.owner.len());
         var r = 0usize;
@@ -1091,4 +1118,27 @@ test cfg_preserves_nested_calls_in_spec_operands {
     let graph = build_cfg(body.ref).unwrap();
     std.panic.assert(graph.reachable(call));
     std.panic.assert_eq(graph.parent(call), guard);
+}
+
+test nested_closures_precede_their_callers_without_reordering_siblings {
+    var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
+    let ty = TypeRef.pure_core(TermId.ty_unit);
+    let packet = [BodyOperand.word(0u32), .word(0u32)];
+    let first_body = b.push_expr(RawOp.unit, 0u64, ty);
+    let first = b.packet_expr(RawOp.closure, .expr(first_body), packet.as_slice(), ty).unwrap();
+    let nested_body = b.push_expr(RawOp.unit, 0u64, ty);
+    let nested = b.packet_expr(RawOp.closure, .expr(nested_body), packet.as_slice(), ty).unwrap();
+    let outer = b.packet_expr(RawOp.closure, .expr(nested), packet.as_slice(), ty).unwrap();
+    let last_body = b.push_expr(RawOp.unit, 0u64, ty);
+    let last = b.packet_expr(RawOp.closure, .expr(last_body), packet.as_slice(), ty).unwrap();
+    let root = b.block([first, outer].as_slice(), last, ty).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let next = graph.closure_successors().unwrap();
+    var pos = 0usize;
+    for expected in [first, nested, outer, last] {
+        pos = next[pos].*;
+        std.panic.assert(graph.regions[pos].closure.* == expected);
+    }
+    std.panic.assert_eq(next[pos].*, 0usize);
 }
