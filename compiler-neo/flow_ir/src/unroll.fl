@@ -62,6 +62,7 @@ impl UnrollConfig {
 pub struct UnrollReport {
     pub loops_scanned: u32,
     pub loops_unrolled: u32,
+    pub fully_expanded: u32,
     pub skipped_not_counted: u32,
     pub skipped_unsafe_or_nested: u32,
     pub skipped_too_large: u32,
@@ -79,6 +80,7 @@ impl UnrollReport {
     pub const EMPTY: Self = Self {
         loops_scanned: 0u32,
         loops_unrolled: 0u32,
+        fully_expanded: 0u32,
         skipped_not_counted: 0u32,
         skipped_unsafe_or_nested: 0u32,
         skipped_too_large: 0u32,
@@ -105,6 +107,7 @@ pub struct CountedThetaInfo {
     pub cmp_kind: FlowCmpKind,
     pub is_signed: bool,
     pub live_body_nodes: u32,
+    pub has_guards: bool,
 }
 
 derive Clone, Copy, Eq, Debug for CountedThetaInfo;
@@ -283,6 +286,20 @@ where
     quote alloc: lift *A,
     outcomes modify(graph, .heap) and system(),
 {
+    recognize_counted_theta(graph, theta_nid, false)
+}
+
+fn recognize_counted_theta(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    theta_nid: FlowNodeId,
+    exact_candidate: bool,
+) -> ?CountedThetaInfo
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(graph, .heap) and system(),
+{
     let hot = graph.hot_row(theta_nid)?;
     return null while hot.flags.is_dead or not hot.flags.is_packet or hot.flags.is_volatile;
     return null while hot.op.code() != FlowOpKind.theta_loop.code();
@@ -300,12 +317,21 @@ where
 
     -- 1. 校验循环体为平坦安全内层区域并统计存活节点数
     var live_cnt: u32 = 0u32;
+    var has_guards = false;
     for k in 0usize..body_row.nodes.len_usize() {
         let nw = graph.extra_word(body_row.nodes.start_usize() + k)?;
         let nid = FlowNodeId.new(nw)?;
         let nhot = graph.hot_row(nid)?;
         continue while nhot.flags.is_dead;
-        return null while nhot.flags.is_volatile or not op_is_unroll_body_safe(nhot.op);
+        return null while nhot.flags.is_volatile or nhot.flags.has_dialect_ext;
+        if not op_is_unroll_body_safe(nhot.op) {
+            -- Only the exact expansion path can preserve a per-iteration
+            -- conditional trap. Vectorization and strip mining stay flat.
+            return null while not exact_candidate or nhot.op != .gamma_branch
+                or not exact_unroll.is_guard(graph, nid, body_rid);
+            has_guards = true;
+            live_cnt += 1u32;
+        }
         live_cnt += 1u32;
     }
     return null while live_cnt == 0u32;
@@ -414,6 +440,7 @@ where
         cmp_kind: norm_cc,
         is_signed: is_signed,
         live_body_nodes: live_cnt,
+        has_guards: has_guards,
     }
 }
 
@@ -1021,6 +1048,7 @@ fn try_unroll_one_theta_inner(
     factor: u32,
     cfg: UnrollConfig,
     report: *UnrollReport,
+    .exact: bool = false,
 ) -> ![AllocErr, FlowErr] bool
 where
     A: Type,
@@ -1086,6 +1114,15 @@ where
     var out_tys_raw = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_carried)!;
     for i in 0usize..n_carried {
         out_tys_raw.try_push(slot_tys[i].*.term().raw_u32())!;
+    }
+
+    if exact {
+        let before = graph.node_count();
+        exact_unroll.expand(graph, info, factor, st_in.as_slice(), st_out.as_slice())!;
+        report.nodes_cloned.* += (graph.node_count() - before).as(u32);
+        report.fully_expanded.* += 1u32;
+        report.loops_unrolled.* += 1u32;
+        return true;
     }
 
     let body_nodes = try_collect_region_node_ids(graph, info.body_rid)!;
@@ -1661,14 +1698,20 @@ where
     for ci in 0usize..cands.len() {
         let tid = cands[ci].*;
         report.loops_scanned += 1u32;
-        let info? = analyze_counted_theta(graph, tid) else {
+        let candidate? = recognize_counted_theta(graph, tid, true) else {
+            report.skipped_not_counted += 1u32;
+            continue;
+        }
+        let exact = exact_unroll.trip_count(graph, candidate, config.factor);
+        if exact.is_none() and candidate.has_guards {
             report.skipped_not_counted += 1u32;
             continue;
         }
         var cur_cfg = config;
         cur_cfg.budget = rem_budget;
         let tx = graph.begin_tx();
-        let res = try_unroll_one_theta_inner(graph, info, config.factor, cur_cfg, report.ref);
+        let factor = exact.unwrap_or(config.factor);
+        let res = try_unroll_one_theta_inner(graph, candidate, factor, cur_cfg, report.ref, .exact = exact.is_some());
         res match {
             did_unroll! => {
                 if not did_unroll {
@@ -1679,7 +1722,7 @@ where
                 vres match {
                     _! => {
                         tx.commit(graph);
-                        let delta = config.est_bytes_per_unroll.saturating_mul(config.factor - 1u32);
+                        let delta = config.est_bytes_per_unroll.saturating_mul(factor - 1u32);
                         rem_budget.current_est_bytes = rem_budget.current_est_bytes.saturating_add(delta);
                     },
                     error e => {

@@ -2558,6 +2558,14 @@ fn optimize_flow_midend(
                 return error fail_midend(fc, decl, "max-opt unroll", dmsg.as_str());
             },
         }
+        if _unroll.fully_expanded != 0u32 {
+            let _ = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
+                e => return error fail_midend(fc, decl, "max-opt expansion folding", e'tag_name),
+            }
+            let _ = eliminate_local_redundancies(graph)! {
+                e => return error fail_midend(fc, decl, "max-opt expansion cse", e'tag_name),
+            }
+        }
         if graph.region_count() > 1usize {
             counters.reduced = reduce_loop_strides(graph)! {
                 e => return error fail_midend(fc, decl, "max-opt stride", e'tag_name),

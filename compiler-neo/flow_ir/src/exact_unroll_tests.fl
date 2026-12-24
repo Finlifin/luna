@@ -1,0 +1,86 @@
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowRegionId, FlowValId}
+use loop_guard_tests.{action, node, region, set_region, value}
+use luna_base.SymId;
+use luna_pool.{SemanticPool, TermId, TypeId}
+use ops.FlowCmpKind;
+use std.prelude.*;
+
+test exact_unroll_preserves_traps_and_chains_nonunit_steps {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_usize).unwrap();
+    let bit = tests.test_type_bool(pool.ref);
+    let none = Slice<u32>.empty();
+    for mode in 0usize..5usize {
+        var g = FlowGraph.new(tests.test_phys_key(934u32), SymId.empty);
+        let iv = g.alloc_region_arg_val().unwrap();
+        let limit = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [limit.raw_u32()].as_slice());
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, [iv.raw_u32()].as_slice());
+        let pass = region(g.ref, .gamma, body, none);
+        let fail = region(g.ref, .gamma, body, none);
+        var outer = Vec<u32>.new();
+        var inner = Vec<u32>.new();
+        let start = if mode == 3usize { 4294967292u64 } else { 3u64 }
+        let bound = if mode == 3usize { 4294967295u64 } else if mode == 2usize { 13u64 } else { 8u64 }
+        let init = unroll.try_emit_const_int(g.ref, root, word, start, outer.ref)! { _ => std.panic.panic("initial"), }
+        let stop = unroll.try_emit_const_int(g.ref, root, word, bound, outer.ref)! { _ => std.panic.panic("bound"), }
+        let step = unroll.try_emit_const_int(g.ref, root, word, 2u64, outer.ref)! { _ => std.panic.panic("step"), }
+        let check = node(g.ref, body, .scalar_cmp, bit, [iv, limit].as_slice(), [FlowCmpKind.ult.code()].as_slice());
+        inner.push(check.raw_u32());
+        let guard = action(g.ref, body, .gamma_branch, word, [value(check)].as_slice(),
+            [pass.raw_u32(), fail.raw_u32()].as_slice());
+        inner.push(guard.raw_u32());
+        let trap = action(g.ref, fail, .runtime_trap, word, Slice<FlowValId>.empty(), none);
+        set_region(g.ref, pass, guard, none, none);
+        set_region(g.ref, fail, guard, [trap.raw_u32()].as_slice(), none);
+        if mode == 4usize {
+            var flags = g.hot_row(trap).unwrap();
+            flags.flags.is_volatile = true;
+            tests.expect_flow_void(g.try_update_hot_row(trap, flags));
+        }
+        let next = unroll.try_emit_int_binary(g.ref, body, word, .int_add, iv, step, inner.ref)! {
+            _ => std.panic.panic("update"),
+        }
+        let latch = node(g.ref, body, .scalar_cmp, bit, [next, stop].as_slice(), [FlowCmpKind.ult.code()].as_slice());
+        inner.push(latch.raw_u32());
+        let theta = node(g.ref, root, .theta_loop, word, [init].as_slice(), [body.raw_u32(), 1u32].as_slice());
+        outer.push(theta.raw_u32());
+        set_region(g.ref, body, theta, inner.as_slice(), [value(latch).raw_u32(), next.raw_u32()].as_slice());
+        set_region(g.ref, root, null, outer.as_slice(), [value(theta).raw_u32()].as_slice());
+        lower_iir.verify_flow_graph(g.ref).unwrap();
+        std.panic.assert(unroll.analyze_counted_theta(g.ref, theta).is_none());
+        var cfg = unroll.UnrollConfig.DEFAULT;
+        if mode == 1usize { cfg.budget.certified_max_bytes = 64u32; }
+        let report = unroll.unroll_counted_loops(g.ref, .config = cfg).unwrap();
+        lower_iir.verify_flow_graph(g.ref).unwrap();
+        if mode != 0usize {
+            std.panic.assert_eq(report.loops_unrolled, 0u32);
+            std.panic.assert(g.op_of(theta) == .theta_loop);
+            continue;
+        }
+        std.panic.assert_eq(report.loops_unrolled, 1u32);
+        std.panic.assert(g.op_of(theta) == .gamma_branch);
+        let expanded = g.region_row(body).unwrap();
+        var current = init;
+        var checks = 0usize;
+        for j in expanded.nodes.start_usize()..expanded.nodes.end_usize() {
+            let id = FlowNodeId.new(g.extra_word(j).unwrap()).unwrap();
+            let pkt = g.decode_packet(id).unwrap();
+            if g.op_of(id) == .gamma_branch {
+                let rid = FlowRegionId.new(g.packet_aux(pkt, 1usize).unwrap()).unwrap();
+                let row = g.region_row(rid).unwrap();
+                std.panic.assert(row.owner_node == id);
+                let bad = FlowNodeId.new(g.extra_word(row.nodes.start_usize()).unwrap()).unwrap();
+                std.panic.assert(g.op_of(bad) == .runtime_trap and g.hot_row(bad).unwrap().region == rid);
+                checks += 1usize;
+            } else if g.op_of(id) == .int_binary {
+                std.panic.assert(g.packet_val_in(pkt, 0usize) == current);
+                current = value(id);
+            }
+        }
+        std.panic.assert_eq(checks, 3usize);
+        std.panic.assert_eq(g.extra_word(expanded.results.start_usize()).unwrap(), current.raw_u32());
+    }
+}
