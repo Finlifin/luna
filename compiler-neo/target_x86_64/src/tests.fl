@@ -14566,3 +14566,79 @@ test bmi1_and_baseline_bextr_lowering_and_encoding {
     }
     std.panic.assert(tpde_base.code_bytes >= 32usize);
 }
+
+test cold_returns_share_only_completed_abi_moves {
+    for edited in [false, true] {
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let cold_a = f.add_block(.is_cold = true).unwrap();
+        let second = f.add_block().unwrap();
+        let cold_b = f.add_block(.is_cold = true).unwrap();
+        let hot = f.add_block().unwrap();
+        let x = f.new_vreg(.gpr64).unwrap();
+        let rcx = PhysLoc.from_reg(PReg.gp(1u8).unwrap());
+        f.assign_vreg(x, rcx).unwrap();
+        var cmp = MachInstFlags.empty();
+        cmp.defs_flags = true;
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        var cond = term;
+        cond.uses_flags = true;
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        for i in 0usize..2usize {
+            let src = if i == 0usize { entry } else { second }
+            let fail = if i == 0usize { cold_a } else { cold_b }
+            let ok = if i == 0usize { second } else { hot }
+            let check = f.push_inst(X86MachOp.cmp_ri32.code(),
+                [MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(i.as(i32))].as_slice(),
+                .flags = cmp).unwrap();
+            let branch = f.push_inst(X86MachOp.jcc_z.code(),
+                [MachOperand.branch_target(fail)].as_slice(), .flags = cond).unwrap();
+            let jump = f.push_inst(X86MachOp.jmp.code(),
+                [MachOperand.branch_target(ok)].as_slice(), .flags = term).unwrap();
+            let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+            let parent = [entry];
+            f.set_block_contents(src, [check, branch, jump].as_slice(), regs,
+                [fail, ok].as_slice(), if i == 0usize { blocks } else { parent.as_slice() }, regs).unwrap();
+            f.set_block_contents(fail, [ret].as_slice(), regs, blocks, [src].as_slice(), regs).unwrap();
+        }
+        let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        f.set_block_contents(hot, [ret].as_slice(), regs, blocks, [second].as_slice(), regs).unwrap();
+        if edited {
+            f.try_record_edit(EditMove {
+                block: cold_b, pos_in_block: 0u32, before_inst: true, src: rcx,
+                dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()), reg_class: .gpr64,
+            }).unwrap();
+        }
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: RegTargetConfig.x86_64_flurry_fast(),
+            features: IsaFeatureMask.x86_64_v3(),
+        }).unwrap();
+        let first_row = out.product.header.bb_layout.get(entry.index()).unwrap();
+        let second_row = out.product.header.bb_layout.get(second.index()).unwrap();
+        let success = out.product.header.bb_layout.get(hot.index()).unwrap();
+        let a = out.product.header.bb_layout.get(cold_a.index()).unwrap();
+        let b = out.product.header.bb_layout.get(cold_b.index()).unwrap();
+        std.panic.assert_eq(first_row.rel_offset + first_row.byte_len, a.rel_offset);
+        std.panic.assert_eq(a.rel_offset + a.byte_len, second_row.rel_offset);
+        std.panic.assert_eq(second_row.rel_offset + second_row.byte_len + b.byte_len, success.rel_offset);
+        if edited {
+            std.panic.assert_eq(b.rel_offset, second_row.rel_offset + second_row.byte_len);
+            std.panic.assert(b.byte_len > a.byte_len);
+        } else {
+            std.panic.assert_eq(b.rel_offset, a.rel_offset);
+            std.panic.assert_eq(b.byte_len, 0u32);
+        }
+        if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+            let sec = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            let off = b.rel_offset.as(usize);
+            if edited { std.panic.assert_eq(sec[off].*, 0x48u8); }
+            std.panic.assert_eq(sec[(a.rel_offset + a.byte_len - 1u32).as(usize)].*, 0xC3u8);
+        } else {
+            std.panic.panic("expected cold return code");
+        }
+    }
+}
