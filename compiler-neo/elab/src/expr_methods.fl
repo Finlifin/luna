@@ -460,6 +460,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         ids
     }
 
+    -- The interface owns the witness phase. A runtime-phase method may
+    -- itself execute at comptime. Its callable signature checks that
+    -- independent property when the invocation is elaborated.
+    fn method_phase(*self, iface: DeclId, member: DeclId) -> !ElabErr StagePhase {
+        let stage = self.phase();
+        return stage while stage != .comptime_phase or not sigs.is_comptime_decl(fc, member);
+        luna_resolution.signature_phase(fc, iface, member)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+    }
+
     fn trait_layer(
         *self,
         t: TypeRef,
@@ -472,15 +483,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let candidates = self.trait_candidates(name);
         for i in 0usize..candidates.len() {
             let iface = candidates[i].*;
-            continue while self.method_id(iface, name).is_none() or not self.visible_trait(iface);
+            let member? = self.method_id(iface, name) else { continue; }
+            continue while not self.visible_trait(iface);
 
             let comptime_source = sigs.is_comptime_decl(fc, iface);
 
             continue while comptime_source != staged;
+            let phase = self.method_phase(iface, member)!;
             let instances = self.method_instances(iface, t)!;
             for j in 0usize..instances.len() {
                 let args = instances.get_ref(j).unwrap().as_slice();
-                let record? = self.trial_method(t, iface, args, false)! else { continue; }
+                let record? = self.trial_method(t, iface, args, false, .requested = phase)! else { continue; }
 
                 -- Two heads can produce one interface instance. Different
                 -- arguments of the same trait remain distinct sources.
@@ -585,7 +598,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let pending = BodyWitnessRecord {
             kind: .dependent_member(member),
             trait_decl: iface,
-            phase: self.phase(),
+            phase: self.method_phase(iface, member)!,
             subject: t,
             impl_subst: luna_base.ExtraSlice.EMPTY,
             env_deliveries: luna_base.ExtraSlice.EMPTY,
@@ -644,7 +657,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     ) -> !ElabErr Invocation {
         let index = self.unit.*.body.body.witnesses_slice().len().as(u32);
         let slot = WitnessIdx.new(index).unwrap();
-        let record? = self.trial_method(t, iface, arguments, true)! else {
+        let member = self.method_id(iface, name).ok_or(ElabErr.UnknownName)!;
+        let phase = self.method_phase(iface, member)!;
+        let record? = self.trial_method(t, iface, arguments, true, .requested = phase)! else {
             return error ElabErr.InvalidCall;
         }
 
@@ -719,7 +734,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             witness: slot,
             contract: contract,
             subject: t,
-            by_ref: record.phase == .comptime_phase and receiver.is_some(),
+            by_ref: self.phase() == .comptime_phase and receiver.is_some(),
         }
     }
 
@@ -1291,11 +1306,12 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     "method",
                     .iface = iface,
                 ) while self.method_id(iface, name).is_none();
-            if self.trial_method(t, iface, arguments, false)!.is_some() {
+            let phase = self.method_phase(iface, self.method_id(iface, name).unwrap())!;
+            if self.trial_method(t, iface, arguments, false, .requested = phase)!.is_some() {
                 return self.commit_method(n, t, name, receiver, iface, arguments)!;
             }
             if self.proven_concrete_type(t) is concrete? do {
-                if self.trial_method(concrete, iface, arguments, false)!.is_some() {
+                if self.trial_method(concrete, iface, arguments, false, .requested = phase)!.is_some() {
                     var inv = self.commit_method(n, concrete, name, receiver, iface, arguments)!;
                     inv.narrowed_receiver = concrete;
                     return inv;
@@ -1563,6 +1579,24 @@ test positional_method_formals_do_not_alias_the_impl_frame {
         "impl Bag<T> where T { fn empty(*self, comptime U:Type) -> ?Pair<T,U> { null } } "
         "fn run(b:*Bag<X>) -> ?Pair<X,Y> where X,Y { b.empty(Y) }";
     let _ = expr_tests.program(both, code.ref).unwrap();
+}
+
+test ordinary_trait_exposes_its_comptime_function_without_a_second_impl {
+    let defs =
+        "trait Describe { pure comptime fn code() -> u8; } struct Val {} "
+        "impl Describe for Val { pure comptime fn code() -> u8 { 42u8 } } ";
+    var code = 0u16;
+    let source =
+        std.fmt.format(
+            "{}fn run() -> u8 {{ const answer = comptime {{ Val.as(Describe).code() }} answer }}",
+            defs,
+        );
+    let _ = expr_tests.program(source.as_str(), code.ref).unwrap();
+    let invalid =
+        "trait Describe { fn code() -> u8; } struct Val {} "
+        "impl Describe for Val { fn code() -> u8 { 42u8 } } "
+        "fn run() -> u8 { const answer = comptime { Val.as(Describe).code() } answer }";
+    std.panic.assert(expr_tests.program(invalid, code.ref).is_err());
 }
 
 test inherent_constraints_normalize_nested_closed_arguments {
