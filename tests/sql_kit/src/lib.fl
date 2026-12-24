@@ -49,3 +49,33 @@ test {
     let second = slice.get_ptr(1usize).unwrap();
     assert(second.bio matches _?);
 }
+
+const authors = sql.table {
+    "writers",
+    id: sql.primary_key(i64),
+    name: sql.unique(str),
+    email: ?str,
+    active: sql.default_value(true),
+    sql.index { .active, .name },
+}
+const books = sql.table { "books", id: sql.primary_key(i64), author: sql.references(authors, .id), title: str }
+const Library = sql.Schema { authors: authors, books: books }
+const writers = authors.source();
+const WriterNames = sql.Select { sql.from(writers), sql.select { author: writers.col(.name) } }
+
+test {
+    var conn = sql.open(":memory:").unwrap();
+    conn.create(authors).unwrap();
+    conn.create(books).unwrap();
+    let db = conn.tables(Library);
+    assert(conn.create(authors) matches error sql.SqlErr.SyntaxError);
+    assert(db.authors.insert { name: "Ada" } matches _!);
+    assert(WriterNames.all { conn.ref }.unwrap().len() == 1usize);
+    assert(db.books.insert { author: 99, title: "missing" } matches error sql.SqlErr.ConstraintViolation);
+    assert(db.books.insert { author: 1, title: "Notes" } matches _!);
+    let rows = db.authors.all { active: true }.unwrap();
+    let view = rows.as_slice();
+    let author = view.get_ptr(0usize).unwrap();
+    assert(author.name.as_str() == "Ada" and author.email matches null);
+    assert(conn.scalar { i64, "SELECT count(*) FROM sqlite_master WHERE name = 'idx_writers_0'" } matches 1i64!);
+}

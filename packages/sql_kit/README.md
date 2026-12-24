@@ -124,3 +124,38 @@ Combine conditions with `any_of`, `all_of` and `negate`. Column comparisons use
 The builder checks visible aliases and grouping keys. The row definitions
 are supplied by the application. Database schema drift, SQL functions outside
 this expression set and the actual stored value types remain driver concerns.
+
+## Defining tables
+
+```flurry
+const authors = sql.table {
+    "writers",
+    id: sql.primary_key(i64),
+    name: sql.unique(str),
+    email: ?str,
+    active: sql.default_value(true),
+    sql.index { .active, .name },
+}
+const books = sql.table {
+    "books",
+    id: sql.primary_key(i64),
+    author: sql.references(authors, .id),
+    title: str,
+}
+const Library = sql.Schema { authors: authors, books: books }
+
+var conn = sql.open(":memory:")!;
+conn.create(authors)!;
+conn.create(books)!;
+let db = conn.tables(Library);
+let author = db.authors.insert { name: "Ada" }!;
+let book = db.books.insert { author: author.id, title: "Notes" }!;
+```
+
+The definition generates SQLite DDL and a row type with public fields.
+`str` becomes an owned String on read. The current storage mappings cover
+i32, i64, bool, f64, String, Vec<u8> and nullable forms. Boolean defaults,
+single-column primary and unique keys, foreign keys and multi-column
+indexes are supported. `create` runs the table statement then its indexes.
+Use a transaction for atomic creation. The driver enables foreign keys on
+open. Use `authors.source()` to reference a definition in a projection.

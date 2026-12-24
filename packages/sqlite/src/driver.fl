@@ -46,6 +46,7 @@ pub fn open(path: str) -> !SqlErr Db {
     let (rc, handle) = open_handle(api.ref, path)!;
     let db = Db { api: api, handle: handle }
     return error SqlErr.ConnectionFailed while rc != 0i32 or handle == 0usize;
+    control(db.api.ref, handle, "PRAGMA foreign_keys = ON")!;
     db
 }
 

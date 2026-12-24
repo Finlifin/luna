@@ -19,6 +19,8 @@ at zero. Text and blobs are copied at bind time. Read views before advancing
 or closing. Column names must be unambiguous. SQLite integers include booleans.
 Affected counts are for completed writes on an otherwise idle connection.
 
+Foreign key enforcement is enabled when the connection opens.
+
 Use `begin_tx(.serializable)` with no outstanding statements. Finish all
 transaction cursors before consuming the transaction. Drop attempts rollback.
 A connection still in a transaction refuses new ordinary statements. Do not

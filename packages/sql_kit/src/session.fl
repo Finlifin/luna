@@ -1,3 +1,4 @@
+use crud.Table;
 use database;
 use database.{Connection, RowAccessor, Transaction}
 use database.{Executor, RowCursor, SqlErr, SqlParamSink, ToSql}
@@ -5,7 +6,6 @@ use decoding.CardinalityErr;
 use sqlite;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use table.Table;
 
 pub struct Session where E {
     executor: E,
@@ -232,6 +232,19 @@ where
 
 impl Query<T, text> where T, text: str {
     pub comptime fn subquery(alias: str) -> projection.Relation {
-        projection.Relation { row: T, name: alias, source: projection.concat("(", text, ") AS ", table.quoted(alias)) }
+        projection.describe(T, alias, projection.concat("(", text, ") AS ", crud.quoted(alias)))
+    }
+}
+
+use definition.Definition;
+
+impl Session<E> where E :- Prepare {
+    pub fn create(*self, comptime definition: Definition) -> !SqlErr void {
+        const ddl: str = definition.ddl;
+        let created = self.execute(ddl)!;
+        inline for i in 0..definition.indexes.len() {
+            const create_index: str = definition.indexes[i];
+            let indexed = self.execute(create_index)!;
+        }
     }
 }

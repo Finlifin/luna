@@ -128,7 +128,7 @@ test {
 }
 
 use clauses.{asc, desc, limit, offset, order_by}
-use table.{between, ge, is_null, like}
+use crud.{between, ge, is_null, like}
 
 test {
     var db = session.open(":memory:").unwrap();
@@ -140,8 +140,8 @@ test {
     assert(found.as_slice().get_ptr(0usize).unwrap().id.* == 2i64);
     let two = people.all { id: between(1, 2) }.unwrap();
     assert(two.len() == 2usize);
-    assert(people.all { id: table.one_of(1, 3, 90) }.unwrap().len() == 2usize);
-    assert(people.all { name: table.one_of("Ada", "Bob") }.unwrap().len() == 2usize);
+    assert(people.all { id: crud.one_of(1, 3, 90) }.unwrap().len() == 2usize);
+    assert(people.all { name: crud.one_of("Ada", "Bob") }.unwrap().len() == 2usize);
     assert(people.one { id: 1 } matches _!);
     assert(people.optional { name: "Ada" } matches error CardinalityErr.TooManyRows);
     assert(people.all { limit(1), limit(2) } matches error SqlErr.InvalidParameter);
@@ -166,7 +166,7 @@ fn run_writes() -> ![SqlErr, CardinalityErr] void {
     assert(n == 1u64);
     let row = people.one { name: "陈" }!;
     assert(row.email.unwrap().as_str() == "a@b");
-    let changed = people.filter { name: like("陈%") }.update { id: table.increment(2) }!;
+    let changed = people.filter { name: like("陈%") }.update { id: crud.increment(2) }!;
     assert(changed == 1u64);
     assert(people.filter {}.delete() matches error SqlErr.InvalidParameter);
     assert(people.by_id(3).delete()! == 1u64);
@@ -193,7 +193,7 @@ test {
     assert(db.people.one {} matches error CardinalityErr.NoRows);
     assert(db.people.optional {} matches null!);
     let missing: ?i64 = null;
-    assert(db.people.filter { id: table.if_present(missing) }.delete() matches error SqlErr.InvalidParameter);
+    assert(db.people.filter { id: crud.if_present(missing) }.delete() matches error SqlErr.InvalidParameter);
 }
 
 const TxApp = schema.Schema<.E = sqlite.Tx> { people: Person }

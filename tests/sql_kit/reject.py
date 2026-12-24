@@ -9,6 +9,8 @@ package = root / "tests/sql_kit"
 src = package / "src/lib.fl"
 luna = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / "target/release/luna"
 cases = [
+    ('sql.table { "items", id: sql.primary_key(?i64) }', "primary key cannot be nullable"),
+    ('sql.table { "items", id: i64, sql.index { .missing } }', "unknown index column"),
     ('sql.Select { sql.from(users), sql.select { bio: profiles.col(.bio) } }', 'unknown projection source'),
     ('sql.Select { sql.from(users), sql.select { n: sql.count(), id: users.col(.id) } }', 'projection requires a grouping key'),
     ('sql.Select { sql.from(users), sql.select { n: sql.sum(users.col(.name)) } }', 'numeric column required'),
@@ -21,7 +23,7 @@ cases = [
 with tempfile.TemporaryDirectory(dir=root / "target") as folder:
     overlay = Path(folder) / 'consumer.fl'
     for expr, message in cases:
-        if expr.startswith("sql.Select"):
+        if expr.startswith(("sql.Select", "sql.table")):
             addition = f"\nconst Rejected = {expr}\n"
         else:
             addition = f'''

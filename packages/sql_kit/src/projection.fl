@@ -1,32 +1,37 @@
+use crud.{column, quoted}
 use session.Query;
 use std.prelude.*;
-use table.{column, quoted}
 
 -- Relations, expressions and clauses live only at comptime.
 pub struct Relation {
-    row: Type,
+    columns: meta.Object,
     name: str,
     source: str,
 }
 
 pub comptime fn relation(row: Type, name: str, .alias: str = name) -> Relation {
     let source = if name == alias { quoted(name) } else { concat(quoted(name), " AS ", quoted(alias)) }
-    Relation { row: row, name: alias, source: source }
+    describe(row, alias, source)
+}
+
+comptime fn describe(row: Type, alias: str, source: str) -> Relation {
+    let names = meta.reflection.struct_field_names(row);
+    let types = meta.reflection.struct_field_types(row);
+    var columns: meta.Object = {}
+    var i: Integer = 0;
+    while i < names.len() {
+        let key = names[i];
+        let sql = concat(quoted(alias), ".", column(row, key));
+        columns = columns.append(Expr { sql: sql, source: alias, ty: types[i], aggregate: false }, .key = key);
+        i = i + 1;
+    }
+    Relation { columns: columns, name: alias, source: source }
 }
 
 impl Relation {
     pub comptime fn col(self, key: Symbol) -> Expr {
-        let label = column(self.row, key);
-        let names = meta.reflection.struct_field_names(self.row);
-        let types = meta.reflection.struct_field_types(self.row);
-        var i: Integer = 0;
-        while i < names.len() {
-            if names[i] == key {
-                return Expr { sql: concat(quoted(self.name), ".", label), source: self.name, ty: types[i], aggregate: false }
-            }
-            i = i + 1;
-        }
-        meta.compilation.err("unknown column")
+        let expr? = self.columns.get(key, Expr) else { meta.compilation.err("unknown column") }
+        expr
     }
 }
 
