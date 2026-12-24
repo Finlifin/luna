@@ -2075,3 +2075,75 @@ test typed_float_allocator_failure {
     let parsed = from_json_str(Vec<f32, .A = FixedBufferAllocator, .allocator = fixed.ref>, "[0.5,1.5,2.5]");
     std.panic.assert(parsed matches error .AllocFailed);
 }
+
+struct Channels {
+    ^serialization.attrs.rename("r")
+    red: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+derive Deserialize<.json>.use(from_json) for Channels;
+
+test reordered_uniform_fields_preserve_slots_and_cursor {
+    let input = "[{\"r\":1,\"g\":2,\"b\":3,\"a\":4},{\"r\":5,\"a\":8,\"g\":6,\"b\":7},{\"b\":11,\"g\":10,\"a\":12,\"r\":9}]";
+    let rows = from_json_str(Vec<Channels>, input).unwrap();
+    std.panic.assert(rows.len() == 3usize);
+    for i in 0usize..3usize {
+        let row = rows.get_ref(i).unwrap();
+        let base = (i * 4usize).as(f32);
+        std.panic.assert(row.red.* == base + 1.0f32 and row.g.* == base + 2.0f32);
+        std.panic.assert(row.b.* == base + 3.0f32 and row.a.* == base + 4.0f32);
+    }
+    let mixed = "{\"a\":-0,\"Q\":[1,2],\"g\" : 2,\"\\u0072\":1,\"b\":3}";
+    let result = from_json_str(Channels, mixed).unwrap();
+    std.panic.assert(result.red == 1.0f32 and result.g == 2.0f32);
+    std.panic.assert(result.b == 3.0f32 and result.a.to_bits() == 0x80000000u32);
+
+    let duplicate = "{\"r\":1,\"a\":4,\"g\":2,\"\\u0072\":5,\"b\":3}";
+    std.panic.assert(from_json_str(Channels, duplicate) matches error .DuplicateField);
+    std.panic.assert(from_json_str(Channels, "{\"a\":4,\"g\":2,\"r\":1}") matches error .MissingField);
+    std.panic.assert(from_json_str(Channels, "{\"b\" 3,\"a\":4,\"g\":2,\"r\":1}") matches error .SyntaxError);
+    var issue: ?JsonDiagnostic = null;
+    let invalid = "{\"a\":4,\"g\":false,\"r\":1,\"b\":3}";
+    std.panic.assert(from_json_str(Channels, invalid, .diagnostic = issue.ref) matches error .TypeMismatch);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == 11u64);
+}
+
+struct Labels {
+    first: String,
+    other: String,
+    third: String,
+}
+
+derive Deserialize<.json>.use(from_json) for Labels;
+
+test reordered_owned_fields_check_full_width_and_cleanup {
+    let wire = "{\"third\":\"cc\",\"first\":\"aa\",\"other\":\"bb\"}";
+    let labels = from_json_str(Labels, wire).unwrap();
+    std.panic.assert(labels.first.as_str() == "aa" and labels.other.as_str() == "bb");
+    std.panic.assert(labels.third.as_str() == "cc");
+    let dup = "{\"third\":\"cc\",\"first\":\"aa\",\"third\":\"duplicate\",\"other\":\"bb\"}";
+    std.panic.assert(from_json_str(Labels, dup) matches error .DuplicateField);
+}
+
+struct Octet {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+    g: u32,
+    h: u32,
+}
+
+derive Deserialize<.json>.use(from_json) for Octet;
+
+test unordered_fields_use_every_lane {
+    let wire = "{\"h\":8,\"e\":5,\"c\":3,\"d\":4,\"g\":7,\"f\":6,\"a\":1,\"b\":2}";
+    let v = from_json_str(Octet, wire).unwrap();
+    std.panic.assert(v.a == 1u32 and v.b == 2u32 and v.c == 3u32 and v.d == 4u32);
+    std.panic.assert(v.e == 5u32 and v.f == 6u32 and v.g == 7u32 and v.h == 8u32);
+}
