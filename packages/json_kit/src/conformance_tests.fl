@@ -2762,3 +2762,26 @@ test aborted_records_drop_only_initialized_values_once {
     );
     std.panic.assert(first == 1usize and last == 1usize);
 }
+
+test clean_block_between_escapes_preserves_cursor_and_tail {
+    -- Offsets in the unescaper start at the first backslash. Leave
+    -- the middle block clean and split a pair at the next boundary.
+    let middle = build_ascii_str(189usize);
+    var wire = String.new();
+    wire.push_str("\"\\n");
+    wire.push_str(middle.as_str());
+    wire.push_str("\\");
+    std.panic.assert(from_json_str(String, wire.as_str()) matches error .UnexpectedEof);
+    std.panic.assert(from_json_str(JsonString, wire.as_str()) matches error .UnexpectedEof);
+    wire.push_str("uD83D\\uDE80\\t\\\"\"");
+    var expected = String.new();
+    expected.push_str("\n");
+    expected.push_str(middle.as_str());
+    expected.push_str("🚀\t\"");
+    let text = from_json_str(String, wire.as_str()).unwrap();
+    let cow = from_json_str(JsonStr, wire.as_str()).unwrap();
+    let compact = from_json_str(JsonString, wire.as_str()).unwrap();
+    std.panic.assert(text.equals_str(expected.as_str()));
+    std.panic.assert(cow.is_owned() and cow.equals_str(expected.as_str()));
+    std.panic.assert(compact.as_str() == expected.as_str());
+}

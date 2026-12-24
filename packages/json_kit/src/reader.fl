@@ -416,6 +416,7 @@ where
         span! => span,
         error err => return error detach_deserialize_err(err),
     }
+    let unesc_lut = UNESC_CHAR_LUT.as_ptr().cast_ptr(u8);
     var p = start;
     var stop = hit;
     var len = 0usize;
@@ -434,7 +435,13 @@ where
         return error DeserializeErr.SyntaxError while stop.* != 92u8;
         let esc = stop.padding_add(1usize);
         return error DeserializeErr.UnexpectedEof while esc == end;
-        if esc.* == 117u8 {
+        let code = esc.*;
+        let mapped = unesc_lut.padding_add(code.as(usize)).*;
+        if mapped != 0u8 {
+            if len < capacity { dst.padding_add(len).* = mapped; }
+            len += 1usize;
+            p = esc.padding_add(1usize);
+        } else if code == 117u8 {
             var bytes = Array<u8, 4>.from_repeat(0u8);
             var written = 0usize;
             p = decode_unicode_escape_at(esc, end, bytes.as_mut_ptr(), written.ref) match {
@@ -446,12 +453,7 @@ where
             }
             len += written;
         } else {
-            return error DeserializeErr.SyntaxError while esc.* >= 128u8;
-            let mapped = UNESC_CHAR_LUT.as_ptr().cast_ptr(u8).padding_add(esc.*.as(usize)).*;
-            return error DeserializeErr.SyntaxError while mapped == 0u8;
-            if len < capacity { dst.padding_add(len).* = mapped; }
-            len += 1usize;
-            p = esc.padding_add(1usize);
+            return error DeserializeErr.SyntaxError;
         }
 
         -- Reuse the remaining special-byte positions in this block.
@@ -618,27 +620,15 @@ where
             and connect(p, done_pos_ref)
             and system(),
 {
-    var out_len = out_len_ref.*;
-    var m64 = simd_json.find_json_escape_mask_64(p.addr());
-    if m64 == 0 {
-        simd.bytes.copy_bytes_short_64(base.padding_add(out_len).addr(), p.addr(), 64);
-        out_len_ref.* = out_len.wrapping_add(64);
-        return p.padding_add(64);
-    }
-    var cur_off: usize = 0;
-    while m64 != 0 {
-        let pos = cttz_usize(m64);
-        let span = pos.wrapping_sub(cur_off);
-        if span > 0 {
-            let src_s = p.padding_add(cur_off);
-            let dst_p = base.padding_add(out_len);
-            if span <= 8 and cur_off <= 56 {
-                dst_p.write_padding(0, src_s.read_padding(0, u64, .aligned = false), .aligned = false);
-            } else {
-                simd.bytes.copy_bytes_short_64(dst_p.addr(), src_s.addr(), span);
-            }
-            out_len = out_len.wrapping_add(span);
-        }
+    -- The caller reserves 80 output bytes for at least 64 input bytes.
+    -- Only the clean prefix survives each speculative store. A zero
+    -- residual mask has 64 trailing zeroes and consumes the block.
+    let m64 = simd_json.find_json_escape_mask_64(p.addr());
+    simd.bytes.copy_bytes_short_64(base.padding_add(out_len_ref.*).addr(), p.addr(), 64usize);
+    var cur_off = cttz_usize(m64);
+    var out_len = out_len_ref.*.wrapping_add(cur_off);
+    while cur_off < 64usize {
+        let pos = cur_off;
         let abs_p = p.padding_add(pos);
         let b = abs_p.*;
         if b != 92 {
@@ -676,14 +666,19 @@ where
             out_len_ref.* = out_len;
             return error DeserializeErr.SyntaxError;
         }
-        break while cur_off >= 64;
-        m64 = (m64'bitvec and 0xFFFFFFFFFFFFFFFFu64.wrapping_shl(cur_off'bitvec[0..32].as(u32))'bitvec).as(u64);
-    }
-    if cur_off < 64 {
-        let tail_len = 64usize.wrapping_sub(cur_off);
-        simd.bytes.copy_bytes_short_64(base.padding_add(out_len).addr(), p.padding_add(cur_off).addr(), tail_len);
-        out_len_ref.* = out_len.wrapping_add(tail_len);
-        return p.padding_add(64);
+        break while cur_off >= 64usize;
+        let suffix = u64.MAX.wrapping_shl(cur_off.as(u32));
+        let next = cttz_usize(builtin.math.bit_and(m64, suffix));
+        let span = next.wrapping_sub(cur_off);
+        let src = p.padding_add(cur_off);
+        let dst = base.padding_add(out_len);
+        if span <= 16usize and e.byte_diff(src) >= 16usize {
+            std.simd.u8x16.load_unaligned_addr(src.addr()).store_unaligned_addr(dst.addr());
+        } else {
+            simd.bytes.copy_bytes_short_64(dst.addr(), src.addr(), span);
+        }
+        out_len = out_len.wrapping_add(span);
+        cur_off = next;
     }
     out_len_ref.* = out_len;
     p.padding_add(cur_off)
