@@ -99,9 +99,10 @@ where
     pub patch_point_count: usize,
 }
 
--- Keep complete failure paths (including calls, argument setup and edits)
--- off the hot trace. Require explicit entry and a cold, non-returning end.
-fn detached_trap(func: *MachFunc<.A = FA, .allocator = fa>, bi: usize) -> bool
+-- Keep terminal paths intact, including calls, return setup and edits.
+-- A return inside a loop can execute at most once per invocation. Let
+-- the continuing path fall through when the exit has explicit entry.
+fn detached_exit(func: *MachFunc<.A = FA, .allocator = fa>, bi: usize) -> bool
 where
     FA: Type,
     requires FA :- Allocator,
@@ -113,10 +114,16 @@ where
     return false while insts.is_empty();
     let last = insts.len() - 1usize;
     let row? = func.inst_row(insts[last].*) else { return false; }
-    return false while row.opcode != X86MachOp.ud2.code() or not row.flags.is_terminator
-        or not row.flags.is_cold or not func.block_succ_slice(id).is_empty();
+    return false while not row.flags.is_terminator or not func.block_succ_slice(id).is_empty();
     let meta? = func.blocks.get(bi) else { return false; }
     return false while meta.align_bytes > 1u8 or meta.is_loop_header;
+    if row.opcode == X86MachOp.ret.code() {
+        return false while meta.loop_depth == 0u16;
+        let next? = func.blocks.get(bi + 1usize) else { return false; }
+        return false while next.loop_depth < meta.loop_depth or next.is_cold;
+    } else {
+        return false while row.opcode != X86MachOp.ud2.code() or not row.flags.is_cold;
+    }
     let prev? = MachBlockId.from_index(bi - 1usize) else { return false; }
     let before = func.block_inst_slice(prev);
     return false while before.is_empty();
@@ -134,7 +141,7 @@ where
 struct BlockPlacement {
     destination: usize,
     following: usize,
-    trap: bool,
+    detached: bool,
 }
 
 derive Copy, Clone for BlockPlacement;
@@ -1252,7 +1259,7 @@ where
     }
     var placement = Vec<BlockPlacement, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     for i in 0usize..n_blocks {
-        placement.try_push(BlockPlacement { destination: i, following: n_blocks, trap: false })!;
+        placement.try_push(BlockPlacement { destination: i, following: n_blocks, detached: false })!;
     }
     var shared_return: ?usize = null;
     -- Each unprocessed block is still a root, even if earlier jumps
@@ -1271,8 +1278,8 @@ where
                     }
                 },
             }
-        } else if detached_trap(func, bi) {
-            entry.trap = true;
+        } else if detached_exit(func, bi) {
+            entry.detached = true;
         }
         placement.set(bi, entry);
     }
@@ -1285,7 +1292,7 @@ where
         if entry.destination != rev {
             entry.destination = label_root(placement.ref, entry.destination);
             bb_labels.set(rev, bb_labels.get(entry.destination).unwrap());
-        } else if not entry.trap {
+        } else if not entry.detached {
             following = rev;
         }
         placement.set(rev, entry);
@@ -1294,7 +1301,7 @@ where
     var bb_layout = Vec<BbLayoutEntry, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     var bb_edges = Vec<BbEdgeSummary, .A = A, .allocator = alloc>.new();
     var pending_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();
-    var traps = Vec<usize, .A = A, .allocator = alloc>.new();
+    var exits = Vec<usize, .A = A, .allocator = alloc>.new();
     var edits = Vec<LayoutEdit, .A = A, .allocator = alloc>.new();
     var sec_align_log2: u8 = 4u8;
     var sec_align_bytes: u32 = 16u32;
@@ -1323,18 +1330,18 @@ where
             byte_len: 0u32,
             exec_weight: b_meta.exec_weight,
         })!;
-        if placement.get(bi).unwrap().trap {
-            traps.try_push(bi)!;
+        if placement.get(bi).unwrap().detached {
+            exits.try_push(bi)!;
         }
     }
 
     -- Layout rows remain keyed by block ID. The late blocks run through
     -- the same encoder as hot blocks so calls and fixups keep their offsets.
-    for ordinal in 0usize..(n_blocks + traps.len()) {
+    for ordinal in 0usize..(n_blocks + exits.len()) {
         let late = ordinal >= n_blocks;
-        let bi = if late { traps.get(ordinal - n_blocks).unwrap() } else { ordinal }
+        let bi = if late { exits.get(ordinal - n_blocks).unwrap() } else { ordinal }
         let entry = placement.get(bi).unwrap();
-        continue while entry.destination != bi or entry.trap != late;
+        continue while entry.destination != bi or entry.detached != late;
         let b_id = MachBlockId.from_index(bi).unwrap();
         let b_meta = func.blocks.get(bi).unwrap();
         let req_align = when {

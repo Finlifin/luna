@@ -7515,11 +7515,17 @@ test branch_flag_reuse_requires_matching_conditions_and_machine_width {
     }
 }
 
-test cold_trap_preserves_call_relocation_after_hot_return {
+test detached_exits_preserve_call_relocation_after_hot_return {
+    check_detached_exit(false);
+    check_detached_exit(true);
+}
+
+fn check_detached_exit(loop_exit: bool) {
+    let depth = if loop_exit { 1u16 } else { 0u16 }
     var f = MachFunc.new(SymId.empty);
-    let entry = f.add_block().unwrap();
-    let fail = f.add_block().unwrap();
-    let ok = f.add_block().unwrap();
+    let entry = f.add_block(.loop_depth = depth).unwrap();
+    let fail = f.add_block(.loop_depth = depth).unwrap();
+    let ok = f.add_block(.loop_depth = depth).unwrap();
     let x = f.new_vreg(.gpr64).unwrap();
     let result = f.new_vreg(.gpr64).unwrap();
     let rax = PReg.gp(0u8).unwrap();
@@ -7547,13 +7553,15 @@ test cold_trap_preserves_call_relocation_after_hot_return {
     ].as_slice(), .flags = call_flags).unwrap();
     var cold = term;
     cold.is_cold = true;
-    let trap = f.push_inst(X86MachOp.ud2.code(), Slice<MachOperand>.empty(), .flags = cold).unwrap();
+    let end = if loop_exit { X86MachOp.ret } else { X86MachOp.ud2 }
+    let exit_inst = f.push_inst(end.code(), Slice<MachOperand>.empty(),
+        .flags = if loop_exit { term } else { cold }).unwrap();
     let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
     let regs = Slice<VReg>.empty();
     let blocks = Slice<MachBlockId>.empty();
     f.set_block_contents(entry, [check, branch, jump].as_slice(), regs,
         [ok, fail].as_slice(), blocks, regs).unwrap();
-    f.set_block_contents(fail, [call, trap].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(fail, [call, exit_inst].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
     f.set_block_contents(ok, [ret].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
     let out = emit_mach_func_x86(f.ref, EmitMachConfig {
         key: make_test_cgu_key(),
@@ -7573,8 +7581,12 @@ test cold_trap_preserves_call_relocation_after_hot_return {
         std.panic.assert_eq(relocs.get(0usize).unwrap().offset, tail.rel_offset + 1u32);
         std.panic.assert_eq(sec[pos - 1usize].*, 0xC3u8);
         std.panic.assert_eq(sec[pos].*, 0xE8u8);
-        std.panic.assert_eq(sec[pos + 5usize].*, 0x0Fu8);
-        std.panic.assert_eq(sec[pos + 6usize].*, 0x0Bu8);
+        if loop_exit {
+            std.panic.assert_eq(sec[pos + tail.byte_len.as(usize) - 1usize].*, 0xC3u8);
+        } else {
+            std.panic.assert_eq(sec[pos + 5usize].*, 0x0Fu8);
+            std.panic.assert_eq(sec[pos + 6usize].*, 0x0Bu8);
+        }
     } else {
         std.panic.panic("expected native_sections");
     }
