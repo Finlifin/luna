@@ -567,6 +567,7 @@ fn compile_x86_synth_unit(
         su.import_syms.as_slice(),
         feat_superset,
         extern_c,
+        .compact_imports = true,
     )!;
     (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.layout.total_frame_bytes })
 }
@@ -627,6 +628,7 @@ where
             item.import_syms.as_slice(),
             feat_superset,
             extern_c.ref,
+            .compact_imports = backend != .tpde,
         )!;
         user_metas.push(build_compiled_user_meta(
             item, u.key.decl.*, raw.frame_bytes, raw.code_bytes, prod.header.wire.cgu_digest,

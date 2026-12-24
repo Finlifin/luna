@@ -87,6 +87,7 @@ use luna_pipeline.{
     compute_all_closure_stack_bounds,
     verify_product_contracts,
 }
+use luna_target_x86_64.compute_canonical_section_digest;
 use native_lower.LoweredCallFacts;
 use requests.DriverErr;
 use std.prelude.*;
@@ -180,6 +181,65 @@ fn resolve_extern_c_imports(fc: *Fcu, names: *SymSet) -> SymSet {
     found
 }
 
+-- Inlining and dead-branch removal can leave gaps in the original
+-- import table. Index only emitted references, in original symbol order.
+-- Validate every old index before changing any relocation.
+fn remap_native_relocations(relocs: *Vec<CompactReloc>, count: usize) -> ?Vec<u32> {
+    var slots = Vec<u32>.with_capacity(count);
+    for _ in 0usize..count { slots.push(u32.MAX); }
+    for i in 0usize..relocs.len() {
+        let target = relocs[i].target.*;
+        if target is .imported { index } do {
+            let old = index.as(usize);
+            return null while old >= count;
+            slots.set(old, 0u32);
+        }
+    }
+    var next = 0u32;
+    for i in 0usize..count {
+        continue while slots.get(i).unwrap() == u32.MAX;
+        slots.set(i, next);
+        next += 1u32;
+    }
+    if next.as(usize) < count {
+        for i in 0usize..relocs.len() {
+            let target = relocs[i].target.*;
+            if target is .imported { index } do {
+                relocs[i].target.* = DiskHandle.imported_at(slots.get(index.as(usize)).unwrap()).unwrap();
+            }
+        }
+    }
+    slots
+}
+
+test compact_native_imports_preserve_repeated_and_local_relocations {
+    var relocs = Vec<CompactReloc>.new();
+    let targets = [
+        DiskHandle.imported_at(4u32).unwrap(), DiskHandle.local_at(1u32).unwrap(),
+        DiskHandle.imported_at(2u32).unwrap(), DiskHandle.imported_at(4u32).unwrap(),
+    ];
+    for i in 0usize..targets.len() {
+        relocs.push(CompactReloc {
+            section_idx: 0u16, kind: R_X86_64_PLT32, _pad0: 0u8, offset: (i * 4usize).as(u32),
+            target: targets[i].*, addend: -4i32,
+        });
+    }
+    std.panic.assert(remap_native_relocations(relocs.ref, 4usize).is_none());
+    let slots = remap_native_relocations(relocs.ref, 6usize).unwrap();
+    let expected = [u32.MAX, u32.MAX, 0u32, u32.MAX, 1u32, u32.MAX];
+    for i in 0usize..expected.len() { std.panic.assert_eq(slots.get(i).unwrap(), expected[i].*); }
+    for i in 0usize..targets.len() {
+        let mapped = relocs[i].target.*;
+        let want = when {
+            i == 1usize => targets[i].*,
+            i == 2usize => DiskHandle.imported_at(0u32).unwrap(),
+            else => DiskHandle.imported_at(1u32).unwrap(),
+        }
+        std.panic.assert_eq(mapped.to_u32(), want.to_u32());
+        std.panic.assert_eq(relocs[i].addend.*, -4i32);
+    }
+}
+
 fn finalize_user_product_pre_seal(
     fc: *Fcu,
     product: *CguProduct,
@@ -189,6 +249,7 @@ fn finalize_user_product_pre_seal(
     import_syms: Slice<SymId>,
     target_feature_superset: u64,
     extern_c: *SymSet,
+    .compact_imports: bool = false,
 ) -> !DriverErr void
 where
     requires separated(fc, product),
@@ -204,6 +265,33 @@ where
         let decl = product.header.key.*.physical.decl;
         return error codegen
             .failure(fc, decl, "naked function", "local spill frame exceeded 16-byte naked limit");
+    }
+
+    var slots = Vec<u32>.new();
+    if compact_imports and not import_syms.is_empty() {
+        product.payload match {
+            .native_sections { sections, relocs, debug_bytes: _ } => {
+                if sections.len() == 1usize and product.header.imports.is_empty() {
+                    let remap? = remap_native_relocations(relocs, import_syms.len()) else {
+                        let decl = product.header.key.*.physical.decl;
+                        return error codegen.failure(fc, decl, "native relocation", "invalid import index");
+                    }
+                    slots = remap;
+                    -- The canonical digest includes the import handles.
+                    for i in 0usize..slots.len() {
+                        continue while slots.get(i).unwrap() == i.as(u32);
+                        let digest = compute_canonical_section_digest(sections[0usize].bytes.as_slice(), relocs.as_slice());
+                        var toc = product.header.section_tocs.get(0usize).unwrap();
+                        toc.canonical_content_hash = digest;
+                        sections[0usize].toc.* = toc;
+                        product.header.section_tocs.set(0usize, toc);
+                        product.header.wire.cgu_digest.* = digest;
+                        break;
+                    }
+                }
+            },
+            _ => {},
+        }
     }
 
     -- Apply explicit `^attrs.pipeline.align_section` to SectionToc + ExportedSymbol + Safe ICF hash.
@@ -243,6 +331,7 @@ where
     }
 
     for i in 0usize..import_syms.len() {
+        continue while not slots.is_empty() and slots.get(i).unwrap() == u32.MAX;
         product
             .header
             .imports
