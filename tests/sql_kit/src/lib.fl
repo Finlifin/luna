@@ -18,3 +18,34 @@ test {
     assert(db.users.all { id: sql.ge(1), sql.desc(.name), sql.limit(5) }.unwrap().len() == 1usize);
     assert(db.users.filter { name: "B" }.delete().unwrap() == 1u64);
 }
+
+struct Profile {
+    pub user_id: i64,
+    pub bio: String,
+}
+
+const users = sql.relation(User, "users");
+const profiles = sql.relation(Profile, "profiles");
+const Profiles = sql.Select {
+    sql.from(users),
+    sql.left_join(profiles, profiles.col(.user_id).eq_col(users.col(.id))),
+    sql.select { display: users.col(.name), bio: profiles.col(.bio) },
+    sql.filter { sql.any_of { users.col(.id).equals(.id), users.col(.name).like(.prefix) } },
+    sql.sort(users.col(.id)),
+}
+
+test {
+    var conn = sql.open(":memory:").unwrap();
+    let a = conn.execute { "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)" }.unwrap();
+    let b = conn.execute { "CREATE TABLE profiles(user_id INTEGER, bio TEXT NOT NULL)" }.unwrap();
+    let c = conn.execute { "INSERT INTO users VALUES(1,'Ada'),(2,'Bob'),(3,'Cal')" }.unwrap();
+    let d = conn.execute { "INSERT INTO profiles VALUES(2,'compiler')" }.unwrap();
+    let rows = Profiles.all { conn.ref, id: 1, prefix: "B%" }.unwrap();
+    assert(rows.len() == 2usize);
+    let slice = rows.as_slice();
+    let first = slice.get_ptr(0usize).unwrap();
+    assert(first.display.as_str() == "Ada");
+    assert(first.bio matches null);
+    let second = slice.get_ptr(1usize).unwrap();
+    assert(second.bio matches _?);
+}

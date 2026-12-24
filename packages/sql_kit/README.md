@@ -85,3 +85,42 @@ Use static SQL for an allocation-free parameter plan.
 
 Run `luna test tests/sql_kit` and `python3 -B tests/sql_kit/reject.py` for the
 external consumer and compile-time rejection cases.
+
+## Comptime projections
+
+Use a row type and its SQL table name to declare a relation. Column lookup
+uses the same metadata as table calls. The projection defines both the SQL
+aliases and the public fields of a generated result type.
+
+```flurry
+const p = sql.relation(Person, "people", .alias = "p");
+const s = sql.relation(Sale, "sales", .alias = "s");
+
+const Ranking = sql.Select {
+    sql.from(p),
+    sql.join(s, s.col(.person).eq_col(p.col(.id))),
+    sql.select {
+        customer: p.col(.name),
+        total: sql.sum(s.col(.amount)),
+        sales: sql.count(),
+    },
+    sql.filter { s.col(.amount).ge(.minimum) },
+    sql.group_by { p.col(.id), p.col(.name) },
+    sql.having { sql.count().gt(.threshold) },
+    sql.sort(sql.sum(s.col(.amount)), .descending = true),
+    sql.take_rows(.max_rows),
+}
+
+let rows = Ranking.all { conn.ref, minimum: 5, threshold: 0, max_rows: 10 }!;
+```
+
+This example uses a Sale with integer fields person and amount. The generated
+row has customer, optional total and sales fields. A left join lifts the right
+side into optional types. Reuse a query as a source with
+`Ranking.subquery("ranked")`. Nested queries share the outer named parameters.
+Combine conditions with `any_of`, `all_of` and `negate`. Column comparisons use
+`eq_col`. Comparisons against a named parameter take its Symbol.
+
+The builder checks visible aliases and grouping keys. The row definitions
+are supplied by the application. Database schema drift, SQL functions outside
+this expression set and the actual stored value types remain driver concerns.

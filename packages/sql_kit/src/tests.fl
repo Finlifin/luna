@@ -209,3 +209,53 @@ test {
     tx.rollback().unwrap();
     assert(conn.scalar { i64, "SELECT count(*) FROM people" } matches 0i64!);
 }
+
+struct Sale {
+    person: i64,
+    amount: i64,
+}
+
+use projection as sql;
+
+const people_rel = sql.relation(Person, "people", .alias = "p");
+const sales_rel = sql.relation(Sale, "sales", .alias = "s");
+
+const Ranking = sql.Select {
+    sql.from(people_rel),
+    sql.join(sales_rel, sales_rel.col(.person).eq_col(people_rel.col(.id))),
+    sql.select { customer: people_rel.col(.name), total: sql.sum(sales_rel.col(.amount)), sales: sql.count() },
+    sql.filter { sales_rel.col(.amount).ge(.minimum) },
+    sql.group_by { people_rel.col(.id), people_rel.col(.name) },
+    sql.having { sql.count().gt(.threshold) },
+    sql.sort(sql.sum(sales_rel.col(.amount)), .descending = true),
+    sql.take_rows(.max_rows),
+}
+
+test {
+    var conn = session.open(":memory:").unwrap();
+    let a = conn.execute { "CREATE TABLE people(id INTEGER, name TEXT)" }.unwrap();
+    let b = conn.execute { "CREATE TABLE sales(person INTEGER, amount INTEGER)" }.unwrap();
+    let c = conn.execute { "INSERT INTO people VALUES(1,'Ada'),(2,'Bob')" }.unwrap();
+    let d = conn.execute { "INSERT INTO sales VALUES(1,12),(2,9),(1,10)" }.unwrap();
+    let rows = Ranking.all { conn.ref, minimum: 5, threshold: 0, max_rows: 1 }.unwrap();
+    assert(rows.len() == 1usize);
+    let slice = rows.as_slice();
+    let top = slice.get_ptr(0usize).unwrap();
+    assert(top.customer.as_str() == "Ada");
+    assert(top.total.*.unwrap() == 22i64 and top.sales.* == 2i64);
+}
+
+const ranked = Ranking.subquery("ranked");
+const Overall = sql.Select { sql.from(ranked), sql.select { average: sql.avg(ranked.col(.total)), groups: sql.count() } }
+
+test {
+    var conn = session.open(":memory:").unwrap();
+    let a = conn.execute { "CREATE TABLE people(id INTEGER, name TEXT)" }.unwrap();
+    let b = conn.execute { "CREATE TABLE sales(person INTEGER, amount INTEGER)" }.unwrap();
+    let c = conn.execute { "INSERT INTO people VALUES(1,'Ada'),(2,'Bob')" }.unwrap();
+    let d = conn.execute { "INSERT INTO sales VALUES(1,12),(2,9),(1,10)" }.unwrap();
+    let rows = Overall.all { conn.ref, minimum: 5, threshold: 0, max_rows: 2 }.unwrap();
+    let slice = rows.as_slice();
+    let result = slice.get_ptr(0usize).unwrap();
+    assert(result.average.*.unwrap() == 15.5 and result.groups.* == 2i64);
+}

@@ -229,3 +229,9 @@ where
 {
     T.as(Link<E>).connect(src)
 }
+
+impl Query<T, text> where T, text: str {
+    pub comptime fn subquery(alias: str) -> projection.Relation {
+        projection.Relation { row: T, name: alias, source: projection.concat("(", text, ") AS ", table.quoted(alias)) }
+    }
+}
