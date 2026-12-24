@@ -457,6 +457,7 @@ where
             .expected_abi = abi,
             .expected_key = tier.key,
             .jobs = jobs,
+            .defer_templates = true,
         )! {
         _ => {
             if not read_only { evict_upstream_files(flres_path.as_str(), flimg_path.as_str()); }
@@ -537,7 +538,18 @@ where
 
     var upstream_files = Vec<pipeline_session.UpstreamFileEntry>.new();
     var upstream_derived = Vec<pipeline_session.UpstreamDerivedEntry>.new();
-    let metadata = bundle.meta;
+    var metadata = bundle.meta;
+    let needs_syntax = pipeline_session.needs_upstream_syntax(
+        fc, user_files.as_slice(), links.as_slice(), upstream_decl_end,
+    );
+    if needs_syntax {
+        metadata.ref.load_templates(flres_path.as_str(), jobs)! {
+            _ => {
+                if not read_only { evict_upstream_files(flres_path.as_str(), flimg_path.as_str()); }
+                return .miss;
+            },
+        }
+    }
     var hydration = pipeline_session.HydrationIndex {
         template_symbols: metadata.template_symbols,
         template_words: metadata.template_words,
@@ -717,61 +729,65 @@ where
         }
 
         all_ranges.push(range);
-        pipeline_session
-            .scan_hir_refs(
-                all_files[i],
-                links.as_slice(),
-                upstream_decl_end,
-                true,
-                seeds.ref,
-                ref_names.ref,
-            );
+        if needs_syntax {
+            pipeline_session
+                .scan_hir_refs(
+                    all_files[i],
+                    links.as_slice(),
+                    upstream_decl_end,
+                    true,
+                    seeds.ref,
+                    ref_names.ref,
+                );
+        }
     }
 
-    -- Seed language items, allocation contract, and SIMD storage decls for elab lookup.
-    for i in 0usize..item_records.len() {
-        let (kind, _, decl, aux) = item_records.get(i).unwrap();
-        if kind <= 3u32 {
-            if aux == 0u32 {
+    if needs_syntax {
+        -- Seed language items, allocation contract, and SIMD storage decls for elab lookup.
+        for i in 0usize..item_records.len() {
+            let (kind, _, decl, aux) = item_records.get(i).unwrap();
+            if kind <= 3u32 {
+                if aux == 0u32 {
+                    seeds.push(decl);
+                }
+            } else {
                 seeds.push(decl);
-            }
-        } else {
-            seeds.push(decl);
-            if kind == 5u32 {
-                if DeclId.new(aux) is rt_decl? do {
-                    seeds.push(rt_decl);
+                if kind == 5u32 {
+                    if DeclId.new(aux) is rt_decl? do {
+                        seeds.push(rt_decl);
+                    }
                 }
             }
         }
-    }
-    if metadata.allocation is ameta? do {
-        seeds.push(ameta.decider);
-        seeds.push(ameta.default_allocator);
-        seeds.push(ameta.alloc_err_decl);
-    }
-    if fc.simd_storage() is simd_d? do {
-        seeds.push(simd_d);
-    }
+        if metadata.allocation is ameta? do {
+            seeds.push(ameta.decider);
+            seeds.push(ameta.default_allocator);
+            seeds.push(ameta.alloc_err_decl);
+        }
+        if fc.simd_storage() is simd_d? do {
+            seeds.push(simd_d);
+        }
 
-    -- Demand-hydrate ONLY referenced upstream files needed by user elaboration (zero disk reads).
-    let _ =
-        pipeline_session
-            .hydrate_closure(
-                hydration.ref,
-                fc,
-                scope.ref,
-                all_files.ref,
-                all_ranges.ref,
-                links.ref,
-                upstream_files.ref,
-                upstream_derived.ref,
-                upstream_decl_end,
-                seeds.as_slice(),
-                ref_names.ref,
-                sources,
-                project.original_files.*,
-                false,
-            )!;
+        -- Demand-hydrate ONLY referenced upstream files needed by user elaboration (zero disk reads).
+        let _ =
+            pipeline_session
+                .hydrate_closure(
+                    hydration.ref,
+                    fc,
+                    scope.ref,
+                    all_files.ref,
+                    all_ranges.ref,
+                    links.ref,
+                    upstream_files.ref,
+                    upstream_derived.ref,
+                    upstream_decl_end,
+                    seeds.as_slice(),
+                    ref_names.ref,
+                    sources,
+                    project.original_files.*,
+                    false,
+                )!;
+    }
 
     let items = luna_elab.LanguageItems.from_records(metadata.standalone, item_records.as_slice());
     let alloc_contract = if metadata.allocation is ameta? do {
@@ -1795,6 +1811,7 @@ where
                 .expected_abi = compiler_abi_hash(image.target.*),
                 .expected_key = up.key,
                 .jobs = jobs,
+                .defer_templates = true,
             )! { _ => return null, }
             image.mount_upstream_flimg(file.as_str(), bundle.meta.flimg_merkle)! {
                 _ => return null,
@@ -2833,5 +2850,49 @@ test upstream_cache_treats_prepared_images_as_read_only_inputs {
         "", false, bindings.ref, exps.ref, candidate, cache.as_str(), opts.target, .read_only = true).unwrap();
     std.panic.assert(result matches .miss);
     std.panic.assert(has_upstream_pair(cache.as_str(), tier.key));
+    cleanup_upstream_fixture(root.as_str());
+}
+
+test upstream_cache_reads_templates_only_on_demand {
+    let root = upstream_cache_fixture("deferred");
+    let app = join_paths(root.as_str(), "app");
+    let entry = join_paths(root.as_str(), "app/src/lib.fl");
+    let cache = join_paths(root.as_str(), "cache");
+    let req = SemanticRequest { path: app.as_str(), cache_dir: cache.as_str() }
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    let local = "pub fn main() {}";
+    std.fs.write_str(entry.as_str(), local).unwrap();
+    let cold = process(.dump_cmd(.iir), req, opts).unwrap();
+    assert_ok_response(cold.ref, "local");
+    let entries = std.fs.read_dir(cache.as_str()).unwrap();
+    var inspected = false;
+    for i in 0usize..entries.len() {
+        let name = entries[i].file_name();
+        continue while not name.ends_with(".up.flres");
+        inspected = true;
+        let path = join_paths(cache.as_str(), name);
+        var raw = std.fs.read_str(path.as_str()).unwrap();
+        let last = raw.len() - 1usize;
+        let bad = builtin.math.bit_xor(raw.get(last).unwrap(), 1u8);
+        raw.set(last, bad);
+        std.fs.write_bytes(path.as_str(), raw.ref).unwrap();
+
+        -- A closed function needs only the sealed scope and signatures.
+        std.fs.write_str(entry.as_str(), "fn run() {} pub fn main() { run(); }").unwrap();
+        let closed = process(.dump_cmd(.iir), req, opts).unwrap();
+        assert_ok_response(closed.ref, "closed");
+        std.panic.assert_eq(std.fs.read_str(path.as_str()).unwrap().get(last), bad);
+
+        -- A body dependency must notice the damaged tail and recover.
+        std.fs.write_str(entry.as_str(), "use mathdep.helper; pub fn main() -> u32 { helper(3u32) }").unwrap();
+        let fresh = process(.dump_cmd(.iir), req, opts).unwrap();
+        assert_ok_response(fresh.ref, "external");
+        var sources = SourceMap.new();
+        var pool = luna_base.StringPool.new();
+        let loaded = luna_resolve.read_flres_file(path.as_str(), sources.ref, pool.ref).unwrap();
+        std.panic.assert(not loaded.meta.template_words.is_empty());
+    }
+    std.panic.assert(inspected);
     cleanup_upstream_fixture(root.as_str());
 }

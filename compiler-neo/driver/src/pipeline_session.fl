@@ -364,6 +364,69 @@ fn collect_term_decls(
     }
 }
 
+-- Resolve the complete user program before deciding which upstream
+-- bodies it needs. Direct local calls stay in this session. Frozen
+-- primitive type values are self-contained in the mounted pool. A
+-- method, operator extension, view, implicit iteration, attribute or
+-- other open dependency must retain the ordinary hydration closure.
+fn needs_upstream_syntax(
+    fc: *Fcu, files: Slice<luna_hir.FileHir>, links: Slice<?DeclId>, upstream_end: u32,
+) -> bool {
+    for i in 0usize..files.len() {
+        let file = files[i];
+        let owners = file.owners_slice();
+        for j in 0usize..owners.len() {
+            let owner = owners[j].*;
+            return true while not owner.attrs.is_empty() or not owner.configs.is_empty();
+            continue while owner.item_tag matches .mod_decl or .mod_def;
+            return true while owner.item_tag != .fn_def or owner.lexical_parent.is_some()
+                or owner.modifiers.is_comptime
+                or owner.modifiers.is_open or owner.modifiers.is_spec;
+        }
+        -- Inferred local signatures still have their full bodies here.
+        -- Destructuring and views may introduce new protocol lookups.
+        for j in 0usize..file.pat_count() {
+            let pat = luna_hir.HirPatId.new(j.as(u32)).unwrap();
+            let kind? = file.pat_tag(pat) else { return true; }
+            return true while not (kind matches .binding or .wild);
+        }
+        let tags = file.expr_tags_slice();
+        for j in 0usize..tags.len() {
+            let tag = tags[j].*;
+            if tag == .resolved_def {
+                let expr = luna_hir.HirExprId.new(j.as(u32)).unwrap();
+                let index = file.expr_raw_data(expr).unwrap().as(usize);
+                if index < links.len() {
+                    let id? = links[index].* else { return true; }
+                    continue while id.raw_u32() >= upstream_end;
+                    let meta = fc.metadata(id)! { _ => return true, }
+                    return true while meta.is_static or meta.builtin_callable.is_some();
+                    let constant = fc.const_value(id)! { _ => return true, }
+                    let ty = if constant is value? do {
+                        let .type_value(alias) = value else { return true; }
+                        alias
+                    } else {
+                        -- Non-generic aliases are published directly as
+                        -- signatures. Use the same precedence as type lookup.
+                        let sig = fc.signature(id)! { _ => return true, }
+                        let saved? = sig else { return true; }
+                        saved
+                    }
+                    return true while fc.pool.tag_of(ty.term()) != RawTermTag.primitive
+                        or ty.term() == TermId.ty_type;
+                }
+                continue;
+            }
+            continue while tag matches .resolved_module or .resolved_local or .resolved_param
+                or .lit or .lit_conv or .unit_val or .call or .binary or .unary or .if_expr
+                or .block_expr or .loop_expr or .return_expr or .break_expr or .continue_expr
+                or .var_stmt or .let_stmt or .semi_stmt or .assign or .assign_op;
+            return true;
+        }
+    }
+    false
+}
+
 fn scan_hir_refs(
     hir: *luna_hir.FileHir,
     links: Slice<?DeclId>,
