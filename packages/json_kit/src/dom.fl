@@ -2748,8 +2748,28 @@ fn unescape_chunk_into_sink_borrowed(
     erc
 }
 
--- Single-load AVX-512 bitmask-reuse JSON string unescaper (zero memcpy@plt, zero vzeroupper,
--- reuses the 64-bit stop-byte mask across ALL escapes within each 64-byte chunk!).
+{-
+    Both windows must contain at least 64 bytes and must be disjoint.
+    Copy speculatively. Only the clean prefix before the first stop byte
+    is committed, and later escapes reuse the same mask.
+-}
+^inline_always
+unsafe fn copy_escape_mask_64(dst: *u8, src: *u8) -> u64 {
+    inline if simd.x86.has_avx512bw() {
+        let bytes = u8x64.load_unaligned_addr(src.addr());
+        bytes.store_unaligned_addr(dst.addr());
+        dom_escape_mask(bytes).to_bitmask()
+    } else {
+        let lo = u8x32.load_unaligned_addr(src.addr());
+        let hi = u8x32.load_unaligned_addr(src.padding_add(32usize).addr());
+        lo.store_unaligned_addr(dst.addr());
+        hi.store_unaligned_addr(dst.padding_add(32usize).addr());
+        let low = dom_escape_mask(lo).to_bitmask();
+        let high = dom_escape_mask(hi).to_bitmask();
+        (high'bitvec[0..32] ++ low'bitvec[0..32]).as(u64)
+    }
+}
+
 fn parse_string_slow_flat(p_ref: **u8, end: *u8, slab_base: *u8, slab_len_ref: *usize, slab_cap: usize, out_start: *u32, out_len: *u32) -> u8 {
     var p = p_ref.*;
     let slab_start = slab_len_ref.*;
@@ -2759,14 +2779,11 @@ fn parse_string_slow_flat(p_ref: **u8, end: *u8, slab_base: *u8, slab_len_ref: *
     var saw_esc = false;
 
     inline when {
-        simd.x86.has_avx512bw() => {
+        simd.x86.has_avx512bw() or simd.x86.has_avx2() => {
             while unsafe { end.byte_diff(p) } >= 128usize and unsafe { slab_end.byte_diff(sp) } >= 128usize {
                 let chunk_base = p;
-                let chunk = unsafe { u8x64.load_unaligned_addr(chunk_base.addr()) }
-                unsafe {
-                    chunk.store_unaligned_addr(sp.addr());
-                }
-                let m = dom_escape_mask(chunk).to_bitmask();
+                -- Both the input and the slab have room for two full blocks.
+                let m = unsafe { copy_escape_mask_64(sp, chunk_base) }
                 if m == 0u64 {
                     p = unsafe { chunk_base.padding_add(64usize) }
                     sp = unsafe { sp.padding_add(64usize) }
@@ -2873,7 +2890,7 @@ fn parse_string_slow_flat(p_ref: **u8, end: *u8, slab_base: *u8, slab_len_ref: *
         else => {},
     }
 
-    -- Tail (< 64B remaining in input or slab, or non-AVX-512)
+    -- Keep short tails bounded on every target.
     while unsafe { end.byte_diff(p) } > 0usize {
         while unsafe { end.byte_diff(p) } >= 8usize and unsafe { slab_end.byte_diff(sp) } >= 8usize {
             let w = unsafe { p.read_padding(0, u64, .aligned = false) }
@@ -2982,8 +2999,7 @@ fn parse_string_slow_flat(p_ref: **u8, end: *u8, slab_base: *u8, slab_len_ref: *
     DOM_ERR_EOF
 }
 
--- Non-generic fast escaped string decoder directly into `JsonRawSink` (for `JsonBorrowedDoc`)
--- using single-load AVX-512 bitmask reuse!
+-- Only escaped strings need a separate slab in a borrowed document.
 fn parse_borrowed_escape_into_sink(
     p_ref: **u8,
     prefix_start: *u8,
@@ -3024,7 +3040,7 @@ fn parse_borrowed_escape_into_sink(
     let unesc_lut = unsafe { DOM_UNESCAPE_LUT.ref.cast_ptr(u8) }
 
     inline when {
-        simd.x86.has_avx512bw() => {
+        simd.x86.has_avx512bw() or simd.x86.has_avx2() => {
             while unsafe { end.byte_diff(p) } >= 128usize {
                 if unsafe { slab_end.byte_diff(sp) } < 136 {
                     unsafe {
@@ -3036,11 +3052,8 @@ fn parse_borrowed_escape_into_sink(
                     slab_end = sink.end.*;
                 }
                 let chunk_base = p;
-                let chunk = unsafe { u8x64.load_unaligned_addr(chunk_base.addr()) }
-                unsafe {
-                    chunk.store_unaligned_addr(sp.addr());
-                }
-                let m = dom_escape_mask(chunk).to_bitmask();
+                -- Both the input and the slab have room for two full blocks.
+                let m = unsafe { copy_escape_mask_64(sp, chunk_base) }
                 if m == 0u64 {
                     p = unsafe { chunk_base.padding_add(64usize) }
                     sp = unsafe { sp.padding_add(64usize) }

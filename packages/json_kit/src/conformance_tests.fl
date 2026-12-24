@@ -2681,3 +2681,27 @@ test growing_json_sink_preserves_prefix_and_reports_allocator_failure {
     std.panic.assert(result matches error AllocErr.OutOfMemory);
     std.panic.assert(full.len() == 1usize and full.get(0usize).unwrap() == 124u8);
 }
+
+test dom_long_escape_blocks_preserve_decoded_bytes_and_borrow_clean_text {
+    -- Each split puts an escape at a vector boundary. Adjacent escapes
+    -- share a mask, including the escaped quote and the surrogate pair.
+    for split in [31usize, 32usize, 63usize, 64usize] {
+        let prefix = build_ascii_str(split);
+        var wire = String.new();
+        var decoded = String.new();
+        wire.push_str("[\"");
+        for _ in 0usize..160usize {
+            wire.push_str(prefix.as_str());
+            wire.push_str("\\n\\\"\\\\\\/\\uD83D\\uDE80\\t");
+            decoded.push_str(prefix.as_str());
+            decoded.push_str("\n\"\\/🚀\t");
+        }
+        wire.push_str("\",\"clean\"]");
+        let owned = parse_json(wire.as_str()).unwrap();
+        let borrowed = parse_json_borrowed(wire.as_str()).unwrap();
+        std.panic.assert(owned.root().at(0usize).as_str().unwrap() == decoded.as_str());
+        std.panic.assert(borrowed.root().at(0usize).as_str().unwrap() == decoded.as_str());
+        std.panic.assert(borrowed.root().at(1usize).as_str().unwrap() == "clean");
+        std.panic.assert(borrowed.unescape_slab_len() == decoded.as_str().len());
+    }
+}
