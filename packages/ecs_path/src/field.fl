@@ -11,6 +11,14 @@ pub struct Route {
 
 derive Copy, Clone for Route;
 
+-- Both endpoints use the linear indices of the field's grid.
+pub struct IndexedRoute {
+    pub next: usize,
+    pub distance: usize,
+}
+
+derive Copy, Clone for IndexedRoute;
+
 -- One reverse breadth-first search serves every agent heading to this goal.
 pub struct FlowField
 where
@@ -19,13 +27,13 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     grid: Grid,
-    routes: Vec<?Route, .A = A, .allocator = allocator>,
+    routes: Vec<?IndexedRoute, .A = A, .allocator = allocator>,
     queue: Vec<usize, .A = A, .allocator = allocator>,
 }
 
 impl FlowField<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     fn try_new(grid: Grid) -> !AllocErr Self {
-        var routes = Vec<?Route, .A = A, .allocator = alloc>.try_with_capacity(grid.len())!;
+        var routes = Vec<?IndexedRoute, .A = A, .allocator = alloc>.try_with_capacity(grid.len())!;
         var queue = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(grid.len())!;
         for i in 0usize..grid.len() {
             routes.try_push(null)!;
@@ -40,7 +48,15 @@ impl FlowField<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
 
     pub fn route(*self, origin: Cell) -> ?Route {
         let i? = self.grid.*.index_of(origin) else { return null; }
-        self.routes[i].*
+        let step? = self.routes[i].* else { return null; }
+        Route { next: self.grid.*.cell_at(step.next).unwrap(), distance: step.distance }
+    }
+
+    -- Keep walkers in index space between steps. A missing route and an
+    -- out-of-grid origin both return null, as in the coordinate API.
+    pub fn route_at(*self, index: usize) -> ?IndexedRoute {
+        return null while index >= self.routes.len();
+        self.routes[index].*
     }
 
     {- Rebuild without allocation. The edge predicate receives the direction
@@ -59,7 +75,7 @@ impl FlowField<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         }
         let root? = grid.index_of(goal) else { return 0usize; }
         return 0usize while not open(goal);
-        self.routes[root].* = Route { next: goal, distance: 0usize }
+        self.routes[root].* = IndexedRoute { next: root, distance: 0usize }
         self.queue[0usize].* = root;
         var head = 0usize;
         var tail = 1usize;
@@ -73,7 +89,7 @@ impl FlowField<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
                 let i = grid.index_of(from).unwrap();
                 continue while self.routes[i].*.is_some();
                 continue while not open(from) or not allows(from, cell);
-                self.routes[i].* = Route { next: cell, distance: distance + 1usize }
+                self.routes[i].* = IndexedRoute { next: current, distance: distance + 1usize }
                 self.queue[tail].* = i;
                 tail += 1usize;
             }
@@ -93,4 +109,24 @@ test rebuild_obeys_edge_direction_and_clears_old_routes {
     std.panic.assert(route.next == grid.cell_at(1usize).unwrap());
     std.panic.assert(field.rebuild(goal, |cell| cell != goal, |from, to| true) == 0usize);
     std.panic.assert(field.route(far).is_none());
+}
+
+test indexed_routes_follow_the_same_path_across_levels {
+    let grid = Grid.new(3usize, 2usize, 2usize).unwrap();
+    let goal = grid.cell_at(7usize).unwrap();
+    var field = FlowField.new(grid);
+    std.panic.assert(field.route_at(0usize).is_none());
+    std.panic.assert(field.rebuild(goal, |cell| true, |from, to| true) == grid.len());
+    for i in 0usize..grid.len() {
+        let step = field.route_at(i).unwrap();
+        let route = field.route(grid.cell_at(i).unwrap()).unwrap();
+        std.panic.assert(step.next == grid.index_of(route.next).unwrap());
+        std.panic.assert(step.distance == route.distance);
+    }
+    std.panic.assert(field.route_at(1usize).unwrap().next == 7usize);
+    std.panic.assert(field.route_at(7usize).unwrap().next == 7usize);
+    std.panic.assert(field.route_at(7usize).unwrap().distance == 0usize);
+    std.panic.assert(field.route_at(grid.len()).is_none());
+    std.panic.assert(field.rebuild(goal, |cell| false, |from, to| true) == 0usize);
+    std.panic.assert(field.route_at(1usize).is_none());
 }

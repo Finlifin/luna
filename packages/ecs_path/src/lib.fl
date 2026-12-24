@@ -1,2 +1,2 @@
 use field;
-pub use field.{FlowField, Route}
+pub use field.{FlowField, IndexedRoute, Route}

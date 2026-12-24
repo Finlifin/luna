@@ -19,11 +19,11 @@ enum Trip {
 derive Copy, Clone for Trip;
 
 struct Store {
-    position: Cell,
+    position: usize,
     demand: usize,
     stock: usize,
     trip: Trip,
-    trail: Vec<Cell>,
+    trail: Vec<usize>,
 }
 
 -- Each road counts admissions lazily on the first visit of a new tick.
@@ -35,7 +35,6 @@ struct Road {
 }
 
 struct City {
-    grid: Grid,
     depots: Vec<Depot>,
     stores: Vec<Store>,
     roads: Vec<Road>,
@@ -74,7 +73,7 @@ impl City {
                     lanes = 2u8;
                 } else if tile >= '1' and tile <= '9' {
                     stores
-                        .push(Store { position: here, demand: tile.as(u32).as(usize) - 48usize, stock: 0usize, trip: .idle, trail: Vec<Cell>.new() });
+                        .push(Store { position: roads.len(), demand: tile.as(u32).as(usize) - 48usize, stock: 0usize, trip: .idle, trail: Vec<usize>.new() });
                 } else if tile != '.' {
                     return null;
                 }
@@ -92,11 +91,10 @@ impl City {
             let _ = field.rebuild(sites[i].*, |cell| view[grid.index_of(cell).unwrap()].capacity.* > 0u8, |a, b| true);
             depots.push(Depot { field: field, stock: 0usize, reservations: 0usize });
         }
-        Self { grid: grid, depots: depots, stores: stores, roads: roads }
+        Self { depots: depots, stores: stores, roads: roads }
     }
 
-    fn admit(*self, target: Cell, time: usize) -> bool {
-        let index = self.grid.*.index_of(target).unwrap();
+    fn admit(*self, index: usize, time: usize) -> bool {
         let road = self.roads[index];
         if road.tick.* != time {
             road.tick.* = time;
@@ -115,7 +113,7 @@ impl City {
         var cost = 0usize;
         for j in 0usize..self.depots.len() {
             let depot = self.depots[j];
-            let route? = depot.field.route(store.position.*) else { continue; }
+            let route? = depot.field.route_at(store.position.*) else { continue; }
             let need = (depot.reservations.* + 1usize) * LOAD;
             let deficit = if need > depot.stock.* { need - depot.stock.* } else { 0usize }
             let ready = (deficit + rate - 1usize) / rate;
@@ -143,7 +141,7 @@ impl City {
             .idle => self.dispatch(index, rate),
             .outbound(j) => {
                 let depot = self.depots[j];
-                let route = depot.field.route(store.position.*).unwrap();
+                let route = depot.field.route_at(store.position.*).unwrap();
                 if route.distance == 0usize {
                     return while depot.stock.* < LOAD;
                     depot.stock.* -= LOAD;
