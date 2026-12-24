@@ -7,7 +7,7 @@
     - `ptr_field` and `ptr_elem` record addressing-mode metadata for downstream
       `mem_load`/`mem_store` folding while still defining their SSA pointer vreg.
     - Multi-word loads/stores (`width > 8B`) lower via `try_emit_multiword_copy`
-      in 8/4/2/1-byte steps preserving the `mem_chain` token.
+      preserving the `mem_chain` token and exact byte count.
 -}
 use errors.X86CodegenErr;
 use isel.X86MachOp;
@@ -58,7 +58,33 @@ where
         mem_chain: u16,
         .snapshot: bool = false,
         .scalar_words: bool = false,
+        .is_volatile: bool = false,
     ) -> ![AllocErr, X86CodegenErr] void {
+        -- Keep large transfers as one dependency through scheduling and
+        -- allocation. Temporary fixed inputs do not consume their bases.
+        if byte_len >= 128u32 and not is_volatile {
+            let dst = self.try_copy_gpr(insts, dst_ptr)!;
+            let src = self.try_copy_gpr(insts, src_ptr)!;
+            let ops = [
+                MachOperand.fixed_use_reg(dst, RegClass.gpr64, PReg.gp(7u8).unwrap()),
+                MachOperand.fixed_use_reg(src, RegClass.gpr64, PReg.gp(6u8).unwrap()),
+                MachOperand.imm_i32(dst_disp),
+                MachOperand.imm_i32(src_disp),
+                MachOperand.imm_i32(byte_len.as(i32)),
+                MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),
+                MachOperand.clobber(PReg.gp(6u8).unwrap(), RegClass.gpr64),
+                MachOperand.clobber(PReg.gp(7u8).unwrap(), RegClass.gpr64),
+            ];
+            var flags = MachInstFlags.empty();
+            flags.has_mem_read = true;
+            flags.has_mem_write = true;
+            flags.defs_flags = true;
+            let id = self.func.try_push_inst(
+                X86MachOp.copy_bytes.code(), ops.as_slice(), .flags = flags, .mem_chain = mem_chain,
+            )! { _ => return error X86CodegenErr.MachIrFailure, }
+            insts.try_push(id)!;
+            return;
+        }
         -- Capture every source word before writing a possibly overlapping result.
         var pending = Vec<MachInstId, .A = A, .allocator = alloc>.new();
         -- Snapshot copies buffer every load before the first write.
@@ -833,6 +859,7 @@ where
             if result_disp is offset? do {
                 self.try_emit_multiword_copy(
                     insts, dst, offset, base_r, total_disp, width_hint, mem_chain, .snapshot = true,
+                    .is_volatile = hot.flags.is_volatile,
                 )!;
                 return;
             }
@@ -862,7 +889,9 @@ where
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             insts.try_push(lid)!;
-            self.try_emit_multiword_copy(insts, dst, 0i32, base_r, total_disp, width_hint, mem_chain)!;
+            self.try_emit_multiword_copy(
+                insts, dst, 0i32, base_r, total_disp, width_hint, mem_chain, .is_volatile = hot.flags.is_volatile,
+            )!;
         } else {
             var flags = MachInstFlags.empty();
             flags.has_mem_read = true;
@@ -1082,12 +1111,13 @@ where
         if width_hint > 8u32 {
             -- A branch can forward an address instead of allocating a
             -- temporary home. The original read may use another chain.
-            let capture = if width_hint <= 32u32 and not hot.flags.is_volatile and val_v.is_node_out() {
+            let capture = if (width_hint <= 32u32 or width_hint >= 128u32) and not hot.flags.is_volatile and val_v.is_node_out() {
                 let op = graph.op_of(FlowNodeId.from_index(val_v.slot_index()).unwrap());
                 op == FlowOpKind.mem_load or op == FlowOpKind.gamma_branch or op == FlowOpKind.field_get
             } else { false }
             self.try_emit_multiword_copy(insts, base_r, total_disp, val_r, 0i32, width_hint,
-                if capture { 0u16 } else { mem_chain }, .snapshot = capture, .scalar_words = true)!;
+                if capture { 0u16 } else { mem_chain }, .snapshot = capture, .scalar_words = true,
+                .is_volatile = hot.flags.is_volatile)!;
         } else {
             var flags = MachInstFlags.empty();
             flags.has_mem_write = true;

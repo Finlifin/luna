@@ -886,6 +886,14 @@ where
             code.try_pause()!;
             true
         },
+        .copy_bytes => {
+            let dst = ops[2usize].*.payload.as(i32);
+            let src = ops[3usize].*.payload.as(i32);
+            if dst != 0i32 { map_enc(code.try_lea(Gpr64.rdi, MemAddr.disp(Gpr64.rdi, dst)))!; }
+            if src != 0i32 { map_enc(code.try_lea(Gpr64.rsi, MemAddr.disp(Gpr64.rsi, src)))!; }
+            map_enc(code.try_copy_bytes(ops[4usize].*.payload))!;
+            true
+        },
         .rdtsc => {
             code.try_read_cycle_counter()!;
             true

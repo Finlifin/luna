@@ -4,7 +4,7 @@
 
     Invariants:
     - Multi-word loads/stores (`width > 8B`) lower via `try_emit_multiword_copy`
-      using scratch `r11` with 8/4/2/1-byte chunks.
+      using exact scalar chunks or a bounded-size block copy.
     - `const_str` packets allocate a 16B `{ptr, len}` frame slot; legacy inline
       `const_str` emits direct `lea_rip_sym`.
     - `err_wrap` materializes `{ [+0]: u64 tag, [+8]: payload }` on the stack.
@@ -40,7 +40,26 @@ where
         src_base: Gpr64,
         src_disp: i32,
         byte_len: u32,
+        .is_volatile: bool = false,
     ) -> ![AllocErr, X86CodegenErr] void {
+        if byte_len >= 128u32 and not is_volatile and dst_base != Gpr64.rsp and src_base != Gpr64.rsp {
+            -- Preserve the cache, including aliases of either input. Form
+            -- both addresses before replacing any input register.
+            self.code.try_push_r(Gpr64.rdi)!;
+            self.code.try_push_r(Gpr64.rsi)!;
+            self.code.try_push_r(Gpr64.rcx)!;
+            self.code.try_push_r(dst_base)!;
+            map_tpde_enc(self.code.try_lea(Gpr64.rsi, MemAddr.disp(src_base, src_disp)))!;
+            self.code.try_pop_r(Gpr64.rdi)!;
+            if dst_disp != 0i32 {
+                map_tpde_enc(self.code.try_lea(Gpr64.rdi, MemAddr.disp(Gpr64.rdi, dst_disp)))!;
+            }
+            map_tpde_enc(self.code.try_copy_bytes(byte_len))!;
+            self.code.try_pop_r(Gpr64.rcx)!;
+            self.code.try_pop_r(Gpr64.rsi)!;
+            self.code.try_pop_r(Gpr64.rdi)!;
+            return;
+        }
         var off: u32 = 0u32;
         while off < byte_len {
             let rem = byte_len - off;
@@ -535,7 +554,8 @@ where
                 self.release_use(p_guard);
                 return error e;
             }
-            let cp_res = self.try_emit_multiword_copy(dst_reg, 0i32, p_guard.reg, disp, width_hint);
+            let cp_res = self.try_emit_multiword_copy(dst_reg, 0i32, p_guard.reg, disp, width_hint,
+                .is_volatile = graph.hot_row(nid).unwrap().flags.is_volatile);
             self.regs.unlock_reg(d_guard);
             self.release_use(p_guard);
             cp_res!;
@@ -589,7 +609,8 @@ where
         let val_sl = self.slots.get(val_slot_idx).unwrap();
         if width_hint > 8u32 and val_sl.is_vec_home() and val_sl.frame_off != 0i32 {
             let cp_res =
-                self.try_emit_multiword_copy(p_guard.reg, disp, Gpr64.rbp, val_sl.frame_off, width_hint);
+                self.try_emit_multiword_copy(p_guard.reg, disp, Gpr64.rbp, val_sl.frame_off, width_hint,
+                .is_volatile = graph.hot_row(nid).unwrap().flags.is_volatile);
             self.release_use(p_guard);
             cp_res!;
             return;
@@ -602,7 +623,8 @@ where
             },
         }
         if width_hint > 8u32 {
-            let cp_res = self.try_emit_multiword_copy(p_guard.reg, disp, v_guard.reg, 0i32, width_hint);
+            let cp_res = self.try_emit_multiword_copy(p_guard.reg, disp, v_guard.reg, 0i32, width_hint,
+                .is_volatile = graph.hot_row(nid).unwrap().flags.is_volatile);
             self.release_use(v_guard);
             self.release_use(p_guard);
             cp_res!;

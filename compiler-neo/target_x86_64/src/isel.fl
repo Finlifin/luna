@@ -284,6 +284,7 @@ pub enum X86MachOp {
     rdtsc = 253,
     lfence = 254,
     sfence = 255,
+    copy_bytes = 256,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -466,6 +467,7 @@ impl X86MachOp {
             .mfence => "x86.mfence",
             .lfence => "x86.lfence",
             .sfence => "x86.sfence",
+            .copy_bytes => "x86.copy_bytes",
             .rdtsc => "x86.rdtsc",
             .prefetch_m => "x86.prefetch",
             .xchg_mr64 => "x86.xchg_mr64",

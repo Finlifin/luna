@@ -1101,7 +1101,7 @@ where
         return false while self.node_use_count.get(nid.index()) != 1u32;
         let pkt? = graph.decode_packet(nid) else { return false; }
         let bytes? = graph.packet_aux(pkt, 1usize) else { return false; }
-        return false while bytes <= 8u32 or bytes > 32u32 or graph.packet_aux(pkt, 0usize) != 0u32
+        return false while bytes <= 8u32 or (bytes > 32u32 and bytes < 128u32) or graph.packet_aux(pkt, 0usize) != 0u32
             or pkt.aux.len_usize() != 2usize or pkt.val_in.len_usize() != 1usize;
         let ptr? = graph.packet_val_in(pkt, 0usize) else { return false; }
         let src? = self.lookup_existing_val_vreg(ptr) else { return false; }
@@ -1408,7 +1408,9 @@ where
             -- pressure and forbid any intervening operation.
             if base.op == .mem_load and not base.flags.is_dead and not base.flags.is_volatile {
                 let pkt? = graph.decode_packet(slot) else { return false; }
-                return false while part.size <= 8u32 or part.size > 64u32
+                -- Large copies have overlap-safe lowering. Keep the
+                -- intermediate range out of the register snapshot path.
+                return false while part.size <= 8u32 or (part.size > 64u32 and part.size < 128u32)
                     or graph.packet_aux(pkt, 1usize) != part.size
                     or graph.extra_word(row.nodes.start_usize() + part.before - 1usize) != slot.raw_u32()
                     or self.node_use_count.get(slot.index()) != part.uses;

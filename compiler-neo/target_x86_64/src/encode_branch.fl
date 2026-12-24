@@ -7,7 +7,7 @@ use errors.X86EncodeErr;
 use fixup.{FixupKind, LabelId, RelocKind}
 use isa.ModRmByte;
 use luna_base.deliver_domain_alloc;
-use regs.{CondCode, Gpr64}
+use regs.{CondCode, Gpr64, MemAddr, Scale}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
@@ -645,5 +645,29 @@ where
         self.try_emit_u8(0x0Cu8)!;
         self.try_emit_u8(0x24u8)!;
         self.try_emit_u8(0x00u8)!;
+    }
+
+    -- Copy exactly RCX bytes. Unsigned distance also covers dst < src.
+    -- Only a forward overlap needs descending addresses. No labels or
+    -- transfers of control are permitted while DF is set.
+    fn try_copy_bytes(*self, bytes: u32) -> ![AllocErr, X86EncodeErr] void {
+        let forward = self.try_alloc_label()!;
+        let done = self.try_alloc_label()!;
+        self.try_mov_ri32(Gpr64.rcx, bytes)!;
+        self.try_sub_rr64(Gpr64.rdi, Gpr64.rsi)!;
+        self.try_cmp_rr64(Gpr64.rdi, Gpr64.rcx)!;
+        self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, Gpr64.rsi, Scale.x1, 0i32))!;
+        self.try_jcc_label(CondCode.ae, forward)!;
+        self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, Gpr64.rcx, Scale.x1, -1i32))!;
+        self.try_lea(Gpr64.rsi, MemAddr.indexed(Gpr64.rsi, Gpr64.rcx, Scale.x1, -1i32))!;
+        self.try_emit_u8(0xfdu8)!; -- std
+        self.try_emit_u8(0xf3u8)!;
+        self.try_emit_u8(0xa4u8)!; -- rep movsb
+        self.try_emit_u8(0xfcu8)!; -- cld
+        self.try_jmp_label(done)!;
+        self.bind_label(forward)!;
+        self.try_emit_u8(0xf3u8)!;
+        self.try_emit_u8(0xa4u8)!;
+        self.bind_label(done)!;
     }
 }
