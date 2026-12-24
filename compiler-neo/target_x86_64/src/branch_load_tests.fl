@@ -20,6 +20,12 @@ enum ComparisonCase {
     after_load,
     edge_copy,
     side_effect,
+    byte_reg,
+    byte_imm,
+    word_imm,
+    word_short,
+    scaled,
+    partial,
 }
 
 derive Copy, Clone, Eq for ComparisonCase;
@@ -29,7 +35,8 @@ test branch_load_fold_checks_width_flags_edits_and_live_outs {
         ComparisonCase.left, ComparisonCase.right, ComparisonCase.immediate, ComparisonCase.self_test,
         ComparisonCase.spill, ComparisonCase.narrow, ComparisonCase.live_reg,
         ComparisonCase.live_flags, ComparisonCase.after_load, ComparisonCase.edge_copy,
-        ComparisonCase.side_effect,
+        ComparisonCase.side_effect, ComparisonCase.byte_reg, ComparisonCase.byte_imm,
+        ComparisonCase.word_imm, ComparisonCase.word_short, ComparisonCase.scaled, ComparisonCase.partial,
     ];
     for i in 0usize..cases.len() {
         let mode = cases[i].*;
@@ -43,15 +50,40 @@ test branch_load_fold_checks_width_flags_edits_and_live_outs {
         let r9 = PhysLoc.from_reg(PReg.gp(9u8).unwrap());
         f.assign_vreg(ptr, PhysLoc.from_reg(PReg.gp(7u8).unwrap())).unwrap();
         f.assign_vreg(tmp, r9).unwrap();
-        f.assign_vreg(rhs, PhysLoc.from_reg(PReg.gp(8u8).unwrap())).unwrap();
+        let src = if mode == .byte_reg { 6u8 } else { 8u8 }
+        f.assign_vreg(rhs, PhysLoc.from_reg(PReg.gp(src).unwrap())).unwrap();
         var memory = MachInstFlags.empty();
         memory.has_mem_read = true;
         memory.has_side_effect = mode == .side_effect;
-        let wide = mode != .self_test;
-        let op = if wide { X86MachOp.mov_rm64 } else { X86MachOp.mov_rm32 }
-        let load = f.push_inst(op.code(), [
-            MachOperand.def_reg(tmp, .gpr64), MachOperand.use_reg(ptr, .gpr64), MachOperand.imm_i32(8i32),
-        ].as_slice(), .flags = memory).unwrap();
+        let op = mode match {
+            .self_test => X86MachOp.mov_rm32,
+            .byte_reg or .byte_imm => X86MachOp.movzx_r64_m8_sib,
+            .word_imm => X86MachOp.movzx_r64_m16_sib,
+            .word_short or .partial => X86MachOp.movzx_r64_m16,
+            .scaled => X86MachOp.mov_rm64_sib,
+            _ => X86MachOp.mov_rm64,
+        }
+        let d = MachOperand.def_reg(tmp, .gpr64);
+        let p = MachOperand.use_reg(ptr, .gpr64);
+        let load = if mode matches .byte_reg or .byte_imm or .word_imm or .scaled {
+            let idx = f.new_vreg(.gpr64).unwrap();
+            -- Exercise a low-byte register requiring REX, and a load
+            -- whose destination reuses the address index.
+            let loc = if mode == .byte_reg { PhysLoc.from_reg(PReg.gp(1u8).unwrap()) } else { r9 }
+            f.assign_vreg(idx, loc).unwrap();
+            let scale = mode match {
+                .byte_reg => 4i32,
+                .word_imm => 2i32,
+                .scaled => 8i32,
+                _ => 1i32,
+            }
+            let disp = if mode == .scaled { -8i32 } else { 8i32 }
+            f.push_inst(op.code(), [
+                d, p, MachOperand.use_reg(idx, .gpr64), MachOperand.imm_i32(scale), MachOperand.imm_i32(disp),
+            ].as_slice(), .flags = memory).unwrap()
+        } else {
+            f.push_inst(op.code(), [d, p, MachOperand.imm_i32(8i32)].as_slice(), .flags = memory).unwrap()
+        }
         let x = MachOperand.use_reg(tmp, .gpr64);
         let y = MachOperand.use_reg(rhs, .gpr64);
         var cmp = MachInstFlags.empty();
@@ -61,6 +93,10 @@ test branch_load_fold_checks_width_flags_edits_and_live_outs {
             .immediate => (X86MachOp.cmp_ri32, [x, MachOperand.imm_i32(129i32)]),
             .self_test or .narrow => (X86MachOp.test_rr32, [x, x]),
             .live_flags => (X86MachOp.test_rr64, [x, x]),
+            .byte_reg => (X86MachOp.cmp_rr8, [y, x]),
+            .byte_imm or .partial => (X86MachOp.cmp_ri8, [x, MachOperand.imm_i32(252i32)]),
+            .word_imm => (X86MachOp.cmp_ri16, [x, MachOperand.imm_i32(0x3A22i32)]),
+            .word_short => (X86MachOp.cmp_ri16, [x, MachOperand.imm_i32(0xFF80i32)]),
             _ => (X86MachOp.cmp_rr64, [x, y]),
         }
         let check = f.push_inst(kind.code(), args.as_slice(), .flags = cmp).unwrap();
@@ -133,6 +169,17 @@ test branch_load_fold_checks_width_flags_edits_and_live_outs {
                 [0x48u8, 0x81u8, 0x7Fu8, 8u8, 129u8, 0u8, 0u8, 0u8].as_slice()),
             .self_test => assert_bytes_eq(four, [0x83u8, 0x7Fu8, 8u8, 0u8].as_slice()),
             .spill => assert_bytes_eq(four, [0x4Cu8, 0x39u8, 0x45u8, 0xF8u8].as_slice()),
+            .byte_reg => assert_bytes_eq(b.slice(start, start + 5usize).unwrap(),
+                [0x40u8, 0x3Au8, 0x74u8, 0x8Fu8, 8u8].as_slice()),
+            .byte_imm => assert_bytes_eq(b.slice(start, start + 6usize).unwrap(),
+                [0x42u8, 0x80u8, 0x7Cu8, 0x0Fu8, 8u8, 0xFCu8].as_slice()),
+            .word_imm => assert_bytes_eq(b.slice(start, start + 8usize).unwrap(),
+                [0x66u8, 0x42u8, 0x81u8, 0x7Cu8, 0x4Fu8, 8u8, 0x22u8, 0x3Au8].as_slice()),
+            .word_short => assert_bytes_eq(b.slice(start, start + 5usize).unwrap(),
+                [0x66u8, 0x83u8, 0x7Fu8, 8u8, 0x80u8].as_slice()),
+            .scaled => assert_bytes_eq(b.slice(start, start + 5usize).unwrap(),
+                [0x4Eu8, 0x39u8, 0x44u8, 0xCFu8, 0xF8u8].as_slice()),
+            .partial => assert_bytes_eq(four, [0x44u8, 0x0Fu8, 0xB7u8, 0x4Fu8].as_slice()),
             _ => assert_bytes_eq(four, [0x4Cu8, 0x8Bu8, 0x4Fu8, 8u8].as_slice()),
         }
     }
