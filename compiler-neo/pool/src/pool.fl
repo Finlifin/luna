@@ -672,6 +672,20 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         true
     }
 
+    -- A captured splice may request a closed, safe expression whose
+    -- actual result will be read from the sealed witness during replay.
+    -- Ordinary code assignment still compares the complete interface.
+    pub fn code_capture_accepts(*self, actual: TermId, expected: TermId) -> bool {
+        return false while self.tag_of(actual) != RawTermTag.contextual_code
+            or self.tag_of(expected) != RawTermTag.contextual_code;
+        return true while self.code_expr_assignable(actual, expected);
+        self.extra_slice(expected).len == 2u32
+            and self.extra_word(expected, 0usize) == TermId.ty_any.raw_u32()
+            and self.extra_word(expected, 1usize) == 0u32
+            and self.extra_slice(actual).len == 2u32
+            and self.extra_word(actual, 1usize) == 0u32
+    }
+
     pub fn try_code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !AllocErr TermId
     where
         outcomes

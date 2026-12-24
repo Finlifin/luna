@@ -439,7 +439,7 @@ impl:code Vm {
                     return error ComptimeErr.InvalidQuote while splice_slot.is_some() or last >= index;
                     let child = self.read_witness(ComptimeVal.from_code(last), depth + 1usize, remaining)!;
                     return error ComptimeErr.InvalidQuote while child.is_pattern
-                        or not pool.code_expr_assignable(child.ty, core);
+                        or not pool.code_capture_accepts(child.ty, core);
                     splice_slot = local;
                     nested.push(child);
                     continue;
@@ -570,7 +570,7 @@ impl:code Vm {
                 return error ComptimeErr.InvalidQuote while child == 0u32
                     or child >= v.arena_index().unwrap();
                 let sealed = self.arena.rows.get(child.as(usize) - 1usize).ok_or(ComptimeErr.InvalidQuote)!;
-                return error ComptimeErr.InvalidQuote while not pool.code_expr_assignable(sealed.ty, actual);
+                return error ComptimeErr.InvalidQuote while not pool.code_capture_accepts(sealed.ty, actual);
                 child
             } else {
                 self.arena.freeze_to_term(pool, value, actual)!.raw_u32()

@@ -658,6 +658,19 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let base = infra_rows.frame_base(file, owner)!;
             return term while index < base;
             let slot = LocalIdx.new(index - base).ok_or(ElabErr.InvalidExpression)!;
+            if sort == 0u32 and proof.splice_slot.* == slot {
+                -- Only the witness for this particular splice supplies
+                -- its inferred result. Nested splices have their own
+                -- owner and binder numbering.
+                let child = proof.nested.get_ref(0usize).ok_or(ElabErr.InvalidExpression)!;
+                return error ElabErr.InvalidType while child.is_pattern.*;
+                let result = self.captured_core(child, child.result.*, 0u32, depth + 1u32)!;
+                return error ElabErr.InvalidType while result == TermId.ty_any or pool.sort(result) != .ty;
+                let _ = self.runtime_port(result)!;
+                return pool.try_lift_under_binders(result, frames)! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+            }
             let captured = proof.binder_snapshot(slot, sort == 0u32)! {
                 _ => return error ElabErr.InvalidType,
             }
@@ -1200,7 +1213,9 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             actuals.push(CodePort { name: key, local: local, ty: actual });
         }
         let child? = witness.nested.get_ref(0usize) else { return error ElabErr.InvalidExpression; }
-        return error ElabErr.TypeMismatch while src.ty_of(code) != ty(child.ty.*)
+        let obligation = src.ty_of(code).ok_or(ElabErr.InvalidType)!;
+        return error ElabErr.TypeMismatch while obligation.has_runtime_env()
+            or not fc.pool.code_capture_accepts(child.ty.*, obligation.core)
             or (result.core != TermId.ty_any
                 and result != self.caller.*.captured_type(child, ty(child.result.*))!);
         expand_fragment(

@@ -864,7 +864,12 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn capture_splice(
-        *self, n: HirNode, code: ExprId, ports: Slice<CodePort>, obligation: TypeRef,
+        *self,
+        n: HirNode,
+        code: ExprId,
+        ports: Slice<CodePort>,
+        obligation: TypeRef,
+        .infer_result: bool = false,
     ) -> !ElabErr ExprId {
         let slot = self.declare(SymId.empty, obligation, false, true)!;
         self.quote_step.* =
@@ -873,7 +878,19 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let local = self.unit.*.body.local_read(slot, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
-        self.splice_packet(n, local, ports)
+        -- In the absence of a result annotation the captured code value
+        -- itself supplies the result type. Use the same sparse binder
+        -- numbering as immutable type snapshots in a quotation.
+        var inferred: ?TypeRef = null;
+        if infer_result {
+            let base = infra_rows.frame_base(self.input.*, self.source_owner())!;
+            let index = slot.raw_u32().checked_add(base).ok_or(ElabErr.BudgetExhausted)!;
+            let bound = fc.pool.try_bound(0u32, index, 0u32)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            inferred = ty(bound);
+        }
+        self.splice_packet(n, local, ports, .inferred = inferred)
     }
 
     -- Probing and residualizing an open selector both postpone execution.
@@ -899,7 +916,9 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         null
     }
 
-    fn splice_packet(*self, n: HirNode, code: ExprId, ports: Slice<CodePort>) -> !ElabErr ExprId {
+    fn splice_packet(
+        *self, n: HirNode, code: ExprId, ports: Slice<CodePort>, .inferred: ?TypeRef = null,
+    ) -> !ElabErr ExprId {
         let t = self.value_type(code);
         var words = Vec<BodyOperand>.new();
         words.push(.word(ports.len().as(u32)));
@@ -907,7 +926,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.symbol(ports[i].name.*));
             words.push(.local(ports[i].local.*));
         }
-        var result = self.runtime_port(self.signature_term(t.core, 0usize)!)!;
+        var result = inferred.unwrap_or(self.runtime_port(self.signature_term(t.core, 0usize)!)!);
         if self.checking_inline.* and result == ty(TermId.ty_any) {
             result = self.observed_result(code).unwrap_or(result);
         }
@@ -932,12 +951,14 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             -- The value is still in the generator. Require an actual closed,
             -- safe expression witness with this result at capture time.
             -- A context or unsafe requirement must not be erased by Any.
-            let expected? = want else { return error ElabErr.TypeMismatch; }
-            return error ElabErr.TypeMismatch while expected.has_runtime_env() or expected.core == TermId.ty_any;
+            let expected = want.unwrap_or(ty(TermId.ty_any));
+            return error ElabErr.TypeMismatch while expected.has_runtime_env();
             let _ = self.runtime_port(expected.core)!;
             let words = [expected.core.raw_u32(), 0u32];
             let obligation = ty(fc.pool.intern(RawTermTag.contextual_code, 0u32, words.as_slice()));
-            return self.capture_splice(n, code, Slice<CodePort>.empty(), obligation);
+            return self.capture_splice(
+                n, code, Slice<CodePort>.empty(), obligation, .infer_result = expected.core == TermId.ty_any,
+            );
         }
         if fc.pool.tag_of(t.core) != RawTermTag.contextual_code {
             let name = self.printer().format(t);
@@ -1215,6 +1236,37 @@ test any_initializers_retain_the_selected_code_witness {
                 diag.ref,
             );
     std.panic.assert(invalid matches error _);
+}
+
+test captured_code_infers_generic_arguments_from_the_selected_witness {
+    var code = 0u16;
+    let defs =
+        "struct Node where T { v:T, } "
+        "fn wrap(v:T) -> Node<T> where T { Node<T> { v:v } } ";
+    let good =
+        "fn run() -> Node<Node<u8>> { const q:Type.vars.Any = do { "
+        "var acc:Type.vars.Any = '(9u8); let first = acc; acc = '(wrap(~<first>)); "
+        "let next = acc; acc = '(wrap(~<next>)); acc }; ~<q> }";
+    let body = expr_tests.program(std.fmt.format("{}{}", defs, good).as_str(), code.ref)! {
+        err => std.panic.panic("captured result failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.function_instance));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+    let invalid = [
+        "fn run() -> Node<u8> { const q:Type.vars.Any = do { "
+        "var acc:Type.vars.Any = '(9u8); acc = '(false); let prev = acc; "
+        "acc = '(wrap(~<prev>)); acc }; ~<q> }",
+        "fn run() -> Node<u8> { const q:Type.vars.Any = do { "
+        "let f:<x:u8 |- u8> = '(x); var acc:Type.vars.Any = f; let prev = acc; "
+        "acc = '(wrap(~<prev>)); acc }; ~<q> }",
+        "fn run() -> Node<u8> { const q:Type.vars.Any = do { "
+        "let f:unsafe <|-u8> = '(unsafe { 9u8 }); var acc:Type.vars.Any = f; let prev = acc; "
+        "acc = '(wrap(~<prev>)); acc }; ~<q> }",
+    ];
+    for i in 0usize..invalid.len() {
+        let source = std.fmt.format("{}{}", defs, invalid[i].*);
+        std.panic.assert(expr_tests.program(source.as_str(), code.ref).is_err());
+    }
 }
 
 test gradual_quotes_keep_the_result_of_the_selected_fragment {
