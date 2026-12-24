@@ -1227,6 +1227,63 @@ test remat_first_and_loop_depth_weighted_eviction_protect_hot_accumulators {
     std.panic.assert(weights.get(v_inner_gpr.index()).unwrap() > weights.get(v_cold.index()).unwrap());
 }
 
+test cold_loop_exits_do_not_claim_the_hot_edge_affinity_or_unison_budget {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let entry = f.add_block(.loop_depth = 2u16).unwrap();
+    let slow = f.add_block(.loop_depth = 2u16, .is_cold = true).unwrap();
+    let hot = f.add_block(.loop_depth = 2u16).unwrap();
+    let input = f.new_vreg(.gpr64).unwrap();
+    let cold_arg = f.new_vreg(.gpr64).unwrap();
+    let hot_arg = f.new_vreg(.gpr64).unwrap();
+    let cold_out = f.new_vreg(.gpr64).unwrap();
+    let hot_out = f.new_vreg(.gpr64).unwrap();
+    let cold_def = f.push_inst(1u16,
+        [MachOperand.use_reg(cold_arg, .gpr64), MachOperand.def_reg(cold_out, .gpr64)].as_slice()).unwrap();
+    let cold_use = f.push_inst(1u16, [MachOperand.use_reg(cold_out, .gpr64)].as_slice()).unwrap();
+    let hot_def = f.push_inst(1u16,
+        [MachOperand.use_reg(hot_arg, .gpr64), MachOperand.def_reg(hot_out, .gpr64)].as_slice()).unwrap();
+    let hot_use = f.push_inst(1u16, [MachOperand.use_reg(hot_out, .gpr64)].as_slice()).unwrap();
+    let blocks = Slice<MachBlockId>.empty();
+    let regs = Slice<VReg>.empty();
+    f.set_block_contents(entry, Slice<MachInstId>.empty(), [input].as_slice(),
+        [slow, hot].as_slice(), blocks, [input, input].as_slice()).unwrap();
+    f.set_block_contents(slow, [cold_def, cold_use].as_slice(), [cold_arg].as_slice(),
+        blocks, [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(hot, [hot_def, hot_use].as_slice(), [hot_arg].as_slice(),
+        blocks, [entry].as_slice(), regs).unwrap();
+    let affinity = compute_vreg_affinities(f.ref);
+    std.panic.assert_eq(affinity.get(input.index()).unwrap().unwrap(), hot_arg);
+    let weights = compute_vreg_spill_weights(f.ref);
+    std.panic.assert(weights.get(cold_out.index()).unwrap() < weights.get(hot_out.index()).unwrap());
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let result = allocate_hybrid_3tier(f.ref, target, .zen4_5, test_sched_desc).unwrap();
+    std.panic.assert_eq(result.unison_blocks_optimized, 1u32);
+    verify_allocation(f.ref, target).unwrap();
+}
+
+test automatic_tiering_uses_chordal_for_acyclic_or_low_pressure_functions {
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    for depth in 0u16..2u16 {
+        var f = MachFunc.new(luna_base.SymId.empty);
+        let block = f.add_block(.loop_depth = depth).unwrap();
+        let count = if depth == 0u16 { target.allocable_count(0usize) + 1usize } else { 1usize }
+        var insts = Vec<MachInstId>.new();
+        for _ in 0usize..count {
+            let v = f.new_vreg(.gpr64).unwrap();
+            insts.push(f.push_inst(1u16, [MachOperand.def_reg(v, .gpr64)].as_slice()).unwrap());
+            insts.push(f.push_inst(1u16, [MachOperand.use_reg(v, .gpr64)].as_slice()).unwrap());
+        }
+        let none = Slice<MachBlockId>.empty();
+        f.set_block_contents(block, insts.as_slice(), Slice<VReg>.empty(),
+            none, none, Slice<VReg>.empty()).unwrap();
+        f.spl_root = f.add_spl(.leaf_block(block)).unwrap();
+        let result = allocate_hybrid_3tier(f.ref, target, .zen4_5, test_sched_desc, .auto_select = true).unwrap();
+        std.panic.assert_eq(result.tier, HybridAllocTier.tier_c_chordal);
+        std.panic.assert_eq(result.spilled_vregs, 0u32);
+        verify_allocation(f.ref, target).unwrap();
+    }
+}
+
 test post_ra_scheduler_preserves_macro_fusion_hides_latency_and_stamps_32b_loop_align {
     var strings = StringPool.new();
     let sym = strings.intern("demo.post_ra_fuse").unwrap();

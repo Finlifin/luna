@@ -410,7 +410,8 @@ where
     return .fallback while not is_unison_eligible(func, block, cfg);
 
     let live = compute_liveness_and_next_use(func);
-    solve_live_block(func, block, target, profile, desc_of, live.ref, cfg)
+    let affinity = compute_vreg_affinities(func);
+    solve_live_block(func, block, target, profile, desc_of, live.ref, affinity.ref, cfg)
 }
 
 -- Scheduling inside a block preserves the sets of values live across
@@ -422,6 +423,7 @@ fn solve_live_block(
     profile: MicroArchProfile,
     desc_of: fn(u16) -> SchedInstDesc,
     live: *LivenessInfo,
+    vreg_affinity: *Vec<?VReg>,
     cfg: UnisonConfig,
 ) -> !RegAllocErr UnisonOutcome
 where
@@ -429,7 +431,7 @@ where
     quote alloc: lift *A,
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and modify(live)
+            and modify(live, vreg_affinity)
             and kill(func.state_view(), .heap)
             and system(),
 {
@@ -588,14 +590,13 @@ where
         saved_ready: Vec<Tuple<usize, u32>>.with_capacity(ddg.edge_count()),
     }
 
-    let vreg_affinity = compute_vreg_affinities(func);
     let table = X64ReservationTable.new(profile.issue_width());
     search_joint(
         func,
         insts,
         ddg.ref,
         target,
-        vreg_affinity.ref,
+        vreg_affinity,
         cfg,
         0usize,
         cur_order.ref,
@@ -634,12 +635,9 @@ where
     }
 
     let b_slice = func.blocks.get(block.index()).unwrap().insts;
-    var reordered = Vec<MachInstId>.new();
+    -- insts is a private snapshot, independent of the destination range.
     for i in 0usize..state.best_order.len() {
-        reordered.push(insts[state.best_order.get(i).unwrap()].*);
-    }
-    for i in 0usize..reordered.len() {
-        func.block_insts.set(b_slice.start_usize() + i, reordered.get(i).unwrap());
+        func.block_insts.set(b_slice.start_usize() + i, insts[state.best_order.get(i).unwrap()].*);
     }
 
     let layout = compute_frame_layout(func, target)! {

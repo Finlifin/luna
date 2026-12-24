@@ -214,7 +214,8 @@ fn compile_flow_to_allocated_mach(
     -- Both allocators return materialized operands. The hybrid allocator
     -- verifies its final solution internally, including any Unison edits.
     let uarch = microarch_for(opts.target_cpu);
-    if plan.joint_ra_sched.*.unwrap_or(.auto_select) == .ssa_chordal {
+    let ra_mode = plan.joint_ra_sched.*.unwrap_or(.auto_select);
+    if ra_mode == .ssa_chordal {
         let _ch = allocate_chordal(mfunc.ref, reg_target)! {
             e => {
                 let dmsg = std.fmt.format("allocate_chordal failed: {}", e'tag_name);
@@ -234,6 +235,7 @@ fn compile_flow_to_allocated_mach(
             uarch,
             x86_post_ra_desc,
             .spl_cfg = SplDpConfig {},
+            .auto_select = ra_mode == .auto_select,
         )! {
             e => {
                 let dmsg = std.fmt.format("allocate_hybrid_3tier failed: {}", e'tag_name);
@@ -514,6 +516,7 @@ fn compile_x86_synth_unit(
         uarch,
         x86_post_ra_desc,
         .spl_cfg = SplDpConfig {},
+        .auto_select = true,
     )! {
         e => {
             let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);

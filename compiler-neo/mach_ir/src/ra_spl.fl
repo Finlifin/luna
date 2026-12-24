@@ -8,12 +8,11 @@
 use errors.{MachErr, RegAllocErr}
 use frame.{FrameLayout, compute_frame_layout}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, SplNodeId, VReg}
-use ir.{MachFunc, RegTargetConfig, SplKind}
+use ir.{MachBlock, MachFunc, RegTargetConfig, SplKind}
 use ra_chordal.{
     EdgePeerAvoid,
     LivenessInfo,
     allocate_chordal,
-    compute_block_last_use_inst,
     compute_dom_preorder,
     compute_inst_clobber_mask,
     compute_liveness_and_next_use,
@@ -618,6 +617,36 @@ pub struct HybridAllocResult {
 
 derive Clone, Copy, Eq, Debug for HybridAllocResult;
 
+-- A one-instruction loop has no alternative order. Leave it and cold
+-- paths with their initial allocation, even inside a hot loop.
+pure fn hot_candidate(blk: MachBlock) -> bool {
+    blk.loop_depth > 0u16 and not blk.is_cold and blk.insts.len > 1u32
+}
+
+-- Use the total number of virtual registers in each bank as a cheap
+-- upper bound on simultaneous pressure. Chordal still enforces ties,
+-- fixed registers and call clobbers when this bound fits.
+fn prefer_chordal(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+) -> bool
+where A :- Allocator, quote alloc: lift *A
+{
+    var pressure = Array<usize, 4usize>.from_repeat(0usize);
+    for vi in 0usize..func.vreg_count() {
+        let bank = func.vreg_classes.get(vi).unwrap().bank_index();
+        pressure[bank].* += 1usize;
+        if pressure[bank].* > target.allocable_count(bank) {
+            for bi in 0usize..func.block_count() {
+                let blk = func.blocks.get(bi).unwrap();
+                return false while not blk.is_cold and blk.loop_depth > 0u16;
+            }
+            return true;
+        }
+    }
+    true
+}
+
 -- Full 3-Tier Hybrid SSA Register Allocator orchestrator:
 --   1. Tier A: SPL Grammatical DP (exact zero-spill coalescing along `func.spl_root`,
 --      rolling back cleanly via `MachTx` on any threshold/pressure fallback).
@@ -634,6 +663,7 @@ pub fn allocate_hybrid_3tier(
     desc_of: fn(u16) -> SchedInstDesc,
     .spl_cfg: SplDpConfig = SplDpConfig {},
     .unison_cfg: UnisonConfig = UnisonConfig {},
+    .auto_select: bool = false,
 ) -> !RegAllocErr HybridAllocResult
 where
     A :- Allocator,
@@ -658,7 +688,8 @@ where
         reused_spill_slots: 0u32,
     }
 
-    if func.spl_root.*.is_some() {
+    let direct = auto_select and prefer_chordal(func, target);
+    if not direct and func.spl_root.*.is_some() {
         let spl_out = allocate_spl_dp(func, target, .cfg = spl_cfg)!;
         spl_out match {
             .solved { total_cost: _, states_explored: _, coalesced_copies, frame } => {
@@ -684,9 +715,9 @@ where
     -- second whole-function liveness matrix for those functions.
     let nb = func.block_count();
     var first = nb;
-    if func.vreg_count() <= unison_cfg.max_vregs {
+    if not direct and func.vreg_count() <= unison_cfg.max_vregs {
         for bi in 0usize..nb {
-            continue while func.blocks[bi].loop_depth.* == 0u16;
+            continue while not hot_candidate(func.blocks.get(bi).unwrap());
             if is_unison_eligible(func, MachBlockId.from_index(bi).unwrap(), unison_cfg) {
                 first = bi;
                 break;
@@ -695,34 +726,41 @@ where
     }
     if first < nb {
         let live = compute_liveness_and_next_use(func);
+        -- Intra-block reordering preserves affinity weights and boundary
+        -- liveness. Resolve ties in the original instruction order.
+        let affinity = compute_vreg_affinities(func);
+        var saved_insts = Vec<MachInstId>.new();
+        var saved_assigned = Vec<?PhysLoc>.with_capacity(func.vreg_assigned.len());
+        var last_use = Vec<i32>.with_capacity(func.vreg_count());
+        var edited = Vec<bool>.new();
+        if not func.edits.is_empty() {
+            for _ in 0usize..nb {
+                edited.push(false);
+            }
+            for ei in 0usize..func.edits.len() {
+                edited.set(func.edits.get(ei).unwrap().block.index(), true);
+            }
+        }
         for bi in first..nb {
             let bid = MachBlockId.from_index(bi).unwrap();
             let blk = func.blocks.get(bi).unwrap();
-            continue while blk.loop_depth == 0u16;
+            continue while not hot_candidate(blk) or edited.get(bi).unwrap_or(false);
             continue while not is_unison_eligible(func, bid, unison_cfg);
-            var has_block_edits = false;
-            for ei in 0usize..func.edits.len() {
-                if func.edits.get(ei).unwrap().block == bid {
-                    has_block_edits = true;
-                    break;
-                }
-            }
-            continue while has_block_edits;
 
             -- Snapshot block instructions and current vreg assignments before speculative Unison solve.
             let b_slice = blk.insts;
-            var saved_insts = Vec<MachInstId>.new();
+            saved_insts.clear();
             for k in 0usize..b_slice.len_usize() {
                 saved_insts.push(func.block_insts.get(b_slice.start_usize() + k).unwrap());
             }
-            var saved_assigned = Vec<?PhysLoc>.new();
+            saved_assigned.clear();
             for vi in 0usize..func.vreg_assigned.len() {
                 saved_assigned.push(func.vreg_assigned.get(vi).unwrap());
             }
 
             -- Identify strictly block-local VRegs (defined in `bid`, NOT live-out, NOT edge-args)
             -- and clear their assignment so Unison jointly optimizes both schedule and local RA.
-            let last_use = compute_block_last_use_inst(func, live.ref, bid);
+            fill_block_last_use_inst(func, live.ref, bid, last_use.ref);
             let n_local = b_slice.len_usize();
             for k in 0usize..n_local {
                 let iid = saved_insts.get(k).unwrap();
@@ -740,7 +778,7 @@ where
                 }
             }
 
-            let u_res = solve_live_block(func, bid, target, profile, desc_of, live.ref, unison_cfg) match {
+            let u_res = solve_live_block(func, bid, target, profile, desc_of, live.ref, affinity.ref, unison_cfg) match {
                 v! => v,
                 error _ => .fallback,
             }

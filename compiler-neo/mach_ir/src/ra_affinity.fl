@@ -4,7 +4,7 @@
     (`EdgePeerAvoid`), and soft-avoid physical register selection.
 -}
 use ids.{MachBlockId, PReg, VReg}
-use ir.{MachFunc, RegTargetConfig}
+use ir.{MachBlock, MachFunc, RegTargetConfig}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -16,6 +16,13 @@ pub pure fn loop_depth_weight(depth: u16) -> u64 {
         w = w *% 10u64;
     }
     w
+}
+
+-- A failure path can be nested in a loop without executing on each
+-- iteration. Its operands compete at the baseline frequency.
+pure fn block_weight(blk: MachBlock) -> u64 {
+    return 1u64 while blk.is_cold;
+    loop_depth_weight(blk.loop_depth) *% blk.exec_weight.max(1u32).as(u64)
 }
 
 -- Compute loop-depth-weighted spill cost per VReg (higher = keep in register!).
@@ -37,8 +44,7 @@ where
     for bi in 0usize..nb {
         let bid = MachBlockId.from_index(bi).unwrap();
         let blk = func.blocks.get(bi).unwrap();
-        let exec_w = if blk.exec_weight == 0u32 { 1u64 } else { blk.exec_weight.as(u64) }
-        let base_w = loop_depth_weight(blk.loop_depth) *% exec_w;
+        let base_w = block_weight(blk);
         let block_w = if base_w > CAP { CAP } else { base_w }
 
         let params = func.block_param_slice(bid);
@@ -65,11 +71,12 @@ where
 
         let succs = func.block_succ_slice(bid);
         for si in 0usize..succs.len() {
+            let edge_w = if func.blocks.get(succs[si].*.index()).unwrap().is_cold { 1u64 } else { block_w }
             let args = func.block_edge_args_for_succ(bid, si);
             for ai in 0usize..args.len() {
                 let vi = args[ai].*.index();
                 let cur = weights.get(vi).unwrap();
-                weights.set(vi, if cur + block_w > CAP { CAP } else { cur + block_w });
+                weights.set(vi, if cur + edge_w > CAP { CAP } else { cur + edge_w });
             }
         }
     }
@@ -109,8 +116,7 @@ where
     for bi in 0usize..nb {
         let bid = MachBlockId.from_index(bi).unwrap();
         let blk = func.blocks.get(bi).unwrap();
-        let exec_w = if blk.exec_weight == 0u32 { 1u64 } else { blk.exec_weight.as(u64) }
-        let w_edge = loop_depth_weight(blk.loop_depth) *% exec_w;
+        let w_edge = block_weight(blk);
 
         -- 1. Copy & directional tied-operand affinities within instructions.
         let insts = func.block_inst_slice(bid);
@@ -184,7 +190,7 @@ where
             } else {
                 2u64
             }
-            let phi_w = w_edge *% loop_boost;
+            let phi_w = if blk.is_cold or sblk.is_cold { 1u64 } else { w_edge *% loop_boost }
             let params = func.block_param_slice(sid);
             let args = func.block_edge_args_for_succ(bid, si);
             for pi in 0usize..params.len() {
