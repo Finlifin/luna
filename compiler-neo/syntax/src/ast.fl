@@ -415,24 +415,34 @@ where
         TokenId.new(bits'bitvec[32..64].as(u32))
     }
 
-    fn links(*self, id: AstId) -> AstLinks =
-        self.cold.col_get(.links, id.index()).unwrap_or(AstLinks.EMPTY);
+    fn links(*self, id: AstId) -> AstLinks {
+        let row? = self.cold.col_ptr(.links, id.index()) else { return AstLinks.EMPTY; }
+        row.*
+    }
 
-    pub fn focus_token(*self, id: AstId) -> ?TokenId = self.links(id).focus;
+    fn child_range(*self, id: AstId) -> ExtraSlice {
+        let row? = self.cold.col_ptr(.links, id.index()) else { return ExtraSlice.EMPTY; }
+        row.children.*
+    }
+
+    pub fn focus_token(*self, id: AstId) -> ?TokenId {
+        let row = self.cold.col_ptr(.links, id.index())?;
+        row.focus.*
+    }
 
     pub fn token_kind(*self, tok: TokenId) -> ?TokenKind {
-        let atom? = self.atoms.get(tok.index()) else { return null; }
-        atom.kind
+        let atom = self.atoms.get_ref(tok.index())?;
+        atom.kind.*
     }
 
     pub fn token_span(*self, tok: TokenId) -> ?luna_base.DiagSpan {
-        let atom = self.atoms.get(tok.index())?;
-        luna_base.DiagSpan.new(file, atom.start, atom.len)
+        let atom = self.atoms.get_ref(tok.index())?;
+        luna_base.DiagSpan.new(file, atom.start.*, atom.len.*)
     }
 
     pub fn token_text(*self, tok: TokenId) -> &map.buffer() ?str {
-        let atom? = self.atoms.get(tok.index()) else { return null; }
-        map.slice_bytes(file, atom.start.as(usize), atom.end().as(usize))
+        let atom = self.atoms.get_ref(tok.index())?;
+        map.slice_bytes(file, atom.start.*.as(usize), (atom.start.* + atom.len.*).as(usize))
     }
 
     pub fn symbol(*self, id: AstId) -> ?SymId {
@@ -440,14 +450,15 @@ where
             let data? = self.raw_data(id) else { return null; }
             return SymId.new(data'bitvec[0..32].as(u32));
         }
-        self.links(id).name
+        let row = self.cold.col_ptr(.links, id.index())?;
+        row.name.*
     }
 
     pub fn child_count(*self, id: AstId) -> usize {
         self.tag(id) match {
             .expr_binary? or .expr_sep_binary? => 2usize,
             .expr_paren? or .pat_paren? => 1usize,
-            _ => self.links(id).children.len_usize(),
+            _ => self.child_range(id).len_usize(),
         }
     }
 
@@ -461,7 +472,7 @@ where
                 AstId.new(data'bitvec[32..64].as(u32))
             },
             _ => {
-                let range = self.links(id).children;
+                let range = self.child_range(id);
                 return null while idx >= range.len_usize();
                 let raw? = self.extra.get(range.start_usize() + idx) else { return null; }
                 AstId.new(raw)
@@ -470,7 +481,8 @@ where
     }
 
     fn header(*self, id: AstId) -> ?Header {
-        let idx? = self.links(id).header else { return null; }
+        let row = self.cold.col_ptr(.links, id.index())?;
+        let idx? = row.header.* else { return null; }
         self.modifiers.get(idx.as(usize))
     }
 
