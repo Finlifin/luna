@@ -3681,6 +3681,47 @@ test native_opt_capture_ignores_unreferenced_bindings {
     std.panic.assert_eq(capture_stores("scoped", scoped), stores);
 }
 
+test native_opt_arm_binding_wide {
+    -- Each invocation owns its new bindings. The nested handler must
+    -- see the current descriptor and both words of each integer, while
+    -- the address-taken outer counter remains shared.
+    let source =
+        "effect step(v: i32) -> i32;\n"
+        "effect sample(x: i32) -> i32;\n"
+        "fn twice() -> #step i32 {\n"
+        "    step(2i32)# + step(3i32)#\n"
+        "}\n"
+        "fn read() -> #sample i32 {\n"
+        "    sample(1i32)#\n"
+        "}\n"
+        "fn increase(p: *i128) {\n"
+        "    p.* += 1i128;\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var calls = 0i128;\n"
+        "    let total = twice()# {\n"
+        "        step(v) => {\n"
+        "            let name = if v == 2i32 { \"east\" } else { \"north\" }\n"
+        "            let high = 18446744073709551616u128 + v.as(u128);\n"
+        "            let signed = -18446744073709551616i128 - v.as(i128);\n"
+        "            increase(calls.ref);\n"
+        "            let nested = read()# {\n"
+        "                sample(x) => {\n"
+        "                    if name == \"east\" {\n"
+        "                        (high - 18446744073709551616u128).as(i32) + x\n"
+        "                    } else {\n"
+        "                        (0i128 - (signed + 18446744073709551616i128)).as(i32) + 2i32 * x\n"
+        "                    }\n"
+        "                },\n"
+        "            };\n"
+        "            nested\n"
+        "        },\n"
+        "    };\n"
+        "    total + calls.as(i32) + 32i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-arm-binding-wide", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_arm_binding_float {
     let source =
         "effect step(v: i32) -> i32;\n"

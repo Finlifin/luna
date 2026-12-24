@@ -1464,9 +1464,12 @@ impl FlowLowerer {
         return while self.arm_out_ptr.*.is_none() or self.active_cont_cell.*.is_some()
             or self.slot_states.get(i) != SlotState.eligible;
         let t = ty.term();
-        let scalar = is_signed_int_term(t) or is_unsigned_int_term(t)
-            or t == TermId.ty_f32 or t == TermId.ty_f64;
-        return while not scalar or t == TermId.ty_i128 or t == TermId.ty_u128;
+        -- A string binding owns its descriptor, not the text. Wide
+        -- integers and descriptors still require a full-size snapshot
+        -- until the same escape and loop checks as other locals pass.
+        let by_value = is_signed_int_term(t) or is_unsigned_int_term(t)
+            or t == TermId.ty_f32 or t == TermId.ty_f64 or t == TermId.ty_str;
+        return while not by_value;
         for j in 0usize..self.drop_cells.len() {
             let cell = self.drop_cells.get(j).unwrap();
             return while not cell.temporary and cell.subject == i.as(u32);
