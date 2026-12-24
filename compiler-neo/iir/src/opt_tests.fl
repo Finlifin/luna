@@ -293,3 +293,18 @@ test shared_request_requires_a_handler_on_each_path {
     ir.effect_row = tests.operation_row(pool.ref, 7u32);
     verify_iir_unit(ir.ref, pool.ref).unwrap();
 }
+
+test finalizing_after_discovery_matches_immediate_optimization_hashes {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var direct = empty(ty);
+    var pending = empty(ty);
+    direct.root = literal(direct.ref, RawIirOp.lit_u64, 42u64, ty);
+    pending.root = literal(pending.ref, RawIirOp.lit_u64, 42u64, ty);
+    run_iir_opt_passes(direct.ref, pool.ref, 3u8);
+    run_iir_opt_passes(pending.ref, pool.ref, 3u8, .pending_discovery = true);
+    std.panic.assert(direct.content_hash != pending.content_hash);
+    pending.refresh_hash(pool.ref);
+    std.panic.assert_eq(direct.content_hash, pending.content_hash);
+    std.panic.assert_eq(direct.abi_sig_hash, pending.abi_sig_hash);
+}

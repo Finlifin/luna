@@ -455,7 +455,9 @@ fn instances(
     return error DriverErr.InvalidRequest while queue.len() == 0usize;
     var units = Vec<IirUnit>.new();
 
-    let batch_hash = opts.opt_level == 0u8 and dump.is_none() and bindings.pipeline.jobs.is_empty();
+    -- Dumps and projection callbacks observe the current unit immediately.
+    -- Otherwise all levels can finalize fingerprints after discovery.
+    let batch_hash = dump.is_none() and bindings.pipeline.jobs.is_empty();
     var options = option_cases.Discovery {}
     var dispatch = dynamic_methods.Discovery {}
     while queue.next() is item? do {
@@ -470,7 +472,9 @@ fn instances(
         }
 
         if opts.opt_level > 0u8 {
-            luna_iir.run_iir_opt_passes(unit.ref, fc.pool, opts.opt_level);
+            luna_iir.run_iir_opt_passes(
+                unit.ref, fc.pool, opts.opt_level, .pending_discovery = batch_hash,
+            );
             gate(fc, unit.ref, "optimized IIR verification")!;
         }
         dispatch.discover(queue.ref, unit.ref)!;
@@ -482,7 +486,7 @@ fn instances(
             }
         }
 
-        -- The optimized path already sealed the unit after its final pass.
+        -- Immediate observers need the final fingerprint before dispatch.
         if not batch_hash {
             if opts.opt_level == 0u8 and dump.is_none() {
                 unit.refresh_hash(fc.pool);

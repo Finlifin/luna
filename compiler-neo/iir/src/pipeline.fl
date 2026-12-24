@@ -259,7 +259,14 @@ use opt_bitvec.fold_bitvec;
 use opt_inline_effects.inline_effects;
 use opt_scan.mark_byte_scans;
 
-pub fn run_iir_opt_passes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool, opt_level: u8)
+pub fn run_iir_opt_passes(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    opt_level: u8,
+    -- As in lower_body, a pending unit stays private to the discovery
+    -- queue until its owner refreshes the final content and ABI hashes.
+    .pending_discovery: bool = false,
+)
 where
     A :- Allocator,
     quote alloc: lift *A,
@@ -274,5 +281,5 @@ where
     let _ = inline_effects(unit, pool);
     let _ = fold_bitvec(unit, pool);
     let _ = mark_byte_scans(unit, pool);
-    unit.refresh_hash(pool);
+    if not pending_discovery { unit.refresh_hash(pool); }
 }
