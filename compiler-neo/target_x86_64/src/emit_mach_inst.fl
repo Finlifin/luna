@@ -793,10 +793,29 @@ where
             true
         },
         .float_unary => {
-            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
-            let src = resolve_operand_gpr(func, ops[1usize].*)!;
             let un_op = FlowFloatUnOp.from_code(ops[2usize].*.payload).unwrap_or(FlowFloatUnOp.neg);
             let width_bits = if ops.len() > 3usize { ops[3usize].*.payload } else { 64u32 }
+            let keep = ops[0usize].*.reg_class == RegClass.vec128;
+            let vector = ops[1usize].*.reg_class == RegClass.vec128;
+            if vector or keep {
+                return error X86CodegenErr.InvalidMachOperand while un_op != .sqrt;
+                let single = width_bits == 32u32;
+                let scratch = XmmReg.from_u8(14u8).unwrap();
+                let src = if vector {
+                    resolve_operand_ymm(func, ops[1usize].*)!.as_xmm()
+                } else {
+                    code.try_load_f_xmm(scratch, resolve_operand_gpr(func, ops[1usize].*)!, single)!;
+                    scratch
+                }
+                let dst = if keep { resolve_operand_ymm(func, ops[0usize].*)!.as_xmm() } else { scratch }
+                code.try_scalar_vex(0x51u8, single, dst, src, src)!;
+                if not keep {
+                    code.try_store_f_xmm(resolve_operand_gpr(func, ops[0usize].*)!, dst, single)!;
+                }
+                return true;
+            }
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
             map_enc(code.try_emit_float_unary_gp(dst, src, un_op, width_bits))!;
             true
         },
@@ -832,10 +851,16 @@ where
             true
         },
         .float_conv => {
-            let src = resolve_operand_gpr(func, ops[1usize].*)!;
             let kind? = FlowScalarConvKind.from_code(ops[2usize].*.payload) else {
                 return error X86CodegenErr.MachIrFailure;
             }
+            if ops[1usize].*.reg_class == RegClass.vec128 {
+                let src = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
+                let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+                map_enc(code.try_float_to_int(dst, src, kind))!;
+                return true;
+            }
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
             if ops[0usize].*.reg_class == RegClass.vec128 {
                 let dst = resolve_operand_ymm(func, ops[0usize].*)!.as_xmm();
                 map_enc(code.try_emit_float_conv_xmm(dst, src, kind, Gpr64.r11))!;

@@ -590,6 +590,25 @@ test float_equality_spilled_to_scratch_keeps_ordered_result {
     }
 }
 
+test float_to_unsigned_preserves_the_high_half_in_spill_registers {
+    let kinds = [FlowScalarConvKind.f32_to_u64, FlowScalarConvKind.f64_to_u64];
+    for i in 0usize..kinds.len() {
+        var code = CodeBuffer.new();
+        code.try_emit_float_conv_gp(Gpr64.r11, Gpr64.r11, kinds[i].*)! {
+            _ => std.panic.panic("float conversion failed"),
+        }
+        code.resolve_fixups()! { _ => std.panic.panic("unresolved conversion branch"), }
+        -- CVTTSS2SI/CVTTSD2SI r11, xmm14 followed by BTC r11, 63.
+        let tail = [
+            if i == 0usize { 0xF3u8 } else { 0xF2u8 }, 0x4Du8, 0x0Fu8, 0x2Cu8, 0xDEu8,
+            0x49u8, 0x0Fu8, 0xBAu8, 0xFBu8, 63u8,
+        ];
+        let bytes = code.as_bytes();
+        let offset = bytes.len() - tail.len();
+        for j in 0usize..tail.len() { std.panic.assert_eq(bytes[offset + j].*, tail[j].*); }
+    }
+}
+
 test unsigned_float_conversion_preserves_the_low_bit_in_spill_registers {
     let kinds = [FlowScalarConvKind.u64_to_f32, FlowScalarConvKind.u64_to_f64];
     for i in 0usize..kinds.len() {
@@ -14240,30 +14259,30 @@ test scalar_float_f32_f64_ops_cmp_conv_round_tpde_and_max_opt {
         .panic
         .assert(builtin.math.bit_and(tpde_out.product.header.ipra.vec_clobber_mask, 0xC000u16) != 0u16);
 
-    -- Only the final narrowing has a comparison as its sole consumer.
-    -- Earlier conversions feed other conversions through GP bit slots.
+    -- Each float-to-integer conversion consumes its predecessor in XMM.
+    -- The last narrowing also feeds the final comparison directly.
     let avx = lower_flow_to_mach_x86(
         g.ref,
         IselConfig { call_conv: CallingConv.sysv64, features: IsaFeatureMask.x86_64_v3() },
     )! {
         _ => std.panic.panic("AVX2 scalar float selection failed"),
     }
-    var direct = 0usize;
-    var via_gp = 0usize;
+    let gp = RegClass.gpr64;
+    let fp = RegClass.vec128;
+    let classes = [fp, gp, fp, gp, fp, gp, fp, gp, gp, fp];
+    var index = 0usize;
     for ii in 0usize..avx.inst_count() {
         let id = MachInstId.from_index(ii).unwrap();
         continue while avx.inst_row(id).unwrap().opcode != X86MachOp.float_conv.code();
         let ops = avx.inst_operands(id);
-        if ops[0usize].*.reg_class == RegClass.vec128 {
-            std.panic.assert_eq(ops[2usize].*.payload, FlowScalarConvKind.f64_to_f32.code());
-            direct += 1usize;
-        } else {
-            std.panic.assert(ops[0usize].*.reg_class == RegClass.gpr64);
-            via_gp += 1usize;
-        }
+        let (expected, _) = convs[index].*;
+        std.panic.assert_eq(ops[2usize].*.payload, expected.code());
+        std.panic.assert(ops[0usize].*.reg_class == classes[index].*);
+        let source = if index == 0usize { gp } else { classes[index - 1usize].* }
+        std.panic.assert(ops[1usize].*.reg_class == source);
+        index += 1usize;
     }
-    std.panic.assert_eq(direct, 1usize);
-    std.panic.assert_eq(via_gp + direct, convs.len());
+    std.panic.assert_eq(index, convs.len());
 
     -- Track 2 max-opt ISel + Chordal RA + verify_allocation + emit_mach on baseline SSE2
     var mfunc = lower_flow_to_mach_x86(

@@ -2052,16 +2052,19 @@ where
                 .packet_aux(pkt, 1usize)
                 .unwrap_or_else(|| scalar_float_bit_width(hot.result_ty).unwrap_or(64u32));
         let s_r = self.try_get_val_vreg(src_v, RegClass.gpr64)!;
-        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let keep = self.features.avx2.* and un_op == .sqrt and self.scalar_xmm_only(out_slot);
+        let src_class = self.func.vreg_class(s_r).unwrap();
+        let dst_class = if keep { RegClass.vec128 } else { RegClass.gpr64 }
+        let dst = self.try_get_node_vreg(out_slot, dst_class)!;
         var flags = MachInstFlags.empty();
-        flags.defs_flags = true;
+        flags.defs_flags = un_op != .sqrt;
         let id = self
             .func
             .try_push_inst(
                 X86MachOp.float_unary.code(),
                 [
-                    MachOperand.def_reg(dst, RegClass.gpr64),
-                    MachOperand.use_reg(s_r, RegClass.gpr64),
+                    MachOperand.def_reg(dst, dst_class),
+                    MachOperand.use_reg(s_r, src_class),
                     MachOperand.imm_i32(un_op.code().as(i32)),
                     MachOperand.imm_i32(width_bits.as(i32)),
                 ]
@@ -2185,7 +2188,7 @@ where
                     X86MachOp.float_conv.code(),
                     [
                         MachOperand.def_reg(dst, cls),
-                        MachOperand.use_reg(s_r, RegClass.gpr64),
+                        MachOperand.use_reg(s_r, self.func.vreg_class(s_r).unwrap()),
                         MachOperand.imm_i32(conv_kind.as(i32)),
                     ]
                         .as_slice(),

@@ -1349,6 +1349,14 @@ impl FlowScalarConvKind {
         Self.try_from(raw.as(u8))
     }
 
+    pub pure fn float_to_int_source_bits(self) -> ?u32 {
+        self match {
+            .f32_to_i64 or .f32_to_u64 or .f32_to_u8_sat or .f32_to_u16_sat or .f32_to_u32_sat => 32u32,
+            .f64_to_i64 or .f64_to_u64 or .f64_to_u8_sat or .f64_to_u16_sat or .f64_to_u32_sat => 64u32,
+            _ => null,
+        }
+    }
+
     pub pure fn name(self) -> str {
         self match {
             .identity => "identity",

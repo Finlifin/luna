@@ -1456,6 +1456,29 @@ test native_opt_immediate_store_widths {
     assert_native_tpde_and_max_opt_exit("opt-immediate-stores", source, 42i32, .sysroot = "library");
 }
 
+test max_opt_float_conversions_preserve_live_sqrt_products {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn sample(x: f32, y: f64) -> bool {\n"
+        "    let small = (x + 5.0f32).sqrt() * 75.0f32;\n"
+        "    let large = y.sqrt() * 1000000000.0f64;\n"
+        "    let a = small.as(u8);\n"
+        "    let b = large.as(u32);\n"
+        "    return false while a != 255u8 or b != 4294967295u32;\n"
+        "    return false while small.as(i32) != 300i32 or large.as(u64) != 5000000000u64;\n"
+        "    small + 1.0f32 == 301.0f32 and large - 1.0f64 == 4999999999.0f64\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn root(x: f64) -> f64 = (x + 1.0f64).sqrt();\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while not sample(11.0f32, 25.0f64);\n"
+        "    return 2i32 while sample(20.0f32, 25.0f64);\n"
+        "    return 3i32 while root(35.0f64) != 6.0f64;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("fp-root-product", source, 42i32, .sysroot = "library");
+}
+
 test max_opt_float_conversions_saturate_narrow_unsigned_results {
     let source =
         "^attrs.compilation.inline_never\n"

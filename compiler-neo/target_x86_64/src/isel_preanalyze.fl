@@ -18,7 +18,7 @@
        exact `join_bb`/`exit_bb` block parameters for every `region_out` projection.
 -}
 use isel_state.{IselState, xmm_binary}
-use luna_flow_ir.{FlowGraph, FlowIntBinOp, FlowNodeId, FlowOpKind, FlowPacket, FlowRegionId, FlowValId}
+use luna_flow_ir.{FlowFloatUnOp, FlowScalarConvKind, FlowGraph, FlowIntBinOp, FlowNodeId, FlowOpKind, FlowPacket, FlowRegionId, FlowValId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -569,6 +569,10 @@ where
 
             let scalar_fp = self.features.avx2.* and (
                 (hot.op == .float_binary and xmm_binary(graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX)))
+                or (hot.op == .float_unary and graph.packet_aux(pkt, 0usize) == FlowFloatUnOp.sqrt.code())
+                or (hot.op == .scalar_conv and graph.packet_aux(pkt, 0usize)
+                    .and_then(|c| FlowScalarConvKind.from_code(c))
+                    .and_then(|k| k.float_to_int_source_bits()).is_some())
                 or (hot.op == .scalar_cmp and (graph.packet_aux(pkt, 1usize) == 32u32 or graph.packet_aux(pkt, 1usize) == 64u32))
             );
             let is_gamma_br = hot.op == .gamma_branch

@@ -1024,6 +1024,15 @@ where
         deliver_alloc<alloc>(self.try_cqo())
     }
 
+    -- BTC r64, imm8 (0F BA /7).
+    fn try_btc_ri8(*self, dst: Gpr64, bit: u8) -> !AllocErr void {
+        self.try_emit_rex_opt(1, 0, 0, dst.hi1(), false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xBAu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(7, dst.low3()).to_u8())!;
+        self.try_emit_u8(bit)!;
+    }
+
     fn try_shift_ri8(*self, is64: bool, ext: BitVec<3>, dst: Gpr64, count: u8) -> !AllocErr void {
         let w: BitVec<1> = if is64 { 1 } else { 0 }
         self.try_emit_rex_opt(w, 0, 0, dst.hi1(), false)!;

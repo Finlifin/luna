@@ -1035,7 +1035,6 @@ where
                 and system(),
     {
         let x14 = XmmReg.from_u8(14u8).unwrap();
-        let x15 = XmmReg.from_u8(15u8).unwrap();
         kind match {
             .identity => {
                 if dst != src {
@@ -1048,18 +1047,45 @@ where
                 let is_f32 = kind matches .f64_to_f32 or .i64_to_f32 or .u64_to_f32;
                 self.try_store_f_xmm(dst, x14, is_f32)!;
             },
-            .f32_to_i64 => {
-                self.try_movd_xr(x14, src)!;
-                self.try_cvttss2si_r64x(dst, x14)!;
+            _ => {
+                let bits = kind.float_to_int_source_bits().ok_or(X86EncodeErr.InvalidRegisterForEncoding)!;
+                self.try_load_f_xmm(x14, src, bits == 32u32)!;
+                self.try_float_to_int(dst, x14, kind)!;
             },
-            .f64_to_i64 => {
-                self.try_movq_xr(x14, src)!;
-                self.try_cvttsd2si_r64x(dst, x14)!;
-            },
+        }
+    }
+
+    fn try_float_to_int(
+        *self,
+        dst: Gpr64,
+        src: XmmReg,
+        kind: FlowScalarConvKind,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.label_storage_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        if kind == .f32_to_i64 { self.try_cvttss2si_r64x(dst, src)!; return; }
+        if kind == .f64_to_i64 { self.try_cvttsd2si_r64x(dst, src)!; return; }
+        let x14 = XmmReg.from_u8(14u8).unwrap();
+        let x15 = XmmReg.from_u8(15u8).unwrap();
+        -- Unsigned conversions modify the input. Preserve live SSA
+        -- operands and copy spills before reusing the second scratch.
+        if src != x14 { self.try_vmovdqu_xx(x14, src)!; }
+        kind match {
             .f32_to_u8_sat or .f64_to_u8_sat or .f32_to_u16_sat or .f64_to_u16_sat
             or .f32_to_u32_sat or .f64_to_u32_sat => {
                 let single = kind matches .f32_to_u8_sat or .f32_to_u16_sat or .f32_to_u32_sat;
-                self.try_load_f_xmm(x14, src, single)!;
                 -- PXOR. MAX with zero as the second operand also selects
                 -- zero for unordered input. Both bounds then fit in i64.
                 self.try_sse_scalar_xx(0x66u8, 0xEFu8, x15, x15)!;
@@ -1090,7 +1116,6 @@ where
                 let is_f32 = kind == .f32_to_u64;
                 let ge_lbl = self.try_alloc_label()!;
                 let done_lbl = self.try_alloc_label()!;
-                self.try_load_f_xmm(x14, src, is_f32)!;
                 if is_f32 {
                     self.try_mov_ri32(Gpr64.r11, 0x5F00_0000u32)!; -- 2^63 as f32
                     self.try_movd_xr(x15, Gpr64.r11)!;
@@ -1115,10 +1140,12 @@ where
                     self.try_subsd(x14, x15)!;
                     self.try_cvttsd2si_r64x(dst, x14)!;
                 }
-                self.try_mov_ri64(Gpr64.r11, 0x8000_0000_0000_0000u64)!;
-                self.try_xor_rr64(dst, Gpr64.r11)!;
+                -- Restore the high bit in place. A spill may assign dst
+                -- to r11, so loading an XOR mask there loses the result.
+                self.try_btc_ri8(dst, 63u8)!;
                 self.bind_label(done_lbl)!;
             },
+            _ => return error X86EncodeErr.InvalidRegisterForEncoding,
         }
     }
 }
