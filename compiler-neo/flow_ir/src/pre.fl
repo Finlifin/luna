@@ -24,7 +24,7 @@
 -}
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
-use ids.{FlowNodeId, FlowRegionId, FlowValId, SplNodeId, StateChainId}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, NestNodeId, SplNodeId, StateChainId}
 use lospre.{
     LospreCandidate,
     LospreConfig,
@@ -86,6 +86,7 @@ pub struct PreReport {
     pub pre_gamma_hoists: u32,
     pub arm_merges_emitted: u32,
     pub theta_hoists: u32,
+    pub loads_sunk: u32,
     pub skipped_high_pressure: u32,
     pub skipped_not_profitable: u32,
     pub skipped_unsafe: u32,
@@ -105,13 +106,14 @@ impl PreReport {
         pre_gamma_hoists: 0u32,
         arm_merges_emitted: 0u32,
         theta_hoists: 0u32,
+        loads_sunk: 0u32,
         skipped_high_pressure: 0u32,
         skipped_not_profitable: 0u32,
         skipped_unsafe: 0u32,
     }
 
     pub pure fn total_transformed(self) -> u32 {
-        self.pre_gamma_hoists + self.arm_merges_emitted + self.theta_hoists
+        self.pre_gamma_hoists + self.arm_merges_emitted + self.theta_hoists + self.loads_sunk
     }
 }
 
@@ -936,6 +938,142 @@ where
     FlowValId.out_at(ro_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!
 }
 
+-- A non-trapping read of immutable storage can follow the branch
+-- which demands its value. Restrict the base to a region argument,
+-- so placing the read first in the destination never crosses its
+-- definition. Only the pointer word is stable, not its pointee.
+fn record_load_use(
+    nesting: *NestingTree<.A = A, .allocator = alloc>,
+    sites: *Vec<?NestNodeId, .A = A, .allocator = alloc>,
+    value: FlowValId,
+    region: FlowRegionId,
+) -> !FlowErr void
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    return while not value.is_node_out();
+    let index = value.slot_index();
+    let site = nesting.nest_for_region(region).ok_or(FlowErr.InvalidRegionId)!;
+    let prior? = sites.get(index).ok_or(FlowErr.InvalidNodeId)! else {
+        sites.set(index, site);
+        return;
+    }
+    var a = prior;
+    var b = site;
+    while a != b {
+        let da = nesting.depth_of(a).ok_or(FlowErr.InvalidRegionId)!;
+        let db = nesting.depth_of(b).ok_or(FlowErr.InvalidRegionId)!;
+        if da >= db { a = nesting.parent_of(a).ok_or(FlowErr.InvalidRegionId)!; }
+        if db >= da { b = nesting.parent_of(b).ok_or(FlowErr.InvalidRegionId)!; }
+    }
+    sites.set(index, a);
+}
+
+fn try_sink_branch_loads(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nesting: *NestingTree<.A = A, .allocator = alloc>,
+    report: *PreReport,
+) -> ![AllocErr, FlowErr] void
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    return while graph.region_count() < 2usize;
+    let root? = graph.root_region.* else { return; }
+    var entry = graph.region_row(root).ok_or(FlowErr.InvalidRegionId)!;
+    var loads = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+    for i in entry.nodes.start_usize()..entry.nodes.end_usize() {
+        let id = FlowNodeId.new(graph.extra_word(i).unwrap()).ok_or(FlowErr.InvalidNodeId)!;
+        let hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
+        continue while hot.op != .mem_load or hot.flags.is_dead or not hot.flags.is_packet
+            or hot.flags.is_volatile or hot.flags.has_state_edge or not hot.flags.no_trap
+            or purity_rank(hot.flags.purity()) < 4u8;
+        let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+        continue while not pkt.state_in.is_empty() or not pkt.state_out.is_empty()
+            or pkt.val_in.len != 1u32 or not graph.packet_val_in(pkt, 0usize).unwrap().is_region_arg();
+        loads.try_push(id)!;
+    }
+    return while loads.is_empty();
+    var sites = Vec<?NestNodeId, .A = A, .allocator = alloc>.new();
+    sites.try_reserve(graph.node_count())!;
+    for _ in 0usize..graph.node_count() { sites.try_push(null)!; }
+    for i in 0usize..graph.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let row = graph.hot_row(id).unwrap();
+        continue while row.flags.is_dead or not row.flags.is_packet;
+        let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+        for j in 0usize..pkt.val_in.len_usize() {
+            let value = graph.packet_val_in(pkt, j).ok_or(FlowErr.MalformedPacket)!;
+            continue while not value.is_node_out();
+            let source = FlowNodeId.from_index(value.slot_index()).ok_or(FlowErr.InvalidNodeId)!;
+            let def = graph.hot_row(source).ok_or(FlowErr.InvalidNodeId)!;
+            continue while def.op != .mem_load or def.region != root;
+            record_load_use(nesting, sites.ref, value, row.region)!;
+        }
+    }
+    for i in 0usize..graph.region_count() {
+        let region = FlowRegionId.from_index(i).unwrap();
+        let row = graph.region_row(region).unwrap();
+        for j in row.results.start_usize()..row.results.end_usize() {
+            let v = FlowValId.new(graph.extra_word(j).unwrap()).ok_or(FlowErr.MalformedPacket)!;
+            record_load_use(nesting, sites.ref, v, region)!;
+        }
+    }
+    -- Batch by destination so several reads in the same branch require
+    -- one replacement node list. Build backwards to retain read order.
+    var first = Vec<?usize, .A = A, .allocator = alloc>.new();
+    var next = Vec<?usize, .A = A, .allocator = alloc>.new();
+    first.try_reserve(graph.region_count())!;
+    next.try_reserve(loads.len())!;
+    for _ in 0usize..graph.region_count() { first.try_push(null)!; }
+    for _ in 0usize..loads.len() { next.try_push(null)!; }
+    var pending = loads.len();
+    while pending != 0usize {
+        pending -= 1usize;
+        let i = pending;
+        let id = loads.get(i).unwrap();
+        let common? = sites.get(id.index()).unwrap() else { continue; }
+        let destination = nesting.row(common).unwrap().region;
+        continue while destination == root;
+        -- Never turn a once-only load into a per-iteration load.
+        var cursor = destination;
+        while cursor != root {
+            let row = graph.region_row(cursor).ok_or(FlowErr.InvalidRegionId)!;
+            break while row.kind != .gamma;
+            cursor = row.parent.ok_or(FlowErr.InvalidRegionId)!;
+        }
+        continue while cursor != root;
+        next.set(i, first.get(destination.index()).unwrap());
+        first.set(destination.index(), i);
+        var hot = graph.hot_row(id).unwrap();
+        hot.region = destination;
+        graph.try_update_hot_row(id, hot)!;
+        report.loads_sunk.* += 1u32;
+    }
+    return while report.loads_sunk.* == 0u32;
+    var nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+    for r in 0usize..first.len() {
+        var current = first.get(r).unwrap();
+        continue while current.is_none();
+        let dest = FlowRegionId.from_index(r).unwrap();
+        var target = graph.region_row(dest).unwrap();
+        nodes.clear();
+        while current is at? do {
+            nodes.try_push(loads.get(at).unwrap().raw_u32())!;
+            current = next.get(at).unwrap();
+        }
+        for j in target.nodes.start_usize()..target.nodes.end_usize() {
+            nodes.try_push(graph.extra_word(j).unwrap())!;
+        }
+        target.nodes = graph.try_push_extra_words(nodes.as_slice())!;
+        graph.try_update_region_row(dest, target)!;
+    }
+    nodes.clear();
+    for i in entry.nodes.start_usize()..entry.nodes.end_usize() {
+        let id = FlowNodeId.new(graph.extra_word(i).unwrap()).unwrap();
+        if graph.hot_row(id).unwrap().region == root { nodes.try_push(id.raw_u32())!; }
+    }
+    entry.nodes = graph.try_push_extra_words(nodes.as_slice())!;
+    graph.try_update_region_row(root, entry)!;
+}
+
 fn try_run_gamma_pre(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nesting: *NestingTree<.A = A, .allocator = alloc>,
@@ -1356,6 +1494,7 @@ where
             }
         }
     }
+    try_sink_branch_loads(graph, nesting, report)!;
 }
 
 fn try_run_theta_pre(

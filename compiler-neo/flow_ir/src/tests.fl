@@ -15778,3 +15778,58 @@ test loop_entry_reads_move_in_order_until_the_first_non_invariant_or_checked_ope
         std.panic.assert_eq(g.extra_word(order.start_usize() + count).unwrap(), owner.raw_u32());
     }
 }
+
+test immutable_reads_follow_exclusive_branches_and_respect_region_results {
+    var pool = SemanticPool.new();
+    let ty = test_type_i32(pool.ref);
+    for mode in 0usize..3usize {
+        var graph = FlowGraph.new(test_phys_key(829u32), SymId.empty);
+        let base = graph.alloc_region_arg_val().unwrap();
+        let cond = graph.alloc_region_arg_val().unwrap();
+        let root = graph.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
+            args: graph.push_extra_words([base.raw_u32(), cond.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
+        });
+        graph.root_region = root;
+        let arm = FlowRegionRow {
+            kind: .gamma, purity_bound: .p5, owner_node: null, parent: root,
+            args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+        }
+        let left = graph.append_region(arm);
+        let right = graph.append_region(arm);
+        let none = Slice<StateChainId>.empty();
+        var flags = FlowNodeFlags.PURE_PACKET;
+        if mode == 2usize { flags.no_trap = false; }
+        let load = graph.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: flags, region: root, result_ty: ty,
+            data: graph.encode_packet([base].as_slice(), none, [ty].as_slice(), none, [0u32, 4u32].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let branch = graph.append_node(FlowNodeHotRow {
+            op: .gamma_branch, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: graph.encode_packet(
+                [cond].as_slice(), none, [ty].as_slice(), none, [left.raw_u32(), right.raw_u32()].as_slice(),
+            ),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let value = FlowValId.out_at(load.raw_u32()).unwrap();
+        var yes = arm;
+        yes.owner_node = branch;
+        yes.results = graph.push_extra_words([value.raw_u32()].as_slice());
+        expect_flow_void(graph.try_update_region_row(left, yes));
+        var no = arm;
+        no.owner_node = branch;
+        let other = if mode == 1usize { value } else { cond }
+        no.results = graph.push_extra_words([other.raw_u32()].as_slice());
+        expect_flow_void(graph.try_update_region_row(right, no));
+        var entry = graph.region_row(root).unwrap();
+        entry.nodes = graph.push_extra_words([load.raw_u32(), branch.raw_u32()].as_slice());
+        entry.results = graph.push_extra_words([FlowValId.out_at(branch.raw_u32()).unwrap().raw_u32()].as_slice());
+        expect_flow_void(graph.try_update_region_row(root, entry));
+        let report = eliminate_partial_redundancies_with_lospre(graph.ref, PreConfig.DEFAULT).unwrap();
+        verify_flow_graph(graph.ref).unwrap();
+        std.panic.assert_eq(report.loads_sunk, if mode == 0usize { 1u32 } else { 0u32 });
+        std.panic.assert_eq(graph.hot_row(load).unwrap().region, if mode == 0usize { left } else { root });
+    }
+}
