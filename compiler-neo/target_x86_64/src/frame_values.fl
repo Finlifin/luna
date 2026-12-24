@@ -5,7 +5,7 @@
 -}
 use isel.X86MachOp;
 use luna_base.ExtraSlice;
-use luna_mach_ir.{MachFunc, MachInstFlags, MachOperand, SpillSlotId}
+use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachOperand, SpillSlotId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -36,9 +36,54 @@ pure fn width_of(op: X86MachOp) -> u32 {
     }
 }
 
+-- A jump with a single source and destination behaves like straight-line
+-- code. Require a real terminator and agreement in both CFG directions.
+-- Ignore backedges and joins, which would require a dataflow fixed point.
+fn linear_predecessor(func: *MachFunc<.A = A, .allocator = alloc>, bi: usize) -> ?usize
+where A :- Allocator, quote alloc: lift *A
+{
+    return null while bi == 0usize or func.blocks[bi].is_loop_header.*;
+    let block = MachBlockId.from_index(bi)?;
+    let preds = func.block_pred_slice(block);
+    return null while preds.len() != 1usize;
+    let pred = preds[0usize].*;
+    return null while pred.index() >= bi;
+    let succs = func.block_succ_slice(pred);
+    return null while succs.len() != 1usize or succs[0usize].* != block;
+    let insts = func.block_inst_slice(pred);
+    return null while insts.is_empty();
+    let tail = insts[insts.len() - 1usize].*;
+    let row = func.inst_row(tail)?;
+    return null while not row.flags.is_terminator or row.opcode != X86MachOp.jmp.code();
+    let args = func.inst_operands(tail);
+    return null while args.len() != 1usize or args[0usize].*.as_block() != block;
+    pred.index()
+}
+
+-- A zero-extending definition already supplies the entire result of
+-- reloading its low bytes. A copy can then coalesce with the producer.
+fn zero_extended(func: *MachFunc<.A = A, .allocator = alloc>, src: MachOperand, width: u32) -> bool
+where A :- Allocator, quote alloc: lift *A
+{
+    let value? = src.as_vreg() else { return false; }
+    let id? = func.vreg_def_inst.get(value.index()).unwrap() else { return false; }
+    let row? = func.inst_row(id) else { return false; }
+    let op? = X86MachOp.from_code(row.opcode) else { return false; }
+    op match {
+        .movzx_r64_m8 or .movzx_r64_m8_sib or .movzx_r64_r8 => width >= 1u32,
+        .movzx_r64_m16 or .movzx_r64_m16_sib or .movzx_r64_r16 => width >= 2u32,
+        .mov_rm32 or .mov_rm32_sib or .mov_rr32 => width >= 4u32,
+        _ => false,
+    }
+}
+
 -- GPR32 writes zero-extend, while a 64-bit memory immediate sign-extends.
 -- Keep a negative wide literal in memory unless it is read back narrowly.
-fn replacement(src: MachOperand, width: u32) -> ?Tuple<X86MachOp, MachOperand> {
+fn replacement(
+    func: *MachFunc<.A = A, .allocator = alloc>, src: MachOperand, width: u32,
+) -> ?Tuple<X86MachOp, MachOperand>
+where A :- Allocator, quote alloc: lift *A
+{
     if src.role == .imm32 {
         return null while width == 8u32 and src.payload > 0x7FFF_FFFFu32;
         let mask = width match {
@@ -50,6 +95,7 @@ fn replacement(src: MachOperand, width: u32) -> ?Tuple<X86MachOp, MachOperand> {
         return (X86MachOp.mov_ri32, MachOperand.imm_i32(value'bitvec.as(i32)));
     }
     return null while src.role != .use_vreg or src.reg_class != .gpr64 or src.is_kill();
+    return (X86MachOp.mov_rr64, src) while width < 8u32 and zero_extended(func, src, width);
     let op = width match {
         1u32 => X86MachOp.movzx_r64_r8,
         2u32 => X86MachOp.movzx_r64_r16,
@@ -123,6 +169,7 @@ where
     -- the entire entry, so a subsequent wider load cannot see stale bytes.
     var words = Array<?Word, 32usize>.from_repeat(null);
     for bi in 0usize..func.block_count() {
+        let predecessor = linear_predecessor(func, bi);
         let range = func.blocks[bi].insts.*;
         for pos in range.start_usize()..range.end_usize() {
             let id = func.block_insts[pos].*;
@@ -143,10 +190,11 @@ where
             }
             let dst = func.operands[start].*;
             let rewrite = if words[index].* is prior? do {
-                if prior.block == bi and prior.slot == base.payload and prior.offset == off
+                if (prior.block == bi or predecessor == prior.block)
+                    and prior.slot == base.payload and prior.offset == off
                     and prior.width >= width and dst.role == .def_vreg and dst.reg_class == .gpr64
                 {
-                    replacement(prior.src, width)
+                    replacement(func, prior.src, width)
                 } else { null }
             } else { null }
             if rewrite is pair? do {
