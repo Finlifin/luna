@@ -501,7 +501,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         try_index_uses(graph, uses)!;
         return 0u16 while direct != uses.get(producer.index()).unwrap().as(usize);
         for i in 0usize..ready.len() { moved.try_push(ready.get(i).unwrap())!; }
-        report.separated_loads_hoisted += ready.len().as(u32);
+        report.*.separated_loads_hoisted += ready.len().as(u32);
         return ready.len().as(u16) - 1u16;
     }
 
@@ -543,8 +543,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         continue while internal.get(i) == 0u8 and graph.op_of(id) != .float_binary;
         let hot = graph.hot_row(id).unwrap();
         moved.try_push(id.raw_u32())!;
-        if hot.op == .mem_load { report.separated_loads_hoisted += 1u32; }
-        else { report.pure_hoisted += 1u32; }
+        if hot.op == .mem_load { report.*.separated_loads_hoisted += 1u32; }
+        else { report.*.pure_hoisted += 1u32; }
     }
     gprs
 }
