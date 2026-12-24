@@ -406,6 +406,10 @@ where
                 continue;
             }
             if not load {
+                -- A stateless checked operation either traps in place or
+                -- leaves the previous memory values intact. Preserve the
+                -- operation itself, including its exact evaluation order.
+                continue while hot.op == .int_binary and not hot.flags.has_state_edge and not hot.flags.no_trap;
                 if hot.flags.has_state_edge or not hot.flags.no_trap {
                     first = pos + 1usize;
                     continue;

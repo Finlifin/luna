@@ -2809,7 +2809,7 @@ test local_cse_keeps_aliasing_and_volatile_reads {
     let ty = test_type_i32(pool.ref);
     let io = [StateChainId.root_io];
     let cold = w8_cold();
-    for mode in 0usize..9usize {
+    for mode in 0usize..12usize {
         var g = FlowGraph.new(test_phys_key(160u32), SymId.empty);
         let p = g.alloc_region_arg_val().unwrap();
         let q = g.alloc_region_arg_val().unwrap();
@@ -2828,10 +2828,11 @@ test local_cse_keeps_aliasing_and_volatile_reads {
         let local = FlowValId.out_at(slot.raw_u32()).unwrap();
         -- Adjacent ranges allow reuse. Partial overlap, an unknown base
         -- or a volatile store invalidate the proof.
-        let mutates = mode == 1usize or mode == 2usize or mode >= 6usize;
+        let mutates = mode == 1usize or mode == 2usize or (mode >= 6usize and mode <= 8usize) or mode >= 10usize;
         let source = p;
         let to = when {
-            mode == 1usize or mode == 7usize => q,
+            mode == 1usize or mode == 7usize or mode == 10usize => q,
+            mode == 9usize or mode == 11usize => local,
             mode == 2usize or mode >= 5usize => p,
             else => local,
         }
@@ -2845,7 +2846,7 @@ test local_cse_keeps_aliasing_and_volatile_reads {
         }, cold, RuntimeEnvId.empty);
         nodes.push(first.raw_u32());
         let value = FlowValId.out_at(first.raw_u32()).unwrap();
-        let disp = if mode == 6usize { 2u32 } else if mode >= 5usize { 4u32 } else { 0u32 }
+        let disp = if mode == 6usize { 2u32 } else if mode >= 5usize and mode < 9usize { 4u32 } else { 0u32 }
         let store = g.append_node(FlowNodeHotRow {
             op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 8usize), region: root, result_ty: ty,
             data: g.encode_packet(
@@ -2854,6 +2855,22 @@ test local_cse_keeps_aliasing_and_volatile_reads {
             ),
         }, cold, RuntimeEnvId.empty);
         nodes.push(store.raw_u32());
+        var checked_flags = FlowNodeFlags.PURE_PACKET;
+        checked_flags.no_trap = false;
+        checked_flags.is_volatile = mode == 11usize;
+        let empty = Slice<StateChainId>.empty();
+        var guards = Vec<FlowNodeId>.new();
+        if mode >= 9usize {
+            for _ in 0usize..2usize {
+                let add = g.append_node(FlowNodeHotRow {
+                    op: .int_binary, flags: checked_flags, region: root, result_ty: ty,
+                    data: g.encode_packet([value, value].as_slice(), empty, [ty].as_slice(), empty,
+                        [FlowIntBinOp.int_add.code(), OverflowMode.checked_trap.code()].as_slice()),
+                }, cold, RuntimeEnvId.empty);
+                nodes.push(add.raw_u32());
+                guards.push(add);
+            }
+        }
         let offset = if mode == 4usize { 4u32 } else { 0u32 }
         let last = g.append_node(FlowNodeHotRow {
             op: .mem_load, flags: flags, region: root, result_ty: ty,
@@ -2872,6 +2889,10 @@ test local_cse_keeps_aliasing_and_volatile_reads {
         let reuse = not mutates and mode != 3usize and mode != 4usize;
         std.panic.assert_eq(count, reuse.select(1usize, 0usize));
         std.panic.assert_eq(g.flags_of(last).unwrap().is_dead, reuse);
+        for j in 0usize..guards.len() {
+            std.panic.assert(not g.flags_of(guards[j].*).unwrap().is_dead);
+            std.panic.assert(not g.flags_of(guards[j].*).unwrap().no_trap);
+        }
         let pos = g.region_row(root).unwrap().results.start_usize();
         std.panic.assert_eq(g.extra_word(pos).unwrap(), if reuse { value.raw_u32() } else { result.raw_u32() });
     }
