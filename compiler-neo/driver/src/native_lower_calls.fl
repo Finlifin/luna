@@ -2395,6 +2395,16 @@ impl:calls FlowLowerer {
         let pending = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, bit, zero, span, inst);
         let leave = self.alloc_child_region(rid, .gamma);
         let normal = self.alloc_child_region(rid, .gamma);
+        -- A forwarding activation neither consumes the transfer nor
+        -- invokes code that could observe it. Keep the task token set
+        -- until a cleanup or the owning activation actually needs it.
+        let relay = self.unwind_sites.is_empty() and self.effect_scopes.is_empty()
+            and (self.arm_out_ptr.is_some() or self.direct_return.*.is_none());
+        if relay {
+            self.emit_early_exit(leave, .ret_val, null, self.ty_unit.*, span, inst);
+            let _ = self.emit_gamma_branch(rid, pending, leave, normal, true, span, inst)!;
+            return;
+        }
         -- Clear while running cleanups so a nested effect does not inherit
         -- the exit. Intermediate frames republish it before returning.
         self.change_direct_return(leave, flags, false, span, inst);
