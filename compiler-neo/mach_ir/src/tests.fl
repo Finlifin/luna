@@ -28,11 +28,13 @@ use ir.{
 }
 use luna_base.{ItemRelSpan, StringPool}
 use ra_chordal.{
+    LOOP_EXIT_PENALTY,
     ParallelMove,
     SeqMove,
     allocate_chordal,
     compute_liveness_and_next_use,
     compute_vreg_affinities,
+    compute_vreg_forbidden_masks,
     compute_vreg_spill_weights,
     loop_depth_weight,
     lower_all_edge_copies,
@@ -757,6 +759,86 @@ test ddg_preserves_all_war_edges_and_mem_chain_zero_barrier {
     -- Conservative mem_chain == 0 barrier: i2 -> i3 and i3 -> i4 must both exist.
     std.panic.assert(ddg.has_edge(2usize, 3usize));
     std.panic.assert(ddg.has_edge(3usize, 4usize));
+}
+
+test next_use_crosses_out_of_order_loops_and_stops_at_local_definitions {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let entry = f.add_block().unwrap();
+    let exit = f.add_block().unwrap();
+    let middle = f.add_block().unwrap();
+    let header = f.add_block(.loop_depth = 1u16, .is_loop_header = true).unwrap();
+    let body = f.add_block(.loop_depth = 1u16).unwrap();
+    let data = f.new_vreg(.gpr64).unwrap();
+    let initial = f.new_vreg(.gpr64).unwrap();
+    let iter = f.new_vreg(.gpr64).unwrap();
+    let next = f.new_vreg(.gpr64).unwrap();
+    let skip = f.push_inst(1u16, Slice<MachOperand>.empty()).unwrap();
+    let use_data = f.push_inst(1u16, [MachOperand.use_reg(data, .gpr64)].as_slice()).unwrap();
+    let step = f.push_inst(1u16, Slice<MachOperand>.empty()).unwrap();
+    let guard = f.push_inst(1u16, [MachOperand.use_reg(iter, .gpr64)].as_slice()).unwrap();
+    let advance = f.push_inst(1u16, [
+        MachOperand.def_reg(next, .gpr64), MachOperand.use_reg(iter, .gpr64),
+    ].as_slice()).unwrap();
+    let none = Slice<VReg>.empty();
+    f.set_block_contents(entry, Slice<MachInstId>.empty(), [data, initial].as_slice(),
+        [header].as_slice(), Slice<MachBlockId>.empty(), [initial].as_slice()).unwrap();
+    f.set_block_contents(exit, [skip, use_data].as_slice(), none,
+        Slice<MachBlockId>.empty(), [middle].as_slice(), none).unwrap();
+    f.set_block_contents(middle, [step].as_slice(), none,
+        [exit].as_slice(), [body].as_slice(), none).unwrap();
+    f.set_block_contents(header, [guard].as_slice(), [iter].as_slice(),
+        [body].as_slice(), [entry, body].as_slice(), none).unwrap();
+    f.set_block_contents(body, [advance].as_slice(), none,
+        [header, middle].as_slice(), [header].as_slice(), [next].as_slice()).unwrap();
+    let info = compute_liveness_and_next_use(f.ref);
+    std.panic.assert_eq(info.dist_in(exit.index(), data.index()), 1u32);
+    std.panic.assert_eq(info.dist_in(middle.index(), data.index()), 2u32);
+    std.panic.assert_eq(info.dist_out(body.index(), data.index()), LOOP_EXIT_PENALTY + 2u32);
+    std.panic.assert_eq(info.dist_in(body.index(), data.index()), LOOP_EXIT_PENALTY + 3u32);
+    std.panic.assert_eq(info.dist_out(entry.index(), data.index()), LOOP_EXIT_PENALTY + 4u32);
+    std.panic.assert_eq(info.dist_out(entry.index(), initial.index()), 0u32);
+    std.panic.assert_eq(info.dist_out(body.index(), next.index()), 0u32);
+    std.panic.assert(not info.is_live_in(body.index(), next.index()));
+    std.panic.assert(not info.is_live_out(body.index(), iter.index()));
+    std.panic.assert(not info.is_live_out(entry.index(), iter.index()));
+    std.panic.assert_eq(info.dist_in(header.index(), iter.index()), 0u32);
+    std.panic.assert_eq(info.dist_in(body.index(), iter.index()), 0u32);
+}
+
+test clobbers_constrain_only_values_live_through_the_instruction {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let before = f.add_block().unwrap();
+    let after = f.add_block().unwrap();
+    let first = f.new_vreg(.gpr64).unwrap();
+    let second = f.new_vreg(.gpr64).unwrap();
+    let late = f.new_vreg(.gpr64).unwrap();
+    let tmp = f.new_vreg(.gpr64).unwrap();
+    var cf = MachInstFlags.empty();
+    cf.is_call = true;
+    let first_call = f.push_inst(1u16, Slice<MachOperand>.empty(), .flags = cf).unwrap();
+    let use_first = f.push_inst(1u16, [MachOperand.use_reg(first, .gpr64)].as_slice()).unwrap();
+    let def_late = f.push_inst(1u16, [MachOperand.def_reg(late, .gpr64)].as_slice()).unwrap();
+    let use_late = f.push_inst(1u16, [MachOperand.use_reg(late, .gpr64)].as_slice()).unwrap();
+    let second_call = f.push_inst(1u16, Slice<MachOperand>.empty(), .flags = cf).unwrap();
+    let def_tmp = f.push_inst(1u16, [MachOperand.def_reg(tmp, .gpr64)].as_slice()).unwrap();
+    let consume = f.push_inst(1u16, [
+        MachOperand.use_reg(tmp, .gpr64), MachOperand.use_reg(second, .gpr64), MachOperand.use_reg(second, .gpr64),
+    ].as_slice()).unwrap();
+    f.set_block_contents(before, [first_call, use_first, def_late, use_late].as_slice(),
+        [first, second].as_slice(), [after].as_slice(), Slice<MachBlockId>.empty(), Slice<VReg>.empty()).unwrap();
+    f.set_block_contents(after, [second_call, def_tmp, consume].as_slice(), Slice<VReg>.empty(),
+        Slice<MachBlockId>.empty(), [before].as_slice(), Slice<VReg>.empty()).unwrap();
+    let live = compute_liveness_and_next_use(f.ref);
+    let target = RegTargetConfig.x86_64_sysv();
+    let masks = compute_vreg_forbidden_masks(f.ref, live.ref, target);
+    for input in [first, second] {
+        let mask = masks.get(input.index()).unwrap();
+        std.panic.assert_eq(mask[0usize].*, target.gpr_caller_saved_mask);
+    }
+    for local in [late, tmp] {
+        let mask = masks.get(local.index()).unwrap();
+        std.panic.assert_eq(mask[0usize].*, 0u32);
+    }
 }
 
 test chordal_preserves_live_across_call_clobbers_and_passes_verifier {

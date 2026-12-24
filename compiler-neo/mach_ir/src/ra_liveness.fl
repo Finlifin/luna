@@ -150,6 +150,22 @@ pub fn lower_parallel_moves(
     out
 }
 
+-- Only live-ins that are not block parameters cross predecessor
+-- edges. Add a member once (on its first finite distance) and follow
+-- the links on later iterations, including after shorter paths appear.
+struct LiveFrontier {
+    heads: Vec<usize>,
+    nodes: Vec<Tuple<usize, usize>>,
+}
+
+impl LiveFrontier {
+    fn add(*self, bi: usize, vi: usize) {
+        let head = self.heads.get(bi).unwrap();
+        self.nodes.push((vi, head));
+        self.heads.set(bi, self.nodes.len());
+    }
+}
+
 -- Flat liveness + global next-use distance matrix [block * vcount + vreg].
 pub struct LivenessInfo {
     pub n_blocks: usize,
@@ -191,8 +207,8 @@ where
     let vc = func.vreg_count();
     let total = nb * vc;
 
-    var next_in = Vec<u32>.new();
-    var next_out = Vec<u32>.new();
+    var next_in = Vec<u32>.with_capacity(total);
+    var next_out = Vec<u32>.with_capacity(total);
     for _ in 0usize..total {
         next_in.push(INF_DIST);
         next_out.push(INF_DIST);
@@ -201,12 +217,16 @@ where
     var def_block = Vec<?usize>.new();
     var first_pos = Vec<u32>.new();
     var last_pos = Vec<u32>.new();
-    var cur_dist = Vec<u32>.new();
+    var params_of = Vec<usize>.with_capacity(vc);
+    var frontier = LiveFrontier {
+        heads: Vec<usize>.with_capacity(nb),
+        nodes: Vec<Tuple<usize, usize>>.new(),
+    }
     for _ in 0usize..vc {
         def_block.push(null);
         first_pos.push(u32.MAX);
         last_pos.push(0u32);
-        cur_dist.push(INF_DIST);
+        params_of.push(nb);
     }
 
     var block_start_pos = Vec<u32>.new();
@@ -214,11 +234,14 @@ where
     var global_pos = 0u32;
     for bi in 0usize..nb {
         block_start_pos.push(global_pos);
+        frontier.heads.push(0usize);
+        let base = bi * vc;
         let bid = MachBlockId.from_index(bi).unwrap();
         let params = func.block_param_slice(bid);
         for pi in 0usize..params.len() {
             let vi = params[pi].*.index();
             def_block.set(vi, bi);
+            params_of.set(vi, bi);
             if global_pos < first_pos.get(vi).unwrap() {
                 first_pos.set(vi, global_pos);
             }
@@ -229,6 +252,19 @@ where
         let insts = func.block_inst_slice(bid);
         for ii in 0usize..insts.len() {
             let ops = func.inst_operands(insts[ii].*);
+            -- Record the first local use before any instruction definition
+            -- of the same value. Reads at a tied instruction precede writes.
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                continue while not op.is_use();
+                let arg? = op.as_vreg() else { continue; }
+                let vi = arg.index();
+                continue while next_in.get(base + vi).unwrap() != INF_DIST;
+                let param = params_of.get(vi).unwrap() == bi;
+                continue while not param and def_block.get(vi).unwrap().unwrap_or(nb) == bi;
+                next_in.set(base + vi, ii.as(u32));
+                if not param { frontier.add(bi, vi); }
+            }
             for oi in 0usize..ops.len() {
                 let op = ops[oi].*;
                 if op.as_vreg() is v? do {
@@ -278,100 +314,51 @@ where
         block_end_pos.push(global_pos);
     }
 
-    -- Bounded reverse dataflow (converges in <= 2 passes on structured SPL CFGs).
-    var changed = true;
-    for _ in 0usize..(nb + 4usize) {
-        break while not changed;
-        changed = false;
+    -- Edge arguments are consumed at the predecessor boundary. Every
+    -- other use travels backward through live-ins until its definition.
+    -- With nonnegative distances a shortest path needs at most nb edges.
+    for round in 0usize..(nb + 1usize) {
+        var changed = false;
         for rev_bi in 0usize..nb {
             let bi = nb - 1usize - rev_bi;
             let bid = MachBlockId.from_index(bi).unwrap();
             let blk = func.blocks.get(bi).unwrap();
             let base = bi * vc;
-
-            -- Compute next_out from successors + outgoing edge arguments.
             let succs = func.block_succ_slice(bid);
             for si in 0usize..succs.len() {
-                let s_id = succs[si].*;
-                let s_i = s_id.index();
-                let s_blk = func.blocks.get(s_i).unwrap();
-                let edge_pen = if s_blk.loop_depth < blk.loop_depth { LOOP_EXIT_PENALTY } else { 0u32 }
-                let s_base = s_i * vc;
-
-                -- Edge arguments are used right at the end of block `bi`.
-                let args = func.block_edge_args_for_succ(bid, si);
-                for ai in 0usize..args.len() {
-                    let av = args[ai].*.index();
-                    let cur = next_out.get(base + av).unwrap();
-                    if edge_pen < cur {
-                        next_out.set(base + av, edge_pen);
+                let succ = succs[si].*.index();
+                let s_blk = func.blocks.get(succ).unwrap();
+                let penalty = if s_blk.loop_depth < blk.loop_depth { LOOP_EXIT_PENALTY } else { 0u32 }
+                let args = if round == 0usize { func.block_edge_args_for_succ(bid, si) } else { Slice<VReg>.empty() }
+                var ai = 0usize;
+                var node = frontier.heads.get(succ).unwrap();
+                while ai < args.len() or node != 0usize {
+                    let (vi, dist) = if ai < args.len() {
+                        let arg = args[ai].*.index();
+                        ai += 1usize;
+                        (arg, 0u32)
+                    } else {
+                        let (member, next) = frontier.nodes.get(node - 1usize).unwrap();
+                        node = next;
+                        (member, next_in.get(succ * vc + member).unwrap())
+                    }
+                    let out = (dist + penalty).min(INF_DIST);
+                    continue while out >= next_out.get(base + vi).unwrap();
+                    next_out.set(base + vi, out);
+                    let param = params_of.get(vi).unwrap() == bi;
+                    continue while not param and def_block.get(vi).unwrap().unwrap_or(nb) == bi;
+                    let before = out.checked_add(blk.insts.len).unwrap_or(INF_DIST);
+                    let prior = next_in.get(base + vi).unwrap();
+                    continue while before >= prior;
+                    next_in.set(base + vi, before);
+                    if not param {
+                        if prior == INF_DIST { frontier.add(bi, vi); }
                         changed = true;
                     }
-                }
-
-                -- Variables live at successor entry (excluding successor block params) flow back.
-                let s_params = func.block_param_slice(s_id);
-                for vi in 0usize..vc {
-                    let sd = next_in.get(s_base + vi).unwrap();
-                    continue while sd >= INF_DIST;
-                    var is_param = false;
-                    for pi in 0usize..s_params.len() {
-                        if s_params[pi].*.index() == vi {
-                            is_param = true;
-                            break;
-                        }
-                    }
-                    continue while is_param;
-                    let cand = sd.checked_add(edge_pen).unwrap_or(INF_DIST).min(INF_DIST);
-                    if cand < next_out.get(base + vi).unwrap() {
-                        next_out.set(base + vi, cand);
-                        changed = true;
-                    }
-                }
-            }
-
-            -- Transfer backwards through block instructions reusing `cur_dist`.
-            let insts = func.block_inst_slice(bid);
-            let blen = insts.len().as(u32);
-            for vi in 0usize..vc {
-                let d_out = next_out.get(base + vi).unwrap();
-                let shifted = if d_out >= INF_DIST { INF_DIST } else { (d_out + blen).min(INF_DIST) }
-                cur_dist.set(vi, shifted);
-            }
-
-            for rev_ii in 0usize..insts.len() {
-                let ii = insts.len() - 1usize - rev_ii;
-                let ops = func.inst_operands(insts[ii].*);
-
-                -- Def kills live range above it.
-                for oi in 0usize..ops.len() {
-                    let op = ops[oi].*;
-                    if op.is_def() {
-                        if op.as_vreg() is v? do {
-                            cur_dist.set(v.index(), INF_DIST);
-                        }
-                    }
-                }
-
-                -- Use sets next-use distance to local instruction position `ii`.
-                for oi in 0usize..ops.len() {
-                    let op = ops[oi].*;
-                    if op.is_use() {
-                        if op.as_vreg() is v? do {
-                            cur_dist.set(v.index(), ii.as(u32));
-                        }
-                    }
-                }
-            }
-
-            for vi in 0usize..vc {
-                let d = cur_dist.get(vi).unwrap();
-                if d < next_in.get(base + vi).unwrap() {
-                    next_in.set(base + vi, d);
-                    changed = true;
                 }
             }
         }
+        break while not changed;
     }
 
     -- Widen global live intervals across every block where a VReg is live-in or live-out
@@ -801,6 +788,29 @@ impl VRegConstraint {
     pub fn can_rematerialize(self) -> bool = self.fixed.is_none() and not self.spill_protected;
 }
 
+-- Sparse live set. Every discoverable position points back to its own
+-- VReg, so clearing the dense row also invalidates all stale positions.
+struct ConstraintLiveSet {
+    positions: Vec<usize>,
+    values: Vec<usize>,
+}
+
+impl ConstraintLiveSet {
+    fn add(*self, vi: usize) {
+        let pos = self.positions.get(vi).unwrap();
+        return while self.values.get(pos).unwrap_or(usize.MAX) == vi;
+        self.positions.set(vi, self.values.len());
+        self.values.push(vi);
+    }
+
+    fn remove(*self, vi: usize) {
+        let pos = self.positions.get(vi).unwrap();
+        return while self.values.get(pos).unwrap_or(usize.MAX) != vi;
+        let _ = self.values.swap_remove(pos);
+        if self.values.get(pos) is moved? do { self.positions.set(moved, pos); }
+    }
+}
+
 -- Index physical constraints alongside the forbidden masks while visiting
 -- active operands. Removed instructions may still have rows in the operand pool.
 pub fn compute_register_constraints(
@@ -817,13 +827,13 @@ where
     let nb = func.block_count();
     var constraints = Vec<VRegConstraint>.with_capacity(vc);
     var forbidden = Vec<Array<u32, 4usize>>.with_capacity(vc);
-    var vreg_fixed_mask = Vec<Array<u32, 4usize>>.new();
-    var live_after = Vec<bool>.new();
+    var vreg_fixed_mask = Vec<Array<u32, 4usize>>.with_capacity(vc);
+    var ties = Vec<Tuple<usize, usize>>.new();
+    var has_constraints = false;
     for _ in 0usize..vc {
         constraints.push(VRegConstraint {});
         forbidden.push(Array<u32, 4usize>.from_repeat(0u32));
         vreg_fixed_mask.push(Array<u32, 4usize>.from_repeat(0u32));
-        live_after.push(false);
     }
 
     -- Precompute per-VReg fixed physical register bitmasks (covering both `.fixed_def` and
@@ -832,10 +842,13 @@ where
     for bi in 0usize..nb {
         let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
         for ii in 0usize..insts.len() {
+            if func.inst_row(insts[ii].*).unwrap().flags.is_call { has_constraints = true; }
             let ops = func.inst_operands(insts[ii].*);
             for oi in 0usize..ops.len() {
                 let op = ops[oi].*;
+                if op.role == .clobber_preg { has_constraints = true; }
                 if op.role == .fixed_def or op.role == .fixed_use {
+                    has_constraints = true;
                     if op.as_vreg() is fv? do {
                         if op.as_fixed_preg() is fp? do {
                             let bk = fp.bank_bits().as(usize);
@@ -857,6 +870,7 @@ where
                     if index < ops.len() {
                         if ops[index].*.as_vreg() is dv? do {
                             constraints[dv.index()].spill_protected.* = true;
+                            if op.as_vreg() is tv? do { ties.push((tv.index(), dv.index())); }
                         }
                     }
                 }
@@ -864,16 +878,23 @@ where
         }
     }
 
+    return (forbidden, constraints) while not has_constraints;
+    var live_after = ConstraintLiveSet {
+        positions: Vec<usize>.with_capacity(vc),
+        values: Vec<usize>.new(),
+    }
+    for _ in 0usize..vc { live_after.positions.push(0usize); }
     for bi in 0usize..nb {
         let bid = MachBlockId.from_index(bi).unwrap();
+        live_after.values.clear();
         for vi in 0usize..vc {
-            live_after.set(vi, live.is_live_out(bi, vi));
+            if live.is_live_out(bi, vi) { live_after.add(vi); }
         }
         let succs = func.block_succ_slice(bid);
         for si in 0usize..succs.len() {
             let args = func.block_edge_args_for_succ(bid, si);
             for ai in 0usize..args.len() {
-                live_after.set(args[ai].*.index(), true);
+                live_after.add(args[ai].*.index());
             }
         }
 
@@ -905,7 +926,7 @@ where
                 let op = ops[oi].*;
                 if op.is_def() {
                     if op.as_vreg() is dv? do {
-                        live_after.set(dv.index(), false);
+                        live_after.remove(dv.index());
                     }
                 }
             }
@@ -916,8 +937,8 @@ where
                     or inst_kill_mask[2usize].* != 0u32
                     or inst_kill_mask[3usize].* != 0u32;
             if any_kill {
-                for vi in 0usize..vc {
-                    continue while not live_after.get(vi).unwrap();
+                for at in 0usize..live_after.values.len() {
+                    let vi = live_after.values.get(at).unwrap();
                     var fm = forbidden.get(vi).unwrap();
                     for bk in 0usize..4usize {
                         fm[bk].* = builtin.math.bit_or(fm[bk].*, inst_kill_mask[bk].*);
@@ -936,8 +957,9 @@ where
                         let bk = fp.bank_bits().as(usize);
                         let bit = 1u32.wrapping_shl(fp.hw_index().as(u32));
                         let self_vi = if op.as_vreg() is uv? do { uv.index() } else { vc }
-                        for vi in 0usize..vc {
-                            continue while vi == self_vi or not live_after.get(vi).unwrap();
+                        for at in 0usize..live_after.values.len() {
+                            let vi = live_after.values.get(at).unwrap();
+                            continue while vi == self_vi;
                             var fm = forbidden.get(vi).unwrap();
                             fm[bk].* = builtin.math.bit_or(fm[bk].*, bit);
                             forbidden.set(vi, fm);
@@ -960,49 +982,35 @@ where
                 let op = ops[oi].*;
                 if op.is_use() {
                     if op.as_vreg() is uv? do {
-                        live_after.set(uv.index(), true);
+                        live_after.add(uv.index());
                     }
                 }
             }
         }
     }
 
-    -- Propagate forbidden masks backward across `tied_use_vreg` chains to fixpoint so a tied
-    -- source (`v11`) feeding a tied def (`v10`) live across a `call` avoids caller-saved regs too!
-    var prop_changed = true;
-    for _ in 0usize..(vc + 4usize) {
-        break while not prop_changed;
-        prop_changed = false;
-        for bi in 0usize..nb {
-            let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
-            for ii in 0usize..insts.len() {
-                let ops = func.inst_operands(insts[ii].*);
-                for oi in 0usize..ops.len() {
-                    let op = ops[oi].*;
-                    if op.role == .tied_use_vreg {
-                        let def_idx = op.aux_u8.as(usize);
-                        if def_idx < ops.len() {
-                            if op.as_vreg() is tv? do {
-                                if ops[def_idx].*.as_vreg() is dv? do {
-                                    let dfm = forbidden.get(dv.index()).unwrap();
-                                    var tfm = forbidden.get(tv.index()).unwrap();
-                                    var updated = false;
-                                    for bk in 0usize..4usize {
-                                        let next_m = builtin.math.bit_or(tfm[bk].*, dfm[bk].*);
-                                        if next_m != tfm[bk].* {
-                                            tfm[bk].* = next_m;
-                                            updated = true;
-                                        }
-                                    }
-                                    if updated {
-                                        forbidden.set(tv.index(), tfm);
-                                        prop_changed = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
+    -- Propagate tied def constraints back to the corresponding inputs.
+    -- Reverse definition order settles straight-line chains in one sweep.
+    var changed = not ties.is_empty();
+    while changed {
+        changed = false;
+        var i = ties.len();
+        while i > 0usize {
+            i -= 1usize;
+            let (src, dst) = ties.get(i).unwrap();
+            let def_mask = forbidden.get(dst).unwrap();
+            var use_mask = forbidden.get(src).unwrap();
+            var update = false;
+            for bank in 0usize..4usize {
+                let bits = builtin.math.bit_or(use_mask[bank].*, def_mask[bank].*);
+                if bits != use_mask[bank].* {
+                    use_mask[bank].* = bits;
+                    update = true;
                 }
+            }
+            if update {
+                forbidden.set(src, use_mask);
+                changed = true;
             }
         }
     }
