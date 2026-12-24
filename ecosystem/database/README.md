@@ -22,38 +22,33 @@ Per Tier 2 thin-protocol rules (`WL-10` §1.3 & §3.7), this package contains **
 - No `^attrs.derivation.default` registrations for open `Symbol` dialect tags (Tier 3 drivers export named strategies invoked via `.use(...)`)
 - No `__flurry_*` keys inside `database.attrs` (uses plain domain-prefixed keys `database_column`, `database_table`, `database_primary_key`, `database_skip`)
 
-## Exported API
+## Execution contract (0.2)
 
-- **Errors** (`src/errors.fl`): `SqlErr` (`ConnectionFailed`, `QueryFailed`, `SyntaxError`, `ConstraintViolation`, `TypeMismatch`, `NullUnexpected`, `ColumnNotFound`, `TransactionAborted`, `SerializationFailure`, `ConnectionClosed`, `AllocFailed`)
-- **Types** (`src/types.fl`): `IsolationLevel`, `SqlValueRef`
-- **Traits** (`src/traits.fl`): `SqlParamSink`, `RowAccessor`, `ToSql<dialect: Symbol>`, `FromSql<dialect: Symbol>`, `FromRow<dialect: Symbol>`, `Transaction`, `Connection<dialect: Symbol>`
-- **Domain Attributes** (`database.attrs`, implemented in `src/attrs_impl.fl`): `column(name: str)`, `table(name: str)`, `primary_key`, `skip`
+Connections and transactions both implement `Executor<dialect>`. Call
+`prepare(sql)` to obtain a `RowCursor` tied to the executor. A cursor also
+implements `SqlParamSink` and `RowAccessor`. Drivers own the prepared SQL.
+Slots and columns are zero based. Bind all inputs before advancing. A sink
+must finish consuming or copying the input before returning. A successful
+`advance()` yielding true exposes one row. Text and bytes in `SqlValueRef`
+borrow that row until the next advance or close. False means exhaustion.
+Read `affected()` after a completed write. Use consuming `close()` when the
+caller needs to observe cleanup errors. Drivers must release abandoned
+resources and never return a connection with unknown state to a pool.
 
-## Tier 3 Usage & Derivation Sketch
+`Connection<dialect>.begin_tx` checks the requested `IsolationLevel`.
+`Transaction<dialect>` consumes itself on commit or rollback. Drivers must
+distinguish an unknown commit outcome from a definite abort.
 
-```flurry
-use builtin.{Type, i64}
-use database.FromRow;
-use std.mem.{Allocator, DefaultAllocator}
-use std.string.String;
+## Migration from 0.1
 
-^database.attrs.table("users")
-pub struct User
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    ^database.attrs.primary_key
-    id: i64,
-    ^database.attrs.column("display_name")
-    name: String<.A = A, .allocator = allocator>,
-}
+Replace dynamic parameter slices with indexed `ToSql<dialect>.to_sql`
+calls on the prepared cursor. The protocol package owns logical scalar
+codecs because Symbol tags do not confer orphan ownership. Drivers encode
+those logical values. Domain types can supply their own codecs. Owned
+`FromSql` and `FromRow` decoders declare their error type (default `SqlErr`).
+Keep allocator failures in the decoder's error contract. Driver-internal
+allocation failure is `SqlErr.DriverOutOfMemory`. Borrowed reads use
+`RowAccessor.column_value` directly.
 
--- Tier 3 driver `pg_lib` supplies the named derivation strategy `pg_lib.by_column_name`:
-derive FromRow<.postgres>.use(pg_lib.by_column_name) for User<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A;
-```
+The mapping attributes are `database.attrs.column`, `table`, `primary_key`
+and `skip`. Derivation strategies belong to Tier 3 and are selected explicitly.

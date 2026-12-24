@@ -15,7 +15,13 @@ pub enum SqlErr {
     TransactionAborted,
     SerializationFailure,
     ConnectionClosed,
-    AllocFailed,
+    DriverOutOfMemory,
+    InvalidParameter,
+    InvalidState,
+    UnsupportedIsolation,
+    InvalidText,
+    Busy,
+    CommitUnknown,
 }
 
 derive Clone, Copy, Eq, Debug for SqlErr;
