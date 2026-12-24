@@ -1700,13 +1700,8 @@ where
             and system(),
 {
     var sink = JsonRawSink.for_vec(buf);
-    let result: ![AllocErr, SerializeErr] void = if sink.is_supported() {
-        let res = value.encode_json(sink.ref);
-        sink.sync_len(buf);
-        res
-    } else {
-        value.encode_json(buf)
-    }
+    let result: ![AllocErr, SerializeErr] void = value.encode_json(sink.ref);
+    sink.sync_len(buf);
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         result! {
             AllocErr.OutOfMemory => std.process.abort(),
@@ -1727,13 +1722,9 @@ where
 {
     var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(initial_cap)!;
     var sink = JsonRawSink.for_vec(buf.ref);
-    if sink.is_supported() {
-        let res = value.encode_json(sink.ref);
-        sink.sync_len(buf.ref);
-        detach_ser_alloc_res(res)!;
-    } else {
-        detach_ser_alloc_res(value.encode_json(buf.ref))!;
-    }
+    let result = value.encode_json(sink.ref);
+    sink.sync_len(buf.ref);
+    detach_ser_alloc_res(result)!;
     buf
 }
 

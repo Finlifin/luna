@@ -2655,3 +2655,29 @@ test dom_scratch_grows_across_nested_arrays_objects_and_frames {
         std.panic.assert(borrowed.to_compact_json_string().unwrap().as_str() == text);
     }
 }
+
+test growing_json_sink_preserves_prefix_and_reports_allocator_failure {
+    let text = "a sufficiently long field that needs escaping\nnext";
+    let expected = "|\"a sufficiently long field that needs escaping\\nnext\"";
+    var storage = Array<u8, 1024>.from_repeat(0u8);
+    var cursor = unsafe {
+        std.mem.CursorAllocator.from_raw_parts(storage.as_mut_ptr().addr(), 1024usize)
+    }
+    var out = Vec<u8, .A = std.mem.CursorAllocator, .allocator = cursor.ref>.with_capacity(1usize).unwrap();
+    out.push(124u8).unwrap();
+    codec.to_json_into<.A = std.mem.CursorAllocator, .allocator = cursor.ref>(text.ref, out.ref)! { _ => fail() };
+    std.panic.assert(out.len() == expected.len());
+    for i in 0usize..out.len() {
+        std.panic.assert(out.get(i).unwrap() == expected.byte(i.as(u64)).unwrap());
+    }
+
+    var tiny = Array<u8, 1>.from_repeat(0u8);
+    var fixed = unsafe {
+        std.mem.CursorAllocator.from_raw_parts(tiny.as_mut_ptr().addr(), 1usize)
+    }
+    var full = Vec<u8, .A = std.mem.CursorAllocator, .allocator = fixed.ref>.with_capacity(1usize).unwrap();
+    full.push(124u8).unwrap();
+    let result = codec.to_json_into<.A = std.mem.CursorAllocator, .allocator = fixed.ref>(text.ref, full.ref);
+    std.panic.assert(result matches error AllocErr.OutOfMemory);
+    std.panic.assert(full.len() == 1usize and full.get(0usize).unwrap() == 124u8);
+}

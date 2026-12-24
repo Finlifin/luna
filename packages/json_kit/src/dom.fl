@@ -2123,13 +2123,9 @@ where
                 .wrapping_add(512usize);
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(est)!;
         var sink = JsonRawSink.for_vec(buf.ref);
-        if sink.is_supported() {
-            let res = self.emit_into(sink.ref, .pretty = pretty, .indent = indent);
-            sink.sync_len(buf.ref);
-            detach_ser_alloc_res(res)!;
-        } else {
-            detach_ser_alloc_res(self.emit_into(buf.ref, .pretty = pretty, .indent = indent))!;
-        }
+        let res = self.emit_into(sink.ref, .pretty = pretty, .indent = indent);
+        sink.sync_len(buf.ref);
+        detach_ser_alloc_res(res)!;
         unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(buf) }
     }
 
@@ -7330,13 +7326,9 @@ where
     fn to_compact_json_string_alloc(*self) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {
         var raw = Vec<u8, .A = A, .allocator = alloc>.new();
         var sink = JsonRawSink.for_vec(raw.ref);
-        if sink.is_supported() {
-            let r = self.write_node_compact(self.root_handle.*, sink.ref);
-            sink.sync_len(raw.ref);
-            detach_ser_alloc_res(r)!;
-        } else {
-            detach_ser_alloc_res(self.write_node_compact(self.root_handle.*, raw.ref))!;
-        }
+        let r = self.write_node_compact(self.root_handle.*, sink.ref);
+        sink.sync_len(raw.ref);
+        detach_ser_alloc_res(r)!;
         unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(raw) }
     }
 
@@ -7575,17 +7567,6 @@ where
 
     -- Zero initial allocation: unescape slab is touched ONLY when a `\` escape occurs!
     var unescape_slab = Vec<u8, .A = A, .allocator = allocator>.new();
-
-    if not JsonRawSink.is_alloc_supported(A) {
-        let max_unesc = unsafe { end.byte_diff(base) }.wrapping_add(64);
-        inline if Id<allocator> == Id<DefaultAllocator.default> {
-            unescape_slab.reserve(max_unesc)! {
-                _ => builtin.control.runtime_abort(),
-            };
-        } else {
-            unescape_slab.reserve(max_unesc)!;
-        }
-    }
 
     let res = do {
         var slab_sink = JsonRawSink.for_vec(unescape_slab.ref);

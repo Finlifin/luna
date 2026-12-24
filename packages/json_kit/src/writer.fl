@@ -1,22 +1,10 @@
 use attrs.compilation.{cold, inline_always, inline_never}
 use builtin.fmt.ByteWriter;
-use builtin.mem.NonNull;
 use fast_num.write_num_ptr;
 use luts.ESC_CHAR_LUT;
 use simd;
 use simd_json;
-use std.mem.{
-    AllocErr,
-    Allocator,
-    ArenaAllocator,
-    DefaultAllocator,
-    FixedBufferAllocator,
-    Layout,
-    MimAllocator,
-    PageAllocator,
-    RawBlock,
-    ScratchAllocator,
-}
+use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use std.simd.{Mask, Simd, u8x16, u8x32, u8x64}
 
@@ -437,90 +425,46 @@ pub struct JsonRawSink {
     cur: *u8,
     end: *u8,
     base: *u8,
-    owner_ptr: *RawVecHeader,
+    owner_ptr: *u8,
     alloc_ptr: *u8,
-    alloc_kind: u8,
+    grow: refines { nonescaping_args(itself) } (fn(*JsonRawSink, usize) -> u8),
     last_err: u8,
 }
 
-struct RawVecHeader {
-    raw_ptr: ?NonNull<u8>,
-    raw_len: usize,
-    raw_cap: usize,
-}
-
 ^cold
-fn grow_vec_with_alloc(comptime A: Type, sink: *JsonRawSink, additional: usize) -> u8
+fn grow_vec_with_alloc(comptime A: Type, alloc: *A, sink: *JsonRawSink, additional: usize) -> u8
 where
     requires A :- Allocator,
 {
-    let alloc = unsafe { sink.alloc_ptr.*.cast_ptr(A) }
-    let hdr = sink.owner_ptr.*;
+    -- for_vec erases the original vector and its allocator together.
+    -- Recover both with the matching allocator type before growing it.
+    let vec = unsafe { sink.owner_ptr.*.cast_ptr(Vec<u8, .A = A, .allocator = alloc>) }
     let len = unsafe { sink.cur.*.byte_diff(sink.base.*) }
-    let old_cap = hdr.raw_cap.*;
-    let old_ptr = hdr.raw_ptr.*;
-    let needed = len.wrapping_add(additional).wrapping_add(64);
-    var new_cap = if old_cap < 64 { 64usize } else { old_cap.wrapping_shl(1) }
-    while new_cap < needed {
-        new_cap = new_cap.wrapping_shl(1);
-    }
-    let new_layout? = Layout.array(u8, new_cap.as(u64)) else { return 2; }
-    let new_block = old_ptr match {
-        old_nn? => {
-            if old_cap == 0 {
-                alloc.as(Allocator).allocate(new_layout) match {
-                    b! => b,
-                    error e => {
-                        return e match {
-                            .OutOfMemory => 1,
-                            .InvalidLayout => 2,
-                        }
-                    },
-                }
-            } else {
-                let old_layout? = Layout.array(u8, old_cap.as(u64)) else { return 2; }
-                unsafe { alloc.as(Allocator).reallocate(RawBlock.from_ptr(old_nn.as_ptr(), old_layout), new_layout) } match {
-                    b! => b,
-                    error e => {
-                        return e match {
-                            .OutOfMemory => 1,
-                            .InvalidLayout => 2,
-                        }
-                    },
-                }
-            }
-        },
-        null => {
-            alloc.as(Allocator).allocate(new_layout) match {
-                b! => b,
-                error e => {
-                    return e match {
-                        .OutOfMemory => 1,
-                        .InvalidLayout => 2,
-                    }
-                },
+    return 2u8 while len > vec.capacity() or additional > usize.MAX - 64usize;
+    let previous = vec.len();
+    unsafe { vec.set_len(len); }
+    vec.ensure_spare(additional + 64usize) match {
+        _! => {},
+        error e => {
+            unsafe { vec.set_len(previous); }
+            return e match {
+                .OutOfMemory => 1u8,
+                .InvalidLayout => 2u8,
             }
         },
     }
-    let new_base = unsafe { new_block.ptr() }
-    hdr.raw_ptr.* = unsafe { NonNull<u8>.new(new_base) }
-    hdr.raw_len.* = len;
-    hdr.raw_cap.* = new_cap;
-    sink.base.* = new_base;
-    sink.cur.* = unsafe { new_base.padding_add(len) }
-    sink.end.* = unsafe { new_base.padding_add(new_cap) }
-    0
+    let base = unsafe { vec.as_ptr() }
+    sink.base.* = base;
+    sink.cur.* = unsafe { base.padding_add(len) }
+    sink.end.* = unsafe { base.padding_add(vec.capacity()) }
+    0u8
 }
 
-fn alloc_kind_of(comptime A: Type) -> u8 {
-    inline if A is do {
-        'DefaultAllocator => 0,
-        'ArenaAllocator => 1,
-        'FixedBufferAllocator => 2,
-        'MimAllocator => 3,
-        'PageAllocator => 4,
-        'ScratchAllocator => 5,
-        _ => 255,
+struct Growth where A :- Allocator {}
+
+impl Growth<A> where A :- Allocator {
+    fn reserve(sink: *JsonRawSink, additional: usize) -> u8 {
+        grow_vec_with_alloc(A, unsafe { sink.alloc_ptr.*.cast_ptr(A) }, sink, additional)
     }
 }
 
@@ -532,7 +476,6 @@ impl JsonRawSink {
         quote alloc: lift *A,
         outcomes verification.read(vec, alloc),
     {
-        let kind = alloc_kind_of(A);
         let len = vec.len();
         let cap = vec.capacity();
         let base = unsafe { vec.as_ptr() }
@@ -540,19 +483,19 @@ impl JsonRawSink {
             cur: unsafe { base.padding_add(len) },
             end: unsafe { base.padding_add(cap) },
             base: base,
-            owner_ptr: unsafe { vec.cast_ptr(RawVecHeader) },
+            owner_ptr: unsafe { vec.cast_ptr(u8, .align = 1) },
             alloc_ptr: unsafe { alloc.cast_ptr(u8, .align = 1) },
-            alloc_kind: kind,
+            grow: Growth<A>.reserve,
             last_err: 0,
         }
     }
 
     pub pure fn is_alloc_supported(comptime A: Type) -> bool {
-        alloc_kind_of(A) != 255
+        inline if A :- Allocator { true } else { false }
     }
 
     pub fn is_supported(*self) -> bool {
-        self.alloc_kind.* != 255
+        true
     }
 
     pub fn sync_len(*self, vec: *Vec<u8, .A = A, .allocator = alloc>)
@@ -569,20 +512,9 @@ impl JsonRawSink {
     }
 
     ^cold
-    fn grow_slow(*self, additional: usize) -> u8 {
-        let kind = self.alloc_kind.*;
-        return grow_vec_with_alloc(DefaultAllocator, self, additional) while kind == 0;
-        return grow_vec_with_alloc(ArenaAllocator, self, additional) while kind == 1;
-        return grow_vec_with_alloc(FixedBufferAllocator, self, additional) while kind == 2;
-        return grow_vec_with_alloc(MimAllocator, self, additional) while kind == 3;
-        return grow_vec_with_alloc(PageAllocator, self, additional) while kind == 4;
-        return grow_vec_with_alloc(ScratchAllocator, self, additional) while kind == 5;
-        2
-    }
-
-    ^cold
     pub fn grow_and_get(*self, additional: usize) -> &self.cur.* ?*u8 {
-        let rc = self.grow_slow(additional);
+        let grow = self.grow.*;
+        let rc = grow(self, additional);
         if rc != 0 {
             self.last_err.* = rc;
             return null;
@@ -704,6 +636,8 @@ impl JsonRawSink {
         true
     }
 
+    -- The source must remain readable for the full call. It must lie
+    -- outside the output allocation because growth may replace it.
     pub unsafe fn try_write_escaped_fast(*self, src: *u8, len: usize) -> bool {
         if len == 0 {
             let dst? = self.try_ensure(2) else { return false; }
