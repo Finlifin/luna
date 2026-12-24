@@ -642,14 +642,30 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         checked
     }
 
-    fn inline_type_arm_matches(*self, pat_id: HirNodeId, target: TermId, depth: u32) -> !ElabErr ?bool {
+    fn inline_arm_matches(
+        *self,
+        pat_id: HirNodeId,
+        target: TermId,
+        domain: TermId,
+        depth: u32,
+    ) -> !ElabErr ?bool {
         return error ElabErr.BudgetExhausted while depth >= 64u32;
         let pat_node = self.node(pat_id);
         let .pattern(p) = pat_node.element else { return null; }
         let tag = self.input.hir.*.pat_tag(p).unwrap();
         tag match {
             .wild => true,
-            .expr_as => {
+            .symbol if domain == TermId.ty_symbol => {
+                let name = pat_node.name.ok_or(ElabErr.InvalidPattern)!;
+                return null while fc.pool.tag_of(target) != .val_symbol;
+                fc.pool.data_of(target) == name.raw_u32()
+            },
+            .const_pat if domain == TermId.ty_bool => {
+                let token = pat_node.token.ok_or(ElabErr.InvalidPattern)!;
+                return null while target != TermId.val_true and target != TermId.val_false;
+                fc.strings.get(token) == (if target == TermId.val_true { "true" } else { "false" })
+            },
+            .expr_as if domain == TermId.ty_type => {
                 let resolved? = self.resolve_pattern_type(pat_id)! else { return false; }
                 not resolved.has_runtime_env() and resolved.core == target
             },
@@ -657,7 +673,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 var unknown = false;
                 for j in 0usize..pat_node.children.len_usize() {
                     let matched =
-                        self.inline_type_arm_matches(self.child(pat_node, j)!, target, depth + 1u32)!;
+                        self.inline_arm_matches(self.child(pat_node, j)!, target, domain, depth + 1u32)!;
                     if matched == true {
                         return true;
                     }
@@ -736,8 +752,11 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                     return self.inline_pattern_if(n, control, want);
                 }
                 if self.node(yes).element matches .clause(.match_arm) {
-                    let concrete? = self
-                        .fold_selector(self.child(control, 0usize)!, ty(TermId.ty_type))! else {
+                    -- Bare symbols can denote either a Symbol or an enum
+                    -- variant. Match against the inferred scrutinee domain,
+                    -- retaining unsupported patterns for normal checking.
+                    let (concrete, domain)? = self
+                        .fold_selector_typed(self.child(control, 0usize)!, null)! else {
                         return self.defer_selector(n, id, want);
                     }
                     for i in 1usize..control.children.len_usize() {
@@ -746,7 +765,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                             return self.defer_selector(n, id, want);
                         }
                         let pat_id = self.child(arm, 0usize)!;
-                        let matched? = self.inline_type_arm_matches(pat_id, concrete, 0u32)! else {
+                        let matched? = self.inline_arm_matches(pat_id, concrete, domain.core, 0u32)! else {
                             return self.defer_selector(n, id, want);
                         }
                         if matched {
@@ -1235,6 +1254,22 @@ test unrolled_inline_for_skips_contradictory_inline_if_observation_and_keeps_gen
         "    acc "
         "}";
     std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true).is_err());
+}
+
+test inline_is_do_folds_symbols_and_booleans_but_checks_unselected_arms {
+    var code = 0u16;
+    let src =
+        "fn run() -> i32 { const mode:Symbol = .north; "
+        "inline if mode is do { .south => 0i32, .west or .north => "
+        "inline if false is do { true => 1i32, false => 2i32, }, _ => 3i32, } }";
+    let body = expr_tests.program(src, code.ref)! {
+        err => std.panic.panic("inline literal arms failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.inline_control));
+    let bad =
+        "fn run() -> i32 { const mode:Symbol = .north; "
+        "inline if mode is do { .north => 42i32, _ => true, } }";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
 }
 
 test inline_if_type_is_do_refines_arms_and_specializes_concrete_type {
