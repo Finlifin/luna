@@ -838,92 +838,70 @@ pub fn poll_next_object_key(reader: *JsonRawReader) -> &(reader.pos.*, reader.en
     reader.next_object_key()
 }
 
-^inline_always
-pub fn compute_k0_exact(raw_key: RawKeySpan, fast_key: bool) -> u64 {
-    return 0 while not fast_key;
-    let klen = raw_key.len;
-    return 0 while klen == 0;
-    let sp? = unsafe { raw_key.start_ptr() } else { return 0; }
-    let raw0 = unsafe { sp.read_padding(0, u64, .aligned = false) }
-    if klen < 8 {
-        let sh = 8usize.wrapping_sub(klen).wrapping_shl(3)'bitvec[0..32].as(u32);
-        return raw0.wrapping_shl(sh).wrapping_shr(sh);
-    }
-    raw0
-}
-
-^inline_always
-pub fn swar_key_eq_0(fast_key: bool, klen: usize, reader: *JsonRawReader, raw_key: RawKeySpan, wire_key: str) -> !DeserializeErr bool {
-    return klen == 0usize while fast_key;
-    reader.key_equals(raw_key, wire_key)
-}
-
-^inline_always
-pub fn swar_key_eq_lt8(fast_key: bool, k0_exact: u64, w0: u64, reader: *JsonRawReader, raw_key: RawKeySpan, wire_key: str) -> !DeserializeErr bool {
-    return k0_exact == w0 while fast_key;
-    reader.key_equals(raw_key, wire_key)
-}
-
-^inline_always
-pub fn swar_key_eq_8(
-    fast_key: bool,
-    k0_exact: u64,
-    klen: usize,
-    w0: u64,
-    reader: *JsonRawReader,
-    raw_key: RawKeySpan,
-    wire_key: str,
-) -> !DeserializeErr bool {
-    return k0_exact == w0 and klen == 8usize while fast_key;
-    reader.key_equals(raw_key, wire_key)
-}
-
-^inline_always
-pub fn swar_key_eq_16(
-    fast_key: bool,
-    k0_exact: u64,
-    klen: usize,
-    e_end: *u8,
-    w0: u64,
-    w1: u64,
-    m1: u64,
-    wire_len_sz: usize,
-    reader: *JsonRawReader,
-    raw_key: RawKeySpan,
-    wire_key: str,
-) -> !DeserializeErr bool {
-    if fast_key {
-        return false while k0_exact != w0 or klen != wire_len_sz;
-        let sp? = unsafe { raw_key.start_ptr() } else { return false; }
-        if unsafe { e_end.byte_diff(sp) } >= 16 {
-            let a1 = unsafe { sp.read_padding(8, u64, .aligned = false) }
-            return (a1'bitvec and m1'bitvec).as(u64) == w1;
-        }
-        return unsafe { builtin.mem.compare_bytes(sp.addr(), wire_key.ptr().addr(), wire_len_sz) == 0i32 }
-    }
-    reader.key_equals(raw_key, wire_key)
-}
-
-^inline_always
-pub fn swar_key_eq_long(
-    fast_key: bool,
-    k0_exact: u64,
-    klen: usize,
-    w0: u64,
-    wire_len_sz: usize,
-    reader: *JsonRawReader,
-    raw_key: RawKeySpan,
-    wire_key: str,
-) -> !DeserializeErr bool {
-    if fast_key {
-        return false while k0_exact != w0 or klen != wire_len_sz;
-        let sp? = unsafe { raw_key.start_ptr() } else { return false; }
-        return unsafe {
-            builtin.mem.compare_bytes(sp.padding_add(8usize).addr(), wire_key.ptr().padding_add(8usize).addr(), wire_len_sz.wrapping_sub(8usize))
-                == 0i32
+{-
+    The compact probe compares the complete quoted wire name and colon.
+    It can therefore select a field without locating the closing quote
+    first. On a miss the cursor still points at the original separator.
+    The full reader handles escapes, whitespace and unknown names.
+    The field count represents an unknown key. Null ends the object.
+-}
+^attrs.compilation.inline_never
+fn read_field_index(comptime T: Type, reader: *JsonRawReader, first: bool) -> !DeserializeErr ?usize
+where requires Type.predicates.is_struct(T)
+{
+    let next = if first { poll_first_object_key(reader)! } else { poll_next_object_key(reader)! }
+    let key? = next else { return null; }
+    const names = meta.reflection.struct_field_names(T);
+    const attrs = meta.reflection.struct_field_attributes(T);
+    inline for i in 0..names.len() {
+        const attr = member_attr_obj(attrs, i);
+        inline if not attr_is_skipped(attr) {
+            const wire = attr_wire_name(attr, names[i]);
+            return i.as(usize) while reader.key_equals(key, wire)!;
         }
     }
-    reader.key_equals(raw_key, wire_key)
+    const count: usize = names.len().as(usize);
+    count
+}
+
+^inline_always
+pub fn next_field_index(comptime T: Type, reader: *JsonRawReader, first: bool) -> &(reader.pos.*, reader.end.*) !DeserializeErr ?usize
+where requires Type.predicates.is_struct(T)
+{
+    let p = reader.position();
+    let rem = unsafe { reader.end_ptr().byte_diff(p) }
+    if rem > 0usize and unsafe { p.* } == 125u8 {
+        reader.set_position(unsafe { p.padding_add(1usize) });
+        return null;
+    }
+    if rem >= 17usize and (first or unsafe { p.* } == 44u8) {
+        let key = unsafe { p.padding_add(first.select(0usize, 1usize)) }
+        let lo = unsafe { key.read_padding(0, u64, .aligned = false) }
+        let hi = unsafe { key.read_padding(8usize, u64, .aligned = false) }
+        const names = meta.reflection.struct_field_names(T);
+        const attrs = meta.reflection.struct_field_attributes(T);
+        inline for i in 0..names.len() {
+            const attr = member_attr_obj(attrs, i);
+            const wire = attr_wire_name(attr, names[i]);
+            const size = baked_key_len(wire, 0u8);
+            inline if not attr_is_skipped(attr) and size <= 16u64 and not str_needs_json_escape(wire) {
+                const word = pack_baked_key_word(wire, 0u8, 0);
+                let hit = inline if size <= 8u64 {
+                    const mask = pack_baked_key_mask(size, 0);
+                    builtin.math.bit_and(lo, mask) == word
+                } else {
+                    const tail = pack_baked_key_word(wire, 0u8, 1);
+                    const mask = pack_baked_key_mask(size, 1);
+                    lo == word and builtin.math.bit_and(hi, mask) == tail
+                }
+                if hit {
+                    reader.set_position(unsafe { key.padding_add(size.as(usize)) });
+                    return i.as(usize);
+                }
+            }
+        }
+    }
+    read_field_index(T, reader, first)
 }
 
 pub fn slow_field_try_match(
@@ -1784,117 +1762,50 @@ pub derive fn from_json for Deserialize<.json> {
                     const all_fields_mask: u64 = comptime_low_bits_u64(field_count);
                     let slow_ptr = dst;
                     var seen_mask: u64 = 0u64;
-                    var maybe_key: ?RawKeySpan = if elem_init_count == 0usize {
+                    var first = elem_init_count == 0usize;
+                    if first {
                         reader.set_position(elem_start);
                         reader.expect_lbrace()!;
-                        poll_first_object_key(reader.ref)!
                     } else {
                         seen_mask = if elem_init_count >= 64usize {
                             0xFFFFFFFFFFFFFFFFu64
                         } else {
-                            1u64.wrapping_shl(elem_init_count'bitvec[0..32].as(u32)).wrapping_sub(1u64)
+                            1u64.wrapping_shl(elem_init_count.as(u32)).wrapping_sub(1u64)
                         }
                         reader.set_position(p);
-                        poll_next_object_key(reader.ref)! {
+                    }
+                    while true {
+                        let field = next_field_index(Self, reader.ref, first)! {
                             err => {
                                 abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
                                 return error err;
                             },
                         }
-                    }
-                    let e_end = reader.end_ptr();
-                    while true {
-                        let raw_key? = maybe_key else { break; }
-                        let klen = raw_key.len;
-                        let fast_key =
-                            not raw_key.has_escape
-                                and (unsafe { raw_key.start_ptr() } match {
-                                    sp? => unsafe { e_end.byte_diff(sp) } >= 8usize,
-                                    null => false,
-                                });
-                        let k0_exact = compute_k0_exact(raw_key, fast_key);
-                        var matched = false;
+                        let index? = field else { break; }
+                        first = false;
                         inline for i in 0..field_count {
                             const sym: Symbol = field_names[i];
-                            const field_attr: meta.Object = member_attr_obj(field_attrs, i);
-                            inline if not attr_is_skipped(field_attr) {
-                                inline if Type.predicates.has_field(Self, sym) {
-                                    if not matched {
-                                        const wire_key: str = attr_wire_name(field_attr, sym);
-                                        const wire_len_u64: u64 = pack_raw_str_len(wire_key);
-                                        const wire_len_sz: usize = wire_len_u64.as(usize);
-                                        const plain_wire: bool = not str_needs_json_escape(wire_key);
-                                        const bit_i: u64 = comptime_bit_u64(i);
-                                        let is_k_res: !DeserializeErr bool = inline if plain_wire {
-                                            inline when {
-                                                wire_len_u64 == 0 => swar_key_eq_0(fast_key, klen, reader.ref, raw_key, wire_key),
-                                                wire_len_u64 < 8 => {
-                                                    const w0: u64 = pack_raw_str_word(wire_key, 0);
-                                                    swar_key_eq_lt8(fast_key, k0_exact, w0, reader.ref, raw_key, wire_key)
-                                                },
-                                                wire_len_u64 == 8 => {
-                                                    const w0: u64 = pack_raw_str_word(wire_key, 0);
-                                                    swar_key_eq_8(fast_key, k0_exact, klen, w0, reader.ref, raw_key, wire_key)
-                                                },
-                                                wire_len_u64 <= 16 => {
-                                                    const w0: u64 = pack_raw_str_word(wire_key, 0);
-                                                    const w1: u64 = pack_raw_str_word(wire_key, 1);
-                                                    const m1: u64 = pack_baked_key_mask(wire_len_u64, 1);
-                                                    swar_key_eq_16(
-                                                        fast_key,
-                                                        k0_exact,
-                                                        klen,
-                                                        e_end,
-                                                        w0,
-                                                        w1,
-                                                        m1,
-                                                        wire_len_sz,
-                                                        reader.ref,
-                                                        raw_key,
-                                                        wire_key,
-                                                    )
-                                                },
-                                                else => {
-                                                    const w0: u64 = pack_raw_str_word(wire_key, 0);
-                                                    swar_key_eq_long(fast_key, k0_exact, klen, w0, wire_len_sz, reader.ref, raw_key, wire_key)
-                                                },
-                                            }
-                                        } else {
-                                            reader.key_equals(raw_key, wire_key)
-                                        }
-                                        let is_k = is_k_res! {
-                                            err => {
-                                                abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
-                                                return error err;
-                                            },
-                                        }
-                                        if is_k {
-                                            let fptr = meta.structs.field_ptr(slow_ptr, sym);
-                                            field_match_and_decode_mask(reader.ref, seen_mask.ref, bit_i, fptr, next_depth, max_depth)! {
-                                                err => {
-                                                    abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
-                                                    return error err;
-                                                },
-                                            }
-                                            matched = true;
-                                        }
+                            const attr = member_attr_obj(field_attrs, i);
+                            inline if not attr_is_skipped(attr) and Type.predicates.has_field(Self, sym) {
+                                if index == i.as(usize) {
+                                    const bit = comptime_bit_u64(i);
+                                    let fptr = meta.structs.field_ptr(slow_ptr, sym);
+                                    field_match_and_decode_mask(reader.ref, seen_mask.ref, bit, fptr, next_depth, max_depth)! {
+                                        err => {
+                                            abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
+                                            return error err;
+                                        },
                                     }
                                 }
                             }
                         }
-                        if not matched {
+                        if index == field_count.as(usize) {
                             reader.skip_value(next_depth, max_depth)! {
                                 err => {
                                     abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
                                     return error err;
                                 },
                             };
-                        }
-                        maybe_key = poll_next_object_key(reader.ref)! {
-                            err => {
-                                abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
-                                return error err;
-                            },
                         }
                     }
                     if seen_mask != all_fields_mask {

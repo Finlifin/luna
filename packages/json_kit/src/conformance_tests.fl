@@ -1972,3 +1972,27 @@ test partial_batch_reports_the_failing_record {
     let location = issue.unwrap().location.unwrap();
     std.panic.assert(location.offset == 54u64 and location.found matches 102u8?);
 }
+
+struct IndexedFields {
+    a: i64,
+    ab: i64,
+    abcdefghijklm: i64,
+    abcdefghijklmn: i64,
+}
+
+derive Deserialize<.json>.use(from_json) for IndexedFields;
+
+test compact_field_dispatch_checks_the_entire_separator {
+    -- The two long keys require exactly 16 and 17 bytes with framing.
+    let reversed = "{\"abcdefghijklmn\":4,\"abcdefghijklm\":3,\"ab\":2,\"a\":1}";
+    let fields = from_json_str(IndexedFields, reversed).unwrap();
+    std.panic.assert(fields.a == 1i64 and fields.ab == 2i64);
+    std.panic.assert(fields.abcdefghijklm == 3i64 and fields.abcdefghijklmn == 4i64);
+    let mixed = "{\"ab\" : 2, \"other\":[1,2],\"\\u0061\":1,\"abcdefghijklmn\":4,\"abcdefghijklm\":3}";
+    let escaped = from_json_str(IndexedFields, mixed).unwrap();
+    std.panic.assert(escaped.ab == 2i64 and escaped.a == 1i64);
+    let dup = "{\"ab\":2,\"\\u0061b\":3,\"a\":1,\"abcdefghijklm\":4}";
+    std.panic.assert(from_json_str(IndexedFields, dup) matches error .DuplicateField);
+    let bad = "{\"ab\" 2,\"a\":1,\"abcdefghijklmn\":4,\"abcdefghijklm\":3}";
+    std.panic.assert(from_json_str(IndexedFields, bad) matches error .SyntaxError);
+}
