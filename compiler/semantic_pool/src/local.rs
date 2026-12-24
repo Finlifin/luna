@@ -12,8 +12,8 @@
 //! - Published slots are NEVER mutated, reallocated, or moved until `PoolLocal::drop`.
 
 use crate::handles::{
-    DeclId, ExtraSlice, GlobalRuntimeId, LOCAL_IDX_MASK, RawTag, RuntimeEnvId, SymId, TermId,
-    pack_lane_idx, pack_large_extra,
+    DeclId, ExtraSlice, GlobalRuntimeId, LARGE_INDEX_MASK, LOCAL_IDX_MASK, MAX_THREADS, RawTag,
+    RuntimeEnvId, SymId, TermId, pack_lane_idx, pack_large_extra,
 };
 use crate::shard::CachePadded;
 use parking_lot::{Mutex, RwLock};
@@ -22,6 +22,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::UnsafeCell;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub const TERM_CHUNK_SHIFT: u32 = 12;
 
@@ -136,7 +137,7 @@ impl<T> ChunkedImmutableVec<T> {
         }
     }
 
-    /// Append an immutable value. Caller must hold the owning `PoolLocal`'s write lock.
+    /// Append an immutable value. Caller must hold the owning store's write lock.
     pub fn push_exclusive(&self, value: T) -> u32 {
         let idx = self.len.load(Ordering::Relaxed);
         let chunk_idx = (idx as usize) >> LARGE_CHUNK_SHIFT;
@@ -194,6 +195,50 @@ impl<T> ChunkedImmutableVec<T> {
     }
 }
 
+/// The sentinel payload has 24 address bits. Keep its original 7+17
+/// split, but let a full writer continue in a free bank even in a pool
+/// with just one active thread. Readers never acquire the writer lock.
+#[derive(Default)]
+struct ExtraBank {
+    writer: Mutex<()>,
+    payloads: ChunkedImmutableVec<Box<[u32]>>,
+}
+
+pub(crate) struct ExtraOverflow {
+    banks: [OnceLock<ExtraBank>; MAX_THREADS],
+}
+
+impl ExtraOverflow {
+    pub(crate) fn new() -> Self {
+        Self {
+            banks: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
+    fn append(&self, preferred: &mut u8, words: &[u32]) -> ExtraSlice {
+        let len = u32::try_from(words.len()).expect("extra payload exceeds u32 length");
+        for _ in 0..MAX_THREADS {
+            let bank = self.banks[*preferred as usize].get_or_init(ExtraBank::default);
+            let _guard = bank.writer.lock();
+            if bank.payloads.len.load(Ordering::Relaxed) <= LARGE_INDEX_MASK {
+                let index = bank.payloads.push_exclusive(words.into());
+                return ExtraSlice::new(pack_large_extra(*preferred, index), len);
+            }
+            *preferred = (*preferred + 1) % MAX_THREADS as u8;
+        }
+        panic!("all extra overflow banks exhausted")
+    }
+
+    pub(crate) fn get(&self, bank: u8, index: u32) -> &[u32] {
+        self.banks[bank as usize]
+            .get()
+            .expect("published extra bank")
+            .payloads
+            .try_get(index)
+            .expect("published extra payload")
+    }
+}
+
 impl<T> Default for ChunkedImmutableVec<T> {
     fn default() -> Self {
         Self::new()
@@ -237,6 +282,7 @@ unsafe fn dealloc_chunk<T>(ptr: *mut T) {
 struct PoolLocalCursor {
     term_len: u32,
     extra_len: u32,
+    overflow_bank: u8,
     sym_len: u32,
     sym_byte_len: u32,
     env_len: u32,
@@ -251,7 +297,7 @@ pub struct PoolLocal {
     lane: u8,
     term_chunks: Box<[AtomicPtr<TermChunk>]>,
     extra_chunks: Box<[AtomicPtr<ExtraChunk>]>,
-    large_extras: ChunkedImmutableVec<Box<[u32]>>,
+    overflow: Arc<ExtraOverflow>,
     sym_meta_chunks: Box<[AtomicPtr<SymMetaChunk>]>,
     sym_byte_chunks: Box<[AtomicPtr<ByteChunk>]>,
     large_strings: ChunkedImmutableVec<Box<str>>,
@@ -275,11 +321,16 @@ fn alloc_ptr_table<T>(len: usize) -> Box<[AtomicPtr<T>]> {
 
 impl PoolLocal {
     pub fn new(lane: u8) -> Self {
+        Self::with_overflow(lane, Arc::new(ExtraOverflow::new()))
+    }
+
+    pub(crate) fn with_overflow(lane: u8, overflow: Arc<ExtraOverflow>) -> Self {
+        assert!((lane as usize) < MAX_THREADS);
         Self {
             lane,
             term_chunks: alloc_ptr_table(MAX_TERM_CHUNKS),
             extra_chunks: alloc_ptr_table(MAX_EXTRA_CHUNKS),
-            large_extras: ChunkedImmutableVec::new(),
+            overflow,
             sym_meta_chunks: alloc_ptr_table(MAX_TERM_CHUNKS),
             sym_byte_chunks: alloc_ptr_table(MAX_STR_CHUNKS),
             large_strings: ChunkedImmutableVec::new(),
@@ -287,6 +338,7 @@ impl PoolLocal {
             write: CachePadded::new(Mutex::new(PoolLocalCursor {
                 term_len: 0,
                 extra_len: 0,
+                overflow_bank: lane,
                 sym_len: 0,
                 sym_byte_len: 0,
                 env_len: 0,
@@ -386,13 +438,7 @@ impl PoolLocal {
             return ExtraSlice::EMPTY;
         }
         if words.len() > EXTRA_CHUNK_LEN {
-            let large_idx = self
-                .large_extras
-                .push_exclusive(words.to_vec().into_boxed_slice());
-            return ExtraSlice {
-                start: pack_large_extra(self.lane, large_idx),
-                len: words.len() as u32,
-            };
+            return self.overflow.append(&mut cursor.overflow_bank, words);
         }
         let mut offset = cursor.extra_len as usize;
         let in_chunk = offset & EXTRA_CHUNK_MASK;
@@ -400,10 +446,10 @@ impl PoolLocal {
             offset = ((offset >> EXTRA_CHUNK_SHIFT) + 1) << EXTRA_CHUNK_SHIFT;
         }
         let end = offset + words.len();
-        assert!(
-            end <= (LOCAL_IDX_MASK as usize + 1),
-            "extra lane capacity exceeded"
-        );
+        if end > LOCAL_IDX_MASK as usize + 1 {
+            // Preserve any remaining tail space for a smaller subsequent slice.
+            return self.overflow.append(&mut cursor.overflow_bank, words);
+        }
 
         let chunk_idx = offset >> EXTRA_CHUNK_SHIFT;
         let slot = offset & EXTRA_CHUNK_MASK;
@@ -425,10 +471,8 @@ impl PoolLocal {
     ///
     /// For tags with `extra_words.is_empty()`, `inline_data` is stored directly in `data`.
     /// For tags with non-empty `extra_words`, the extra words are appended first and
-    /// `data` stores the local `extra` offset (note: oversized payloads >64 KiB use
-    /// `SENTINEL_LANE` encoding via `ExtraSlice`, so `data` holds the raw local offset
-    /// for inline-chunk extras and we never exceed 64 KiB for fixed-layout terms except
-    /// via `ExtraSlice` for very large lists/tuples).
+    /// `data` stores the local offset or a full sentinel handle for an
+    /// oversized payload or a slice that would cross the lane boundary.
     pub fn push_term(
         &self,
         tag: RawTag,
@@ -616,7 +660,7 @@ impl PoolLocal {
 
     #[inline]
     pub fn large_extra(&self, large_idx: u32) -> &[u32] {
-        self.large_extras.get(large_idx)
+        self.overflow.get(self.lane, large_idx)
     }
 
     #[inline]

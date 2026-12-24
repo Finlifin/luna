@@ -9,7 +9,7 @@ use crate::handles::{
     unpack_local_idx,
 };
 use crate::hash::{StableHasher, domains, stable_hash_bytes};
-use crate::local::{GlobalRuntimeDescriptor, GlobalRuntimeRegistry, PoolLocal};
+use crate::local::{ExtraOverflow, GlobalRuntimeDescriptor, GlobalRuntimeRegistry, PoolLocal};
 use crate::mounted::MountedImage;
 use crate::runtime_env::{RuntimeAtom, RuntimeEnvFlags};
 use crate::shard::{
@@ -23,6 +23,7 @@ use crate::term::{
 };
 use smallvec::SmallVec;
 use std::cmp::Ordering as CmpOrdering;
+use std::sync::Arc;
 
 /// Telemetry snapshot for diagnostics and memory budget verification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub struct PoolStats {
 /// Process-wide concurrent semantic interning pool (`Send + Sync`, zero `RwLock` on reads).
 pub struct SemanticPool {
     locals: Box<[PoolLocal]>,
+    overflow: Arc<ExtraOverflow>,
     term_shards: Box<[Shard<TermId>]>,
     sym_shards: Box<[Shard<SymId>]>,
     env_shards: Box<[Shard<RuntimeEnvId>]>,
@@ -88,7 +90,10 @@ impl SemanticPool {
             );
         }
 
-        let locals: Vec<PoolLocal> = (0..num_threads).map(|i| PoolLocal::new(i as u8)).collect();
+        let overflow = Arc::new(ExtraOverflow::new());
+        let locals: Vec<PoolLocal> = (0..num_threads)
+            .map(|i| PoolLocal::with_overflow(i as u8, overflow.clone()))
+            .collect();
         let term_shards: Vec<Shard<TermId>> = (0..shard_count)
             .map(|_| Shard::new(INITIAL_SHARD_CAPACITY))
             .collect();
@@ -104,6 +109,7 @@ impl SemanticPool {
 
         let pool = Self {
             locals: locals.into_boxed_slice(),
+            overflow,
             term_shards: term_shards.into_boxed_slice(),
             sym_shards: sym_shards.into_boxed_slice(),
             env_shards: env_shards.into_boxed_slice(),
@@ -343,7 +349,7 @@ impl SemanticPool {
         self.alloc_extra(tid, &buf)
     }
 
-    /// Read any [`ExtraSlice`] (dynamic lane, oversized `large_extras`, or mounted lane) lock-free.
+    /// Read any [`ExtraSlice`] (dynamic lane, overflow bank, or mounted lane) lock-free.
     #[inline]
     pub fn extra_slice(&self, slice: ExtraSlice) -> &[u32] {
         if slice.len == 0 {
@@ -352,7 +358,7 @@ impl SemanticPool {
         let lane = unpack_lane(slice.start);
         if lane == SENTINEL_LANE {
             let (owner_lane, large_idx) = unpack_large_extra(slice.start);
-            return &self.local_by_lane(owner_lane).large_extra(large_idx)[..slice.len as usize];
+            return &self.overflow.get(owner_lane, large_idx)[..slice.len as usize];
         }
         let offset = unpack_local_idx(slice.start);
         if lane >= MMAP_LANE_BASE {
@@ -776,7 +782,7 @@ impl SemanticPool {
     fn read_term_extra_word(&self, id: TermId, data: u32, rel_index: u32) -> u32 {
         if unpack_lane(data) == SENTINEL_LANE {
             let (owner_lane, large_idx) = unpack_large_extra(data);
-            return self.local_by_lane(owner_lane).large_extra(large_idx)[rel_index as usize];
+            return self.overflow.get(owner_lane, large_idx)[rel_index as usize];
         }
         let lane = id.lane();
         let offset = data + rel_index;
@@ -794,7 +800,7 @@ impl SemanticPool {
         }
         if unpack_lane(data) == SENTINEL_LANE {
             let (owner_lane, large_idx) = unpack_large_extra(data);
-            return &self.local_by_lane(owner_lane).large_extra(large_idx)[..len as usize];
+            return &self.overflow.get(owner_lane, large_idx)[..len as usize];
         }
         let lane = id.lane();
         if lane >= MMAP_LANE_BASE && lane < SENTINEL_LANE {

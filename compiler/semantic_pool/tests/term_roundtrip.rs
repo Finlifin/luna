@@ -1194,3 +1194,33 @@ fn substituting_effect_parameters_joins_nearest_layers_only() {
         assert_eq!(subst_term(&pool, tid, source, 0, &[x, y]), row(&distinct));
     }
 }
+
+#[test]
+fn full_extra_lane_keeps_old_slices_and_publishes_across_overflow_banks() {
+    let pool = SemanticPool::with_threads(1);
+    let tid = ThreadId::MAIN;
+    let first = pool.alloc_extra(tid, &[13, 21]);
+    let block = vec![0xfeed; EXTRA_CHUNK_LEN];
+    for _ in 1..semantic_pool::local::MAX_EXTRA_CHUNKS {
+        pool.alloc_extra(tid, &block);
+    }
+    let spill = pool.alloc_extra(tid, &[34, 55]);
+    assert_eq!(unpack_lane(spill.start), SENTINEL_LANE);
+    for i in 0..=semantic_pool::handles::LARGE_INDEX_MASK {
+        let next = pool.alloc_extra(tid, &[i]);
+        assert_eq!(pool.extra_slice(next), &[i]);
+    }
+
+    let elems = [TermId::VAL_TRUE, TermId::VAL_FALSE];
+    let tuple = pool.intern_term(tid, &TermKey::ValTuple(&elems));
+    assert_eq!(tuple, pool.intern_term(tid, &TermKey::ValTuple(&elems)));
+    let TermData::ValTuple(decoded) = pool.view(tuple) else {
+        panic!("expected tuple after extra overflow")
+    };
+    assert_eq!(decoded.as_slice(), elems);
+    let atoms = [RuntimeAtom::local(9, 3)];
+    let env = pool.intern_env(tid, &atoms);
+    assert_eq!(pool.env_atoms(env).as_slice(), atoms);
+    assert_eq!(pool.extra_slice(first), &[13, 21]);
+    assert_eq!(pool.extra_slice(spill), &[34, 55]);
+}

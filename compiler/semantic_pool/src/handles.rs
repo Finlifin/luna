@@ -21,9 +21,9 @@ pub const SENTINEL_LANE: u8 = 255;
 /// Bitmask for the 24-bit local index inside `[lane: 8 | local_idx: 24]`.
 pub const LOCAL_IDX_MASK: u32 = 0x00FF_FFFF;
 
-/// Bit 23 inside a `SymMeta` / `ExtraSlice` large-payload sentinel encoding.
+/// Bank index shift for the `ExtraSlice` overflow encoding.
 /// When `ExtraSlice.start` has `lane == SENTINEL_LANE`, bits `23..17` encode the
-/// owning thread lane (`0..127`) and bits `16..0` encode the index into `large_extras`.
+/// storage bank (`0..127`) and bits `16..0` encode its immutable payload index.
 pub const LARGE_OWNER_SHIFT: u32 = 17;
 
 pub const LARGE_INDEX_MASK: u32 = (1 << LARGE_OWNER_SHIFT) - 1;
@@ -47,7 +47,7 @@ pub const fn unpack_local_idx(raw: u32) -> u32 {
     raw & LOCAL_IDX_MASK
 }
 
-/// Pack a large-extra handle in `SENTINEL_LANE`: `[0xFF: 8 | owner_tid: 7 | large_idx: 17]`.
+/// Pack a large-extra handle in `SENTINEL_LANE`: `[0xFF: 8 | bank: 7 | large_idx: 17]`.
 #[inline(always)]
 pub const fn pack_large_extra(owner_lane: u8, large_idx: u32) -> u32 {
     debug_assert!((owner_lane as usize) < MAX_THREADS);
@@ -598,7 +598,7 @@ pub struct DiagId(pub u32);
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ExtraSlice {
-    /// `[lane: 8 | local_extra_offset: 24]` (or `SENTINEL_LANE` for >64 KiB large payloads).
+    /// `[lane: 8 | local_extra_offset: 24]` (or `SENTINEL_LANE` for overflow payloads).
     /// Always `0` when `len == 0`.
     pub start: u32,
     /// Number of `u32` words.
