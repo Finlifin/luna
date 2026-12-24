@@ -577,7 +577,7 @@ fn read_project(
         reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str()),
     }
     var hash = Blake3Hasher.new();
-    hash.write_str("semantic-input/v4");
+    hash.write_str("semantic-input/v5");
 
     let abi = compiler_abi_hash(opts.target).bytes;
     hash.write_bytes(abi.as_slice());
@@ -596,11 +596,7 @@ fn read_project(
     feed(sysroot_hash.ref, opts.build_mode'tag_name);
 
     var upstream_hash = Blake3Hasher.new();
-    upstream_hash.write_str("semantic-upstream/v2");
-    upstream_hash.write_bytes(abi.as_slice());
-    upstream_hash.write_u64(graph.sysroot_count.as(u64));
-    upstream_hash.write_u64(req.fuel);
-    feed(upstream_hash.ref, opts.build_mode'tag_name);
+    upstream_hash.write_str("semantic-upstream/v3");
 
     -- Compile-time feature queries can affect every tier, including the
     -- sysroot itself. Hash the same ordered set passed to elaboration.
@@ -610,13 +606,14 @@ fn read_project(
         let feature = target_features[i].*;
         feed(hash.ref, feature);
         feed(sysroot_hash.ref, feature);
-        feed(upstream_hash.ref, feature);
     }
 
     var roots = Vec<PackageId>.new();
     var inputs = Vec<PackageSources>.new();
     var name = String.new();
 
+    var primary_start = 0usize;
+    var primary_end = 0usize;
     var other_boundaries = Vec<String>.new();
     for i in 0usize..graph.packages.len() {
         let selected = i == graph.primary_index;
@@ -680,10 +677,12 @@ fn read_project(
             e => return error e,
         }
         let file_end = map.len();
-        if not selected {
-            if i < graph.sysroot_count {
-                feed_package_tier(sysroot_hash.ref, pkg, map, file_start, file_end);
-            }
+        if selected {
+            primary_start = file_start;
+            primary_end = file_end;
+        } else if i < graph.sysroot_count {
+            feed_package_tier(sysroot_hash.ref, pkg, map, file_start, file_end);
+        } else {
             feed_package_tier(upstream_hash.ref, pkg, map, file_start, file_end);
         }
 
@@ -704,9 +703,16 @@ fn read_project(
     -- configuration, package order and file-id namespace.
     let configuration = hash.finish_256();
     let sysroot_key = sysroot_hash.finish_256();
+    -- Hash source bytes once. The fixed-width child digests cover all
+    -- transitive inputs, while the configuration still describes file
+    -- identities independently of their current contents.
+    let sysroot_bytes = sysroot_key.bytes;
+    upstream_hash.write_bytes(sysroot_bytes.as_slice());
     let upstream_key = upstream_hash.finish_256();
-
-    for i in 0usize..map.len() {
+    let upstream_bytes = upstream_key.bytes;
+    hash.write_bytes(upstream_bytes.as_slice());
+    hash.write_u64((primary_end - primary_start).as(u64));
+    for i in primary_start..primary_end {
         feed(hash.ref, map.text(FileId.from_raw(i.as(u32)).unwrap()).unwrap());
     }
 
