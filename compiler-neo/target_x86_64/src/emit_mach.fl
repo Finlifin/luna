@@ -810,8 +810,8 @@ impl ReloadState {
         self.forget(hw);
         mask = self.known.*;
         self.remember(hw, edit.src);
-        -- Immediates are cheap and need no dependency on a different GPR.
-        return edit.src while edit.src.as_remat().is_some();
+        -- Rematerialization needs no dependency on a different GPR.
+        return edit.src while edit.src.is_remat();
         while mask != 0u32 {
             let reg = mask.trailing_zeros().as(u8);
             if self.values[reg.as(usize)].* == edit.src.raw_u32() {

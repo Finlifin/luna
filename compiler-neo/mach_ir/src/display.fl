@@ -82,6 +82,10 @@ fn write_phys_loc(output: *W, loc: PhysLoc) -> !W.Err void where W :- ByteWriter
             let s = std.fmt.format("(remat c{})", const_id.as(u32));
             output.write_str(s.as_str())
         },
+        .recipe { inst } => {
+            let s = std.fmt.format("(recipe i{})", inst.as(u32));
+            output.write_str(s.as_str())
+        },
     }
 }
 

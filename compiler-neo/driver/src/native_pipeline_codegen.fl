@@ -192,7 +192,7 @@ fn compile_flow_to_allocated_mach(
     let _ = try_sink_frame_addresses(mfunc.ref)! {
         _ => return error fail_mach_stage(fc, decl, "max-opt frame address placement", "mach CFG"),
     }
-    mark_immediate_remats(mfunc.ref);
+    mark_immediate_remats(mfunc.ref, .recipes = true);
     var scratch = BlockOrderScratch.new();
     for bi in 0usize..mfunc.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
@@ -497,7 +497,7 @@ fn compile_x86_synth_unit(
     let _ = try_sink_frame_addresses(mfunc.ref)! {
         _ => return error codegen.failure(fc, decl, "synth frame address placement", sname),
     }
-    mark_immediate_remats(mfunc.ref);
+    mark_immediate_remats(mfunc.ref, .recipes = true);
     var scratch = BlockOrderScratch.new();
     for bi in 0usize..mfunc.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();

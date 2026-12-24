@@ -523,7 +523,11 @@ where
                         -- constant VReg hits register pressure inside Tier A!
                         if constraints.get(dv.index()).unwrap().can_rematerialize() {
                             if func.vreg_remat_const.get(dv.index()).unwrap() is cid? do {
-                                func.try_assign_vreg(dv, PhysLoc.from_remat(cid).unwrap()) match {
+                                let loc? = PhysLoc.from_remat_token(cid) else {
+                                    tx.rollback(func);
+                                    return error RegAllocErr.InvalidSsaForm;
+                                }
+                                func.try_assign_vreg(dv, loc) match {
                                     _! => {},
                                     error _ => {
                                         tx.rollback(func);

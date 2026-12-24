@@ -35,6 +35,7 @@ use ra_chordal.{
     compute_vreg_affinities,
     compute_vreg_spill_weights,
     loop_depth_weight,
+    lower_all_edge_copies,
     lower_parallel_moves,
     materialize_spills_and_remats,
 }
@@ -102,6 +103,55 @@ test zero_niche_handles_preserve_compact_sizes {
     std.panic.assert(MachBlockId.new(u32.MAX).is_none());
     std.panic.assert(PReg.gp(0u8).unwrap().flat_index() == 0usize);
     std.panic.assert(PReg.vec_reg(3u8).unwrap().flat_index() == 35usize);
+}
+
+test recipe_tokens_roundtrip_without_aliasing_literals_or_registers {
+    for raw in [0u32, 0x1FFF_FFFFu32] {
+        let id = MachInstId.new(raw).unwrap();
+        let token = PhysLoc.recipe_token(id).unwrap();
+        let loc = PhysLoc.from_remat_token(token).unwrap();
+        std.panic.assert(loc.is_remat() and not loc.is_reg() and not loc.is_stack());
+        std.panic.assert(loc.as_remat().is_none());
+        std.panic.assert_eq(loc.as_recipe().unwrap(), id);
+        std.panic.assert_eq(loc.remat_token().unwrap(), token);
+        std.panic.assert(PhysLoc.from_remat(token).is_none());
+    }
+    std.panic.assert(PhysLoc.recipe_token(MachInstId.new(0x2000_0000u32).unwrap()).is_none());
+    std.panic.assert(PhysLoc.from_remat_token(0x6000_0000u32).is_none());
+}
+
+test recipe_edge_copies_use_verified_scratch_transfers {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let entry = f.add_block().unwrap();
+    let join = f.add_block().unwrap();
+    let tag = PhysLoc.recipe_token(MachInstId.new(0u32).unwrap()).unwrap();
+    let arg = f.new_vreg(.gpr64, .remat_const = tag).unwrap();
+    let param = f.new_vreg(.gpr64).unwrap();
+    let id = f.push_inst(3u16, [MachOperand.def_reg(arg, .gpr64)].as_slice()).unwrap();
+    f.set_block_contents(entry, [id].as_slice(), Slice<VReg>.empty(),
+        [join].as_slice(), Slice<MachBlockId>.empty(), [arg].as_slice()).unwrap();
+    f.set_block_contents(join, Slice<MachInstId>.empty(), [param].as_slice(),
+        Slice<MachBlockId>.empty(), [entry].as_slice(), Slice<VReg>.empty()).unwrap();
+    let slot = f.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill }).unwrap();
+    let recipe = PhysLoc.from_remat_token(tag).unwrap();
+    let dest = PhysLoc.from_stack(slot.raw_u32()).unwrap();
+    f.assign_vreg(arg, recipe).unwrap();
+    f.assign_vreg(param, dest).unwrap();
+    let target = RegTargetConfig.x86_64_sysv();
+    let count = lower_all_edge_copies(f.ref, target).unwrap();
+    std.panic.assert_eq(count, 2u32);
+    let first = f.edge_copies.get(0usize).unwrap();
+    let last = f.edge_copies.get(1usize).unwrap();
+    std.panic.assert_eq(first.src, recipe);
+    std.panic.assert_eq(first.dst.as_reg().unwrap(), target.gpr_scratch.unwrap());
+    std.panic.assert_eq(last.src, first.dst);
+    std.panic.assert_eq(last.dst, dest);
+    verify_allocation(f.ref, target).unwrap();
+    f.edge_copies[0usize].src.* = PhysLoc.from_remat(0u32).unwrap();
+    verify_allocation(f.ref, target) match {
+        error VerifyAllocErr.PhiEdgeMismatch { from_block: _, to_block: _, expected_vreg: _ } => {},
+        _ => std.panic.panic("literal and recipe tokens must remain distinct"),
+    }
 }
 
 test mach_tx_commit_rollback_and_monotonic_epoch_plus_pattern_view {

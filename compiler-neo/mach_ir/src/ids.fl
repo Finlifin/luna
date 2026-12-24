@@ -163,7 +163,7 @@ impl PReg {
     }
 }
 
--- Allocation target location: 4B zero-niche encoding (0b11 prefix unencoded -> ?PhysLoc is 4B).
+-- Allocation target location: 0b111 remains a niche so ?PhysLoc fits in 4B.
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
@@ -171,6 +171,7 @@ pub enum PhysLoc {
     reg: 0b00 (preg: BitVec<8>) (pad: BitVec<22>),
     stack: 0b01 (slot: BitVec<30>),
     remat: 0b10 (const_id: BitVec<30>),
+    recipe: 0b110 (inst: BitVec<29>),
 }
 
 impl Clone for PhysLoc {
@@ -222,6 +223,19 @@ impl PhysLoc {
         .remat { const_id: const_id'bitvec[0..30] }
     }
 
+    -- Keep complete literals and instruction recipes in disjoint token
+    -- ranges. An oversized instruction index remains ineligible.
+    pub pure fn recipe_token(inst: MachInstId) -> ?u32 {
+        return null while inst.raw_u32() >= 0x2000_0000u32;
+        0x4000_0000u32 + inst.raw_u32()
+    }
+
+    pub pure fn from_remat_token(token: u32) -> ?Self {
+        return Self.from_remat(token) while token <= Self.MAX_SLOT;
+        return null while token >= 0x6000_0000u32;
+        .recipe { inst: token'bitvec[0..29] }
+    }
+
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn as_reg(self) -> ?PReg {
@@ -245,11 +259,26 @@ impl PhysLoc {
         }
     }
 
+    pub pure fn as_recipe(self) -> ?MachInstId {
+        self match {
+            .recipe { inst } => MachInstId.new(inst.as(u32)),
+            _ => null,
+        }
+    }
+
+    pub pure fn remat_token(self) -> ?u32 {
+        self match {
+            .remat { const_id } => const_id.as(u32),
+            .recipe { inst } => 0x4000_0000u32 + inst.as(u32),
+            _ => null,
+        }
+    }
+
     pub pure fn is_reg(self) -> bool = self matches .reg { preg: _, pad: _ };
 
     pub pure fn is_stack(self) -> bool = self matches .stack { slot: _ };
 
-    pub pure fn is_remat(self) -> bool = self matches .remat { const_id: _ };
+    pub pure fn is_remat(self) -> bool = self matches .remat { const_id: _ } or .recipe { inst: _ };
 }
 
 -- Shared 32-bit dense base wrapped in phantom domain tags (4B handle and 4B `?MachId<Tag>` niche).

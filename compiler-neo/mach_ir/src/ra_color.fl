@@ -188,7 +188,8 @@ where
         let victim = active_vregs.get(rai).unwrap();
         let vreg_pr = remat_reg.unwrap();
         let cid = func.vreg_remat_const.get(victim.index()).unwrap().unwrap();
-        func.vreg_assigned.set(victim.index(), PhysLoc.from_remat(cid).unwrap());
+        let loc? = PhysLoc.from_remat_token(cid) else { return error RegAllocErr.InvalidSsaForm; }
+        func.vreg_assigned.set(victim.index(), loc);
         let vbit = 1u32.wrapping_shl(vreg_pr.hw_index().as(u32));
         bank_used[bk].* = builtin.math.bit_and(bank_used[bk].*, builtin.math.bit_xor(vbit, u32.MAX));
         let _ = active_vregs.swap_remove(rai);
@@ -749,7 +750,8 @@ where
                     }
                 } else if dv_can_remat {
                     let cid = func.vreg_remat_const.get(dv.index()).unwrap().unwrap();
-                    func.try_assign_vreg(dv, PhysLoc.from_remat(cid).unwrap())! {
+                    let loc? = PhysLoc.from_remat_token(cid) else { return error RegAllocErr.InvalidSsaForm; }
+                    func.try_assign_vreg(dv, loc)! {
                         _ => return error RegAllocErr.InvalidSsaForm,
                     }
                     remat_count += 1u32;

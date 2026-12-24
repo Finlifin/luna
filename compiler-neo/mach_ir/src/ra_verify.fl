@@ -64,19 +64,15 @@ fn loc_index(loc: PhysLoc, slot_count: usize) -> ?usize {
             return null while s >= slot_count;
             PReg.FLAT_COUNT + s
         },
-        .remat { const_id: _ } => null,
+        .remat { const_id: _ } or .recipe { inst: _ } => null,
     }
 }
 
 fn apply_edit(state: *Vec<SymVal>, ed: EditMove, slot_count: usize) {
     let dst_i? = loc_index(ed.dst, slot_count) else { return; }
-    ed.src match {
-        .remat { const_id } => {
-            -- Rematerialization overwrites `dst` with an unforgeable constant token.
-            state.set(dst_i, .remat_const(const_id.as(u32)));
-            return;
-        },
-        _ => {},
+    if ed.src.remat_token() is token? do {
+        state.set(dst_i, .remat_const(token));
+        return;
     }
     let src_i? = loc_index(ed.src, slot_count) else {
         state.set(dst_i, .unknown);
@@ -465,16 +461,15 @@ where
                             expected_vreg: arg_v.raw_u32(),
                         }
                     }
-                    var satisfied_by_remat = false;
-                    if arg_loc.is_remat() {
-                        for eci in 0usize..func.edge_copies.len() {
-                            let ec = func.edge_copies.get(eci).unwrap();
-                            if ec.from_block == bid and ec.to_block == succ_id and ec.dst == ploc {
-                                satisfied_by_remat = ec.src == arg_loc;
-                            }
-                        }
-                    }
                     let obs = edge_state.get(li).unwrap();
+                    -- Check the final symbolic value, including a possible
+                    -- scratch transfer and any subsequent overwrites.
+                    let satisfied_by_remat = if arg_loc.remat_token() is token? do {
+                        obs == .remat_const(token)
+                            and func.vreg_remat_const.get(arg_v.index()).unwrap_or(null).unwrap_or(u32.MAX) == token
+                    } else {
+                        false
+                    }
                     if not satisfied_by_remat and obs != .holds(canon_arg) {
                         return error VerifyAllocErr.PhiEdgeMismatch {
                             from_block: bi.as(u32),

@@ -776,11 +776,45 @@ where
     )
 }
 
--- Assign target rematerialization tokens only after SSA propagation.
--- Earlier assignment would block copies whose destinations have no tag.
--- The complete unsigned literal must fit the token as well as both MOV
--- forms (zero-extending register and sign-extending memory).
-pub fn mark_immediate_remats(func: *MachFunc<.A = A, .allocator = alloc>)
+-- Recompute only definitions independent of live registers and memory
+-- contents. A symbolic frame slot is resolved after final frame layout.
+enum RematRecipe {
+    imm32(u32),
+    imm64(u64),
+    frame { base: MachOperand, disp: i32 },
+}
+
+fn remat_recipe(func: *MachFunc<.A = A, .allocator = alloc>, id: MachInstId) -> ?RematRecipe
+where A :- Allocator, quote alloc: lift *A
+{
+    let row = func.inst_row(id)?;
+    let flags = row.flags;
+    return null while row.mem_chain != 0u16 or flags.is_call or flags.is_terminator or flags.has_mem_read
+        or flags.has_mem_write or flags.has_side_effect or flags.defs_flags or flags.uses_flags;
+    let ops = func.inst_operands(id);
+    return null while ops.len() < 2usize or ops[0usize].*.role != .def_vreg or ops[0usize].*.reg_class != .gpr64;
+    let source = ops[1usize].*;
+    if row.opcode == X86MachOp.lea_disp.code() {
+        return null while source.role != .mem_slot or source.payload.as(usize) >= func.spill_slot_count();
+        return .frame { base: source, disp: 0i32 } while ops.len() == 2usize;
+        return null while ops.len() != 3usize or ops[2usize].*.role != .imm32;
+        return .frame { base: source, disp: ops[2usize].*.payload'bitvec.as(i32) }
+    }
+    return null while not flags.is_remat or ops.len() != 2usize;
+    if row.opcode == X86MachOp.mov_ri32.code() and source.role == .imm32 {
+        return .imm32(source.payload)
+    }
+    if row.opcode == X86MachOp.mov_ri64.code() and source.role == .imm64_idx {
+        let value = func.imm64_pool.get(source.payload.as(usize))?;
+        return .imm64(value)
+    }
+    null
+}
+
+-- Assign tokens after SSA propagation. Keep complete small literals
+-- inline. Larger constants and frame references need their defining
+-- instruction, so only mark them when the consumer accepts recipes.
+pub fn mark_immediate_remats(func: *MachFunc<.A = A, .allocator = alloc>, .recipes: bool = false)
 where
     A :- Allocator,
     quote alloc: lift *A,
@@ -791,14 +825,17 @@ where
         for i in 0usize..func.block_inst_slice(block).len() {
             let id = func.block_inst_slice(block)[i].*;
             let row = func.inst_row(id).unwrap();
-            continue while not row.flags.is_remat or row.opcode != X86MachOp.mov_ri32.code();
-            let ops = func.inst_operands(id);
-            continue while ops.len() != 2usize or ops[1usize].*.role != .imm32
-                or ops[0usize].*.reg_class != .gpr64;
-            let v? = ops[0usize].*.as_vreg() else { continue; }
-            let value = ops[1usize].*.payload;
-            if value <= PhysLoc.MAX_SLOT {
-                func.vreg_remat_const.set(v.index(), value);
+            continue while not row.flags.is_remat and not (recipes and row.opcode == X86MachOp.lea_disp.code());
+            let recipe? = remat_recipe(func, id) else { continue; }
+            let v? = func.inst_operands(id)[0usize].*.as_vreg() else { continue; }
+            if recipe is .imm32(value) do {
+                if value <= PhysLoc.MAX_SLOT {
+                    func.vreg_remat_const.set(v.index(), value);
+                    continue;
+                }
+            }
+            if recipes {
+                func.vreg_remat_const.set(v.index(), PhysLoc.recipe_token(id));
             }
         }
     }

@@ -80,7 +80,9 @@ pub fn lower_parallel_moves(
 
         if ready_idx is ri? do {
             let m = pending.swap_remove(ri).unwrap();
-            if m.src.is_stack() and m.dst.is_stack() {
+            -- Like a load, a recipe can require an actual register (e.g.
+            -- a frame address). Expose that transfer to the verifier.
+            if (m.src.is_stack() or m.src.as_recipe().is_some()) and m.dst.is_stack() {
                 let scratch_cand = if m.reg_class.bank_index() == 0usize {
                     gpr_scratch
                 } else {

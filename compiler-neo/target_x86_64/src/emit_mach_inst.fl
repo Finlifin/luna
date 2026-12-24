@@ -9,7 +9,7 @@
 use encode.CodeBuffer;
 use errors.{X86CodegenErr, X86EncodeErr}
 use fixup.LabelId;
-use isel.X86MachOp;
+use isel.{RematRecipe, X86MachOp, remat_recipe}
 use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowScalarConvKind}
 use luna_mach_ir.{MachFunc, MachInstId, MachOperand, PReg, PhysLoc, RegClass}
 use regs.{CondCode, Gpr64, MemAddr, Scale, XmmReg, YmmReg}
@@ -140,6 +140,18 @@ where
     quote alloc: lift *A,
 {
     return while src == dst;
+    if src.as_recipe() is id? do {
+        return error X86CodegenErr.InvalidMachOperand while reg_class != .gpr64;
+        let recipe? = remat_recipe(func, id) else { return error X86CodegenErr.InvalidMachOperand; }
+        let reg? = dst.as_reg() else { return error X86CodegenErr.InvalidMachOperand; }
+        let gpr? = preg_to_gpr(reg) else { return error X86CodegenErr.InvalidMachOperand; }
+        recipe match {
+            .imm32(value) => code.try_mov_ri32(gpr, value)!,
+            .imm64(value) => code.try_mov_ri64(gpr, value)!,
+            .frame { base, disp } => map_enc(code.try_lea(gpr, resolve_disp_addr(func, base, disp)!))!,
+        }
+        return;
+    }
     if src.as_remat() is literal? do {
         return error X86CodegenErr.InvalidMachOperand while reg_class != .gpr64;
         -- Edits may separate a compare from its branch. Even for zero

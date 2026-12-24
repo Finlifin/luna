@@ -13763,6 +13763,99 @@ test remat_tokens_require_complete_tagged_literals {
     }
 }
 
+test full_width_constants_and_frame_recipes_survive_allocation_and_relayout {
+    var f = MachFunc.new(SymId.empty);
+    let block = f.add_block().unwrap();
+    let slot = f.add_spill_slot(SpillSlotDesc {
+        size_bytes: 16u32, align_bytes: 8u32, kind: .local_var,
+    }).unwrap();
+    let word = f.new_vreg(.gpr64).unwrap();
+    let wide = f.new_vreg(.gpr64).unwrap();
+    let base = f.new_vreg(.gpr64).unwrap();
+    let field = f.new_vreg(.gpr64).unwrap();
+    var mov = MachInstFlags.empty();
+    mov.is_remat = true;
+    let a = f.push_inst(X86MachOp.mov_ri32.code(), [
+        MachOperand.def_reg(word, .gpr64), MachOperand.imm_i32(-1i32),
+    ].as_slice(), .flags = mov).unwrap();
+    f.imm64_pool.push(0x1122_3344_5566_7788u64);
+    let b = f.push_inst(X86MachOp.mov_ri64.code(), [
+        MachOperand.def_reg(wide, .gpr64),
+        MachOperand { role: .imm64_idx, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: 0u32 },
+    ].as_slice(), .flags = mov).unwrap();
+    let c = f.push_inst(X86MachOp.lea_disp.code(), [
+        MachOperand.def_reg(base, .gpr64), MachOperand.slot_ref(slot, .gpr64),
+    ].as_slice()).unwrap();
+    let d = f.push_inst(X86MachOp.lea_disp.code(), [
+        MachOperand.def_reg(field, .gpr64), MachOperand.slot_ref(slot, .gpr64), MachOperand.imm_i32(8i32),
+    ].as_slice()).unwrap();
+    let values = [word, wide, base, field];
+    var insts = Vec<MachInstId>.new();
+    for id in [a, b, c, d] { insts.push(id); }
+    var check = MachInstFlags.empty();
+    check.defs_flags = true;
+    for i in 0usize..values.len() {
+        let x = values[i].*;
+        insts.push(f.push_inst(X86MachOp.test_rr64.code(), [
+            MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64),
+        ].as_slice(), .flags = check).unwrap());
+    }
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(block, insts.as_slice(), Slice<VReg>.empty(), blocks, blocks, Slice<VReg>.empty()).unwrap();
+    mark_immediate_remats(f.ref, .recipes = true);
+    var target = RegTargetConfig.x86_64_sysv();
+    target.gpr_allocable_mask = 0u32;
+    let result = allocate_chordal(f.ref, target).unwrap();
+    std.panic.assert_eq(result.remat_vregs, 4u32);
+    std.panic.assert_eq(result.spilled_vregs, 0u32);
+    verify_allocation(f.ref, target).unwrap();
+    -- Read the final displacement, even when the frame moved after marking.
+    f.spill_slots[slot.index()].rbp_offset.* = -32i32;
+    var code = CodeBuffer.new();
+    let dst = PhysLoc.from_reg(PReg.gp(11u8).unwrap());
+    for i in 0usize..values.len() {
+        let loc = f.assigned_loc(values[i].*).unwrap();
+        std.panic.assert(loc.as_recipe().is_some());
+        try_emit_phys_move(f.ref, code.ref, loc, dst, .gpr64)! {
+            _ => std.panic.panic("register recipe failed"),
+        }
+    }
+    assert_bytes_eq(code.as_bytes(), [
+        0x41u8, 0xBBu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0x49u8, 0xBBu8, 0x88u8, 0x77u8, 0x66u8, 0x55u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8,
+        0x4Cu8, 0x8Du8, 0x5Du8, 0xE0u8,
+        0x4Cu8, 0x8Du8, 0x5Du8, 0xE8u8,
+    ].as_slice());
+}
+
+test remat_recipes_exclude_register_bases_side_effects_and_invalid_pool_indices {
+    var f = MachFunc.new(SymId.empty);
+    let block = f.add_block().unwrap();
+    let input = f.new_vreg(.gpr64).unwrap();
+    let from_reg = f.new_vreg(.gpr64).unwrap();
+    let impure = f.new_vreg(.gpr64).unwrap();
+    let missing = f.new_vreg(.gpr64).unwrap();
+    var flags = MachInstFlags.empty();
+    flags.is_remat = true;
+    let a = f.push_inst(X86MachOp.lea_disp.code(), [
+        MachOperand.def_reg(from_reg, .gpr64), MachOperand.use_reg(input, .gpr64), MachOperand.imm_i32(8i32),
+    ].as_slice(), .flags = flags).unwrap();
+    let b = f.push_inst(X86MachOp.mov_ri64.code(), [
+        MachOperand.def_reg(missing, .gpr64),
+        MachOperand { role: .imm64_idx, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: 0u32 },
+    ].as_slice(), .flags = flags).unwrap();
+    flags.has_side_effect = true;
+    let c = f.push_inst(X86MachOp.mov_ri32.code(), [
+        MachOperand.def_reg(impure, .gpr64), MachOperand.imm_i32(37i32),
+    ].as_slice(), .flags = flags).unwrap();
+    let none = Slice<MachBlockId>.empty();
+    f.set_block_contents(block, [a, b, c].as_slice(), [input].as_slice(), none, none, Slice<VReg>.empty()).unwrap();
+    mark_immediate_remats(f.ref, .recipes = true);
+    for vi in 0usize..f.vreg_count() {
+        std.panic.assert(f.vreg_remat_const.get(vi).unwrap().is_none());
+    }
+}
+
 test rematerialized_immediates_preserve_flags_and_do_not_borrow_a_register {
     var f = MachFunc.new(SymId.empty);
     var code = CodeBuffer.new();
