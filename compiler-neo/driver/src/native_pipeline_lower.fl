@@ -860,6 +860,20 @@ where
                 });
             }
         }
+        -- Only unambiguous, non-interposable internal definitions
+        -- whose physical signature omits the hidden task pointer can
+        -- be called without first publishing the enclosing evidence.
+        if backend == .max_opt and opts.opt_level >= 3u8 and not is_entry_or_test
+            and aug_hash == default_aug_hash and calling_conv_for(u) == .flurry_fast
+            and not u.link_attrs.is_weak.* and not u.link_attrs.export_c.* and not u.link_attrs.no_mangle.*
+            and not u.link_attrs.is_variadic.* and not plan.is_naked and plan.multiversion.is_empty()
+        {
+            if unit_syms_tbl.ref.lookup_key_index(u.physical_key.*) is idx? do {
+                if not unit_syms_tbl.takes_ctx.get(idx).unwrap_or(true) and unit_syms_tbl.syms.get(idx) == sym {
+                    effect_synth.closed.insert(sym);
+                }
+            }
+        }
         plans.push(ReadyUnit {
             sym: sym, atom_id: atom_id, atom_key: atom_key,
             plan: plan, inline_hint: resolved_attrs.inline_hint, entry: is_entry_or_test,
@@ -1036,7 +1050,9 @@ where
                 if helper.arm_ctx is ctx? do {
                     if not effect_synth.bound_calls.is_empty() {
                         pre_inline_clean_flow(helper.graph.ref, .max_opt, .fc = fc)!;
-                        let free = native_lower_calls.context_free_arm(helper.graph.ref, ctx);
+                        let free = native_lower_calls.context_free_arm(
+                            helper.graph.ref, ctx, .imports = helper.import_syms.as_slice(), .closed = effect_synth.closed.ref,
+                        );
                         let _ = independent.insert(helper.sym, free);
                     }
                     let _ = arm_positions.insert(helper.sym, effect_synth.synth_units.len());

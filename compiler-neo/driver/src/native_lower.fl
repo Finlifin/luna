@@ -459,6 +459,7 @@ struct EffectSynthContext {
     -- Workers use only published symbols. New symbols and synthesized
     -- functions require deterministic numbering by the coordinator.
     candidates: Vec<DirectCandidate> = Vec<DirectCandidate>.new(),
+    closed: native_rt.SymSet = native_rt.SymSet.with_capacity(0usize),
     bound_calls: Vec<BoundCall> = Vec<BoundCall>.new(),
     frozen: bool = false,
     retry: bool = false,

@@ -2186,6 +2186,51 @@ test native_opt_bound {
     std.panic.assert(text.contains("(flow-graph (symbol \"flurry_arm_"));
 }
 
+test native_opt_bound_direct {
+    let source =
+        "effect offset(v: i32) -> i32;\n"
+        "^attrs.compilation.inline_never\n"
+        "fn add(v: i32, delta: i32) -> i32 { v + delta }\n"
+        "fn twice(v: i32) -> #offset i32 {\n"
+        "    offset(v)# + offset(v + 1i32)#\n"
+        "}\n"
+        "fn run(delta: i32) -> i32 {\n"
+        "    var calls = 0i32;\n"
+        "    let value = twice(1i32)# {\n"
+        "        offset(v) => {\n"
+        "            calls += 1i32;\n"
+        "            add(v, delta)\n"
+        "        },\n"
+        "    };\n"
+        "    value + calls\n"
+        "}\n"
+        "pub fn main() -> i32 { run(7i32) + run(9i32) }\n";
+    assert_native_tpde_and_max_opt_exit("opt-bound-direct", source, 42i32, .sysroot = "library");
+
+    let path = std.fmt.format("/tmp/luna-bound-direct-{}.fl", std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let text = dump.payload.as_str();
+    let marker = "(flow-graph (symbol \"flurry_bound_";
+    std.panic.assert_eq(count_substr(text, marker), 1usize);
+    let (_, tail) = text.split_once(marker).unwrap();
+    let body = if tail.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        tail
+    }
+    std.panic.assert(body.contains("(op apply_direct)"));
+    std.panic.assert(not body.contains("(op atomic_op)"));
+}
+
 test native_opt_arms {
     let source =
         "effect pick(v: i32) -> i32;\n"

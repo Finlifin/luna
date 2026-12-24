@@ -161,16 +161,29 @@ fn unconditional_argument(u: *IirUnit, pat: PatId) -> bool {
 -- Check the complete thunk, including nested regions and cleanups.
 -- A leaf that cannot observe its hidden context cannot inspect outer
 -- evidence or publish a lexical return. Opaque calls remain barriers.
-fn context_free_arm(graph: *FlowGraph, ctx: FlowValId) -> bool {
+fn context_free_arm(
+    graph: *FlowGraph, ctx: FlowValId,
+    .imports: Slice<SymId> = Slice<SymId>.empty(),
+    .closed: ?*native_rt.SymSet = null,
+) -> bool {
     for i in 0usize..graph.node_count() {
         let nid = FlowNodeId.from_index(i).unwrap();
         let hot? = graph.hot_row(nid) else { return false; }
         continue while hot.flags.is_dead;
-        if hot.op matches .apply_direct or .apply_indirect or .apply_dyn or .intrinsic_call
+        if hot.op matches .apply_indirect or .apply_dyn or .intrinsic_call
             or .handle_scope or .eff_request or .eff_resume or .eff_stack_pool
             or .osdc_drop_node or .osdc_drop_call or .dialect_ext or .lambda_fn
         {
             return false;
+        }
+        -- A pinned direct call with no hidden task argument cannot
+        -- observe this evidence chain. Still check every explicit operand.
+        if hot.op == .apply_direct {
+            let allowed? = closed else { return false; }
+            let call? = graph.decode_packet(nid) else { return false; }
+            let slot? = graph.packet_aux(call, 0usize) else { return false; }
+            let sym? = imports.get(slot.as(usize)) else { return false; }
+            return false while not allowed.contains(sym);
         }
         continue while not hot.flags.is_packet;
         let pkt? = graph.decode_packet(nid) else { return false; }
@@ -1576,8 +1589,10 @@ impl:calls FlowLowerer {
         verify_flow_graph(child.graph.ref)! {
             _ => return error DriverErr.CompilationFailed,
         }
-        let independent = not is_cap and context_free_arm(child.graph.ref, ctx_arg);
         let synth_out? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+        let independent = not is_cap and context_free_arm(
+            child.graph.ref, ctx_arg, .imports = child.import_syms.as_slice(), .closed = synth_out.closed,
+        );
         synth_out
             .synth_units
             .push(
