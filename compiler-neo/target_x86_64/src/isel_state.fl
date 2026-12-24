@@ -1687,10 +1687,10 @@ where
         true
     }
 
-    -- A register pair needs no address when its only consumer is the
-    -- immediately following return or propagating error check. Region
-    -- outputs count as uses, except a root mirror of the explicit return.
-    fn pair_consumer(
+    -- A register result needs no temporary address when its only
+    -- consumer is the immediately following return or error check.
+    -- Root results can mirror the explicit return.
+    fn direct_consumer(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         row: FlowRegionRow,
@@ -1721,9 +1721,14 @@ where
                     -- fresh wrapper can be forwarded as two active words.
                     let producer? = graph.hot_row(nid) else { return null; }
                     let out? = graph.packet_val_in(packet, 1usize) else { return null; }
-                    return next while producer.op == .err_wrap and not producer.flags.is_volatile
-                        and packet.val_in.len_usize() == 2usize and out.is_region_arg()
-                        and graph.packet_aux(packet, 1usize).unwrap_or(0u32) >= 16u32;
+                    return null while producer.flags.is_volatile or producer.flags.has_dialect_ext
+                        or packet.val_in.len_usize() != 2usize or not out.is_region_arg();
+                    let bytes = graph.packet_aux(packet, 1usize)?;
+                    return next while producer.op == .err_wrap and bytes >= 16u32;
+                    return null while producer.op != .apply_direct;
+                    let call = graph.decode_packet(nid)?;
+                    return next while graph.packet_aux(call, 1usize) == FLOW_RET_ABI_GPRS
+                        and graph.packet_aux(call, 2usize) == bytes;
                     return null;
                 }
                 return next while packet.val_in.len_usize() == 1usize
@@ -2344,10 +2349,18 @@ where
                         null
                     }
                     var capture: ?*?Tuple<VReg, VReg> = null;
-                    if hot.op == .apply_direct and self.pair_consumer(graph, row, ni, nid).is_some() {
-                        capture = pair.ref;
+                    var sret: ?FlowValId = null;
+                    if hot.op == .apply_direct {
+                        if self.direct_consumer(graph, row, ni, nid) is consumer? do {
+                            let pkt = graph.decode_packet(consumer).unwrap();
+                            if graph.op_of(consumer) == .early_exit and graph.packet_aux(pkt, 0usize) == FLOW_RET_ABI_SRET {
+                                sret = graph.packet_val_in(pkt, 1usize);
+                            } else {
+                                capture = pair.ref;
+                            }
+                        }
                     }
-                    self.try_lower_apply_direct(graph, bb.ref, nid, hot, out_slot, tail_abi, capture)!;
+                    self.try_lower_apply_direct(graph, bb.ref, nid, hot, out_slot, tail_abi, capture, sret)!;
                 },
                 .apply_indirect or .apply_dyn => {
                     let tail_abi = if hot.op == .apply_indirect {
@@ -2367,7 +2380,7 @@ where
                     }
                     let last = ni + 1usize == row.nodes.len_usize();
                     let leaf = last and (pair_out.is_some() or propagate.is_some());
-                    if leaf or self.pair_consumer(graph, row, ni, nid).is_some() {
+                    if leaf or self.direct_consumer(graph, row, ni, nid).is_some() {
                         let pkt = graph.decode_packet(nid).unwrap();
                         let width = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
                         if width <= 8u32 and (width == 0u32 or pkt.val_in.len_usize() == 1usize) {
@@ -2440,7 +2453,7 @@ where
                     if projected or arm_result {
                         capture = pair.ref;
                     } else if route.is_none() and not guard {
-                        if self.pair_consumer(graph, row, ni, nid) is next? do {
+                        if self.direct_consumer(graph, row, ni, nid) is next? do {
                             if self.pair_branch(graph, nid, 0u32) {
                                 if graph.op_of(next) == .err_elim {
                                     let pkt = graph.decode_packet(next).unwrap();

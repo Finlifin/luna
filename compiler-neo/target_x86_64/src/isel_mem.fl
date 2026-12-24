@@ -1160,24 +1160,32 @@ where
 
     fn try_store_result_word(
         *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>, dst: VReg, word: VReg, disp: i32,
+        .bytes: u32 = 8u32,
     ) -> ![AllocErr, X86CodegenErr] void {
         var wf = MachInstFlags.empty();
         wf.has_mem_write = true;
-        let s0 = self
-            .func
-            .try_push_inst(
-                X86MachOp.mov_mr64.code(),
-                [
-                    MachOperand.use_reg(dst, RegClass.gpr64),
-                    MachOperand.use_reg(word, RegClass.gpr64),
-                    MachOperand.imm_i32(disp),
-                ]
-                    .as_slice(),
-                .flags = wf,
-            )! {
-            _ => return error X86CodegenErr.MachIrFailure,
+        -- A caller-owned SRET buffer may end midway through a word.
+        -- Peel exact low slices without touching padding past its end.
+        var written = 0u32;
+        while written < bytes {
+            let remaining = bytes - written;
+            let (width, op) = when {
+                remaining >= 8u32 => (8u32, X86MachOp.mov_mr64),
+                remaining >= 4u32 => (4u32, X86MachOp.mov_mr32),
+                remaining >= 2u32 => (2u32, X86MachOp.mov_mr16),
+                else => (1u32, X86MachOp.mov_mr8),
+            }
+            let part = self.try_shift_field_word(insts, word, written * 8u32)!;
+            let store = self.func.try_push_inst(op.code(), [
+                MachOperand.use_reg(dst, RegClass.gpr64),
+                MachOperand.use_reg(part, RegClass.gpr64),
+                MachOperand.imm_i32(disp + written.as(i32)),
+            ].as_slice(), .flags = wf)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(store)!;
+            written += width;
         }
-        insts.try_push(s0)!;
     }
 
     fn try_lower_err_wrap(

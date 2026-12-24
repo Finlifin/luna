@@ -644,6 +644,7 @@ where
         out_slot: usize,
         tail_ret_abi: ?u32,
         capture: ?*?Tuple<VReg, VReg>,
+        sret: ?FlowValId,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -801,6 +802,20 @@ where
             -- return registers when the following exit forwards it whole.
             if ret_abi == FLOW_RET_ABI_GPRS and tail_ret_abi == ret_abi {
                 self.try_emit_return_words(bb, returned.as_slice().slice(0usize, word_count).unwrap())!;
+                return;
+            }
+            -- A public wrapper still returns its original SRET address.
+            -- The private call has completed and its stack arguments are
+            -- gone before writing any possibly aliased destination byte.
+            if sret is output? do {
+                let addr = self.try_get_val_vreg(output, RegClass.gpr64)!;
+                let bytes = graph.packet_aux(pkt, 2usize).unwrap();
+                for i in 0usize..word_count {
+                    let off = i.as(u32) * 8u32;
+                    self.try_store_result_word(insts, addr, returned[i].*, off.as(i32),
+                        .bytes = (bytes - off).min(8u32))!;
+                }
+                self.try_emit_sret_ret(bb, addr)!;
                 return;
             }
             if word_count == 2usize {

@@ -1695,21 +1695,27 @@ test native_opt_private_returns_partial_word {
     let source =
         "^attrs.compilation.inline_never\n"
         "fn short(p: *Array<u8, 19>) -> Array<u8, 19> { p.* }\n"
+        "^attrs.compilation.inline_never\n"
+        "pub fn relay(p: *Array<u8, 19>) -> Array<u8, 19> { short(p) }\n"
         "pub fn main() -> i32 {\n"
         "    var data: Array<u8, 19> = [\n"
         "        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8,\n"
         "        10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8,\n"
         "    ];\n"
         "    let x = short(data.ref);\n"
+        "    let y = relay(data.ref);\n"
         "    data[18usize].* = 0u8;\n"
         "    for i in 0usize..19usize {\n"
         "        return 1i32 while x[i].* != i.as(u8);\n"
+        "        return 2i32 while y[i].* != i.as(u8);\n"
         "    }\n"
         "    42i32\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("private-partial_word", source, 42i32, .sysroot = "library");
     assert_return_graph(source, [
         ("short", "(return-abi gprs (bytes 19))", 1usize),
+        ("relay", "(return-abi gprs (bytes 19))", 1usize),
+        ("relay", "(return-abi sret)", 1usize),
     ].as_slice());
 }
 
