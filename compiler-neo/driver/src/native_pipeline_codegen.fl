@@ -53,6 +53,7 @@ use luna_target_x86_64.{
     lower_flow_to_mach_x86,
     mark_immediate_remats,
     try_thread_boolean_joins,
+    try_sink_guarded_arithmetic,
 }
 use native_attrs.x86_features_for;
 use native_lower.SyntheticFlowUnit;
@@ -185,6 +186,9 @@ fn compile_flow_to_allocated_mach(
         _ => return error fail_mach_stage(fc, decl, "max-opt branch threading", "mach CFG"),
     }
     if threaded { let _ = eliminate_dead_mach_insts(mfunc.ref); }
+    let _ = try_sink_guarded_arithmetic(mfunc.ref)! {
+        _ => return error fail_mach_stage(fc, decl, "max-opt guarded arithmetic", "mach CFG"),
+    }
     mark_immediate_remats(mfunc.ref);
     var scratch = BlockOrderScratch.new();
     for bi in 0usize..mfunc.block_count() {
@@ -489,6 +493,9 @@ fn compile_x86_synth_unit(
         _ => return error codegen.failure(fc, decl, "synth branch threading", sname),
     }
     if threaded { let _ = eliminate_dead_mach_insts(mfunc.ref); }
+    let _ = try_sink_guarded_arithmetic(mfunc.ref)! {
+        _ => return error codegen.failure(fc, decl, "synth guarded arithmetic", sname),
+    }
     mark_immediate_remats(mfunc.ref);
     var scratch = BlockOrderScratch.new();
     for bi in 0usize..mfunc.block_count() {

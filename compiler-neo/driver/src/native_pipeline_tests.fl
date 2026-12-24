@@ -1400,6 +1400,30 @@ test native_opt_immediate_store_widths {
     assert_native_tpde_and_max_opt_exit("opt-immediate-stores", source, 42i32, .sysroot = "library");
 }
 
+test max_opt_guarded_fp_chain_preserves_all_exits {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn filter(x: f32, y: f32, p: *i32) -> i32 {\n"
+        "    let s = x + y;\n"
+        "    let d = x - y;\n"
+        "    let product = s * d;\n"
+        "    return 1i32 while x < 0.0f32;\n"
+        "    p.* += 1i32;\n"
+        "    return 2i32 while product < 0.0f32;\n"
+        "    return 3i32 while product > 40.0f32;\n"
+        "    4i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var n = 0i32;\n"
+        "    return 1i32 while filter(-1.0f32, 3.0f32, n.ref) != 1i32 or n != 0i32;\n"
+        "    return 2i32 while filter(1.0f32, 2.0f32, n.ref) != 2i32 or n != 1i32;\n"
+        "    return 3i32 while filter(8.0f32, 2.0f32, n.ref) != 3i32 or n != 2i32;\n"
+        "    return 4i32 while filter(4.0f32, 2.0f32, n.ref) != 4i32 or n != 3i32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("fp-sink", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_ordered_float_short_circuit_effects {
     let source =
         "^attrs.compilation.inline_never\n"

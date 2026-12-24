@@ -1,0 +1,244 @@
+use errors.X86CodegenErr;
+use isel.X86MachOp;
+use luna_base.{ExtraSlice, SymId}
+use luna_flow_ir.FlowFloatBinOp;
+use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand, VReg}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+-- A private successor dominates its own single-predecessor descendants.
+-- Give up at merges and loop boundaries instead of guessing from layout.
+fn guarded_successor(
+    func: *MachFunc<.A = A, .allocator = alloc>, source: MachBlockId, site: MachBlockId,
+) -> ?MachBlockId
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    var cur = site;
+    let depth = func.blocks.get(source.index())?.loop_depth;
+    for _ in 0usize..16usize {
+        return null while cur == source or cur.index() == 0usize;
+        let b = func.blocks.get(cur.index())?;
+        return null while b.is_loop_header or b.loop_depth != depth or b.preds.len != 1u32;
+        let pred = func.block_pred_slice(cur)[0usize].*;
+        return cur while pred == source;
+        cur = pred;
+    }
+    null
+}
+
+-- Delay a register-only scalar chain until the guard that needs it.
+-- Index uses by instruction identity so moving a consumer updates the
+-- demand for all its inputs. A block edge argument pins its producer.
+pub fn try_sink_guarded_arithmetic(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    return false while func.block_count() < 3usize or not func.ssa_valid.*
+        or not func.edits.is_empty() or not func.edge_copies.is_empty() or not func.vreg_assigned.is_empty();
+    var candidate = false;
+    for bi in 0usize..func.block_count() {
+        let b = func.blocks.get(bi).unwrap();
+        continue while b.succs.len != 2u32;
+        for k in b.insts.start_usize()..b.insts.end_usize() {
+            let inst = func.block_insts.get(k).unwrap();
+            if func.inst_row(inst).unwrap().opcode == X86MachOp.float_binary.code() {
+                candidate = true;
+                break;
+            }
+        }
+        break while candidate;
+    }
+    return false while not candidate;
+    var homes = Vec<?MachBlockId, .A = A, .allocator = alloc>.try_with_capacity(func.inst_count())!;
+    var heads = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(func.vreg_count())!;
+    var users = Vec<Tuple<MachInstId, u32>, .A = A, .allocator = alloc>.new();
+    for _ in 0usize..func.inst_count() { homes.try_push(null)!; }
+    for _ in 0usize..func.vreg_count() { heads.try_push(0u32)!; }
+    for bi in 0usize..func.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let b = func.blocks.get(bi).unwrap();
+        for k in b.edge_args.start_usize()..b.edge_args.end_usize() {
+            let reg = func.edge_args.get(k).unwrap();
+            heads.set(reg.index(), u32.MAX);
+        }
+        for k in b.insts.start_usize()..b.insts.end_usize() {
+            let inst = func.block_insts.get(k).unwrap();
+            homes.set(inst.index(), bid);
+            let ops = func.inst_operands(inst);
+            for j in 0usize..ops.len() {
+                let operand = ops[j].*;
+                continue while operand.reg_class != .vec128 or not operand.is_use();
+                return false while operand.is_kill();
+                let v = operand.as_vreg().unwrap();
+                let prev = heads.get(v.index()).unwrap();
+                continue while prev == u32.MAX;
+                users.try_push((inst, prev))!;
+                heads.set(v.index(), users.len().as(u32));
+            }
+        }
+    }
+    var changed = false;
+    for bi in 0usize..func.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        var b = func.blocks.get(bi).unwrap();
+        continue while b.succs.len != 2u32;
+        let first = func.block_succ_slice(bid)[0usize].*;
+        let second = func.block_succ_slice(bid)[1usize].*;
+        continue while first == second or first == bid or second == bid;
+        var pos = b.insts.end_usize();
+        var moved = [0usize, 0usize];
+        while pos > b.insts.start_usize() {
+            pos -= 1usize;
+            let inst = func.block_insts.get(pos).unwrap();
+            let row = func.inst_row(inst).unwrap();
+            break while row.flags.is_call or row.flags.has_side_effect or row.flags.has_mem_write;
+            continue while row.opcode != X86MachOp.float_binary.code()
+                or row.flags != MachInstFlags.empty() or row.mem_chain != 0u16;
+            let ops = func.inst_operands(inst);
+            continue while ops.len() != 5usize or ops[0usize].*.role != .def_vreg
+                or ops[0usize].*.reg_class != .vec128 or ops[1usize].*.role != .use_vreg
+                or ops[2usize].*.role != .use_vreg or ops[1usize].*.reg_class != .vec128
+                or ops[2usize].*.reg_class != .vec128;
+            let op? = FlowFloatBinOp.from_code(ops[3usize].*.payload) else { continue; }
+            continue while not (op matches .add or .sub or .mul);
+            let out = ops[0usize].*.as_vreg().unwrap();
+            var link = heads.get(out.index()).unwrap();
+            continue while link == 0u32 or link == u32.MAX;
+            var target: ?MachBlockId = null;
+            while link != 0u32 {
+                let (user, prev) = users.get(link.as(usize) - 1usize).unwrap();
+                let site = homes.get(user.index()).unwrap().unwrap();
+                let edge? = guarded_successor(func, bid, site) else { break; }
+                break while target.is_some() and target != edge;
+                target = edge;
+                link = prev;
+            }
+            continue while link != 0u32;
+            let dst? = target else { continue; }
+            continue while dst != first and dst != second;
+            homes.set(inst.index(), dst);
+            let side = if dst == first { 0usize } else { 1usize }
+            moved[side].* += 1usize;
+        }
+        let total = moved[0usize].* + moved[1usize].*;
+        continue while total == 0usize;
+        var growth = total;
+        if moved[0usize].* != 0usize { growth += func.blocks.get(first.index()).unwrap().insts.len_usize(); }
+        if moved[1usize].* != 0usize { growth += func.blocks.get(second.index()).unwrap().insts.len_usize(); }
+        return error X86CodegenErr.MachIrFailure while func.block_insts.len() + growth > u32.MAX.as(usize);
+        func.block_insts.try_reserve(growth)!;
+        -- Prepend in original definition order. No CFG edges, operands
+        -- or spill metadata are changed.
+        for side in 0usize..2usize {
+            continue while moved[side].* == 0usize;
+            let dst = if side == 0usize { first } else { second }
+            var d = func.blocks.get(dst.index()).unwrap();
+            let start = func.block_insts.len();
+            for k in b.insts.start_usize()..b.insts.end_usize() {
+                let inst = func.block_insts.get(k).unwrap();
+                if homes.get(inst.index()).unwrap() == dst { func.block_insts.try_push(inst)!; }
+            }
+            for k in d.insts.start_usize()..d.insts.end_usize() {
+                let inst = func.block_insts.get(k).unwrap();
+                func.block_insts.try_push(inst)!;
+            }
+            d.insts = ExtraSlice.new(start.as(u32), (func.block_insts.len() - start).as(u32)).unwrap();
+            func.blocks.set(dst.index(), d);
+        }
+        var write = b.insts.start_usize();
+        for k in b.insts.start_usize()..b.insts.end_usize() {
+            let inst = func.block_insts.get(k).unwrap();
+            continue while homes.get(inst.index()).unwrap() != bid;
+            func.block_insts.set(write, inst);
+            write += 1usize;
+        }
+        b.insts.len -= total.as(u32);
+        func.blocks.set(bi, b);
+        changed = true;
+    }
+    changed
+}
+
+test guarded_arithmetic_requires_a_private_use_path {
+    for mode in 0usize..6usize {
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let hit = f.add_block(.loop_depth = if mode == 2usize { 1u16 } else { 0u16 }).unwrap();
+        let miss = f.add_block().unwrap();
+        let x = f.new_vreg(.vec128).unwrap();
+        let y = f.new_vreg(.vec128).unwrap();
+        let a = f.new_vreg(.vec128).unwrap();
+        let b = f.new_vreg(.vec128).unwrap();
+        let sum = f.push_inst(X86MachOp.float_binary.code(), [
+            MachOperand.def_reg(a, .vec128), MachOperand.use_reg(x, .vec128),
+            MachOperand.use_reg(y, .vec128), MachOperand.imm_i32(FlowFloatBinOp.add.code().as(i32)),
+            MachOperand.imm_i32(32i32),
+        ].as_slice()).unwrap();
+        let kind = if mode == 3usize { FlowFloatBinOp.div } else { FlowFloatBinOp.mul }
+        let product = f.push_inst(X86MachOp.float_binary.code(), [
+            MachOperand.def_reg(b, .vec128), MachOperand.use_reg(a, .vec128),
+            MachOperand.use_reg(y, .vec128), MachOperand.imm_i32(kind.code().as(i32)),
+            MachOperand.imm_i32(32i32),
+        ].as_slice()).unwrap();
+        var flags = MachInstFlags.empty();
+        flags.defs_flags = true;
+        let guard = f.push_inst(X86MachOp.ucomiss_rr.code(), [
+            MachOperand.use_reg(x, .vec128), MachOperand.use_reg(y, .vec128),
+        ].as_slice(), .flags = flags).unwrap();
+        var end = MachInstFlags.empty();
+        end.is_terminator = true;
+        let jump = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(miss)].as_slice(),
+            .flags = end).unwrap();
+        end.uses_flags = true;
+        let branch = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(hit)].as_slice(),
+            .flags = end).unwrap();
+        let check = f.push_inst(X86MachOp.ucomiss_rr.code(), [
+            MachOperand.use_reg(b, .vec128), MachOperand.use_reg(x, .vec128),
+        ].as_slice(), .flags = flags).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        var header = Vec<MachInstId>.new();
+        header.push(sum);
+        header.push(product);
+        if mode == 4usize {
+            var fence = MachInstFlags.empty();
+            fence.has_side_effect = true;
+            header.push(f.push_inst(X86MachOp.mfence.code(), Slice<MachOperand>.empty(),
+                .flags = fence).unwrap());
+        }
+        header.push(guard);
+        header.push(branch);
+        header.push(jump);
+        let param = f.new_vreg(.vec128).unwrap();
+        let edge = [b];
+        let params = [param];
+        f.set_block_contents(entry, header.as_slice(), [x, y].as_slice(),
+            [hit, miss].as_slice(), blocks, if mode == 5usize { edge.as_slice() } else { regs }).unwrap();
+        f.set_block_contents(hit, [check].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+        var other = Vec<MachInstId>.new();
+        if mode == 1usize {
+            other.push(f.push_inst(X86MachOp.ucomiss_rr.code(), [
+                MachOperand.use_reg(b, .vec128), MachOperand.use_reg(y, .vec128),
+            ].as_slice(), .flags = flags).unwrap());
+        }
+        f.set_block_contents(miss, other.as_slice(), if mode == 5usize { params.as_slice() } else { regs },
+            blocks, [entry].as_slice(), regs).unwrap();
+        let moved = try_sink_guarded_arithmetic(f.ref)! { _ => std.panic.panic("sink failed"), }
+        std.panic.assert_eq(moved, mode == 0usize);
+        let body = if moved { hit } else { entry }
+        std.panic.assert_eq(f.block_inst_slice(body)[0usize].*, sum);
+        std.panic.assert_eq(f.block_inst_slice(body)[1usize].*, product);
+        if moved {
+            std.panic.assert_eq(f.block_inst_slice(entry)[0usize].*, guard);
+            std.panic.assert_eq(f.block_inst_slice(hit)[2usize].*, check);
+        }
+    }
+}
