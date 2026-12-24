@@ -386,6 +386,63 @@ unsafe fn decode_unicode_escape_at(esc_p: *u8, e: *u8, dst: *u8, out_written: *u
     next_abs
 }
 
+-- The caller supplies the byte after the backslash and room for one
+-- decoded Unicode scalar. Both string readers use the same escape rules.
+^inline_always
+unsafe fn decode_escape_at(p: *u8, end: *u8, dst: *u8, written: *usize) -> !DeserializeErr *u8 {
+    return error DeserializeErr.UnexpectedEof while p == end;
+    let esc = p.*;
+    return decode_unicode_escape_at(p, end, dst, written) while esc == 117u8;
+    return error DeserializeErr.SyntaxError while esc >= 128u8;
+    let mapped = UNESC_CHAR_LUT.as_ptr().cast_ptr(u8).padding_add(esc.as(usize)).*;
+    return error DeserializeErr.SyntaxError while mapped == 0u8;
+    dst.* = mapped;
+    written.* = 1usize;
+    p.padding_add(1usize)
+}
+
+{-
+    Read one string and return its decoded length even when it exceeds
+    the destination. The caller supplies a disjoint writable range of
+    capacity bytes. Only a fitting result may be used as a string.
+-}
+pub unsafe fn read_string_bounded(reader: *JsonRawReader, dst: *u8, capacity: usize) -> !DeserializeErr usize
+where
+    outcomes modify(reader, dst) and verification.read(.heap) and verification.write(.heap) and system(),
+{
+    let (start, hit, end, _) = reader.scan_string_open(true) match {
+        span! => span,
+        error err => return error detach_deserialize_err(err),
+    }
+    var p = start;
+    var stop = hit;
+    var len = 0usize;
+    while stop != end {
+        let count = stop.byte_diff(p);
+        if count != 0usize and len + count <= capacity {
+            builtin.mem.copy_nonoverlapping(p, dst.padding_add(len), count);
+        }
+        len += count;
+        if stop.* == 34u8 {
+            reader.set_position(stop.padding_add(1usize));
+            return len;
+        }
+        return error DeserializeErr.SyntaxError while stop.* != 92u8;
+        var bytes = Array<u8, 4>.from_repeat(0u8);
+        var written = 0usize;
+        p = decode_escape_at(stop.padding_add(1usize), end, bytes.as_mut_ptr(), written.ref) match {
+            next! => next,
+            error err => return error detach_deserialize_err(err),
+        }
+        if len + written <= capacity {
+            builtin.mem.copy_nonoverlapping(bytes.as_mut_ptr(), dst.padding_add(len), written);
+        }
+        len += written;
+        stop = JsonRawReader.scan_string_clean_end(p, end);
+    }
+    error DeserializeErr.UnexpectedEof
+}
+
 ^cold
 fn read_string_escaped_tail(
     reader: *JsonRawReader,
@@ -405,7 +462,6 @@ where
     var base = unsafe { buf.as_ptr() };
     var cap = buf.capacity();
     var out_len = out_len_in;
-    let unesc_lut = unsafe { UNESC_CHAR_LUT.as_ptr().as(*u8) }
     var p = p_in;
     while unsafe { e.byte_diff(p) } > 0 {
         var cur_b = unsafe { p.* }
@@ -494,36 +550,15 @@ where
             base = unsafe { buf.as_ptr() };
             cap = buf.capacity();
         }
-        let esc = unsafe { p.* }
-        let mapped = if esc < 128 {
-            unsafe { unesc_lut.padding_add(esc.as(usize)).* }
-        } else {
-            0u8
+        var written = 0usize;
+        p = unsafe { decode_escape_at(p, e, base.padding_add(out_len), written.ref) } match {
+            next! => next,
+            error err => {
+                unsafe { buf.set_len(out_len); }
+                return error err;
+            },
         }
-        if mapped != 0 {
-            unsafe {
-                base.padding_add(out_len).* = mapped;
-            }
-            out_len = out_len.wrapping_add(1);
-            p = unsafe { p.padding_add(1) }
-        } else if esc == 117 {
-            var nw: usize = 0;
-            p = unsafe { decode_unicode_escape_at(p, e, base.padding_add(out_len), nw.ref) } match {
-                np! => np,
-                error err => {
-                    unsafe {
-                        buf.set_len(out_len);
-                    }
-                    return error err;
-                },
-            }
-            out_len = out_len.wrapping_add(nw);
-        } else {
-            unsafe {
-                buf.set_len(out_len);
-            }
-            return error DeserializeErr.SyntaxError;
-        }
+        out_len = out_len.wrapping_add(written);
     }
     unsafe {
         buf.set_len(out_len);

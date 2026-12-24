@@ -12,6 +12,7 @@ use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
+use string.JsonString;
 
 fn expect(cond: bool) {
     assumes cond;
@@ -2432,4 +2433,64 @@ test wide_lookup_preserves_prefix_cleanup_and_duplicate_checks {
     let invalid = "{\"bravo\":\"owned\",\"juliet measurement number\" false,\"delta\":\"other\"}";
     std.panic.assert(from_json_str(SensorReport, invalid) matches error .SyntaxError);
     std.panic.assert(from_json_str(SensorReport, "{\"echo\":null,}") matches error .SyntaxError);
+}
+
+fn copy_local_text(text: str) -> JsonString {
+    let source = String.from_str(text);
+    JsonString.from_str(source.as_str())
+}
+
+test owned_json_strings_copy_independently_and_escape_on_output {
+    let short = copy_local_text("a\"b\n");
+    let long = copy_local_text("a longer value that owns its storage");
+    std.panic.assert(short.len() == 4usize and short.is_inline());
+    std.panic.assert(to_json_string(short.ref).unwrap().as_str() == "\"a\\\"b\\n\"");
+    std.panic.assert(long.as_str() == "a longer value that owns its storage");
+}
+
+test owned_json_strings_survive_moves_and_relocation {
+    let wire = "[\"\", \"short\", \"🚲\", \"a\\tb\\u0000\", \"\\uD83D\\uDEB2\", \"12345678901234567890123\", \"123456789012345678901234\", \"a long string with an escaped \\\"quote\\\" in it\", \"tail\"]";
+    let values = from_json_str(Vec<JsonString>, wire).unwrap();
+    let encoded = to_json_string(values.ref).unwrap();
+    var moved = from_json_str(Vec<JsonString>, encoded.as_str()).unwrap();
+    moved.reserve(100usize);
+    std.panic.assert(moved.get_ref(0usize).unwrap().is_empty());
+    std.panic.assert(moved.get_ref(1usize).unwrap().as_str() == "short");
+    std.panic.assert(moved.get_ref(2usize).unwrap().as_str() == "🚲");
+    std.panic.assert(moved.get_ref(3usize).unwrap().as_str() == "a\tb\x{00}");
+    std.panic.assert(moved.get_ref(4usize).unwrap().as_str() == "🚲");
+    std.panic.assert(moved.get_ref(5usize).unwrap().is_inline() == (JsonString.inline_capacity() >= 23usize));
+    std.panic.assert(moved.get_ref(5usize).unwrap().as_str() == "12345678901234567890123");
+    std.panic.assert(moved.get_ref(6usize).unwrap().as_str() == "123456789012345678901234");
+    std.panic.assert(moved.get_ref(7usize).unwrap().as_str() == "a long string with an escaped \"quote\" in it");
+    std.panic.assert(moved.get_ref(8usize).unwrap().as_str() == "tail");
+}
+
+test owned_json_strings_allocate_only_the_decoded_spill {
+    var bytes = Array<u8, 24>.from_repeat(0u8);
+    let layout = Layout.array(u8, 24u64).unwrap();
+    var fixed = unsafe {
+        FixedBufferAllocator.from_raw_block(RawBlock.from_ptr(bytes.as_mut_ptr(), layout))
+    }
+    let short = from_json_str(JsonString<.A = FixedBufferAllocator, .allocator = fixed.ref>, "\"a\\u0062\\n\"").unwrap();
+    std.panic.assert(short.as_str() == "ab\n" and fixed.used() == 0usize);
+    do {
+        let value = from_json_str(JsonString<.A = FixedBufferAllocator, .allocator = fixed.ref>, "\"12345678901234567890123\\u0041\"").unwrap();
+        std.panic.assert(not value.is_inline() and value.len() == 24usize);
+        std.panic.assert(fixed.used() == 24usize and fixed.live_allocations() == 1usize);
+        let moved = value;
+        std.panic.assert(moved.as_str() == "12345678901234567890123A");
+        let oom = from_json_str(JsonString<.A = FixedBufferAllocator, .allocator = fixed.ref>, "\"123456789012345678901234\"");
+        std.panic.assert(oom matches error .AllocFailed);
+    }
+    std.panic.assert(fixed.live_allocations() == 0usize);
+}
+
+test owned_json_strings_reject_invalid_input {
+    std.panic.assert(from_json_str(JsonString, "null") matches error .TypeMismatch);
+    std.panic.assert(from_json_str(JsonString, "\"bad\\q\"") matches error .SyntaxError);
+    std.panic.assert(from_json_str(JsonString, "\"\\uD800\"") matches error .InvalidUtf8);
+    std.panic.assert(from_json_str(JsonString, "\"\\uDC00\"") matches error .InvalidUtf8);
+    std.panic.assert(from_json_str(JsonString, "\"open") matches error .UnexpectedEof);
+    std.panic.assert(from_json_str(JsonString, "\"bad\nline\"") matches error .SyntaxError);
 }

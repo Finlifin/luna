@@ -40,6 +40,25 @@ document. Navigation and iteration allocate no memory.
 - `id()` returns the optional document-local handle for use with the
   existing node API. Use `root_id()` and `pointer()` for direct handle access.
 
+## Owned string fields
+
+Use `JsonString` for immutable text that must outlive the input. Its three
+machine words hold up to `JsonString.inline_capacity()` decoded UTF-8 bytes
+inline (23 bytes on a 64-bit target). Longer values own a single allocation
+of the decoded size. Moving the value transfers ownership, and dropping it
+releases the allocation through its allocator.
+
+```flurry
+use json_kit.{JsonString, from_json_str}
+
+let label = from_json_str(JsonString, "\"north\"").unwrap();
+let text = label.as_str();
+```
+
+`as_str()` borrows the value. Use `JsonString.from_str(text)` to make an
+independent copy. Use `String` for mutable fields or `JsonStr` to borrow
+unescaped text from the input.
+
 ## Diagnostics
 
 `JsonErr` keeps its existing tags and implements `Display`. After a DOM

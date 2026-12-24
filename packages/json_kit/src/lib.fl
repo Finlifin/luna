@@ -39,6 +39,7 @@ pub use serialization.{
     SerializeErr,
 }
 pub use std.string.CowStr as JsonStr;
+pub use string.JsonString;
 pub use value.{JsonDocument, JsonEntries, JsonKind, JsonValue, JsonValues}
 pub use writer.JsonRawSink;
 

@@ -688,6 +688,20 @@ impl JsonRawSink {
         self.cur.* = dp.padding_add(1);
     }
 
+    -- src must contain width initialized bytes, with len < width and
+    -- no JSON escapes required in the first len bytes. Speculative bytes
+    -- stay outside the committed output. Leave growth to the normal path.
+    ^inline_always
+    pub unsafe fn try_write_clean_inline(*self, src: *u8, len: usize, width: usize) -> bool {
+        let dst = self.cur.*;
+        return false while self.end.*.byte_diff(dst) <= width;
+        dst.* = 34u8;
+        builtin.mem.copy_nonoverlapping(src, dst.padding_add(1usize), width);
+        dst.padding_add(len + 1usize).* = 34u8;
+        self.advance(len + 2usize);
+        true
+    }
+
     pub unsafe fn try_write_escaped_fast(*self, src: *u8, len: usize) -> bool {
         if len == 0 {
             let dst? = self.try_ensure(2) else { return false; }
