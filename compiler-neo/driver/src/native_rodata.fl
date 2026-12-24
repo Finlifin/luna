@@ -447,7 +447,7 @@ impl FrozenCollector {
         return while depth > 256u32 or not self.fc.*.pool.contains(term);
         let tag = self.fc.*.pool.tag_of(term);
         tag match {
-            .val_str => {
+            .val_str or .val_symbol => {
                 if SymId.new(self.fc.*.pool.data_of(term)) is sym? do {
                     let _ = self.intern_string_literal(sym)!;
                 }
@@ -855,9 +855,9 @@ impl RodataTable {
                 let iid = IirInstId.from_index(i).unwrap();
                 let op? = u.op_of(iid) else { continue; }
                 op match {
-                    .lit_str => {
+                    .lit_str or .lit_sym => {
                         let view = IirInstView<.unit = u> { id: iid }
-                        if view is .lit_str(sym) do {
+                        if view is .lit_str(sym) or .lit_sym(sym) do {
                             let _ = col.ref.intern_string_literal(sym)!;
                         }
                     },

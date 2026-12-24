@@ -380,12 +380,9 @@ impl:exprs FlowLowerer {
                 self.emit_err_wrap_node(rid, p_opt, err_tag, payload_w, ty, span, origin)
             },
             .val_record or .val_nominal => self.lower_lit_compound(rid, term, ty, span, origin)!,
-            .val_symbol => self.emit_inline(rid, .const_sym, ty, data.as(u64), span, origin),
-            .val_str => {
-                if SymId.new(data) is sym? do {
-                    return self.emit_const_str(rid, sym, ty, span, origin);
-                }
-                self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin)
+            .val_symbol or .val_str => {
+                let sym = SymId.new(data).ok_or(DriverErr.CompilationFailed)!;
+                self.emit_const_str(rid, sym, ty, span, origin)!
             },
             .runtime_global => {
                 if DeclId.new(data) is gdecl? do {
@@ -568,7 +565,7 @@ impl:exprs FlowLowerer {
         let cc? = map_scalar_cmp_cc(b.code, is_unsigned_int_term(lhs_term)) else {
             return error DriverErr.CompilationFailed;
         }
-        if lhs_term == TermId.ty_str {
+        if lhs_term == TermId.ty_str or lhs_term == TermId.ty_symbol {
             let same = self.emit_str_eq(rid, lhs, rhs, span, inst)!;
             return same while cc == .eq;
             return self.emit_bool_not(rid, same, span, inst) while cc == .ne;
@@ -1057,8 +1054,9 @@ impl:exprs FlowLowerer {
             or .lit_bf16(b)
             or .lit_f32(b)
             or .lit_f64(b) => self.emit_inline(rid, .const_float, ty, b, span, inst),
-            .lit_str(sym) => self.emit_const_str(rid, sym, ty, span, inst)!,
-            .lit_sym(sym) => self.emit_inline(rid, .const_sym, ty, sym.raw_u32().as(u64), span, inst),
+            -- Both literal kinds use a read-only text slice at runtime.
+            -- The compiler's intern key is local to this compilation.
+            .lit_str(sym) or .lit_sym(sym) => self.emit_const_str(rid, sym, ty, span, inst)!,
             .lit_term(term) => self.lower_lit_term(rid, term, ty, span, inst)!,
             .fn_ref(decl) => self.lower_fn_ref(rid, decl, ty, span, inst),
             .static_addr(decl) => self.lower_static_addr(rid, decl, ty, span, inst),

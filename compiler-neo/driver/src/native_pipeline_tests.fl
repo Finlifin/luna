@@ -4769,3 +4769,20 @@ test parallel_native_units_preserve_serial_elf_and_result {
         }
     }
 }
+
+test native_symbol_values_preserve_text_across_calls {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn name(tag: Symbol) -> str { tag'tag_name }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn same(a: Symbol, b: Symbol) -> bool { a == b }\n"
+        "pub fn main() -> i32 {\n"
+        "    var tag: Symbol = .ready;\n"
+        "    let text = name(tag);\n"
+        "    tag = .reset;\n"
+        "    return 1i32 while text != \"ready\" or name(tag) != \"reset\";\n"
+        "    return 2i32 while same(.ready, tag) or not same(tag, .reset);\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("symbol-text", source, 42i32, .sysroot = "library");
+}
