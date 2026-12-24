@@ -603,7 +603,12 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.staging.* = before;
         let subject = source!;
         let names = selector <= 3u8 or selector == STRUCT_NAMES or selector == RECORD_NAMES;
-        let element = names.select(TermId.ty_symbol, TermId.ty_type);
+        let element = when {
+            selector == RawOp.STRUCT_FIELD_ATTRIBUTES or selector == RawOp.ENUM_VARIANT_ATTRIBUTES =>
+                TermId.ty_object,
+            names => TermId.ty_symbol,
+            else => TermId.ty_type,
+        }
         return error ElabErr.InvalidDeclaration while domain != ty(element);
         let op = if selector <= 4u8 { RawOp.enum_structure } else { RawOp.reflect_unary }
         let call = self.emit(n, op, luna_body_ir.pack_sub(selector, subject.raw_u32()), result);
@@ -979,8 +984,10 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             "enum_variant_shapes" => return self.metadata_list_call(n, d, 2u8),
             "enum_variant_field_names" => return self.metadata_list_call(n, d, 3u8),
             "enum_variant_field_types" => return self.metadata_list_call(n, d, 4u8),
+            "enum_variant_attributes" => return self.metadata_list_call(n, d, RawOp.ENUM_VARIANT_ATTRIBUTES),
             "struct_field_types" => return self.metadata_list_call(n, d, 6u8),
             "struct_field_names" => return self.metadata_list_call(n, d, STRUCT_NAMES),
+            "struct_field_attributes" => return self.metadata_list_call(n, d, RawOp.STRUCT_FIELD_ATTRIBUTES),
             "record_field_types" => return self.metadata_list_call(n, d, 8u8),
             "record_field_names" => return self.metadata_list_call(n, d, RECORD_NAMES),
             _ => {},

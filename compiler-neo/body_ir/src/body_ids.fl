@@ -409,6 +409,8 @@ impl RawOp {
     -- Reflection field selectors are operands, not opcodes.
     pub const TYPE_ATTRIBUTES: u32 = 26u32;
     pub const DECL_ATTRIBUTES: u32 = 27u32;
+    pub const STRUCT_FIELD_ATTRIBUTES: u8 = 28u8;
+    pub const ENUM_VARIANT_ATTRIBUTES: u8 = 29u8;
 
     -- Comptime callable reflection, ABI function construction, and impl synthesis.
     pub const REFLECT_CALLABLE: u8 = 245u8;

@@ -108,6 +108,50 @@ fn kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool = luna_resolution.type_kind(fc,
 
 fn qualified(tag: RawTermTag, axis: u32) -> ?bool = luna_resolution.type_qualifier(tag, axis);
 
+-- Attributes share the ordinals of the field and variant queries. In
+-- particular, group declarations have no row and an unannotated member
+-- still contributes an empty Object.
+fn member_attributes(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    subject: TermId,
+    owner: DeclId,
+    variants: bool,
+) -> HostObserveReply where quote fc: *Fcu {
+    let file? = input.for_decl(owner) else { return failed(); }
+    let item? = file.owner(owner) else { return failed(); }
+    var nodes = Vec<luna_hir.HirNodeId>.new();
+    if variants {
+        return failed() while item.item_tag != .enum_def;
+        infra_headers.leaves(file, item.node, nodes.ref, 0u32)! {
+            _ => return failed(),
+        }
+    } else {
+        return failed() while item.item_tag != .struct_def;
+        for i in 0usize..file.hir.node(item.node).unwrap().children.len_usize() {
+            let field = file.hir.child(item.node, i).unwrap();
+            if file.hir.element(field) matches .clause(.field)? {
+                nodes.push(field);
+            }
+        }
+    }
+    return failed() while nodes.len() != fc.field_count(owner);
+    let empty = fc.pool.intern(RawTermTag.val_record, 0u32, [0u32].as_slice());
+    var values = Vec<ComptimeVal>.new();
+    for i in 0usize..nodes.len() {
+        let member = nodes.get(i).unwrap();
+        let value = if file.hir.member_attrs_of(member).is_empty() {
+            empty
+        } else {
+            infra_attrs.merged(pt, input, .type_term(subject), .member = member)! {
+                _ => return failed(),
+            }
+        }
+        values.push(ComptimeVal.from_term_id(value));
+    }
+    .items(values)
+}
+
 fn members(fc: *Fcu, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<ComptimeVal> {
     var fields = Vec<ComptimeVal>.new();
     let pool = fc.pool;
@@ -1000,6 +1044,11 @@ fn query(
     }
 
     return failed() while op != RawOp.reflect_unary.code();
+    if selector == RawOp.STRUCT_FIELD_ATTRIBUTES.as(u32) or selector == RawOp.ENUM_VARIANT_ATTRIBUTES.as(u32) {
+        let owner? = d else { return failed(); }
+        let scope? = input else { return failed(); }
+        return member_attributes(pt, scope, t, owner, selector == RawOp.ENUM_VARIANT_ATTRIBUTES.as(u32));
+    }
     selector match {
         4u32 => {
             let owner? = d else { return failed(); }
