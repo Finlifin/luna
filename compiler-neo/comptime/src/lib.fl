@@ -20,7 +20,7 @@ pub use val.ComptimeVal;
 
 use memory_tests;
 use tests;
-pub use engine.{eval_bytecode, eval_tier0}
+pub use engine.{eval_bytecode, eval_tier0, scoped_scalar}
 use execution_tests;
 pub use luna_fcu.{SynthDeclKey, SynthDeclKind}
 pub use memo.{ComptimeMemo, eval_memoized}

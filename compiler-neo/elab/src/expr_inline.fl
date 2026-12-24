@@ -340,7 +340,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             mark,
             bindings.ref,
             .selector = true,
-            .scope = if expr_stage.scalar_result(fc, expr_ty) { types.ref } else { null },
+            .scope = if luna_comptime.scoped_scalar(fc.pool, expr_ty) { types.ref } else { null },
             .normalized = self.unit.*.normalized_instance.*,
         ) {
             let fixed? = self.fixed_field_key(self.node(id), expression, mark) else {
@@ -1558,4 +1558,17 @@ test literal_type_selectors_keep_distinct_local_addresses {
         }
     }
     std.panic.assert(selected);
+}
+
+test scoped_type_queries_freeze_text_before_the_selector_frame_ends {
+    var code = 0u16;
+    let source =
+        "struct Token where quote p: lift *u32 {} "
+        "pure comptime fn label(a:Type, b:Type) -> str { "
+        "if a == b { \"shared\" } else { \"separate\" } } "
+        "fn run() -> str { let x = 0u32; let y = 0u32; "
+        "const name = label(Token<x.ref>, Token<y.ref>); name }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.comptime_value));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.residual_comptime));
 }

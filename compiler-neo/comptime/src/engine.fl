@@ -169,6 +169,19 @@ fn values(args: Slice<TermId>) -> Vec<ComptimeVal> {
     out
 }
 
+-- These scalar values freeze independently of the frame that observed
+-- the type arguments. Strings and symbols freeze to interned IDs, never
+-- to a reference into the interpreter arena.
+pub fn scoped_scalar(pool: *SemanticPool, ty: luna_pool.TypeRef) -> bool {
+    return false while ty.has_runtime_env();
+    ty.core match {
+        .ty_bool or .ty_char or .ty_str or .ty_symbol => true,
+        .ty_integer or .ty_isize or .ty_usize => true,
+        .ty_float or .ty_f16 or .ty_bf16 or .ty_f32 or .ty_f64 => true,
+        _ => pool.integer_shape(ty.core).is_some(),
+    }
+}
+
 pub fn eval_tier0(
     pool: *SemanticPool,
     body: *BodyIr<.A = A, .allocator = a>,
@@ -188,8 +201,7 @@ pub fn eval_tier0(
     }
     let ty? = body.ty_of(root) else { return error ComptimeErr.InvalidBody; }
     return error ComptimeErr.EscapingReference while not scoped_types.is_empty()
-        and (expression.is_none() or ty.has_runtime_env()
-            or (ty.core != TermId.ty_bool and pool.integer_shape(ty.core).is_none()));
+        and (expression.is_none() or not scoped_scalar(pool, ty));
     let mut_args = values(args);
     let active = if scoped_types.is_empty() { workspace } else { null }
     var vm = kernel.Vm.new(pool, budget.*, .workspace = active);

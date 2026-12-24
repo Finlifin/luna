@@ -119,10 +119,6 @@ fn scoped_type(
     true
 }
 
-fn scalar_result(fc: *Fcu, t: TypeRef) -> bool {
-    not t.has_runtime_env() and (t.core == TermId.ty_bool or fc.pool.integer_shape(t.core).is_some())
-}
-
 -- A generic body and its contracts are checked before either
 -- argument slots or generic binders have values. A call owns the postorder
 -- interval since its mark. Inspect only that interval so earlier predicates
@@ -393,7 +389,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 mark,
                 bindings.ref,
                 .open_receiver = open_receiver,
-                .scope = if scalar_result(fc, t) { types.ref } else { null },
+                .scope = if luna_comptime.scoped_scalar(fc.pool, t) { types.ref } else { null },
                 .normalized = self.unit.*.normalized_instance.*,
             )
         {
