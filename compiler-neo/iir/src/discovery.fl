@@ -316,14 +316,23 @@ fn rename(
     parent: Instance,
     types: Slice<TypeRef>,
 ) -> !MonoErr RuntimeEnvId where quote fc: *Fcu {
+    rename_origins<fc>(env, parent.key.decl, parent.runtime, types)
+}
+
+fn rename_origins(
+    env: RuntimeEnvId,
+    decl: DeclId,
+    runtime: RuntimeEnvId,
+    types: Slice<TypeRef>,
+) -> !MonoErr RuntimeEnvId where quote fc: *Fcu {
     return env while env.is_empty();
     var atoms = Vec<RuntimeAtom>.new();
     for i in 0usize..fc.pool.env_len(env) {
         var a = fc.pool.env_atom(env, i).unwrap();
         if a.inherited_slot() is index? do {
             a = inherited_origin(fc.pool, types, index).ok_or(MonoErr.DanglingEnvironment)!;
-        } else if a.kind == .rigid_param and a.payload_a == parent.key.decl.raw_u32() {
-            a = fc.pool.env_atom(parent.runtime, a.payload_b.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
+        } else if a.kind == .rigid_param and a.payload_a == decl.raw_u32() {
+            a = fc.pool.env_atom(runtime, a.payload_b.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
         }
         atoms.push(a);
     }

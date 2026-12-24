@@ -196,7 +196,7 @@ impl:types Lower {
         if self.carried.* is carriers? do {
             return error IirVerifyErr.DanglingRuntimeEnv while carriers.len() + count > u16.MAX.as(usize);
             for i in 0usize..carriers.len() {
-                let t = carriers[i].*;
+                let t = carriers[i].core.*;
                 let local =
                     LocalIdx
                         .new((body.locals_slice().len() + i).as(u32))
@@ -248,16 +248,9 @@ impl:types Lower {
 
             if slot == ordered.len() {
                 ordered.push(atom);
-                let carrier =
-                    discovery
-                        .instantiate(
-                            pool,
-                            body,
-                            TypeRef.pure_core(entry.ty),
-                            self.args.*,
-                            self.out.*.key.*.self_binding(),
-                        )
-                        .ok_or(IirVerifyErr.MalformedTypeRef)!;
+                let local = body.locals_slice()
+                    .get(entry.local.index()).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                let carrier = self.specialize(TypeRef.with_env(entry.ty, local.ty.env))!;
                 self
                     .out
                     .*
@@ -323,7 +316,7 @@ impl:types Lower {
 
         if self.carried.* is carriers? do {
             for i in 0usize..carriers.len() {
-                self.out.*.locals.push(TypeRef.pure_core(carriers[i].*));
+                self.out.*.locals.push(carriers[i].*);
             }
         }
 

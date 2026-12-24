@@ -291,7 +291,11 @@ pub fn verify_iir_unit(
         let param = unit.env_params.get(i).unwrap();
         return error IirVerifyErr.DanglingRuntimeEnv while param.hole_index.as(usize) != i
             or param.local.index() >= unit.locals.len();
-        types.check(TypeRef.pure_core(param.ty))!;
+        let local = unit.locals.get(param.local.index()).unwrap();
+        -- A hidden quote carries its type's origins on the corresponding
+        -- local. An unrelated local must not lend origins to this parameter.
+        return error IirVerifyErr.MalformedTypeRef while param.ty != local.core;
+        types.check(local)!;
     }
 
     for i in 0usize..unit.deliveries.len() {

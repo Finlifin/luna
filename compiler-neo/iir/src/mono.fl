@@ -91,7 +91,7 @@ derive Clone, Copy, Eq, Debug for Instance;
 struct Shape {
     decl: DeclId,
     atoms: Vec<RuntimeAtom> = Vec<RuntimeAtom>.new(),
-    physical: Vec<TermId> = Vec<TermId>.new(),
+    physical: Vec<TypeRef> = Vec<TypeRef>.new(),
     has_value: bool = false,
 }
 
@@ -99,7 +99,7 @@ impl Shape {
     fn normalize(
         *self,
         env: RuntimeEnvId,
-        carriers: Slice<TermId>,
+        .existing: bool = false,
     ) -> !MonoErr RuntimeEnvId where quote fc: *Fcu {
         let pool = fc.pool;
         return error MonoErr.DanglingEnvironment while not pool.has_env(env);
@@ -118,17 +118,8 @@ impl Shape {
             }
 
             if index == self.atoms.len() {
+                return error MonoErr.DanglingEnvironment while existing;
                 self.atoms.push(atom);
-                if i < carriers.len() {
-                    var t = carriers[i].*;
-
-                    if pool.tag_of(t) == RawTermTag.lift_op {
-                        t = TermId.from_raw(pool.data_of(t)).ok_or(MonoErr.InvalidArgument)!;
-                    }
-
-                    self.has_value.* = self.has_value.* or not pool.is_thin_pointer(t);
-                    self.physical.push(t);
-                }
             }
 
             result
@@ -141,6 +132,15 @@ impl Shape {
                 );
         }
         pool.intern_env(result.as_slice())
+    }
+
+    fn add_carrier(*self, input: TypeRef) -> !MonoErr void where quote fc: *Fcu {
+        var t = input;
+        if fc.pool.tag_of(t.core) == RawTermTag.lift_op {
+            t.core = TermId.from_raw(fc.pool.data_of(t.core)).ok_or(MonoErr.InvalidArgument)!;
+        }
+        self.has_value.* = self.has_value.* or not fc.pool.is_thin_pointer(t.core);
+        self.physical.push(t);
     }
 }
 
@@ -207,7 +207,7 @@ fn physical(
 
     abi.write_u64(shape.atoms.len().as(u64));
     for i in 0usize..shape.physical.len() {
-        abi_term(abi.ref, fc.pool, shape.physical.get(i).unwrap(), true);
+        abi_term(abi.ref, fc.pool, shape.physical.get(i).unwrap().core, true);
     }
 
     env_hash(abi.ref, fc.pool, runtime);
@@ -254,7 +254,7 @@ pub struct MonoQueue where quote fc: *Fcu {
     pending: Vec<Instance> = Vec<Instance>.new(),
     cursor: usize = 0usize,
     args: Vec<TypeRef> = Vec<TypeRef>.new(),
-    slots: Vec<TermId> = Vec<TermId>.new(),
+    slots: Vec<TypeRef> = Vec<TypeRef>.new(),
     lists: HashMap<Digest128, ExtraSlice> = HashMap<Digest128, ExtraSlice>.new(),
     shapes: HashMap<Digest128, RuntimeEnvShapeId> = HashMap<Digest128, RuntimeEnvShapeId>.new(),
     seen: HashMap<MonoKey, usize> = HashMap<MonoKey, usize>.new(),
@@ -287,7 +287,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         args.slice(key.type_args.start_usize(), key.type_args.end_usize())
     }
 
-    pub fn carriers(*self, item: Instance) -> &self.slots.buffer() ?Slice<TermId> {
+    pub fn carriers(*self, item: Instance) -> &self.slots.buffer() ?Slice<TypeRef> {
         let slots = self.slots.as_slice();
         slots.slice(item.carried.start_usize(), item.carried.end_usize())
     }
@@ -317,8 +317,8 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         span
     }
 
-    fn shape_id(*self, env: RuntimeEnvId, carriers: Slice<TermId>) -> !MonoErr RuntimeEnvShapeId {
-        return RuntimeEnvShapeId.empty while env.is_empty();
+    fn shape_id(*self, env: RuntimeEnvId, carriers: Slice<TypeRef>) -> !MonoErr RuntimeEnvShapeId {
+        return RuntimeEnvShapeId.empty while env.is_empty() and carriers.is_empty();
 
         -- Two instantiations of a lifted Any can have the same alias
         -- partition but distinct carrier types. Keep logical keys apart
@@ -326,7 +326,8 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         var hash = FastHasher128.new();
         hash.write_u32(env.raw_u32());
         for i in 0usize..carriers.len() {
-            hash.write_u32(carriers[i].raw_u32());
+            hash.write_u32(carriers[i].core.*.raw_u32());
+            hash.write_u32(carriers[i].env.*.raw_u32());
         }
         let key = hash.finish_128();
         if self.shapes.get(key) is existing? do {
@@ -338,7 +339,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         id
     }
 
-    fn carrier(*self, body: *BodyIr, parent: ?Instance, a: RuntimeAtom) -> !MonoErr TermId {
+    fn carrier(*self, body: *BodyIr, parent: ?Instance, a: RuntimeAtom) -> !MonoErr TypeRef {
         var receiver: ?Tuple<DeclId, TypeRef> = null;
         var arguments = Slice<TypeRef>.empty();
         if parent is caller? do {
@@ -358,38 +359,35 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 
                 for i in 0usize..fc.pool.env_len(caller.runtime) {
                     continue while fc.pool.env_atom(caller.runtime, i) != a;
+                    let entry = body.env_params_slice().get(i).ok_or(MonoErr.DanglingEnvironment)!;
+                    let local = body.locals_slice().get(entry.local.index()).ok_or(MonoErr.DanglingEnvironment)!;
+                    let env = discovery.rename<fc>(local.ty.env, caller, arguments)!;
                     return discovery
-                        .instantiate(
-                            fc.pool,
-                            body,
-                            TypeRef.pure_core(body.env_params_slice()[i].ty.*),
-                            arguments,
-                            receiver,
-                        )
-                        .ok_or(MonoErr.InvalidArgument)!
-                        .core;
+                        .instantiate(fc.pool, body, TypeRef.with_env(entry.ty, env), arguments, receiver)
+                        .ok_or(MonoErr.InvalidArgument)!;
                 }
-
                 return error MonoErr.DanglingEnvironment;
             }
-            return body
-                .env_params_slice()
-                .get(a.payload_b.as(usize))
-                .ok_or(MonoErr.DanglingEnvironment)!
-                .ty;
+            let entry = body.env_params_slice().get(a.payload_b.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
+            let local = body.locals_slice().get(entry.local.index()).ok_or(MonoErr.DanglingEnvironment)!;
+            return TypeRef.with_env(entry.ty, local.ty.env);
         }
 
         let local = body.locals_slice().get(a.payload_a.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
+        var ty = local.ty;
+        if parent is item? do { ty.env = discovery.rename<fc>(ty.env, item, arguments)!; }
         let owner =
             discovery
-                .instantiate(fc.pool, body, local.ty, arguments, receiver)
+                .instantiate(fc.pool, body, ty, arguments, receiver)
                 .ok_or(MonoErr.InvalidArgument)!;
         a.kind match {
             .field_proj =>
-                projection.field_type(fc, owner, a.payload_b).ok_or(MonoErr.DanglingEnvironment)!.core,
-            .local_slot if a.payload_b == 0u32 => owner.core,
+                projection.field_type(fc, owner, a.payload_b).ok_or(MonoErr.DanglingEnvironment)!,
+            .local_slot if a.payload_b == 0u32 => owner,
             .local_slot
-                if a.payload_b == 1u32 => fc.pool.alloc_term(RawTermTag.pointer, owner.core.raw_u32()),
+                if a.payload_b == 1u32 => TypeRef.with_env(
+                    fc.pool.alloc_term(RawTermTag.pointer, owner.core.raw_u32()), owner.env,
+                ),
             _ => error MonoErr.DanglingEnvironment,
         }
     }
@@ -406,7 +404,6 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         let decl = body.owner.*;
         var shape = Shape { decl: decl }
         var args = Vec<TypeRef>.new();
-        var carriers = Vec<TermId>.new();
 
         for i in 0usize..inputs.len() {
             let t = inputs[i].*;
@@ -418,7 +415,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             )
                 > MAX_MONO_TYPE_DEPTH;
 
-            let e = shape.normalize<fc>(t.env, carriers.as_slice())!;
+            let e = shape.normalize<fc>(t.env)!;
             args.push(TypeRef.with_env(t.core, e));
         }
 
@@ -432,63 +429,57 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 MAX_MONO_TYPE_DEPTH + 1usize,
             )
                 > MAX_MONO_TYPE_DEPTH;
-            let e = shape.normalize<fc>(r.subject.env, carriers.as_slice())!;
+            let e = shape.normalize<fc>(r.subject.env)!;
             let subject = TypeRef.with_env(r.subject.core, e);
             normalized = MethodReceiver { iface: r.iface, subject: subject }
             binding = (r.iface, subject);
         }
 
-        for i in 0usize..shape.atoms.len() {
-            let a = shape.atoms.get(i).unwrap();
-            let from = caller.ok_or(MonoErr.DanglingEnvironment)!;
-            var carrier = self.carrier(from, parent, a)!;
-
-            if fc.pool.tag_of(carrier) == RawTermTag.lift_op {
-                carrier = TermId.from_raw(fc.pool.data_of(carrier)).ok_or(MonoErr.InvalidArgument)!;
-            }
-
-            shape.has_value = shape.has_value or not fc.pool.is_thin_pointer(carrier);
-            shape.physical.push(carrier);
-        }
-
-        let type_carriers = shape.physical.len().as(u32);
+        let type_carriers = shape.atoms.len().as(u32);
         let params = body.env_params_slice();
-        var atoms = Vec<RuntimeAtom>.new();
-
-        var supplied = 0usize;
-        for i in 0usize..params.len() {
-            let param = TypeRef.pure_core(params[i].ty.*);
-            carriers
-                .push(
-                    discovery
-                        .instantiate(fc.pool, body, param, args.as_slice(), binding)
-                        .ok_or(MonoErr.InvalidArgument)!
-                        .core,
-                );
-            if env.is_empty() {
-                atoms
-                    .push(
-                        RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: i.as(u32) },
-                    );
-            } else {
-                atoms.push(fc.pool.env_atom(env, supplied).ok_or(MonoErr.DanglingEnvironment)!);
-            }
-            supplied += 1usize;
-        }
-
         return error MonoErr.DanglingEnvironment while not env.is_empty()
-            and supplied != fc.pool.env_len(env);
-        for i in 0usize..carriers.len() {
-            continue while carriers.get(i) != TermId.ty_any;
-            let atom = atoms.get(i).unwrap();
-            continue while atom.kind == .global_singleton;
-            let source = caller.ok_or(MonoErr.DanglingEnvironment)!;
-            let ty = self.carrier(source, parent, atom)!;
-            return error MonoErr.InvalidArgument while ty == TermId.ty_any;
-            let _ = carriers.set(i, ty);
+            and params.len() != fc.pool.env_len(env);
+        var atoms = Vec<RuntimeAtom>.with_capacity(params.len());
+        for i in 0usize..params.len() {
+            let atom = if env.is_empty() {
+                RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: i.as(u32) }
+            } else {
+                fc.pool.env_atom(env, i).ok_or(MonoErr.DanglingEnvironment)!
+            }
+            atoms.push(atom);
         }
         let actual = fc.pool.intern_env(atoms.as_slice());
-        let runtime = shape.normalize<fc>(actual, carriers.as_slice())!;
+        let runtime = shape.normalize<fc>(actual)!;
+
+        -- A carrier can depend on other arguments of this same call. Rename
+        -- outer origins only after all supplied slots are known. Never add a
+        -- physical argument without a matching delivery at the call site.
+        for i in 0usize..shape.atoms.len() {
+            let atom = shape.atoms.get(i).unwrap();
+            if i >= type_carriers.as(usize) {
+                var j = 0usize;
+                while j < atoms.len() and atoms.get(j) != atom { j += 1usize; }
+                let entry = params.get(j).ok_or(MonoErr.DanglingEnvironment)!;
+                let local = body.locals_slice()
+                    .get(entry.local.index()).ok_or(MonoErr.DanglingEnvironment)!;
+                let origins =
+                    discovery.rename_origins<fc>(local.ty.env, decl, runtime, args.as_slice())!;
+                let param = TypeRef.with_env(entry.ty, origins);
+                let carrier = discovery
+                    .instantiate(fc.pool, body, param, args.as_slice(), binding)
+                    .ok_or(MonoErr.InvalidArgument)!;
+                if carrier.core != TermId.ty_any {
+                    shape.add_carrier<fc>(carrier)!;
+                    continue;
+                }
+            }
+
+            let from = caller.ok_or(MonoErr.DanglingEnvironment)!;
+            var carrier = self.carrier(from, parent, atom)!;
+            return error MonoErr.InvalidArgument while carrier.core == TermId.ty_any;
+            carrier.env = shape.normalize<fc>(carrier.env, .existing = true)!;
+            shape.add_carrier<fc>(carrier)!;
+        }
         let carried =
             ExtraSlice
                 .new(self.slots.len().as(u32), shape.physical.len().as(u32))

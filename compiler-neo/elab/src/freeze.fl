@@ -227,7 +227,7 @@ fn elaborate(
     .actuals: ?Slice<TypeRef> = null,
     .normalized_instance: bool = false,
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
-    .carriers: ?Slice<TermId> = null,
+    .carriers: ?Slice<TypeRef> = null,
     .delivery: ?RuntimeEnvId = null,
     .declared_result: ?*?TypeRef = null,
     .const_eval_depth: u32 = 0u32,
@@ -299,7 +299,7 @@ pub fn elaborate_verified_instance(
     decl: DeclId,
     actuals: Slice<TypeRef>,
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
-    .carriers: ?Slice<TermId> = null,
+    .carriers: ?Slice<TypeRef> = null,
     .delivery: ?RuntimeEnvId = null,
 ) -> #emit_diag !ElabErr BodyIr where quote fc: *Fcu {
     let (body, _) = elaborate_instance_with_result(
@@ -314,7 +314,7 @@ pub fn elaborate_instance_with_result(
     decl: DeclId,
     actuals: Slice<TypeRef>,
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
-    .carriers: ?Slice<TermId> = null,
+    .carriers: ?Slice<TypeRef> = null,
     .delivery: ?RuntimeEnvId = null,
 ) -> #emit_diag !ElabErr Tuple<BodyIr, ?TypeRef> where quote fc: *Fcu {
     var declared_result: ?TypeRef = null;

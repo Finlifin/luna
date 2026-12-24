@@ -994,8 +994,8 @@ test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
     std.panic.assert_eq(ir.op_of(x), RawIirOp.anon_field);
     std.panic.assert_eq(ir.op_of(y), RawIirOp.address_of);
     var q = mono.MonoQueue<fc.ref>.new();
-    std.panic.assert_eq(q.carrier(body.ref, null, a).unwrap(), TermId.ty_ptr_u8);
-    std.panic.assert_eq(q.carrier(body.ref, null, c).unwrap(), ptr);
+    std.panic.assert_eq(q.carrier(body.ref, null, a).unwrap(), TypeRef.pure_core(TermId.ty_ptr_u8));
+    std.panic.assert_eq(q.carrier(body.ref, null, c).unwrap(), TypeRef.pure_core(ptr));
 }
 
 test reflected_field_addresses_preserve_variant_guard {
@@ -1242,6 +1242,50 @@ test pool_installation_lowers_callbacks_and_computation_in_order {
     verify_iir_unit(ir.ref, fc.pool.ref).unwrap();
 }
 
+test nested_carriers_require_and_remap_their_delivered_origins {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let caller = fc.decls.add();
+    let callee = fc.decls.add();
+    var b = BodyIrBuilder.new(caller);
+    let first = RuntimeAtom.local_slot(0u32);
+    let second = RuntimeAtom.local_slot(1u32);
+    let base = fc.pool.intern_env([first].as_slice());
+    let source = fc.pool.intern_env([second].as_slice());
+    let hole = fc.pool.runtime_hole(0u16);
+    let owner = fc.pool.application(RawTermTag.nominal, fc.decls.add(), [hole].as_slice());
+    let ptr = fc.pool.alloc_term(RawTermTag.pointer, owner.raw_u32());
+    var meta = LocalMeta {
+        name: SymId.empty,
+        ty: TypeRef.pure_core(TermId.ty_ptr_u8),
+        is_mutable: false,
+        is_env_param: false,
+        is_comptime: false,
+        is_param: true,
+    }
+    let _ = b.push_local(meta).unwrap();
+    meta.ty = TypeRef.with_env(ptr, base);
+    let _ = b.push_local(meta).unwrap();
+    let root = b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
+    let body = b.finish(root).unwrap();
+    let child = luna_body_ir.BodyIr.new(callee);
+    let missing = [TypeRef.with_env(hole, source)];
+    let full = [TypeRef.with_env(hole, source), TypeRef.with_env(hole, base)];
+    var queue = mono.MonoQueue<fc.ref>.new();
+    let rejected = queue.enqueue(child.ref, missing.as_slice(), RuntimeEnvId.empty, .caller = body.ref);
+    std.panic.assert(rejected matches error mono.MonoErr.DanglingEnvironment);
+    std.panic.assert_eq(queue.len(), 0usize);
+
+    let item = queue.enqueue(child.ref, full.as_slice(), RuntimeEnvId.empty, .caller = body.ref).unwrap();
+    let physical = queue.carriers(item).unwrap();
+    std.panic.assert_eq(physical.len(), 2usize);
+    let nested = physical.get(0usize).unwrap();
+    std.panic.assert_eq(nested.core, ptr);
+    let origin = fc.pool.env_atom(nested.env, 0usize).unwrap();
+    std.panic.assert(origin.kind == .rigid_param);
+    std.panic.assert_eq(origin.payload_a, callee.raw_u32());
+    std.panic.assert_eq(origin.payload_b, 1u32);
+}
+
 test inherited_quote_uses_receiver_carrier_or_static_identity {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
@@ -1267,7 +1311,7 @@ test inherited_quote_uses_receiver_carrier_or_static_identity {
     let atoms = [RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: 0u32 }];
     let env = fc.pool.intern_env(atoms.as_slice());
     let open = [TypeRef.with_env(fc.pool.runtime_hole(0u16), env)];
-    let carriers = [pointer];
+    let carriers = [TypeRef.pure_core(pointer)];
     let dynamic =
         lower_body(
             fc.ref,

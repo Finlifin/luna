@@ -753,7 +753,7 @@ fn normalize_associated(
 }
 
 fn bind_parameters(
-    input: UnitInput, unit: *UnitElab, .carriers: ?Slice<TermId> = null,
+    input: UnitInput, unit: *UnitElab, .carriers: ?Slice<TypeRef> = null,
 ) -> !ElabErr void where quote fc: *Fcu {
     let decl = unit.owner.*;
     var binder = Binder.open(fc, input, decl)!;
@@ -929,7 +929,7 @@ fn bind_parameters(
             let t = hidden[i].*;
             let local = unit.body.push_local(LocalMeta {
                 name: SymId.empty,
-                ty: TypeRef.pure_core(t),
+                ty: t,
                 is_mutable: false,
                 is_comptime: false,
                 is_param: false,
@@ -940,8 +940,8 @@ fn bind_parameters(
             unit.body.push_env_param(RuntimeEnvParam {
                 local: local,
                 hole_index: slot,
-                by_pointer: fc.pool.is_thin_pointer(t),
-                ty: t,
+                by_pointer: fc.pool.is_thin_pointer(t.core),
+                ty: t.core,
             })! {
                 _ => return error ElabErr.InvalidDeclaration,
             }

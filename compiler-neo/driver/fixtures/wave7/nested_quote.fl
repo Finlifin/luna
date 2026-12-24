@@ -1,0 +1,32 @@
+use std.prelude.*;
+
+struct Source
+where quote base: *i32
+{
+    offset: i32,
+}
+
+impl Source<base>
+where quote base: *i32
+{
+    fn value(*self) -> i32 = base.* + self.offset.*;
+}
+
+struct Read
+where quote base: *i32, quote src: *Source<base>
+{
+    index: i32,
+}
+
+impl Read<base, src>
+where quote base: *i32, quote src: *Source<base>
+{
+    fn value(*self) -> i32 = src.value() + self.index.*;
+}
+
+pub fn main() -> i32 {
+    var x = 32i32;
+    var src = Source<x.ref> { offset: 7i32 }
+    let read = Read<x.ref, src.ref> { index: 3i32 }
+    read.value()
+}
