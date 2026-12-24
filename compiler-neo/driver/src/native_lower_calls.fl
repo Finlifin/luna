@@ -1422,21 +1422,24 @@ impl:calls FlowLowerer {
             );
     }
 
-    -- A closed direct call can carry a single integer in the argument
-    -- register. Published evidence still takes a pointer to argument
-    -- cells, so indirect callers enter through an adapter.
-    fn direct_word_argument(*self, slot: EffectSlot) -> bool {
-        return false while slot.abi != .direct;
+    -- Direct calls pass one word-sized scalar or one indirect value's
+    -- existing address. Published evidence still receives argument cells.
+    fn direct_argument(*self, slot: EffectSlot) -> ?TermId {
+        return null while slot.abi != .direct;
         let pool = self.fc.*.pool;
-        return false while pool.extra_word(slot.signature.core, 1usize) != 1u32;
-        let raw? = pool.extra_word(slot.signature.core, 2usize) else { return false; }
-        let term? = TermId.from_raw(raw) else { return false; }
-        return false while term != TermId.ty_u64 and term != TermId.ty_i64
-            and term != TermId.ty_usize and term != TermId.ty_isize;
-        flow_value_size_bytes(pool, self.layouts.*, term) == 8u32
+        return null while pool.extra_word(slot.signature.core, 1usize) != 1u32;
+        let raw? = pool.extra_word(slot.signature.core, 2usize) else { return null; }
+        let term? = TermId.from_raw(raw) else { return null; }
+        let bytes = flow_value_size_bytes(pool, self.layouts.*, term);
+        return term while bytes > 8u32;
+        return null while bytes != 8u32 or (term != TermId.ty_u64 and term != TermId.ty_i64
+            and term != TermId.ty_usize and term != TermId.ty_isize);
+        term
     }
 
-    fn emit_arm_adapter(*self, target: SymId, span: ItemRelSpan, origin: IirInstId) -> !DriverErr SymId {
+    fn emit_arm_adapter(
+        *self, target: SymId, argument: TermId, span: ItemRelSpan, origin: IirInstId,
+    ) -> !DriverErr SymId {
         let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
         let name = std.fmt.format("flurry_evidence_{}", synth.next_serial()!);
         let symbol = self.runtime_symbol(name.as_str())!;
@@ -1450,7 +1453,8 @@ impl:calls FlowLowerer {
         let cell = adapter.ref.emit_mem_load(
             root, args.get(2usize).unwrap(), 0i32, adapter.ty_u64, false, span, origin,
         );
-        let value = adapter.ref.emit_mem_load(root, cell, 0i32, adapter.ty_u64, false, span, origin);
+        let ty = TypeId.from_term(self.fc.*.pool, argument).ok_or(DriverErr.CompilationFailed)!;
+        let value = adapter.ref.emit_load_from_out_ptr(root, cell, ty, span, origin);
         args.set(2usize, value);
         let _ = adapter.ref.emit_apply_direct(root, target, adapter.ty_unit, args.as_slice(), span, origin);
         adapter.ref.emit_early_exit(root, .ret_val, null, adapter.ty_unit, span, origin);
@@ -1509,7 +1513,7 @@ impl:calls FlowLowerer {
             );
         }
 
-        let word_argument = self.direct_word_argument(slot);
+        let word_argument = self.direct_argument(slot).is_some();
         let n_arms = slot.arms.len_usize() / 3usize;
         var exhaustive = false;
         let arm_ok_slot = child.ref.alloc_root_stack_slot(8u32, span);
@@ -2125,7 +2129,7 @@ impl:calls FlowLowerer {
                 self.emit_arm_thunk(h, slot, arm_ret_ty, layout, span, inst)!;
             layout = next_layout;
             prepared.push(PreparedArm {
-                word_argument: self.direct_word_argument(slot),
+                word_argument: self.direct_argument(slot).is_some(),
                 slot: slot, result: arm_ret_ty, symbol: arm_sym, independent: independent,
             });
         }
@@ -2239,7 +2243,9 @@ impl:calls FlowLowerer {
             let arm_ret_ty = arm.result;
             let arm_sym = arm.symbol;
             let independent = arm.independent;
-            let evidence = if arm.word_argument { self.emit_arm_adapter(arm_sym, span, inst)! } else { arm_sym }
+            let evidence = if self.direct_argument(slot) is argument? do {
+                self.emit_arm_adapter(arm_sym, argument, span, inst)!
+            } else { arm_sym }
             let arm_imp = self.intern_import(evidence);
             let arm_addr = self.emit_inline(rid, .fn_addr, self.ty_u64.*, arm_imp.as(u64), span, inst);
 

@@ -5721,3 +5721,22 @@ test native_opt_bound_word_argument_preserves_ambient_calls {
         "pub fn main() -> i32 { run(-5i64) }\n";
     assert_native_tpde_and_max_opt_exit("opt-word-argument", source, 42i32);
 }
+
+test native_opt_bound_indirect_argument_preserves_ambient_calls {
+    let source =
+        "struct Pair { x: i64, y: i64, }\n"
+        "effect visit(v: Pair) -> i64;\n"
+        "fn relay(v: Pair) -> #visit i64 { visit(v)# }\n"
+        "fn nested(seed: i64) -> #visit i64 {\n"
+        "    relay(Pair { x: seed, y: 9i64 })# + visit(Pair { x: 5i64, y: seed })#\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var calls = 0i64;\n"
+        "    let a = nested(6i64)# { visit(n) => { calls += 1i64; n.x + n.y }, };\n"
+        "    let b = relay(Pair { x: 17i64, y: 4i64 })# {\n"
+        "        visit(n) => { calls += 1i64; n.x - n.y },\n"
+        "    };\n"
+        "    (a + b + calls).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-indirect-argument", source, 42i32);
+}
