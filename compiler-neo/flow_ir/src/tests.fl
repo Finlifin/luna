@@ -14594,6 +14594,12 @@ test simd_private_packets_require_an_exact_dominating_store {
 }
 
 test rotation_preserves_zero_trip_values_and_exposes_the_counted_latch {
+    check_rotation(false, false);
+    check_rotation(true, false);
+    check_rotation(true, true);
+}
+
+fn check_rotation(multiple: bool, permuted: bool) {
     var pool = SemanticPool.new();
     let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let bit = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
@@ -14601,6 +14607,10 @@ test rotation_preserves_zero_trip_values_and_exposes_the_counted_latch {
     let start = g.alloc_region_arg_val().unwrap();
     let limit = g.alloc_region_arg_val().unwrap();
     let iv = g.alloc_region_arg_val().unwrap();
+    let acc = g.alloc_region_arg_val().unwrap();
+    let width = if multiple { 2usize } else { 1usize }
+    let args = [acc.raw_u32(), iv.raw_u32()];
+    let first = 2usize - width;
     var parent = FlowRegionRow {
         kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
         args: g.push_extra_words([start.raw_u32(), limit.raw_u32()].as_slice()),
@@ -14611,7 +14621,7 @@ test rotation_preserves_zero_trip_values_and_exposes_the_counted_latch {
     g.root_region = root;
     var head = FlowRegionRow {
         kind: .theta, purity_bound: .p5, owner_node: null, parent: root,
-        args: g.push_extra_words([iv.raw_u32()].as_slice()),
+        args: g.push_extra_words(args.as_slice().slice(first, 2usize).unwrap()),
         results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY,
         state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
     }
@@ -14640,31 +14650,57 @@ test rotation_preserves_zero_trip_values_and_exposes_the_counted_latch {
     }, w8_cold(), RuntimeEnvId.empty);
     let branch = g.append_node(FlowNodeHotRow {
         op: .gamma_branch, flags: FlowNodeFlags.PURE_PACKET, region: loop_body, result_ty: word,
-        data: g.encode_packet([pred].as_slice(), states, [word].as_slice(), states,
+        data: g.encode_packet([pred].as_slice(), states, [word, word].as_slice().slice(0usize, width).unwrap(), states,
             [run.raw_u32(), skip.raw_u32()].as_slice()),
     }, w8_cold(), RuntimeEnvId.empty);
+    let carried = FlowValId.out_at(branch.raw_u32()).unwrap();
+    let mut_nodes = [cond.raw_u32(), branch.raw_u32()];
+    var nodes = Vec<u32>.new();
+    nodes.extend_from_slice(mut_nodes.as_slice());
+    var results = Vec<u32>.new();
+    results.push(pred.raw_u32());
+    results.push(carried.raw_u32());
+    if multiple {
+        let proj = g.append_node(FlowNodeHotRow {
+            op: .region_out, flags: FlowNodeFlags.PURE_PACKET, region: loop_body, result_ty: word,
+            data: g.encode_packet([carried].as_slice(), states, [word].as_slice(), states, [1u32].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        nodes.push(proj.raw_u32());
+        results.push(FlowValId.out_at(proj.raw_u32()).unwrap().raw_u32());
+    }
     let owner = g.append_node(FlowNodeHotRow {
         op: .theta_loop, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: word,
-        data: g.encode_packet([start].as_slice(), states, [word].as_slice(), states,
-            [loop_body.raw_u32(), 1u32].as_slice()),
+        data: g.encode_packet([limit, start].as_slice().slice(first, 2usize).unwrap(), states, [word].as_slice(), states,
+            [loop_body.raw_u32(), width.as(u32)].as_slice()),
     }, w8_cold(), RuntimeEnvId.empty);
     arm.owner_node = branch;
-    arm.results = g.push_extra_words([iv.raw_u32()].as_slice());
+    arm.results = if permuted {
+        g.push_extra_words([iv.raw_u32(), acc.raw_u32()].as_slice())
+    } else {
+        g.push_extra_words(args.as_slice().slice(first, 2usize).unwrap())
+    }
     expect_flow_void(g.try_update_region_row(skip, arm));
     arm.nodes = g.push_extra_words([step.raw_u32(), inc.raw_u32()].as_slice());
-    arm.results = g.push_extra_words([FlowValId.out_at(inc.raw_u32()).unwrap().raw_u32()].as_slice());
+    arm.results = g.push_extra_words([iv.raw_u32(), FlowValId.out_at(inc.raw_u32()).unwrap().raw_u32()].as_slice().slice(first, 2usize).unwrap());
     expect_flow_void(g.try_update_region_row(run, arm));
     head.owner_node = owner;
-    head.nodes = g.push_extra_words([cond.raw_u32(), branch.raw_u32()].as_slice());
-    head.results = g.push_extra_words([pred.raw_u32(), FlowValId.out_at(branch.raw_u32()).unwrap().raw_u32()].as_slice());
+    head.nodes = g.push_extra_words(nodes.as_slice());
+    head.results = g.push_extra_words(results.as_slice());
     expect_flow_void(g.try_update_region_row(loop_body, head));
     parent.nodes = g.push_extra_words([owner.raw_u32()].as_slice());
     parent.results = g.push_extra_words([FlowValId.out_at(owner.raw_u32()).unwrap().raw_u32()].as_slice());
     expect_flow_void(g.try_update_region_row(root, parent));
     verify_flow_graph(g.ref).unwrap();
+    if permuted {
+        std.panic.assert_eq(rotate.rotate_pretested_loops(g.ref).unwrap(), 0usize);
+        return;
+    }
     std.panic.assert_eq(rotate.rotate_pretested_loops(g.ref).unwrap(), 1usize);
     let empty = g.region_row(skip).unwrap();
-    std.panic.assert_eq(g.extra_word(empty.results.start_usize()).unwrap(), start.raw_u32());
+    std.panic.assert_eq(empty.results.len_usize(), 1usize);
+    let initial = if multiple { limit } else { start }
+    std.panic.assert_eq(g.extra_word(empty.results.start_usize()).unwrap(), initial.raw_u32());
+    std.panic.assert_eq(g.region_row(run).unwrap().args.len_usize(), width);
     let info = unroll.analyze_counted_theta(g.ref, branch).unwrap();
     std.panic.assert(info.iv_init == start and info.step == 1u64);
     std.panic.assert_eq(rotate.rotate_pretested_loops(g.ref).unwrap(), 0usize);

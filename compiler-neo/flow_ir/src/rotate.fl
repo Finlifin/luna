@@ -20,15 +20,16 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     return false while outer.flags.is_dead or outer.flags.is_volatile or outer.flags.is_vector_hint
         or not (outer.op matches .theta_loop);
     let packet? = graph.decode_packet(loop_id) else { return false; }
-    return false while packet.val_in.len != 1u32 or packet.val_out_tys.len > 1u32;
-    let init? = graph.packet_val_in(packet, 0usize) else { return false; }
+    let arity = packet.val_in.len_usize();
+    let visible = packet.val_out_tys.len_usize();
+    return false while arity == 0usize or visible > arity;
     let head_id? = FlowRegionId.new(graph.packet_aux(packet, 0usize).unwrap_or(u32.MAX)) else { return false; }
     var head? = graph.region_row(head_id) else { return false; }
-    return false while head.args.len != 1u32 or head.results.len != 2u32;
-    let iv = FlowValId.new(graph.extra_word(head.args.start_usize()).unwrap()).unwrap();
+    return false while head.args.len_usize() != arity or head.results.len_usize() != arity + 1usize
+        or head.owner_node != loop_id or head.parent != outer.region;
     let pred = FlowValId.new(graph.extra_word(head.results.start_usize()).unwrap()).unwrap();
     let carry = FlowValId.new(graph.extra_word(head.results.start_usize() + 1usize).unwrap()).unwrap();
-    return false while not iv.is_region_arg() or pred.is_region_arg() or carry.is_region_arg();
+    return false while not pred.is_node_out() or not carry.is_node_out();
     let cmp_id = FlowNodeId.from_index(pred.slot_index()).unwrap();
     let branch_id = FlowNodeId.from_index(carry.slot_index()).unwrap();
     let cmp? = graph.hot_row(cmp_id) else { return false; }
@@ -45,7 +46,18 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     return false while not (cc matches .ult or .slt or .ugt or .sgt);
     let lhs = graph.packet_val_in(check_pkt, 0usize).unwrap();
     let rhs = graph.packet_val_in(check_pkt, 1usize).unwrap();
-    return false while lhs != iv and rhs != iv;
+    var found: ?usize = null;
+    for i in 0usize..arity {
+        let arg = FlowValId.new(graph.extra_word(head.args.start_usize() + i).unwrap()).unwrap();
+        return false while not arg.is_region_arg();
+        if arg == lhs or arg == rhs {
+            return false while found.is_some();
+            found = i;
+        }
+    }
+    let slot? = found else { return false; }
+    let iv = FlowValId.new(graph.extra_word(head.args.start_usize() + slot).unwrap()).unwrap();
+    let init = graph.packet_val_in(packet, slot).unwrap();
     let bound = if lhs == iv { rhs } else { lhs }
     return false while not is_val_loop_invariant(graph, head_id, head, bound);
     let body_id? = FlowRegionId.new(graph.packet_aux(arms, 0usize).unwrap_or(u32.MAX)) else { return false; }
@@ -54,9 +66,32 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     var skip? = graph.region_row(exit_id) else { return false; }
     return false while body.parent != head_id or skip.parent != head_id
         or body.args.len != 0u32 or skip.args.len != 0u32
-        or body.results.len != 1u32 or skip.results.len != 1u32
-        or graph.extra_word(skip.results.start_usize()) != iv.raw_u32();
-    let next = FlowValId.new(graph.extra_word(body.results.start_usize()).unwrap()).unwrap();
+        or body.owner_node != branch_id or skip.owner_node != branch_id
+        or body.results.len_usize() != arity or skip.results.len_usize() != arity
+        or arms.val_out_tys.len_usize() != arity;
+    -- The branch may carry more values than the enclosing loop returns.
+    -- Accept ordered projections only. Each zero-trip lane must forward
+    -- its own input and every visible lane must have the same type.
+    var initials = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(arity)!;
+    var types = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(arity)!;
+    for i in 0usize..arity {
+        let ty = graph.extra_word(arms.val_out_tys.start_usize() + i).unwrap();
+        return false while graph.extra_word(skip.results.start_usize() + i)
+            != graph.extra_word(head.args.start_usize() + i);
+        return false while i < visible and graph.extra_word(packet.val_out_tys.start_usize() + i) != ty;
+        initials.try_push(graph.packet_val_in(packet, i).unwrap())!;
+        types.try_push(ty)!;
+        continue while i == 0usize;
+        let val = FlowValId.new(graph.extra_word(head.results.start_usize() + i + 1usize).unwrap()).unwrap();
+        return false while not val.is_node_out();
+        let id = FlowNodeId.from_index(val.slot_index()).unwrap();
+        let proj? = graph.hot_row(id) else { return false; }
+        return false while proj.region != head_id or proj.op != .region_out or proj.flags.is_dead
+            or proj.flags.has_state_edge or proj.flags.is_volatile;
+        let p? = graph.decode_packet(id) else { return false; }
+        return false while graph.packet_val_in(p, 0usize) != carry or graph.packet_aux(p, 0usize) != i.as(u32);
+    }
+    let next = FlowValId.new(graph.extra_word(body.results.start_usize() + slot).unwrap()).unwrap();
     return false while next == iv;
     for k in 0usize..skip.nodes.len_usize() {
         let n = FlowNodeId.new(graph.extra_word(skip.nodes.start_usize() + k).unwrap()).unwrap();
@@ -66,7 +101,15 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     for k in 0usize..head.nodes.len_usize() {
         let n = FlowNodeId.new(graph.extra_word(head.nodes.start_usize() + k).unwrap()).unwrap();
         continue while n == cmp_id;
-        return false while n != branch_id and not graph.hot_row(n).unwrap().flags.is_dead;
+        if n != branch_id and not graph.hot_row(n).unwrap().flags.is_dead {
+            let projection = graph.hot_row(n).unwrap();
+            return false while projection.op != .region_out;
+            let p? = graph.decode_packet(n) else { return false; }
+            let index? = graph.packet_aux(p, 0usize) else { return false; }
+            return false while index == 0u32 or index.as(usize) >= arity
+                or graph.extra_word(head.results.start_usize() + 1usize + index.as(usize))
+                    != FlowValId.out_at(n.raw_u32()).unwrap().raw_u32();
+        }
         enter_nodes.try_push(n.raw_u32())!;
     }
 
@@ -90,9 +133,12 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     body.nodes = graph.try_push_extra_words(body_nodes.as_slice())!;
     body.kind = .theta;
     body.args = head.args;
-    body.results = graph.try_push_extra_words(
-        [FlowValId.out_at(latch.raw_u32()).unwrap().raw_u32(), next.raw_u32()].as_slice(),
-    )!;
+    var carried = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(arity + 1usize)!;
+    carried.try_push(FlowValId.out_at(latch.raw_u32()).unwrap().raw_u32())!;
+    for i in 0usize..arity {
+        carried.try_push(graph.extra_word(body.results.start_usize() + i).unwrap())!;
+    }
+    body.results = graph.try_push_extra_words(carried.as_slice())!;
     body.purity_bound = head.purity_bound;
     body.state_in = head.state_in;
     body.state_out = head.state_out;
@@ -101,18 +147,12 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     head.kind = .gamma;
     head.nodes = graph.try_push_extra_words(enter_nodes.as_slice())!;
     head.args = ExtraSlice.EMPTY;
-    head.results = ExtraSlice.EMPTY;
+    head.results = ExtraSlice.new(head.results.start + 1u32, visible.as(u32)).unwrap();
     skip.owner_node = loop_id;
     skip.parent = outer.region;
-    skip.results = ExtraSlice.EMPTY;
+    skip.results = ExtraSlice.new(packet.val_in.start, visible.as(u32)).unwrap();
     skip.state_in = head.state_in;
     skip.state_out = head.state_out;
-    var outputs = Vec<u32, .A = A, .allocator = alloc>.new();
-    if packet.val_out_tys.len == 1u32 {
-        outputs.try_push(graph.extra_word(packet.val_out_tys.start_usize()).unwrap())!;
-        head.results = graph.try_push_extra_words([carry.raw_u32()].as_slice())!;
-        skip.results = graph.try_push_extra_words([init.raw_u32()].as_slice())!;
-    }
     graph.try_update_region_row(head_id, head)!;
     graph.try_update_region_row(exit_id, skip)!;
     var inputs = Vec<StateChainId, .A = A, .allocator = alloc>.new();
@@ -125,12 +165,13 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     }
     var inner = outer;
     inner.region = head_id;
-    inner.data = try_encode_packet_raw_tys(graph, [init].as_slice(), inputs.as_slice(),
-        outputs.as_slice(), exits.as_slice(), [body_id.raw_u32(), 1u32].as_slice())!;
+    inner.result_ty = branch.result_ty;
+    inner.data = try_encode_packet_raw_tys(graph, initials.as_slice(), inputs.as_slice(),
+        types.as_slice(), exits.as_slice(), [body_id.raw_u32(), arity.as(u32)].as_slice())!;
     graph.try_update_hot_row(branch_id, inner)!;
     outer.op = .gamma_branch;
     outer.data = try_encode_packet_raw_tys(graph, [pred].as_slice(), inputs.as_slice(),
-        outputs.as_slice(), exits.as_slice(), [head_id.raw_u32(), exit_id.raw_u32()].as_slice())!;
+        types.as_slice().slice(0usize, visible).unwrap(), exits.as_slice(), [head_id.raw_u32(), exit_id.raw_u32()].as_slice())!;
     graph.try_update_hot_row(loop_id, outer)!;
     true
 }
