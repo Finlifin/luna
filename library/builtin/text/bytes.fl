@@ -93,12 +93,10 @@ pure fn ascii_lower(b: u8) -> u8 {
     if b >= 65 and b <= 90 { b + 32 } else { b }
 }
 
-pure fn matches_bytes_at(haystack: str, pattern: str, start: u64, pattern_length: u64) -> bool {
-    let length = text_str_byte_length(haystack);
-    if start > length or pattern_length > length - start {
-        return false;
-    }
-    var index: u64 = 0;
+-- Callers bound the whole candidate range before scanning. Skip a
+-- prefix only after testing it against the same immutable strings.
+pure fn matches_bytes_at(haystack: str, pattern: str, start: u64, pattern_length: u64, checked: u64) -> bool {
+    var index = checked;
     while index < pattern_length {
         let actual = text_str_byte(haystack, start + index) match {
             value? => value,
@@ -210,7 +208,7 @@ impl TextBytes for str {
         if prefix_length > text_str_byte_length(self) {
             return false;
         }
-        matches_bytes_at(self, prefix, 0, prefix_length)
+        matches_bytes_at(self, prefix, 0, prefix_length, 0)
     }
 
     pure fn ends_with(self, suffix: str) -> bool {
@@ -219,7 +217,7 @@ impl TextBytes for str {
         if suffix_length > length {
             return false;
         }
-        matches_bytes_at(self, suffix, length - suffix_length, suffix_length)
+        matches_bytes_at(self, suffix, length - suffix_length, suffix_length, 0)
     }
 
     pure fn strip_prefix(self, prefix: str) -> ?str {
@@ -247,15 +245,18 @@ impl TextBytes for str {
         if needle_length > length {
             return null;
         }
+        let first? = text_str_byte(needle, 0) else { return null; }
+        -- Nonempty needles leave room for the final increment even at u64.MAX.
         let last = length - needle_length;
         var start: u64 = 0;
-        while start < last {
-            if matches_bytes_at(self, needle, start, needle_length) {
-                return start;
+        while start <= last {
+            let byte? = text_str_byte(self, start) else { return null; }
+            if byte == first {
+                return start while needle_length == 1 or matches_bytes_at(self, needle, start, needle_length, 1);
             }
             start = start + 1;
         }
-        if matches_bytes_at(self, needle, last, needle_length) { last } else { null }
+        null
     }
 
     pure fn rfind(self, needle: str) -> ?u64 {
@@ -267,14 +268,16 @@ impl TextBytes for str {
         if needle_length > length {
             return null;
         }
-        var start = length - needle_length;
+        let first? = text_str_byte(needle, 0) else { return null; }
+        var start = length - needle_length + 1;
         while start > 0 {
-            if matches_bytes_at(self, needle, start, needle_length) {
-                return start;
-            }
             start = start - 1;
+            let byte? = text_str_byte(self, start) else { return null; }
+            if byte == first {
+                return start while needle_length == 1 or matches_bytes_at(self, needle, start, needle_length, 1);
+            }
         }
-        if matches_bytes_at(self, needle, 0, needle_length) { 0 } else { null }
+        null
     }
 
     pure fn contains(self, needle: str) -> bool {

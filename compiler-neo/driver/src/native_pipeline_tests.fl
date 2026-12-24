@@ -3305,6 +3305,33 @@ test native_projected_places_and_values {
     assert_native_tpde_and_max_opt_exit("projected-places", source, 42i32, .sysroot = "library");
 }
 
+test native_string_search_candidate_bounds {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn check(s: str, sep: str) -> i32 {\n"
+        "    return 1i32 while s.find(\"\").unwrap() != 0u64 or s.rfind(\"\").unwrap() != 11u64;\n"
+        "    return 2i32 while s.find(sep).unwrap() != 2u64 or s.rfind(sep).unwrap() != 8u64;\n"
+        "    return 3i32 while s.find(\"aba\").unwrap() != 3u64 or s.rfind(\"aba\").unwrap() != 5u64;\n"
+        "    return 4i32 while s.find(\"é\").unwrap() != 0u64 or s.rfind(\"é\").unwrap() != 9u64;\n"
+        "    return 5i32 while s.find(\"abac\").is_some() or s.rfind(\"abac\").is_some();\n"
+        "    return 6i32 while s.find(\"012345678901\").is_some() or s.rfind(\"012345678901\").is_some();\n"
+        "    return 7i32 while s.find(s).unwrap() != 0u64 or s.rfind(s).unwrap() != 0u64;\n"
+        "    let (before, rest) = s.split_once(sep).unwrap();\n"
+        "    let (prefix, after) = s.rsplit_once(sep).unwrap();\n"
+        "    return 8i32 while before != \"é\" or rest != \"ababa/é\" or prefix != \"é/ababa\" or after != \"é\";\n"
+        "    return 9i32 while not s.starts_with(\"é/a\") or not s.ends_with(\"a/é\");\n"
+        "    return 10i32 while s.starts_with(\"é/b\") or s.ends_with(\"b/é\");\n"
+        "    42i32\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    return 11i32 while \"\".find(\"\").unwrap() != 0u64 or \"\".rfind(\"\").unwrap() != 0u64;\n"
+        "    return 12i32 while \"\".find(\"a\").is_some() or \"\".rfind(\"a\").is_some();\n"
+        "    check(\"é/ababa/é\", \"/\")\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("string-search", source, 42i32, .sysroot = "library");
+}
+
 test native_string_slice_optional_bounds {
     let source =
         "fn check(text: str) -> i32 { "
