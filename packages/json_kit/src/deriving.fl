@@ -769,10 +769,26 @@ pub fn batch_key_p3(p: *u8, e: *u8, word0: u64, word1: u64, word2: u64, mask2: u
 
 ^inline_always
 pub fn batch_decode_val(p: *u8, e: *u8, out: *T, depth: usize, max_depth: usize) -> &p ?*u8
-where T: Type, requires T :- JsonDecode
+where
+    T: Type,
+    requires T :- JsonDecode,
+    outcomes
+        modify(p, e)
+            and verification.read(.heap)
+            and verification.write(out, .heap)
+            and connect(p, out)
+            and kill(.heap)
+            and system(),
 {
+    -- Never read the destination. Publish a value only after the decoder
+    -- has initialized the entire temporary slot.
+    var slot = unsafe { builtin.mem.MaybeUninit<T>.uninit() }
+    let temp = unsafe { slot.as_mut_ptr() }
+    if T.try_decode_at(p, e, temp, depth, max_depth) is next? do {
+        unsafe { out.write_ptr(slot.assume_init_read()); }
+        return next;
+    }
     inline if T == f64 or T == ?f64 {
-        if T.try_decode_at(p, e, out, depth, max_depth) is next? do { return next; }
         return null while depth >= max_depth;
         -- A short integer is exact in f64. Keep negative zero on the
         -- full float path and only initialize the slot on success.
@@ -787,7 +803,7 @@ where T: Type, requires T :- JsonDecode
         }
         next
     } else {
-        T.try_decode_at(p, e, out, depth, max_depth)
+        null
     }
 }
 
@@ -841,15 +857,6 @@ where
         fptr.write_ptr(def);
     }
     seen_mask.* = builtin.math.bit_or(seen_mask.*, bit);
-}
-
-^inline_always
-pub fn field_drop_if_bit(fptr: *T, seen_mask: u64, bit: u64) where T: Type {
-    if builtin.math.bit_and(seen_mask, bit) != 0u64 {
-        unsafe {
-            builtin.mem.drop_in_place(fptr);
-        }
-    }
 }
 
 -- Keep the span tied to the input even when the scanner advances the reader.
@@ -1706,7 +1713,16 @@ fn ordered_prefix(
     depth: usize,
     max_depth: usize,
 ) -> &(reader.pos.*, reader.end.*) void
-where T: Type, requires Type.predicates.is_struct(T)
+where
+    T: Type,
+    requires Type.predicates.is_struct(T),
+    outcomes
+        modify(reader, dst, seen)
+            and verification.read(.heap)
+            and verification.write(.heap)
+            and connect(reader.pos.*, dst)
+            and kill(.heap)
+            and system(),
 {
     const names = meta.reflection.struct_field_names(T);
     const attrs = meta.reflection.struct_field_attributes(T);
@@ -1817,47 +1833,51 @@ where
         }
         let index? = result! else { break; }
         first = false;
-        inline if wide_record(T) {
-            if index < field_count.as(usize) {
-                let bit = 1u64.wrapping_shl(index.as(u32));
-                let offset = wide_field_offset(T, index);
-                let target = unsafe { dst.padding_add(offset).cast_ptr(u8) }
-                decode_typed_field(T, reader, target, seen_mask, bit, next_depth, max_depth)!;
-            }
-        } else if uniform_key_width(T) != 0u64 {
-            const sym: Symbol = field_names[first_active];
-            inline if Type.predicates.has_field(T, sym) {
+        inline when {
+            wide_record(T) => {
                 if index < field_count.as(usize) {
-                    const F = meta.structs.FieldType(T, sym);
                     let bit = 1u64.wrapping_shl(index.as(u32));
-                    -- The layout check proves that slot i has type F
-                    -- and starts exactly i strides from the base.
-                    let offset = index.wrapping_mul(Type.size_of(F));
-                    let slot = unsafe { dst.cast_ptr(F).padding_add(offset) }
-                    inline if F :- JsonDecode {
-                        field_match_and_decode_mask(reader, seen_mask, bit, slot, next_depth, max_depth)!;
-                    } else {
-                        meta.compilation.err("JSON field needs JsonDecode")
-                    }
+                    let offset = wide_field_offset(T, index);
+                    let target = unsafe { dst.padding_add(offset).cast_ptr(u8) }
+                    decode_typed_field(T, reader, target, seen_mask, bit, next_depth, max_depth)!;
                 }
-            }
-        } else {
-            inline for i in 0..field_count {
-                const sym: Symbol = field_names[i];
-                const attr = member_attr_obj(field_attrs, i);
-                inline if not attr_is_skipped(attr) and Type.predicates.has_field(T, sym) {
-                    if index == i.as(usize) {
-                        const bit = comptime_bit_u64(i);
-                        let fptr = meta.structs.field_ptr(dst, sym);
+            },
+            uniform_key_width(T) != 0u64 => {
+                const sym: Symbol = field_names[first_active];
+                inline if Type.predicates.has_field(T, sym) {
+                    if index < field_count.as(usize) {
                         const F = meta.structs.FieldType(T, sym);
+                        let bit = 1u64.wrapping_shl(index.as(u32));
+                        -- The layout check proves that slot i has type F
+                        -- and starts exactly i strides from the base.
+                        let offset = index.wrapping_mul(Type.size_of(F));
+                        let slot = unsafe { dst.cast_ptr(F).padding_add(offset) }
                         inline if F :- JsonDecode {
-                            field_match_and_decode_mask(reader, seen_mask, bit, fptr, next_depth, max_depth)!;
+                            field_match_and_decode_mask(reader, seen_mask, bit, slot, next_depth, max_depth)!;
                         } else {
                             meta.compilation.err("JSON field needs JsonDecode")
                         }
                     }
                 }
-            }
+            },
+            else => {
+                inline for i in 0..field_count {
+                    const sym: Symbol = field_names[i];
+                    const attr = member_attr_obj(field_attrs, i);
+                    inline if not attr_is_skipped(attr) and Type.predicates.has_field(T, sym) {
+                        if index == i.as(usize) {
+                            const bit = comptime_bit_u64(i);
+                            let fptr = meta.structs.field_ptr(dst, sym);
+                            const F = meta.structs.FieldType(T, sym);
+                            inline if F :- JsonDecode {
+                                field_match_and_decode_mask(reader, seen_mask, bit, fptr, next_depth, max_depth)!;
+                            } else {
+                                meta.compilation.err("JSON field needs JsonDecode")
+                            }
+                        }
+                    }
+                }
+            },
         }
         if index == field_count.as(usize) {
             reader.skip_value(next_depth, max_depth)!;
@@ -1913,14 +1933,6 @@ where
     slot_p.* = true;
 }
 
-pub fn field_drop_if_lt(fptr: *T, drop_idx: usize, init_count: usize) where T: Type {
-    if drop_idx < init_count {
-        unsafe {
-            builtin.mem.drop_in_place(fptr);
-        }
-    }
-}
-
 ^cold
 pub fn abort_fields_mask(reader: *JsonRawReader, ptr: *T, mask: u64)
 where
@@ -1937,7 +1949,11 @@ where
         const sym_j: Symbol = field_names[j];
         inline if Type.predicates.has_field(T, sym_j) {
             const bit_j: u64 = comptime_bit_u64(j);
-            field_drop_if_bit(meta.structs.field_ptr(ptr, sym_j), mask, bit_j);
+            -- The mask tracks owned values, including failed records whose
+            -- other fields still contain uninitialized bytes.
+            if builtin.math.bit_and(mask, bit_j) != 0u64 {
+                let _owned = unsafe { builtin.mem.read(meta.structs.field_ptr(ptr, sym_j)) }
+            }
         }
     }
 }
@@ -1957,15 +1973,9 @@ where
         const sym_j: Symbol = field_names[j];
         inline if Type.predicates.has_field(T, sym_j) {
             const idx_j: usize = j.as(usize);
-            field_drop_if_present(meta.structs.field_ptr(ptr, sym_j), present, idx_j);
-        }
-    }
-}
-
-pub fn field_drop_if_present(fptr: *T, present: *bool, idx_sz: usize) where T: Type {
-    if unsafe { present.padding_add(idx_sz).* } {
-        unsafe {
-            builtin.mem.drop_in_place(fptr);
+            if unsafe { present.padding_add(idx_j).* } {
+                let _owned = unsafe { builtin.mem.read(meta.structs.field_ptr(ptr, sym_j)) }
+            }
         }
     }
 }
@@ -2810,7 +2820,9 @@ pub derive fn from_json for Deserialize<.json> {
                         inline for j in 0..field_count {
                             const sym_j: Symbol = field_names[j];
                             inline if Type.predicates.has_field(Self, sym_j) {
-                                field_drop_if_lt(meta.structs.field_ptr(fail_ptr, sym_j), drop_idx, elem_init_count);
+                                if drop_idx < elem_init_count {
+                                    let _owned = unsafe { builtin.mem.read(meta.structs.field_ptr(fail_ptr, sym_j)) }
+                                }
                                 drop_idx = drop_idx.wrapping_add(1usize);
                             }
                         }

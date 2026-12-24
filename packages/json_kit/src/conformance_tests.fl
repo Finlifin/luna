@@ -2705,3 +2705,40 @@ test dom_long_escape_blocks_preserve_decoded_bytes_and_borrow_clean_text {
         std.panic.assert(borrowed.unescape_slab_len() == decoded.as_str().len());
     }
 }
+
+struct CleanupProbe {
+    count: *usize,
+}
+
+impl Drop for CleanupProbe {
+    fn drop(*self) {
+        self.count.*.* += 1usize;
+    }
+}
+
+struct PartialRecord {
+    first: CleanupProbe,
+    missing: CleanupProbe,
+    last: CleanupProbe,
+}
+
+test aborted_records_drop_only_initialized_values_once {
+    var first = 0usize;
+    var last = 0usize;
+    var input = reader.JsonRawReader.from_str("");
+    var record = unsafe { builtin.mem.MaybeUninit<PartialRecord>.uninit() }
+    let dst = unsafe { record.as_mut_ptr() }
+    unsafe {
+        dst.last.write_ptr(CleanupProbe { count: last.ref });
+    }
+    deriving.abort_fields_mask<PartialRecord, std.mem.DefaultAllocator, std.mem.DefaultAllocator.default>(
+        input.ref, dst, 4u64,
+    );
+    std.panic.assert(first == 0usize and last == 1usize);
+    unsafe { dst.first.write_ptr(CleanupProbe { count: first.ref }); }
+    var present = [true, false, false];
+    deriving.abort_fields_present<PartialRecord, std.mem.DefaultAllocator, std.mem.DefaultAllocator.default>(
+        input.ref, dst, unsafe { present.as_mut_ptr() },
+    );
+    std.panic.assert(first == 1usize and last == 1usize);
+}
