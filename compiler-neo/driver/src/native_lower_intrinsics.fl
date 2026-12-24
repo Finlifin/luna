@@ -623,6 +623,9 @@ impl:intrinsics FlowLowerer {
         if intrinsic_unary_bitop(op) is uop? do {
             return null while args.is_empty();
             let src_term = self.intrinsic_arg_term(call, 0usize);
+            if wide_integer(src_term) {
+                return self.wide_count(rid, uop, args[0usize].*, ty, span, inst)!;
+            }
             let w = int_bit_width(src_term).unwrap_or(64u32);
             return self.emit_int_unary_bitop(rid, uop, ty, args[0usize].*, w, span, inst);
         }
@@ -755,6 +758,11 @@ impl:intrinsics FlowLowerer {
                 .lower_intrinsic_overflow_arith(rid, op, call, args[0usize].*, args[1usize].*, span, inst);
         }
         if (op == .scalar_fshl or op == .scalar_fshr) and args.len() >= 3usize {
+            if wide_integer(ty.term()) {
+                return self.wide_funnel_shift(
+                    rid, op == .scalar_fshl, args[0usize].*, args[1usize].*, args[2usize].*, span, inst,
+                )!;
+            }
             return self
                 .lower_intrinsic_funnel_shift(
                     rid,

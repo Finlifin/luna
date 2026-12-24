@@ -59,6 +59,71 @@ impl:wide FlowLowerer {
         self.wide_pair(rid, low, high, span, inst)
     }
 
+    fn wide_count(
+        *self,
+        rid: FlowRegionId,
+        op: FlowIntBinOp,
+        input: FlowValId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let word = self.ty_u64.*;
+        let low = self.emit_mem_load(rid, input, 0i32, word, false, span, inst);
+        let high = self.emit_mem_load(rid, input, 8i32, word, false, span, inst);
+        let a = self.emit_int_unary_bitop(rid, op, word, low, 64u32, span, inst);
+        let b = self.emit_int_unary_bitop(rid, op, word, high, 64u32, span, inst);
+        let count = if op == .bit_popcnt {
+            self.emit_int_binop(rid, .int_add, .wrapping, word, a, b, span, inst)
+        } else {
+            return error DriverErr.CompilationFailed while op != .bit_lzcnt and op != .bit_tzcnt;
+            let leading = op == .bit_lzcnt;
+            let first = if leading { b } else { a }
+            let other = if leading { a } else { b }
+            -- A zero word contributes 64. Two zero words therefore
+            -- produce the defined all-zero result of 128.
+            let width = self.emit_const_int(rid, word, 64u64, span);
+            let empty = self.emit_scalar_cmp(rid, .eq, self.ty_bool.*, first, width, span, inst);
+            let total = self.emit_int_binop(rid, .int_add, .wrapping, word, width, other, span, inst);
+            self.emit_scalar_select(rid, empty, total, first, word, span, inst)!
+        }
+        if wide_integer(ty.term()) {
+            return self.widen_word(rid, count, false, span, inst);
+        }
+        self.emit_canonicalize_int(rid, count, ty, span, inst)
+    }
+
+    fn wide_funnel_shift(
+        *self,
+        rid: FlowRegionId,
+        left: bool,
+        a: FlowValId,
+        b: FlowValId,
+        amount: FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let word = self.ty_u64.*;
+        let ah = self.emit_mem_load(rid, a, 8i32, word, false, span, inst);
+        let al = self.emit_mem_load(rid, a, 0i32, word, false, span, inst);
+        let bh = self.emit_mem_load(rid, b, 8i32, word, false, span, inst);
+        let bl = self.emit_mem_load(rid, b, 0i32, word, false, span, inst);
+        -- The amount is itself passed by address. Only the low seven
+        -- bits participate. Bit six selects three consecutive limbs
+        -- of (ah, al, bh, bl), then each word funnel takes bits 0..6.
+        let shift = self.emit_mem_load(rid, amount, 0i32, word, false, span, inst);
+        let half = self.emit_const_int(rid, word, 64u64, span);
+        let side = self.emit_int_binop(rid, .bit_and, .wrapping, word, shift, half, span, inst);
+        let cc = if left { FlowCmpKind.eq } else { FlowCmpKind.ne }
+        let slide = self.emit_scalar_cmp(rid, cc, self.ty_bool.*, side, half, span, inst);
+        let x = self.emit_scalar_select(rid, slide, al, ah, word, span, inst)!;
+        let y = self.emit_scalar_select(rid, slide, bh, al, word, span, inst)!;
+        let z = self.emit_scalar_select(rid, slide, bl, bh, word, span, inst)!;
+        let high = self.lower_intrinsic_funnel_shift(rid, left, x, y, shift, word, span, inst)!;
+        let low = self.lower_intrinsic_funnel_shift(rid, left, y, z, shift, word, span, inst)!;
+        self.wide_pair(rid, low, high, span, inst)
+    }
+
     -- The low limb is unsigned for both representations. Extend its
     -- carry or borrow into the high limb before testing the final sign.
     fn wide_add_sub(

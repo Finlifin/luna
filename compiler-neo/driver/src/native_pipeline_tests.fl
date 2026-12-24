@@ -3982,6 +3982,33 @@ test native_two_word_overflow {
     assert_native_tpde_and_max_opt_exit("two-word-overflow", source, 42i32, .sysroot = "library");
 }
 
+test native_wide_counts_and_two_word_funnels {
+    let source =
+        "fn verify(a: u128, b: u128, n: u128, l: u128, r: u128) -> bool { "
+        "builtin.math.funnel_shift_left(a, b, n) == l and builtin.math.funnel_shift_right(a, b, n) == r "
+        "} "
+        "fn check(a: u128, b: u128, zero: u128) -> i32 { "
+        "return 1i32 while builtin.math.leading_zeros(zero) != 128u128; "
+        "return 2i32 while builtin.math.trailing_zeros(zero) != 128u128; "
+        "return 3i32 while builtin.math.leading_zeros(a) != 62u128; "
+        "return 4i32 while builtin.math.trailing_zeros(a) != 0u128; "
+        "return 5i32 while builtin.math.count_ones(a) != 4u128; "
+        "return 6i32 while not verify(a, b, 128u128, a, b); "
+        "let mid = 92233720368547758087u128; "
+        "return 7i32 while not verify(a, b, 64u128, mid, mid); "
+        "let x = 170141183460469231777804163900157984771u128; "
+        "let y = 184467440737095516174u128; "
+        "return 8i32 while not verify(a, b, 63u128, x, y); "
+        "return 9i32 while not verify(a, b, 65u128, y, x); "
+        "let edge = 18446744073709551616u128; "
+        "return 10i32 while builtin.math.trailing_zeros(edge) != 64u128; "
+        "return 11i32 while builtin.math.leading_zeros(edge - 1u128) != 64u128; "
+        "42i32 "
+        "} "
+        "pub fn main() -> i32 { check(55340232221128654853u128, 129127208515966861323u128, 0u128) } ";
+    assert_native_tpde_and_max_opt_exit("wide-counts-funnels", source, 42i32, .sysroot = "library");
+}
+
 test native_checked_address_and_replacement_cleanup {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/checked_address.fl").unwrap();
     let src = String.from_utf8(bytes.as_slice()).unwrap();
