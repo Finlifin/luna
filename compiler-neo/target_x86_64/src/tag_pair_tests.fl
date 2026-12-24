@@ -1,0 +1,73 @@
+use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
+use luna_mach_ir.{
+    MachBlockId, MicroArchProfile, RegTargetConfig, SplDpConfig, allocate_hybrid_3tier,
+    apply_post_ra_schedule, materialize_spills_and_remats, propagate_ssa_mach_copies,
+    schedule_post_ra, schedule_pre_ra, verify_allocation,
+}
+use luna_pipeline.HydrateGroupId;
+use regs.CondCode;
+use std.prelude.*;
+use tests.{build_switch_test_graph, make_test_cgu_key, test_default_pre_ra_latency, test_default_sched_desc}
+
+test linear_tag_pair_preserves_both_flag_consumers_through_scheduling {
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let root = MachBlockId.from_index(0usize).unwrap();
+    for mode in 0usize..5usize {
+        let tags = if mode == 4usize {
+            [0u32, 2u32]
+        } else if mode % 2usize == 0usize {
+            [0u32, 1u32]
+        } else {
+            [1u32, 0u32]
+        }
+        var graph = build_switch_test_graph(tags.as_slice(), false, mode >= 2usize);
+        var f = lower_flow_to_mach_x86(graph.ref, IselConfig { certified_max_frame: null }).unwrap();
+        let _ = propagate_ssa_mach_copies(f.ref).unwrap();
+        let pre = schedule_pre_ra(f.ref, root, target, test_default_pre_ra_latency).unwrap();
+        let start = f.blocks.get(0usize).unwrap().insts.start_usize();
+        for i in 0usize..pre.order.len() {
+            f.block_insts.set(start + i, pre.order.get(i).unwrap());
+        }
+        let _ = allocate_hybrid_3tier(
+            f.ref, target, MicroArchProfile.zen4_5, test_default_sched_desc, .spl_cfg = SplDpConfig {},
+        ).unwrap();
+        let _ = materialize_spills_and_remats(f.ref, target).unwrap();
+        verify_allocation(f.ref, target).unwrap();
+        let post = schedule_post_ra(
+            f.ref, root, MicroArchProfile.zen4_5, test_default_sched_desc, .target = target,
+        ).unwrap();
+        apply_post_ra_schedule(f.ref, root, post.ref);
+        verify_allocation(f.ref, target).unwrap();
+        let block = f.block_inst_slice(root);
+        let edges = f.block_succ_slice(root);
+        let pair = mode != 4usize;
+        std.panic.assert_eq(edges.len(), if pair { 3usize } else { 2usize });
+        var seen = false;
+        var jumps = 0usize;
+        for i in 0usize..block.len() {
+            let id = block[i].*;
+            let inst = f.inst_row(id).unwrap();
+            let op = X86MachOp.from_code(inst.opcode).unwrap();
+            let args = f.inst_operands(id);
+            if op == .cmp_ri32 {
+                std.panic.assert(not seen and inst.flags.defs_flags);
+                std.panic.assert_eq(args[1usize].*.payload, if pair { 1u32 } else { 0u32 });
+                seen = true;
+            } else if seen {
+                std.panic.assert(not inst.flags.defs_flags and not inst.flags.is_call);
+                if op == .jcc_cc {
+                    std.panic.assert(inst.flags.uses_flags and inst.flags.is_terminator);
+                    let expected = if pair and tags[jumps].* == 0u32 { CondCode.b } else { CondCode.e }
+                    std.panic.assert_eq(args[1usize].*.payload, expected.raw_u8().as(u32));
+                    std.panic.assert_eq(args[0usize].*.as_block().unwrap(), edges[jumps].*);
+                    jumps += 1usize;
+                }
+            }
+        }
+        std.panic.assert_eq(jumps, if pair { 2usize } else { 1usize });
+        let _ = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary, target: target,
+        }).unwrap();
+    }
+}

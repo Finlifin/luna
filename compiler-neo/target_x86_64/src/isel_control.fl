@@ -3088,11 +3088,17 @@ where
                 try_add_block_pred(self.func, def_entry, bb.cur_bb.*)!;
             },
             .linear => {
+                -- Unsigned comparison against one separates zero, one and
+                -- every other word. Two terminal branches read the same
+                -- flags, followed by the original miss edge. Keep the full
+                -- GPR width even for inputs from narrow signed values.
+                let pair = num_cases == 2usize and tags.get(0usize).unwrap() <= 1u32
+                    and tags.get(1usize).unwrap() <= 1u32;
                 var next_target = def_entry;
-                var ci = num_cases;
+                var ci = if pair { 1usize } else { num_cases }
                 while ci > 0usize {
                     ci -= 1usize;
-                    let tag_i = tags.get(ci).unwrap();
+                    let tag_i = if pair { 1u32 } else { tags.get(ci).unwrap() }
                     let arm_bb = arm_entries.get(ci).unwrap();
                     if ci == 0usize {
                         if tag_i <= 0x7FFF_FFFFu32 {
@@ -3127,18 +3133,17 @@ where
                             }
                             bb.insts.try_push(cid)!;
                         }
-                        let je = self
-                            .func
-                            .try_push_inst(
+                        let branches = if pair { 2usize } else { 1usize }
+                        for k in 0usize..branches {
+                            let target = arm_entries.get(k).unwrap();
+                            let cc = if pair and tags.get(k) == 0u32 { CondCode.b } else { CondCode.e }
+                            let jump = self.func.try_push_inst(
                                 X86MachOp.jcc_cc.code(),
-                                [
-                                    MachOperand.branch_target(arm_bb),
-                                    MachOperand.imm_i32(CondCode.e.raw_u8().as(i32)),
-                                ]
-                                    .as_slice(),
+                                [MachOperand.branch_target(target), MachOperand.imm_i32(cc.raw_u8().as(i32))].as_slice(),
                                 .flags = jcc_flags,
-                            )! {
-                            _ => return error X86CodegenErr.MachIrFailure,
+                            )! { _ => return error X86CodegenErr.MachIrFailure, }
+                            bb.insts.try_push(jump)!;
+                            bb.succs.try_push(target)!;
                         }
                         let jn = self
                             .func
@@ -3149,9 +3154,7 @@ where
                             )! {
                             _ => return error X86CodegenErr.MachIrFailure,
                         }
-                        bb.insts.try_push(je)!;
                         bb.insts.try_push(jn)!;
-                        bb.succs.try_push(arm_bb)!;
                         bb.succs.try_push(next_target)!;
                         self
                             .func
@@ -3165,7 +3168,9 @@ where
                             )! {
                             _ => return error X86CodegenErr.MachIrFailure,
                         }
-                        try_add_block_pred(self.func, arm_bb, bb.cur_bb.*)!;
+                        for k in 0usize..branches {
+                            try_add_block_pred(self.func, arm_entries.get(k).unwrap(), bb.cur_bb.*)!;
+                        }
                         try_add_block_pred(self.func, next_target, bb.cur_bb.*)!;
                     } else {
                         let cbb = self
