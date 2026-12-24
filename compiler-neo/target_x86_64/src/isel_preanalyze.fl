@@ -19,6 +19,7 @@
 -}
 use isel_state.{IselState, scalar_float_bit_width, xmm_binary}
 use luna_flow_ir.{FlowCmpKind, FlowFloatUnOp, FlowScalarConvKind, FlowGraph, FlowIntBinOp, FlowNodeId, FlowOpKind, FlowPacket, FlowRegionId, FlowValId}
+use luna_flow_ir.may_use_local_stack_home;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -1054,17 +1055,7 @@ where
             let nid? = FlowNodeId.from_index(ni) else { continue; }
             let hot? = graph.hot_row(nid) else { continue; }
             continue while hot.flags.is_dead;
-            let is_local_producer =
-                hot.op
-                    matches .stack_slot
-                    or .tuple_make
-                    or .array_make
-                    or .record_make
-                    or .variant_make
-                    or .union_make
-                    or .err_wrap
-                    or .osdc_drop_node;
-            if is_local_producer {
+            if may_use_local_stack_home(graph, nid, hot) {
                 self.node_is_local_stack_addr.set(ni, true);
             }
         }

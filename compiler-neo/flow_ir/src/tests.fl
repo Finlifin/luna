@@ -70,6 +70,7 @@ use mem2reg.promote_stack_slots_to_ssa;
 use nesting.{NestingTreeDisplay, build_nesting_tree}
 use ops.{
     FLOW_AGG_PACK_MAGIC,
+    FLOW_RET_ABI_GPRS,
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
@@ -12662,6 +12663,55 @@ test wave9_tco_self_tail_recursion_tre_fact_to_theta_loop {
                     TermId.ty_i32.raw_u32(),
                 );
         }
+    }
+}
+
+test tco_keeps_implicit_stack_storage_live_through_the_call {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let state = [StateChainId.root_io];
+    for mode in 0usize..5usize {
+        var g = FlowGraph.new(test_phys_key(930u32), SymId.empty);
+        let input = g.alloc_region_arg_val().unwrap();
+        let io = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([input.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: io, state_out: io, nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        let load = mode < 2usize;
+        let indirect = mode == 4usize;
+        let width = if mode == 0usize { 8u32 } else { 12u32 }
+        let direct = [9u32, FLOW_RET_ABI_GPRS, 24u32];
+        let pair = [9u32, FLOW_RET_ABI_PAIR16];
+        let callee = [FLOW_RET_ABI_PAIR16];
+        let read = [0u32, width];
+        let op = if load { FlowOpKind.mem_load } else if indirect {
+            FlowOpKind.apply_indirect
+        } else { FlowOpKind.apply_direct }
+        let aux = if load { read.as_slice() } else if indirect { callee.as_slice() } else if mode == 2usize {
+            direct.as_slice()
+        } else { pair.as_slice() }
+        let producer = g.append_node(FlowNodeHotRow {
+            op: op, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([input].as_slice(), state.as_slice(), [ty].as_slice(), state.as_slice(), aux),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let value = FlowValId.out_at(producer.raw_u32()).unwrap();
+        let call = g.append_node(FlowNodeHotRow {
+            op: .apply_direct, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([value].as_slice(), state.as_slice(), [ty].as_slice(),
+                state.as_slice(), [10u32, FLOW_RET_ABI_SCALAR].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        var row = g.region_row(root).unwrap();
+        row.nodes = g.push_extra_words([producer.raw_u32(), call.raw_u32()].as_slice());
+        row.results = g.push_extra_words([FlowValId.out_at(call.raw_u32()).unwrap().raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(root, row));
+        verify_flow_graph(g.ref).unwrap();
+        let report = optimize_tail_calls_and_tre(g.ref, TcoConfig.DEFAULT).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(g.flags_of(call).unwrap().is_tail_call(), mode == 0usize);
+        std.panic.assert_eq(report.rejected_stack_escape, if mode == 0usize { 0u32 } else { 1u32 });
     }
 }
 

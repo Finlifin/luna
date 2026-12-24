@@ -25,7 +25,7 @@ use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{ExtraSlice, ItemRelSpan, deliver_domain_alloc}
 use luna_pool.{RuntimeEnvId, TermId, TypeId}
-use ops.{FLOW_RET_ABI_SCALAR, FlowNodeFlags, FlowOpKind, purity_rank}
+use ops.{FLOW_RET_ABI_GPRS, FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FlowNodeFlags, FlowOpKind, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -229,8 +229,16 @@ where
     owners
 }
 
-pure fn is_local_stack_alloc_op(op: FlowOpKind) -> bool {
-    op match {
+-- A wide load, string descriptor or multi-register return can reside
+-- in a temporary owned by this frame. Its address must survive any
+-- consuming call, just like that of an explicit local. Keep the same
+-- seeds in tail-call analysis and the final check during selection.
+pub fn may_use_local_stack_home(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, id: FlowNodeId, hot: FlowNodeHotRow,
+) -> bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    hot.op match {
         .stack_slot
         or .tuple_make
         or .array_make
@@ -239,6 +247,19 @@ pure fn is_local_stack_alloc_op(op: FlowOpKind) -> bool {
         or .union_make
         or .err_wrap
         or .osdc_drop_node => true,
+        -- Inline constants are raw symbol pointers. Packet constants
+        -- materialize a {pointer, length} descriptor in the local frame.
+        .const_str => hot.flags.is_packet,
+        .mem_load => {
+            let pkt? = graph.decode_packet(id) else { return true; }
+            graph.packet_aux(pkt, 1usize).unwrap_or(8u32) > 8u32
+        },
+        .apply_direct or .apply_indirect or .apply_dyn => {
+            let pkt? = graph.decode_packet(id) else { return true; }
+            let abi_index = if hot.op == .apply_direct { 1usize } else { 0usize }
+            let abi = graph.packet_aux(pkt, abi_index).unwrap_or(FLOW_RET_ABI_SCALAR);
+            abi == FLOW_RET_ABI_PAIR16 or abi == FLOW_RET_ABI_GPRS
+        },
         _ => false,
     }
 }
@@ -288,7 +309,7 @@ where
     for i in 0usize..n_nodes {
         let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
         let is_slot = if graph.hot_row(nid) is hot? do {
-            not hot.flags.is_dead and is_local_stack_alloc_op(hot.op)
+            not hot.flags.is_dead and may_use_local_stack_home(graph, nid, hot)
         } else {
             false
         }

@@ -164,6 +164,7 @@ pub use tco.{
     DEFAULT_TCO_MAX_SIBLING_ARGS,
     TcoConfig,
     TcoReport,
+    may_use_local_stack_home,
     optimize_tail_calls_and_tre,
     try_optimize_tail_calls_and_tre,
 }

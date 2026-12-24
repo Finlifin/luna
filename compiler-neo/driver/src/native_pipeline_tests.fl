@@ -4029,6 +4029,49 @@ test native_opt_aggregate_loop_snapshot {
     assert_native_tpde_and_max_opt_exit("opt-aggregate-loop-snapshot", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_aggregate_tail_argument {
+    let source =
+        "struct Triple { first: u64, second: u64, total: u64 }\n"
+        "derive Clone, Copy for Triple;\n"
+        "\n"
+        "^attrs.compilation.inline_never\n"
+        "fn sum(a: *Triple) -> u64 {\n"
+        "    a.first.* + a.second.* + a.total.*\n"
+        "}\n"
+        "\n"
+        "^attrs.compilation.inline_never\n"
+        "fn consume(a: Triple) -> u64 {\n"
+        "    var padding = Triple { first: 4u64, second: 5u64, total: 6u64 }\n"
+        "    let tmp = sum(padding.ref);\n"
+        "    tmp - 15u64 + a.first + a.second + a.total\n"
+        "}\n"
+        "\n"
+        "^attrs.compilation.inline_never\n"
+        "fn pass(a: *Triple, test_it: bool) -> u64 {\n"
+        "    if test_it { return consume(a.*); }\n"
+        "    0u64\n"
+        "}\n"
+        "\n"
+        "^attrs.compilation.inline_never\n"
+        "fn snapshot(a: *Triple) -> Triple {\n"
+        "    a.*\n"
+        "}\n"
+        "\n"
+        "^attrs.compilation.inline_never\n"
+        "fn forward(a: *Triple, test_it: bool) -> u64 {\n"
+        "    if test_it { return consume(snapshot(a)); }\n"
+        "    0u64\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    var a = Triple { first: 1u64, second: 3u64, total: 17u64 }\n"
+        "    let first = pass(a.ref, true);\n"
+        "    let second = forward(a.ref, true);\n"
+        "    (first + second).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-aggregate-tail-argument", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_aggregate_snapshot_and_guard_continuation {
     let source =
         "struct Row { key: u64, count: u64, total: u64 }\n"

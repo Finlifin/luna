@@ -12757,6 +12757,56 @@ test wave10_sibling_tail_call_direct_indirect_and_negative_safety_e2e {
     std.panic.assert_eq(cnt_jmp_sym, 0usize);
     std.panic.assert_eq(cnt_call_sym, 1usize);
 
+    -- Even with a stale tail flag, a multiword snapshot or aggregate
+    -- return needs the caller's frame until the consuming call returns.
+    let incoming = g_neg_stk.alloc_region_arg_val().unwrap();
+    ns_row.args = g_neg_stk.push_extra_words([incoming.raw_u32()].as_slice());
+    g_neg_stk.try_update_region_row(ns_root, ns_row)! {
+        _ => std.panic.panic("failed to add incoming pointer"),
+    }
+    for mode in 0usize..5usize {
+        let aggregate_call = mode == 2usize;
+        let width = if mode == 0usize { 8u32 } else { 12u32 }
+        let read = [0u32, width];
+        let words = [10u32, FLOW_RET_ABI_GPRS, 24u32];
+        let producer = if mode == 4usize {
+            FlowNodeHotRow {
+                op: .const_str, flags: FlowNodeFlags.PURE_INLINE, region: ns_root, result_ty: ty_u64,
+                data: 2u64,
+            }
+        } else if mode == 3usize {
+            FlowNodeHotRow {
+                op: .const_str, flags: FlowNodeFlags.PURE_PACKET, region: ns_root, result_ty: ty_u64,
+                data: g_neg_stk.encode_packet(Slice<FlowValId>.empty(), Slice<StateChainId>.empty(),
+                    [ty_u64].as_slice(), Slice<StateChainId>.empty(), [0u32, 3u32].as_slice()),
+            }
+        } else {
+            FlowNodeHotRow {
+                op: if aggregate_call { FlowOpKind.apply_direct } else { FlowOpKind.mem_load },
+                flags: FlowNodeFlags.STATEFUL_PACKET, region: ns_root, result_ty: ty_u64,
+                data: g_neg_stk.encode_packet([incoming].as_slice(), st.as_slice(), [ty_u64].as_slice(),
+                    st.as_slice(), if aggregate_call { words.as_slice() } else { read.as_slice() }),
+            }
+        }
+        g_neg_stk.try_update_hot_row(ns_slot, producer)! {
+            _ => std.panic.panic("failed to replace stack producer"),
+        }
+        let mf = lower_flow_to_mach_x86(g_neg_stk.ref, IselConfig { certified_max_frame: 256u32 })! {
+            _ => std.panic.panic("implicit stack argument ISel failed"),
+        }
+        cnt_jmp_sym = 0usize;
+        cnt_call_sym = 0usize;
+        for ii in 0usize..mf.inst_count() {
+            let row = mf.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+            if row.opcode == X86MachOp.jmp_sym.code() { cnt_jmp_sym += 1usize; }
+            if row.opcode == X86MachOp.call_sym.code() { cnt_call_sym += 1usize; }
+        }
+        let tail = mode == 0usize or mode == 4usize;
+        let calls = if aggregate_call { 2usize } else if tail { 0usize } else { 1usize }
+        std.panic.assert_eq(cnt_jmp_sym, if tail { 1usize } else { 0usize });
+        std.panic.assert_eq(cnt_call_sym, calls);
+    }
+
     -- C3. Negative safety control (`#814` §1): indirect escape via `mem_store(out_ptr, stack_slot)`
     -- followed by tail-flagged `apply_direct(callee, out_ptr)` MUST NOT tail-call!
     var g_neg_mem = FlowGraph.new(key.physical, SymId.empty);
