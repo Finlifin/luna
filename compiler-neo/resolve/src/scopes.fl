@@ -35,6 +35,7 @@ use ordered_map.OrderedMap;
 use preludes.Provider;
 use source_map.{FileId, SourceMap}
 use std.fs.File;
+use std.io.Reader;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.os.linux;
 use std.prelude.*;
@@ -1691,9 +1692,26 @@ where
             and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
             and system(),
 {
-    let bytes = std.fs.read_str(path)! {
-        _ => return error FlresErr.IoFailed,
+    -- Published cache files are immutable and replaced by rename.
+    -- Size and read the same descriptor, reserving once for ordinary
+    -- artifacts. Avoid speculative reservations for oversized files.
+    var file = File.open_str(path)! { _ => return error FlresErr.IoFailed, }
+    let stat = file.stat_raw()! { _ => return error FlresErr.IoFailed, }
+    return error FlresErr.Truncated while stat.size() < 120i64;
+    let size = stat.size().as(u64);
+    var bytes = Vec<u8>.new();
+    if size <= 268435456u64 {
+        file.as(Reader).read_exact(bytes.ref, size.as(usize))! {
+            _ => return error FlresErr.IoFailed,
+        }
+        let more = file.read_byte()! { _ => return error FlresErr.IoFailed, }
+        return error FlresErr.InvalidRecord while more.is_some();
+    } else {
+        let _ = file.as(Reader).read_to_end(bytes.ref)! {
+            _ => return error FlresErr.IoFailed,
+        }
     }
+    file.close()! { _ => return error FlresErr.IoFailed, }
     decode_flres(
         bytes.as_slice(),
         sources,
