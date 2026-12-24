@@ -1,0 +1,38 @@
+enum Payload {
+    empty,
+    count(u32),
+    pair(u8, u64),
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Index {
+    at: (0..0xFFFF_FFFF) as value,
+}
+derive Eq for Index;
+
+fn read_count(p: *Payload) -> u32 {
+    meta.enums.enum_variant_field_ptr(Payload, p, 1usize, 0usize) match {
+        ptr? => ptr.*,
+        null => 0u32,
+    }
+}
+
+fn read_pair(p: *Payload) -> u64 {
+    let first? = meta.enums.enum_variant_field_ptr(Payload, p, 2usize, 0usize) else { return 0u64; }
+    let second? = meta.enums.enum_variant_field_ptr(Payload, p, 2usize, 1usize) else { return 0u64; }
+    first.*.as(u64) + second.*
+}
+
+pub fn main() -> i32 {
+    let x? = Index.try_from(5u32) else { return 3; }
+    let y? = Index.try_from(6u32) else { return 4; }
+    if x.ref.as(Eq).eq(y.ref) or not x.ref.as(Eq).eq(x.ref) { return 5; }
+    let a = Payload.empty;
+    let b = Payload.count(20u32);
+    let c = Payload.pair(3u8, 19u64);
+    if read_count(a.ref) != 0u32 or read_count(c.ref) != 0u32 { return 1; }
+    if read_pair(b.ref) != 0u64 or read_pair(a.ref) != 0u64 { return 2; }
+    (read_count(b.ref).as(u64) + read_pair(c.ref)).as(i32)
+}

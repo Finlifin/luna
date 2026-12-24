@@ -2175,6 +2175,50 @@ impl:aggregates FlowLowerer {
     ) -> !DriverErr FlowValId {
         let base_v = self.lower_inst(rid, proj.base)!;
         let base_term = self.unit.*.ty_of(proj.base).map(|t| t.term()).unwrap_or(TermId.ty_ptr_void);
+        if proj.variant is variant? do {
+            let pool = self.fc.*.pool;
+            return error DriverErr.CompilationFailed while pool.tag_of(base_term) != RawTermTag.pointer;
+            let owner = TermId.from_raw(pool.data_of(base_term)).ok_or(DriverErr.CompilationFailed)!;
+            let decl = nominal_decl_for_term(self.fc.*, self.info.*, owner).ok_or(DriverErr.CompilationFailed)!;
+            return error DriverErr.CompilationFailed while decl.kind != .enumeration or variant >= decl.fields.len;
+            let layout = self.layouts.*.layout_of(owner)! { _ => return error DriverErr.CompilationFailed, }
+            let payload = layout_member_term(self.fc.*, self.info.*, owner, variant.as(usize));
+            var offset = layout.align.as(u64);
+            if decl.encoding is repr? do {
+                -- A range binding observes the representation itself. A
+                -- sub-byte capture cannot be addressed as a payload slot.
+                let leaf = repr.leaf(pool, variant.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+                let field = if pool.tag_of(payload) == RawTermTag.record {
+                    let record = self.layouts.*.layout_of(payload)! { _ => return error DriverErr.CompilationFailed, }
+                    return error DriverErr.CompilationFailed while record.fields.len != 1u32;
+                    layout_member_term(self.fc.*, self.info.*, payload, 0usize)
+                } else {
+                    payload
+                }
+                let width = bitvec_width_of_term(pool, field).ok_or(DriverErr.CompilationFailed)!;
+                let storage = self.layouts.*.layout_of(field)! { _ => return error DriverErr.CompilationFailed, }
+                return error DriverErr.CompilationFailed while storage.align > layout.align
+                    or storage.size != layout.size or proj.index != 0u32 or width != repr.width
+                    or width > 64u32 or width.as(u64) != layout.size * 8u64
+                    or (not leaf.is_range and leaf.captures != 0u128);
+                offset = 0u64;
+            } else if pool.tag_of(payload) == RawTermTag.record {
+                let fields = self.layouts.*.layout_of(payload)! { _ => return error DriverErr.CompilationFailed, }
+                let inner = self.layouts.*.field_offset(fields, proj.index.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+                offset = offset.checked_add(inner).ok_or(DriverErr.CompilationFailed)!;
+            } else {
+                return error DriverErr.CompilationFailed while proj.index != 0u32;
+            }
+            return error DriverErr.CompilationFailed while offset > layout.size or offset > i32.MAX.as(u64);
+            let tag = self.emit_tag_value(rid, base_v, base_term, decl.fields.len, span, inst)!;
+            let wanted = self.emit_const_int(rid, self.ty_u64.*, variant.as(u64), span);
+            let active = self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, tag, wanted, span, inst);
+            let address = self.emit_pure_packet(
+                rid, .ptr_field, ty, [base_v].as_slice(), [offset.as(u32)].as_slice(), span, inst,
+            );
+            let absent = self.emit_const_int(rid, ty, 0u64, span);
+            return self.emit_scalar_select(rid, active, address, absent, ty, span, inst);
+        }
         let byte_off = layout_field_byte_offset(self.layouts.*, self.fc.*, base_term, proj.index);
         let vin = [base_v];
         let aux = [byte_off'bitvec.as(u32)];
