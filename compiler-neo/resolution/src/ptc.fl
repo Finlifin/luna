@@ -261,6 +261,25 @@ where
             .prove(self.assumptions.as_slice(), self.args.as_slice(), self.scope_depth.*, prop, pool, fuel)
     }
 
+    fn guard_branches(*self, i: usize, a: u32, b: u32, end: usize) -> bool {
+        let left = i + 1usize;
+        let right = left + a.as(usize);
+        return false while a == 0u32 or b == 0u32 or right + b.as(usize) > end;
+        -- Both subtrees must occupy exactly one prefix expression.
+        let left_item? = self.guards.get(left) else { return false; }
+        let right_item? = self.guards.get(right) else { return false; }
+        let left_width = left_item match {
+            .either(l, r) => 1u64 + l.as(u64) + r.as(u64),
+            _ => 1u64,
+        }
+        let right_width = right_item match {
+            .either(l, r) => 1u64 + l.as(u64) + r.as(u64),
+            _ => 1u64,
+        }
+        return false while left_width != a.as(u64) or right_width != b.as(u64);
+        true
+    }
+
     -- A disjunction cannot contribute a positive assumption until every
     -- other alternative is refuted. Accept only pure disjunctions of
     -- type equalities/disequalities, never a conjunction encoded as a run
@@ -279,19 +298,7 @@ where
         for i in start..end {
             let leaf = self.guards.get(i)?;
             if leaf is .either(a, b) do {
-                let left = i + 1usize;
-                let right = left + a.as(usize);
-                return null while a == 0u32 or b == 0u32 or right + b.as(usize) > end;
-                -- Both subtrees must occupy exactly one prefix expression.
-                let left_width = self.guards.get(left)? match {
-                    .either(l, r) => 1u64 + l.as(u64) + r.as(u64),
-                    _ => 1u64,
-                }
-                let right_width = self.guards.get(right)? match {
-                    .either(l, r) => 1u64 + l.as(u64) + r.as(u64),
-                    _ => 1u64,
-                }
-                return null while left_width != a.as(u64) or right_width != b.as(u64);
+                return null while not self.guard_branches(i, a, b, end);
                 continue;
             }
             let prop = leaf match {
@@ -373,6 +380,38 @@ where
         proof.representative
     }
 
+    -- A disjunction may prove a type predicate even though it cannot
+    -- select a representative. Check all leaves of the same bounded
+    -- prefix tree without adding any branch equality to the solver.
+    fn common_guard_predicate(
+        *self,
+        pool: *SemanticPool,
+        term: TermId,
+        code: u32,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        return false while end > self.guards.len() or end - start > 127usize;
+        for i in start..end {
+            let leaf = self.guards.get(i).unwrap();
+            leaf match {
+                .either(a, b) => {
+                    return false while not self.guard_branches(i, a, b, end);
+                },
+                .equal(a, b) => {
+                    return false while code < 16u32 or code > 22u32 or (a != term and b != term);
+                    let other = if a == term { b } else { a }
+                    return false while type_predicates.primitive_kind(pool, other, code - 16u32) != true;
+                },
+                .test_type(subject, axis) => {
+                    return false while subject != term or not predicate_implies(axis, code);
+                },
+                _ => return false,
+            }
+        }
+        true
+    }
+
     -- Check whether a unary type predicate (`Type.predicates.*`, including
     -- `is_integer` = 19, `is_signed_integer` = 20, `is_unsigned_integer` = 21,
     -- `is_float` = 22) is proven in the active scope for `term`.
@@ -392,14 +431,14 @@ where
                 .either(a, b) => 1usize + a.as(usize) + b.as(usize),
                 _ => 1usize,
             }
+            let start = at;
             at += width;
-            continue while width != 1usize;
+            if width != 1usize {
+                return true while self.common_guard_predicate(pool, term, code, start, at);
+                continue;
+            }
             let .test_type(subject, axis) = item else { continue; }
-            let implied =
-                axis == code
-                    or (code == 19u32 and (axis == 20u32 or axis == 21u32))
-                    or (axis == 0x80000013u32 and (code == 0x80000014u32 or code == 0x80000015u32));
-            continue while not implied;
+            continue while not predicate_implies(axis, code);
             return true while subject == term
                 or self.prove_in(.ty_eq(subject, term), pool, 4096u32).outcome matches .proved(_);
         }
@@ -418,3 +457,8 @@ where
         self.prove_in(prop, pool, fuel).outcome
     }
 }
+
+fn predicate_implies(axis: u32, code: u32) -> bool =
+    axis == code
+        or (code == 19u32 and (axis == 20u32 or axis == 21u32))
+        or (axis == 0x80000013u32 and (code == 0x80000014u32 or code == 0x80000015u32));

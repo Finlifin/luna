@@ -328,3 +328,32 @@ test projected_type_keeps_only_active_and_unblocked_equations {
     solver.rollback(active);
     std.panic.assert(solver.projected_type(pool.ref, projection).is_none());
 }
+
+test disjoint_type_alternatives_prove_only_their_common_predicates {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let t = pool.alloc_term(RawTermTag.rigid_type, 1u32);
+    let other = pool.alloc_term(RawTermTag.rigid_type, 2u32);
+    let narrow = luna_fcu.ImplRequirement.equal(t, TermId.ty_f32);
+    let wide = luna_fcu.ImplRequirement.equal(TermId.ty_f64, t);
+    let partial = luna_fcu.ImplRequirement.equal(t, TermId.ty_u32);
+    let either = luna_fcu.ImplRequirement.either(1u32, 1u32);
+    let nested = luna_fcu.ImplRequirement.either(1u32, 3u32);
+    let outer = solver.checkpoint();
+    std.panic.assert(solver.assume_guard(pool.ref, [either, narrow, wide].as_slice()));
+    std.panic.assert(solver.proven_type_pred(pool.ref, t, 22u32));
+    std.panic.assert(not solver.proven_type_pred(pool.ref, t, 19u32));
+    std.panic.assert(not solver.proven_type_pred(pool.ref, other, 22u32));
+    std.panic.assert(not (solver.prove(.ty_eq(t, TermId.ty_f32), .pool = pool.ref) matches .proved(_)));
+    solver.rollback(outer);
+    std.panic.assert(not solver.proven_type_pred(pool.ref, t, 22u32));
+    std.panic.assert(solver.assume_guard(pool.ref, [nested, narrow, either, wide, partial].as_slice()));
+    std.panic.assert(not solver.proven_type_pred(pool.ref, t, 22u32));
+    let both = luna_fcu.ImplRequirement.either(2u32, 1u32);
+    std.panic.assert(solver.assume_guard(pool.ref, [both, narrow, narrow, wide].as_slice()));
+    std.panic.assert(not solver.proven_type_pred(pool.ref, t, 22u32));
+    let signed = luna_fcu.ImplRequirement.test_type(t, 20u32);
+    std.panic.assert(solver.assume_guard(pool.ref, [either, signed, partial].as_slice()));
+    std.panic.assert(solver.proven_type_pred(pool.ref, t, 19u32));
+    std.panic.assert(not solver.proven_type_pred(pool.ref, t, 20u32));
+}

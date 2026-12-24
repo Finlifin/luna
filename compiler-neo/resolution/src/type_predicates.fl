@@ -11,8 +11,7 @@ pub fn nominal_head(fc: *Fcu, id: TermId) -> ?DeclId {
     DeclId.new(fc.pool.extra_word(id, 0usize)?)
 }
 
-pub fn type_kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool {
-    let tag = fc.pool.tag_of(t);
+fn primitive_kind(pool: *luna_pool.SemanticPool, t: TermId, axis: u32) -> ?bool {
     let n = t.raw_u32();
     axis match {
         0u32 => t == TermId.ty_bool,
@@ -22,17 +21,25 @@ pub fn type_kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool {
             t == TermId.ty_integer
                 or t == TermId.ty_isize
                 or t == TermId.ty_usize
-                or fc.pool.integer_shape(t).is_some(),
+                or pool.integer_shape(t).is_some(),
         4u32 or 5u32 => {
             let signed = axis == 4u32;
 
-            if fc.pool.integer_shape(t) is shape? do {
+            if pool.integer_shape(t) is shape? do {
                 return shape.signed == signed;
             }
 
             t == signed.select(TermId.ty_isize, TermId.ty_usize)
         },
         6u32 => t == TermId.ty_float or (n >= TermId.ty_f16.raw_u32() and n <= TermId.ty_f64.raw_u32()),
+        _ => null,
+    }
+}
+
+pub fn type_kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool {
+    let tag = fc.pool.tag_of(t);
+    return primitive_kind(fc.pool, t, axis) while axis <= 6u32;
+    axis match {
         7u32 or 8u32 or 9u32 or 11u32 or 13u32 => {
             -- The unit value is the empty product and has no NF head.
             return true while axis == 13u32 and (t == TermId.ty_void or t == TermId.ty_unit);
