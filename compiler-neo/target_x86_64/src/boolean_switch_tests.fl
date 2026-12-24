@@ -1,0 +1,89 @@
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_flow_ir.{
+    FlowCmpKind, FlowGraph, FlowNodeColdRow, FlowNodeFlags, FlowNodeHotRow,
+    FlowRegionRow, FlowValId, StateChainId,
+}
+use luna_mach_ir.{MachBlockId, RegTargetConfig, allocate_chordal, verify_allocation}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use regs.CondCode;
+use std.prelude.*;
+use tests.make_test_cgu_key;
+
+test boolean_switch_maps_both_tag_orders_and_keeps_non_boolean_dispatch {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    for mode in 0usize..9usize {
+        let first_true = mode % 2usize == 1usize;
+        let single = mode == 2usize or mode == 3usize;
+        let floating = mode == 4usize;
+        let integer_tag = mode == 5usize or mode == 8usize;
+        let sparse = mode == 6usize;
+        var graph = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let a = graph.alloc_region_arg_val().unwrap();
+        let b = graph.alloc_region_arg_val().unwrap();
+        var region = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
+            args: graph.push_extra_words([a.raw_u32(), b.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+        }
+        let root = graph.append_region(region);
+        graph.root_region = root;
+        let st = Slice<StateChainId>.empty();
+        let cmp = graph.append_node(FlowNodeHotRow {
+            op: .scalar_cmp, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: boolean,
+            data: graph.encode_packet([a, b].as_slice(), st, [boolean].as_slice(), st,
+                [FlowCmpKind.ult.code(), if floating { 64u32 } else { 0u32 }].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let input = if integer_tag { a } else { FlowValId.out_at(cmp.raw_u32()).unwrap() }
+        var arm = FlowRegionRow {
+            kind: .gamma, purity_bound: .p5, owner_node: null, parent: root,
+            args: ExtraSlice.EMPTY, results: graph.push_extra_words([a.raw_u32()].as_slice()),
+            nodes: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+        }
+        let yes = graph.append_region(arm).raw_u32();
+        arm.results = graph.push_extra_words([b.raw_u32()].as_slice());
+        let no = graph.append_region(arm).raw_u32();
+        let (tag, first, other) = if first_true { (1u32, yes, no) } else { (0u32, no, yes) }
+        let second_tag = if sparse { 2u32 } else { 1u32 - tag }
+        let fallback = if mode >= 7usize { graph.append_region(arm).raw_u32() } else { 0u32 }
+        let tags = [2u32, fallback, tag, first, second_tag, other];
+        let one = [1u32, other, tag, first];
+        let sw = graph.append_node(FlowNodeHotRow {
+            op: .gamma_switch, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: word,
+            data: graph.encode_packet([input].as_slice(), st, [word].as_slice(), st,
+                if single { one.as_slice() } else { tags.as_slice() }),
+        }, cold, RuntimeEnvId.empty);
+        let result = FlowValId.out_at(sw.raw_u32()).unwrap();
+        region.nodes = graph.push_extra_words([cmp.raw_u32(), sw.raw_u32()].as_slice());
+        region.results = graph.push_extra_words([result.raw_u32()].as_slice());
+        graph.try_update_region_row(root, region)! { _ => std.panic.panic("update root failed"), }
+        var f = lower_flow_to_mach_x86(graph.ref, IselConfig { certified_max_frame: null }).unwrap();
+        let block = f.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+        var selects = 0usize;
+        var compared_a: ?u32 = null;
+        for i in 0usize..block.len() {
+            let id = block[i].*;
+            let op = X86MachOp.from_code(f.inst_row(id).unwrap().opcode).unwrap();
+            let args = f.inst_operands(id);
+            if op == .cmp_rr64 { compared_a = args[0usize].*.payload; }
+            -- Ordered less-than swaps operands and uses above, so NaN is false.
+            if op == .ucomisd_rr { compared_a = args[1usize].*.payload; }
+            if op == .cmovcc_rr64 {
+                selects += 1usize;
+                std.panic.assert_eq(args[2usize].*.payload, compared_a.unwrap());
+                let expected = if floating { CondCode.a } else { CondCode.b }
+                std.panic.assert_eq(args[3usize].*.payload, expected.raw_u8().as(u32));
+            }
+        }
+        std.panic.assert_eq(selects, if integer_tag or sparse { 0usize } else { 1usize });
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(f.ref, target).unwrap();
+        verify_allocation(f.ref, target).unwrap();
+    }
+}

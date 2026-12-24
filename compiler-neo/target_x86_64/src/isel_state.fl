@@ -790,26 +790,44 @@ where
         }
     }
 
-    -- A singleton case plus a default on a boolean has two successors
-    -- and can consume flags exactly like a conditional branch. Integer
-    -- switches still distinguish all values besides the matched tag.
+    -- Return the auxiliary offsets of the true and false successors.
+    -- Preanalysis and lowering must agree before eliding any SETcc.
     fn boolean_case(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         pkt: FlowPacket,
-    ) -> ?bool
+    ) -> ?Tuple<usize, usize>
     where
         FA :- Allocator,
         quote fa: lift *FA,
     {
-        return null while pkt.aux.len_usize() != 4usize or graph.packet_aux(pkt, 0usize) != 1u32
-            or graph.packet_aux(pkt, 1usize).unwrap_or(0u32) == 0u32;
+        let count = graph.packet_aux(pkt, 0usize)?;
+        let fallback = graph.packet_aux(pkt, 1usize)?;
+        let single = count == 1u32 and fallback != 0u32 and pkt.aux.len_usize() == 4usize;
+        return null while not single and (count != 2u32 or pkt.aux.len_usize() != 6usize);
         let tag = graph.packet_aux(pkt, 2usize)?;
         let v = graph.packet_val_in(pkt, 0usize)?;
         return null while tag > 1u32 or v.is_region_arg();
         let src = graph.hot_row(FlowNodeId.from_index(v.slot_index())?)?;
         return null while src.result_ty.term() != TermId.ty_bool;
-        tag == 1u32
+        if not single {
+            -- A local scalar comparison yields exactly zero or one,
+            -- including on unordered floating-point inputs. Both the
+            -- implicit trap and an explicit default are unreachable.
+            return null while src.op != .scalar_cmp or src.flags.is_dead or not src.flags.no_trap
+                or src.flags.is_volatile or src.flags.has_dialect_ext
+                or graph.packet_aux(pkt, 4usize)? != 1u32 - tag;
+            let first = FlowRegionId.new(graph.packet_aux(pkt, 3usize)?)?;
+            let second = FlowRegionId.new(graph.packet_aux(pkt, 5usize)?)?;
+            return null while first == second or graph.region_row(first)?.parent != src.region
+                or graph.region_row(second)?.parent != src.region;
+            if fallback != 0u32 {
+                let miss = FlowRegionId.new(fallback)?;
+                return null while miss == first or miss == second or graph.region_row(miss)?.parent != src.region;
+            }
+        }
+        let other = if single { 1usize } else { 5usize }
+        if tag == 1u32 { (3usize, other) } else { (other, 3usize) }
     }
 
     -- Dominating SSA values can be read directly in nested regions. Count
@@ -2552,9 +2570,9 @@ where
                     let arm_tail =
                         Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos) == FLOW_RET_ABI_SCALAR;
                     let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
-                    if self.boolean_case(graph, pkt) is on_true? do {
+                    if self.boolean_case(graph, pkt) is arms? do {
                         self.try_lower_gamma_branch(
-                            graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail, .switch_case = on_true,
+                            graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail, .switch_arms = arms,
                         )!;
                     } else {
                         self.try_lower_gamma_switch(graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail)!;

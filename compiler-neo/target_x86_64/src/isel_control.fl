@@ -1704,7 +1704,7 @@ where
         out_slot: usize,
         .loop_latch: ?*LoopLatch = null,
         .in_tail_pos: bool = false,
-        .switch_case: ?bool = null,
+        .switch_arms: ?Tuple<usize, usize> = null,
         .pair_out: ?*?Tuple<VReg, VReg> = null,
         .propagate: ?*Propagation = null,
     ) -> ![AllocErr, X86CodegenErr] void
@@ -1720,11 +1720,7 @@ where
         let cond_v? = graph.packet_val_in(pkt, 0usize) else {
             return error X86CodegenErr.MalformedFlowGraph;
         }
-        let (yes, no) = switch_case match {
-            true? => (3usize, 1usize),
-            false? => (1usize, 3usize),
-            null => (0usize, 1usize),
-        }
+        let (yes, no) = switch_arms.unwrap_or((0usize, 1usize));
         let then_rid_opt = graph.packet_aux(pkt, yes).and_then(|r| FlowRegionId.new(r));
         let else_rid_opt = graph.packet_aux(pkt, no).and_then(|r| FlowRegionId.new(r));
         let max_extra = self.max_region_out_of(out_slot);
