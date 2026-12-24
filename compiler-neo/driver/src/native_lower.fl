@@ -408,6 +408,7 @@ struct DirectCandidate {
 derive Clone, Copy for DirectCandidate;
 
 struct BoundCall {
+    word_argument: bool = false,
     source: DirectCandidate,
     context_free: bool,
     arm: SymId,

@@ -5633,3 +5633,18 @@ test max_opt_inlines_guarded_switch_returns_without_replaying_the_suffix {
         "}\n";
     assert_inline_result(path.as_str(), source);
 }
+
+test native_opt_bound_word_argument_preserves_ambient_calls {
+    let source =
+        "effect visit(v: i64) -> i64;\n"
+        "fn relay(v: i64) -> #visit i64 { visit(v)# }\n"
+        "fn nested(v: i64) -> #visit i64 { relay(v)# + visit(v + 1i64)# }\n"
+        "fn run(seed: i64) -> i32 {\n"
+        "    var calls = 0i64;\n"
+        "    let a = nested(seed)# { visit(n) => { calls += 1i64; n + 19i64 }, };\n"
+        "    let b = relay(seed)# { visit(n) => { calls += 1i64; n + 15i64 }, };\n"
+        "    (a + b + calls).as(i32)\n"
+        "}\n"
+        "pub fn main() -> i32 { run(-5i64) }\n";
+    assert_native_tpde_and_max_opt_exit("opt-word-argument", source, 42i32);
+}
