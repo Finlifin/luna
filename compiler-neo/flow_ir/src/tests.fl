@@ -2773,7 +2773,7 @@ test mem2reg_disjoint_private_fields_and_overlapping_aliases {
     }
     -- Independent writes and a repeated overwrite, then overlapping,
     -- volatile, escaping, out-of-bounds, truncating and projected variants.
-    for mode in 0usize..7usize {
+    for mode in 0usize..10usize {
         var g = FlowGraph.new(test_phys_key(171u32), SymId.empty);
         let io = [StateChainId.root_io];
         let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
@@ -2823,11 +2823,17 @@ test mem2reg_disjoint_private_fields_and_overlapping_aliases {
         }
         let offset = if mode == 6usize { 0u32 } else { 8u32 }
         let size = if mode == 5usize { 4u32 } else { 8u32 }
+        -- A field index is not a byte offset. Packed extractions and
+        -- volatile reads must retain the original object.
+        let field = mode >= 7usize;
+        let aux = [offset, size];
+        let proj = [1u32, offset, size, (mode != 8usize).select(1u32, 0u32)];
         let read = g.append_node(FlowNodeHotRow {
-            op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 2usize),
+            op: if field { FlowOpKind.field_get } else { FlowOpKind.mem_load },
+            flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 2usize or mode == 9usize),
             region: root, result_ty: ty,
             data: g.encode_packet([address].as_slice(), io.as_slice(), [ty].as_slice(),
-                io.as_slice(), [offset, size].as_slice()),
+                io.as_slice(), if field { proj.as_slice() } else { aux.as_slice() }),
         }, cold, RuntimeEnvId.empty);
         nodes.push(read.raw_u32());
         var row = g.region_row(root).unwrap();
@@ -2837,7 +2843,7 @@ test mem2reg_disjoint_private_fields_and_overlapping_aliases {
         expect_flow_void(g.try_update_region_row(root, row));
         let report = promote_stack_slots_to_ssa(g.ref).unwrap();
         let results = g.region_row(root).unwrap().results;
-        if mode == 0usize or mode == 6usize {
+        if mode == 0usize or mode == 6usize or mode == 7usize {
             std.panic.assert_eq(report.loads_eliminated, 1u32);
             std.panic.assert_eq(report.stores_eliminated, 3u32);
             std.panic.assert_eq(g.extra_word(results.start_usize()).unwrap(), expected.raw_u32());
@@ -2856,7 +2862,7 @@ test mem2reg_private_snapshot_keeps_copy_time_and_rejects_aliases {
     }
     -- Duplicate reads, escaping projection, volatile, partial coverage,
     -- conflicting writes, overlapping reads, and read before initialization.
-    for mode in 0usize..7usize {
+    for mode in 0usize..9usize {
         var g = FlowGraph.new(test_phys_key(170u32), SymId.empty);
         let source = g.alloc_region_arg_val().unwrap();
         let io = [StateChainId.root_io];
@@ -2898,11 +2904,14 @@ test mem2reg_private_snapshot_keeps_copy_time_and_rejects_aliases {
         var results = Vec<u32>.new();
         for i in 0usize..3usize {
             let address = if i == 1usize and mode != 3usize { field } else { ptr }
+            let direct = [0u32, 8u32];
+            let projected = [i.as(u32), 0u32, 8u32, (mode != 8usize).select(1u32, 0u32)];
             let load = g.append_node(FlowNodeHotRow {
-                op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 2usize),
+                op: if mode >= 7usize { FlowOpKind.field_get } else { FlowOpKind.mem_load },
+                flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 2usize),
                 region: root, result_ty: ty,
                 data: g.encode_packet([address].as_slice(), io.as_slice(), [ty].as_slice(),
-                    io.as_slice(), [0u32, 8u32].as_slice()),
+                    io.as_slice(), if mode >= 7usize { projected.as_slice() } else { direct.as_slice() }),
             }, cold, RuntimeEnvId.empty);
             nodes.push(load.raw_u32());
             results.push(FlowValId.out_at(load.raw_u32()).unwrap().raw_u32());
@@ -2914,8 +2923,8 @@ test mem2reg_private_snapshot_keeps_copy_time_and_rejects_aliases {
         row.results = g.push_extra_words(results.as_slice());
         expect_flow_void(g.try_update_region_row(root, row));
         let _ = promote_stack_slots_to_ssa(g.ref).unwrap();
-        std.panic.assert_eq(g.hot_row(init).unwrap().flags.is_dead, mode == 0usize);
-        if mode == 0usize {
+        std.panic.assert_eq(g.hot_row(init).unwrap().flags.is_dead, mode == 0usize or mode == 7usize);
+        if mode == 0usize or mode == 7usize {
             let after = g.region_row(root).unwrap();
             let start = after.results.start_usize();
             std.panic.assert_eq(g.extra_word(start).unwrap(), g.extra_word(start + 2usize).unwrap());

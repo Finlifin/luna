@@ -11,7 +11,7 @@ use mem2reg_scan.resolve_val;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
-use ops.{FlowNodeFlags, FlowOpKind}
+use ops.{FlowNodeFlags, FlowOpKind, FlowPacket}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -56,6 +56,28 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     return null while not base.is_node_out();
     let owner = owners[base.slot_index()].*?;
     (owner, graph.packet_aux(packet, 0usize).unwrap_or(0u32))
+}
+
+-- Normalize only address-backed projections. Extracting a field from
+-- packed register bits has no storage identity and cannot enter SROA.
+fn private_access(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    op: FlowOpKind, packet: FlowPacket,
+) -> ?Tuple<u32, u32>
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let start = op match {
+        .mem_load or .mem_store => {
+            return null while packet.aux.len_usize() != 2usize;
+            0usize
+        },
+        .field_get => {
+            return null while packet.aux.len_usize() != 4usize or graph.packet_aux(packet, 3usize)? != 1u32;
+            1usize
+        },
+        _ => return null,
+    };
+    (graph.packet_aux(packet, start)?, graph.packet_aux(packet, start + 1usize)?)
 }
 
 fn try_split_snapshots(
@@ -128,14 +150,18 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                     and hot.flags.no_trap and not hot.flags.is_volatile {
                     continue;
                 }
-                if hot.op != .mem_load or hot.flags.is_volatile or pkt.val_in.len_usize() != 1usize
+                if hot.op == .mem_store or hot.flags.is_volatile or pkt.val_in.len_usize() != 1usize
+                    or pkt.val_out_tys.len_usize() != 1usize
                     or (rid == root and not copy.initialized) {
                     copies[i].valid.* = false;
                     continue;
                 }
                 let (simple, _) = single_state_chain_exact(graph, nid);
-                let offset = base.saturating_add(graph.packet_aux(pkt, 0usize).unwrap_or(0u32));
-                let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                let (disp, width)? = private_access(graph, hot.op, pkt) else {
+                    copies[i].valid.* = false;
+                    continue;
+                }
+                let offset = base.saturating_add(disp);
                 if not simple or not graph.env_of(nid).unwrap().is_empty() or offset >= copy.size or width > copy.size - offset
                     or (width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32) {
                     copies[i].valid.* = false;
@@ -345,14 +371,16 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 uses.try_push(LaneUse { node: id, object: i, lane: null })!;
                 continue;
             }
-            let load = hot.op == .mem_load;
+            let (disp, width)? = private_access(graph, hot.op, pkt) else {
+                objects[i].valid.* = false;
+                continue;
+            }
             let store = hot.op == .mem_store;
             let (simple, _) = single_state_chain_exact(graph, id);
-            let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
-            let off = base.saturating_add(graph.packet_aux(pkt, 0usize).unwrap_or(0u32));
-            if not simple or not (load or store) or pkt.aux.len_usize() != 2usize
+            let off = base.saturating_add(disp);
+            if not simple
                 or pkt.val_in.len_usize() != store.select(2usize, 1usize)
-                or pkt.val_out_tys.len_usize() != load.select(1usize, 0usize)
+                or pkt.val_out_tys.len_usize() != store.select(0usize, 1usize)
                 or off >= obj.size or width > obj.size - off
                 or (width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32) {
                 objects[i].valid.* = false;
@@ -442,14 +470,16 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         }
         let lane = lanes[index].*;
         let packet = graph.decode_packet(id).unwrap();
-        -- Keep all type and state ports verbatim. Only change the base
-        -- and displacement. Appending preserves the rollback snapshot.
+        -- Keep all type and state ports verbatim. Replace the trailing
+        -- addressing metadata with a zero-offset scalar access.
         let start = hot.data'bitvec[0..32].as(u32).as(usize);
-        let len = hot.data'bitvec[32..64].as(u32).as(usize);
-        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(len)!;
+        let len = packet.aux.start_usize() - start;
+        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(len + 2usize)!;
         for j in 0usize..len { words.try_push(graph.extra_word(start + j).unwrap())!; }
         words.set(packet.val_in.start_usize() - start, lane.storage.unwrap().raw_u32());
-        words.set(packet.aux.start_usize() - start, 0u32);
+        words.try_push(0u32)!;
+        words.try_push(lane.width)!;
+        if hot.op == .field_get { hot.op = .mem_load; }
         let fresh = graph.try_push_extra_words(words.as_slice())!;
         hot.data = pack2(fresh.start, fresh.len);
         graph.try_update_hot_row(id, hot)!;
