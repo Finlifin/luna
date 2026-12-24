@@ -351,7 +351,12 @@ fn pack_static_tables(layout: Elf64ImageLayout) -> Elf64ImageLayout {
             }
         }
         let shift = align_up(front, ELF_PAGE_SIZE) - layout.text_file_off;
-        let total = back + shift;
+        -- A BSS-only PT_LOAD has an empty file interval. If every table
+        -- precedes RX, anchor that empty interval at the aligned RX start
+        -- instead of extending the file to another page boundary. No RW
+        -- mapping reads those bytes. Its virtual page and size stay fixed.
+        let empty_rw = mask == 15u32 and layout.data_size == 0u64 and layout.text_size > 0u64;
+        let total = if empty_rw { layout.text_file_off + shift + layout.text_size } else { back + shift }
         continue while total >= best.total_file_bytes;
         for i in 0usize..sizes.len() {
             if builtin.math.bit_and(mask, 1u32.wrapping_shl(i.as(u32))) == 0u32 {
@@ -359,7 +364,7 @@ fn pack_static_tables(layout: Elf64ImageLayout) -> Elf64ImageLayout {
             }
         }
         best.text_file_off = layout.text_file_off + shift;
-        best.data_file_off = layout.data_file_off + shift;
+        best.data_file_off = if empty_rw { best.text_file_off } else { layout.data_file_off + shift }
         best.symtab_file_off = offsets[0usize].*;
         best.shdr_file_off = offsets[1usize].*;
         best.strtab_file_off = offsets[2usize].*;

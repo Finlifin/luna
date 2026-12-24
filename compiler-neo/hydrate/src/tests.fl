@@ -579,7 +579,10 @@ test static_link_packs_tables_without_rebasing_code_or_stripping_symbols {
     std.panic.assert_eq(layout.text_vaddr, full.layout.text_vaddr);
     std.panic.assert_eq(layout.data_vaddr, full.layout.data_vaddr);
     std.panic.assert_eq(layout.text_file_off, full.layout.text_file_off + ELF_PAGE_SIZE);
-    std.panic.assert_eq(layout.data_file_off, full.layout.data_file_off + ELF_PAGE_SIZE);
+    -- The empty RW interval needs no trailing page of file storage.
+    std.panic.assert_eq(layout.data_size, 0u64);
+    std.panic.assert_eq(layout.data_file_off, layout.text_file_off);
+    std.panic.assert_eq(layout.total_file_bytes, layout.text_file_off + layout.text_size);
     std.panic.assert_eq(read_u64(bytes, 40usize), layout.shdr_file_off);
     let shdr = layout.shdr_file_off.as(usize);
     let stride = SHDR_SIZE.as(usize);
@@ -592,6 +595,62 @@ test static_link_packs_tables_without_rebasing_code_or_stripping_symbols {
     }
     for i in 0usize..code.len() {
         std.panic.assert_eq(bytes[layout.text_file_off.as(usize) + i].*, code[i].*);
+    }
+}
+
+test static_bss_only_load_is_zero_filled_and_separate_from_text {
+    var strings = StringPool.new();
+    -- LEA rax, [rip + storage]. Add 42 to the initial word, read it
+    -- back and exit with the result. Exercise both forms of PT_LOAD.
+    let code = [
+        0x48u8, 0x8Du8, 0x05u8, 0u8, 0u8, 0u8, 0u8,
+        0x83u8, 0x00u8, 42u8, 0x8Bu8, 0x38u8,
+        0xB8u8, 231u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x05u8,
+    ];
+    let start = make_native_cgu(
+        strings.ref, 1u32, "_start", code.as_slice(), .text_hot, SECTION_FLAG_EXECUTABLE,
+        ["storage"].as_slice(), [direct_reloc(3u32, 0u32, .kind = R_X86_64_PC32)].as_slice(),
+        IpraFnSummary.empty(), Slice<u8>.empty(),
+    );
+    for kind in [SectionKind.bss_zero, SectionKind.data_rw] {
+        let data = make_native_cgu(
+            strings.ref, 2u32, "storage", [1u8, 0u8, 0u8, 0u8].as_slice(), kind, SECTION_FLAG_WRITABLE,
+            Slice<str>.empty(), Slice<CompactReloc>.empty(), IpraFnSummary.empty(), Slice<u8>.empty(),
+        );
+        let inputs = [start.as_slice(), data.as_slice()];
+        let cfg = LinkConfig.default_exec();
+        let image = unwrap_ok(link_path_parallel(inputs.as_slice(), strings.ref, cfg));
+        let streamed = unwrap_ok(link_path_streaming(inputs.as_slice(), strings.ref, StreamingLinkConfig {
+            link: cfg, mem_budget_bytes: 16384usize, max_chunk_bytes: 4096usize, separate_debug: false,
+        }));
+        std.panic.assert_eq(image.build_id, streamed.elf.build_id);
+        let debug = unwrap_ok(link_path_parallel(inputs.as_slice(), strings.ref, cfg.with_fast_debug_link()));
+        let layout = image.layout;
+        let elf = image.bytes.as_slice();
+        let rw = 64usize + 2usize * PHDR_SIZE.as(usize);
+        std.panic.assert_eq(read_u64(elf, rw + 8usize), layout.data_file_off);
+        std.panic.assert_eq(read_u64(elf, rw + 16usize), debug.layout.data_vaddr);
+        std.panic.assert_eq(read_u64(elf, rw + 32usize), layout.data_size);
+        std.panic.assert_eq(read_u64(elf, rw + 40usize), 4u64);
+        std.panic.assert_eq(layout.data_file_off % ELF_PAGE_SIZE, layout.data_vaddr % ELF_PAGE_SIZE);
+        std.panic.assert(layout.data_vaddr >= layout.text_vaddr + ELF_PAGE_SIZE);
+        if kind == .bss_zero {
+            std.panic.assert_eq(layout.data_size, 0u64);
+            std.panic.assert_eq(layout.total_file_bytes, layout.text_file_off + layout.text_size);
+            std.panic.assert(layout.data_file_off <= layout.total_file_bytes);
+        } else {
+            let shift = layout.text_file_off - debug.layout.text_file_off;
+            std.panic.assert_eq(layout.data_file_off, debug.layout.data_file_off + shift);
+            std.panic.assert_eq(read_u32(elf, layout.data_file_off.as(usize)), 1u32);
+        }
+        let path = std.fmt.format("/tmp/luna_hydrate_rw_{}", std.process.id());
+        let tmp = std.fmt.format("{}.tmp", path.as_str());
+        atomic_publish_file(path.as_str(), tmp.as_str(), elf, true).unwrap();
+        var cmd = Command.new(path.as_str());
+        let result = cmd.output();
+        let _ = linux.unlink_str(path.as_str());
+        let expected = if kind == .bss_zero { 42i32 } else { 43i32 }
+        std.panic.assert_eq(result.unwrap().status.code().unwrap(), expected);
     }
 }
 
