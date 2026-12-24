@@ -1456,6 +1456,33 @@ test native_opt_immediate_store_widths {
     assert_native_tpde_and_max_opt_exit("opt-immediate-stores", source, 42i32, .sysroot = "library");
 }
 
+test max_opt_float_conversions_saturate_narrow_unsigned_results {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn check32(x: f32, a: u8, b: u16, c: u32) -> bool {\n"
+        "    x.as(u8) == a and x.as(u16) == b and x.as(u32) == c\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn check64(x: f64, a: u8, b: u16, c: u32) -> bool {\n"
+        "    x.as(u8) == a and x.as(u16) == b and x.as(u32) == c\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while not check32(-1.0f32, 0u8, 0u16, 0u32);\n"
+        "    return 2i32 while not check64(254.99f64, 254u8, 254u16, 254u32);\n"
+        "    return 3i32 while not check32(256.75f32, 255u8, 256u16, 256u32);\n"
+        "    return 4i32 while not check64(65536.25f64, 255u8, 65535u16, 65536u32);\n"
+        "    return 5i32 while not check32(4294967040.0f32, 255u8, 65535u16, 4294967040u32);\n"
+        "    return 6i32 while not check32(4294967296.0f32, 255u8, 65535u16, 4294967295u32);\n"
+        "    return 7i32 while not check64(4294967295.5f64, 255u8, 65535u16, 4294967295u32);\n"
+        "    return 8i32 while not check32(0x7FC00001u32'bitvec.as(f32), 0u8, 0u16, 0u32);\n"
+        "    return 9i32 while not check64(0x7FF8000000000001u64'bitvec.as(f64), 0u8, 0u16, 0u32);\n"
+        "    return 10i32 while not check32(0x7F800000u32'bitvec.as(f32), 255u8, 65535u16, 4294967295u32);\n"
+        "    return 11i32 while not check64(0xFFF0000000000000u64'bitvec.as(f64), 0u8, 0u16, 0u32);\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("fp-saturate", source, 42i32, .sysroot = "library");
+}
+
 test max_opt_float_conversions_preserve_rounding_and_zero {
     let source =
         "^attrs.compilation.inline_never\n"

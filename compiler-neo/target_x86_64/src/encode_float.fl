@@ -1056,6 +1056,36 @@ where
                 self.try_movq_xr(x14, src)!;
                 self.try_cvttsd2si_r64x(dst, x14)!;
             },
+            .f32_to_u8_sat or .f64_to_u8_sat or .f32_to_u16_sat or .f64_to_u16_sat
+            or .f32_to_u32_sat or .f64_to_u32_sat => {
+                let single = kind matches .f32_to_u8_sat or .f32_to_u16_sat or .f32_to_u32_sat;
+                self.try_load_f_xmm(x14, src, single)!;
+                -- PXOR. MAX with zero as the second operand also selects
+                -- zero for unordered input. Both bounds then fit in i64.
+                self.try_sse_scalar_xx(0x66u8, 0xEFu8, x15, x15)!;
+                if single and kind != .f32_to_u32_sat {
+                    let limit = if kind == .f32_to_u8_sat { 255.0f32 } else { 65535.0f32 }
+                    self.try_maxss(x14, x15)!;
+                    self.try_mov_ri32(dst, limit'bitvec.as(u32))!;
+                    self.try_movd_xr(x15, dst)!;
+                    self.try_minss(x14, x15)!;
+                    self.try_cvttss2si_r64x(dst, x14)!;
+                } else {
+                    -- u32.MAX rounds up to 2^32 in f32. Widen first so
+                    -- the upper endpoint is exactly representable.
+                    if single { self.try_cvtss2sd(x14, x14)!; }
+                    let limit = when {
+                        kind == .f64_to_u8_sat => 255.0f64,
+                        kind == .f64_to_u16_sat => 65535.0f64,
+                        else => 4294967295.0f64,
+                    }
+                    self.try_maxsd(x14, x15)!;
+                    self.try_mov_ri64(dst, limit'bitvec.as(u64))!;
+                    self.try_movq_xr(x15, dst)!;
+                    self.try_minsd(x14, x15)!;
+                    self.try_cvttsd2si_r64x(dst, x14)!;
+                }
+            },
             .f32_to_u64 or .f64_to_u64 => {
                 let is_f32 = kind == .f32_to_u64;
                 let ge_lbl = self.try_alloc_label()!;

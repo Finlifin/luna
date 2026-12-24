@@ -1295,6 +1295,14 @@ pub enum FlowScalarConvKind {
     f64_to_i64 = 9,
     f32_to_u64 = 10,
     f64_to_u64 = 11,
+    -- Truncate toward zero, saturate at the destination width and map
+    -- NaN to zero. The result is already zero-extended to a full slot.
+    f32_to_u8_sat = 12,
+    f64_to_u8_sat = 13,
+    f32_to_u16_sat = 14,
+    f64_to_u16_sat = 15,
+    f32_to_u32_sat = 16,
+    f64_to_u32_sat = 17,
 }
 
 impl Clone for FlowScalarConvKind {
@@ -1355,6 +1363,12 @@ impl FlowScalarConvKind {
             .f64_to_i64 => "f64_to_i64",
             .f32_to_u64 => "f32_to_u64",
             .f64_to_u64 => "f64_to_u64",
+            .f32_to_u8_sat => "f32_to_u8_sat",
+            .f64_to_u8_sat => "f64_to_u8_sat",
+            .f32_to_u16_sat => "f32_to_u16_sat",
+            .f64_to_u16_sat => "f64_to_u16_sat",
+            .f32_to_u32_sat => "f32_to_u32_sat",
+            .f64_to_u32_sat => "f64_to_u32_sat",
         }
     }
 }

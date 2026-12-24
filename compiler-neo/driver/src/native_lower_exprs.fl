@@ -699,6 +699,19 @@ impl:exprs FlowLowerer {
                     return self.emit_scalar_conv(rid, kind, ty, cur, span, inst);
                 }
                 if is_signed_int_term(dst_term) or is_unsigned_int_term(dst_term) {
+                    -- The saturation bound belongs to the destination.
+                    -- Masking a converted u64 would wrap out-of-range values.
+                    if unsigned_narrow_mask(dst_term).is_some() {
+                        let kind = when {
+                            dst_term == TermId.ty_u8 and sfb == 32u32 => FlowScalarConvKind.f32_to_u8_sat,
+                            dst_term == TermId.ty_u8 => FlowScalarConvKind.f64_to_u8_sat,
+                            dst_term == TermId.ty_u16 and sfb == 32u32 => FlowScalarConvKind.f32_to_u16_sat,
+                            dst_term == TermId.ty_u16 => FlowScalarConvKind.f64_to_u16_sat,
+                            sfb == 32u32 => FlowScalarConvKind.f32_to_u32_sat,
+                            else => FlowScalarConvKind.f64_to_u32_sat,
+                        }
+                        return self.emit_scalar_conv(rid, kind, ty, cur, span, inst);
+                    }
                     let is_s = is_signed_int_term(dst_term);
                     let kind = when {
                         sfb == 32u32 and is_s => FlowScalarConvKind.f32_to_i64,
