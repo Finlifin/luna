@@ -11,3 +11,9 @@
 - `FixedBufferAllocator`：基于调用方传入 `RawBlock` 的非拥有式 bump 分配器，追踪活跃非零分配数量与尾块原地扩展／回收，并在容量耗尽时返回 `AllocErr.OutOfMemory`。
 - `ArenaAllocator<.Backing: Type = DefaultAllocator, quote .backing: lift *Backing = DefaultAllocator.default>`：基于侵入式链表块的组合式区域分配器，从运行时依赖的 `.backing` 分配器申请块，并在 `reset()` 或 `Drop` 时将全部块归还给 `.backing`。
 - `Box<T, .A: Type = DefaultAllocator, quote .allocator: lift *A = DefaultAllocator.default>`：采用运行时依赖类型的单所有权（`Once`）堆分配包装，在 `Drop` 时通过环境参数交付的 `allocator` 释放块而不在容器本体存储分配器指针（零存储开销），并提供 `new`、`into_inner`、`replace`、`set`、`get`、`address`、`layout`。
+
+## 中块复用
+
+普通对齐下，超过 32 KiB 且不超过 512 KiB 的请求使用一个段内连续的 1–8 个 64 KiB 切片。每个 2 MiB 段可分配 31 个切片。段池优先从最多两个保留物理页的段满足中块请求。空闲切片仍可用于小块页或相邻原地扩容，段整体解除映射前会从优先列表移除。复用页交给 `allocate_zeroed` 时显式清零。
+
+在仓库根目录运行 `python3 -B tests/allocator/check.py`，以 stage 0 和本地 sysroot 验证大小边界、清零、缩放和段回收。Linux x86-64 上另通过 procfs 检查突发释放后的 RSS 和重复写入时的轻微缺页。

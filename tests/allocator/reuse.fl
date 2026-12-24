@@ -1,0 +1,49 @@
+-- Phase boundaries let the parent sample minor faults and resident pages
+-- without including runtime startup or compiler work in the measurement.
+use builtin.fmt.ByteWriter;
+use std.io.stdout;
+use std.prelude.*;
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+fn mark(name: str) {
+    var msg = Vec<u8>.new();
+    msg.ref.write_str(name)! { _ => fail(), }
+    stdout().write_bytes(msg.ref)! { _ => fail(), }
+    let _? = std.io.read_byte(0i32)! { _ => fail(), } else { fail() }
+}
+
+fn filled(size: usize) -> Vec<u8> {
+    var buf = Vec<u8>.with_capacity(size);
+    unsafe {
+        builtin.mem.write_bytes(buf.ref.as_ptr(), 91u8, size);
+        buf.ref.set_len(size);
+    }
+    buf
+}
+
+pub fn main() -> i32 {
+    var live = Vec<Vec<u8>>.with_capacity(32usize);
+    var burst = Vec<Vec<u8>>.with_capacity(960usize);
+    for i in 0usize..32usize {
+        live.ref.push(filled(65536usize));
+        for j in 0usize..30usize {
+            burst.ref.push(filled(65536usize));
+        }
+    }
+    mark("peak\n");
+    burst.ref.clear();
+    mark("sparse\n");
+    for i in 0usize..256usize {
+        let buf = filled(131072usize);
+        if not (buf.ref.last() matches 91u8?) { fail() }
+    }
+    mark("reused\n");
+    for i in 0usize..live.ref.len() {
+        let buf? = live.ref.get_ref(i) else { fail() }
+        if not (buf.last() matches 91u8?) { fail() }
+    }
+    0i32
+}
