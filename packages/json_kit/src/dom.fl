@@ -21,6 +21,7 @@ use simd_json;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.prelude.*;
 use std.simd.{Mask, Simd, blsr64_fast, ctz64_usize, u8x16, u8x32, u8x64}
+use value.{JsonKind, JsonValue}
 use writer.{
     JsonRawSink,
     find_byte_fast,
@@ -1602,6 +1603,16 @@ unsafe fn emit_compact_raw_dispatch(ctx: *EmitCtx, root_idx: usize) -> Tuple<u8,
 -- ============================================================================
 -- Public `JsonDoc` API backed by compact 16B/12B/4B arrays
 -- ============================================================================
+fn node_kind(tag: u32) -> JsonKind {
+    return JsonKind.null_value while tag == TAG_NULL;
+    return JsonKind.boolean while tag == TAG_BOOL;
+    return JsonKind.integer while tag == TAG_INT;
+    return JsonKind.float while tag == TAG_FLOAT;
+    return JsonKind.string while tag == TAG_STRING;
+    return JsonKind.array while is_tag_array(tag);
+    JsonKind.object
+}
+
 pub struct JsonDoc
 where
     .A: Type = DefaultAllocator,
@@ -1612,7 +1623,7 @@ where
     string_slab: String<.A = A, .allocator = allocator>,
     array_items: Vec<u32, .A = A, .allocator = allocator>,
     object_entries: Vec<CompactEntry, .A = A, .allocator = allocator>,
-    root: JsonNodeId,
+    root_handle: JsonNodeId,
     trusted_padded: bool,
 }
 
@@ -1632,7 +1643,7 @@ where
             string_slab: String<.A = A, .allocator = alloc>.new(),
             array_items: Vec<u32, .A = A, .allocator = alloc>.new(),
             object_entries: Vec<CompactEntry, .A = A, .allocator = alloc>.new(),
-            root: JsonNodeId.new(0usize),
+            root_handle: JsonNodeId.new(0usize),
             trusted_padded: false,
         }
     }
@@ -1725,11 +1736,24 @@ where
 
     pub fn set_root(*self, root: JsonNodeId) {
         self.trusted_padded.* = false;
-        self.root.* = root;
+        self.root_handle.* = root;
+    }
+
+    pub fn root(*self) -> &self JsonValue<Self> {
+        JsonValue<Self> { doc: self, id: self.root_id() }
+    }
+
+    pub fn at_pointer(*self, path: str) -> &self !JsonErr JsonValue<Self> {
+        JsonValue<Self> { doc: self, id: self.pointer(path)! }
+    }
+
+    fn kind_at(*self, id: JsonNodeId) -> JsonKind {
+        let node? = self.nodes.get(id.index()) else { return JsonKind.missing; }
+        node_kind(node.tag)
     }
 
     pub fn root_id(*self) -> JsonNodeId {
-        self.root.*
+        self.root_handle.*
     }
 
     pub fn node_count(*self) -> usize {
@@ -1835,6 +1859,16 @@ where
         }
     }
 
+    pub fn object_entry_key(*self, id: JsonNodeId, index: usize) -> &self.string_slab.buffer() ?str {
+        let entry? = self.object_entry_at(id, index) else { return null; }
+        self.span_str(entry.key())
+    }
+
+    pub fn object_entry_value(*self, id: JsonNodeId, index: usize) -> ?JsonNodeId {
+        let entry? = self.object_entry_at(id, index) else { return null; }
+        entry.value()
+    }
+
     pub fn get_field(*self, id: JsonNodeId, key: str) -> ?JsonNodeId {
         let cn? = self.nodes.get(id.index()) else { return null; }
         return null while not is_tag_object(cn.tag);
@@ -1861,11 +1895,11 @@ where
     -}
     pub fn pointer(*self, ptr: str) -> !JsonErr ?JsonNodeId {
         let total = ptr.byte_length();
-        return self.root.* while total == 0u64;
+        return self.root_handle.* while total == 0u64;
         let first? = ptr.byte(0u64) else { return error JsonErr.InvalidPointer; }
         return error JsonErr.InvalidPointer while first != 47u8;
 
-        var current = self.root.*;
+        var current = self.root_handle.*;
         var pos: u64 = 1u64;
         var found_path = true;
 
@@ -2090,7 +2124,7 @@ where
                 resume_off: 0usize,
                 err: EMIT_OK,
             }
-            let (rc, written) = unsafe { emit_compact_raw_dispatch(ctx.ref, self.root.index()) }
+            let (rc, written) = unsafe { emit_compact_raw_dispatch(ctx.ref, self.root_handle.index()) }
             if rc == EMIT_OOM {
                 out.write_byte(0u8)!;
                 return;
@@ -2102,7 +2136,7 @@ where
             }
             return;
         }
-        self.emit_node_impl(self.root.*, out, pretty, indent, 0usize)
+        self.emit_node_impl(self.root_handle.*, out, pretty, indent, 0usize)
     }
 
     fn to_json_string_alloc(*self, pretty: bool, indent: usize) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {
@@ -6958,7 +6992,7 @@ where
         string_slab: string_slab,
         array_items: items,
         object_entries: entries,
-        root: JsonNodeId.new(res.root_idx.as(usize)),
+        root_handle: JsonNodeId.new(res.root_idx.as(usize)),
         trusted_padded: has_pad64,
     }
 }
@@ -7072,7 +7106,7 @@ where
     unescape_slab: String<.A = A, .allocator = allocator>,
     array_items: Vec<u32, .A = A, .allocator = allocator>,
     object_entries: Vec<CompactEntry, .A = A, .allocator = allocator>,
-    root: JsonNodeId,
+    root_handle: JsonNodeId,
 }
 
 impl JsonBorrowedDoc<.A = A, .allocator = alloc>
@@ -7081,8 +7115,21 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub fn root(*self) -> &self JsonValue<Self> {
+        JsonValue<Self> { doc: self, id: self.root_id() }
+    }
+
+    pub fn at_pointer(*self, path: str) -> &self !JsonErr JsonValue<Self> {
+        JsonValue<Self> { doc: self, id: self.pointer(path)! }
+    }
+
+    fn kind_at(*self, id: JsonNodeId) -> JsonKind {
+        let node? = self.nodes.get(id.index()) else { return JsonKind.missing; }
+        node_kind(node.tag)
+    }
+
     pub fn root_id(*self) -> JsonNodeId {
-        self.root.*
+        self.root_handle.*
     }
 
     pub fn node_count(*self) -> usize {
@@ -7237,10 +7284,10 @@ where
 
     pub fn pointer(*self, ptr: str) -> !JsonErr ?JsonNodeId {
         let total = ptr.byte_length();
-        return self.root.* while total == 0u64;
+        return self.root_handle.* while total == 0u64;
         let first? = ptr.byte(0u64) else { return error JsonErr.InvalidPointer; }
         return error JsonErr.InvalidPointer while first != 47u8;
-        var current = self.root.*;
+        var current = self.root_handle.*;
         var pos: u64 = 1u64;
         var found_path = true;
         while true {
@@ -7374,11 +7421,11 @@ where
         var raw = Vec<u8, .A = A, .allocator = alloc>.new();
         var sink = JsonRawSink.for_vec(raw.ref);
         if sink.is_supported() {
-            let r = self.write_node_compact(self.root.*, sink.ref);
+            let r = self.write_node_compact(self.root_handle.*, sink.ref);
             sink.sync_len(raw.ref);
             detach_ser_alloc_res(r)!;
         } else {
-            detach_ser_alloc_res(self.write_node_compact(self.root.*, raw.ref))!;
+            detach_ser_alloc_res(self.write_node_compact(self.root_handle.*, raw.ref))!;
         }
         unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(raw) }
     }
@@ -7668,7 +7715,7 @@ where
         unescape_slab: slab_str,
         array_items: items,
         object_entries: entries,
-        root: JsonNodeId.new(res.root_idx.as(usize)),
+        root_handle: JsonNodeId.new(res.root_idx.as(usize)),
     }
 }
 

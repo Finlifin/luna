@@ -9,7 +9,17 @@
 -}
 pub use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_into, to_json_string, to_json_vec, to_json_writer}
 pub use deriving.{deserialize_json, from_json, json_schema, serialize_json, without_allocation}
-pub use dom.{JsonBorrowedDoc, JsonDoc, JsonEntry, JsonNode, JsonNodeId, JsonSpan, parse_json, parse_json_borrowed, write_escaped_json_str}
+pub use dom.{
+    JsonBorrowedDoc,
+    JsonDoc,
+    JsonEntry,
+    JsonNode,
+    JsonNodeId,
+    JsonSpan,
+    parse_json,
+    parse_json_borrowed,
+    write_escaped_json_str,
+}
 pub use errors.JsonErr;
 pub use reader.{JsonCursorAlloc, JsonRawReader, RawKeySpan}
 pub use scanner.{JsonScanner, JsonToken, JsonTokenKind, JsonTokenSpan, is_json_ws, on_json_token, scan_json_stream}
@@ -29,6 +39,7 @@ pub use serialization.{
     SerializeErr,
 }
 pub use std.string.CowStr as JsonStr;
+pub use value.{JsonDocument, JsonEntries, JsonKind, JsonValue, JsonValues}
 pub use writer.JsonRawSink;
 
 use conformance_tests;
@@ -1043,4 +1054,40 @@ test json_borrowed_dom_zero_copy_and_escapes {
         expect(a.to_bits() == b.to_bits());
         fi = fi.wrapping_add(1usize);
     }
+}
+
+test json_value_navigation {
+    let input = "{\"users\":[{\"name\":\"Ada\",\"id\":7}],\"x\":null,\"x\":false}";
+    let doc = parse_json(input).unwrap();
+    let root = doc.root();
+    let users = root.get("users");
+    std.panic.assert(users.len() matches 1usize?);
+    std.panic.assert(users.at(0usize).get("name").as_str().unwrap() == "Ada");
+    std.panic.assert(users.at(1usize).get("id").is_missing());
+    std.panic.assert(root.kind() matches .object);
+    std.panic.assert(root.key_at(1usize).unwrap() == "x");
+    std.panic.assert(root.value_at(1usize).is_null());
+    std.panic.assert(root.get("x").as_bool() matches false?);
+    std.panic.assert(doc.at_pointer("/users/0/id").unwrap().as_i64() matches 7i64?);
+    let borrowed = parse_json_borrowed(input).unwrap();
+    std.panic.assert(borrowed.root().get("users").at(0usize).get("name").as_str().unwrap() == "Ada");
+    var count = 0usize;
+    for (key, value) in borrowed.root().entries() {
+        if key == "x" {
+            std.panic.assert(value.is_null() == (count == 0usize));
+            count += 1usize;
+        }
+    }
+    std.panic.assert(count == 2usize);
+    var sum = 0i64;
+    for user in users.values() {
+        sum += user.get("id").as_i64().unwrap();
+    }
+    std.panic.assert(sum == 7i64);
+    std.panic.assert(doc.at_pointer("no slash") matches error .InvalidPointer);
+    std.panic.assert(borrowed.at_pointer("/absent").unwrap().is_missing());
+    var arena = ArenaAllocator.new();
+    let extra = parse_json_borrowed<.A = ArenaAllocator, .allocator = arena.ref>("{\"a\\u002fb\":1.5}")! { _ => fail(), }
+    std.panic.assert(extra.root().key_at(0usize).unwrap() == "a/b");
+    std.panic.assert(extra.at_pointer("/a~1b").unwrap().as_f64() matches 1.5f64?);
 }
