@@ -15438,7 +15438,9 @@ test private_dispatch_requires_complete_local_initialization_and_state {
     -- arms and slots, and a nonconstant or displaced discriminator.
     -- Also preserve a load and store preceding construction, and
     -- reject intervening, volatile or aliasing memory operations.
-    for mode in 0usize..16usize {
+    -- A checked subtraction must stay between the read and write.
+    -- A control transfer in the same position prevents threading.
+    for mode in 0usize..18usize {
         var g = FlowGraph.new(test_phys_key(937u32), SymId.empty);
         let read = g.push_state_chain(StateChainKind.mem_disjoint(0u32));
         let both = [StateChainId.root_io, read];
@@ -15515,14 +15517,35 @@ test private_dispatch_requires_complete_local_initialization_and_state {
                         [0u32, 8u32].as_slice()),
                 }, w8_cold(), RuntimeEnvId.empty);
                 let loaded = FlowValId.out_at(before.raw_u32()).unwrap();
+                effects.push(before);
+                if mode >= 16usize {
+                    var flags = FlowNodeFlags.PURE_PACKET;
+                    flags.no_trap = false;
+                    let none = Slice<StateChainId>.empty();
+                    let step = if mode == 16usize {
+                        FlowNodeHotRow {
+                            op: .int_binary, flags: flags, region: dest, result_ty: word,
+                            data: g.encode_packet([loaded, payload].as_slice(), none, [word].as_slice(), none,
+                                [FlowIntBinOp.int_sub.code(), OverflowMode.checked_trap.code()].as_slice()),
+                        }
+                    } else {
+                        FlowNodeHotRow {
+                            op: .early_exit, flags: FlowNodeFlags.PURE_PACKET, region: dest, result_ty: word,
+                            data: g.encode_packet([loaded].as_slice(), none, empty, none, Slice<u32>.empty()),
+                        }
+                    }
+                    effects.push(g.append_node(step, w8_cold(), RuntimeEnvId.empty));
+                }
                 let write = g.append_node(FlowNodeHotRow {
                     op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: dest, result_ty: unit,
                     data: g.encode_packet([address, loaded].as_slice(), io.as_slice(), empty, io.as_slice(),
                         [8u32, 8u32].as_slice()),
                 }, w8_cold(), RuntimeEnvId.empty);
-                effects.push(before);
                 effects.push(write);
-                arm.nodes = if mode == 13usize {
+                arm.nodes = if mode >= 16usize {
+                    g.push_extra_words([before.raw_u32(), effects[1usize].raw_u32(), write.raw_u32(),
+                        tag.raw_u32(), set.raw_u32(), data.raw_u32()].as_slice())
+                } else if mode == 13usize {
                     g.push_extra_words([tag.raw_u32(), set.raw_u32(), before.raw_u32(),
                         write.raw_u32(), data.raw_u32()].as_slice())
                 } else {
@@ -15584,7 +15607,7 @@ test private_dispatch_requires_complete_local_initialization_and_state {
         let _ = verify_flow_graph(g.ref).unwrap();
         let packet = g.decode_packet(owner).unwrap();
         if mode >= 12usize {
-            let dest = if mode == 12usize { found } else { yes }
+            let dest = if mode == 12usize or mode == 16usize { found } else { yes }
             let region = g.region_row(dest).unwrap();
             let start = region.nodes.start_usize() + (if mode == 13usize { 2usize } else { 0usize });
             for k in 0usize..effects.len() {
@@ -15593,10 +15616,17 @@ test private_dispatch_requires_complete_local_initialization_and_state {
                 std.panic.assert(g.hot_row(id).unwrap().region == dest);
                 std.panic.assert(not g.flags_of(id).unwrap().is_dead);
             }
+            if mode == 16usize {
+                let step = effects[1usize].*;
+                std.panic.assert(not g.flags_of(step).unwrap().no_trap);
+                let pkt = g.decode_packet(step).unwrap();
+                std.panic.assert(g.packet_aux(pkt, 1usize) == OverflowMode.checked_trap.code());
+                std.panic.assert(g.packet_val_in(pkt, 1usize) == payload);
+            }
             std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.mem_load), 1usize);
             std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.mem_store), 5usize);
         }
-        if mode == 0usize or mode == 11usize or mode == 12usize {
+        if mode == 0usize or mode == 11usize or mode == 12usize or mode == 16usize {
             std.panic.assert_eq(report.switches_folded, 1u32);
             std.panic.assert_eq(g.hot_row(owner).unwrap().op, FlowOpKind.gamma_branch);
             std.panic.assert_eq(g.packet_val_in(packet, 0usize).unwrap(), pred);

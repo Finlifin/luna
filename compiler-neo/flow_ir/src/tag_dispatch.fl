@@ -16,7 +16,7 @@ use local_cse.index_local_uses;
 use graph.{FlowGraph, FlowRegionRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId}
 use ops.{
-    FLOW_AGG_PACK_MAGIC, FlowPacket, purity_rank,
+    FLOW_AGG_PACK_MAGIC, FlowIntBinOp, FlowPacket, OverflowMode, purity_rank,
     unpack_agg_field_bit_off, unpack_agg_field_bit_width,
 }
 use sccp.{
@@ -279,8 +279,18 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
             }
             return false while not present;
         } else if hot.op != .mem_load {
-            return false while not hot.flags.no_trap or hot.flags.has_state_edge
-                or purity_rank(hot.flags.purity()) < 4u8;
+            return false while hot.flags.has_state_edge or purity_rank(hot.flags.purity()) < 4u8
+                or hot.op == .early_exit or hot.op == .runtime_trap;
+            continue while hot.flags.no_trap;
+            -- Checked arithmetic stays under the same predicate. Keep
+            -- the original trap and its order relative to every access.
+            return false while not address or hot.op != .int_binary;
+            let pkt? = graph.decode_packet(id) else { return false; }
+            return false while pkt.val_in.len != 2u32 or pkt.aux.len != 2u32
+                or graph.packet_aux(pkt, 1usize) != OverflowMode.checked_trap.code();
+            let op = graph.packet_aux(pkt, 0usize);
+            return false while op != FlowIntBinOp.int_add.code() and op != FlowIntBinOp.int_sub.code()
+                and op != FlowIntBinOp.int_mul.code();
         }
     }
     true
