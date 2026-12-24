@@ -5,7 +5,7 @@
     `pwrite`) / Path 2 (zero-roundtrip parallel) / Path 3 (bounded streaming) ELF64
     hydration.
 -}
-use luna_base.{Digest256, SymId, deliver_domain_alloc, str_as_bytes}
+use luna_base.{Digest128, Digest256, SymId, deliver_domain_alloc, str_as_bytes}
 use luna_fcu.Fcu;
 use luna_hydrate.{
     DirtyCguPatch,
@@ -405,6 +405,7 @@ fn hydrate_and_publish_elf64(
     backend: BackendKind,
     opts: SessionOptions,
     output_path: str,
+    .image_digest: ?*Digest128 = null,
 ) -> !DriverErr void
 where
     requires separated(fc, products),
@@ -474,6 +475,11 @@ where
         },
     }
     publish_file_atomic(output_path, out.bytes.as_slice(), true)!;
+    -- Bind the receipt to our own linked bytes even when two publishers
+    -- race for the same destination.
+    if image_digest is dst? do {
+        dst.* = Digest128.fast_hash_bytes(out.bytes.as_slice());
+    }
 
     if eff_mode == .hotpatch {
         let hp_state = build_rebased_hotpatch_state(fc, products, order.as_slice(), link_cfg)!;

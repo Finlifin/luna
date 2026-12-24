@@ -960,6 +960,58 @@ test p13_wave5_loop_inversion_single_latch_and_zero_iter_correctness {
     std.panic.assert_eq(count_substr(ss_mach, "x86.jcc_"), 2usize);
 }
 
+test p13_exact_executable_reuse_validates_build_and_output {
+    let root = semantic.upstream_cache_fixture("exact-elf");
+    let app = join_paths(root.as_str(), "app");
+    let dep = join_paths(root.as_str(), "dep/src/lib.fl");
+    let cache = join_paths(root.as_str(), "cache");
+    let bin = join_paths(root.as_str(), "cache/program");
+    let original = std.fs.read_str(dep.as_str()).unwrap();
+    let cmd = DriverCommand.build_cmd(.native_object);
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    for i in 0usize..backends.len() {
+        var opts = SessionOptions.default_options();
+        opts.no_sysroot = true;
+        opts.backend = backends[i].*;
+        opts.opt_level = if i == 0usize { 0u8 } else { 3u8 }
+        var engine = DriverEngine.new(opts);
+        let req = SemanticRequest {
+            path: app.as_str(), output: bin.as_str(), cache_dir: cache.as_str(),
+            link_args: Slice<str>.empty(),
+        }
+        let cold = engine.execute_semantic(cmd, req).unwrap();
+        std.panic.assert_eq(cold.exit_code, 0i32);
+        var sources = SourceMap.new();
+        var strings = StringPool.new();
+        let proj = project.read_project(req, opts, sources.ref, strings.ref).unwrap();
+        std.panic.assert(native_hotpatch.can_reuse_executable(proj.ref, cmd, req, opts));
+        std.panic.assert(native_hotpatch.matches_executable(proj.ref, req, opts));
+        opts.no_cache = true;
+        std.panic.assert(not native_hotpatch.can_reuse_executable(proj.ref, cmd, req, opts));
+        opts.no_cache = false;
+        opts.opt_size = 1u8;
+        std.panic.assert(not native_hotpatch.matches_executable(proj.ref, req, opts));
+        opts.opt_size = 0u8;
+        let warm = engine.execute_semantic(cmd, req).unwrap();
+        std.panic.assert_eq(warm.exit_code, 0i32);
+        std.panic.assert_eq(run_built_elf(bin.as_str()), 42i32);
+        std.fs.write_str(bin.as_str(), "overwritten").unwrap();
+        std.panic.assert(not native_hotpatch.matches_executable(proj.ref, req, opts));
+        let restored = engine.execute_semantic(cmd, req).unwrap();
+        std.panic.assert_eq(restored.exit_code, 0i32);
+        std.panic.assert_eq(run_built_elf(bin.as_str()), 42i32);
+        std.fs.write_str(dep.as_str(), "pub struct Pair { pub a: u32, pub b: u32 } "
+            "impl Pair { pub fn sum(*self) -> u32 { self.a.* + self.b.* } } "
+            "pub fn add_const(comptime k: u32, x: u32) -> u32 { x + k } "
+            "pub fn helper(x: u32) -> u32 { x - 1u32 }").unwrap();
+        let edited = engine.execute_semantic(cmd, req).unwrap();
+        std.panic.assert_eq(edited.exit_code, 0i32);
+        std.panic.assert_eq(run_built_elf(bin.as_str()), 40i32);
+        std.fs.write_bytes(dep.as_str(), original.ref).unwrap();
+    }
+    semantic.cleanup_upstream_fixture(root.as_str());
+}
+
 fn matches_disk_build(req: SemanticRequest, opts: SessionOptions) -> bool {
     var sources = SourceMap.new();
     var strings = StringPool.new();

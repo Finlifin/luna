@@ -448,7 +448,11 @@ fn snapshot_path(
     h.write_u64(output_path.len().as(u64));
     h.write_str(output_path);
     let key_hex = digest128_hex(h.finish_128());
-    let fname = std.fmt.format("flhp_{}.snap", key_hex.as_str());
+    let fname = if opts.hydrate_mode == .hotpatch {
+        std.fmt.format("flhp_{}.snap", key_hex.as_str())
+    } else {
+        std.fmt.format("flnative_{}.receipt", key_hex.as_str())
+    }
     join_paths(cache_dir, fname.as_str()).into_string()
 }
 
@@ -1305,9 +1309,9 @@ fn receipt_config(proj: *Project, opts: SessionOptions, req: SemanticRequest, pa
 }
 
 fn publish_project_receipt(
-    proj: *Project, opts: SessionOptions, req: SemanticRequest, path: str, abi: Digest128, index: Digest128,
+    proj: *Project, opts: SessionOptions, req: SemanticRequest, path: str,
+    abi: Digest128, index: Digest128, image_digest: Digest128,
 ) {
-    let image? = read_file_exact_bytes(path) else { return; }
     let spath = snapshot_path(req.cache_dir, opts, req, path, abi);
     var record = Vec<u8>.with_capacity(88usize);
     push_u32_le(record.ref, PROJECT_RECEIPT);
@@ -1315,7 +1319,7 @@ fn publish_project_receipt(
     push_d256(record.ref, proj.key.*);
     push_d128(record.ref, receipt_config(proj, opts, req, path, abi));
     push_d128(record.ref, index);
-    push_d128(record.ref, Digest128.fast_hash_bytes(image.as_slice()));
+    push_d128(record.ref, image_digest);
     let _ = native_pipeline_hydrate
         .publish_file_atomic(spath.as_str(), record.as_slice(), false, .durability_fsync = false)! {
         _ => return,
@@ -1330,10 +1334,66 @@ fn matches_project_receipt(
         or read_u32_le_at(record, 4usize) != PROJECT_RECEIPT_VERSION
         or read_d256_slice_at(record, 8usize) != proj.key.*
         or not d128_eq_slice_at(record, 40usize, receipt_config(proj, opts, req, path, abi));
-    let hp? = read_file_exact_bytes(hp_path) else { return false; }
-    return false while not d128_eq_slice_at(record, 56usize, Digest128.fast_hash_bytes(hp.as_slice()));
+    let index = if opts.hydrate_mode == .hotpatch {
+        let hp? = read_file_exact_bytes(hp_path) else { return false; }
+        Digest128.fast_hash_bytes(hp.as_slice())
+    } else {
+        let compiler? = compiler_stamp() else { return false; }
+        compiler
+    }
+    return false while not d128_eq_slice_at(record, 56usize, index);
     let image? = read_file_exact_bytes(path) else { return false; }
     d128_eq_slice_at(record, 72usize, Digest128.fast_hash_bytes(image.as_slice()))
+}
+
+-- A non-patchable build can only skip work on an exact project hit.
+-- The compiler file identity also invalidates local builds with unchanged ABI.
+fn compiler_stamp() -> ?Digest128 {
+    let stamp = stat_file_stamp("/proc/self/exe")?;
+    var h = FastHasher128.new();
+    h.write_str("native-receipt/v1");
+    h.write_u64(stamp.dev);
+    h.write_u64(stamp.ino);
+    h.write_u64(stamp.size);
+    h.write_u64(stamp.ctime_sec'bitvec.as(u64));
+    h.write_u64(stamp.ctime_nsec'bitvec.as(u64));
+    h.finish_128()
+}
+
+fn can_reuse_executable(proj: *Project, cmd: DriverCommand, req: SemanticRequest, opts: SessionOptions) -> bool {
+    cmd == .build_cmd(.native_object) and not opts.no_cache
+        and (opts.backend == .tpde or opts.backend == .max_opt)
+        and (opts.hydrate_mode == .parallel or opts.hydrate_mode == .auto_mode)
+        and opts.hydrate_mem_budget == 0u64 and not opts.separate_debug
+        and not req.emit_only and not req.cache_dir.is_empty() and not req.path.is_empty()
+        and req.expression.is_empty() and req.linker.is_empty()
+        and (req.link_args.is_none() or req.link_args.unwrap().is_empty())
+        and proj.roots.len() == 1usize
+}
+
+fn persist_executable(proj: *Project, req: SemanticRequest, opts: SessionOptions, image_digest: Digest128) {
+    return while image_digest == Digest128.ZERO;
+    let stamp? = compiler_stamp() else { return; }
+    let path = native_build.destination(req, "")! { _ => return, }
+    std.fs.create_dir_all(req.cache_dir)! { _ => return, }
+    publish_project_receipt(proj, opts, req, path.as_str(), compiler_abi_hash(opts.target), stamp, image_digest);
+}
+
+fn matches_executable(proj: *Project, req: SemanticRequest, opts: SessionOptions) -> bool {
+    let path = native_build.destination(req, "")! { _ => return false, }
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var st = std.os.linux.LinuxStat.zeroed();
+        let rc = std.os.linux.stat_str(path.as_str(), st.ref, false);
+        return false while std.os.linux.is_syscall_err(rc)
+            or bit_and(st.mode(), std.os.linux.S_IFMT) != std.os.linux.S_IFREG
+            or bit_and(st.mode(), 0x40u32) == 0u32;
+    } else {
+        return false;
+    }
+    let abi = compiler_abi_hash(opts.target);
+    let spath = snapshot_path(req.cache_dir, opts, req, path.as_str(), abi);
+    let record? = read_file_exact_bytes(spath.as_str()) else { return false; }
+    matches_project_receipt(record.as_slice(), proj, opts, req, path.as_str(), "", abi)
 }
 
 fn persist_hotpatch_snapshot(
@@ -1358,7 +1418,9 @@ fn persist_hotpatch_snapshot(
         _ => return,
     }
     if not isolated_project(proj) {
-        publish_project_receipt(proj, opts, req, output_path, abi_hash, flpatch_digest);
+        let image? = read_file_exact_bytes(output_path) else { return; }
+        publish_project_receipt(proj, opts, req, output_path, abi_hash, flpatch_digest,
+            Digest128.fast_hash_bytes(image.as_slice()));
         return;
     }
 

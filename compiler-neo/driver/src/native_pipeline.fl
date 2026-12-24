@@ -11,7 +11,7 @@
 -}
 use codegen.Bindings;
 use linker.Scratch;
-use luna_base.{DeclId, PackageId, SymId, str_as_bytes}
+use luna_base.{Digest128, DeclId, PackageId, SymId, str_as_bytes}
 use luna_fcu.Fcu;
 use luna_flow_ir.FlowDisplay;
 use luna_mach_ir.MachFuncDisplay;
@@ -201,6 +201,7 @@ fn execute(
     bindings: *Bindings,
     log: *String,
     .proj: ?*Project = null,
+    .image_digest: ?*Digest128 = null,
     .sources: ?*SourceMap = null,
     .prof: ?*timings.PhaseTimings = null,
 ) -> !DriverErr i32
@@ -284,7 +285,7 @@ where
 
     let output = native_build.destination(req, "")!;
     let t_hyd = timings.mark_opt(prof);
-    hydrate_and_publish_elf64(fc, products.ref, backend, opts, output.as_str())!;
+    hydrate_and_publish_elf64(fc, products.ref, backend, opts, output.as_str(), .image_digest = image_digest)!;
     timings.add_hydrate_us(prof, t_hyd);
     if proj is p? do {
         if sources is srcs? do {
