@@ -82,6 +82,20 @@ impl:rows Binder {
             -- Reuse a completed value directly instead of manufacturing
             -- an open slot for each reference to the same constant.
             return error ElabErr.InvalidType while not local.is_comptime;
+            -- Inline iteration has a physical local but no initializer
+            -- instruction. Each unrolled body has a distinct ordinal.
+            -- Match by slot after lexical lookup so shadowing still wins.
+            if self.inline_indices.* is indices? do {
+                for i in 0usize..indices.len() {
+                    let bound = indices[i].*;
+                    continue while bound.slot != idx;
+                    let n = bound.value;
+                    if n >= i32.MIN.as(i128) and n <= i32.MAX.as(i128) {
+                        return self.fc.*.pool.alloc_term(RawTermTag.val_int, n.as(i32)'bitvec.as(u32));
+                    }
+                    return literals.wide_integer(self.fc.*, n.unsigned_abs(), n < 0i128);
+                }
+            }
             if not local.is_param {
                 let body = unit.body.body;
                 if expr_stage.local_binding(body, idx, body.expr_count()) is pair? do {

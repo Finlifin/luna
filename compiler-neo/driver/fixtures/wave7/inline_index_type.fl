@@ -1,0 +1,23 @@
+fn fill(p: *T)
+where
+    T: Type,
+    requires Type.predicates.is_tuple(T),
+{
+    inline for i in 0usize..T.arity() {
+        const E = T.ElementType(i);
+        let slot = p.elem_ptr(i);
+        inline if E == u64 {
+            unsafe { builtin.mem.write(slot, 23u64); }
+        }
+        inline if E == u8 {
+            unsafe { builtin.mem.write(slot, 19u8); }
+        }
+    }
+}
+
+pub fn main() -> i32 {
+    var pair = (0u8, 0u64);
+    fill(pair.ref);
+    let (a, b) = pair;
+    a.as(i32) + b.as(i32)
+}

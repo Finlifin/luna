@@ -32,3 +32,7 @@ test native_reflected_enum_pointers_select_only_active_payload_fields {
 test native_reflected_enum_operations_preserve_tag_and_payload_order {
     expect_example("compiler-neo/driver/fixtures/wave7/derived_enum_ops.fl", 0i32);
 }
+
+test native_inline_indices_substitute_in_dependent_method_results {
+    expect_example("compiler-neo/driver/fixtures/wave7/inline_index_type.fl", 42i32);
+}

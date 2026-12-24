@@ -166,6 +166,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let unit = self.unit.*;
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.evidence = unit;
+        if not self.indices.is_empty() { binder.inline_indices = self.indices.as_slice(); }
         if self.input.default_owner.*.is_some() {
             binder.scope_start = self.scope_start.*;
         }
