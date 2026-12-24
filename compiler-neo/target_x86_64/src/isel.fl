@@ -15,9 +15,10 @@
 use abi.{AbiRegSpec, CallingConv}
 use errors.X86CodegenErr;
 use isa.IsaFeatureMask;
+use frame_values.try_forward_frame_values;
 use isel_state.IselState;
 use luna_base.deliver_domain_alloc;
-use luna_flow_ir.{FlowGraph, FlowValId}
+use luna_flow_ir.{FlowGraph, FlowNodeId, FlowValId}
 use luna_mach_ir.{FrameBudget, MachBlockId, MachCallConv, MachFunc, MachInstId, MachOperand, PhysLoc, SpillSlotId, VReg}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -547,7 +548,7 @@ pure fn to_mach_cc(cc: CallingConv) -> MachCallConv {
 -- Keep frame references symbolic through scheduling and allocation.
 -- A slot address is immutable in strict SSA. Fold each use independently:
 -- calls and value operands still require the actual address register.
-fn try_fold_frame_bases(func: *MachFunc<.A = A, .allocator = alloc>) -> !AllocErr void
+fn try_fold_frame_bases(func: *MachFunc<.A = A, .allocator = alloc>, .forward: bool = false) -> !AllocErr void
 where
     A :- Allocator,
     quote alloc: lift *A,
@@ -587,6 +588,7 @@ where
         let slot? = homes[v.index()].* else { continue; }
         func.operands.set(start + pos, MachOperand.slot_ref(slot, base.reg_class));
     }
+    if forward { try_forward_frame_values(func, homes.as_slice())!; }
 }
 
 {- Track 2 entry point: lower `FlowGraph` into strict-SSA `MachFunc` + `SplKind` tree. -}
@@ -661,7 +663,19 @@ where
     st.try_preanalyze_isel_flow(graph)!;
     let (_, _, root_spl) = st.try_lower_region_to_mach(graph, root_rid, 0u16, false, .in_tail_pos = true)!;
     st.func.spl_root = root_spl;
-    try_fold_frame_bases(st.func.ref)!;
+    -- Volatility is a FlowIR property, lost when a copy becomes a
+    -- sequence of ordinary machine moves. Keep such functions intact.
+    var forward = st.func.spill_slot_count() != 0usize;
+    if forward {
+        for i in 0usize..graph.node_count() {
+            let flags = graph.flags_of(FlowNodeId.from_index(i).unwrap()).unwrap();
+            if flags.is_volatile or flags.has_dialect_ext {
+                forward = false;
+                break;
+            }
+        }
+    }
+    try_fold_frame_bases(st.func.ref, .forward = forward)!;
     st.func
 }
 

@@ -1,0 +1,192 @@
+{-
+    After frame-base folding, aggregate copies expose individual scalar
+    lanes. Forward a lane while its defining SSA value is still known.
+    Only private locals whose complete use set is understood participate.
+-}
+use isel.X86MachOp;
+use luna_base.ExtraSlice;
+use luna_mach_ir.{MachFunc, MachInstFlags, MachOperand, SpillSlotId}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+struct Local {
+    eligible: bool,
+    read: bool = false,
+}
+
+derive Clone, Copy for Local;
+
+struct Word {
+    block: usize,
+    slot: u32,
+    offset: u32,
+    width: u32,
+    src: MachOperand,
+}
+
+derive Clone, Copy for Word;
+
+pure fn width_of(op: X86MachOp) -> u32 {
+    op match {
+        .mov_rm64 or .mov_mr64 or .mov_mi64 => 8u32,
+        .mov_rm32 or .mov_mr32 or .mov_mi32 => 4u32,
+        .movzx_r64_m16 or .mov_mr16 or .mov_mi16 => 2u32,
+        .movzx_r64_m8 or .mov_mr8 or .mov_mi8 => 1u32,
+        _ => 0u32,
+    }
+}
+
+-- GPR32 writes zero-extend, while a 64-bit memory immediate sign-extends.
+-- Keep a negative wide literal in memory unless it is read back narrowly.
+fn replacement(src: MachOperand, width: u32) -> ?Tuple<X86MachOp, MachOperand> {
+    if src.role == .imm32 {
+        return null while width == 8u32 and src.payload > 0x7FFF_FFFFu32;
+        let mask = width match {
+            1u32 => 255u32,
+            2u32 => 65535u32,
+            _ => u32.MAX,
+        }
+        let value = builtin.math.bit_and(src.payload, mask);
+        return (X86MachOp.mov_ri32, MachOperand.imm_i32(value'bitvec.as(i32)));
+    }
+    return null while src.role != .use_vreg or src.reg_class != .gpr64 or src.is_kill();
+    let op = width match {
+        1u32 => X86MachOp.movzx_r64_r8,
+        2u32 => X86MachOp.movzx_r64_r16,
+        4u32 => X86MachOp.mov_rr32,
+        _ => X86MachOp.mov_rr64,
+    }
+    return (op, src);
+}
+
+fn try_forward_frame_values(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    homes: Slice<?SpillSlotId>,
+) -> !AllocErr void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    var locals = Vec<Local, .A = A, .allocator = alloc>.try_with_capacity(func.spill_slot_count())!;
+    for i in 0usize..func.spill_slot_count() {
+        locals.try_push(Local { eligible: func.spill_slots[i].kind.* == .local_var })!;
+    }
+
+    -- Any use of the address left after folding (including an edge
+    -- argument) can expose the whole allocation. Reject non-scalar and
+    -- crossing accesses so a store affects exactly one eight-byte word.
+    for i in 0usize..func.edge_args.len() {
+        let v = func.edge_args[i].*;
+        if homes[v.index()].* is slot? do { locals[slot.index()].eligible.* = false; }
+    }
+    for i in 0usize..func.inst_count() {
+        let row = func.hot.get(i).unwrap();
+        let op? = X86MachOp.from_code(row.opcode) else { return; }
+        let start = row.operands.start_usize();
+        let n = row.operands.len_usize();
+        for j in 0usize..n {
+            let arg = func.operands[start + j].*;
+            if arg.is_use() {
+                if arg.as_vreg() is v? and homes[v.index()].* is slot? do {
+                    locals[slot.index()].eligible.* = false;
+                }
+            }
+            continue while arg.role != .mem_slot;
+            let si = arg.payload.as(usize);
+            continue while not locals[si].eligible.*;
+            if op == .lea_disp and j == 1usize and n == 2usize {
+                let dst = func.operands[start].*;
+                if dst.as_vreg() is v? and homes[v.index()].* is home? do {
+                    continue while dst.role == .def_vreg and home.index() == si;
+                }
+            }
+            let width = width_of(op);
+            let read = op matches .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16;
+            if width == 0u32 or n != 3usize or row.flags.has_side_effect
+                or j != read.select(1usize, 0usize) or row.flags.has_mem_read != read
+                or row.flags.has_mem_write == read or func.operands[start + 2usize].role.* != .imm32
+            {
+                locals[si].eligible.* = false;
+                continue;
+            }
+            let off = func.operands[start + 2usize].payload.*;
+            if off % 8u32 + width > 8u32
+                or off.as(u64) + width.as(u64) > func.spill_slots[si].size_bytes.*.as(u64)
+            {
+                locals[si].eligible.* = false;
+            }
+        }
+    }
+
+    -- Direct-mapped entries bound the pass independently of frame size.
+    -- A collision forgets the previous value. A partial overwrite replaces
+    -- the entire entry, so a subsequent wider load cannot see stale bytes.
+    var words = Array<?Word, 32usize>.from_repeat(null);
+    for bi in 0usize..func.block_count() {
+        let range = func.blocks[bi].insts.*;
+        for pos in range.start_usize()..range.end_usize() {
+            let id = func.block_insts[pos].*;
+            var row = func.inst_row(id).unwrap();
+            continue while row.operands.len_usize() != 3usize;
+            let start = row.operands.start_usize();
+            let read = row.flags.has_mem_read;
+            let base = func.operands[start + read.select(1usize, 0usize)].*;
+            continue while base.role != .mem_slot or not locals[base.payload.as(usize)].eligible.*;
+            let width = width_of(X86MachOp.from_code(row.opcode).unwrap());
+            let off = func.operands[start + 2usize].payload.*;
+            let index = (base.payload.as(usize) * 7usize + off.as(usize) / 8usize) % words.len();
+            if not read {
+                words[index].* = Word {
+                    block: bi, slot: base.payload, offset: off, width: width, src: func.operands[start + 1usize].*,
+                }
+                continue;
+            }
+            let dst = func.operands[start].*;
+            let rewrite = if words[index].* is prior? do {
+                if prior.block == bi and prior.slot == base.payload and prior.offset == off
+                    and prior.width >= width and dst.role == .def_vreg and dst.reg_class == .gpr64
+                {
+                    replacement(prior.src, width)
+                } else { null }
+            } else { null }
+            if rewrite is pair? do {
+                let (op, src) = pair;
+                row.opcode = op.code();
+                row.operands = ExtraSlice.new(start.as(u32), 2u32).unwrap();
+                row.mem_chain = 0u16;
+                row.flags = MachInstFlags.empty();
+                row.flags.is_copy = op == .mov_rr64;
+                row.flags.is_remat = op == .mov_ri32;
+                func.operands.set(start + 1usize, src);
+                let _ = func.hot.set(id.index(), row);
+            } else {
+                locals[base.payload.as(usize)].read.* = true;
+            }
+        }
+    }
+
+    -- Keep all stores if even one load remains, including in a different
+    -- block. No slot address, vector access or implicit use can observe
+    -- the remaining write-only slots.
+    for bi in 0usize..func.block_count() {
+        let range = func.blocks[bi].insts.*;
+        var out = range.start_usize();
+        for pos in range.start_usize()..range.end_usize() {
+            let id = func.block_insts[pos].*;
+            let row = func.inst_row(id).unwrap();
+            if row.flags.has_mem_write and row.operands.len_usize() == 3usize {
+                let base = func.operands[row.operands.start_usize()].*;
+                if base.role == .mem_slot {
+                    let local = locals[base.payload.as(usize)].*;
+                    continue while local.eligible and not local.read;
+                }
+            }
+            if out != pos { func.block_insts.set(out, id); }
+            out += 1usize;
+        }
+        if out != range.end_usize() {
+            let start = range.start_usize();
+            func.blocks[bi].insts.* = ExtraSlice.new(start.as(u32), (out - start).as(u32)).unwrap();
+        }
+    }
+}
