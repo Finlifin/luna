@@ -2065,6 +2065,51 @@ test wave3_7arg_flurry_fast_r10_fixed_use_reloads_directly_without_scratch_colli
     verify_allocation(f.ref, target).unwrap();
 }
 
+test spilled_terminator_input_uses_scratch_before_late_clobber {
+    let target = RegTargetConfig.x86_64_sysv();
+    let a = target.gpr_scratch.unwrap();
+    let b = target.gpr_scratch2.unwrap();
+    for both_fixed in [false, true] {
+        var f = MachFunc.new(luna_base.SymId.empty);
+        let block = f.add_block().unwrap();
+        let index = f.new_vreg(.gpr64).unwrap();
+        let fixed_a = f.new_vreg(.gpr64).unwrap();
+        let fixed_b = f.new_vreg(.gpr64).unwrap();
+        let slot = f.add_spill_slot(
+            SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill },
+        ).unwrap();
+        f.assign_vreg(index, PhysLoc.from_stack(slot.raw_u32()).unwrap()).unwrap();
+        f.assign_vreg(fixed_a, PhysLoc.from_reg(a)).unwrap();
+        f.assign_vreg(fixed_b, PhysLoc.from_reg(b)).unwrap();
+        var flags = MachInstFlags.empty();
+        flags.is_terminator = true;
+        var ops = Vec<MachOperand>.new();
+        ops.push(MachOperand.use_reg(index, .gpr64));
+        ops.push(MachOperand.clobber(a, .gpr64));
+        ops.push(MachOperand.clobber(b, .gpr64));
+        ops.push(MachOperand.fixed_use_reg(fixed_a, .gpr64, a));
+        if both_fixed {
+            ops.push(MachOperand.fixed_use_reg(fixed_b, .gpr64, b));
+        }
+        let inst = f.push_inst(1u16, ops.as_slice(), .flags = flags).unwrap();
+        f.set_block_contents(
+            block, [inst].as_slice(), [index, fixed_a, fixed_b].as_slice(),
+            Slice<MachBlockId>.empty(), Slice<MachBlockId>.empty(), Slice<VReg>.empty(),
+        ).unwrap();
+        let result = materialize_spills_and_remats(f.ref, target);
+        if both_fixed {
+            std.panic.assert(result matches error RegAllocErr.NoAllocatableRegister);
+            continue;
+        }
+        std.panic.assert_eq(result.unwrap(), 1u32);
+        let reload = f.inst_operands(inst)[0usize].*.as_vreg().unwrap();
+        std.panic.assert_eq(f.assigned_loc(reload).unwrap(), PhysLoc.from_reg(b));
+        std.panic.assert_eq(f.edits.len(), 1usize);
+        std.panic.assert(f.edits.get(0usize).unwrap().before_inst);
+        verify_allocation(f.ref, target).unwrap();
+    }
+}
+
 test wave3_frame_16b_alignment_across_odd_and_even_callee_saved_counts {
     var strings = StringPool.new();
     let sym = strings.intern("demo.wave3_align16").unwrap();

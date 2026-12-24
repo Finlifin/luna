@@ -469,7 +469,31 @@ where
                 }
 
                 let forbid = builtin.math.bit_or(inst_occupied[bk].*, use_scratch_used[bk].*);
-                let sc = if pick_bank_scratch(bk, target, forbid) is scratch? do {
+                var chosen = pick_bank_scratch(bk, target, forbid);
+                -- Uses precede explicit clobbers. A reserved scratch killed
+                -- by this instruction can carry a plain input through the
+                -- read, even on a terminator with no place for a restore.
+                -- Keep fixed operands and all earlier reloads unavailable.
+                if chosen.is_none() and op.role == .use_vreg {
+                    var busy = use_scratch_used[bk].*;
+                    for j in 0usize..ops_len {
+                        let peer = func.operands.get(op_start + j).unwrap();
+                        continue while peer.role == .clobber_preg;
+                        let reg = if peer.as_fixed_preg() is fixed? do {
+                            fixed
+                        } else {
+                            let pv? = peer.as_vreg() else { continue; }
+                            let assigned? = func.assigned_loc(pv) else { continue; }
+                            let pr? = assigned.as_reg() else { continue; }
+                            pr
+                        }
+                        if reg.bank_bits().as(usize) == bk {
+                            busy = builtin.math.bit_or(busy, 1u32.wrapping_shl(reg.hw_index().as(u32)));
+                        }
+                    }
+                    chosen = pick_bank_scratch(bk, target, busy);
+                }
+                let sc = if chosen is scratch? do {
                     scratch
                 } else {
                     return error RegAllocErr.NoAllocatableRegister while bk > 1usize
