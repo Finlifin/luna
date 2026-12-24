@@ -1,0 +1,61 @@
+use isa.IsaFeatureMask;
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_flow_ir.{
+    FlowGraph,
+    FlowNodeColdRow,
+    FlowNodeFlags,
+    FlowNodeHotRow,
+    FlowRegionRow,
+    FlowValId,
+    SimdSubOp,
+    StateChainId,
+}
+use luna_mach_ir.MachInstId;
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use std.prelude.*;
+use tests.make_test_cgu_key;
+
+test simd_argument_reload_uses_the_abi_object_width {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    for i in 1u32..3u32 {
+        let width = i * 16u32;
+        var graph = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let addr = graph.alloc_region_arg_val().unwrap();
+        let root = graph.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: graph.push_extra_words([addr.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+        });
+        graph.root_region = root;
+        let none = Slice<StateChainId>.empty();
+        let mask = graph.append_node(FlowNodeHotRow {
+            op: .simd_op, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: graph.encode_packet([addr].as_slice(), none, [ty].as_slice(), none,
+                [SimdSubOp.msb_mask.code(), 8u32, width, 0u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        var row = graph.region_row(root).unwrap();
+        row.nodes = graph.push_extra_words([mask.raw_u32()].as_slice());
+        row.results = graph.push_extra_words([FlowValId.out_at(mask.raw_u32()).unwrap().raw_u32()].as_slice());
+        graph.try_update_region_row(root, row)! { _ => std.panic.panic("SIMD region update failed"), };
+        var func = lower_flow_to_mach_x86(
+            graph.ref,
+            IselConfig { certified_max_frame: 2048u32, features: IsaFeatureMask.x86_64_v3() },
+        )! { _ => std.panic.panic("SIMD selection failed"), };
+        var loads = 0usize;
+        let expected = if width == 16u32 { X86MachOp.vmovdqu_xm } else { X86MachOp.vmovdqu_ym }
+        for k in 0usize..func.inst_count() {
+            let op = func.inst_row(MachInstId.from_index(k).unwrap()).unwrap().opcode;
+            if op == X86MachOp.vmovdqu_xm.code() or op == X86MachOp.vmovdqu_ym.code() {
+                std.panic.assert_eq(op, expected.code());
+                loads += 1usize;
+            }
+        }
+        std.panic.assert_eq(loads, 1usize);
+    }
+}

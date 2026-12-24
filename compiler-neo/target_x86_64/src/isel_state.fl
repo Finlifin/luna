@@ -595,6 +595,7 @@ where
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         fv: FlowValId,
+        .width_bytes: u32 = 32u32,
     ) -> ![AllocErr, X86CodegenErr] VReg {
         let v = self.try_get_val_vreg(fv, RegClass.vec256)!;
         if self.func.vreg_class(v) == RegClass.vec256 {
@@ -605,10 +606,12 @@ where
         }
         var rf = MachInstFlags.empty();
         rf.has_mem_read = true;
+        -- A pointer-backed ABI input can be exactly one XMM wide.
+        let load = if width_bytes <= 16u32 { X86MachOp.vmovdqu_xm } else { X86MachOp.vmovdqu_ym }
         let id = self
             .func
             .try_push_inst(
-                X86MachOp.vmovdqu_ym.code(),
+                load.code(),
                 [
                     MachOperand.def_reg(vec_v, RegClass.vec256),
                     MachOperand.use_reg(v, RegClass.gpr64),

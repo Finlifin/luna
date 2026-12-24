@@ -186,7 +186,7 @@ where
         self.try_spill_all_non_fixed()!;
         self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
         self.try_materialize_vec_ptr(self.val_slot_of(fv), Gpr64.rsi)!;
-        self.try_emit_multiword_copy(Gpr64.rbp, dst_off, Gpr64.rsi, 0i32, 32u32)!;
+        self.try_emit_multiword_copy(Gpr64.rbp, dst_off, Gpr64.rsi, 0i32, lanes * lb)!;
         self.try_materialize_vec_ptr(self.val_slot_of(tv), Gpr64.rsi)!;
         map_tpde_enc(self.code.try_lea(Gpr64.rdi, MemAddr.disp(Gpr64.rbp, dst_off)))!;
         self.try_materialize_slot_into(self.val_slot_of(mask_v), Gpr64.rdx)!;
@@ -245,7 +245,8 @@ where
     {
         -- Exact x86-64 baseline (non-AVX2) scalar-loop fallback for ALL 51 `SimdSubOp`s.
         let lb = simd_lane_bytes(lane_bits);
-        let lanes = simd_effective_lanes(lanes_aux, 1u32);
+        let lanes = simd_effective_lanes(lanes_aux, lb);
+        let packet_bytes = (lanes * lb).max(16u32);
         when {
             sub == 28u32 or sub == 29u32 or (sub >= 42u32 and sub <= 45u32) => {
                 let mode = sub match {
@@ -305,7 +306,7 @@ where
                     },
                     _ => {},
                 }
-                for q in 0i32..4i32 {
+                for q in 0i32..(packet_bytes / 8u32).as(i32) {
                     map_tpde_enc(
                         self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dst_off + q * 8i32), Gpr64.rax),
                     )!;
@@ -319,7 +320,7 @@ where
                 self.try_spill_all_non_fixed()!;
                 self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
-                for q in 0i32..4i32 {
+                for q in 0i32..(packet_bytes / 8u32).as(i32) {
                     map_tpde_enc(self.code.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.rsi, q * 8i32)))!;
                     self.code.try_not_r64(Gpr64.r11)!;
                     map_tpde_enc(
@@ -339,7 +340,7 @@ where
                 self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 self.try_materialize_vec_ptr(self.val_slot_of(v1), Gpr64.rdi)!;
-                for q in 0i32..4i32 {
+                for q in 0i32..(packet_bytes / 8u32).as(i32) {
                     map_tpde_enc(self.code.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.rsi, q * 8i32)))!;
                     map_tpde_enc(self.code.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.rdi, q * 8i32)))!;
                     sub match {
@@ -389,7 +390,7 @@ where
                 self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 self.code.try_mov_ri64(Gpr64.rdx, 0x0F0F_0F0F_0F0F_0F0Fu64)!;
-                for q in 0i32..4i32 {
+                for q in 0i32..(packet_bytes / 8u32).as(i32) {
                     map_tpde_enc(self.code.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.rsi, q * 8i32)))!;
                     self.code.try_shr_ri8(Gpr64.r11, 4u8)!;
                     self.code.try_and_rr64(Gpr64.r11, Gpr64.rdx)!;
@@ -440,7 +441,7 @@ where
                     self.code.try_mov_mr8(MemAddr.indexed(Gpr64.r9, Gpr64.rcx, Scale.x1, 0i32), Gpr64.rax),
                 )!;
                 self.code.try_add_ri32(Gpr64.rcx, 1i32)!;
-                self.code.try_cmp_ri32(Gpr64.rcx, 32i32)!;
+                self.code.try_cmp_ri32(Gpr64.rcx, packet_bytes.as(i32))!;
                 map_tpde_enc(self.code.try_jcc_label(CondCode.b, loop_lbl))!;
                 self.last_written_slot.* = out_slot;
                 return;
@@ -498,7 +499,7 @@ where
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
                 let eff_lb = if sub == 12u32 { 1u32 } else { lb }
-                let n_lanes = 32u32 / eff_lb;
+                let n_lanes = packet_bytes / eff_lb;
                 let sc = Scale.from_factor(eff_lb.as(u8)).unwrap_or(Scale.x1);
                 let is_signed = sub == 2u32 or sub == 40u32 or sub == 41u32;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
@@ -600,7 +601,7 @@ where
                 self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 self.try_materialize_vec_ptr(self.val_slot_of(v1), Gpr64.rdi)!;
-                for q in 0i32..4i32 {
+                for q in 0i32..(packet_bytes / 8u32).as(i32) {
                     map_tpde_enc(self.code.try_mov_rm32(Gpr64.rax, MemAddr.disp(Gpr64.rsi, q * 8i32)))!;
                     map_tpde_enc(self.code.try_mov_rm32(Gpr64.rdx, MemAddr.disp(Gpr64.rdi, q * 8i32)))!;
                     self.code.try_imul_rr64(Gpr64.rax, Gpr64.rdx)!;
@@ -617,7 +618,7 @@ where
                     return error X86CodegenErr.UnsupportedFlowOp;
                 }
                 let eff_lb = if lb >= 8u32 { 8u32 } else { 4u32 }
-                let n_lanes = 32u32 / eff_lb;
+                let n_lanes = packet_bytes / eff_lb;
                 let wbits = eff_lb * 8u32;
                 let sc = Scale.from_factor(eff_lb.as(u8)).unwrap_or(Scale.x4);
                 let is_sar = sub == 35u32;
@@ -690,7 +691,7 @@ where
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
                 let eff_lb = if lb >= 8u32 { 8u32 } else { 4u32 }
-                let n_lanes = 32u32 / eff_lb;
+                let n_lanes = packet_bytes / eff_lb;
                 let wbits = eff_lb * 8u32;
                 let sc = Scale.from_factor(eff_lb.as(u8)).unwrap_or(Scale.x4);
                 let is_scalar = sub >= 48u32;
@@ -819,6 +820,8 @@ where
         let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let lane_bits = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
         let lanes_aux = graph.packet_aux(pkt, 2usize).unwrap_or(32u32);
+        let packet_lane = simd_lane_bytes(lane_bits);
+        let packet_bytes = packet_lane * simd_effective_lanes(lanes_aux, packet_lane);
         let imm_u32 = graph.packet_aux(pkt, 3usize).unwrap_or(0u32);
         let v0? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         if not self.features.avx2.* {
@@ -893,7 +896,7 @@ where
                 r2!;
             },
             sub == 13u32 or sub == 16u32 => {
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
                 let dst_reg = self.try_acquire_reg()!;
                 let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
                 let r1 = if sub == 13u32 {
@@ -916,7 +919,7 @@ where
                 self.bind_slot_reg(out_slot, dst_reg, true, false);
             },
             sub == 14u32 => {
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.code.try_vpsrld_yyi(y0, y0, 4u8)!;
                 self.code.try_mov_ri32(Gpr64.r11, 0x0Fu32)!;
@@ -927,7 +930,7 @@ where
             },
             sub == 17u32 => {
                 -- `bit_not`: `vpcmpeqb ones, y0, y0; vpxor y2, y0, ones`.
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.code.try_vpcmpeqb_yyy(y1, y0, y0)!;
                 self.code.try_vpxor_yyy(y2, y0, y1)!;
@@ -940,9 +943,9 @@ where
                 let fv? = graph.packet_val_in(pkt, 2usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y3)!;
-                self.try_load_vec_to_ymm(self.val_slot_of(tv), y2)!;
-                self.try_load_vec_to_ymm(self.val_slot_of(fv), y1)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y3, packet_bytes)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(tv), y2, packet_bytes)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(fv), y1, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.code.try_vpblendvb_yyyy(y0, y1, y2, y3)!;
                 map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0))!;
@@ -953,8 +956,8 @@ where
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
                 let lanes = simd_effective_lanes(lanes_aux, 1u32);
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
-                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1, packet_bytes)!;
                 let invert = sub match {
                     19u32 or 20u32 or 22u32 or 25u32 or 27u32 => true,
                     _ => false,
@@ -988,8 +991,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
-                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 sub match {
                     1u32 =>
@@ -1114,8 +1117,8 @@ where
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
                 let double = lane_bits == 64u32;
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
-                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 let opcode = sub match {
                     51u32 => 0x58u8,
@@ -1132,8 +1135,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
-                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 if lane_bits >= 64u32 {
                     self.code.try_vpshufd_yyi(y2, y1, 0xB1u8)!;
@@ -1156,8 +1159,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
-                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.code.try_vpmuludq_yyy(y2, y0, y1)!;
                 map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y2))!;
@@ -1167,7 +1170,7 @@ where
                 if lane_bits < 32u32 {
                     return error X86CodegenErr.UnsupportedFlowOp;
                 }
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 let sh = builtin.math.bit_and(imm_u32, 255u32).as(u8);
                 sub match {
@@ -1200,8 +1203,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
-                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 sub match {
                     36u32 =>
@@ -1230,7 +1233,7 @@ where
                 if lane_bits < 32u32 {
                     return error X86CodegenErr.UnsupportedFlowOp;
                 }
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 let is64 = lane_bits >= 64u32;
                 let k = builtin.math.bit_and(imm_u32, if is64 { 63u32 } else { 31u32 });
@@ -1272,8 +1275,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
-                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 let lb = simd_lane_bytes(lane_bits);
                 let lanes = simd_effective_lanes(lanes_aux, lb);
@@ -1332,7 +1335,7 @@ where
                 let r_mv = self.code.try_vmovq_xr(y1.as_xmm(), c_guard.reg);
                 self.release_use(c_guard);
                 r_mv!;
-                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 sub match {
                     48u32 =>
@@ -1377,7 +1380,7 @@ where
         if not is_store {
             let dst_off = self.ensure_vec_home_off(out_slot)!;
             self.try_materialize_vec_ptr(self.val_slot_of(vec_v), Gpr64.rsi)!;
-            self.try_emit_multiword_copy(Gpr64.rbp, dst_off, Gpr64.rsi, 0i32, 32u32)!;
+            self.try_emit_multiword_copy(Gpr64.rbp, dst_off, Gpr64.rsi, 0i32, eff_w)!;
             self.try_materialize_slot_into(self.val_slot_of(ptr_v), Gpr64.rdi)!;
             if disp != 0i32 {
                 map_tpde_enc(self.code.try_lea(Gpr64.rdi, MemAddr.disp(Gpr64.rdi, disp)))!;
@@ -1591,7 +1594,7 @@ where
                 self.release_use(p_guard);
                 return error X86CodegenErr.MalformedFlowGraph;
             }
-            let lh = self.try_load_vec_to_ymm(self.val_slot_of(vec_v), y0);
+            let lh = self.try_load_vec_to_ymm(self.val_slot_of(vec_v), y0, width_b);
             if lh is error e do {
                 self.release_use(p_guard);
                 return error e;

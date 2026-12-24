@@ -226,15 +226,26 @@ where
         sl.frame_off
     }
 
-    {- Load a vector operand into `dst_y`, coherently handling both 32B vec home slots and GPR slot pointers. -}
-    fn try_load_vec_to_ymm(*self, val_slot: usize, dst_y: YmmReg) -> ![AllocErr, X86CodegenErr] void {
+    -- ABI slot pointers can reference exactly 16 bytes, even though
+    -- every register-cache vector home has space for 32.
+    fn try_load_vec_to_ymm(
+        *self,
+        val_slot: usize,
+        dst_y: YmmReg,
+        width_bytes: u32,
+    ) -> ![AllocErr, X86CodegenErr] void {
         self.try_ensure_slot(val_slot)!;
         let sl = self.slots.get(val_slot).unwrap();
-        if sl.is_vec_home() and sl.frame_off != 0i32 {
-            map_tpde_enc(self.code.try_vmovdqu_ym(dst_y, MemAddr.disp(Gpr64.rbp, sl.frame_off)))!;
+        let addr = if sl.is_vec_home() and sl.frame_off != 0i32 {
+            MemAddr.disp(Gpr64.rbp, sl.frame_off)
         } else {
             self.try_materialize_slot_into(val_slot, Gpr64.r11)!;
-            map_tpde_enc(self.code.try_vmovdqu_ym(dst_y, MemAddr.disp(Gpr64.r11, 0i32)))!;
+            MemAddr.disp(Gpr64.r11, 0i32)
+        }
+        if width_bytes <= 16u32 {
+            map_tpde_enc(self.code.try_vmovdqu_xm(dst_y.as_xmm(), addr))!;
+        } else {
+            map_tpde_enc(self.code.try_vmovdqu_ym(dst_y, addr))!;
         }
     }
 

@@ -160,6 +160,8 @@ where
         let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let lane_bits = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
         let lanes_aux = graph.packet_aux(pkt, 2usize).unwrap_or(32u32);
+        let packet_lane = isel_simd_lane_bytes(lane_bits);
+        let packet_bytes = packet_lane * isel_simd_effective_lanes(lanes_aux, packet_lane);
         let imm_u32 = graph.packet_aux(pkt, 3usize).unwrap_or(0u32);
         let v0? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         when {
@@ -229,7 +231,7 @@ where
             },
             sub == 13u32 => {
                 -- `13=msb_mask`: vec256 -> gpr64 via `vpmovmskb_ry`.
-                let s_v = self.try_get_val_as_vec256(insts, v0)!;
+                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
                 let id = self
                     .func
@@ -249,7 +251,7 @@ where
             },
             sub == 16u32 => {
                 -- `16=extract_lane`: vec256 -> gpr64 via `vextract_byte_ryi(lane = aux[3])`.
-                let s_v = self.try_get_val_as_vec256(insts, v0)!;
+                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
                 let id = self
                     .func
@@ -270,7 +272,7 @@ where
             },
             sub == 17u32 => {
                 -- `17=bit_not`: dependency-breaking `vpcmpeqd ones, ones, ones; vpxor dst, s, ones`.
-                let s_v = self.try_get_val_as_vec256(insts, v0)!;
+                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let ones = self.func.try_new_vreg(RegClass.vec256)! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -307,8 +309,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1)!;
+                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
                 let lanes = isel_simd_effective_lanes(lanes_aux, 1u32);
                 let invert = sub match {
@@ -548,7 +550,7 @@ where
                 }
                 let mask_r = self.try_get_val_vreg(v0, RegClass.gpr64)!;
                 let true_ptr = self.try_get_val_as_gpr64_or_vec_slot(insts, tv)!;
-                let false_v = self.try_get_val_as_vec256(insts, fv)!;
+                let false_v = self.try_get_val_as_vec256(insts, fv, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let lb = isel_simd_lane_bytes(lane_bits);
                 let lanes = isel_simd_effective_lanes(lanes_aux, lb);
@@ -643,7 +645,7 @@ where
             },
             sub == 14u32 => {
                 -- `14=srl_nibble`: `(v >> 4) & 0x0F` per byte via `vpsrld 4 + vpand broadcast(0x0F)`.
-                let s_v = self.try_get_val_as_vec256(insts, v0)!;
+                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let shifted = self.func.try_new_vreg(RegClass.vec256)! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -702,9 +704,9 @@ where
                 let fv? = graph.packet_val_in(pkt, 2usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let m_v = self.try_get_val_as_vec256(insts, v0)!;
-                let t_v = self.try_get_val_as_vec256(insts, tv)!;
-                let f_v = self.try_get_val_as_vec256(insts, fv)!;
+                let m_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let t_v = self.try_get_val_as_vec256(insts, tv, .width_bytes = packet_bytes)!;
+                let f_v = self.try_get_val_as_vec256(insts, fv, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let id = self
                     .func
@@ -727,8 +729,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1)!;
+                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 if lane_bits >= 64u32 {
                     let sb_g = self.try_emit_load_imm64(insts, 0x8000_0000_0000_0000u64)!;
@@ -803,8 +805,8 @@ where
                     insts.try_push(zid)!;
                     return;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1)!;
+                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 if lane_bits >= 64u32 and (sub == 10u32 or sub == 11u32 or sub == 40u32 or sub == 41u32) {
                     -- 64-bit min/max via `vpcmpgtq` + `vpblendvb` (sign-bit flip for unsigned).
@@ -936,8 +938,8 @@ where
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
                 let double = lane_bits == 64u32;
-                let a_v = self.try_get_val_as_vec256(insts, v0)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1)!;
+                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let vop = sub match {
                     51u32 => if double { X86MachOp.vaddpd_yyy } else { X86MachOp.vaddps_yyy },
@@ -953,8 +955,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1)!;
+                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 if lane_bits >= 64u32 {
                     let prod_lo = self.func.try_new_vreg(RegClass.vec256)! {
@@ -997,8 +999,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1)!;
+                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 self.try_emit_vec_yyy(insts, X86MachOp.vpmuludq_yyy, dst, a_v, b_v)!;
             },
@@ -1007,7 +1009,7 @@ where
                 if lane_bits < 32u32 {
                     return error X86CodegenErr.UnsupportedFlowOp;
                 }
-                let s_v = self.try_get_val_as_vec256(insts, v0)!;
+                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let imm8 = builtin.math.bit_and(imm_u32, 255u32).as(i32);
                 let sop = sub match {
@@ -1030,8 +1032,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0)!;
-                let c_v = self.try_get_val_as_vec256(insts, v1)!;
+                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let c_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let sop = sub match {
                     36u32 => if lane_bits >= 64u32 { X86MachOp.vpsllvq_yyy } else { X86MachOp.vpsllvd_yyy },
@@ -1050,7 +1052,7 @@ where
                 if lane_bits < 32u32 {
                     return error X86CodegenErr.UnsupportedFlowOp;
                 }
-                let s_v = self.try_get_val_as_vec256(insts, v0)!;
+                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let is64 = lane_bits >= 64u32;
                 let mask_k = if is64 { 63u32 } else { 31u32 }
@@ -1110,8 +1112,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1)!;
+                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let lb = isel_simd_lane_bytes(lane_bits);
                 let lanes = isel_simd_effective_lanes(lanes_aux, lb);
@@ -1167,7 +1169,7 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0)!;
+                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let cnt_g = self.try_get_val_vreg(v1, RegClass.gpr64)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let sop = sub match {
@@ -1436,7 +1438,7 @@ where
             let vec_v? = graph.packet_val_in(pkt, 1usize) else {
                 return error X86CodegenErr.MalformedFlowGraph;
             }
-            let vec_r = self.try_get_val_as_vec256(insts, vec_v)!;
+            let vec_r = self.try_get_val_as_vec256(insts, vec_v, .width_bytes = width_b)!;
             self.try_emit_simd_store_addr(insts, ptr_v, vec_r, disp, width_b, mode == 3u32, mem_chain)!;
         } else if mode == 4u32 or mode == 5u32 {
             -- Page-fault-safe `masked_load` (4) / `masked_store` (5): `val_in = [ptr, mask_u64, vec]`.
@@ -1475,7 +1477,7 @@ where
             }
             let mask_r = self.try_get_val_vreg(mask_v, RegClass.gpr64)!;
             if mode == 4u32 {
-                let pass_v = self.try_get_val_as_vec256(insts, vec_v)!;
+                let pass_v = self.try_get_val_as_vec256(insts, vec_v, .width_bytes = width_b)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let slot_id = self
                     .func
