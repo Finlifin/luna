@@ -10,6 +10,7 @@
     - Canonical `.flprod` `CguProduct` sealing (`IpraFnSummary`, `SectionToc`, `CompactReloc`).
     Per-opcode encoding lives in `emit_mach_inst.fl`.
 -}
+use branch_load.{MemoryCompare, plan_memory_compare, try_emit_memory_compare}
 use emit_mach_inst.{
     PendingInlineTable,
     ScalarScratch,
@@ -1042,10 +1043,23 @@ where
     let plan = plan_branch_pair(func, index, placement, b_id, inst_slice, live_in_gpr, live_in_vec);
     let reuse_flags = not (plan matches .hoist { pos: _, target: _ })
         and redundant_branch_compare(func, index, b_id, placement, inst_slice);
+    let memory_compare: ?MemoryCompare = if reuse_flags or (plan matches .hoist { pos: _, target: _ }) {
+        null
+    } else {
+        plan_memory_compare(func, index, b_id, inst_slice, live_in_gpr)
+    }
     var scratch = ScalarScratch {}
     var reloads = ReloadState {}
     for pos in 0usize..n_inst {
         continue while reuse_flags and pos + 3usize == n_inst;
+        if pos + 3usize == n_inst {
+            if memory_compare is cmp? do {
+                if cmp.load.from_edit { try_emit_memory_compare(code, cmp)!; }
+                scratch = ScalarScratch {}
+                reloads.known = 0u32;
+                continue;
+            }
+        }
         let (start, end) = edit_range(index, bi, pos);
         for i in start..end {
             let ed = func.edits.get(index[i].*).unwrap();
@@ -1054,6 +1068,14 @@ where
             continue while src == ed.dst;
             scratch = ScalarScratch {}
             try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+        }
+        if pos + 4usize == n_inst {
+            if memory_compare is cmp? do {
+                if not cmp.load.from_edit {
+                    try_emit_memory_compare(code, cmp)!;
+                    continue;
+                }
+            }
         }
         var skip_split_for_hoisted_jcc = false;
         if pos + 2usize == n_inst {
