@@ -784,7 +784,7 @@ pub fn mark_immediate_remats(func: *MachFunc<.A = A, .allocator = alloc>)
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(func, .heap) and kill(func.vreg_remat_const.buffer(), .heap) and system(),
+    outcomes modify(func, .heap) and kill(func.vreg_remat_const.storage_view(), .heap) and system(),
 {
     for bi in 0usize..func.block_count() {
         let block = MachBlockId.from_index(bi).unwrap();
