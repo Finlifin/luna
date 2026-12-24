@@ -2449,6 +2449,21 @@ test dominating_load_survives_only_read_only_conditional_arms {
         for i in 0usize..2usize {
             let region = if i == 0usize { yes } else { no }
             var nodes = Vec<u32>.new();
+            if mode < 4usize {
+                let f32_ty = TypeId.from_term(pool.ref, TermId.ty_f32).unwrap();
+                let lit = g.append_node(FlowNodeHotRow {
+                    op: .const_float, flags: FlowNodeFlags.PURE_INLINE, region: region,
+                    result_ty: f32_ty, data: 0x3f800000u64,
+                }, cold, RuntimeEnvId.empty);
+                let x = FlowValId.out_at(lit.raw_u32()).unwrap();
+                let add = g.append_node(FlowNodeHotRow {
+                    op: .float_binary, flags: FlowNodeFlags.PURE_PACKET, region: region, result_ty: f32_ty,
+                    data: g.encode_packet([x, x].as_slice(), Slice<StateChainId>.empty(), [f32_ty].as_slice(),
+                        Slice<StateChainId>.empty(), [FlowFloatBinOp.add.code(), 32u32].as_slice()),
+                }, cold, RuntimeEnvId.empty);
+                nodes.push(lit.raw_u32());
+                nodes.push(add.raw_u32());
+            }
             if mutates and mode == i + 1usize {
                 let store = g.append_node(FlowNodeHotRow {
                     op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: region, result_ty: ty,

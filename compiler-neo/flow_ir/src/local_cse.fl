@@ -131,9 +131,13 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 clean = false;
                 break;
             }
+            -- Pure scalar computations in an arm do not clobber a
+            -- dominating read. Keep their evaluation (including traps)
+            -- in place. Only number addresses and memory reads here.
             if hot.flags.is_volatile or hot.flags.has_dialect_ext or hot.op.is_structural()
                 or (hot.op != .mem_load and not (hot.op matches .int_binary or .int_unary
-                    or .scalar_cmp or .scalar_conv or .ptr_field or .const_int))
+                    or .float_binary or .float_unary or .const_float or .bool_logic or .bit_eq
+                    or .scalar_cmp or .scalar_conv or .ptr_field or .ptr_elem or .const_int))
                 or (hot.op != .mem_load and hot.flags.has_state_edge)
             {
                 clean = false;
@@ -142,9 +146,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             -- The arm can recompute a field address before dereferencing
             -- it. Number the projection first so its load sees the same
             -- resolved pointer as the parent, never just a matching offset.
-            continue while hot.op != .mem_load and hot.op != .ptr_field;
+            continue while hot.op != .mem_load and hot.op != .ptr_field and hot.op != .ptr_elem;
             continue while not hot.flags.is_packet;
-            if hot.op == .ptr_field {
+            if hot.op == .ptr_field or hot.op == .ptr_elem {
                 -- Bound the prefix up to the load, including in long arms
                 -- with more work or nested control after the read.
                 continue while not hot.flags.no_trap or distance > DEFAULT_IF_CONVERT_MAX_ARM_NODES.as(usize)
@@ -156,7 +160,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 continue while graph.packet_val_in(use_pkt, 0usize) != FlowValId.out_at(raw);
             }
             let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
-            continue while pkt.val_in.len != 1u32;
+            continue while pkt.val_in.len != (hot.op == .ptr_elem).select(2u32, 1u32);
             -- Never extend a snapshot lifetime into a child region.
             continue while hot.op == .mem_load and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) > 8u32;
             let ptr = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
@@ -251,7 +255,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         } else if hot.op != .mem_load {
             return false while hot.flags.has_state_edge or not hot.flags.no_trap
                 or not (hot.op matches .int_binary or .int_unary or .scalar_cmp
-                    or .scalar_conv or .ptr_field or .const_int);
+                    or .scalar_conv or .ptr_field or .ptr_elem or .const_int);
         }
     }
     true
