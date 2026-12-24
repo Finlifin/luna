@@ -142,3 +142,33 @@ fn main() -> i32 = 0;
     assert_eq!(errors.matches("E2268").count(), 2, "{errors}");
     assert_eq!(report.error_count, 2, "{errors}");
 }
+
+#[test]
+fn type_qualified_method_values_preserve_owner_arguments() {
+    Program::new(
+        r#"
+struct Ops where A {}
+impl Ops<A> where A {
+    fn identity(x: A) -> A { x }
+    fn step(x: i32) -> i32 { advance(A, x) }
+}
+fn advance(comptime A: Type, x: i32) -> i32 {
+    inline if A == u8 { x + 1i32 } else { x + 2i32 }
+}
+struct Callback { call: fn(i32) -> i32 }
+fn bind(comptime A: Type) -> Callback {
+    Callback { call: Ops<A>.step }
+}
+pub fn main() -> i32 {
+    let narrow: fn(u8) -> u8 = Ops<u8>.identity;
+    let wide: fn(u32) -> u32 = Ops<u32>.identity;
+    return 1i32 while narrow(99u8) != 99u8 or wide(1000u32) != 1000u32;
+    let a = bind(u8).call;
+    let b = bind(u32).call;
+    return 2i32 while a(40i32) != 41i32 or b(40i32) != 42i32;
+    0i32
+}
+"#,
+    )
+    .run();
+}

@@ -18467,104 +18467,14 @@ fn finish_decl_call_with_carried_env(
                 )
         })
     {
-        // Body checking must also protect callers whose linear input is
-        // still abstract. A successful move to an affine sink loses it.
-        let caller = build_lexical_capability_env(exec, elab, QueryPhase::Runtime);
-        let exact = caller.exact_use_inputs(elab.pt);
-        let callee = fcu_tyres::CapabilityEnv::from_signature(elab.pt, sig_data.capabilities);
-        let transfer_inputs = callee.exact_use_inputs(elab.pt);
-        let param_has_linear_bound = |idx: u32| {
-            transfer_inputs.iter().any(|&subject| {
-                matches!(
-                    elab.pool().view(subject),
-                    TermData::Bound { depth: 0, index, .. } if index == idx
-                )
-            })
-        };
-        fn term_uses_bound_by_value(
-            pool: &semantic_pool::SemanticPool,
-            t: TermId,
-            target_idx: u32,
-            depth: u32,
-        ) -> bool {
-            if depth > 16 {
-                return false;
-            }
-            match pool.view(t) {
-                TermData::Bound { index, .. } => index == target_idx,
-                TermData::Pointer(_) => false,
-                TermData::Optional(inner)
-                | TermData::Lift(inner)
-                | TermData::Computation { result: inner, .. }
-                | TermData::TypeCore { body: inner, .. }
-                | TermData::PureFunction(inner)
-                | TermData::UnsafeFunction(inner)
-                | TermData::ComptimeFunction(inner)
-                | TermData::AbiFunction { inner, .. }
-                | TermData::NormalFormFunction { inner, .. } => {
-                    term_uses_bound_by_value(pool, inner, target_idx, depth + 1)
-                }
-                TermData::Function { params, result } => {
-                    term_uses_bound_by_value(pool, result, target_idx, depth + 1)
-                        || params
-                            .iter()
-                            .any(|p| term_uses_bound_by_value(pool, p.ty, target_idx, depth + 1))
-                }
-                TermData::Closure {
-                    environment,
-                    signature,
-                } => {
-                    term_uses_bound_by_value(pool, signature, target_idx, depth + 1)
-                        || environment
-                            .iter()
-                            .any(|&e| term_uses_bound_by_value(pool, e, target_idx, depth + 1))
-                }
-                TermData::ContextualClosure { signature, .. } => {
-                    term_uses_bound_by_value(pool, signature, target_idx, depth + 1)
-                }
-                TermData::RefinedCallback { base, .. } => {
-                    term_uses_bound_by_value(pool, base, target_idx, depth + 1)
-                }
-                TermData::Tuple(elems) => elems
-                    .iter()
-                    .any(|&e| term_uses_bound_by_value(pool, e, target_idx, depth + 1)),
-                TermData::Record(fields) => fields
-                    .iter()
-                    .any(|&(_, ft)| term_uses_bound_by_value(pool, ft, target_idx, depth + 1)),
-                TermData::ErrorResult { errors, result } => {
-                    term_uses_bound_by_value(pool, result, target_idx, depth + 1)
-                        || errors
-                            .iter()
-                            .any(|&e| term_uses_bound_by_value(pool, e, target_idx, depth + 1))
-                }
-                TermData::DeferredErrorResult { errors, result } => {
-                    term_uses_bound_by_value(pool, result, target_idx, depth + 1)
-                        || term_uses_bound_by_value(pool, errors, target_idx, depth + 1)
-                }
-                TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
-                    .iter()
-                    .any(|&a| term_uses_bound_by_value(pool, a, target_idx, depth + 1)),
-                _ => false,
-            }
-        }
-        for (idx, &arg_ty) in frozen_core_inputs.iter().enumerate() {
-            if elab.pt.fcu.requires_exact_use(arg_ty, &exact)
-                && !param_has_linear_bound(idx as u32)
-                && param_tys
-                    .iter()
-                    .any(|&pt| term_uses_bound_by_value(elab.pool(), pt, idx as u32, 0))
-            {
-                let arg_str = elab.format_term(arg_ty);
-                let diag = elab.emit_error(
-                    span,
-                    Some(2237),
-                    format!(
-                        "cannot pass `Linear` type `{arg_str}` by value to affine generic parameter without `Linear` bound"
-                    ),
-                );
-                return Err(ElabError::Failed(diag));
-            }
-        }
+        enforce_linear_argument_transfer(
+            exec,
+            elab,
+            sig_data.capabilities,
+            &frozen_core_inputs,
+            &param_tys,
+            span,
+        )?;
     }
     // Issue 0040 Defect B: passing a `Linear` value to a parameter of gradual type `Any`
     // erases its linear obligation and must be rejected (`E2237`).
@@ -21125,17 +21035,20 @@ fn elaborate_projection_inner(
         } else {
             None
         };
+        if let Some(member) =
+            select_inherent_member(exec, elab, &visible_inherent, target_ty, span)?
+        {
+            return elaborate_decl_ref_with_subject(
+                exec,
+                elab,
+                member,
+                expected,
+                span,
+                Some(target_ty),
+            );
+        }
         let assoc_decl =
-            match select_inherent_member(exec, elab, &visible_inherent, target_ty, span)? {
-                Some(m) => Some(m),
-                None => resolve_trait_member(
-                    exec,
-                    elab,
-                    target_inf,
-                    field_sym,
-                    Some((target_ty, span)),
-                )?,
-            };
+            resolve_trait_member(exec, elab, target_inf, field_sym, Some((target_ty, span)))?;
         if assoc_decl.is_none()
             && let Some(invis) = invisible_inherent_candidate
         {
@@ -22231,6 +22144,115 @@ fn elaborate_ident_ref(
     Err(ElabError::TransitiveFail)
 }
 
+fn enforce_linear_argument_transfer(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    capabilities: fcu::ExtraSlice,
+    frozen_core_inputs: &[TermId],
+    param_tys: &[TermId],
+    span: SourceSpan,
+) -> ElabResult<()> {
+    // Body checking must also protect callers whose linear input is
+    // still abstract. A successful move to an affine sink loses it.
+    let caller = build_lexical_capability_env(exec, elab, QueryPhase::Runtime);
+    let exact = caller.exact_use_inputs(elab.pt);
+    let callee = fcu_tyres::CapabilityEnv::from_signature(elab.pt, capabilities);
+    let transfer_inputs = callee.exact_use_inputs(elab.pt);
+    let param_has_linear_bound = |idx: u32| {
+        transfer_inputs.iter().any(|&subject| {
+            matches!(
+                elab.pool().view(subject),
+                TermData::Bound { depth: 0, index, .. } if index == idx
+            )
+        })
+    };
+    fn term_uses_bound_by_value(
+        pool: &semantic_pool::SemanticPool,
+        t: TermId,
+        target_idx: u32,
+        depth: u32,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match pool.view(t) {
+            TermData::Bound { index, .. } => index == target_idx,
+            TermData::Pointer(_) => false,
+            TermData::Optional(inner)
+            | TermData::Lift(inner)
+            | TermData::Computation { result: inner, .. }
+            | TermData::TypeCore { body: inner, .. }
+            | TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
+            | TermData::NormalFormFunction { inner, .. } => {
+                term_uses_bound_by_value(pool, inner, target_idx, depth + 1)
+            }
+            TermData::Function { params, result } => {
+                term_uses_bound_by_value(pool, result, target_idx, depth + 1)
+                    || params
+                        .iter()
+                        .any(|p| term_uses_bound_by_value(pool, p.ty, target_idx, depth + 1))
+            }
+            TermData::Closure {
+                environment,
+                signature,
+            } => {
+                term_uses_bound_by_value(pool, signature, target_idx, depth + 1)
+                    || environment
+                        .iter()
+                        .any(|&e| term_uses_bound_by_value(pool, e, target_idx, depth + 1))
+            }
+            TermData::ContextualClosure { signature, .. } => {
+                term_uses_bound_by_value(pool, signature, target_idx, depth + 1)
+            }
+            TermData::RefinedCallback { base, .. } => {
+                term_uses_bound_by_value(pool, base, target_idx, depth + 1)
+            }
+            TermData::Tuple(elems) => elems
+                .iter()
+                .any(|&e| term_uses_bound_by_value(pool, e, target_idx, depth + 1)),
+            TermData::Record(fields) => fields
+                .iter()
+                .any(|&(_, ft)| term_uses_bound_by_value(pool, ft, target_idx, depth + 1)),
+            TermData::ErrorResult { errors, result } => {
+                term_uses_bound_by_value(pool, result, target_idx, depth + 1)
+                    || errors
+                        .iter()
+                        .any(|&e| term_uses_bound_by_value(pool, e, target_idx, depth + 1))
+            }
+            TermData::DeferredErrorResult { errors, result } => {
+                term_uses_bound_by_value(pool, result, target_idx, depth + 1)
+                    || term_uses_bound_by_value(pool, errors, target_idx, depth + 1)
+            }
+            TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+                .iter()
+                .any(|&a| term_uses_bound_by_value(pool, a, target_idx, depth + 1)),
+            _ => false,
+        }
+    }
+    for (idx, &arg_ty) in frozen_core_inputs.iter().enumerate() {
+        if elab.pt.fcu.requires_exact_use(arg_ty, &exact)
+            && !param_has_linear_bound(idx as u32)
+            && param_tys
+                .iter()
+                .any(|&pt| term_uses_bound_by_value(elab.pool(), pt, idx as u32, 0))
+        {
+            let arg_str = elab.format_term(arg_ty);
+            let diag = elab.emit_error(
+                span,
+                Some(2237),
+                format!(
+                    "cannot pass `Linear` type `{arg_str}` by value to affine generic parameter without `Linear` bound"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    }
+    Ok(())
+}
+
 /// Avoid demand-elaborating unrelated bodies (including mutually recursive
 /// callers) just to check a function value. The owner index also works for
 /// declarations loaded from a package image.
@@ -22269,6 +22291,17 @@ fn elaborate_decl_ref(
     decl: DeclId,
     expected: Option<TypeRef>,
     span: SourceSpan,
+) -> ElabResult<(ExprId, TypeRef)> {
+    elaborate_decl_ref_with_subject(exec, elab, decl, expected, span, None)
+}
+
+fn elaborate_decl_ref_with_subject(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    decl: DeclId,
+    expected: Option<TypeRef>,
+    span: SourceSpan,
+    subject: Option<TermId>,
 ) -> ElabResult<(ExprId, TypeRef)> {
     let range = UnitElab::to_range(span);
     let kind = elab
@@ -22389,7 +22422,57 @@ fn elaborate_decl_ref(
         }
         _ => {
             let data = *elab.pt.ensure_decl_sig(decl, exec)?;
+            // A plain function pointer carries no environment. Preserve the
+            // enclosing impl substitution on the function instance, even
+            // when those parameters appear only in the body.
+            let mut arguments = SmallVec::<[TermId; 8]>::new();
             let mut sig = data.sig;
+            if let Some(subject) = subject
+                && !data.type_params.is_empty()
+                && matches!(kind, DeclKind::Method | DeclKind::Function)
+            {
+                arguments = crate::impl_scope::member_bindings(exec, elab, decl, subject)?;
+                let params = decode_param_decls(elab.pool(), data.type_params);
+                if arguments.len() != params.len()
+                    || params.iter().any(|p| p.sort == Sort::Runtime)
+                    || arguments
+                        .iter()
+                        .any(|&t| t == TermId::ANY_TYPE || term_contains_hole(elab.pool(), t, 0))
+                    || data.attrs.contains(fcu::DeclAttrBits::DEFERRED_PREDICATE)
+                {
+                    return Err(ElabError::Failed(elab.emit_error(
+                        span,
+                        Some(2268),
+                        "a function pointer needs a fully applied method without runtime bindings or deferred predicates".to_owned(),
+                    )));
+                }
+                if !elab.undo.in_speculative_probe() {
+                    let inputs: SmallVec<[TypeRef; 8]> = arguments
+                        .iter()
+                        .copied()
+                        .map(TypeRef::from_closed)
+                        .collect();
+                    let (param_tys, _) = extract_callable_sig(elab.pool(), sig);
+                    enforce_instantiated_capabilities(
+                        exec,
+                        elab,
+                        data.capabilities,
+                        &inputs,
+                        param_tys.iter().map(|_| None),
+                        None,
+                        span,
+                    )?;
+                    enforce_linear_argument_transfer(
+                        exec,
+                        elab,
+                        data.capabilities,
+                        &arguments,
+                        &param_tys,
+                        span,
+                    )?;
+                }
+                sig = subst_term(elab.pool(), elab.tid(), sig, 0, &arguments);
+            }
             if let Some(m) = elab.pt.fcu.decls.meta(decl)
                 && !matches!(elab.pool().view(sig), TermData::AbiFunction { .. })
             {
@@ -22540,7 +22623,12 @@ fn elaborate_decl_ref(
                 }
             }
             let ty = TypeRef::from_closed(sig);
-            let e = elab.body.emit_function(decl, ty, range);
+            let e = if arguments.is_empty() {
+                elab.body.emit_function(decl, ty, range)
+            } else {
+                let slice = elab.pool().alloc_term_slice(elab.tid(), &arguments);
+                elab.body.emit_function_instance(decl, slice, ty, range)
+            };
             Ok((e, ty))
         }
     }

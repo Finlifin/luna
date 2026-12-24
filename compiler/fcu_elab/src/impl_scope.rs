@@ -229,6 +229,30 @@ fn impl_parent(fcu: &Fcu, member: DeclId) -> Option<DeclId> {
         .then_some(parent)
 }
 
+/// Recover the same clause bindings used to select a type-qualified
+/// member. The owner pattern can reorder or nest the subject arguments.
+pub(crate) fn member_bindings(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    member: DeclId,
+    subject: TermId,
+) -> ElabResult<SmallVec<[TermId; 8]>> {
+    let mut args = SmallVec::new();
+    if let Some(parent) = impl_parent(elab.pt.fcu, member) {
+        let hdr = header(exec, elab, parent)?;
+        if !crate::sigs::match_impl_subject_with_variadic(
+            exec,
+            elab.pt,
+            hdr.subject,
+            subject,
+            &mut args,
+        ) {
+            args.clear();
+        }
+    }
+    Ok(args)
+}
+
 pub(crate) fn inherent_members(
     elab: &mut UnitElab<'_, '_, '_>,
     subject: InferTermId,
