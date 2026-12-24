@@ -14,7 +14,6 @@ use grammar.{
     json_escape_byte,
     json_keyword4,
     json_string_byte,
-    pack_be_u32,
 }
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -37,12 +36,10 @@ pub struct JsonReader {
 
 ^inline_always
 unsafe fn load_be_u32(p: *u8, offset: usize) -> u32 {
-    pack_be_u32(
-        p.read_padding(offset, u8),
-        p.read_padding(offset.wrapping_add(1usize), u8),
-        p.read_padding(offset.wrapping_add(2usize), u8),
-        p.read_padding(offset.wrapping_add(3usize), u8),
-    )
+    -- Each caller checks the entire keyword before reading its four
+    -- significant bytes, including the one-byte offset in false.
+    let raw = p.read_padding(offset, u32, .aligned = false);
+    inline if build.target.is_little_endian() { raw.swap_bytes() } else { raw }
 }
 
 fn map_alloc_err(_e: AllocErr) -> JsonErr {
@@ -577,6 +574,7 @@ impl JsonReader {
     }
 
     -- Inspect the delimiter once. Leave the cursor on an invalid byte.
+    ^inline_always
     fn consume_separator(*self, close: u8) -> !JsonErr bool {
         let b = self.peek_ws_byte()!;
         let more = b == 0x2Cu8;

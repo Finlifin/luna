@@ -182,6 +182,27 @@ test neo_skip_tracks_separators_and_depth {
     expect_skip_failure_at("[false, \"\\q\"]", JsonErr.InvalidEscape, 5usize);
 }
 
+test neo_unaligned_keywords_at_input_end {
+    for text in ["true", " true", "  true", "   true"] {
+        var reader = JsonReader.from_str(text);
+        expect(reader.ref.read_bool().contains(true));
+        expect(reader.is_eof());
+    }
+    for text in ["false", " false", "  false", "   false"] {
+        var reader = JsonReader.from_str(text);
+        expect(reader.ref.read_bool().contains(false));
+        expect(reader.is_eof());
+    }
+    for text in ["null", " null", "  null", "   null"] {
+        var reader = JsonReader.from_str(text);
+        reader.ref.read_null()! { _ => fail(), }
+        expect(reader.is_eof());
+    }
+    expect_skip_failure_at(" falsx", JsonErr.SyntaxError, 5usize);
+    expect_skip_failure_at("  nul", JsonErr.UnexpectedEof, 3usize);
+    expect_skip_failure_at("   tru", JsonErr.UnexpectedEof, 3usize);
+}
+
 test neo_token_dispatch_preserves_failures_and_cursor {
     expect_skip_failure_at(" \r\nnu", JsonErr.UnexpectedEof, 2usize);
     expect_skip_failure_at(" \tnope", JsonErr.TypeMismatch, 4usize);
