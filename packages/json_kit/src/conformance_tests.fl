@@ -2494,3 +2494,20 @@ test owned_json_strings_reject_invalid_input {
     std.panic.assert(from_json_str(JsonString, "\"open") matches error .UnexpectedEof);
     std.panic.assert(from_json_str(JsonString, "\"bad\nline\"") matches error .SyntaxError);
 }
+
+test string_writer_preserves_the_last_active_byte {
+    var prefix = String.from_str("");
+    for _ in 0usize..65usize {
+        let plain = JsonString.from_str(prefix.as_str());
+        let encoded = to_json_string(plain.ref).unwrap();
+        std.panic.assert(encoded.len() == prefix.len() + 2usize);
+        var text = String.from_str(prefix.as_str());
+        text.push_str("\n");
+        let escaped = JsonString.from_str(text.as_str());
+        let wire = to_json_string(escaped.ref).unwrap();
+        std.panic.assert(wire.len() == prefix.len() + 4usize);
+        let decoded = from_json_str(String, wire.as_str()).unwrap();
+        std.panic.assert(decoded.as_str() == text.as_str());
+        prefix.push_str("x");
+    }
+}
