@@ -989,9 +989,13 @@ where
 {
     let root_rid? = graph.root_region.* else { return Mem2RegReport.EMPTY; }
     try_split_snapshots(graph, root_rid)!;
-    try_split_private_fields(graph, root_rid)!;
+    var report = Mem2RegReport.EMPTY;
+    let redirected = try_split_private_fields(graph, root_rid)!;
+    report.stores_eliminated = redirected;
+    report.slots_scanned = redirected;
+    report.slots_promoted = redirected;
     var slots = scan_promotable_slots(graph)!;
-    return Mem2RegReport.EMPTY while slots.is_empty();
+    return report while slots.is_empty();
 
     let n_slots = slots.len();
     var empty_outer = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_slots)!;
@@ -1019,8 +1023,7 @@ where
         break while not changed;
     }
 
-    var report = Mem2RegReport.EMPTY;
-    report.slots_scanned = n_slots.as(u32);
+    report.slots_scanned += n_slots.as(u32);
     var any_promotable = false;
     for s in 0usize..n_slots {
         if slots[s].*.promotable {
