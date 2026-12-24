@@ -1722,6 +1722,7 @@ test default_value_writes_relocate_only_to_mutable_origins {
     let implied = Fact { action: .write, place: formal, target: Place.DEFAULT_VALUE_WRITE }
     std.panic.assert(write.covers(implied));
     std.panic.assert(not implied.covers(write));
+    let target = fc.decls.add();
     var lookup = oracle.Oracle {}
     var transfer = memory_effects.Analysis {
         fc: fc,
@@ -1738,7 +1739,6 @@ test default_value_writes_relocate_only_to_mutable_origins {
     graph.depend(.register(value), literal);
     graph.depend(.register(value), writable);
     graph.depend(.register(address), literal);
-    let target = fc.decls.add();
     var pending = Vec<Fact>.new();
     let site = calls.Call { callee: target, receiver: value, arguments: luna_base.ExtraSlice.EMPTY }
     transfer.relocate(graph.ref, site, call, implied, pending.ref).unwrap();

@@ -1760,18 +1760,20 @@ impl Analysis {
                 }
             }
 
+            let drop_trait = resources.drop_trait.*;
             for i in 0usize..site.count() {
                 let actual = site.argument(self.body.*, i)!;
+                let input_fc = self.fc.*;
                 -- Stage a substituted allocation kill alongside the other
                 -- formal facts. All arguments must observe the entry state.
                 -- An erased callable can hide a specialized generic body.
                 -- Without a declaration, retain the same invalidation.
                 if (site.callee.is_none() and not observe and not projected)
-                    or alias_domain.abstract_pointer_input(fc.pool, d.default_signature, i)
+                    or alias_domain.abstract_pointer_input(input_fc.pool, d.default_signature, i)
                 {
                     let ty = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
-                    let carrier = memory_flow.argument_carrier(fc.pool, ty.core)!;
-                    let slots = alias_domain.default_allocations(fc, resources.drop_trait.*, carrier)!;
+                    let carrier = memory_flow.argument_carrier(input_fc.pool, ty.core)!;
+                    let slots = alias_domain.default_allocations(input_fc, drop_trait, carrier)!;
                     for j in 0usize..slots.len() {
                         var path = slots.get(j).unwrap();
                         path.ordinal = i.as(u32);
