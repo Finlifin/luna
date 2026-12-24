@@ -1840,6 +1840,55 @@ test three_spilled_inputs_preserve_live_through_registers {
 }
 
 
+test spilled_vector_inputs_preserve_wider_live_values {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let block = f.add_block().unwrap();
+    let target = RegTargetConfig.x86_64_sysv();
+    let live = f.new_vreg(.vec256).unwrap();
+    let pinned = f.new_vreg(.vec128).unwrap();
+    let x0 = PReg.vec_reg(0u8).unwrap();
+    let x1 = PReg.vec_reg(1u8).unwrap();
+    f.assign_vreg(live, PhysLoc.from_reg(x1)).unwrap();
+    f.assign_vreg(pinned, PhysLoc.from_reg(x0)).unwrap();
+    var args = Vec<VReg>.new();
+    args.push(live);
+    args.push(pinned);
+    var ops = Vec<MachOperand>.new();
+    ops.push(MachOperand.fixed_use_reg(pinned, .vec128, x0));
+    for _ in 0usize..3usize {
+        let input = f.new_vreg(.vec128).unwrap();
+        let slot = f.add_spill_slot(
+            SpillSlotDesc { size_bytes: 16u32, align_bytes: 16u32, kind: .spill },
+        ).unwrap();
+        f.assign_vreg(input, PhysLoc.from_stack(slot.raw_u32()).unwrap()).unwrap();
+        args.push(input);
+        ops.push(MachOperand.use_reg(input, .vec128));
+    }
+    let first = f.push_inst(1u16, ops.as_slice()).unwrap();
+    let second = f.push_inst(1u16, ops.as_slice()).unwrap();
+    let last = f.push_inst(2u16, [MachOperand.use_reg(live, .vec256)].as_slice()).unwrap();
+    f.set_block_contents(
+        block, [first, second, last].as_slice(), args.as_slice(), Slice<MachBlockId>.empty(),
+        Slice<MachBlockId>.empty(), Slice<VReg>.empty(),
+    ).unwrap();
+    std.panic.assert_eq(materialize_spills_and_remats(f.ref, target).unwrap(), 6u32);
+    std.panic.assert_eq(f.spill_slot_count(), 4usize);
+    std.panic.assert_eq(materialize_spills_and_remats(f.ref, target).unwrap(), 0u32);
+    std.panic.assert_eq(f.spill_slots.get(3usize).unwrap().size_bytes, 32u32);
+    var preserved = 0usize;
+    for i in 0usize..f.edits.len() {
+        let edit = f.edits.get(i).unwrap();
+        if edit.src == PhysLoc.from_reg(x1) or edit.dst == PhysLoc.from_reg(x1) {
+            if edit.reg_class == .vec256 {
+                preserved += 1usize;
+            }
+        }
+    }
+    std.panic.assert_eq(preserved, 4usize);
+    verify_allocation(f.ref, target).unwrap();
+}
+
+
 test wave3_materialize_two_spilled_sources_and_spilled_def_uses_scratch0_and_scratch1 {
     var strings = StringPool.new();
     let sym = strings.intern("demo.wave3_2spill").unwrap();

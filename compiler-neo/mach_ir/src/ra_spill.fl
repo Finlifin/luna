@@ -54,10 +54,10 @@ fn pick_bank_scratch(bk: usize, target: RegTargetConfig, forbidden_mask: u32) ->
     }
 }
 
--- Indexed stores can require three independently spilled inputs. Borrow
+-- Some instructions require three independently spilled inputs. Borrow
 -- an allocable register only for the instruction, after existing pre-edits
 -- and before existing restores. Save the entire register even for a narrow
--- reload: an unrelated live-through value may occupy all 64 bits.
+-- reload because unrelated live-through values may occupy upper lanes.
 fn borrow_input_register(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
@@ -67,6 +67,7 @@ fn borrow_input_register(
     restores: *Vec<EditMove>,
     homes: *Vec<PhysLoc>,
     ordinal: usize,
+    preserve: RegClass,
 ) -> !RegAllocErr PReg
 where
     A :- Allocator,
@@ -76,13 +77,19 @@ where
             and kill(func.state_view(), homes.buffer(), restores.buffer(), .heap)
             and system(),
 {
-    let allowed = builtin.math.bit_and(target.gpr_allocable_mask, target.gpr_caller_saved_mask);
+    let vector = preserve.bank_index() == 1usize;
+    let allowed = if vector {
+        builtin.math.bit_and(target.vec_allocable_mask, target.vec_caller_saved_mask)
+    } else {
+        builtin.math.bit_and(target.gpr_allocable_mask, target.gpr_caller_saved_mask)
+    }
     let mask = builtin.math.bit_and(allowed, builtin.math.bit_xor(forbidden, u32.MAX));
     return error RegAllocErr.NoAllocatableRegister while mask == 0u32;
-    let reg = PReg.gp(mask.trailing_zeros().as(u8)).unwrap();
+    let index = mask.trailing_zeros().as(u8);
+    let reg = if vector { PReg.vec_reg(index).unwrap() } else { PReg.gp(index).unwrap() }
     if ordinal == homes.len() {
         let slot = func.try_add_spill_slot(
-            SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill },
+            SpillSlotDesc { size_bytes: preserve.byte_size(), align_bytes: preserve.align_bytes(), kind: .spill },
         )! {
             _ => return error RegAllocErr.NoAllocatableRegister,
         }
@@ -92,13 +99,13 @@ where
     let loc = PhysLoc.from_reg(reg);
     func.try_record_edit(EditMove {
         block: bid, pos_in_block: pos, before_inst: true,
-        src: loc, dst: home, reg_class: .gpr64,
+        src: loc, dst: home, reg_class: preserve,
     })! {
         _ => return error RegAllocErr.NoAllocatableRegister,
     }
     restores.push(EditMove {
         block: bid, pos_in_block: pos, before_inst: false,
-        src: home, dst: loc, reg_class: .gpr64,
+        src: home, dst: loc, reg_class: preserve,
     });
     reg
 }
@@ -213,6 +220,8 @@ where
     var materialized = 0u32;
     var post_def_edits = Vec<EditMove>.new();
     var borrow_homes = Vec<PhysLoc>.new();
+    var vector_homes = Vec<PhysLoc>.new();
+    var vector_width: ?RegClass = null;
 
     -- Reusable per-instruction scratch tables hoisted outside all block/inst loops.
     var reloaded_orig = Vec<VReg>.new();
@@ -271,6 +280,7 @@ where
             -- Pass 2: materialize all spilled/remat USE operands (plus partial-spill `tied_use_vreg`
             -- pairs in both directions) with pre-instruction reloads/moves.
             var borrowed = 0usize;
+            var vector_borrowed = 0usize;
             var use_scratch_used = Array<u32, 4usize>.from_repeat(0u32);
             reloaded_orig.clear();
             reloaded_temp.clear();
@@ -462,13 +472,36 @@ where
                 let sc = if pick_bank_scratch(bk, target, forbid) is scratch? do {
                     scratch
                 } else {
-                    return error RegAllocErr.NoAllocatableRegister while bk != 0usize
+                    return error RegAllocErr.NoAllocatableRegister while bk > 1usize
                         or op.role != .use_vreg or row.flags.is_call or row.flags.is_terminator;
-                    let reg = borrow_input_register(
-                        func, target, forbid, bid, ii.as(u32), post_def_edits.ref, borrow_homes.ref, borrowed,
-                    )!;
-                    borrowed += 1usize;
-                    reg
+                    if bk == 1usize {
+                        -- A narrow vector reload can clobber upper lanes of
+                        -- a wider live-through value. Inspect the bank only
+                        -- on first use of the extra temporary.
+                        if vector_width.is_none() {
+                            var width = RegClass.vec128;
+                            for vi in 0usize..func.vreg_count() {
+                                let c = func.vreg_class(VReg.from_index(vi).unwrap()).unwrap();
+                                if c.bank_index() == bk and c.byte_size() > width.byte_size() {
+                                    width = c;
+                                }
+                            }
+                            vector_width = width;
+                        }
+                        let reg = borrow_input_register(
+                            func, target, forbid, bid, ii.as(u32), post_def_edits.ref,
+                            vector_homes.ref, vector_borrowed, vector_width.unwrap(),
+                        )!;
+                        vector_borrowed += 1usize;
+                        reg
+                    } else {
+                        let reg = borrow_input_register(
+                            func, target, forbid, bid, ii.as(u32), post_def_edits.ref,
+                            borrow_homes.ref, borrowed, .gpr64,
+                        )!;
+                        borrowed += 1usize;
+                        reg
+                    }
                 }
                 let tv =
                     pin_temp_vreg_with_pre_edit(
