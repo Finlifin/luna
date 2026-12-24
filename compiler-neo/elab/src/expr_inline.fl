@@ -65,7 +65,16 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     -- checking so the true branch can use it without picking an impl.
     fn trait_condition(*self, n: HirNode, left: HirNodeId, right: HirNodeId) -> !ElabErr ExprId {
         let operand = self.check(left, ty(TermId.ty_type))!;
-        let subject = infra_contracts.condition_type(self, operand).ok_or(ElabErr.InvalidType)!;
+        -- An open immutable Type local can hold an unevaluated projection.
+        -- Use its binder slot while observing the branch, as a signature
+        -- does. Selection still requires the actual value on replay.
+        let subject = if infra_contracts.condition_type(self, operand) is known? do {
+            known
+        } else {
+            return error ElabErr.InvalidType while not self.checking_inline.*
+                or self.kind(left) != .resolved_local;
+            self.local_type(left)!
+        }
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.evidence = self.unit.*;
         if self.input.default_owner.*.is_none() {
@@ -850,6 +859,28 @@ test inline_trait_conditions_select_in_the_branch_phase {
             .unwrap();
     std.panic.assert_eq(miss.witnesses_slice().len(), 0usize);
     std.panic.assert(not expr_tests.contains(miss.ref, RawOp.call_trait_witness));
+}
+
+test inline_trait_selector_uses_the_exact_immutable_type_slot {
+    let defs =
+        "trait Encode {} fn need(comptime F:Type) -> u32 where requires F :- Encode { 1u32 } ";
+    var code = 0u16;
+    let valid =
+        std.fmt.format(
+            "{}fn run(comptime T:Type) -> u32 {{ inline if T == u32 {{ "
+            "const F:Type = if T == u32 {{ T }} else {{ u8 }} "
+            "inline if F :- Encode {{ need(F) }} else {{ 0u32 }} }} else {{ 0u32 }} }}",
+            defs,
+        );
+    let _ = expr_tests.program(valid.as_str(), code.ref).unwrap();
+    let wrong =
+        std.fmt.format(
+            "{}fn run(comptime T:Type) -> u32 {{ inline if T == u32 {{ "
+            "const F:Type = if T == u32 {{ T }} else {{ u8 }} "
+            "inline if F :- Encode {{ 0u32 }} else {{ need(F) }} }} else {{ 0u32 }} }}",
+            defs,
+        );
+    std.panic.assert(expr_tests.program(wrong.as_str(), code.ref).is_err());
 }
 
 test applied_trait_condition_does_not_duplicate_a_visible_instance {
