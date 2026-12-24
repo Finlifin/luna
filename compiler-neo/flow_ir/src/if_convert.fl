@@ -14,7 +14,7 @@ use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
-use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, purity_rank}
+use ops.{FlowPacket, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -144,6 +144,29 @@ where
 }
 
 -- 检查单臂区域是否 100% 可安全推测求值，并收集该臂全部存活节点
+-- A lowering pass can thread every active chain through a branch
+-- even when neither arm uses one. Only discard matching identity
+-- ports. The arm walk below must independently prove every live
+-- instruction safe to speculate, including its actual state operands.
+fn identity_ports(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, pkt: FlowPacket,
+    owner: FlowNodeId, parent: FlowRegionId, arm: FlowRegionId,
+) -> bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    let row? = graph.region_row(arm) else { return false; }
+    return false while row.kind != .gamma or row.parent != parent or row.owner_node != owner
+        or pkt.state_in.len != pkt.state_out.len or row.state_in.len != pkt.state_in.len
+        or row.state_out.len != pkt.state_in.len;
+    for k in 0usize..pkt.state_in.len_usize() {
+        let id? = graph.packet_state_in(pkt, k) else { return false; }
+        return false while graph.packet_state_out(pkt, k) != id
+            or graph.extra_word(row.state_in.start_usize() + k) != id.raw_u32()
+            or graph.extra_word(row.state_out.start_usize() + k) != id.raw_u32();
+    }
+    true
+}
+
 fn inspect_speculatable_arm(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     arm_rid: FlowRegionId,
@@ -158,7 +181,6 @@ where
     -- 返回码：0 = 可转换，1 = 有状态/陷阱/不安全，2 = 节点数超限，3 = 端口形状不匹配
     let rrow? = graph.region_row(arm_rid) else { return 3u8; }
     return 3u8 while rrow.args.len_usize() != 0usize or rrow.results.len_usize() != 1usize;
-    return 1u8 while rrow.state_in.len_usize() != 0usize or rrow.state_out.len_usize() != 0usize;
 
     var live_cnt: u32 = 0u32;
     for k in 0usize..rrow.nodes.len_usize() {
@@ -166,6 +188,10 @@ where
         let nid? = FlowNodeId.new(nw) else { continue; }
         let hot? = graph.hot_row(nid) else { continue; }
         continue while hot.flags.is_dead;
+        if hot.flags.is_packet {
+            let pkt? = graph.decode_packet(nid) else { return 1u8; }
+            return 1u8 while not pkt.state_in.is_empty() or not pkt.state_out.is_empty();
+        }
         if not node_is_speculation_safe(graph, nid, hot) {
             return 1u8;
         }
@@ -179,6 +205,7 @@ where
 fn try_if_convert_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     max_arm_nodes: u32,
+    fold_identity: bool,
 ) -> ![AllocErr, FlowErr] IfConvertReport
 where
     A: Type,
@@ -215,7 +242,7 @@ where
 
             report.gammas_scanned += 1u32;
 
-            if hot.flags.has_state_edge or not hot.flags.is_packet {
+            if hot.flags.is_volatile or (hot.flags.has_state_edge and not fold_identity) or not hot.flags.is_packet {
                 report.skipped_stateful_or_trap += 1u32;
                 next_nodes.try_push(nid.raw_u32())!;
                 continue;
@@ -226,7 +253,7 @@ where
                 next_nodes.try_push(nid.raw_u32())!;
                 continue;
             }
-            if pkt.state_in.len_usize() != 0usize or pkt.state_out.len_usize() != 0usize {
+            if not fold_identity and (not pkt.state_in.is_empty() or not pkt.state_out.is_empty()) {
                 report.skipped_stateful_or_trap += 1u32;
                 next_nodes.try_push(nid.raw_u32())!;
                 continue;
@@ -252,6 +279,13 @@ where
                 continue;
             }
 
+            if then_rid == else_rid or not identity_ports(graph, pkt, nid, rid, then_rid)
+                or not identity_ports(graph, pkt, nid, rid, else_rid)
+            {
+                report.skipped_stateful_or_trap += 1u32;
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
             var then_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
             var else_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
             let tc = inspect_speculatable_arm(graph, then_rid, max_arm_nodes, then_nodes.ref)!;
@@ -307,12 +341,16 @@ where
             var cleared_t = trow;
             cleared_t.nodes = ExtraSlice.EMPTY;
             cleared_t.results = ExtraSlice.EMPTY;
+            cleared_t.state_in = ExtraSlice.EMPTY;
+            cleared_t.state_out = ExtraSlice.EMPTY;
             cleared_t.owner_node = null;
             graph.try_update_region_row(then_rid, cleared_t)!;
 
             var cleared_e = erow;
             cleared_e.nodes = ExtraSlice.EMPTY;
             cleared_e.results = ExtraSlice.EMPTY;
+            cleared_e.state_in = ExtraSlice.EMPTY;
+            cleared_e.state_out = ExtraSlice.EMPTY;
             cleared_e.owner_node = null;
             graph.try_update_region_row(else_rid, cleared_e)!;
 
@@ -354,6 +392,7 @@ where
 pub fn try_if_convert_pure_gammas(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .max_arm_nodes: u32 = DEFAULT_IF_CONVERT_MAX_ARM_NODES,
+    .fold_identity: bool = false,
 ) -> ![AllocErr, FlowErr] IfConvertReport
 where
     A: Type,
@@ -376,7 +415,7 @@ where
             and system(),
 {
     let tx = graph.begin_tx();
-    let res = try_if_convert_body(graph, max_arm_nodes);
+    let res = try_if_convert_body(graph, max_arm_nodes, fold_identity);
     res match {
         report! => {
             let vres = verify_flow_graph(graph);
@@ -401,6 +440,7 @@ where
 pub fn if_convert_pure_gammas(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .max_arm_nodes: u32 = DEFAULT_IF_CONVERT_MAX_ARM_NODES,
+    .fold_identity: bool = false,
 ) -> !DecideAllocErr(alloc) !FlowErr IfConvertReport
 where
     A: Type,
@@ -422,5 +462,5 @@ where
             )
             and system(),
 {
-    deliver_domain_alloc<alloc>(FlowErr, try_if_convert_pure_gammas(graph, .max_arm_nodes = max_arm_nodes))
+    deliver_domain_alloc<alloc>(FlowErr, try_if_convert_pure_gammas(graph, .max_arm_nodes = max_arm_nodes, .fold_identity = fold_identity))
 }

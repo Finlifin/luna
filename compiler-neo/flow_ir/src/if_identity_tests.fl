@@ -1,0 +1,52 @@
+use graph.{FlowGraph, FlowNodeHotRow}
+use ids.{FlowValId, StateChainId}
+use loop_guard_tests.{region, node, set_region, value}
+use luna_base.SymId;
+use luna_pool.{RuntimeEnvId, SemanticPool}
+use ops.FlowNodeFlags;
+use std.prelude.*;
+
+test if_conversion_must_prove_state_passthrough_in_both_arms {
+    var pool = SemanticPool.new();
+    let ty = tests.test_type_bool(pool.ref);
+    let none = Slice<u32>.empty();
+    for mode in 0usize..3usize {
+        var g = FlowGraph.new(tests.test_phys_key(924u32), SymId.empty);
+        let cond = g.alloc_region_arg_val().unwrap();
+        let arg = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [cond.raw_u32(), arg.raw_u32()].as_slice());
+        g.root_region = root;
+        let yes = region(g.ref, .gamma, root, none);
+        let no = region(g.ref, .gamma, root, none);
+        let negate = node(g.ref, no, .bool_logic, ty, [arg].as_slice(), [0u32].as_slice());
+        let io = StateChainId.root_io;
+        let chains = [io];
+        let data = g.encode_packet([cond].as_slice(), chains.as_slice(), [ty].as_slice(),
+            chains.as_slice(), [yes.raw_u32(), no.raw_u32()].as_slice());
+        let branch = g.append_node(FlowNodeHotRow {
+            op: .gamma_branch, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty, data: data,
+        }, tests.w8_cold(), RuntimeEnvId.empty);
+        set_region(g.ref, root, null, [branch.raw_u32()].as_slice(), [value(branch).raw_u32()].as_slice());
+        set_region(g.ref, yes, branch, none, [cond.raw_u32()].as_slice());
+        set_region(g.ref, no, branch, [negate.raw_u32()].as_slice(), [value(negate).raw_u32()].as_slice());
+        for id in [root, yes, no] {
+            var row = g.region_row(id).unwrap();
+            row.purity_bound = .p1;
+            row.state_in = g.push_extra_words([io.raw_u32()].as_slice());
+            row.state_out = g.push_extra_words([io.raw_u32()].as_slice());
+            tests.expect_flow_void(g.try_update_region_row(id, row));
+        }
+        if mode != 0usize {
+            let target = if mode == 1usize { branch } else { negate }
+            var row = g.hot_row(target).unwrap();
+            row.flags.is_volatile = true;
+            tests.expect_flow_void(g.try_update_hot_row(target, row));
+        }
+        let report = if_convert.if_convert_pure_gammas(g.ref, .fold_identity = true).unwrap();
+        std.panic.assert_eq(report.gammas_converted, if mode == 0usize { 1u32 } else { 0u32 });
+        let after = g.decode_packet(branch).unwrap();
+        std.panic.assert_eq(after.state_in.is_empty(), mode == 0usize);
+        std.panic.assert_eq(g.region_row(no).unwrap().state_out.is_empty(), mode == 0usize);
+        std.panic.assert_eq(g.hot_row(negate).unwrap().region, if mode == 0usize { root } else { no });
+    }
+}

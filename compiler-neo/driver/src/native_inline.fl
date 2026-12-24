@@ -262,7 +262,7 @@ fn pre_inline_clean_flow(
             return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str());
         },
     }
-    let _ifc = if_convert_pure_gammas(graph)! {
+    let _ifc = if_convert_pure_gammas(graph, .fold_identity = true)! {
         e => {
             let dmsg = std.fmt.format("pre-inline if_convert failed: {}", e'tag_name);
             return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str());
@@ -2407,7 +2407,7 @@ fn optimize_flow_midend(
         },
     }
 
-    let _ifc = if_convert_pure_gammas(graph)! {
+    let _ifc = if_convert_pure_gammas(graph, .fold_identity = true)! {
         e => {
             let dmsg = std.fmt.format("if_convert_pure_gammas failed: {}", e'tag_name);
             return error fail_midend(fc, decl, "max-opt if_convert", dmsg.as_str());
