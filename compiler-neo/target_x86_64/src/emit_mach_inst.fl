@@ -1668,8 +1668,14 @@ where
             let cc = CondCode.from_u8(cc_raw).unwrap_or(CondCode.e);
             map_enc(code.try_jcc_label(cc, bb_labels[target_bb.index()].*))!;
         },
-        .call_sym => map_enc(code.try_call_sym(ops[1usize].*.payload))!,
-        .call_r => code.try_call_r(resolve_operand_gpr(func, ops[1usize].*)!)!,
+        .call_sym => {
+            if emit_vzeroupper { code.try_vzeroupper()!; }
+            map_enc(code.try_call_sym(ops[1usize].*.payload))!;
+        },
+        .call_r => {
+            if emit_vzeroupper { code.try_vzeroupper()!; }
+            code.try_call_r(resolve_operand_gpr(func, ops[1usize].*)!)!;
+        },
         .load_stack_arg => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let arg_idx = ops[1usize].*.payload'bitvec.as(i32);

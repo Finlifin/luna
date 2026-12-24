@@ -7432,6 +7432,63 @@ test cold_trap_preserves_call_relocation_after_hot_return {
     }
 }
 
+test wide_call_boundaries_respect_vector_arguments {
+    -- Feed the emitter post-RA operands. The second case models an ABI
+    -- with an explicit YMM argument that must survive until the call.
+    for mode in 0usize..3usize {
+        let pass_vector = mode == 1usize;
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let x = f.new_vreg(.gpr64).unwrap();
+        let v = f.new_vreg(.vec256).unwrap();
+        let result = f.new_vreg(.gpr64).unwrap();
+        let rax = PReg.gp(0u8).unwrap();
+        let ymm = PReg.vec_reg(0u8).unwrap();
+        f.assign_vreg(x, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+        f.assign_vreg(v, PhysLoc.from_reg(ymm)).unwrap();
+        f.assign_vreg(result, PhysLoc.from_reg(rax)).unwrap();
+        let load = f.push_inst(X86MachOp.vmovdqu_ym.code(), [
+            MachOperand.def_reg(v, .vec256),
+            MachOperand.use_reg(x, .gpr64),
+        ].as_slice()).unwrap();
+        var flags = MachInstFlags.empty();
+        flags.is_call = true;
+        flags.has_side_effect = true;
+        let args = [
+            MachOperand.fixed_def_reg(result, .gpr64, rax),
+            MachOperand.symbol_ref(MachSymId.new(0u32).unwrap()),
+            MachOperand.fixed_use_reg(v, .vec256, ymm),
+        ];
+        let n = if pass_vector { 3usize } else { 2usize }
+        let call = f.push_inst(X86MachOp.call_sym.code(),
+            args.as_slice().slice(0usize, n).unwrap(), .flags = flags).unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(entry, [load, call, ret].as_slice(), regs, blocks, blocks, regs).unwrap();
+        var target = RegTargetConfig.x86_64_flurry_fast();
+        if mode == 2usize { target.vec_caller_saved_mask = 0x7FFFu32; }
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(),
+            hydrate_group: HydrateGroupId.primary,
+            target: target,
+            features: IsaFeatureMask.x86_64_v3(),
+        }).unwrap();
+        if out.product.payload.ref is .native_sections { sections, relocs, debug_bytes: _ } do {
+            let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            let at = relocs.get(0usize).unwrap().offset.as(usize) - 1usize;
+            std.panic.assert_eq(bytes[at].*, 0xE8u8);
+            let clear = bytes[at - 3usize].* == 0xC5u8 and bytes[at - 2usize].* == 0xF8u8
+                and bytes[at - 1usize].* == 0x77u8;
+            std.panic.assert_eq(clear, mode == 0usize);
+        } else {
+            std.panic.panic("expected native_sections");
+        }
+    }
+}
+
 test forward_labels_share_offsets_without_skipping_edge_copies {
     -- Entry branches over two forwarding blocks. The second label may
     -- alias its destination only when it performs no register transfer.
@@ -8934,6 +8991,7 @@ test avx2_vec_ops_31_50_track1_baseline_and_track2_e2e {
     )! {
         _ => std.panic.panic("avx2 vec ops Track 2 emit failed"),
     }
+    std.panic.assert_eq(out2.product.header.ipra.vec_clobber_mask, 0xFFFFu16);
     std.panic.assert(out2.code_bytes >= 128usize);
 
     -- Track 1 TPDE with AVX2 (`x86_64_v3`).

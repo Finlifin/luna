@@ -1017,11 +1017,38 @@ where
     }
     var ipra_mach = compute_ipra_summary(func, layout, .target = config.target);
 
+    -- A wide AVX write can leave dirty upper lanes across an entire chain
+    -- of scalar callees. RA spills live vector values at calls on SysV and
+    -- FlurryFast. Only clear when all lanes are volatile and the ABI has
+    -- no explicit wide argument or return at a boundary.
+    var uses_wide = false;
+    var can_clear = config.features.avx2 and config.target.vec_caller_saved_mask == 0xFFFFu32;
+
     -- Record implicit scratch clobbers (`r11` / `xmm14..15`) for baseline bitop fallbacks and scalar SSE2 floats.
     for ii in 0usize..func.inst_count() {
         let iid? = MachInstId.from_index(ii) else { continue; }
         let row? = func.inst_row(iid) else { continue; }
         let mop? = X86MachOp.from_code(row.opcode) else { continue; }
+        if can_clear {
+            let boundary = mop matches .call_sym or .call_r or .ret or .jmp_sym or .jmp_r;
+            if boundary or not uses_wide {
+                let ops = func.inst_operands(iid);
+                for j in 0usize..ops.len() {
+                    let operand = ops[j].*;
+                    continue while operand.reg_class != .vec256;
+                    if boundary {
+                        can_clear = false;
+                        break;
+                    }
+                    -- Zero-filled stores use a 128-bit zero idiom. Neither
+                    -- that nor the following store dirties an upper lane.
+                    if operand.is_def() and mop != .vpxor_zero_x {
+                        uses_wide = true;
+                        break;
+                    }
+                }
+            }
+        }
         mop match {
             .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback or .bit_bextr_fallback => {
                 ipra_mach.gpr_clobber_mask =
@@ -1096,10 +1123,11 @@ where
     let (live_in_gpr, live_in_vec) =
         try_compute_block_phys_live_in<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func, index.as_slice())!;
 
-    let emit_vzeroupper =
-        config.features.avx2
-            and ipra_mach.vec_clobber_mask != 0u32
-            and (func.call_conv.* == .sysv64 or func.call_conv.* == .c_abi);
+    let emit_vzeroupper = uses_wide and can_clear;
+    if emit_vzeroupper {
+        -- IPRA tracks whole registers, including the cleared upper lanes.
+        ipra_mach.vec_clobber_mask = 0xFFFFu32;
+    }
     var placement = Vec<BlockPlacement, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     for i in 0usize..n_blocks {
         placement.try_push(BlockPlacement { destination: i, following: n_blocks, trap: false })!;
