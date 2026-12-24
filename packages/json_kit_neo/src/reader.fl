@@ -583,41 +583,60 @@ impl JsonReader {
         more
     }
 
+    -- The low bit identifies the immediate parent (object or array).
+    -- Each call handles one word of nesting before recursing.
     pub fn skip_value(*self, depth: usize, max_depth: usize) -> !JsonErr void {
-        let b = self.peek_ws_byte()!;
-        json_byte(b) match {
-            .kw_n? => self.null_at_cursor(),
-            .kw_t? or .kw_f? => {
-                let _ = self.bool_at_cursor(b)!;
-            },
-            .dquote? => self.skip_quoted_string(),
-            .minus? or .zero? or .digit_nz? => {
-                let (num_end, _) = self.number_at_cursor()!;
-                self.cur.* = num_end;
-            },
-            .lbracket? => {
-                return error JsonErr.DepthLimitExceeded while depth >= max_depth;
-                self.cur.* = unsafe { self.cur.*.padding_add(1usize) }
-                return while self.try_consume_byte(0x5Du8);
-                while true {
-                    self.skip_value(depth.wrapping_add(1usize), max_depth)!;
-                    break while not self.consume_separator(0x5Du8)!;
+        var containers = 0u64;
+        var level = depth;
+        var b = self.peek_ws_byte()!;
+        while true {
+            if builtin.math.bit_and(containers, 1u64) != 0u64 {
+                return error JsonErr.TypeMismatch while b != 0x22u8;
+                self.skip_quoted_string()!;
+                self.expect_byte(0x3Au8)!;
+                b = self.peek_ws_byte()!;
+            }
+            let container = json_byte(b) match {
+                .kw_n? => { self.null_at_cursor()!; false },
+                .kw_t? or .kw_f? => {
+                    let _ = self.bool_at_cursor(b)!;
+                    false
+                },
+                .dquote? => { self.skip_quoted_string()!; false },
+                .minus? or .zero? or .digit_nz? => {
+                    let (num_end, _) = self.number_at_cursor()!;
+                    self.cur.* = num_end;
+                    false
+                },
+                .lbracket? or .lbrace? => true,
+                _ => return error JsonErr.SyntaxError,
+            }
+            if container {
+                return error JsonErr.DepthLimitExceeded while level >= max_depth;
+                if level - depth == 64usize {
+                    self.skip_value(level, max_depth)!;
+                } else {
+                    let object = b == 0x7Bu8;
+                    let close = object.select(0x7Du8, 0x5Du8);
+                    self.cur.* = unsafe { self.cur.*.padding_add(1usize) }
+                    b = self.peek_ws_byte()!;
+                    if b != close {
+                        containers = containers.wrapping_shl(1u32) +% object.select(1u64, 0u64);
+                        level += 1usize;
+                        continue;
+                    }
+                    self.cur.* = unsafe { self.cur.*.padding_add(1usize) }
                 }
-            },
-            .lbrace? => {
-                return error JsonErr.DepthLimitExceeded while depth >= max_depth;
-                self.cur.* = unsafe { self.cur.*.padding_add(1usize) }
-                return while self.try_consume_byte(0x7Du8);
-                while true {
-                    let first = self.peek_ws_byte()!;
-                    return error JsonErr.TypeMismatch while first != 0x22u8;
-                    self.skip_quoted_string()!;
-                    self.expect_byte(0x3Au8)!;
-                    self.skip_value(depth.wrapping_add(1usize), max_depth)!;
-                    break while not self.consume_separator(0x7Du8)!;
-                }
-            },
-            _ => error JsonErr.SyntaxError,
+            }
+            -- A completed value can close any number of ancestors.
+            while level != depth {
+                let object = builtin.math.bit_and(containers, 1u64) != 0u64;
+                break while self.consume_separator(object.select(0x7Du8, 0x5Du8))!;
+                containers = containers.wrapping_shr(1u32);
+                level -= 1usize;
+            }
+            return while level == depth;
+            b = self.peek_ws_byte()!;
         }
     }
 }

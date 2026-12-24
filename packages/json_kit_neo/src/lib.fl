@@ -182,6 +182,30 @@ test neo_skip_tracks_separators_and_depth {
     expect_skip_failure_at("[false, \"\\q\"]", JsonErr.InvalidEscape, 5usize);
 }
 
+test neo_skip_nested_containers_across_stack_words {
+    for count in [62usize, 63usize, 64usize, 65usize, 127usize, 128usize, 129usize] {
+        var text = String.new();
+        for i in 0usize..count {
+            text.push_str(if i % 2usize == 0usize { "[" } else { "{\"a\":" });
+        }
+        text.push_str("true");
+        var n = count;
+        while n > 0usize {
+            n -= 1usize;
+            text.push_str(if n % 2usize == 0usize { ", null]" } else { ", \"next\": false}" });
+        }
+        text.push_str(" tail");
+        var reader = JsonReader.from_str(text.as_str());
+        reader.ref.skip_value(2usize, count + 2usize)! { _ => fail(), }
+        expect(reader.remaining() == 5usize);
+        var limited = JsonReader.from_str(text.as_str());
+        expect(limited.ref.skip_value(2usize, count + 1usize).contains_err(JsonErr.DepthLimitExceeded));
+        let open_count = count - 1usize;
+        let consumed = open_count + 4usize * (open_count / 2usize);
+        expect(limited.remaining() == text.len() - consumed);
+    }
+}
+
 test neo_unaligned_keywords_at_input_end {
     for text in ["true", " true", "  true", "   true"] {
         var reader = JsonReader.from_str(text);
