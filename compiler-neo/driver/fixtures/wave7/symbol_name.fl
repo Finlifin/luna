@@ -1,0 +1,13 @@
+use std.prelude.*;
+
+fn label(comptime key: Symbol) -> str { key'tag_name }
+
+fn alias(comptime key: Symbol) -> str {
+    const first = key;
+    const second = first;
+    second'tag_name
+}
+
+pub fn main() -> i32 {
+    if label(.status) == "status" and alias(.active) == "active" { 42i32 } else { 1i32 }
+}

@@ -212,12 +212,20 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let subject = luna_body_ir.BodyExprView<.body = body> { id: left }
         let .constant(.type_value(t)) = subject else { return null; }
         return null while t.has_runtime_env() or not (fc.pool.tag_of(t.core) matches .nominal or .record);
-        let key = luna_body_ir.BodyExprView<.body = body> { id: right }
-        var expr = right;
-        if key is .local_read(slot) do {
+        (t.core, self.known_symbol(right, mark.expr_len)?)
+    }
+
+    fn known_symbol(*self, source: ExprId, limit: usize) -> ?TermId {
+        let body = self.unit.*.body.body;
+        var expr = source;
+        var before = limit;
+        while true {
+            let key = luna_body_ir.BodyExprView<.body = body> { id: expr }
+            let .local_read(slot) = key else { break; }
             let local = body.locals_slice()[slot.index()].*;
             return null while local.is_param or local.is_mutable or not local.is_comptime;
-            let (_, value)? = expr_stage.local_binding(body, slot, mark.expr_len) else { return null; }
+            let (binding, value)? = expr_stage.local_binding(body, slot, before) else { return null; }
+            before = binding.index();
             expr = value;
         }
         let symbol = luna_body_ir.BodyExprView<.body = body> { id: expr }
@@ -228,7 +236,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             _ => return null,
         }
         return null while fc.pool.tag_of(term) != .val_symbol;
-        (t.core, term)
+        term
     }
 
     fn fold_selector(
@@ -414,6 +422,11 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
         if t.core == TermId.ty_symbol {
             if self.phase() == .runtime_phase {
+                -- A bound comptime Symbol already names an interned string.
+                -- Materialize that string through the ordinary literal path.
+                if self.known_symbol(source, source.index()) is sym? do {
+                    return self.emit(n, RawOp.lit_str, fc.pool.data_of(sym).as(u64), text);
+                }
                 return self.emit(n, RawOp.unary_conv, luna_body_ir.pack_sub(0u8, source.raw_u32()), text);
             }
 

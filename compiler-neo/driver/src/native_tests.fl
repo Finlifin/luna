@@ -576,6 +576,15 @@ test nested_comptime_result_is_preserved_across_explicit_returns {
     );
 }
 
+test static_symbol_name_is_a_runtime_string {
+    native(
+        "symbol_name.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "library",
+    );
+}
+
 test flat_values_use_portable_bytes_and_exact_domain_checks {
     let dir = "compiler-neo/driver/fixtures/wave7";
     let sys = "compiler-neo/driver/fixtures/wave5/sysroot";
