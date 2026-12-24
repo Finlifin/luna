@@ -1,0 +1,13 @@
+fn relay(value: T) -> &value T
+where T
+{
+    value
+}
+
+pub fn main() -> i32 {
+    let a = 20u8;
+    let b = 22u64;
+    let first = relay<*u8>(a.ref);
+    let second = relay<*u64>(b.ref);
+    first.*.as(i32) + second.*.as(i32)
+}

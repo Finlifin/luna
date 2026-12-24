@@ -22,3 +22,24 @@ test native_reflected_enum_pointers_select_only_active_payload_fields {
         std.panic.assert_eq(result.exit_code, 42i32);
     }
 }
+
+test native_codegen_coalesces_shared_pointer_instances {
+    let request = SemanticRequest {
+        path: "compiler-neo/driver/fixtures/wave7/erased_pointer_call.fl", sysroot: "library",
+    }
+    for mode in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        if mode == 0usize {
+            opts.backend = .tpde;
+            opts.opt_level = 0u8;
+        } else {
+            opts.backend = .max_opt;
+            opts.opt_level = 3u8;
+        }
+        var engine = DriverEngine.new(opts);
+        let result = engine.execute_semantic(.run_cmd, request).unwrap();
+        std.panic.assert(result.diagnostics.is_empty());
+        std.panic.assert_eq(result.exit_code, 42i32);
+    }
+}

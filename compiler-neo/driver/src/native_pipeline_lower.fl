@@ -723,7 +723,7 @@ where
     let t_iir = timings.mark_opt(prof);
     var option_cases = Vec<CodegenOptionCase>.new();
     var methods = Vec<CodegenMethod>.new();
-    let units =
+    var units =
         codegen
             .instances<
                 fc>(
@@ -834,6 +834,7 @@ where
             augment_hash: aug_hash,
             physical: u.physical_key.*,
         }
+        let before = atom_set.len();
         let atom_id =
             atom_set
                 .intern_atom(
@@ -850,13 +851,18 @@ where
                     .uses_capturing_effect = uses_cap,
                 );
 
+        -- Discovery, verification and projection run for every logical
+        -- instance. Emit just one body for each physical atom, keeping
+        -- the original first-use order for effect specialization.
+        continue while atom_set.len() == before;
+        let physical = plans.len();
         if backend == .max_opt and opts.opt_level >= 3u8 and not is_entry_or_test
             and aug_hash == default_aug_hash and calling_conv_for(u) == .flurry_fast
             and resolved_attrs.inline_hint != .never and resolved_attrs.inline_hint != .cold
         {
             if native_lower.direct_operation(u) is key? do {
                 effect_synth.candidates.push(native_lower.DirectCandidate {
-                    index: i, symbol: sym, key: key,
+                    index: physical, symbol: sym, key: key,
                     local_requests_only: native_lower.local_requests_only(fc.pool, u, unit_syms_tbl.ref),
                 });
             }
@@ -879,7 +885,9 @@ where
             sym: sym, atom_id: atom_id, atom_key: atom_key,
             plan: plan, inline_hint: resolved_attrs.inline_hint, entry: is_entry_or_test,
         });
+        if physical != i { std.panic.assert(units.swap(physical, i)); }
     }
+    units.truncate(plans.len());
 
     let workers = requests.effective_workers(opts.jobs)!.min(1usize + units.len() / 16usize);
     var results = Vec<?LowerResult>.with_capacity(units.len());
