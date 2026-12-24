@@ -360,8 +360,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- storage has the pointee type, not the type of the parameter.
         if not defaulted and self.kind(source) == .resolved_clause_param {
             let global = fc.pool.tag_of(core) == .runtime_global;
+            let tag = fc.pool.tag_of(core);
             return error ElabErr.InvalidType while not global
-                and not (fc.pool.tag_of(core) matches .bound or .bound_large);
+                and not (tag matches .bound or .bound_large or .hole);
             let value = self.check(source, null)!;
             if not any_carrier {
                 self.check_carrier(inner, self.value_type(value), clauses, domain.env)!;
@@ -370,7 +371,31 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let id = GlobalRuntimeId.new(fc.pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
                 return RuntimeAtom.global(id);
             }
-            -- Only a bound identity needs a physical delivery at the call.
+            -- A specialized enclosing impl supplies its runtime quote
+            -- through a hidden parameter, just like an ordinary lexical
+            -- quote. Use the checked local to recover both the identity
+            -- and its carrier. A hole number alone is only type-relative.
+            if tag == .hole {
+                let body = self.unit.*.body.body;
+                let read = luna_body_ir.BodyExprView<.body = body> { id: value }
+                let .local_read(local) = read else { return error ElabErr.InvalidType; }
+                let atom = self.quote_local(local, true)!;
+                let env = body.env_params_slice();
+                for i in 0usize..env.len() {
+                    let param = env[i].*;
+                    continue while param.local != local;
+                    let delivery = RuntimeDelivery {
+                        target_hole: hole,
+                        source: .from_env_param(param.hole_index),
+                    }
+                    let _ = self.unit.*.body.push_delivery(delivery)! {
+                        _ => return error ElabErr.InvalidCall,
+                    }
+                    clauses.values.push(value);
+                    return atom;
+                }
+                return error ElabErr.InvalidType;
+            }
             let (level, index, sort) = fc.pool.bound_parts(core);
             return error ElabErr.InvalidType while sort != 2u32;
             clauses.values.push(value);
@@ -1016,7 +1041,7 @@ test explicit_type_arguments_preserve_caller_runtime_environment {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.function_instance));
 }
 
-test specialized_impl_forwards_global_quote_with_its_pointer_carrier {
+test specialized_impl_forwards_global_and_hidden_pointer_carriers {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
         "static origin: u32 = 42u32; "
@@ -1063,6 +1088,22 @@ test specialized_impl_forwards_global_quote_with_its_pointer_carrier {
     let body = instance.unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.function_instance));
     std.panic.assert(body.deliveries_slice().is_empty());
+
+    let receiver = RuntimeAtom { kind: .rigid_param, payload_a: target.raw_u32(), payload_b: 0u32 }
+    let env = fc.ref.pool.intern_env([receiver].as_slice());
+    let quoted = TypeRef.with_env(fc.ref.pool.runtime_hole(0u16), env);
+    let carrier = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
+    let supplied = [ty(TermId.ty_u32), quoted];
+    let nested = freeze.elaborate_verified_instance(
+        pt.ref, input, target, supplied.as_slice(), .carriers = [ty(carrier)].as_slice(), .delivery = env,
+    )# {
+        luna_base.emit_diag(d) => std.panic.panic("instance diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let specialized = nested.unwrap();
+    std.panic.assert_eq(specialized.deliveries_slice().len(), 1usize);
+    let delivery = specialized.deliveries_slice()[0usize].*;
+    std.panic.assert_eq(delivery.target_hole, 0u16);
+    std.panic.assert(delivery.source matches .from_env_param(0u16));
 }
 
 test quote_param_specialization_instantiates_carrier_and_resolves_inline_identity {
