@@ -14093,6 +14093,31 @@ test scalar_float_f32_f64_ops_cmp_conv_round_tpde_and_max_opt {
         .panic
         .assert(builtin.math.bit_and(tpde_out.product.header.ipra.vec_clobber_mask, 0xC000u16) != 0u16);
 
+    -- Only the final narrowing has a comparison as its sole consumer.
+    -- Earlier conversions feed other conversions through GP bit slots.
+    let avx = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig { call_conv: CallingConv.sysv64, features: IsaFeatureMask.x86_64_v3() },
+    )! {
+        _ => std.panic.panic("AVX2 scalar float selection failed"),
+    }
+    var direct = 0usize;
+    var via_gp = 0usize;
+    for ii in 0usize..avx.inst_count() {
+        let id = MachInstId.from_index(ii).unwrap();
+        continue while avx.inst_row(id).unwrap().opcode != X86MachOp.float_conv.code();
+        let ops = avx.inst_operands(id);
+        if ops[0usize].*.reg_class == RegClass.vec128 {
+            std.panic.assert_eq(ops[2usize].*.payload, FlowScalarConvKind.f64_to_f32.code());
+            direct += 1usize;
+        } else {
+            std.panic.assert(ops[0usize].*.reg_class == RegClass.gpr64);
+            via_gp += 1usize;
+        }
+    }
+    std.panic.assert_eq(direct, 1usize);
+    std.panic.assert_eq(via_gp + direct, convs.len());
+
     -- Track 2 max-opt ISel + Chordal RA + verify_allocation + emit_mach on baseline SSE2
     var mfunc = lower_flow_to_mach_x86(
         g.ref,

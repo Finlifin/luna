@@ -832,11 +832,17 @@ where
             true
         },
         .float_conv => {
-            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let src = resolve_operand_gpr(func, ops[1usize].*)!;
-            let kind =
-                FlowScalarConvKind.from_code(ops[2usize].*.payload).unwrap_or(FlowScalarConvKind.identity);
-            map_enc(code.try_emit_float_conv_gp(dst, src, kind))!;
+            let kind? = FlowScalarConvKind.from_code(ops[2usize].*.payload) else {
+                return error X86CodegenErr.MachIrFailure;
+            }
+            if ops[0usize].*.reg_class == RegClass.vec128 {
+                let dst = resolve_operand_ymm(func, ops[0usize].*)!.as_xmm();
+                map_enc(code.try_emit_float_conv_xmm(dst, src, kind, Gpr64.r11))!;
+            } else {
+                let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+                map_enc(code.try_emit_float_conv_gp(dst, src, kind))!;
+            }
             true
         },
         .pause_hint => {

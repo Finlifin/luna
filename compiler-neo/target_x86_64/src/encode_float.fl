@@ -929,6 +929,91 @@ where
         self.try_movzx_r64_r8(dst, dst)!;
     }
 
+    -- Keep conversions in the consumer's XMM register. The GP wrapper can
+    -- use its output as a second temporary for unsigned rounding. Direct
+    -- XMM outputs have only r11, so preserve the low bit via carry.
+    pub fn try_emit_float_conv_xmm(
+        *self,
+        dst: XmmReg,
+        src: Gpr64,
+        kind: FlowScalarConvKind,
+        scratch: Gpr64,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.label_storage_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        kind match {
+            .f32_to_f64 => {
+                self.try_movd_xr(dst, src)!;
+                self.try_cvtss2sd(dst, dst)!;
+            },
+            .f64_to_f32 => {
+                self.try_movq_xr(dst, src)!;
+                self.try_cvtsd2ss(dst, dst)!;
+            },
+            .i64_to_f32 => {
+                self.try_cvtsi2ss_xr64(dst, src)!;
+            },
+            .i64_to_f64 => {
+                self.try_cvtsi2sd_xr64(dst, src)!;
+            },
+            .u64_to_f32 or .u64_to_f64 => {
+                let is_f32 = kind == .u64_to_f32;
+                let hi_lbl = self.try_alloc_label()!;
+                let done_lbl = self.try_alloc_label()!;
+                self.try_test_rr64(src, src)!;
+                self.try_jcc_label(CondCode.s, hi_lbl)!;
+                if is_f32 {
+                    self.try_cvtsi2ss_xr64(dst, src)!;
+                } else {
+                    self.try_cvtsi2sd_xr64(dst, src)!;
+                }
+                self.try_jmp_label(done_lbl)!;
+                self.bind_label(hi_lbl)!;
+
+                -- Round to odd before doubling. A spill can put either
+                -- operand in the usual scratch register. In that case
+                -- recover the discarded bit from CF without a second GPR.
+                let half = if scratch == Gpr64.r11 or src == Gpr64.r11 {
+                    if scratch != src { self.try_mov_rr64(scratch, src)!; }
+                    self.try_shr_ri8(scratch, 1u8)!;
+                    let even = self.try_alloc_label()!;
+                    self.try_jcc_label(CondCode.ae, even)!;
+                    self.try_or_ri32(scratch, 1i32)!;
+                    self.bind_label(even)!;
+                    scratch
+                } else {
+                    self.try_mov_rr64(Gpr64.r11, src)!;
+                    self.try_shr_ri8(Gpr64.r11, 1u8)!;
+                    if scratch != src { self.try_mov_rr64(scratch, src)!; }
+                    self.try_and_ri32(scratch, 1i32)!;
+                    self.try_or_rr64(Gpr64.r11, scratch)!;
+                    Gpr64.r11
+                }
+                if is_f32 {
+                    self.try_cvtsi2ss_xr64(dst, half)!;
+                    self.try_addss(dst, dst)!;
+                } else {
+                    self.try_cvtsi2sd_xr64(dst, half)!;
+                    self.try_addsd(dst, dst)!;
+                }
+                self.bind_label(done_lbl)!;
+            },
+            _ => return error X86EncodeErr.InvalidRegisterForEncoding,
+        }
+    }
+
     pub fn try_emit_float_conv_gp(
         *self,
         dst: Gpr64,
@@ -958,65 +1043,9 @@ where
                 }
             },
             .sext32 => self.try_movsxd_rr(dst, src)!,
-            .f32_to_f64 => {
-                self.try_movd_xr(x14, src)!;
-                self.try_cvtss2sd(x14, x14)!;
-                self.try_movq_rx(dst, x14)!;
-            },
-            .f64_to_f32 => {
-                self.try_movq_xr(x14, src)!;
-                self.try_cvtsd2ss(x14, x14)!;
-                self.try_movd_rx(dst, x14)!;
-            },
-            .i64_to_f32 => {
-                self.try_cvtsi2ss_xr64(x14, src)!;
-                self.try_movd_rx(dst, x14)!;
-            },
-            .i64_to_f64 => {
-                self.try_cvtsi2sd_xr64(x14, src)!;
-                self.try_movq_rx(dst, x14)!;
-            },
-            .u64_to_f32 or .u64_to_f64 => {
-                let is_f32 = kind == .u64_to_f32;
-                let hi_lbl = self.try_alloc_label()!;
-                let done_lbl = self.try_alloc_label()!;
-                self.try_test_rr64(src, src)!;
-                self.try_jcc_label(CondCode.s, hi_lbl)!;
-                if is_f32 {
-                    self.try_cvtsi2ss_xr64(x14, src)!;
-                } else {
-                    self.try_cvtsi2sd_xr64(x14, src)!;
-                }
-                self.try_jmp_label(done_lbl)!;
-                self.bind_label(hi_lbl)!;
-
-                -- Round to odd before doubling. A spill can put either
-                -- operand in the usual scratch register. In that case
-                -- recover the discarded bit from CF without a second GPR.
-                let half = if dst == Gpr64.r11 or src == Gpr64.r11 {
-                    if dst != src { self.try_mov_rr64(dst, src)!; }
-                    self.try_shr_ri8(dst, 1u8)!;
-                    let even = self.try_alloc_label()!;
-                    self.try_jcc_label(CondCode.ae, even)!;
-                    self.try_or_ri32(dst, 1i32)!;
-                    self.bind_label(even)!;
-                    dst
-                } else {
-                    self.try_mov_rr64(Gpr64.r11, src)!;
-                    self.try_shr_ri8(Gpr64.r11, 1u8)!;
-                    if dst != src { self.try_mov_rr64(dst, src)!; }
-                    self.try_and_ri32(dst, 1i32)!;
-                    self.try_or_rr64(Gpr64.r11, dst)!;
-                    Gpr64.r11
-                }
-                if is_f32 {
-                    self.try_cvtsi2ss_xr64(x14, half)!;
-                    self.try_addss(x14, x14)!;
-                } else {
-                    self.try_cvtsi2sd_xr64(x14, half)!;
-                    self.try_addsd(x14, x14)!;
-                }
-                self.bind_label(done_lbl)!;
+            .f32_to_f64 or .f64_to_f32 or .i64_to_f32 or .i64_to_f64 or .u64_to_f32 or .u64_to_f64 => {
+                self.try_emit_float_conv_xmm(x14, src, kind, dst)!;
+                let is_f32 = kind matches .f64_to_f32 or .i64_to_f32 or .u64_to_f32;
                 self.try_store_f_xmm(dst, x14, is_f32)!;
             },
             .f32_to_i64 => {

@@ -22,6 +22,7 @@ use luna_flow_ir.{
     FlowNodeHotRow,
     FlowNodeId,
     FlowOpKind,
+    FlowScalarConvKind,
     FlowValId,
 }
 use luna_mach_ir.{MachInstFlags, MachInstId, MachOperand, PReg, RegClass, VReg}
@@ -122,6 +123,20 @@ where
         hot: FlowNodeHotRow,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void {
+        -- Only the all-zero bit pattern is +0. Preserve -0 and NaN payloads.
+        if hot.op == .const_float and hot.data == 0u64 and self.features.avx2.* and self.scalar_xmm_only(out_slot) {
+            let dst = self.try_get_node_vreg(out_slot, RegClass.vec128)!;
+            var flags = MachInstFlags.empty();
+            flags.is_remat = true;
+            let id = self.func.try_push_inst(
+                X86MachOp.vpxor_zero_x.code(), [MachOperand.def_reg(dst, RegClass.vec128)].as_slice(),
+                .flags = flags,
+            )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            return;
+        }
         let v = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         let cval = hot.data;
         if hot.op == .const_int {
@@ -2152,9 +2167,16 @@ where
             return error X86CodegenErr.MalformedFlowGraph;
         }
         let s_r = self.try_get_val_vreg(src_v, RegClass.gpr64)!;
-        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         let conv_kind = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         if hot.op == .scalar_conv and conv_kind >= 2u32 {
+            let kind? = FlowScalarConvKind.from_code(conv_kind) else {
+                return error X86CodegenErr.UnsupportedFlowOp;
+            }
+            let floating = kind matches .f32_to_f64 or .f64_to_f32 or .i64_to_f32 or .i64_to_f64
+                or .u64_to_f32 or .u64_to_f64;
+            let keep = self.features.avx2.* and floating and self.scalar_xmm_only(out_slot);
+            let cls = if keep { RegClass.vec128 } else { RegClass.gpr64 }
+            let dst = self.try_get_node_vreg(out_slot, cls)!;
             var flags = MachInstFlags.empty();
             flags.defs_flags = true;
             let id = self
@@ -2162,7 +2184,7 @@ where
                 .try_push_inst(
                     X86MachOp.float_conv.code(),
                     [
-                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.def_reg(dst, cls),
                         MachOperand.use_reg(s_r, RegClass.gpr64),
                         MachOperand.imm_i32(conv_kind.as(i32)),
                     ]
@@ -2174,6 +2196,7 @@ where
             insts.try_push(id)!;
             return;
         }
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         if hot.op == .scalar_conv and conv_kind == 1u32 {
             var reused: ?VReg = null;
             if self.is_sext32_val(src_v) {
