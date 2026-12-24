@@ -3560,3 +3560,43 @@ test native_simd_insert_preserves_all_other_lanes {
         "}\n";
     native_pipeline_tests.assert_native_tpde_and_max_opt_exit("simd-insert", source, 42i32, .sysroot = "library");
 }
+
+test native_select_uses_one_bit_for_each_lane {
+    let source =
+        "use std.simd.{Mask, Simd}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn agrees(bits: u64) -> bool {\n"
+        "    let bytes = Simd<u8, 32>.splat(73u8);\n"
+        "    let words = Simd<u16, 16>.splat(0x8A7Du16);\n"
+        "    let ints = Simd<u32, 8>.splat(0x15263748u32);\n"
+        "    let longs = Simd<u64, 4>.splat(0x89ABCDEF01234567u64);\n"
+        "    let half = Simd<f32, 4>.splat(-3.25f32);\n"
+        "    let a = Mask<32>.from_bitmask(bits).select(bytes, Simd<u8, 32>.splat(199u8));\n"
+        "    let b = Mask<16>.from_bitmask(bits).select(words, Simd<u16, 16>.splat(0x2312u16));\n"
+        "    let c = Mask<8>.from_bitmask(bits).select(ints, Simd<u32, 8>.splat(0x87654321u32));\n"
+        "    let d = Mask<4>.from_bitmask(bits).select(longs, Simd<u64, 4>.splat(0x12345678ABCDEF00u64));\n"
+        "    let e = Mask<4>.from_bitmask(bits).select(half, Simd<f32, 4>.splat(2.5f32));\n"
+        "    for i in 0usize..32usize {\n"
+        "        let set = builtin.math.bit_and(bits.wrapping_shr(i.as(u32)), 1u64) != 0u64;\n"
+        "        return false while a.get(i).unwrap() != set.select(73u8, 199u8);\n"
+        "        if i < 16usize {\n"
+        "            return false while b.get(i).unwrap() != set.select(0x8A7Du16, 0x2312u16);\n"
+        "        }\n"
+        "        if i < 8usize {\n"
+        "            return false while c.get(i).unwrap() != set.select(0x15263748u32, 0x87654321u32);\n"
+        "        }\n"
+        "        if i < 4usize {\n"
+        "            return false while d.get(i).unwrap() != set.select(0x89ABCDEF01234567u64, 0x12345678ABCDEF00u64);\n"
+        "            return false while e.get(i).unwrap() != set.select(-3.25f32, 2.5f32);\n"
+        "        }\n"
+        "    }\n"
+        "    true\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    for i in 0u32..32u32 { return 1i32 while not agrees(1u64.wrapping_shl(i)); }\n"
+        "    return 2i32 while not agrees(0u64) or not agrees(u64.MAX);\n"
+        "    return 3i32 while not agrees(0xAA553CC3u64);\n"
+        "    42i32\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("simd-select", source, 42i32, .sysroot = "library");
+}

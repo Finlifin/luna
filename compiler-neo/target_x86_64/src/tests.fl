@@ -6980,6 +6980,16 @@ test wave8_simd_masks_masked_load_reductions_vec_slot_coherence_and_tpde_baselin
     )! {
         _ => std.panic.panic("wave8 simd Track-2 ISel failed"),
     }
+    var blends = 0usize;
+    var masked_copies = 0usize;
+    for i in 0usize..mfunc.inst_count() {
+        let row = mfunc.inst_row(MachInstId.from_index(i).unwrap()).unwrap();
+        if row.opcode == X86MachOp.vpblendvb_yyyy.code() { blends += 1usize; }
+        if row.opcode == X86MachOp.simd_masked_copy.code() { masked_copies += 1usize; }
+    }
+    -- Only the masked load and store may perform guarded memory accesses.
+    std.panic.assert_eq(blends, 1usize);
+    std.panic.assert_eq(masked_copies, 2usize);
     let target = RegTargetConfig.x86_64_flurry_fast();
     let _ra = allocate_chordal(mfunc.ref, target)! {
         _ => std.panic.panic("wave8 simd Track-2 RA failed"),
