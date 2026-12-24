@@ -110,17 +110,6 @@ fn purity_from_summary(summary: ?FnVerificationSummary, unit: *IirUnit) -> Purit
     .p1
 }
 
--- 检查 summary.param_contracts 中是否编码了显式 separated 标志（位 0 = separated，位 1 = readonly）
-fn contract_word_for_param(
-    summary: ?FnVerificationSummary,
-    summary_extra: Slice<u32>,
-    param_idx: usize,
-) -> u32 {
-    let s? = summary else { return 0u32; }
-    let words? = s.words(summary_extra, 2usize) else { return 0u32; }
-    words.get(param_idx).unwrap_or(0u32)
-}
-
 pub fn try_build_state_partition(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     unit: *IirUnit,
@@ -156,12 +145,12 @@ where
 
     for i in 0usize..unit.params.len() {
         let param = unit.params[i].*;
-        let cword = contract_word_for_param(summary, summary_extra, i);
-        let contract_sep = bit_and(cword, 1u32) != 0u32;
-        let contract_ro = bit_and(cword, 2u32) != 0u32;
-        let is_separated = (param.ptr_attrs.noalias or contract_sep) and not is_conservative;
+        -- The verification summary records read, write and escape events.
+        -- A read does not exclude aliases, and a write is not readonly.
+        -- Only the IIR attributes carry independent parameter guarantees.
+        let is_separated = param.ptr_attrs.noalias and not is_conservative;
         let fn_no_writes = unit.behavior.readonly_mem.* or unit.behavior.readnone_mem.*;
-        let is_readonly = param.ptr_attrs.readonly or contract_ro;
+        let is_readonly = param.ptr_attrs.readonly;
 
         -- Soundness (default-deny): 仅当整函数只读/无内存写，或参数同时具备 readonly + separated/noalias 证明时
         -- 才允许升格为 pure_readonly（脱离可变状态链）；无分离证明的 readonly 参数可能与可变参数别名，保守归入 shared_mutable！

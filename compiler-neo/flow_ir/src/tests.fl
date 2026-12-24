@@ -567,6 +567,17 @@ test all_84_raw_iir_ops_mapping_and_lowering {
     std.panic.assert(res.state_plan.access_for_param(3u32) matches .shared_mutable(_)?);
     std.panic.assert(res.state_plan.are_params_separated(0u32, 1u32));
     std.panic.assert(res.state_plan.are_params_separated(1u32, 2u32));
+    -- Access summaries describe effects, never disjointness. Even a read
+    -- through a readonly parameter may observe writes via another root.
+    let events = [1u32, 2u32, 15u32, 1u32];
+    var summary = FnVerificationSummary.new(ErrorRowId.EMPTY, EffectRowId.EMPTY);
+    summary.param_contracts = ExtraSlice.new(0u32, 4u32).unwrap();
+    var alias_graph = FlowGraph.new(test_phys_key(1u32), SymId.empty);
+    let plan = build_state_partition(alias_graph.ref, unit.ref, summary, events.as_slice());
+    std.panic.assert(plan.access_for_param(1u32) matches .disjoint_chain(_)?);
+    std.panic.assert(plan.access_for_param(2u32) matches .disjoint_chain(_)?);
+    std.panic.assert(plan.access_for_param(3u32) matches .shared_mutable(_)?);
+
     let rd_node = FlowNodeId.from_index(3usize).unwrap();
     std.panic.assert(not res.graph.flags_of(rd_node).unwrap().has_state_edge);
 }
