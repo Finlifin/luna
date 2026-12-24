@@ -10098,6 +10098,88 @@ test wave33a_optional_take_cell_kill_renewal_and_negative_without_write {
     std.panic.assert(not d_kill_only.replaces(self_deref));
 }
 
+test associated_errors_transport_only_their_owners_and_matching_payloads {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let iface = fc.decls.add(.exported = true);
+    let member = fc.decls.add();
+    std.panic.assert(fc.decls.set_associated(iface, [member].as_slice()));
+    let sender = pool.alloc_term(RawTermTag.rigid_type, iface.raw_u32());
+    let sink = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let tx = pool.alloc_term(RawTermTag.pointer, sender.raw_u32());
+    let out = pool.alloc_term(RawTermTag.pointer, sink.raw_u32());
+    let data = [iface.raw_u32(), member.raw_u32(), sink.raw_u32(), 0u32];
+    let error_type = pool.intern(RawTermTag.associated_type, 0u32, data.as_slice());
+    let result = pool.error_result(TermId.ty_void, [error_type].as_slice());
+    let send = make_fn_sig_exact(fc, [tx, out, error_type].as_slice(), result);
+    let site = ExprId.new(0u32).unwrap();
+    let receiver = Place { root: .param, ordinal: 1u32 }.pointee(site).unwrap();
+    let payload = Place { root: .param, ordinal: 2u32 }
+    let roots = element_origins.transport(fc, result, send).unwrap();
+    std.panic.assert_eq(roots.len(), 2usize);
+    std.panic.assert(roots.as_slice().contains(receiver.ref));
+    std.panic.assert(roots.as_slice().contains(payload.ref));
+    std.panic.assert(element_origins.abstract_inputs(fc, send).unwrap().is_empty());
+
+    -- Keep an open formal's read and write bound even when a closed
+    -- result excludes any borrow from that formal.
+    let helper = fc.decls.add(.exported = true);
+    let independent = make_fn_sig_exact(fc, [out].as_slice(), TermId.ty_str);
+    std.panic.assert(fc.decls.set_signature(helper, TypeId.from_term(pool, independent).unwrap()));
+    let draft = oracle.Draft.from_declaration(fc, helper).unwrap();
+    std.panic.assert(draft.default_bound and draft.empty_result);
+}
+
+test closed_pointer_results_do_not_erase_undeclared_or_indirect_borrows {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let element = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let open = ptr_of(fc, element);
+    let ptr = ptr_of(fc, TermId.ty_u32);
+    let sig = make_fn_sig_exact(fc, [ptr.core, open.core].as_slice(), ptr.core);
+    let exposed = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(exposed, TypeId.from_term(pool, sig).unwrap()));
+    let draft = oracle.Draft.from_declaration(fc, exposed).unwrap();
+    std.panic.assert(draft.default_bound and draft.empty_result);
+
+    -- A caller may rely on a checked public interface. Its body must
+    -- independently prove the promised absence of a borrow.
+    var direct = BodyIrBuilder.new(exposed);
+    let first = direct.push_local(param_meta(ptr)).unwrap();
+    let _other = direct.push_local(param_meta(open)).unwrap();
+    let leaked = direct.local_read(first).unwrap();
+    let body = direct.finish(leaked).unwrap();
+    let cfg = build_cfg(body.ref).unwrap();
+    let checked = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+    std.panic.assert(checked matches error VerifyErr.UndeclaredReachability(_));
+
+    -- The same callable type on a parameter carries no declaration.
+    -- Its result and retention must remain conservative.
+    var indirect = BodyIrBuilder.new(fc.decls.add());
+    let fun = indirect.push_local(param_meta(ty(sig))).unwrap();
+    let input = indirect.push_local(param_meta(ptr)).unwrap();
+    let other = indirect.push_local(param_meta(open)).unwrap();
+    let f = indirect.local_read(fun).unwrap();
+    let a = indirect.local_read(input).unwrap();
+    let b = indirect.local_read(other).unwrap();
+    let result = indirect.call(f, [a, b].as_slice(), ptr).unwrap();
+    let relay = indirect.finish(result).unwrap();
+    let edges = build_cfg(relay.ref).unwrap();
+    let effects = verify_memory_effects(fc, relay.ref, edges.ref, Slice<CleanupSite>.empty()).unwrap();
+    let source = Place { root: .param, ordinal: 1u32 }
+    var returned = false;
+    var retained = false;
+    for i in 0usize..effects.resources.facts.len() {
+        let fact = effects.resources.facts.get(i).unwrap();
+        continue while fact.place != source;
+        returned = returned or fact.action == .returned;
+        retained = retained or (fact.action == .connect and fact.target == Place.EXTERNAL);
+    }
+    std.panic.assert(returned and retained);
+}
+
 test wave33a_rigid_self_abstract_inputs_and_safe_vs_verified_assertions {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;

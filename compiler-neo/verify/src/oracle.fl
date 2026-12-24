@@ -384,10 +384,9 @@ impl Draft {
         }
         d.add_returns(resolved_sig.ref);
 
-        -- A default effect bound does not imply a default borrow. When
-        -- every input type is closed, a checked interface with no result
-        -- sources cannot hide an element of a still-open type parameter.
-        -- Preserve opaque dispatch for unresolved formal types.
+        -- A closed result cannot transport an open type parameter.
+        -- Preserve the opaque fallback when both sides remain open
+        -- and the signature supplies no element or closure sources.
         if
             d.declared_bound
                 and not resolved_sig.declares_reach
@@ -400,7 +399,10 @@ impl Draft {
                 for i in 0usize..n.as(usize) {
                     formals.push(signatures.term(fc.pool, callable, 2usize + i)!);
                 }
-                d.empty_result = luna_pool.all_closed(fc.pool, formals.as_slice());
+                let qualified = signatures.term(fc.pool, callable, 0usize)!;
+                d.empty_result =
+                    luna_pool.all_closed(fc.pool, [qualified].as_slice())
+                        or luna_pool.all_closed(fc.pool, formals.as_slice());
             }
         }
         d

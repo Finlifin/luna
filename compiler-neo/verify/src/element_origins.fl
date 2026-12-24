@@ -166,7 +166,7 @@ fn fields(fc: *Fcu, t: TermId) -> !VerifyErr Vec<TermId> {
             items.push(TermId.from_raw(pool.data_of(t)).ok_or(VerifyErr.CfgMalformed)!);
         },
         .refinement or .effect_qualified => items.push(term(pool, t, 0usize)!),
-        .error_qualified or .deferred_error_result => {
+        .error_qualified or .deferred_error_result or .error_row => {
             -- Both success and failure payloads can transport a generic
             -- element. A count word or an effect is never a value field.
             for i in 0usize..pool.extra_slice(t).len_usize() {
@@ -229,6 +229,12 @@ fn parameters(
                 pending.push(resolved);
                 continue;
             }
+        }
+        -- An unresolved projection can carry an element of that exact
+        -- type. Do not expand its family arguments into additional keys.
+        if fc.pool.tag_of(item) matches .associated_type or .associated_type_call {
+            out.push(item);
+            continue;
         }
         if
             open_parameter(fc.pool, item)
@@ -307,7 +313,20 @@ fn transport(
             return error VerifyErr.MemoryBudgetExceeded(site) while fuel == 0usize;
             fuel -= 1usize;
             let t = current.ty;
-            let exact = keys.as_slice().contains(t.ref);
+            var exact = keys.as_slice().contains(t.ref);
+            -- A value extracted through an abstract receiver may carry
+            -- the receiver's stored elements. A concrete implementation
+            -- still needs evidence from the selected associated type.
+            if not exact and (open_parameter(pool, t) or pool.tag_of(t) == RawTermTag.rigid_type) {
+                for j in 0usize..keys.len() {
+                    let key = keys.get(j).unwrap();
+                    continue while not (pool.tag_of(key) matches .associated_type or .associated_type_call);
+                    if term(pool, key, 2usize)! == t {
+                        exact = true;
+                        break;
+                    }
+                }
+            }
             if exact or (carries_element(fc, t, keys.as_slice(), proof)!) {
                 let origin = if current.indirect { current.path.pointee(site)! } else { current.path }
                 if not roots.as_slice().contains(origin.ref) {
@@ -403,7 +422,17 @@ fn abstract_inputs(fc: *Fcu, function: TermId) -> !VerifyErr Vec<Place> {
         if roots.is_empty() {
             let result = term(pool, function, 0usize)!;
             let keys = parameters(fc, result, .include_rigid = true)!;
-            return roots while keys.is_empty();
+            -- Projected elements are tied to their own abstract
+            -- receiver in transport(), never an unrelated receiver.
+            var unbound = false;
+            for j in 0usize..keys.len() {
+                let key = keys.get(j).unwrap();
+                if not (pool.tag_of(key) matches .associated_type or .associated_type_call) {
+                    unbound = true;
+                    break;
+                }
+            }
+            return roots while not unbound;
         }
         let path = Place { root: .param, ordinal: i.as(u32) }
         let site = ExprId.new(0u32).unwrap();
