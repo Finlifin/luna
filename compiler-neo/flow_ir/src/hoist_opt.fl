@@ -28,6 +28,7 @@ use std.sync.{Send, Sync}
 
 pub struct HoistReport {
     pub pure_hoisted: u32,
+    pub bounds_guards_hoisted: u32,
     pub separated_loads_hoisted: u32,
     pub skipped_high_pressure: u32,
     pub skipped_aliasing: u32,
@@ -43,6 +44,7 @@ unsafe impl Sync for HoistReport {}
 impl HoistReport {
     pub const EMPTY: Self = Self {
         pure_hoisted: 0u32,
+        bounds_guards_hoisted: 0u32,
         separated_loads_hoisted: 0u32,
         skipped_high_pressure: 0u32,
         skipped_aliasing: 0u32,
@@ -549,6 +551,63 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     gprs
 }
 
+-- A theta is post-tested. Its enclosing entry branch, if present,
+-- still guards the first iteration. An invariant bounds failure at
+-- the very front of the body therefore traps at the same point when
+-- moved immediately before the theta. No memory access may precede it.
+fn invariant_guard(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    body: FlowRegionId,
+    theta: FlowNodeId,
+) -> ?Tuple<FlowNodeId, FlowRegionId, FlowRegionId>
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let loop_row = graph.region_row(body)?;
+    let parent = loop_row.parent?;
+    let owner = graph.hot_row(theta)?;
+    return null while owner.flags.is_dead or owner.op != .theta_loop or owner.region != parent;
+    for pos in loop_row.nodes.start_usize()..loop_row.nodes.end_usize() {
+        let id = FlowNodeId.new(graph.extra_word(pos)?)?;
+        let hot = graph.hot_row(id)?;
+        continue while hot.flags.is_dead;
+        return null while hot.flags.is_volatile or hot.region != body;
+        continue while hot.op.is_inline_const() and not hot.flags.has_state_edge;
+        return null while hot.op != .gamma_branch;
+        let pkt = graph.decode_packet(id)?;
+        return null while pkt.val_in.len != 1u32 or pkt.aux.len != 2u32 or not pkt.val_out_tys.is_empty();
+        let cond = graph.packet_val_in(pkt, 0usize)?;
+        let comparison = dce.integer_test(graph, cond)?;
+        return null while not (comparison.kind matches .ult or .ugt or .ule or .uge);
+        let def = FlowNodeId.from_index(cond.slot_index())?;
+        return null while graph.hot_row(def)?.region != parent;
+        let (ok, chain) = dce.single_state_chain_exact(graph, id);
+        let (loop_ok, loop_chain) = dce.single_state_chain_exact(graph, theta);
+        return null while not ok or not loop_ok or chain.is_none() or chain != loop_chain;
+        let yes = FlowRegionId.new(graph.packet_aux(pkt, 0usize)?)?;
+        let no = FlowRegionId.new(graph.packet_aux(pkt, 1usize)?)?;
+        return null while yes == no;
+        var trap = false;
+        let children = [yes, no];
+        for child in children.as_slice() {
+            let arm = graph.region_row(child.*)?;
+            return null while arm.parent != body or arm.owner_node != id or arm.kind != .gamma
+                or not arm.args.is_empty() or not arm.results.is_empty();
+            for k in arm.nodes.start_usize()..arm.nodes.end_usize() {
+                let nid = FlowNodeId.new(graph.extra_word(k)?)?;
+                let op = graph.hot_row(nid)?;
+                continue while op.flags.is_dead;
+                return null while trap or op.op != .runtime_trap or op.flags.is_volatile;
+                let (valid, state) = dce.single_state_chain_exact(graph, nid);
+                return null while not valid or state != chain or not graph.decode_packet(nid)?.val_in.is_empty();
+                trap = true;
+            }
+        }
+        return (id, yes, no) while trap;
+        break;
+    }
+    null
+}
+
 fn try_hoist_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: LospreConfig,
@@ -714,6 +773,17 @@ where
             }
         }
         try_relocate_before_theta(graph, hoisted_in_loop.as_slice(), parent_rid, owner_theta)!;
+        if invariant_guard(graph, loop_rid, owner_theta) is guard? do {
+            let (id, yes, no) = guard;
+            try_relocate_before_theta(graph, [id.raw_u32()].as_slice(), parent_rid, owner_theta)!;
+            let children = [yes, no];
+            for child in children.as_slice() {
+                var arm = graph.region_row(child.*).ok_or(FlowErr.InvalidRegionId)!;
+                arm.parent = parent_rid;
+                graph.try_update_region_row(child.*, arm)!;
+            }
+            report.bounds_guards_hoisted += 1u32;
+        }
     }
 
     verify_flow_graph(graph)!;

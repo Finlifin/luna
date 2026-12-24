@@ -86,3 +86,54 @@ test loop_upper_bound_must_hold_at_entry_and_on_the_backedge {
         }
     }
 }
+
+fn action(
+    g: *FlowGraph, r: FlowRegionId, op: FlowOpKind, ty: TypeId, inputs: Slice<FlowValId>, aux: Slice<u32>,
+) -> FlowNodeId {
+    let io = [StateChainId.root_io];
+    let data = g.encode_packet(inputs, io.as_slice(), Slice<TypeId>.empty(), io.as_slice(), aux);
+    g.append_node(FlowNodeHotRow {
+        op: op, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: ty, data: data,
+    }, tests.w8_cold(), RuntimeEnvId.empty)
+}
+
+test invariant_bounds_guard_stays_after_observable_work {
+    var pool = SemanticPool.new();
+    let boolean = tests.test_type_bool(pool.ref);
+    let unit = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let none = Slice<u32>.empty();
+    for mode in 0usize..2usize {
+        var g = FlowGraph.new(tests.test_phys_key(923u32), SymId.empty);
+        let idx = g.alloc_region_arg_val().unwrap();
+        let n = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [idx.raw_u32(), n.raw_u32()].as_slice());
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, none);
+        let pass = region(g.ref, .gamma, body, none);
+        let fail = region(g.ref, .gamma, body, none);
+        let cmp = node(g.ref, root, .scalar_cmp, boolean, [idx, n].as_slice(), [FlowCmpKind.ult.code()].as_slice());
+        let empty = Slice<FlowValId>.empty();
+        let theta = action(g.ref, root, .theta_loop, unit, empty, [body.raw_u32()].as_slice());
+        var inner = Vec<u32>.new();
+        if mode == 1usize {
+            let write = action(g.ref, body, .mem_store, unit, [n, idx].as_slice(), [0u32, 8u32].as_slice());
+            inner.push(write.raw_u32());
+        }
+        let guard = action(g.ref, body, .gamma_branch, unit, [value(cmp)].as_slice(),
+            [pass.raw_u32(), fail.raw_u32()].as_slice());
+        inner.push(guard.raw_u32());
+        let trap = action(g.ref, fail, .runtime_trap, unit, empty, none);
+        set_region(g.ref, root, null, [cmp.raw_u32(), theta.raw_u32()].as_slice(), none);
+        set_region(g.ref, body, theta, inner.as_slice(), [value(cmp).raw_u32()].as_slice());
+        set_region(g.ref, pass, guard, none, none);
+        set_region(g.ref, fail, guard, [trap.raw_u32()].as_slice(), none);
+        lower_iir.verify_flow_graph(g.ref).unwrap();
+        let report = hoist_opt.hoist_loop_invariants_with_lospre(g.ref, lospre.LospreConfig.X86_64_DEFAULT, 1u16).unwrap();
+        lower_iir.verify_flow_graph(g.ref).unwrap();
+        let expected = if mode == 0usize { root } else { body }
+        std.panic.assert_eq(report.bounds_guards_hoisted, 1u32 - mode.as(u32));
+        std.panic.assert_eq(g.hot_row(guard).unwrap().region, expected);
+        std.panic.assert_eq(g.region_row(pass).unwrap().parent.unwrap(), expected);
+        std.panic.assert_eq(g.region_row(fail).unwrap().parent.unwrap(), expected);
+    }
+}
