@@ -416,9 +416,24 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
 }
 
 fn fold_byte_predicate(
-    fc: *Fcu, unit: *IirUnit, graph: *FlowGraph, imports: Slice<SymId>, data: *RodataTable,
+    fc: *Fcu, unit: *IirUnit, graph: *FlowGraph, imports: *Vec<SymId>, data: *RodataTable,
 ) -> !DriverErr void {
-    let (lo, hi, mask)? = native_finite.byte_predicate(unit, graph, imports, data) else { return; }
+    let (lo, hi, table)? = native_finite.byte_predicate(unit, graph, imports.as_slice(), data) else { return; }
+    -- A contiguous interval needs one unsigned range check. For sparse
+    -- predicates share a total, immutable byte map across call sites.
+    -- The mask above bounds the address even for dirty high ABI bits.
+    var contiguous = true;
+    for i in lo.as(usize)..hi.as(usize) + 1usize {
+        if table[i].* == 0u8 {
+            contiguous = false;
+            break;
+        }
+    }
+    let index = imports.len();
+    if not contiguous {
+        let sym = data.intern_byte_map(fc, table)!;
+        imports.push(sym);
+    }
     let name = fc.strings.get(graph.symbol.*).ok_or(DriverErr.CompilationFailed)!;
     let (builder, args) = RtFlowBuilder.new(fc, name, graph.physical_key.decl.*.raw_u32(), 1usize)!;
     var b = builder;
@@ -426,19 +441,20 @@ fn fold_byte_predicate(
     let root = b.root_rid;
     let byte_mask = b.ref.c64(root, 255u64);
     let byte = b.ref.bin64(root, .bit_and, args.get(0usize).unwrap(), byte_mask);
-    let low = b.ref.c64(root, lo);
-    let delta = b.ref.bin64(root, .int_sub, byte, low);
-    let span = b.ref.c64(root, hi - lo);
-    let inside = b.ref.cmp(root, .ule, delta, span);
-    var result = inside;
-    if mask != u64.MAX.wrapping_shr(63u32 - (hi - lo).as(u32)) {
-        let bitmap = b.ref.c64(root, mask);
-        let limit = b.ref.c64(root, 63u64);
-        let shift = b.ref.bin64(root, .bit_and, delta, limit);
-        let bits = b.ref.bin64(root, .bit_shr, bitmap, shift);
-        let selected = b.ref.bin64(root, .bit_and, bits, inside);
-        let one = b.ref.c64(root, 1u64);
-        result = b.ref.cmp(root, .eq, selected, one);
+    let result = if contiguous {
+        let low = b.ref.c64(root, lo);
+        let delta = b.ref.bin64(root, .int_sub, byte, low);
+        let span = b.ref.c64(root, hi - lo);
+        b.ref.cmp(root, .ule, delta, span)
+    } else {
+        let base = b.ref.emit_inline(root, .const_addr, b.ty_u64, index.as(u64));
+        let addr = b.ref.bin64(root, .int_add, base, byte);
+        let none = Slice<StateChainId>.empty();
+        let (_, hit) = b.ref.emit_pkt(
+            root, .mem_load, FlowNodeFlags.PURE_PACKET, b.ty_bool,
+            [addr].as_slice(), none, [b.ty_bool].as_slice(), none, [0u32, 1u32].as_slice(),
+        );
+        hit
     }
     var row = b.ref.graph.region_row(root).unwrap();
     row.results = b.ref.graph.push_extra_words([result.raw_u32()].as_slice());
@@ -543,7 +559,7 @@ where
                 let prof = m.plan.profile.*.unwrap_or(.debug);
                 pre_inline_clean_flow(caller_flow.ref, prof, .fc = fc)!;
                 if prof != .debug {
-                    fold_byte_predicate(fc, u, caller_flow.ref, m.import_syms.as_slice(), data)!;
+                    fold_byte_predicate(fc, u, caller_flow.ref, m.import_syms, data)!;
                 }
                 let refreshed =
                     build_unit_summary(

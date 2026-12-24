@@ -209,7 +209,7 @@ impl Evaluation {
 -- unknown rather than using any subset of the observations as a profile.
 fn byte_predicate(
     unit: *IirUnit, graph: *FlowGraph, imports: Slice<SymId>, data: *RodataTable,
-) -> ?Tuple<u64, u64, u64> {
+) -> ?Tuple<u64, u64, Vec<u8>> {
     return null while unit.return_ty.*.term() != TermId.ty_bool or unit.params.len() != 1usize
         or unit.params.get(0usize)?.ty.term() != TermId.ty_u8 or not unit.env_params.is_empty()
         or graph.node_count() < 16usize or graph.node_count() > 192usize;
@@ -223,19 +223,18 @@ fn byte_predicate(
     for _ in 0usize..graph.node_count() { eval.slots.push(number(0u64)); }
     var first = 256u64;
     var last = 0u64;
-    var mask = 0u64;
+    var table = Vec<u8>.with_capacity(256usize);
     for i in 0u64..256u64 {
         eval.input = i;
         let value = eval.ref.region(graph, root, imports, data, 0usize)?;
         return null while value.base.is_some() or value.bits > 1u64;
+        table.push(value.bits.as(u8));
         continue while value.bits == 0u64;
         first = first.min(i);
         last = i;
-        return null while last - first >= 64u64;
-        mask = builtin.math.bit_or(mask, 1u64.wrapping_shl((last - first).as(u32)));
     }
-    return null while mask == 0u64;
-    (first, last, mask)
+    return null while first > last;
+    (first, last, table)
 }
 
 -- A checked selection on a freshly produced byte often expands into a
