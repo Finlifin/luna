@@ -1352,6 +1352,7 @@ where
     -- Use the modern target profile for padding policy. Long prefix
     -- sequences can be expensive to decode on older baseline CPUs.
     code.long_nops = config.features.avx2;
+    code.avx512f = config.features.avx512f;
     var patch_points = Vec<PatchPointEntry, .A = A, .allocator = alloc>.new();
     let has_frame = layout.total_frame_bytes > 0u32;
     var saved_regs = Vec<Gpr64, .A = A, .allocator = alloc>.new();

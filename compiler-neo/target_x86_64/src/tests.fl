@@ -645,6 +645,19 @@ test float_to_unsigned_preserves_the_high_half_in_spill_registers {
     }
 }
 
+test unsigned_float_conversion_uses_evex_when_enabled {
+    var code = CodeBuffer.new();
+    code.avx512f = true;
+    code.try_emit_float_conv_xmm(XmmReg.from_u8(0u8).unwrap(), Gpr64.rax, .u64_to_f32, Gpr64.r11)! { _ => std.panic.panic("conversion failed"), }
+    code.try_emit_float_conv_xmm(XmmReg.from_u8(12u8).unwrap(), Gpr64.r11, .u64_to_f32, Gpr64.r11)! { _ => std.panic.panic("conversion failed"), }
+    code.try_emit_float_conv_xmm(XmmReg.from_u8(15u8).unwrap(), Gpr64.r15, .u64_to_f64, Gpr64.r11)! { _ => std.panic.panic("conversion failed"), }
+    assert_bytes_eq(code.as_bytes(), [
+        0x62u8, 0xF1u8, 0xFEu8, 0x08u8, 0x7Bu8, 0xC0u8,
+        0x62u8, 0x51u8, 0x9Eu8, 0x08u8, 0x7Bu8, 0xE3u8,
+        0x62u8, 0x51u8, 0x87u8, 0x08u8, 0x7Bu8, 0xFFu8,
+    ].as_slice());
+}
+
 test unsigned_float_conversion_preserves_the_low_bit_in_spill_registers {
     let kinds = [FlowScalarConvKind.u64_to_f32, FlowScalarConvKind.u64_to_f64];
     for i in 0usize..kinds.len() {

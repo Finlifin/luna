@@ -11,7 +11,7 @@
 -}
 use encode.CodeBuffer;
 use errors.X86EncodeErr;
-use isa.ModRmByte;
+use isa.{EvexMask, ModRmByte, VecLen, VexMap, VexPp}
 use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowScalarConvKind}
 use regs.{CondCode, Gpr64, MemAddr, XmmReg}
 use std.mem.{AllocErr, Allocator}
@@ -999,6 +999,19 @@ where
             },
             .u64_to_f32 or .u64_to_f64 => {
                 let is_f32 = kind == .u64_to_f32;
+                if self.avx512f.* {
+                    -- VCVTUSI2SS/SD reads the full unsigned operand with
+                    -- MXCSR rounding. Merge the unused lanes from dst so
+                    -- the scalar conversion needs no extra live register.
+                    let pp = if is_f32 { VexPp.pf3 } else { VexPp.pf2 }
+                    self.try_emit_evex(
+                        VexMap.map_0f, pp, VecLen.l128, 1, dst.bit3(), 0, 0,
+                        src.hi1(), dst.low4(), 0, EvexMask.none(),
+                    )!;
+                    self.try_emit_u8(0x7Bu8)!;
+                    self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+                    return;
+                }
                 let hi_lbl = self.try_alloc_label()!;
                 let done_lbl = self.try_alloc_label()!;
                 self.try_test_rr64(src, src)!;

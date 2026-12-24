@@ -397,6 +397,7 @@ where
     let abi = AbiRegSpec.for_cc(config.call_conv);
     let init_cap = (graph.node_count() * 8usize).max(128usize);
     var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(init_cap)!;
+    code.avx512f = config.features.avx512f;
     let epilogue_label = map_tpde_enc(code.try_alloc_label())!;
 
     var ctx = TpdeCtx<A, alloc> {

@@ -42,6 +42,7 @@ where
     -- Keep the tuning choice unchanged when branch relaxation rebuilds
     -- the byte stream and recomputes each alignment gap.
     long_nops: bool = false,
+    avx512f: bool = false,
 
     impl use encode_mov.mov;
     impl use encode_alu.alu;
