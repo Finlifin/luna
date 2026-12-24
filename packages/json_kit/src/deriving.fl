@@ -2189,7 +2189,13 @@ pub derive fn without_allocation for Serialize<.json> {
                 const upfront_budget = plan.budget;
 
                 let _ = sink_reserve_spare(writer, upfront_budget)!;
-                var p = sink_spare_ptr(writer);
+                -- Only direct stores use a cached cursor. A generic writer can
+                -- move its spare buffer on every key or value write.
+                var p: ?*u8 = inline if use_direct and W == JsonRawSink {
+                    sink_spare_ptr(writer)
+                } else {
+                    null
+                }
                 inline if not use_direct {
                     inline if has_dynamic_skip or first_active < 0 {
                         sink_write_byte(writer, 123u8)!;
@@ -2202,7 +2208,6 @@ pub derive fn without_allocation for Serialize<.json> {
                     inline if not attr_is_skipped(fa) {
                         inline if Type.predicates.has_field(Self, sym) {
                             const wire_key: str = attr_wire_name(fa, sym);
-                            let fp = meta.structs.field_ptr(self, sym);
                             inline if use_direct {
                                 const prefix_ch: u8 = prefix_char_for(i, first_active);
                                 const klen_u64: u64 = baked_key_len(wire_key, prefix_ch);
@@ -2235,28 +2240,25 @@ pub derive fn without_allocation for Serialize<.json> {
                                         }
                                     },
                                 }
-                                if sink_is_raw(W) {
+                                inline if W == JsonRawSink {
                                     let n_sc = p match {
-                                        bp? => unsafe { fp.try_encode_raw_unchecked(bp) },
+                                        bp? => unsafe { meta.structs.field_ptr(self, sym).try_encode_raw_unchecked(bp) },
                                         null => 0usize,
                                     }
                                     if n_sc > 0 {
                                         return error SerializeErr.InvalidValue while n_sc == builtin.mem.usize_max();
-                                        p = p match {
-                                            bp? => unsafe { bp.padding_add(n_sc) },
-                                            null => null,
-                                        }
+                                        p = unsafe { advance_opt_ptr(p, n_sc) }
                                     } else {
                                         unsafe {
                                             sink_set_cur(writer, p);
                                         }
-                                        fp.encode_json(writer)!;
+                                        meta.structs.field_ptr(self, sym).encode_json(writer)!;
                                         const rem_budget: usize = plan.suffixes[field_names.len() - 1 - i];
                                         let _ = sink_reserve_spare(writer, rem_budget)!;
                                         p = sink_spare_ptr(writer);
                                     }
                                 } else {
-                                    fp.encode_json(writer)!;
+                                    meta.structs.field_ptr(self, sym).encode_json(writer)!;
                                 }
                             } else {
                                 inline if not has_dynamic_skip {
@@ -2265,12 +2267,16 @@ pub derive fn without_allocation for Serialize<.json> {
                                     }
                                     const need_c: bool = i != first_active;
                                     write_json_field_key(writer, wire_key, need_c)!;
-                                    fp.encode_json(writer)!;
+                                    meta.structs.field_ptr(self, sym).encode_json(writer)!;
                                 } else {
-                                    let should_emit = inline if attr_skip_if_null(fa) { not fp.is_json_null() } else { true }
+                                    let should_emit = inline if attr_skip_if_null(fa) {
+                                        not meta.structs.field_ptr(self, sym).is_json_null()
+                                    } else {
+                                        true
+                                    }
                                     if should_emit {
                                         write_json_field_key(writer, wire_key, wrote_any)!;
-                                        fp.encode_json(writer)!;
+                                        meta.structs.field_ptr(self, sym).encode_json(writer)!;
                                         wrote_any = true;
                                     }
                                 }
@@ -2544,11 +2550,14 @@ pub derive fn serialize_json(.wrap_key: ?str = null) for Serialize<.json> {
                 inline if not attr_is_skipped(field_attr) {
                     inline if Type.predicates.has_field(Self, sym) {
                         const wire_key: str = attr_wire_name(field_attr, sym);
-                        let fp = meta.structs.field_ptr(self, sym);
-                        let should_emit = inline if attr_skip_if_null(field_attr) { not fp.is_json_null() } else { true }
+                        let should_emit = inline if attr_skip_if_null(field_attr) {
+                            not meta.structs.field_ptr(self, sym).is_json_null()
+                        } else {
+                            true
+                        }
                         if should_emit {
                             write_json_field_key(writer, wire_key, wrote_any)!;
-                            fp.encode_json(writer)!;
+                            meta.structs.field_ptr(self, sym).encode_json(writer)!;
                             wrote_any = true;
                         }
                     }
