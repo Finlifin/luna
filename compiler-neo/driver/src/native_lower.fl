@@ -399,6 +399,7 @@ struct SyntheticFlowUnit {
 -- Specializations stay private to this emission session. The original
 -- entry and its unknown-evidence ABI remain available to other callers.
 struct DirectCandidate {
+    local_requests_only: bool,
     index: usize,
     symbol: SymId,
     key: u64,
@@ -432,6 +433,26 @@ fn direct_operation(u: *IirUnit) -> ?u64 {
         return null while view matches .effect_handle(_) or .effect_run(_) or .effect_resume(_);
     }
     key
+}
+
+-- direct_operation already excludes nested handlers, continuations
+-- and requests for other operations. An opaque dispatch or a forwarded
+-- context still requires a real evidence chain.
+fn local_requests_only(pool: *SemanticPool, u: *IirUnit, syms: *UnitSymTable) -> bool {
+    for i in 0usize..u.inst_count() {
+        let id? = IirInstId.from_index(i) else { return false; }
+        let op? = u.op_of(id) else { return false; }
+        return false while op matches .call_indirect or .dyn_call or .intrinsic_op
+            or .drop_call or .drop_call_ptr or .drop_trait_object or .effect_using;
+        if op == .call_direct {
+            let view = IirInstView<.unit = u> { id: id }
+            let .call_direct(c) = view else { return false; }
+            let ty? = u.ty_of(id) else { return false; }
+            return false while pool.tag_of(ty.term()) == .effect_qualified
+                or syms.callee_takes_ctx(u.callee_for(id), c.target);
+        }
+    }
+    true
 }
 
 struct EffectSynthContext {
@@ -1080,6 +1101,7 @@ struct FlowLowerer {
     unit_val: ?FlowValId,
     call_facts: LoweredCallFacts,
     active_ctx: ?FlowValId,
+    local_request_root: ?IirInstId = null,
     active_cont_cell: ?FlowValId,
     direct_return: ?FlowValId = null,
     unwind_sites: Vec<luna_iir.InstList> = Vec<luna_iir.InstList>.new(),
@@ -1567,10 +1589,12 @@ impl FlowLowerer {
         let param_count = self.unit.*.params.len();
         let env_count = self.unit.*.env_params.len();
         let needs_ctx = unit_takes_exec_ctx(self.fc.*.pool, self.unit.*);
+        let specialized = self.bound_call.*.is_some();
         let total_args =
             (if has_sret { 1usize } else { 0usize })
                 + param_count
                 + env_count
+                + (if specialized { 1usize } else { 0usize })
                 + (if needs_ctx { 1usize } else { 0usize });
         var root_args = Vec<FlowValId>.with_capacity(total_args);
         if has_sret {
@@ -1588,6 +1612,16 @@ impl FlowLowerer {
             let ev = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
             root_args.push(ev);
         }
+        -- Only the private lexical clone receives the capture pointer.
+        -- Keep the ordinary context last so nested dynamic calls use it
+        -- without reconstructing an evidence record.
+        let lexical_frame: ?FlowValId = if specialized {
+            let frame = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            root_args.push(frame);
+            frame
+        } else {
+            null
+        }
         if needs_ctx {
             let cv = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
             self.active_ctx.* = cv;
@@ -1600,7 +1634,7 @@ impl FlowLowerer {
 
         if self.bound_call.* is bound? do {
             let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
-            self.bind_direct_head(root_rid, ctx, bound);
+            self.bind_direct_head(root_rid, ctx, lexical_frame.unwrap(), bound);
         }
 
         -- Pre-allocate zero-overhead-when-unused runtime drop flags & temp drop slots.

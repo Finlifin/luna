@@ -558,6 +558,9 @@ test native_opt_inherited_immutable_float_inputs {
     let (_, rest) = dump.payload.as_str().split_once("(flow-graph (symbol \"sample\")").unwrap();
     let (host, _) = rest.split_once("(flow-graph ").unwrap();
     std.panic.assert(host.contains("(op theta_loop)"));
+    -- Neither the producer nor its callback can inspect a task context.
+    std.panic.assert(not host.contains("(op atomic_op)"));
+    std.panic.assert(not host.contains("(op apply_direct)"));
     let (_, bound) = dump.payload.as_str().split_once("(flow-graph (symbol \"flurry_bound_").unwrap();
     let (before, loop_body) = bound.split_once("(op theta_loop)").unwrap();
     -- Only the subtraction and multiplication forming scale are invariant.

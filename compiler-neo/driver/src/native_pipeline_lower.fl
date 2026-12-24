@@ -849,7 +849,10 @@ where
             and resolved_attrs.inline_hint != .never and resolved_attrs.inline_hint != .cold
         {
             if native_lower.direct_operation(u) is key? do {
-                effect_synth.candidates.push(native_lower.DirectCandidate { index: i, symbol: sym, key: key });
+                effect_synth.candidates.push(native_lower.DirectCandidate {
+                    index: i, symbol: sym, key: key,
+                    local_requests_only: native_lower.local_requests_only(fc.pool, u, unit_syms_tbl.ref),
+                });
             }
         }
         plans.push(ReadyUnit {
@@ -970,7 +973,7 @@ where
             } else {
                 var bound = effect_synth.bound_calls.get(next_bound).unwrap();
                 next_bound += 1usize;
-                bound.context_free = independent.get(bound.arm).unwrap_or(false);
+                bound.context_free = bound.context_free or independent.get(bound.arm).unwrap_or(false);
                 let u = units[bound.source.index];
                 let low = lower_unit_structured(
                     fc, u, unit_syms_tbl.ref, info.ref, bound.symbol, null, Slice<u32>.empty(),

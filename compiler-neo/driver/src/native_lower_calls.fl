@@ -311,15 +311,18 @@ impl:calls FlowLowerer {
 
     -- The specialized entry is called only under this lexical head. Its
     -- environment is dynamic per invocation, never embedded in the clone.
-    fn bind_direct_head(*self, rid: FlowRegionId, ctx: FlowValId, bound: native_lower.BoundCall) {
+    fn bind_direct_head(
+        *self, rid: FlowRegionId, ctx: FlowValId, frame: FlowValId, bound: native_lower.BoundCall,
+    ) {
         let span = ItemRelSpan.SYNTHETIC;
         let word = self.ty_u64.*;
-        let head = self.emit_mem_load(rid, ctx, OSDC_CTX_EVIDENCE_HEAD_OFF, word, false, span, null);
-        let frame = self.emit_mem_load(rid, head, OSDC_EV_ENV_OFF, word, false, span, null);
-        let outer = if bound.context_free {
-            self.emit_const_int(rid, word, 0u64, span)
+        let (head, outer) = if bound.context_free {
+            let unused = self.emit_const_int(rid, word, 0u64, span);
+            (unused, unused)
         } else {
-            self.emit_mem_load(rid, head, OSDC_EV_PREV_OFF, word, false, span, null)
+            let current = self.emit_mem_load(rid, ctx, OSDC_CTX_EVIDENCE_HEAD_OFF, word, false, span, null);
+            let prev = self.emit_mem_load(rid, current, OSDC_EV_PREV_OFF, word, false, span, null);
+            (current, prev)
         }
         self.bindings_in_scope.push(LocalBinding {
             context_free: bound.context_free,
@@ -348,6 +351,12 @@ impl:calls FlowLowerer {
             }
             flat
         }
+        let original = self.lookup_inst_callee_symbol(inst, c.target);
+        let callee_sym = self.specialize_direct_call(original)!;
+        if callee_sym != original {
+            let binding = self.bindings_in_scope.get(self.bindings_in_scope.len() - 1usize).unwrap();
+            args.push(binding.frame);
+        }
         if pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
             let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
             args.push(ctx);
@@ -360,8 +369,6 @@ impl:calls FlowLowerer {
             args.push(ctx);
         }
         let val_ty = TypeId.from_term(pool, unwrap_effect_term(pool, ty.term())).unwrap_or(ty);
-        let original = self.lookup_inst_callee_symbol(inst, c.target);
-        let callee_sym = self.specialize_direct_call(original)!;
         self.emit_apply_direct(rid, callee_sym, val_ty, args.as_slice(), span, inst)
     }
 
@@ -1914,6 +1921,66 @@ impl:calls FlowLowerer {
         result
     }
 
+    -- Arguments run before the call, still in the handler's lexical
+    -- scope. Inspect their entire data dependencies before deciding that
+    -- installing the new task context is unobservable.
+    fn simple_request_args(*self, inst: IirInstId, fuel: *usize) -> bool {
+        return false while fuel.* == 0usize;
+        fuel.* -= 1usize;
+        let u = self.unit.*;
+        let op? = u.op_of(inst) else { return false; }
+        return true while not op.is_packet();
+        return false while not (op matches .tuple or .record or .anon_record or .array
+            or .field or .anon_field or .ptr_field or .ptr_anon_field or .address_of or .read_ptr
+            or .unary_conv or .int_binary or .float_binary or .int_neg or .float_neg
+            or .optional_present or .const_addr);
+        let packet? = u.operands(inst) else { return false; }
+        for i in 0usize..packet.inputs.len() {
+            let child? = u.input(packet.inputs, i) else { return false; }
+            return false while not self.simple_request_args(child, fuel);
+        }
+        true
+    }
+
+    fn local_request(*self, h: Handler, arm: PreparedArm) -> ?IirInstId {
+        return null while not arm.independent or arm.slot.abi != .direct or self.bound_call.*.is_some();
+        let synth = self.effect_synth.*?;
+        return null while synth.frozen.*;
+        let u = self.unit.*;
+        var root = h.computation;
+        let outer = IirInstView<.unit = u> { id: root }
+        if outer is .effect_computation(inner) do {
+            root = inner.computation;
+        }
+        let view = IirInstView<.unit = u> { id: root }
+        let key = effect_op_key(arm.slot.operation.raw_u32(), arm.slot.operation_arguments);
+        view match {
+            .call_direct(c) => {
+                let symbol = self.lookup_inst_callee_symbol(root, c.target);
+                var found = false;
+                for i in 0usize..synth.candidates.len() {
+                    let candidate = synth.candidates.get(i).unwrap();
+                    continue while candidate.symbol != symbol or candidate.key != key;
+                    found = candidate.local_requests_only;
+                    break;
+                }
+                return null while not found;
+            },
+            .effect_request(er) => {
+                return null while er.abi != .direct
+                    or effect_op_key(er.operation.raw_u32(), er.operation_arguments) != key;
+            },
+            _ => return null,
+        }
+        let packet = u.operands(root)?;
+        var fuel = 128usize;
+        for i in 0usize..packet.inputs.len() {
+            let child = u.input(packet.inputs, i)?;
+            return null while not self.simple_request_args(child, fuel.ref);
+        }
+        root
+    }
+
     fn lower_effect_handle(
         *self,
         rid: FlowRegionId,
@@ -1925,7 +1992,6 @@ impl:calls FlowLowerer {
         if h.stack_pool.is_some() {
             return self.lower_effect_run(rid, h, ty, span, inst);
         }
-        self.mark_uses_effect_rt(false);
         let slot_count =
             self
                 .unit
@@ -1936,15 +2002,7 @@ impl:calls FlowLowerer {
                 .as(usize);
 
         let saved_ctx = self.active_ctx.*;
-        let ctx = self.emit_cont_or_fallback_ctx(rid, span, inst)!;
         let saved_return = self.direct_return.*;
-        if saved_return.is_none() {
-            let bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, self.fn_ret_term.*);
-            let dest = self.alloc_root_stack_slot(bytes + 8u32, span);
-            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
-            self.emit_mem_store(rid, dest, zero, self.ty_u64.*, 0i32, false, span, inst);
-            self.direct_return.* = dest;
-        }
         let out_term = unwrap_effect_term(self.fc.*.pool, ty.term());
         let out_ty = TypeId.from_term(self.fc.*.pool, out_term).unwrap_or(ty);
         var layout = CaptureLayout.new(self.local_slots.len(), self.drop_cells.as_slice())!;
@@ -1978,6 +2036,39 @@ impl:calls FlowLowerer {
             prepared.push(PreparedArm {
                 slot: slot, result: arm_ret_ty, symbol: arm_sym, independent: independent,
             });
+        }
+        if prepared.len() == 1usize {
+            let arm = prepared.get(0usize).unwrap();
+            if self.local_request(h, arm) is root? do {
+                -- No operation in either body can observe the context,
+                -- publish a lexical return or unwind through this scope.
+                let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                self.direct_return.* = zero;
+                let frame = self.emit_capture_frame(rid, layout.ref, span, inst)!;
+                let old_root = self.local_request_root.*;
+                self.local_request_root.* = root;
+                self.active_ctx.* = zero;
+                self.bindings_in_scope.push(LocalBinding {
+                    context_free: true,
+                    ctx: zero, key: effect_op_key(arm.slot.operation.raw_u32(), arm.slot.operation_arguments),
+                    arm: arm.symbol, entry: zero, frame: frame, outer: zero,
+                });
+                let value = self.lower_inst(rid, h.computation);
+                let _ = self.bindings_in_scope.pop();
+                self.active_ctx.* = saved_ctx;
+                self.direct_return.* = saved_return;
+                self.local_request_root.* = old_root;
+                return value!;
+            }
+        }
+        self.mark_uses_effect_rt(false);
+        let ctx = self.emit_cont_or_fallback_ctx(rid, span, inst)!;
+        if saved_return.is_none() {
+            let bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, self.fn_ret_term.*);
+            let dest = self.alloc_root_stack_slot(bytes + 8u32, span);
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            self.emit_mem_store(rid, dest, zero, self.ty_u64.*, 0i32, false, span, inst);
+            self.direct_return.* = dest;
         }
         let body: ?SymId = if any_capturing {
             let (sym, next_layout) = self.emit_computation_thunk(h, out_ty, layout, span, inst)!;

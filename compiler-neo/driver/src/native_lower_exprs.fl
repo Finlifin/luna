@@ -1225,7 +1225,7 @@ impl:exprs FlowLowerer {
             .invalid => return error DriverErr.CompilationFailed,
         }
         if self.fc.*.pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
-            if view matches .call_direct or .call_indirect or .dyn_call {
+            if self.local_request_root.* != inst and (view matches .call_direct or .call_indirect or .dyn_call) {
                 let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
                 self.check_direct_return(rid, ctx, span, inst)!;
             }
