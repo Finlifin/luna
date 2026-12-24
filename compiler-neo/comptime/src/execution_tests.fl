@@ -1335,3 +1335,44 @@ test nested_method_instance_keeps_both_binder_levels_in_both_tiers {
         }
     }
 }
+
+fn evaluate_query(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    root: ExprId,
+    scope: Slice<ExprId>,
+) -> !ComptimeErr TermId {
+    var budget = VmBudget.default_budget();
+    eval_tier0(
+        pool, body, Slice<TermId>.empty(), budget.ref,
+        .expression = root, .scoped_types = scope,
+    )# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
+test scalar_query_compares_types_in_one_origin_namespace {
+    var pool = SemanticPool.new();
+    let decl = DeclId.new(14u32).unwrap();
+    let x = luna_pool.RuntimeAtom.local_slot(0u32);
+    let y = luna_pool.RuntimeAtom.local_slot(1u32);
+    let xy = pool.intern_env([x, y].as_slice());
+    let yx = pool.intern_env([y, x].as_slice());
+    let first = pool.application(.nominal, decl, [pool.runtime_hole(0u16)].as_slice());
+    let second = pool.application(.nominal, decl, [pool.runtime_hole(1u16)].as_slice());
+    var b = builder();
+    let t = ty(TermId.ty_type);
+    let a = b.push_expr(.type_value, pack2(first.raw_u32(), xy.raw_u32()), t);
+    let b0 = b.push_expr(.type_value, pack2(first.raw_u32(), yx.raw_u32()), t);
+    let b1 = b.push_expr(.type_value, pack2(second.raw_u32(), yx.raw_u32()), t);
+    let diff = b.binary(.type_equal, a, b0, ty(TermId.ty_bool)).unwrap();
+    let same = b.binary(.type_equal, a, b1, ty(TermId.ty_bool)).unwrap();
+    let body = b.finish(same).unwrap();
+    let scope = [a, b0, b1];
+    std.panic.assert_eq(evaluate_query(pool.ref, body.ref, diff, scope.as_slice()).unwrap(), TermId.val_false);
+    std.panic.assert_eq(evaluate_query(pool.ref, body.ref, same, scope.as_slice()).unwrap(), TermId.val_true);
+    std.panic.assert(evaluate_query(pool.ref, body.ref, a, scope.as_slice()) matches error .EscapingReference);
+    std.panic.assert(evaluate_query(pool.ref, body.ref, same, [a].as_slice()) matches error .EscapingReference);
+    std.panic.assert(compile_body_to_bc(body.ref) matches error .EscapingReference);
+}

@@ -52,6 +52,8 @@ struct Walk where A :- Allocator, quote a: lift *A {
     exits: Vec<Tuple<u32, u32>>,
     returns: Vec<u32>,
     depth: u32 = 0u32,
+    scoped_types: Slice<ExprId> = Slice<ExprId>.empty(),
+    origins: Vec<luna_pool.RuntimeAtom> = Vec<luna_pool.RuntimeAtom>.new(),
 
     impl use cmtt.quotes;
     impl use closures.closures;
@@ -69,6 +71,7 @@ fn run(
     bc: *ComptimeBc,
     args: Slice<ComptimeVal>,
     .expression: ?ExprId = null,
+    .scoped_types: Slice<luna_body_ir.ExprId> = Slice<luna_body_ir.ExprId>.empty(),
     .instance: ?TermId = null,
     .source_slot: u32 = 0u32,
 ) -> #[
@@ -132,6 +135,7 @@ fn run(
         bc: bc,
         frame: f,
         source_slot: source_slot,
+        scoped_types: scoped_types,
         loops: Vec<Loop>.new(),
         exits: Vec<Tuple<u32, u32>>.new(),
         returns: Vec<u32>.new(),
@@ -303,6 +307,30 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         machine.apply(self.frame.*, inst, tail)#
     }
 
+    -- A scalar query can observe type identities, never their runtime
+    -- carriers. Alpha-rename every operand into one namespace for this
+    -- evaluation. No slot number escapes into bytecode or the result.
+    fn project(*self, id: ExprId) -> !ComptimeErr lower.Step {
+        let b = self.body.*;
+        return lower.lower(b, id) while self.scoped_types.*.is_empty()
+            or b.op_of(id) != RawOp.type_value or not self.scoped_types.*.contains(id.ref);
+        let view = luna_body_ir.BodyExprView<.A = A, .allocator = a, .body = b> { id: id }
+        let .constant(.type_value(t)) = view else { return error ComptimeErr.InvalidBody; }
+        return lower.lower(b, id) while not t.has_runtime_env();
+        let machine = self.vm.*.ok_or(ComptimeErr.InvalidBody)!;
+        let pool = machine.pool.*;
+        let ty = pool.try_rebase_runtime(t, self.origins.as_slice())! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        for i in self.origins.len()..pool.env_len(ty.env) {
+            let atom = pool.env_atom(ty.env, i).ok_or(ComptimeErr.InvalidBody)!;
+            return error ComptimeErr.EscapingReference while not (atom.kind matches .local_slot or .rigid_param);
+            self.origins.push(atom);
+        }
+        let inst = Inst { op: RawOp.type_value.code(), dst: id.raw_u32(), ty: TermId.ty_type }
+        lower.lower_constant(inst, .type_value(luna_pool.TypeRef.pure_core(ty.core)))
+    }
+
     fn visit(*self, reg: u32) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         return while self.flow.* != 0u8 or reg == u32.MAX;
         let id? = ExprId.new(reg) else { return error ComptimeErr.InvalidBody; }
@@ -310,7 +338,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
 
         return error ComptimeErr.InvalidBody while self.depth.* >= 1024u32;
         self.depth.* += 1u32;
-        let projection = lower.lower(b, id)!;
+        let projection = self.project(id)!;
         let i = projection.instruction;
         let ty = i.ty;
         var source = ty;

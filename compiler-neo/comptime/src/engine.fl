@@ -175,6 +175,7 @@ pub fn eval_tier0(
     args: Slice<TermId>,
     budget: *VmBudget,
     .expression: ?luna_body_ir.ExprId = null,
+    .scoped_types: Slice<luna_body_ir.ExprId> = Slice<luna_body_ir.ExprId>.empty(),
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
     .generated: ?*?luna_fcu.SynthDefinition = null,
@@ -186,13 +187,20 @@ pub fn eval_tier0(
         return error ComptimeErr.InvalidBody;
     }
     let ty? = body.ty_of(root) else { return error ComptimeErr.InvalidBody; }
+    return error ComptimeErr.EscapingReference while not scoped_types.is_empty()
+        and (expression.is_none() or ty.has_runtime_env()
+            or (ty.core != TermId.ty_bool and pool.integer_shape(ty.core).is_none()));
     let mut_args = values(args);
-    var vm = kernel.Vm.new(pool, budget.*, .workspace = workspace);
+    let active = if scoped_types.is_empty() { workspace } else { null }
+    var vm = kernel.Vm.new(pool, budget.*, .workspace = active);
     vm.attach(session)!;
     var scratch = bytecode.create(body.owner.*);
-    let evaluated = tier0.run(vm.ref, body, scratch.ref, mut_args.as_slice(), .expression = expression)#;
+    let evaluated = tier0.run(
+        vm.ref, body, scratch.ref, mut_args.as_slice(),
+        .expression = expression, .scoped_types = scoped_types,
+    )#;
     budget.max_steps.* -= vm.spent;
-    vm.finish(evaluated, ty.core, workspace, .generated = generated)
+    vm.finish(evaluated, ty.core, active, .generated = generated)
 }
 
 pub fn eval_bytecode(

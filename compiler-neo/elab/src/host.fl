@@ -579,6 +579,7 @@ fn fold(
     events: *Vec<Event>,
     budget: *VmBudget,
     .args: Slice<TermId> = Slice<TermId>.empty(),
+    .scoped_types: Slice<luna_body_ir.ExprId> = Slice<luna_body_ir.ExprId>.empty(),
 ) -> !ComptimeErr TermId
 where
     quote fc: *Fcu,
@@ -595,6 +596,7 @@ where
             args,
             budget,
             .expression = expression,
+            .scoped_types = scoped_types,
             .workspace = input.memo,
             .session = scope,
         )# {

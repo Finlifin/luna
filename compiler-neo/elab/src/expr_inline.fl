@@ -286,7 +286,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     ) -> !ElabErr ?TermId {
         let folded? = self.fold_selector_typed(id, domain, .failure = failure)! else { return null; }
         let (term, _) = folded;
-        term
+        return null while term.has_runtime_env();
+        term.core
     }
 
     fn fold_selector_typed(
@@ -294,7 +295,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         id: HirNodeId,
         domain: ?TypeRef,
         .failure: ?luna_base.DiagCode = null,
-    ) -> !ElabErr ?Tuple<TermId, TypeRef> {
+    ) -> !ElabErr ?Tuple<TypeRef, TypeRef> {
         let before = self.staging.*;
         let mark = self.unit.*.body.checkpoint();
         let outer = self.open_selector.*;
@@ -318,14 +319,35 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             self.unit.*.body.rollback(mark);
             return null;
         }
+        -- Matching a known type needs its identity, not a VM value.
+        -- Keep its environment until the pattern comparison is complete.
+        if expr_ty == ty(TermId.ty_type) {
+            let body = self.unit.*.body.body;
+            let view = luna_body_ir.BodyExprView<.body = body> { id: expression }
+            if view is .constant(.type_value(subject)) do {
+                if expr_stage.fixed_runtime_type(fc, subject, self.unit.*.normalized_instance.*) {
+                    self.unit.*.body.rollback(mark);
+                    return (subject, expr_ty);
+                }
+            }
+        }
         var bindings = Vec<ExprId>.new();
         var evaluation = expression;
-        if expr_stage.open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref, .selector = true) {
+        var types = Vec<ExprId>.new();
+        if expr_stage.open_comptime_call(
+            fc,
+            self.unit.*.body.body,
+            mark,
+            bindings.ref,
+            .selector = true,
+            .scope = if expr_stage.scalar_result(fc, expr_ty) { types.ref } else { null },
+            .normalized = self.unit.*.normalized_instance.*,
+        ) {
             let fixed? = self.fixed_field_key(self.node(id), expression, mark) else {
                 let known = self.known_selector(expression);
                 self.unit.*.body.rollback(mark);
                 let value? = known else { return null; }
-                return (value, expr_ty);
+                return (ty(value), expr_ty);
             }
             evaluation = fixed;
         }
@@ -338,10 +360,10 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 return error err;
             },
         }
-        let answer = self.fold_term(entry, .failure = failure);
+        let answer = self.fold_term(entry, .failure = failure, .scope = types.as_slice());
         self.unit.*.body.rollback(mark);
         let value = answer!;
-        (value, expr_ty)
+        (ty(value), expr_ty)
     }
 
     fn inline_pattern_if(*self, n: HirNode, control: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
@@ -356,7 +378,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let folded? = self.fold_selector_typed(scrutinee, null)! else {
             return self.defer_selector(n, self.child(n, 0usize)!, want);
         }
-        let (val, val_ty) = folded;
+        let (subject, val_ty) = folded;
+        let val = subject.core;
         let val_tag = fc.pool.tag_of(val);
         let pat_node = self.node(pat_id);
         let .pattern(p) = pat_node.element else { return error ElabErr.InvalidPattern; }
@@ -676,11 +699,12 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     fn inline_arm_matches(
         *self,
         pat_id: HirNodeId,
-        target: TermId,
+        subject: TypeRef,
         domain: TermId,
         depth: u32,
     ) -> !ElabErr ?bool {
         return error ElabErr.BudgetExhausted while depth >= 64u32;
+        let target = subject.core;
         let pat_node = self.node(pat_id);
         let .pattern(p) = pat_node.element else { return null; }
         let tag = self.input.hir.*.pat_tag(p).unwrap();
@@ -698,13 +722,16 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             },
             .expr_as if domain == TermId.ty_type => {
                 let resolved? = self.resolve_pattern_type(pat_id)! else { return false; }
-                not resolved.has_runtime_env() and resolved.core == target
+                return null while not closed_instance_type(
+                    fc.pool, resolved, .allow_rigid_env = self.unit.*.normalized_instance.*,
+                );
+                resolved == subject
             },
             .or_pat => {
                 var unknown = false;
                 for j in 0usize..pat_node.children.len_usize() {
                     let matched =
-                        self.inline_arm_matches(self.child(pat_node, j)!, target, domain, depth + 1u32)!;
+                        self.inline_arm_matches(self.child(pat_node, j)!, subject, domain, depth + 1u32)!;
                     if matched == true {
                         return true;
                     }
@@ -1491,4 +1518,44 @@ test inline_is_optional_guard_admits_null_and_inline_pattern_if_selects_branch {
     }
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(not expr_tests.contains(none_body.ref, RawOp.inline_control));
+}
+
+test normalized_scalar_queries_do_not_assume_unknown_type_arguments {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let slot = ExprId.new(3u32).unwrap();
+    let decl = luna_base.DeclId.new(5u32).unwrap();
+    let atom = luna_pool.RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: 0u32 }
+    let env = fc.ref.pool.intern_env([atom].as_slice());
+    let key = fc.ref.pool.runtime_hole(0u16);
+    let bound = fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let open = fc.ref.pool.application(.normal_form_type, decl, [bound, key].as_slice());
+    let closed = fc.ref.pool.application(.nominal, decl, [key].as_slice());
+    var slots = Vec<ExprId>.new();
+    let subject = TypeRef.with_env(closed, env);
+    std.panic.assert(not expr_stage.scoped_type(fc.ref, slot, subject, false, slots.ref));
+    std.panic.assert(not expr_stage.scoped_type(fc.ref, slot, TypeRef.with_env(open, env), true, slots.ref));
+    std.panic.assert(not expr_stage.scoped_type(fc.ref, slot, ty(closed), true, slots.ref));
+    std.panic.assert(slots.is_empty());
+    std.panic.assert(expr_stage.scoped_type(fc.ref, slot, subject, true, slots.ref));
+    std.panic.assert_eq(slots.get(0usize), slot);
+}
+
+test literal_type_selectors_keep_distinct_local_addresses {
+    var code = 0u16;
+    let source =
+        "struct Token where quote p: lift *u32 {} "
+        "pure comptime fn same(a:Type, b:Type) -> bool { a == b } "
+        "fn run() -> u32 { "
+        "let x = 0u32; let y = 0u32; "
+        "inline if same(Token<x.ref>, Token<y.ref>) { 1u32 } else { "
+        "inline if Token<x.ref> is do { 'u32 => 2u32, _ => 3u32, } } }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.inline_control));
+    var selected = false;
+    for i in 0usize..body.expr_count() {
+        if body.ops_slice()[i].* == RawOp.lit_u64 and body.data_slice()[i].* == 3u64 {
+            selected = true;
+        }
+    }
+    std.panic.assert(selected);
 }

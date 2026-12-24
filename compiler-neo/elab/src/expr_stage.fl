@@ -94,6 +94,35 @@ fn local_binding(body: *BodyIr, slot: LocalIdx, limit: usize) -> ?Tuple<ExprId, 
     null
 }
 
+fn fixed_runtime_type(fc: *Fcu, t: TypeRef, normalized: bool) -> bool {
+    return false while not t.has_runtime_env() or fc.pool.sort(t.core) != .ty;
+    if normalized {
+        return expr_inline.closed_instance_type(fc.pool, t);
+    }
+    luna_pool.closed_identity(fc.pool, t.core, .env = t.env)
+}
+
+-- A scalar query may compare identities but cannot export a type carrying
+-- them. Stage only literal types whose origins are fixed in this instance.
+fn scoped_type(
+    fc: *Fcu,
+    id: ExprId,
+    t: TypeRef,
+    normalized: bool,
+    scope: ?*Vec<ExprId>,
+) -> bool {
+    let types? = scope else { return false; }
+    return false while not fixed_runtime_type(fc, t, normalized);
+    if not types.contains(id) {
+        types.push(id);
+    }
+    true
+}
+
+fn scalar_result(fc: *Fcu, t: TypeRef) -> bool {
+    not t.has_runtime_env() and (t.core == TermId.ty_bool or fc.pool.integer_shape(t.core).is_some())
+}
+
 -- A generic body and its contracts are checked before either
 -- argument slots or generic binders have values. A call owns the postorder
 -- interval since its mark. Inspect only that interval so earlier predicates
@@ -105,6 +134,8 @@ fn open_comptime_call(
     bindings: *Vec<ExprId>,
     .selector: bool = false,
     .open_receiver: bool = false,
+    .scope: ?*Vec<ExprId> = null,
+    .normalized: bool = false,
 ) -> bool {
     -- Track explicit producer edges. A second, unquoted read of the
     -- same slot still requires a runtime value.
@@ -140,11 +171,13 @@ fn open_comptime_call(
                     let init = BodyExprView<.body = body> { id: value }
                     if init is .constant(c) do {
                         return false while c matches .present(_) or .pending { ... };
-                        -- Do not replay a runtime origin through a VM frame
-                        -- that only carries terms. A structural selector can
-                        -- still be decided from the checked expression.
+                        -- Replay an immutable quoted type only when this
+                        -- evaluation owns a namespace for its origins.
                         if init is .constant(.type_value(t) or .comptime_value(t)) do {
-                            if t.has_runtime_env() {
+                            if t.has_runtime_env()
+                                and not ((init matches .constant(.type_value(_)))
+                                    and scoped_type(fc, value, t, normalized, scope))
+                            {
                                 dependent = true;
                                 continue;
                             }
@@ -178,6 +211,8 @@ fn open_comptime_call(
                 }
             },
             .constant(.type_value(t) or .comptime_value(t)) => {
+                continue while (view matches .constant(.type_value(_)))
+                    and scoped_type(fc, id, t, normalized, scope);
                 dependent = dependent or not luna_pool.all_closed(fc.pool, [t.core].as_slice());
             },
             .residual(_) if fc.pool.tag_of(body.ty_of(id).unwrap().core) != .lift_op => {
@@ -237,6 +272,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         root: ExprId,
         .failure: ?luna_base.DiagCode = null,
         .at: ?luna_base.DiagSpan = null,
+        .scope: Slice<ExprId> = Slice<ExprId>.empty(),
     ) -> !ElabErr TermId {
         var budget = VmBudget.default_budget();
         let pt = self.pt.*;
@@ -244,7 +280,9 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = u.body.body;
         budget.max_steps = u.budgets.steps.*;
         var events = Vec<host.Event>.new();
-        let answer = host.fold<fc, pt, u, body>(self.input.*, root, events.ref, budget.ref);
+        let answer = host.fold<fc, pt, u, body>(
+            self.input.*, root, events.ref, budget.ref, .scoped_types = scope,
+        );
         u.budgets.steps.* = budget.max_steps;
         self.record_events(events.ref)!;
         answer! {
@@ -347,6 +385,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var bindings = Vec<ExprId>.new();
         let before = self.unit.*.body.checkpoint();
         var evaluation = root;
+        var types = Vec<ExprId>.new();
         if
             open_comptime_call(
                 fc,
@@ -354,6 +393,8 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 mark,
                 bindings.ref,
                 .open_receiver = open_receiver,
+                .scope = if scalar_result(fc, t) { types.ref } else { null },
+                .normalized = self.unit.*.normalized_instance.*,
             )
         {
             return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t) while open_receiver;
@@ -368,7 +409,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             evaluation = fixed;
         }
         let entry = self.finish_steps(n, bindings.as_slice(), evaluation)!;
-        let folded = self.fold_term(entry, .failure = failure, .at = at);
+        let folded = self.fold_term(entry, .failure = failure, .at = at, .scope = types.as_slice());
         self.unit.*.body.rollback(before);
         let term = folded!;
         let u = self.unit.*;

@@ -121,6 +121,19 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let n = self.node(id);
         if n.element is .expr(_) do {
             let k = self.kind(id);
+            -- The address of a runtime slot is an identity, not a VM
+            -- expression reading the current contents of that slot.
+            if k == .refer {
+                let value = self.child(n, 0usize)!;
+                if self.kind(value) matches .resolved_local or .resolved_param {
+                    if self.node(value).name is name? do {
+                        if self.local(name) is slot? do {
+                            let meta = self.unit.*.body.body.locals_slice()[slot.index()].*;
+                            return false while not meta.is_comptime and not meta.is_env_param;
+                        }
+                    }
+                }
+            }
             return not self.bound_type_literal(n) while k == .resolved_local;
             return true while k
                 matches .resolved_param
