@@ -524,6 +524,28 @@ where
         }
     }
 
+    -- Extract a field from either a packed scalar or a private return
+    -- register. Keep the source alive for other overlapping projections.
+    fn try_shift_field_word(
+        *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>, word: VReg, shift: u32,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        return word while shift == 0u32;
+        let src = self.try_copy_gpr(insts, word)!;
+        let dst = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var flags = MachInstFlags.empty();
+        flags.is_two_addr = true;
+        flags.defs_flags = true;
+        let id = self.func.try_push_inst(
+            X86MachOp.shr_ri8.code(),
+            [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.tied_use(src, RegClass.gpr64, 0u8),
+                MachOperand.imm_i32(shift.as(i32))].as_slice(), .flags = flags,
+        )! { _ => return error X86CodegenErr.MachIrFailure, }
+        insts.try_push(id)!;
+        dst
+    }
+
     fn try_lower_field_get(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -712,32 +734,7 @@ where
         } else {
             -- Packed in-register field: `(val >> (byte_off * 8)) & mask(width_bytes * 8)`.
             let sh_bits = (byte_off * 8u32).min(63u32);
-            var cur = s_r;
-            if sh_bits > 0u32 {
-                let sh_in = self.try_copy_gpr(insts, s_r)!;
-                let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                var sf = MachInstFlags.empty();
-                sf.is_two_addr = true;
-                sf.defs_flags = true;
-                let sid = self
-                    .func
-                    .try_push_inst(
-                        X86MachOp.shr_ri8.code(),
-                        [
-                            MachOperand.def_reg(tmp, RegClass.gpr64),
-                            MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
-                            MachOperand.imm_i32(sh_bits.as(i32)),
-                        ]
-                            .as_slice(),
-                        .flags = sf,
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(sid)!;
-                cur = tmp;
-            }
+            let cur = self.try_shift_field_word(insts, s_r, sh_bits)!;
             if width_bytes == 1u32 or width_bytes == 2u32 or width_bytes == 4u32 {
                 let width = width_bytes * 8u32;
                 let fits = self.unsigned_register_width(graph, src_v) <= sh_bits + width;

@@ -1611,6 +1611,34 @@ fn assert_return_graph(source: str, checks: Slice<Tuple<str, str, usize>>) {
     }
 }
 
+test native_opt_private_returns_packed_fields {
+    let source =
+        "struct Point { x: f32, y: f32, z: f32 }\n"
+        "struct Wide { x: f64, y: f64, z: f64 }\n"
+        "struct Header { a: u8, b: u8, c: u16, d: u32, e: u64 }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn point(x: f32) -> Point {\n"
+        "    Point { x: x, y: x + 1.0f32, z: 7.25f32 }\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn wide(x: f64) -> Wide {\n"
+        "    Wide { x: x, y: x - 1.0f64, z: 11.0f64 }\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn packet(a: u8) -> Header {\n"
+        "    Header { a: a, b: 0xE5u8, c: 0xFEDCu16, d: 0x8090A0FFu32, e: 17u64 }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let p = point(1.5f32);\n"
+        "    let q = wide(5.0f64);\n"
+        "    let h = packet(9u8);\n"
+        "    return 1i32 while h.a != 9u8 or h.b != 0xE5u8 or h.c != 0xFEDCu16;\n"
+        "    return 2i32 while h.d != 0x8090A0FFu32 or h.e != 17u64;\n"
+        "    (p.x * p.y + p.z).as(i32) + (q.x * q.y + q.z).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("packed-fields", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_private_returns_args {
     let source =
         "struct Batch { a: u64, b: u64, c: u64 }\n"

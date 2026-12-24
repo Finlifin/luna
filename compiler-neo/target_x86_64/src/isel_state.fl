@@ -1811,8 +1811,11 @@ where
             return false while hot.flags.is_volatile;
             let pkt? = graph.decode_packet(field) else { return false; }
             let (off, width)? = projection_range(graph, hot, pkt, bytes) else { return false; }
-            return false while off % 8u32 != 0u32 or width > 8u32
-                or self.scalar_load_class(field.index(), hot, width) != .gpr64;
+            return false while width > 8u32 - off % 8u32;
+            -- Only a direct call defines every input as a GPR. Keep
+            -- branch joins on their existing scalar-word contract.
+            return false while graph.op_of(nid) != .apply_direct
+                and (off % 8u32 != 0u32 or self.scalar_load_class(field.index(), hot, width) != .gpr64);
             raw = self.projection_links.get(field.index()).unwrap();
         }
         raw == u32.MAX
@@ -1838,26 +1841,20 @@ where
             let pkt = graph.decode_packet(id).unwrap();
             let base = if hot.op == .field_get { 1usize } else { 0usize }
             let width = graph.packet_aux(pkt, base + 1usize).unwrap();
-            let src = words[graph.packet_aux(pkt, base).unwrap().as(usize) / 8usize].*;
+            let off = graph.packet_aux(pkt, base).unwrap();
+            let word = words[(off / 8u32).as(usize)].*;
+            let shift = (off % 8u32) * 8u32;
+            let src = self.try_shift_field_word(insts, word, shift)!;
             self.try_ensure_node(slot)!;
-            if width == 8u32 {
+            if self.scalar_load_class(slot, hot, width) == .vec128 {
+                let xmm = self.try_scalar_xmm(insts, src)!;
+                self.node_to_vreg.set(slot, xmm);
+            } else if width == 8u32 {
                 self.node_to_vreg.set(slot, src);
             } else {
-                let op = width match {
-                    1u32 => X86MachOp.movzx_r64_r8,
-                    2u32 => X86MachOp.movzx_r64_r16,
-                    _ => X86MachOp.mov_rr32,
-                }
                 let dst = self.try_get_node_vreg(slot, RegClass.gpr64)!;
-                let inst = self.func.try_push_inst(
-                    op.code(),
-                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(src, RegClass.gpr64)].as_slice(),
-                )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(inst)!;
-                self.node_is_zext32.set(slot, true);
-                if width < 4u32 { self.node_is_sext32.set(slot, true); }
+                let bits = width * 8u32;
+                self.try_emit_unsigned_copy(insts, src, dst, slot, bits, bits + shift == 64u32)!;
             }
             raw = self.projection_links.get(slot).unwrap();
             self.projection_links.set(slot, id.raw_u32());
