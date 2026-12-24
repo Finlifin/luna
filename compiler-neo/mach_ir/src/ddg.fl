@@ -90,29 +90,6 @@ impl MachDdg<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
 
 fn push_arc(arcs: *Vec<RawArc>, from: usize, to: usize, lat: u16, kind: DepKind, weight: u8) {
     return while from >= to;
-    for i in 0usize..arcs.len() {
-        let cur = arcs.get(i).unwrap();
-        if cur.from.as(usize) == from and cur.edge.to_local.as(usize) == to {
-            if cur.edge.kind == .macro_fuse {
-                return;
-            }
-            let promote_fuse = kind == .macro_fuse and cur.edge.kind != .macro_fuse;
-            if lat > cur.edge.latency or promote_fuse or weight > cur.edge.weight {
-                let updated = RawArc {
-                    from: cur.from,
-                    edge: DdgEdge {
-                        to_local: cur.edge.to_local,
-                        latency: if promote_fuse { 0u16 } else { cur.edge.latency.max(lat) },
-                        kind: if promote_fuse { .macro_fuse } else { cur.edge.kind },
-                        weight: cur.edge.weight.max(weight),
-                        _pad: 0u16,
-                    },
-                }
-                arcs.set(i, updated);
-            }
-            return;
-        }
-    }
     arcs
         .push(
             RawArc {
@@ -129,55 +106,83 @@ fn push_arc(arcs: *Vec<RawArc>, from: usize, to: usize, lat: u16, kind: DepKind,
 }
 
 fn assemble_csr(node_count: usize, arcs: Slice<RawArc>) -> !SchedErr MachDdg {
-    var offsets = Vec<u32>.new();
-    var in_degree = Vec<u16>.new();
-    var height = Vec<u16>.new();
-    var su = Vec<u16>.new();
-
-    for _ in 0usize..(node_count + 1usize) {
-        offsets.push(0u32);
-    }
+    return error SchedErr.BlockTooLarge while node_count > 65535usize or arcs.len() > u32.MAX.as(usize);
+    var offsets = Vec<u32>.with_capacity(node_count + 1usize);
+    var in_degree = Vec<u16>.with_capacity(node_count);
+    var height = Vec<u16>.with_capacity(node_count);
+    var su = Vec<u16>.with_capacity(node_count);
+    var positions = Vec<u32>.with_capacity(node_count);
     for _ in 0usize..node_count {
+        offsets.push(0u32);
         in_degree.push(0u16);
         height.push(0u16);
         su.push(1u16);
+        positions.push(u32.MAX);
     }
+    offsets.push(0u32);
 
-    -- Pass 1: count out-degrees and in-degrees.
+    -- Count and stably scatter by source. Reuse the offsets as write
+    -- cursors: on completion each cursor points just past its raw row.
+    var ordered = true;
     for i in 0usize..arcs.len() {
         let a = arcs[i].*;
         let f = a.from.as(usize);
         let t = a.edge.to_local.as(usize);
         return error SchedErr.InvalidDdgEdge while f >= node_count or t >= node_count;
+        if f >= t { ordered = false; }
         offsets.set(f + 1usize, offsets.get(f + 1usize).unwrap() + 1u32);
-        in_degree.set(t, in_degree.get(t).unwrap() + 1u16);
     }
-
-    -- Prefix sums.
     for i in 1usize..(node_count + 1usize) {
-        let sum = offsets.get(i - 1usize).unwrap() + offsets.get(i).unwrap();
-        offsets.set(i, sum);
+        offsets.set(i, offsets.get(i - 1usize).unwrap() + offsets.get(i).unwrap());
     }
-
-    var cursor = Vec<u32>.new();
-    for i in 0usize..node_count {
-        cursor.push(offsets.get(i).unwrap());
-    }
-
     let empty_edge = DdgEdge { to_local: 0u16, latency: 0u16, kind: .data_true, weight: 0u8, _pad: 0u16 }
-    var edges = Vec<DdgEdge>.new();
+    var edges = Vec<DdgEdge>.with_capacity(arcs.len());
     for _ in 0usize..arcs.len() {
         edges.push(empty_edge);
     }
-
-    -- Pass 2: scatter edges into CSR slots.
     for i in 0usize..arcs.len() {
         let a = arcs[i].*;
         let f = a.from.as(usize);
-        let pos = cursor.get(f).unwrap().as(usize);
-        edges.set(pos, a.edge);
-        cursor.set(f, pos.as(u32) + 1u32);
+        let pos = offsets.get(f).unwrap();
+        edges.set(pos.as(usize), a.edge);
+        offsets.set(f, pos + 1u32);
     }
+
+    -- Coalesce duplicate targets in linear time. An index before the
+    -- current row belongs to a previous source. Only distinct edges
+    -- count toward readiness, even with many repeated operands.
+    var read_at = 0usize;
+    var write_at = 0u32;
+    for source in 0usize..node_count {
+        let limit = offsets.get(source).unwrap().as(usize);
+        let start = write_at;
+        offsets.set(source, start);
+        while read_at < limit {
+            let edge = edges.get(read_at).unwrap();
+            read_at += 1usize;
+            let dst = edge.to_local.as(usize);
+            let at = positions.get(dst).unwrap();
+            if at < start or at == u32.MAX {
+                positions.set(dst, write_at);
+                edges.set(write_at.as(usize), edge);
+                write_at += 1u32;
+                in_degree.set(dst, in_degree.get(dst).unwrap() + 1u16);
+                continue;
+            }
+            var merged = edges.get(at.as(usize)).unwrap();
+            continue while merged.kind == .macro_fuse;
+            merged.weight = merged.weight.max(edge.weight);
+            if edge.kind == .macro_fuse {
+                merged.kind = .macro_fuse;
+                merged.latency = 0u16;
+            } else {
+                merged.latency = merged.latency.max(edge.latency);
+            }
+            edges.set(at.as(usize), merged);
+        }
+    }
+    offsets.set(node_count, write_at);
+    edges.truncate(write_at.as(usize));
 
     var ddg = MachDdg {
         node_count: node_count,
@@ -187,44 +192,48 @@ fn assemble_csr(node_count: usize, arcs: Slice<RawArc>) -> !SchedErr MachDdg {
         height: height,
         sethi_ullman: su,
     }
-    compute_heights_and_verify_acyclic(ddg.ref)!;
+    compute_heights_and_verify_acyclic(ddg.ref, ordered)!;
     ddg
 }
 
-fn compute_heights_and_verify_acyclic(ddg: *MachDdg) -> !SchedErr void {
+fn compute_heights_and_verify_acyclic(ddg: *MachDdg, ordered: bool) -> !SchedErr void {
     let n = ddg.node_count.*;
-    var rem_in = Vec<u16>.new();
-    var queue = Vec<usize>.new();
+    -- Forward-only edges prove that instruction order is topological.
+    -- Retain the general cycle check for arbitrary input graphs.
     var topo = Vec<usize>.new();
-    for i in 0usize..n {
-        let deg = ddg.in_degree.get(i).unwrap();
-        rem_in.push(deg);
-        if deg == 0u16 {
-            queue.push(i);
-        }
-    }
-    var head = 0usize;
-    while head < queue.len() {
-        let u = queue.get(head).unwrap();
-        head += 1usize;
-        topo.push(u);
-        let out = ddg.outgoing(u);
-        for i in 0usize..out.len() {
-            let v = out[i].*.to_local.as(usize);
-            let next_deg = rem_in.get(v).unwrap() - 1u16;
-            rem_in.set(v, next_deg);
-            if next_deg == 0u16 {
-                queue.push(v);
+    if not ordered {
+        var rem_in = Vec<u16>.new();
+        var queue = Vec<usize>.new();
+        for i in 0usize..n {
+            let deg = ddg.in_degree.get(i).unwrap();
+            rem_in.push(deg);
+            if deg == 0u16 {
+                queue.push(i);
             }
         }
+        var head = 0usize;
+        while head < queue.len() {
+            let u = queue.get(head).unwrap();
+            head += 1usize;
+            topo.push(u);
+            let out = ddg.outgoing(u);
+            for i in 0usize..out.len() {
+                let v = out[i].*.to_local.as(usize);
+                let next_deg = rem_in.get(v).unwrap() - 1u16;
+                rem_in.set(v, next_deg);
+                if next_deg == 0u16 {
+                    queue.push(v);
+                }
+            }
+        }
+        return error SchedErr.DdgCycleDetected while topo.len() != n;
     }
-    return error SchedErr.DdgCycleDetected while topo.len() != n;
 
     -- Reverse topological pass for critical-path height and Sethi-Ullman number.
     var rev = n;
     while rev > 0usize {
         rev -= 1usize;
-        let u = topo.get(rev).unwrap();
+        let u = if ordered { rev } else { topo.get(rev).unwrap() }
         let out = ddg.outgoing(u);
         var best_h = 0u16;
         var max_child_su = 0u16;
@@ -923,15 +932,8 @@ where
         delta_p.push(defs - kills);
     }
 
-    -- Collect existing arcs + safe tightening edges between independent root nodes.
+    -- Copy the graph lazily, only when a tightening edge is selected.
     var arcs = Vec<RawArc>.new();
-    for u in 0usize..n {
-        let out = ddg.outgoing(u);
-        for j in 0usize..out.len() {
-            arcs.push(RawArc { from: u.as(u16), edge: out[j].* });
-        }
-    }
-
     var roots = Vec<usize>.new();
     for u in 0usize..n {
         if ddg.in_degree.get(u).unwrap() == 0u16 {
@@ -963,6 +965,15 @@ where
                     and not ddg.has_edge(u, v)
                     and u < v
             {
+                if added == 0usize {
+                    arcs.reserve(ddg.edge_count() + roots.len());
+                    for src in 0usize..n {
+                        let out = ddg.outgoing(src);
+                        for j in 0usize..out.len() {
+                            arcs.push(RawArc { from: src.as(u16), edge: out[j].* });
+                        }
+                    }
+                }
                 push_arc(arcs.ref, u, v, 0u16, .data_true, 0u8);
                 added += 1usize;
             }

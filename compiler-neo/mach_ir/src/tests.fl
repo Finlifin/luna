@@ -8,10 +8,10 @@
 -}
 use copy_prop.{CopyPropReport, propagate_ssa_mach_copies, try_propagate_ssa_mach_copies}
 use dce.{elide_redundant_post_ra_moves, eliminate_dead_mach_insts}
-use ddg.{DepKind, build_block_ddg}
+use ddg.{DdgEdge, DepKind, RawArc, assemble_csr, build_block_ddg, push_arc}
 use display.{DdgDisplay, MachFuncDisplay}
 use edit_index.{edit_range, index_edits}
-use errors.{MachErr, RegAllocErr, VerifyAllocErr}
+use errors.{MachErr, RegAllocErr, SchedErr, VerifyAllocErr}
 use frame.{compute_frame_layout, compute_ipra_summary}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, SpillSlotId, SplNodeId, VReg}
 use ir.{
@@ -231,6 +231,45 @@ test lisp_sexpr_display_escapes_strings_and_balances_parens {
         }
     }
     std.panic.assert_eq(depth, 0i32);
+}
+
+test parallel_dependencies_merge_once_per_source_in_first_seen_order {
+    var arcs = Vec<RawArc>.new();
+    push_arc(arcs.ref, 0usize, 3usize, 1u16, .data_true, 1u8);
+    push_arc(arcs.ref, 2usize, 3usize, 6u16, .data_true, 2u8);
+    push_arc(arcs.ref, 0usize, 1usize, 2u16, .ho_dosl_mem, 1u8);
+    push_arc(arcs.ref, 0usize, 3usize, 5u16, .output_waw, 3u8);
+    push_arc(arcs.ref, 2usize, 3usize, 0u16, .macro_fuse, 7u8);
+    push_arc(arcs.ref, 2usize, 3usize, 9u16, .effect_barrier, 9u8);
+    let graph = assemble_csr(4usize, arcs.as_slice()).unwrap();
+    std.panic.assert_eq(graph.edge_count(), 3usize);
+    std.panic.assert_eq(graph.in_degree.get(3usize).unwrap(), 2u16);
+    std.panic.assert_eq(graph.height.get(0usize).unwrap(), 5u16);
+    let row = graph.outgoing(0usize);
+    std.panic.assert_eq(row.len(), 2usize);
+    std.panic.assert_eq(row[0usize].*.to_local, 3u16);
+    std.panic.assert_eq(row[0usize].*.kind, DepKind.data_true);
+    std.panic.assert_eq(row[0usize].*.latency, 5u16);
+    std.panic.assert_eq(row[0usize].*.weight, 3u8);
+    std.panic.assert_eq(row[1usize].*.to_local, 1u16);
+    std.panic.assert(graph.outgoing(1usize).is_empty());
+    let fused = graph.outgoing(2usize)[0usize].*;
+    std.panic.assert_eq(fused.kind, DepKind.macro_fuse);
+    std.panic.assert_eq(fused.weight, 7u8);
+    std.panic.assert_eq(fused.latency, 0u16);
+}
+
+test csr_assembly_checks_cycles_for_non_topological_inputs {
+    let edge = DdgEdge { to_local: 0u16, latency: 2u16, kind: .data_true, weight: 1u8, _pad: 0u16 }
+    var arcs = Vec<RawArc>.new();
+    arcs.push(RawArc { from: 1u16, edge: edge });
+    let graph = assemble_csr(2usize, arcs.as_slice()).unwrap();
+    std.panic.assert_eq(graph.height.get(1usize).unwrap(), 2u16);
+    push_arc(arcs.ref, 0usize, 1usize, 1u16, .data_true, 1u8);
+    assemble_csr(2usize, arcs.as_slice()) match {
+        error SchedErr.DdgCycleDetected => {},
+        _ => std.panic.panic("cycle accepted by dependence graph"),
+    }
 }
 
 test ddg_latency_uses_scheduling_class_without_changing_opcode {
