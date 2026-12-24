@@ -1184,11 +1184,16 @@ unsafe impl Send for FlowFloatBinOp {}
 unsafe impl Sync for FlowFloatBinOp {}
 
 impl FlowFloatBinOp {
-    -- Preserve the operand order and the evaluation tree. Only full
-    -- vectors are eligible so no invented lane can raise an exception.
+    -- Only complete hardware vectors are valid. Executing a wider
+    -- division could raise exceptions in otherwise unused lanes.
+    pub pure fn supports_packed_shape(bits: u32, lanes: u32) -> bool {
+        (bits == 32u32 and (lanes == 4u32 or lanes == 8u32))
+            or (bits == 64u32 and (lanes == 2u32 or lanes == 4u32))
+    }
+
+    -- Preserve the operand order and the evaluation tree.
     pure fn packed(self, bits: u32, lane_bits: u32, lanes: u32) -> ?SimdSubOp {
-        return null while bits != lane_bits
-            or not ((bits == 32u32 and lanes == 8u32) or (bits == 64u32 and lanes == 4u32));
+        return null while bits != lane_bits or not Self.supports_packed_shape(bits, lanes);
         self match {
             .add => .float_add,
             .sub => .float_sub,

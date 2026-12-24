@@ -8259,7 +8259,7 @@ test wave8_auto_vectorize_scan_loops_eq_and_copy32 {
     verify_flow_graph(g.ref).unwrap();
 }
 
-fn check_slp_vectorize_map(floating: bool) {
+fn check_slp_vectorize_map(floating: bool, .lanes: u32 = 4u32) {
     var pool = SemanticPool.new();
     let elem = TypeId.from_term(pool.ref, if floating { TermId.ty_f64 } else { TermId.ty_u64 }).unwrap();
     let op = if floating { FlowOpKind.float_binary } else { FlowOpKind.int_binary }
@@ -8306,7 +8306,7 @@ fn check_slp_vectorize_map(floating: bool) {
     g.root_region = r_root;
 
     var nodes = Vec<u32>.new();
-    for lane in 0u32..4u32 {
+    for lane in 0u32..lanes {
         let disp = 16u32 + lane * 8u32;
         let la =
             g
@@ -8425,9 +8425,9 @@ fn check_slp_vectorize_map(floating: bool) {
 
     let srep = slp_vectorize_region(g.ref, r_root, .config = SlpConfig.DEFAULT).unwrap();
     std.panic.assert_eq(srep.bundles_emitted, 1u32);
-    std.panic.assert_eq(srep.scalar_stores_bundled, 4u32);
-    std.panic.assert_eq(srep.scalar_loads_bundled, 8u32);
-    std.panic.assert_eq(srep.scalar_alu_bundled, 8u32);
+    std.panic.assert_eq(srep.scalar_stores_bundled, lanes);
+    std.panic.assert_eq(srep.scalar_loads_bundled, lanes * 2u32);
+    std.panic.assert_eq(srep.scalar_alu_bundled, lanes * 2u32);
     std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.mem_load), 0usize);
     std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.mem_store), 0usize);
     std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.simd_mem), 3usize);
@@ -8437,6 +8437,7 @@ fn check_slp_vectorize_map(floating: bool) {
         let hot = g.hot_row(id).unwrap();
         continue while hot.flags.is_dead or hot.op != .simd_mem;
         let pkt = g.decode_packet(id).unwrap();
+        std.panic.assert_eq(g.packet_aux(pkt, 1usize).unwrap(), lanes * 8u32);
         std.panic.assert_eq(g.packet_aux(pkt, 2usize).unwrap(), 16u32);
     }
     std.panic.assert_eq(w8_count_live_simd_sub(g.ref, packed_first.code()), 1usize);
@@ -8446,6 +8447,14 @@ fn check_slp_vectorize_map(floating: bool) {
 
 test slp_vectorize_float_preserves_subtract_then_divide {
     check_slp_vectorize_map(true);
+}
+
+test slp_packs_two_word_lanes_without_executing_extra_floating_operations {
+    check_slp_vectorize_map(true, .lanes = 2u32);
+    check_slp_vectorize_map(false, .lanes = 2u32);
+    std.panic.assert(FlowFloatBinOp.div.packed(32u32, 32u32, 4u32) == SimdSubOp.float_div);
+    std.panic.assert(FlowFloatBinOp.div.packed(64u32, 64u32, 3u32).is_none());
+    std.panic.assert(FlowFloatBinOp.div.packed(64u32, 32u32, 2u32).is_none());
 }
 
 test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {

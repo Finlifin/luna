@@ -43,11 +43,13 @@ pub fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc {
     let op? = X86MachOp.from_code(raw_op) else { return SchedInstDesc.default_alu(); }
     op match {
         .vaddps_yyy or .vaddpd_yyy or .vsubps_yyy or .vsubpd_yyy
-        or .vmulps_yyy or .vmulpd_yyy => SchedInstDesc {
+        or .vmulps_yyy or .vmulpd_yyy
+        or .vaddps_xxx or .vaddpd_xxx or .vsubps_xxx or .vsubpd_xxx
+        or .vmulps_xxx or .vmulpd_xxx => SchedInstDesc {
             latency: 3u8, uops: 1u8, port_mask: 0x0003u16'bitvec,
         },
-        .vdivps_yyy => SchedInstDesc { latency: 11u8, uops: 1u8, port_mask: 0x0003u16'bitvec },
-        .vdivpd_yyy => SchedInstDesc { latency: 13u8, uops: 1u8, port_mask: 0x0003u16'bitvec },
+        .vdivps_yyy or .vdivps_xxx => SchedInstDesc { latency: 11u8, uops: 1u8, port_mask: 0x0003u16'bitvec },
+        .vdivpd_yyy or .vdivpd_xxx => SchedInstDesc { latency: 13u8, uops: 1u8, port_mask: 0x0003u16'bitvec },
         .ucomiss_rr or .ucomisd_rr => SchedInstDesc {
             latency: 4u8, uops: 2u8, port_mask: 0x0003u16'bitvec,
         },

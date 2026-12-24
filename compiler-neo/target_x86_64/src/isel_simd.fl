@@ -10,7 +10,7 @@
 use errors.X86CodegenErr;
 use isel.X86MachOp;
 use isel_state.{IselState, checked_add_disp}
-use luna_flow_ir.{FlowGraph, FlowNodeHotRow, FlowNodeId, FlowValId}
+use luna_flow_ir.{FlowFloatBinOp, FlowGraph, FlowNodeHotRow, FlowNodeId, FlowValId}
 use luna_mach_ir.{
     MachInstFlags,
     MachInstId,
@@ -930,8 +930,7 @@ where
                 }
             },
             sub >= 51u32 and sub <= 54u32 => {
-                if not ((lane_bits == 32u32 and lanes_aux == 8u32)
-                    or (lane_bits == 64u32 and lanes_aux == 4u32)) {
+                if not FlowFloatBinOp.supports_packed_shape(lane_bits, lanes_aux) {
                     return error X86CodegenErr.UnsupportedFlowOp;
                 }
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
@@ -941,12 +940,24 @@ where
                 let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
-                let vop = sub match {
-                    51u32 => if double { X86MachOp.vaddpd_yyy } else { X86MachOp.vaddps_yyy },
-                    52u32 => if double { X86MachOp.vsubpd_yyy } else { X86MachOp.vsubps_yyy },
-                    53u32 => if double { X86MachOp.vmulpd_yyy } else { X86MachOp.vmulps_yyy },
-                    54u32 => if double { X86MachOp.vdivpd_yyy } else { X86MachOp.vdivps_yyy },
-                    _ => return error X86CodegenErr.UnsupportedFlowOp,
+                -- Use the low half of the same register allocation for
+                -- 128-bit packets, with VEX.L=0 clearing the high half.
+                let vop = if packet_bytes == 16u32 {
+                    sub match {
+                        51u32 => if double { X86MachOp.vaddpd_xxx } else { X86MachOp.vaddps_xxx },
+                        52u32 => if double { X86MachOp.vsubpd_xxx } else { X86MachOp.vsubps_xxx },
+                        53u32 => if double { X86MachOp.vmulpd_xxx } else { X86MachOp.vmulps_xxx },
+                        54u32 => if double { X86MachOp.vdivpd_xxx } else { X86MachOp.vdivps_xxx },
+                        _ => return error X86CodegenErr.UnsupportedFlowOp,
+                    }
+                } else {
+                    sub match {
+                        51u32 => if double { X86MachOp.vaddpd_yyy } else { X86MachOp.vaddps_yyy },
+                        52u32 => if double { X86MachOp.vsubpd_yyy } else { X86MachOp.vsubps_yyy },
+                        53u32 => if double { X86MachOp.vmulpd_yyy } else { X86MachOp.vmulps_yyy },
+                        54u32 => if double { X86MachOp.vdivpd_yyy } else { X86MachOp.vdivps_yyy },
+                        _ => return error X86CodegenErr.UnsupportedFlowOp,
+                    }
                 }
                 self.try_emit_vec_yyy(insts, vop, dst, a_v, b_v)!;
             },

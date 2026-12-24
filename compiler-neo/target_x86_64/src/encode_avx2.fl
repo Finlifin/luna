@@ -270,11 +270,12 @@ where
     -- =========================================================================
     -- AVX packed floating-point arithmetic uses 0F with no prefix
     -- for packed singles and 66 for packed doubles.
-    fn try_packed_float_yyy(
-        *self, opcode: u8, double: bool, dst: YmmReg, src1: YmmReg, src2: YmmReg,
+    fn try_packed_float(
+        *self, opcode: u8, double: bool, dst: YmmReg, src1: YmmReg, src2: YmmReg, .narrow: bool = false,
     ) -> !AllocErr void {
         let prefix = if double { VexPp.p66 } else { VexPp.none }
-        self.try_emit_vex(VexMap.map_0f, prefix, VecLen.l256, 0, dst.bit3(), 0, src2.bit3(), src1.low4())!;
+        let width = if narrow { VecLen.l128 } else { VecLen.l256 }
+        self.try_emit_vex(VexMap.map_0f, prefix, width, 0, dst.bit3(), 0, src2.bit3(), src1.low4())!;
         self.try_emit_u8(opcode)!;
         self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src2.low3()).to_u8())!;
     }

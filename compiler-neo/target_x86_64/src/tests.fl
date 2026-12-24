@@ -8073,10 +8073,10 @@ test avx2_vec_alu_shift_minmax_interleave_sdm_encodings {
     let x10 = XmmReg.from_u8(10u8).unwrap();
     let x11 = XmmReg.from_u8(11u8).unwrap();
 
-    code.try_packed_float_yyy(0x58u8, false, y1, y2, y3)! { _ => std.panic.panic("vaddps"), }
-    code.try_packed_float_yyy(0x5Cu8, true, y1, y2, y3)! { _ => std.panic.panic("vsubpd"), }
-    code.try_packed_float_yyy(0x59u8, false, y1, y2, y3)! { _ => std.panic.panic("vmulps"), }
-    code.try_packed_float_yyy(0x5Eu8, true, y1, y2, y3)! { _ => std.panic.panic("vdivpd"), }
+    code.try_packed_float(0x58u8, false, y1, y2, y3)! { _ => std.panic.panic("vaddps"), }
+    code.try_packed_float(0x5Cu8, true, y1, y2, y3)! { _ => std.panic.panic("vsubpd"), }
+    code.try_packed_float(0x59u8, false, y1, y2, y3)! { _ => std.panic.panic("vmulps"), }
+    code.try_packed_float(0x5Eu8, true, y1, y2, y3)! { _ => std.panic.panic("vdivpd"), }
     assert_bytes_eq(
         code.as_bytes(),
         [
@@ -8086,6 +8086,14 @@ test avx2_vec_alu_shift_minmax_interleave_sdm_encodings {
             0xC5u8, 0xEDu8, 0x5Eu8, 0xCBu8,
         ].as_slice(),
     );
+
+    code.clear();
+    code.try_packed_float(0x58u8, false, y1, y2, y3, .narrow = true)! { _ => std.panic.panic("vaddps"), }
+    code.try_packed_float(0x5Eu8, true, y1, y2, y3, .narrow = true)! { _ => std.panic.panic("vdivpd"), }
+    assert_bytes_eq(code.as_bytes(), [
+        0xC5u8, 0xE8u8, 0x58u8, 0xCBu8,
+        0xC5u8, 0xE9u8, 0x5Eu8, 0xCBu8,
+    ].as_slice());
 
     -- Broadcasts: `vpbroadcast{w,d,q} ymm1, xmm2` + high-reg `vpbroadcastd ymm9, xmm10`
     code.clear();
@@ -15662,4 +15670,62 @@ test fixed_pair_return_materializes_unsigned_literals_without_extra_copies {
         let _ = allocate_chordal(mf.ref, target).unwrap();
         verify_allocation(mf.ref, target).unwrap();
     }
+}
+
+test two_double_division_uses_xmm_without_widening_memory_or_arithmetic {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let key = make_test_cgu_key();
+    var g = FlowGraph.new(key.physical, SymId.empty);
+    let p = g.alloc_region_arg_val().unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    let io = [StateChainId.root_io];
+    let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+    var row = FlowRegionRow {
+        kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+        args: g.push_extra_words([p.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+        state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+    }
+    let root = g.append_region(row);
+    g.root_region = root;
+    let load = g.append_node(FlowNodeHotRow {
+        op: .simd_mem, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+        data: g.encode_packet([p].as_slice(), io.as_slice(), [ty].as_slice(), io.as_slice(),
+            [SimdMemMode.loadu.code(), 16u32, 0u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let input = FlowValId.out_at(load.raw_u32()).unwrap();
+    let empty = Slice<StateChainId>.empty();
+    let div = g.append_node(FlowNodeHotRow {
+        op: .simd_op, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+        data: g.encode_packet([input, input].as_slice(), empty, [ty].as_slice(), empty,
+            [SimdSubOp.float_div.code(), 64u32, 2u32, 0u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let result = FlowValId.out_at(div.raw_u32()).unwrap();
+    let store = g.append_node(FlowNodeHotRow {
+        op: .simd_mem, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+        data: g.encode_packet([p, result].as_slice(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
+            [SimdMemMode.storeu.code(), 16u32, 0u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    row.nodes = g.push_extra_words([load.raw_u32(), div.raw_u32(), store.raw_u32()].as_slice());
+    g.try_update_region_row(root, row)! { _ => std.panic.panic("set body"), }
+    let cpu = IsaFeatureMask.x86_64_v3();
+    var mf = lower_flow_to_mach_x86(g.ref, IselConfig { features: cpu }).unwrap();
+    var hits = 0usize;
+    for i in 0usize..mf.inst_count() {
+        let op = mf.inst_row(MachInstId.from_index(i).unwrap()).unwrap().opcode;
+        if op == X86MachOp.vmovdqu_xm.code() or op == X86MachOp.vdivpd_xxx.code()
+            or op == X86MachOp.vmovdqu_mx.code() { hits += 1usize; }
+        std.panic.assert(op != X86MachOp.vdivpd_yyy.code());
+    }
+    std.panic.assert_eq(hits, 3usize);
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_chordal(mf.ref, target).unwrap();
+    let _ = emit_mach_func_x86(mf.ref, EmitMachConfig {
+        key: key, hydrate_group: HydrateGroupId.primary, target: target, features: cpu,
+    }).unwrap();
+    let _ = compile_flow_tpde(g.ref, TpdeConfig {
+        key: key, hydrate_group: HydrateGroupId.primary, call_conv: CallingConv.sysv64, features: cpu,
+    }).unwrap();
 }

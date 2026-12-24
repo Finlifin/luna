@@ -1257,6 +1257,14 @@ where
         or .vmulpd_yyy
         or .vdivps_yyy
         or .vdivpd_yyy
+        or .vaddps_xxx
+        or .vaddpd_xxx
+        or .vsubps_xxx
+        or .vsubpd_xxx
+        or .vmulps_xxx
+        or .vmulpd_xxx
+        or .vdivps_xxx
+        or .vdivpd_xxx
         or .vpaddd_yyy
         or .vpaddq_yyy
         or .vpsubb_yyy
@@ -1309,14 +1317,22 @@ where
                 .vpxor_yyy => code.try_vpxor_yyy(dst, s1, s2)!,
                 .vpaddb_yyy => code.try_vpaddb_yyy(dst, s1, s2)!,
                 .vpaddw_yyy => code.try_vpaddw_yyy(dst, s1, s2)!,
-                .vaddps_yyy => code.try_packed_float_yyy(0x58u8, false, dst, s1, s2)!,
-                .vaddpd_yyy => code.try_packed_float_yyy(0x58u8, true, dst, s1, s2)!,
-                .vsubps_yyy => code.try_packed_float_yyy(0x5Cu8, false, dst, s1, s2)!,
-                .vsubpd_yyy => code.try_packed_float_yyy(0x5Cu8, true, dst, s1, s2)!,
-                .vmulps_yyy => code.try_packed_float_yyy(0x59u8, false, dst, s1, s2)!,
-                .vmulpd_yyy => code.try_packed_float_yyy(0x59u8, true, dst, s1, s2)!,
-                .vdivps_yyy => code.try_packed_float_yyy(0x5Eu8, false, dst, s1, s2)!,
-                .vdivpd_yyy => code.try_packed_float_yyy(0x5Eu8, true, dst, s1, s2)!,
+                .vaddps_yyy => code.try_packed_float(0x58u8, false, dst, s1, s2)!,
+                .vaddpd_yyy => code.try_packed_float(0x58u8, true, dst, s1, s2)!,
+                .vsubps_yyy => code.try_packed_float(0x5Cu8, false, dst, s1, s2)!,
+                .vsubpd_yyy => code.try_packed_float(0x5Cu8, true, dst, s1, s2)!,
+                .vmulps_yyy => code.try_packed_float(0x59u8, false, dst, s1, s2)!,
+                .vmulpd_yyy => code.try_packed_float(0x59u8, true, dst, s1, s2)!,
+                .vdivps_yyy => code.try_packed_float(0x5Eu8, false, dst, s1, s2)!,
+                .vdivpd_yyy => code.try_packed_float(0x5Eu8, true, dst, s1, s2)!,
+                .vaddps_xxx => code.try_packed_float(0x58u8, false, dst, s1, s2, .narrow = true)!,
+                .vaddpd_xxx => code.try_packed_float(0x58u8, true, dst, s1, s2, .narrow = true)!,
+                .vsubps_xxx => code.try_packed_float(0x5Cu8, false, dst, s1, s2, .narrow = true)!,
+                .vsubpd_xxx => code.try_packed_float(0x5Cu8, true, dst, s1, s2, .narrow = true)!,
+                .vmulps_xxx => code.try_packed_float(0x59u8, false, dst, s1, s2, .narrow = true)!,
+                .vmulpd_xxx => code.try_packed_float(0x59u8, true, dst, s1, s2, .narrow = true)!,
+                .vdivps_xxx => code.try_packed_float(0x5Eu8, false, dst, s1, s2, .narrow = true)!,
+                .vdivpd_xxx => code.try_packed_float(0x5Eu8, true, dst, s1, s2, .narrow = true)!,
                 .vpaddd_yyy => code.try_vpaddd_yyy(dst, s1, s2)!,
                 .vpaddq_yyy => code.try_vpaddq_yyy(dst, s1, s2)!,
                 .vpsubb_yyy => code.try_vpsubb_yyy(dst, s1, s2)!,

@@ -12,7 +12,7 @@
     - Every `Linear` `TpdeRegLock` guard is unlocked/released on all error paths.
 -}
 use errors.X86CodegenErr;
-use luna_flow_ir.{FlowGraph, FlowNodeId, FlowPacket, FlowValId}
+use luna_flow_ir.{FlowFloatBinOp, FlowGraph, FlowNodeId, FlowPacket, FlowValId}
 use regs.{CondCode, Gpr64, MemAddr, Scale, YmmReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -1109,8 +1109,7 @@ where
                 map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y2))!;
             },
             sub >= 51u32 and sub <= 54u32 => {
-                if not ((lane_bits == 32u32 and lanes_aux == 8u32)
-                    or (lane_bits == 64u32 and lanes_aux == 4u32)) {
+                if not FlowFloatBinOp.supports_packed_shape(lane_bits, lanes_aux) {
                     return error X86CodegenErr.UnsupportedFlowOp;
                 }
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
@@ -1127,7 +1126,7 @@ where
                     54u32 => 0x5Eu8,
                     _ => return error X86CodegenErr.UnsupportedFlowOp,
                 }
-                self.code.try_packed_float_yyy(opcode, double, y2, y0, y1)!;
+                self.code.try_packed_float(opcode, double, y2, y0, y1, .narrow = packet_bytes == 16u32)!;
                 map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y2))!;
             },
             sub == 31u32 => {
