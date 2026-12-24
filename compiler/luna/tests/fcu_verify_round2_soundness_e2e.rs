@@ -379,6 +379,66 @@ where outcomes write(out)
 }
 
 #[test]
+fn projected_connections_distinguish_direct_loads_from_their_carrier() {
+    let dir = fresh_temp_dir("direct_connect");
+    let common = r#"pub fn store(src: **u8, out: **u8)
+where outcomes read(src) and write(out) and connect(src.*, out)
+{
+    out.* = src.*;
+}
+pub fn forward(src: **u8, out: **u8)
+where outcomes read(src) and write(out) and connect(src.*, out)
+{
+    store(src, out);
+}
+"#;
+    let relay = r#"pub fn relay(input: *u8, out: **u8)
+where outcomes read(input) and write(out) and connect(input, out)
+{
+    var src = input;
+    forward(src.ref, out);
+}
+pub fn main() -> i32 {
+    var byte = 42u8;
+    var other = 0u8;
+    var output = other.ref;
+    relay(byte.ref, output.ref);
+    output.*.as(i32)
+}
+"#;
+    let source = format!("{common}{relay}");
+    let (n, out) = check_case(&dir, "relay", &source);
+    assert_eq!(n, 0, "{out}");
+    assert_eq!(
+        build_and_run_case(&dir, "relay", &source, OptimizationLevel::O0),
+        42
+    );
+
+    let leak = r#"pub fn leak(out: **u8)
+where outcomes write(out)
+{
+    var byte = 0u8;
+    var src = byte.ref;
+    forward(src.ref, out);
+}
+"#;
+    let (n, out) = check_case(&dir, "local", &format!("{common}{leak}"));
+    assert!(
+        n > 0 && out.contains("[E7306]") && out.contains("byte"),
+        "{out}"
+    );
+
+    let address = r#"pub fn store(src: **u8, out: ***u8)
+where outcomes read(src) and write(out) and connect(src.*, out)
+{
+    out.* = src;
+}
+"#;
+    let (n, out) = check_case(&dir, "address", address);
+    assert!(n > 0 && out.contains("[E7301]"), "{out}");
+}
+
+#[test]
 fn projected_connections_reject_a_field_address_or_unrelated_value() {
     let dir = fresh_temp_dir("projected_connect_source");
     for (name, source) in [

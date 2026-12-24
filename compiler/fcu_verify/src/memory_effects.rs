@@ -814,18 +814,19 @@ struct ViewDep {
 }
 
 impl ViewDep {
-    /// Retain a loaded field's source path through direct stores and
-    /// forwarding calls. Taking a field's address never qualifies.
+    /// A direct load uses an empty projection. Keep this distinct from
+    /// passing the carrier's address through stores and forwarding calls.
     fn connection(&self, target: Projection) -> Projection {
-        if let Projection::DerefPath(path) = &self.field {
-            let dst = match target {
-                Projection::ConnectTarget(dst) => dst,
-                Projection::Whole => u32::MAX,
-                _ => return target,
-            };
-            return Projection::ConnectDeref(dst, path.clone());
+        let dst = match target {
+            Projection::ConnectTarget(dst) => dst,
+            Projection::Whole => u32::MAX,
+            _ => return target,
+        };
+        match &self.field {
+            Projection::DerefValue => Projection::ConnectDeref(dst, [].into()),
+            Projection::DerefPath(path) => Projection::ConnectDeref(dst, path.clone()),
+            _ => target,
         }
-        target
     }
 
     #[inline]
@@ -2497,7 +2498,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 && !dep.loaded_ptr
                 && dep.interior_generation.is_none()
                 && !dep.from_connect
-                && !path.is_empty()
             {
                 match state.nodes.get(dep.node.0 as usize).map(|n| n.origin) {
                     Some(ResourceOrigin::Local(l)) => {
@@ -6975,7 +6975,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // of this same field, including across branch joins.
                             if !dep.indirect_deref
                                 && !dep.loaded_ptr
-                                && let Some(path) = dep.field.indices().filter(|p| !p.is_empty())
+                                && let Some(path) = dep.field.indices()
                             {
                                 propagated.field = Projection::deref_fields(path);
                             }
@@ -16620,7 +16620,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let ExprView::ReadPtr(mut base) = self.body.expr_view(expr) else {
             return target;
         };
-        let Some(path) = source.indices().filter(|p| !p.is_empty()) else {
+        let Some(path) = source.indices() else {
             return target;
         };
         for &expected in path.iter().rev() {

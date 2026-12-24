@@ -11476,8 +11476,8 @@ fn collect_sig_outcome_guarantees(
                         if let Some(src_slot) = sig_expr_root_param(file, arg0, params) {
                             let dst_slot =
                                 sig_expr_root_param(file, arg1, params).unwrap_or(u32::MAX);
-                            // A pointer read through an inline field retains the stored
-                            // value, not the address of the containing parameter.
+                            // A load retains the value at the pointer or one of its
+                            // inline fields. The address of its carrier stays local.
                             if let OwnedExprKind::Deref(base) = file.expr(arg0).kind
                                 && let Some((root, path)) = sig_param_path_inner(
                                     exec,
@@ -11486,10 +11486,9 @@ fn collect_sig_outcome_guarantees(
                                     base,
                                     params,
                                     domains,
-                                    SigPathMode::LoadedField,
+                                    SigPathMode::LoadedValue,
                                 )
                                 && root == src_slot
-                                && !path.is_empty()
                             {
                                 SignatureGuarantee::ConnectDeref(src_slot, dst_slot, &path)
                                     .encode(out);
@@ -11610,7 +11609,7 @@ fn sig_param_path(
 enum SigPathMode {
     General,
     AllocationOwner,
-    LoadedField,
+    LoadedValue,
 }
 
 fn sig_param_path_inner(
@@ -11693,7 +11692,12 @@ fn sig_param_path_inner(
         {
             return None;
         }
-        SigPathMode::LoadedField if !through_pointer || path.is_empty() => return None,
+        SigPathMode::LoadedValue if path.is_empty() => {
+            if !matches!(pt.fcu.pool.view(ty), TermData::Pointer(_)) {
+                return None;
+            }
+        }
+        SigPathMode::LoadedValue if !through_pointer => return None,
         _ => {}
     }
     Some((slot, path))
