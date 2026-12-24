@@ -84,7 +84,10 @@ fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
         -- A plain function has no captured environment.
         continue while fc.pool.tag_of(core) == .function;
         let tag = fc.pool.tag_of(core);
-        if tag matches .optional or .lift_op or .record or .error_qualified {
+        -- An effect row describes how control is delivered. Its operation
+        -- signatures are not stored in the normal result. Error payloads
+        -- nested inside that result still participate in the field walk.
+        if tag matches .optional or .lift_op or .record or .error_qualified or .effect_qualified {
             let children = fields(fc, core)! {
                 _ => return false,
             }

@@ -1590,3 +1590,16 @@ test connected_pointer_fields_preserve_the_loaded_source_and_local_lifetime {
         }
     }
 }
+
+test effect_rows_preserve_payload_dependencies_only {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let op = fc.decls.add();
+    let ptr = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    let open = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    for payload in [TermId.ty_u32, ptr, open] {
+        let row = [payload.raw_u32(), 1u32, op.raw_u32(), 1u32, ptr.raw_u32()];
+        let ty = TypeRef.pure_core(fc.pool.intern(RawTermTag.effect_qualified, 0u32, row.as_slice()));
+        std.panic.assert(element_origins.dependency_free(fc, ty) == (payload == TermId.ty_u32));
+    }
+}
