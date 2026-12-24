@@ -486,6 +486,15 @@ where
         var rem = count;
         while rem > 0usize {
             when {
+                rem >= 10usize and self.long_nops.* => {
+                    -- Extend the eight-byte NOP with operand-size prefixes
+                    -- and a CS override, up to the x86 instruction limit.
+                    let width = rem.min(15usize);
+                    for _ in 0usize..(width - 9usize) { self.bytes.try_push(0x66u8)!; }
+                    let seq = [0x2Eu8, 0x0Fu8, 0x1Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+                    for i in 0usize..9usize { self.bytes.try_push(seq[i].*)!; }
+                    rem -= width;
+                },
                 rem >= 9usize => {
                     let seq = [0x66u8, 0x0Fu8, 0x1Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
                     for i in 0usize..9usize {

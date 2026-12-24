@@ -39,6 +39,9 @@ where
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
     fixups: FixupTable<.A = A, .allocator = allocator>,
+    -- Keep the tuning choice unchanged when branch relaxation rebuilds
+    -- the byte stream and recomputes each alignment gap.
+    long_nops: bool = false,
 
     impl use encode_mov.mov;
     impl use encode_alu.alu;

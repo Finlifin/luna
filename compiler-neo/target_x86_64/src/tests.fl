@@ -1048,6 +1048,36 @@ test phase1_rip_rel_alignment_and_bit_ops_byte_exact {
     std.panic.assert_eq(aligned.len(), 32usize);
 }
 
+test loop_padding_respects_instruction_length_and_label_offsets {
+    for size in 0usize..64usize {
+        var code = CodeBuffer.new();
+        code.long_nops = true;
+        code.emit_nop_pad(size);
+        std.panic.assert_eq(code.len(), size);
+        var pos = 0usize;
+        -- Decode every extended instruction. The final short tail must
+        -- match the ordinary emitter at the exact remaining length.
+        while size - pos >= 10usize {
+            let start = pos;
+            while pos < size and code.as_bytes()[pos].* == 0x66u8 { pos += 1usize; }
+            std.panic.assert(pos > start and pos - start <= 6usize);
+            let tail = [0x2Eu8, 0x0Fu8, 0x1Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            for i in 0usize..tail.len() {
+                std.panic.assert_eq(code.as_bytes()[pos].*, tail[i].*);
+                pos += 1usize;
+            }
+            std.panic.assert_eq(pos - start, (size - start).min(15usize));
+        }
+        var baseline = CodeBuffer.new();
+        baseline.emit_nop_pad(size - pos);
+        for i in 0usize..baseline.len() {
+            std.panic.assert_eq(baseline.as_bytes()[i].*, code.as_bytes()[pos + i].*);
+        }
+        code.align_to(32usize);
+        std.panic.assert_eq(code.len(), (size + 31usize) / 32usize * 32usize);
+    }
+}
+
 test phase1_max_opt_cmovcc_lea_sib_and_32b_loop_align_e2e {
     let key = make_test_cgu_key();
     let sym = SymId.new(2u32).unwrap();
