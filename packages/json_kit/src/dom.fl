@@ -525,7 +525,7 @@ where
     requires std.simd.backend.is_valid_lane_count(N),
     requires Simd<u8, N> :- Copy,
 {
-    v.eq(Simd<u8, N>.splat(0x22u8)).bit_or(v.eq(Simd<u8, N>.splat(0x5Cu8))).bit_or(v.lt(Simd<u8, N>.splat(0x20u8)))
+    v.eq(Simd<u8, N>.splat(0x22u8)).bit_or(v.eq(Simd<u8, N>.splat(0x5Cu8))).bit_or(v.le(Simd<u8, N>.splat(0x1Fu8)))
 }
 
 -- Fast bitmask-driven escape finish for `< 64B` string/key where `"` and 64B `src` were already
