@@ -225,6 +225,7 @@ fn index_local_uses(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     uses: *Vec<u8, .A = A, .allocator = alloc>,
     .snapshot: bool = false,
+    .count_results: bool = false,
 ) -> ![AllocErr, FlowErr] void
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
@@ -234,7 +235,11 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         let row = graph.region_row(rid).ok_or(FlowErr.MalformedPacket)!;
         for pos in row.results.start_usize()..row.results.end_usize() {
             let value = FlowValId.new(graph.extra_word(pos).unwrap()).ok_or(FlowErr.MalformedPacket)!;
-            if value.is_node_out() { uses.set(value.slot_index(), u8.MAX); }
+            if value.is_node_out() {
+                let slot = value.slot_index();
+                let count = uses.get(slot).ok_or(FlowErr.InvalidNodeId)!;
+                uses.set(slot, if count_results and count < u8.MAX { count + 1u8 } else { u8.MAX });
+            }
         }
         for pos in row.nodes.start_usize()..row.nodes.end_usize() {
             let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).ok_or(FlowErr.InvalidNodeId)!;

@@ -28,6 +28,7 @@ use std.prelude.*;
 struct Field {
     offset: u32,
     width: u32,
+    address: bool = false,
 }
 
 derive Clone, Copy for Field;
@@ -40,14 +41,19 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     let hot = graph.hot_row(id)?;
     let pkt = graph.decode_packet(id)?;
     return null while hot.op != .field_get or hot.flags.is_dead or hot.flags.is_volatile
-        or hot.flags.has_dialect_ext or hot.flags.has_state_edge or not hot.flags.no_trap
-        or pkt.aux.len != 4u32 or pkt.val_in.len != 1u32 or pkt.val_out_tys.len != 1u32
-        or not pkt.state_in.is_empty() or not pkt.state_out.is_empty()
-        or graph.packet_aux(pkt, 3usize) != 0u32 or graph.packet_val_in(pkt, 0usize) != source;
+        or hot.flags.has_dialect_ext or pkt.aux.len != 4u32 or pkt.val_in.len != 1u32
+        or pkt.val_out_tys.len != 1u32 or graph.packet_val_in(pkt, 0usize) != source;
     let (bits, signed) = scalar_int_info(hot.result_ty)?;
     let off = graph.packet_aux(pkt, 1usize)?;
-    return null while signed or bits < 8u32 or off > 7u32 or bits > 64u32 - off * 8u32
-        or graph.packet_aux(pkt, 2usize) != bits / 8u32;
+    return null while signed or bits < 8u32 or graph.packet_aux(pkt, 2usize) != bits / 8u32;
+    if graph.packet_aux(pkt, 3usize) == 1u32 {
+        let (exact, chain) = single_state_chain_exact(graph, id);
+        return null while not exact or chain.is_none() or off > u32.MAX / 8u32;
+        return Field { offset: off * 8u32, width: bits, address: true };
+    }
+    return null while hot.flags.has_state_edge or not hot.flags.no_trap
+        or not pkt.state_in.is_empty() or not pkt.state_out.is_empty()
+        or graph.packet_aux(pkt, 3usize) != 0u32 or off > 7u32 or bits > 64u32 - off * 8u32;
     Field { offset: off * 8u32, width: bits }
 }
 
@@ -130,8 +136,69 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     Route { field: field, literal: literal, negate: comparison.kind == .ne }
 }
 
+-- A private slot must have exactly one initialization per byte and one
+-- region result. Any alias, second result, prior read, partial write or
+-- intervening effect rules out replacing the load with the known tag.
+fn stored_tag(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, row: FlowRegionRow, value: FlowValId,
+    field: Field, uses: *Vec<u8, .A = A, .allocator = alloc>,
+) -> ?u64
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    return null while not value.is_node_out();
+    let slot = graph.hot_row(FlowNodeId.from_index(value.slot_index())?)?;
+    return null while slot.op != .stack_slot or slot.flags.is_dead or slot.flags.is_packet
+        or slot.flags.is_volatile or slot.flags.has_dialect_ext
+        or slot.flags.has_state_edge or not slot.flags.no_trap;
+    let first = (field.offset / 8u32).as(u64);
+    let last = first + (field.width / 8u32).as(u64);
+    var cursor = 0u64;
+    var count = 1u32;
+    var key: ?u64 = null;
+    for k in row.nodes.start_usize()..row.nodes.end_usize() {
+        let id = FlowNodeId.new(graph.extra_word(k)?)?;
+        let hot = graph.hot_row(id)?;
+        continue while hot.flags.is_dead;
+        return null while hot.op == .mem_load;
+        continue while hot.op != .mem_store;
+        let store = graph.decode_packet(id)?;
+        return null while store.val_in.len != 2u32 or store.aux.len != 2u32
+            or graph.packet_val_in(store, 0usize) != value
+            or graph.packet_aux(store, 0usize)?.as(u64) != cursor;
+        let size = graph.packet_aux(store, 1usize)?;
+        return null while not (size matches 1u32 or 2u32 or 4u32 or 8u32);
+        let end = cursor + size.as(u64);
+        if cursor <= first and last <= end {
+            -- Same little-endian byte order as SCCP stored_integer.
+            let input = graph.packet_val_in(store, 1usize)?;
+            let word = flow_const_int_of(graph, input)?;
+            let ty = graph.result_ty_of(FlowNodeId.from_index(input.slot_index())?)?;
+            let (bits, signed) = scalar_int_info(ty)?;
+            return null while signed or bits != size * 8u32 or word != mask_to_width(word, bits);
+            key = word.wrapping_shr(((first - cursor) * 8u64).as(u32));
+        }
+        cursor = end;
+        count += 1u32;
+        return null while count >= u8.MAX.as(u32);
+    }
+    return null while cursor != slot.data or uses.get(value.slot_index()) != count.as(u8);
+    key
+}
+
+fn has_chain(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, pkt: FlowPacket, raw: u32,
+) -> bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    for k in pkt.state_in.start_usize()..pkt.state_in.end_usize() {
+        return true while graph.extra_word(k) == raw;
+    }
+    false
+}
+
 fn selected_arm(
     graph: *FlowGraph<.A = A, .allocator = alloc>, source: FlowRegionId, route: Route, dispatch: FlowPacket,
+    uses: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> ?FlowRegionId
 where A: Type, requires A :- Allocator, quote alloc: lift *A
 {
@@ -143,7 +210,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         return null while bit > 1u64;
         return FlowRegionId.new(graph.packet_aux(dispatch, if bit == 1u64 { 0usize } else { 1usize })?);
     }
-    let raw = if flow_const_int_of(graph, value) is word? do {
+    let raw = if field.address {
+        stored_tag(graph, row, value, field, uses)?
+    } else if flow_const_int_of(graph, value) is word? do {
         word.wrapping_shr(field.offset)
     } else {
         let input = packed_input(graph, value, field)?;
@@ -257,20 +326,38 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     let pkt? = graph.decode_packet(owner) else { return false; }
     return false while src.aux.len != 2u32 or src.val_out_tys.len != 1u32 or src.val_in.len != 1u32
         or pkt.val_in.len != 1u32
-        or src.state_in.len != pkt.state_in.len or src.state_out.len != src.state_in.len
+        or src.state_out.len != src.state_in.len
         or pkt.state_out.len != pkt.state_in.len;
-    for k in 0usize..src.state_in.len_usize() {
-        let chain? = graph.packet_state_in(src, k) else { return false; }
-        return false while graph.packet_state_out(src, k) != chain or graph.packet_state_in(pkt, k) != chain
-            or graph.packet_state_out(pkt, k) != chain;
-    }
     let value = FlowValId.out_at(branch.raw_u32()).unwrap();
     let switch = hot.op == .gamma_switch;
     let route? = decode_route(graph, branch, tag, cmp, pkt, switch) else { return false; }
+    let address = route.field.is_some() and route.field.unwrap().address;
+    -- Inlining can give a private store and its load different state
+    -- chains. The surviving dispatch must carry every input and output.
+    if address {
+        let (_, chain) = single_state_chain_exact(graph, tag.unwrap());
+        return false while not has_chain(graph, pkt, chain.unwrap().raw_u32());
+        if uses.is_empty() { index_local_uses(graph, uses, .count_results = true)!; }
+    } else {
+        return false while src.state_in.len != pkt.state_in.len;
+    }
+    for k in 0usize..pkt.state_in.len_usize() {
+        let chain? = graph.packet_state_in(pkt, k) else { return false; }
+        return false while graph.packet_state_out(pkt, k) != chain;
+    }
+    for k in 0usize..src.state_in.len_usize() {
+        let chain? = graph.packet_state_in(src, k) else { return false; }
+        return false while graph.packet_state_out(src, k) != chain;
+        if address {
+            return false while not has_chain(graph, pkt, chain.raw_u32());
+        } else {
+            return false while graph.packet_state_in(pkt, k) != chain;
+        }
+    }
     let yes? = FlowRegionId.new(graph.packet_aux(src, 0usize).unwrap()) else { return false; }
     let no? = FlowRegionId.new(graph.packet_aux(src, 1usize).unwrap()) else { return false; }
-    let left? = selected_arm(graph, yes, route, pkt) else { return false; }
-    let right? = selected_arm(graph, no, route, pkt) else { return false; }
+    let left? = selected_arm(graph, yes, route, pkt, uses) else { return false; }
+    let right? = selected_arm(graph, no, route, pkt, uses) else { return false; }
     return false while left == right or yes == no;
     let arm_count = if switch { pkt.aux.len_usize() / 2usize } else { 0usize }
     for i in 0usize..arm_count {
@@ -295,6 +382,15 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         for j in nodes.start_usize()..nodes.end_usize() {
             let id = FlowNodeId.new(graph.extra_word(j).unwrap()).unwrap();
             let part? = projection(graph, id, value) else { continue; }
+            return false while part.address != address;
+            if address {
+                let (_, chain) = single_state_chain_exact(graph, id);
+                return false while not has_chain(graph, pkt, chain.unwrap().raw_u32());
+                let slot = graph.hot_row(FlowNodeId.from_index(result.slot_index()).unwrap()).unwrap();
+                return false while (part.offset / 8u32).as(u64) + (part.width / 8u32).as(u64) > slot.data;
+                remaps.try_push(ValRemapPair { old_val: FlowValId.out_at(id.raw_u32()).unwrap(), new_val: result })!;
+                continue;
+            }
             let input? = packed_input(graph, result, part) else { return false; }
             return false while not input.is_node_out();
             let def = FlowNodeId.from_index(input.slot_index()).unwrap();
@@ -304,7 +400,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     }
     -- Count region results too. A returned record, extra projection, or
     -- escaping discriminator prevents removal of the original join.
-    if uses.is_empty() { index_local_uses(graph, uses)!; }
+    if uses.is_empty() { index_local_uses(graph, uses, .count_results = true)!; }
     let count = uses.get(branch.index()).unwrap();
     return false while count == u8.MAX or count.as(usize) != remaps.len() + 1usize;
     if tag is id? do { return false while uses.get(id.index()) != 1u8; }
@@ -340,8 +436,16 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     if cmp is id? do { let _ = try_mark_node_dead(graph, id)!; }
     for i in 0usize..remaps.len() {
         let pair = remaps[i].*;
-        let _ = try_mark_node_dead(graph, FlowNodeId.from_index(pair.old_val.slot_index()).unwrap())!;
-        batch.try_push(pair)!;
+        let id = FlowNodeId.from_index(pair.old_val.slot_index()).unwrap();
+        if address {
+            -- Keep the original read width, type and state. Only its
+            -- base becomes the stack slot from the known incoming arm.
+            graph.try_replace_packet_inputs(id, [pair.new_val].as_slice())!;
+            uses.set(pair.new_val.slot_index(), u8.MAX);
+        } else {
+            let _ = try_mark_node_dead(graph, id)!;
+            batch.try_push(pair)!;
+        }
     }
     true
 }
@@ -351,9 +455,9 @@ fn try_thread_tag_dispatch(
 ) -> ![AllocErr, FlowErr] void
 where A: Type, requires A :- Allocator, quote alloc: lift *A
 {
-    -- No rewrite creates a new use before the final substitution. The
-    -- guard use moves from the producer to the surviving branch. Counts
-    -- for values in discarded arms can only be conservative overestimates.
+    -- The guard use moves to the surviving branch. Mark any stack
+    -- address made explicit by a payload read as unavailable for reuse.
+    -- Counts in discarded arms can only be conservative overestimates.
     var uses = Vec<u8, .A = A, .allocator = alloc>.new();
     var batch = Vec<ValRemapPair, .A = A, .allocator = alloc>.new();
     for r in 0usize..graph.region_count() {
