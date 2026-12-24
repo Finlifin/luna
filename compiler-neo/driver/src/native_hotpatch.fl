@@ -1418,6 +1418,7 @@ fn publish_project_receipt(
     proj: *Project, opts: SessionOptions, req: SemanticRequest, path: str,
     abi: Digest128, index: Digest128, image_digest: Digest128,
     .diagnostics: ?*Vec<CompilerDiag> = null, .files: usize = 0usize,
+    .leaves: ?Digest128 = null,
 ) {
     let spath = snapshot_path(req.cache_dir, opts, req, path, abi);
     var record = Vec<u8>.with_capacity(88usize);
@@ -1427,6 +1428,7 @@ fn publish_project_receipt(
     push_d128(record.ref, receipt_config(proj, opts, req, path, abi));
     push_d128(record.ref, index);
     push_d128(record.ref, image_digest);
+    if leaves is digest? do { push_d128(record.ref, digest); }
     if diagnostics is warnings? do {
         return while not append_warnings(record.ref, warnings, files);
     }
@@ -1440,7 +1442,8 @@ fn matches_project_receipt(
     record: Slice<u8>, proj: *Project, opts: SessionOptions, req: SemanticRequest,
     path: str, hp_path: str, abi: Digest128,
 ) -> bool {
-    return false while record.len() != 88usize or read_u32_le_at(record, 0usize) != PROJECT_RECEIPT
+    return false while record.len() != 88usize and not (opts.hydrate_mode == .hotpatch and record.len() == 104usize);
+    return false while read_u32_le_at(record, 0usize) != PROJECT_RECEIPT
         or read_u32_le_at(record, 4usize) != PROJECT_RECEIPT_VERSION
         or read_d256_slice_at(record, 8usize) != proj.key.*
         or not d128_eq_slice_at(record, 40usize, receipt_config(proj, opts, req, path, abi));
@@ -1538,11 +1541,16 @@ fn persist_hotpatch_snapshot(
     std.fs.create_dir_all(req.cache_dir)! {
         _ => return,
     }
-    if not isolated_project(proj) {
+    let isolated = isolated_project(proj);
+    var image_digest = Digest128.ZERO;
+    var config = compute_config_digest(proj, opts, req, output_path, abi_hash);
+    if not isolated {
         let image? = read_file_exact_bytes(output_path) else { return; }
-        publish_project_receipt(proj, opts, req, output_path, abi_hash, flpatch_digest,
-            Digest128.fast_hash_bytes(image.as_slice()));
-        return;
+        image_digest = Digest128.fast_hash_bytes(image.as_slice());
+        publish_project_receipt(proj, opts, req, output_path, abi_hash, flpatch_digest, image_digest);
+        return while fc.decls.first_local() == 0u32;
+        let leaf_key? = mounted_leaf_key(fc, proj, sources, opts, req, output_path, abi_hash) else { return; }
+        config = leaf_key;
     }
 
     var keys = Vec<CguAtomKey>.with_capacity(products.len());
@@ -1705,12 +1713,12 @@ fn persist_hotpatch_snapshot(
     }
 
     let snap = HotpatchSnapshot {
-        config_digest: compute_config_digest(proj, opts, req, output_path, abi_hash),
+        config_digest: config,
         req_env_digest: req_env_digest,
         flpatch_digest: flpatch_digest,
         saved_sec: saved_sec,
         saved_nsec: saved_nsec,
-        single_no_sysroot: true,
+        single_no_sysroot: isolated,
         primary_pkg_raw: primary_pkg.raw_u16(),
         primary_pkg_name: String.from_str(primary_pkg_name),
         primary_entry_path: String.from_str(primary_entry_path),
@@ -1723,10 +1731,15 @@ fn persist_hotpatch_snapshot(
         n_owners: snap_owners.len(),
     }
     let blob = serialize_snapshot(snap.ref, snap_owners.as_slice());
-    let spath = snapshot_path(req.cache_dir, opts, req, output_path, abi_hash);
+    var spath = snapshot_path(req.cache_dir, opts, req, output_path, abi_hash);
+    if not isolated { spath.push_str(".leaves"); }
     let _ = native_pipeline_hydrate
         .publish_file_atomic(spath.as_str(), blob.as_slice(), false, .durability_fsync = false)! {
         _ => return,
+    }
+    if not isolated {
+        publish_project_receipt(proj, opts, req, output_path, abi_hash, flpatch_digest,
+            image_digest, .leaves = Digest128.fast_hash_bytes(blob.as_slice()));
     }
 }
 
@@ -2259,40 +2272,211 @@ fn compile_dirty_file_patches(
         }
         let compiled? = compiled_opt else { return false; }
 
-        -- Prove exact ABI, AugmentPlan, code-slot capacity, and CertifiedBound headroom!
-        return false while compiled.pos_indep_abi_hash != cm.pos_indep_abi_hash
-            or compiled.augment_hash != cm.augment_hash
-            or compiled.code_bytes.len().as(u64) > cm.alloc_cap;
-        if cm.certified_max_frame is bound? do {
-            return false while compiled.frame_bytes > bound;
-        }
+        return false while not stage_leaf(cm, compiled, pending, body_updates);
+    }
+    true
+}
 
-        if compiled.digest == cm.entry_digest {
-            body_updates
-                .push(
-                    BodyHashOnlyUpdate {
-                        snap_owner_idx: cm.snap_owner_idx,
-                        new_body_hash: cm.new_body_hash,
-                    },
-                );
-            continue;
-        }
+fn stage_leaf(
+    cm: ChangedLeafMeta, compiled: CompiledLeafPatch,
+    pending: *Vec<PendingLeafPatch>, body_updates: *Vec<BodyHashOnlyUpdate>,
+) -> bool {
+    -- Prove exact ABI, AugmentPlan, code-slot capacity, and CertifiedBound headroom!
+    return false while compiled.pos_indep_abi_hash != cm.pos_indep_abi_hash
+        or compiled.augment_hash != cm.augment_hash
+        or compiled.code_bytes.len().as(u64) > cm.alloc_cap;
+    if cm.certified_max_frame is bound? do {
+        return false while compiled.frame_bytes > bound;
+    }
 
-        pending
+    if compiled.digest == cm.entry_digest {
+        body_updates
             .push(
-                PendingLeafPatch {
-                    cgu_idx: cm.cgu_idx,
+                BodyHashOnlyUpdate {
                     snap_owner_idx: cm.snap_owner_idx,
-                    file_off: cm.file_off,
-                    alloc_cap: cm.alloc_cap,
-                    interface_hash: cm.interface_hash,
-                    new_digest: compiled.digest,
                     new_body_hash: cm.new_body_hash,
-                    new_code: compiled.code_bytes,
-                    new_frame_bytes: compiled.frame_bytes,
                 },
             );
+        return true;
     }
+
+    pending
+        .push(
+            PendingLeafPatch {
+                cgu_idx: cm.cgu_idx,
+                snap_owner_idx: cm.snap_owner_idx,
+                file_off: cm.file_off,
+                alloc_cap: cm.alloc_cap,
+                interface_hash: cm.interface_hash,
+                new_digest: compiled.digest,
+                new_body_hash: cm.new_body_hash,
+                new_code: compiled.code_bytes,
+                new_frame_bytes: compiled.frame_bytes,
+            },
+        );
+    true
+}
+
+-- The ordinary mounted front end has already checked this revision.
+-- Leave the full executable receipt in place for exact hits. Only this
+-- second index may authorize replacing independently compiled leaf code.
+fn mounted_leaf_key(
+    fc: *Fcu, proj: *Project, sources: *SourceMap, opts: SessionOptions,
+    req: SemanticRequest, path: str, abi: Digest128,
+) -> ?Digest128 {
+    let compiler = compiler_stamp()?;
+    let cfg = receipt_config(proj, opts, req, path, abi);
+    var h = FastHasher128.new();
+    h.write_str("flhp-mounted/v1");
+    let compiler_bytes = compiler.bytes;
+    h.write_bytes(compiler_bytes.as_slice());
+    let cfg_bytes = cfg.bytes;
+    h.write_bytes(cfg_bytes.as_slice());
+    let upstream = proj.upstream_key.*;
+    let upstream_bytes = upstream.bytes;
+    h.write_bytes(upstream_bytes.as_slice());
+    h.write_u32(fc.decls.first_local());
+    h.write_u64(fc.decls.len().as(u64));
+    h.write_u64(sources.len().as(u64));
+
+    -- Hash the complement of ordinary runtime definitions. This keeps
+    -- imports, module structure, attributes and generated inputs in the
+    -- key, even where they introduce no separate declaration. A changed
+    -- function still has to match its original header and concrete ABI.
+    var starts = Vec<usize>.with_capacity(sources.len());
+    for i in 0usize..sources.len() {
+        let file = FileId.from_raw(i.as(u32))?;
+        let name = sources.name(file)?;
+        h.write_u64(name.byte_length());
+        h.write_str(name);
+        starts.push(0usize);
+    }
+    for i in 0usize..fc.decls.len() {
+        let id = DeclId.new(fc.decls.first_local() + i.as(u32))?;
+        let src? = fc.decls.source(id) else { continue; }
+        continue while src.pkg != proj.primary.* or not is_plain_patchable_owner(src.owner)
+            or not src.owner.attrs.is_empty() or not src.owner.configs.is_empty();
+        let span = src.declaration?;
+        continue while span.expansion.is_some() or span.file != src.file;
+        let text = sources.text(src.file)?;
+        let lo = starts.get(src.file.index())?;
+        let hi = span.start.as(usize);
+        let end = hi + span.len.as(usize);
+        return null while hi < lo or end > text.len();
+        h.write_u32(id.raw_u32());
+        h.write_u32(src.file.index().as(u32));
+        h.write_u64((hi - lo).as(u64));
+        h.write_str(text.slice(lo.as(u64), hi.as(u64))?);
+        let header_bytes = src.owner.header_hash.bytes;
+        h.write_bytes(header_bytes.as_slice());
+        starts.set(src.file.index(), end);
+    }
+    for i in 0usize..sources.len() {
+        let file = FileId.from_raw(i.as(u32))?;
+        let text = sources.text(file)?;
+        let suffix = text.slice(starts.get(i)?.as(u64), text.byte_length())?;
+        h.write_u64(suffix.byte_length());
+        h.write_str(suffix);
+    }
+    h.finish_128()
+}
+
+fn try_verified_leaf_patch(
+    proj: *Project, sources: *SourceMap, cmd: DriverCommand,
+    req: SemanticRequest, opts: SessionOptions, bindings: *codegen.Bindings,
+) -> bool
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    return false while not is_eligible_hotpatch_build(cmd, req, opts, proj)
+        or isolated_project(proj) or fc.decls.first_local() == 0u32
+        or opts.separate_debug or opts.debug != .none;
+    let dest = native_build.destination(req, "")! { _ => return false, }
+    let path = dest.as_str();
+    let abi = compiler_abi_hash(opts.target);
+    let receipt = snapshot_path(req.cache_dir, opts, req, path, abi);
+    let record? = read_file_exact_bytes(receipt.as_str()) else { return false; }
+    let r = record.as_slice();
+    return false while r.len() != 104usize or read_u32_le_at(r, 0usize) != PROJECT_RECEIPT
+        or read_u32_le_at(r, 4usize) != PROJECT_RECEIPT_VERSION
+        or not d128_eq_slice_at(r, 40usize, receipt_config(proj, opts, req, path, abi));
+    let spath = std.fmt.format("{}.leaves", receipt.as_str());
+    var bytes? = read_file_exact_bytes(spath.as_str()) else { return false; }
+    return false while not d128_eq_slice_at(r, 88usize, Digest128.fast_hash_bytes(bytes.as_slice()));
+    var snap? = deserialize_snapshot(bytes.as_slice()) else { return false; }
+    let key? = mounted_leaf_key(fc, proj, sources, opts, req, path, abi) else { return false; }
+    return false while snap.single_no_sysroot or snap.config_digest != key
+        or snap.primary_pkg_raw != proj.primary.*.raw_u16();
+    var files = Vec<usize>.new();
+    var hashes = Vec<Digest128>.new();
+    return false while not collect_dirty_files(sources, snap.ref, files.ref, hashes.ref)
+        or files.is_empty() or files.len() > MAX_INCREMENTAL_DIRTY_FILES;
+    let hp_path = std.fmt.format("{}.flpatch", path);
+    var hp? = read_file_exact_bytes(hp_path.as_str()) else { return false; }
+    let hdr? = parse_flpatch_header(hp.as_slice()) else { return false; }
+    return false while Digest128.fast_hash_bytes(hp.as_slice()) != snap.flpatch_digest
+        or not d128_eq_slice_at(r, 56usize, snap.flpatch_digest);
+    let image? = read_file_exact_bytes(path) else { return false; }
+    return false while not d128_eq_slice_at(r, 72usize, Digest128.fast_hash_bytes(image.as_slice()));
+
+    var updates = Vec<DirtyFileMetaUpdate>.new();
+    var bodies = Vec<BodyHashOnlyUpdate>.new();
+    var pending = Vec<PendingLeafPatch>.new();
+    for di in 0usize..files.len() {
+        let fi = files.get(di).unwrap();
+        let sf = snap.files[fi];
+        let stamp? = stat_file_stamp(sf.path.as_str()) else { return false; }
+        updates.push(DirtyFileMetaUpdate { file_idx: fi, text_hash: hashes.get(di).unwrap(), stat: stamp });
+        var ordinal = 0usize;
+        for i in 0usize..fc.decls.len() {
+            let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+            let src? = fc.decls.source(id) else { continue; }
+            continue while src.file.index() != fi;
+            let owner = sf.owner_start.*.as(usize) + ordinal;
+            ordinal += 1usize;
+            return false while ordinal > sf.owner_count.*.as(usize) or owner >= snap.n_owners;
+            let at = snap.owners_off + owner * SNAP_OWNER_BYTES;
+            let old? = read_snap_owner_at(bytes.as_slice(), at) else { return false; }
+            let name = fc.strings.get(src.owner.name).unwrap_or("");
+            return false while old.meta_digest != compute_owner_meta_digest(src.owner, name);
+            continue while old.body_hash == src.owner.body_hash;
+            return false while src.pkg != proj.primary.* or not is_plain_patchable_owner(src.owner)
+                or bindings.pipeline.needs_arguments(id)
+                or bit_and(old.flags, OWNER_FLAG_PATCHABLE_LEAF) == 0u8
+                or bit_and(old.flags, OWNER_FLAG_IS_ENTRY) != 0u8 or old.cgu_idx == u32.MAX;
+            let entry? = read_flpatch_entry_view(hp.as_slice(), hdr, old.cgu_idx.as(usize)) else {
+                return false;
+            }
+            return false while entry.interface_hash != old.interface_hash
+                or entry.file_off == 0u64 or entry.alloc_cap == 0u64;
+            let result = native_pipeline_lower.compile_single_leaf_for_hotpatch<fc>(
+                proj.primary.*, id, opts, bindings,
+            )! { _ => return false, }
+            let compiled? = result else { return false; }
+            let cm = ChangedLeafMeta {
+                ord: ordinal - 1usize, snap_owner_idx: owner, cgu_idx: old.cgu_idx.as(usize),
+                new_body_hash: src.owner.body_hash, interface_hash: old.interface_hash,
+                pos_indep_abi_hash: old.pos_indep_abi_hash, augment_hash: old.augment_hash,
+                entry_digest: entry.digest, file_off: entry.file_off, alloc_cap: entry.alloc_cap,
+                certified_max_frame: entry.certified_max_frame,
+            }
+            return false while not stage_leaf(cm, compiled, pending.ref, bodies.ref);
+        }
+        return false while ordinal != sf.owner_count.*.as(usize);
+    }
+    return false while pending.is_empty() and bodies.is_empty();
+    return false while not apply_and_persist_leaf_patches(
+        path, hp_path.as_str(), spath.as_str(), snap.ref, bytes.ref, hp.ref, hdr,
+        updates.as_slice(), bodies.as_slice(), pending.ref,
+    );
+    -- Re-read both committed files since the patcher may have used
+    -- either its positional writer or its full-image fallback.
+    let index? = read_file_exact_bytes(hp_path.as_str()) else { return false; }
+    let output? = read_file_exact_bytes(path) else { return false; }
+    publish_project_receipt(proj, opts, req, path, abi,
+        Digest128.fast_hash_bytes(index.as_slice()), Digest128.fast_hash_bytes(output.as_slice()),
+        .leaves = Digest128.fast_hash_bytes(bytes.as_slice()));
     true
 }
 

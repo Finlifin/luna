@@ -212,6 +212,14 @@ where
     let backend = active_backend(cmd, opts);
     return run_tests<fc>(pkg, req, opts, bindings, log) while cmd == .test_cmd;
 
+    if proj is p? do {
+        if sources is files? do {
+            if native_hotpatch.try_verified_leaf_patch<fc>(p, files, cmd, req, opts, bindings) {
+                return 0i32;
+            }
+        }
+    }
+
     let main = native_build.find_main(fc, pkg)!;
     let entry_decl = if selected.is_some() { selected } else { main }
 
