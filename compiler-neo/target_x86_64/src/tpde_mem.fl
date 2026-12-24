@@ -635,7 +635,7 @@ where
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let tag_u32 = graph.packet_aux(pkt, 0usize).unwrap_or(1u32);
         let payload_w = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
-        let slot_sz = if payload_w > 8u32 { 8u32 + align_up_u32(payload_w, 8u32) } else { 16u32 }
+        let slot_sz? = graph.err_wrap_slot_bytes(pkt) else { return error X86CodegenErr.MalformedFlowGraph; }
         let off = self.alloc_frame_slot(slot_sz, 8u32);
         self.code.try_mov_ri32(Gpr64.r11, tag_u32)!;
         map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off), Gpr64.r11))!;

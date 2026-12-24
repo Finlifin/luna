@@ -1499,6 +1499,52 @@ test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
     std.panic.assert(contains_byte(code, WasmOp.ret.code()));
 }
 
+test wasm_wide_error_wrapper_copies_active_payload_in_full_result_slot {
+    var g = FlowGraph.new(make_wasm_cgu_key().physical, SymId.new(91u32).unwrap());
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let src = g.alloc_region_arg_val().unwrap();
+    var row = FlowRegionRow {
+        kind: .fn_region, purity_bound: .p4, owner_node: null, parent: null,
+        args: g.push_extra_words([src.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+        state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+    }
+    let root = g.append_region(row);
+    g.root_region = root;
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    let wrap = g.append_node(FlowNodeHotRow {
+        op: .err_wrap, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+        data: g.encode_packet([src].as_slice(), Slice<StateChainId>.empty(), [ty].as_slice(),
+            Slice<StateChainId>.empty(), [1u32, 17u32, 48u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let result = FlowValId.out_at(wrap.raw_u32()).unwrap();
+    row.nodes = g.push_extra_words([wrap.raw_u32()].as_slice());
+    row.results = g.push_extra_words([result.raw_u32()].as_slice());
+    g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+    let out = lower_flow_to_wasm(g.ref, WasmLowerConfig {
+        key: make_wasm_cgu_key(), hydrate_group: HydrateGroupId.primary,
+        export_name: "err_variant", enable_simd128: true, tier1_plugin: true,
+    }).unwrap();
+    let code = out.module.code_at(0usize).unwrap().code_bytes();
+    var frame = false;
+    var copy = false;
+    for i in 0usize..code.len() {
+        continue while code[i].* != WasmOp.i32_const.code() or i + 2usize >= code.len();
+        if code[i + 1usize].* == 48u8 and code[i + 2usize].* == WasmOp.i32_sub.code() {
+            frame = true;
+        }
+        if i + 5usize < code.len() and code[i + 1usize].* == 17u8
+            and code[i + 2usize].* == 0xFCu8 and code[i + 3usize].* == 10u8
+            and code[i + 4usize].* == 0u8 and code[i + 5usize].* == 0u8
+        {
+            copy = true;
+        }
+    }
+    std.panic.assert(frame and copy);
+}
+
 test wave4_wasm_region_out_and_mulhi_27_to_30 {
     let key = make_wasm_cgu_key().physical;
     let sym = SymId.new(90u32).unwrap();

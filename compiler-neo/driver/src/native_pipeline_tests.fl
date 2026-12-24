@@ -1159,6 +1159,30 @@ test native_opt_guard {
     assert_native_tpde_and_max_opt_exit("opt-guard", source, 134i32, .sysroot = "library");
 }
 
+test native_opt_error_variant_returns {
+    let source =
+        "enum ReadErr { Missing, Invalid(u64) }\n"
+        "struct Wide { a: u64, b: u64, c: u64 }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn read_wide(x: u64) -> !ReadErr Wide {\n"
+        "    if x == 0u64 { return error ReadErr.Missing; }\n"
+        "    if x == 1u64 { return error ReadErr.Invalid(9u64); }\n"
+        "    Wide { a: x, b: 11u64, c: 13u64 }\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn score(x: u64) -> u64 {\n"
+        "    let value = read_wide(x)! {\n"
+        "        ReadErr.Missing => return 7u64,\n"
+        "        ReadErr.Invalid(n) => return n,\n"
+        "    };\n"
+        "    value.a + value.b + value.c\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    (score(0u64) + score(1u64) + score(2u64)).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-err-variant", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_sret {
     let source =
         "enum Payload { small(u32), large(u64, u64) }\n"

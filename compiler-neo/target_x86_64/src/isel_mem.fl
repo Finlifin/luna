@@ -1113,6 +1113,12 @@ where
         *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>, dst: VReg, tag_u32: u32,
     ) -> ![AllocErr, X86CodegenErr] void {
         let tag_v = self.try_emit_load_imm64(insts, tag_u32.as(u64))!;
+        self.try_store_result_word(insts, dst, tag_v, 0i32)
+    }
+
+    fn try_store_result_word(
+        *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>, dst: VReg, word: VReg, disp: i32,
+    ) -> ![AllocErr, X86CodegenErr] void {
         var wf = MachInstFlags.empty();
         wf.has_mem_write = true;
         let s0 = self
@@ -1121,8 +1127,8 @@ where
                 X86MachOp.mov_mr64.code(),
                 [
                     MachOperand.use_reg(dst, RegClass.gpr64),
-                    MachOperand.use_reg(tag_v, RegClass.gpr64),
-                    MachOperand.imm_i32(0i32),
+                    MachOperand.use_reg(word, RegClass.gpr64),
+                    MachOperand.imm_i32(disp),
                 ]
                     .as_slice(),
                 .flags = wf,
@@ -1145,11 +1151,11 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
-        -- `#212` §3: 16B stack slot `{ [+0]: u64 tag, [+8]: payload }`, yields `slot_ptr`.
+        -- `#212` §3: 16B+ stack slot `{ [+0]: u64 tag, [+8]: payload }`, yields `slot_ptr`.
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let tag_u32 = graph.packet_aux(pkt, 0usize).unwrap_or(1u32);
         let payload_w = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
-        let slot_sz = if payload_w > 8u32 { 8u32 + (payload_w + 7u32) / 8u32 * 8u32 } else { 16u32 }
+        let slot_sz? = graph.err_wrap_slot_bytes(pkt) else { return error X86CodegenErr.MalformedFlowGraph; }
         let slot_id = self
             .func
             .try_add_spill_slot(
@@ -1174,23 +1180,7 @@ where
             if payload_w > 8u32 {
                 self.try_emit_multiword_copy(insts, dst, 8i32, p_r, 0i32, payload_w, 0u16)!;
             } else if payload_w > 0u32 {
-                var wf = MachInstFlags.empty();
-                wf.has_mem_write = true;
-                let s1 = self
-                    .func
-                    .try_push_inst(
-                        X86MachOp.mov_mr64.code(),
-                        [
-                            MachOperand.use_reg(dst, RegClass.gpr64),
-                            MachOperand.use_reg(p_r, RegClass.gpr64),
-                            MachOperand.imm_i32(8i32),
-                        ]
-                            .as_slice(),
-                        .flags = wf,
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(s1)!;
+                self.try_store_result_word(insts, dst, p_r, 8i32)!;
             }
         }
     }

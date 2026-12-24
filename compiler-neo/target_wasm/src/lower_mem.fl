@@ -444,24 +444,27 @@ where
         quote ga: lift *GA,
     {
         let dst = self.try_ensure_node_out(body, nid)!;
-        let slot_off = self.alloc_stack_slot(16u32);
+        let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
+        let size? = graph.err_wrap_slot_bytes(pkt) else { return error WasmErr.MalformedFlowGraph; }
+        let width = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+        let slot_off = self.alloc_stack_slot(size);
         self.try_emit_frame_base(body)!;
-        if graph.decode_packet(nid) is pkt? do {
-            let tag = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
-            body.try_i64_const(tag.as(i64))!;
-            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off)!;
+        body.try_i64_const(graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(i64))!;
+        body.try_mem_op(WasmOp.i64_store, 3u32, slot_off)!;
+        if width > 8u32 {
+            let src? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
+            self.try_emit_slot_addr_i32(body, slot_off + 8u32)!;
+            body.try_local_get(self.try_ensure_val(body, src)!)!;
+            body.try_op(WasmOp.i32_wrap_i64)!;
+            body.try_i32_const(width.as(i32))!;
+            body.try_memory_copy()!;
+        } else {
             self.try_emit_frame_base(body)!;
             if graph.packet_val_in(pkt, 0usize) is src_v? do {
                 body.try_local_get(self.try_ensure_val(body, src_v)!)!;
             } else {
                 body.try_i64_const(0i64)!;
             }
-            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off + 8u32)!;
-        } else {
-            body.try_i64_const(0i64)!;
-            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off)!;
-            self.try_emit_frame_base(body)!;
-            body.try_i64_const(0i64)!;
             body.try_mem_op(WasmOp.i64_store, 3u32, slot_off + 8u32)!;
         }
         self.try_emit_slot_addr_i64(body, slot_off)!;

@@ -350,7 +350,10 @@ where
                 }
             },
             .const_str => if graph.decode_packet(nid).is_some() { 16u32 } else { 0u32 },
-            .err_wrap => 16u32,
+            .err_wrap => {
+                let pkt? = graph.decode_packet(nid) else { continue; }
+                graph.err_wrap_slot_bytes(pkt).unwrap_or(0u32)
+            },
             .mem_load => {
                 if graph.decode_packet(nid) is pkt? do {
                     let w = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);

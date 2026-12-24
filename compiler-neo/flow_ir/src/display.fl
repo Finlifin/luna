@@ -281,6 +281,15 @@ fn write_node_sexpr(
                 }
                 output.write_str(")")!;
             }
+            if hot.op == .err_wrap {
+                let layout = std.fmt.format(
+                    " (tag {}) (payload-bytes {}) (slot-bytes {})",
+                    graph.packet_aux(pkt, 0usize).unwrap_or(1u32),
+                    graph.packet_aux(pkt, 1usize).unwrap_or(8u32),
+                    graph.err_wrap_slot_bytes(pkt).unwrap_or(0u32),
+                );
+                output.write_str(layout.as_str())!;
+            }
             if hot.op.is_structural() {
                 if hot.op.code() == FlowOpKind.gamma_switch.code() {
                     -- #212 §1 canonical gamma_switch header: [num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]

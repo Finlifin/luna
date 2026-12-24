@@ -540,7 +540,10 @@ impl:calls FlowLowerer {
         origin: ?IirInstId,
     ) -> FlowValId {
         let vout = [ty];
-        let aux = [tag_u32, payload_w];
+        -- The active payload can be smaller than another variant.
+        -- Consumers copy the declared result, including across joins.
+        let slot_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term());
+        let aux = [tag_u32, payload_w, slot_bytes];
         let st = [self.state_plan.fallback_mem_chain()];
         if payload_opt is pv? do {
             let vin = [pv];
@@ -667,7 +670,7 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
-        -- `err_wrap`: 16B+ `{[+0]=u64 tag (0=Ok, >=1=Err), [+8]=payload}`, `aux = [tag_u32, payload_w]`.
+        -- `err_wrap`: 16B+ `{[+0]=u64 tag (0=Ok, >=1=Err), [+8]=payload}`, `aux = [tag_u32, payload_w, slot_bytes]`.
         let pool = self.fc.*.pool;
         let src = self.lower_inst(rid, ew.source)!;
         let src_term = self.unit.*.ty_of(ew.source).map(|t| t.term()).unwrap_or(TermId.ty_u64);

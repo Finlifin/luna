@@ -1424,14 +1424,25 @@ where
             continue while hot.flags.is_dead;
             return false while hot.flags.is_volatile or not (hot.op matches .early_exit or .err_elim);
             let packet? = graph.decode_packet(next) else { return false; }
-            return false while packet.val_in.len_usize() != 1usize or graph.packet_val_in(packet, 0usize) != v;
+            return false while graph.packet_val_in(packet, 0usize) != v;
             let uses = self.node_use_count.get(nid.index()).unwrap_or(0u32);
             if hot.op == .early_exit {
                 let mirrored = row.parent.is_none() and row.results.len_usize() == 1usize
                     and graph.extra_word(row.results.start_usize()) == v.raw_u32();
-                return graph.packet_aux(packet, 0usize) == FLOW_RET_ABI_PAIR16
-                    and uses == mirrored.select(2u32, 1u32);
+                return false while uses != mirrored.select(2u32, 1u32);
+                if graph.packet_aux(packet, 0usize) == FLOW_RET_ABI_SRET {
+                    -- A wide error row may return a narrow variant. Only a
+                    -- fresh wrapper can be forwarded as two active words.
+                    let producer? = graph.hot_row(nid) else { return false; }
+                    let out? = graph.packet_val_in(packet, 1usize) else { return false; }
+                    return producer.op == .err_wrap and not producer.flags.is_volatile
+                        and packet.val_in.len_usize() == 2usize and out.is_region_arg()
+                        and graph.packet_aux(packet, 1usize).unwrap_or(0u32) >= 16u32;
+                }
+                return packet.val_in.len_usize() == 1usize
+                    and graph.packet_aux(packet, 0usize) == FLOW_RET_ABI_PAIR16;
             }
+            return false while packet.val_in.len_usize() != 1usize;
             return uses == 1u32 and graph.packet_aux(packet, 0usize) == 1u32
                 and graph.packet_aux(packet, 2usize).unwrap_or(u32.MAX) <= 8u32
                 and graph.packet_aux(packet, 3usize) == FLOW_RET_ABI_PAIR16;
@@ -2088,7 +2099,16 @@ where
                 },
                 .early_exit => {
                     if pair is (lo, hi)? do {
-                        self.try_emit_pair_ret(bb.ref, lo, hi)!;
+                        let ret = graph.decode_packet(nid).unwrap();
+                        if graph.packet_aux(ret, 0usize) == FLOW_RET_ABI_SRET {
+                            let out = graph.packet_val_in(ret, 1usize).unwrap();
+                            let addr = self.try_get_val_vreg(out, RegClass.gpr64)!;
+                            self.try_store_result_word(bb.insts.ref, addr, lo, 0i32)!;
+                            self.try_store_result_word(bb.insts.ref, addr, hi, 8i32)!;
+                            self.try_emit_sret_ret(bb.ref, addr)!;
+                        } else {
+                            self.try_emit_pair_ret(bb.ref, lo, hi)!;
+                        }
                     } else if result is (_, out, exit)? do {
                         if exit != nid {
                             self.try_lower_early_exit(graph, bb.ref, nid)!;
