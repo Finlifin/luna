@@ -149,7 +149,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             self.unit.*.normalized_instance.*
                 and not self.unit.*.instance_runtime.*.is_empty()
                 and fc.pool.env_len(self.unit.*.instance_runtime.*) == formals.len();
-        for i in 0usize..formals.len() {
+        -- A lexical quote is numbered within this declaration. Physical
+        -- carriers of type arguments precede those quotes only at delivery.
+        -- import_type rebases such arguments into the lexical scope below.
+        let prefix = self.unit.*.type_carriers.*;
+        return error ElabErr.InvalidType while prefix > formals.len();
+        for i in prefix..formals.len() {
             let atom = if use_instance {
                 fc.pool.env_atom(self.unit.*.instance_runtime.*, i).unwrap()
             } else {
@@ -1168,6 +1173,57 @@ test quote_param_specialization_instantiates_carrier_and_resolves_inline_identit
     let custom_body = custom_spec.unwrap();
     std.panic.assert(not custom_body.flags.has_inline_control);
     std.panic.assert(not expr_tests.contains(custom_body.ref, RawOp.error_elim));
+}
+
+test lexical_quote_identity_is_independent_of_type_argument_carriers {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "struct Id where quote x: lift Type.vars.Any {} "
+        "struct Nested where quote y: lift *u32 {} "
+        "static GLOBAL: u32 = 42u32; "
+        "fn select(value: *T) -> u32 where T, quote x: lift *u32 { "
+        "    inline if Id<x> == Id<GLOBAL.ref> { 7u32 } else { 9u32 } "
+        "}";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+    }
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let id = infra_tests.find(fc.ref, input, "select");
+    let published = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+        luna_base.emit_diag(d) => std.panic.panic("body diag {}", d.code.number),
+    }
+    published.unwrap();
+    let summary = luna_fcu.FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
+    std.panic.assert(fc.ref.decls.set_summary(id, sealed));
+    let nested = infra_tests.find(fc.ref, input, "Nested");
+    let global = infra_tests.find(fc.ref, input, "GLOBAL");
+    let first = RuntimeAtom { kind: .rigid_param, payload_a: id.raw_u32(), payload_b: 0u32 }
+    let declared = RuntimeAtom.global(GlobalRuntimeId.new(global.raw_u32()).unwrap());
+    let hole = fc.ref.pool.runtime_hole(0u16);
+    let record = fc.ref.pool.application(RawTermTag.nominal, nested, [hole].as_slice());
+    let actual = TypeRef.with_env(record, fc.ref.pool.intern_env([first].as_slice()));
+    let ptr = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
+    let env = fc.ref.pool.intern_env([declared].as_slice());
+    let full = fc.ref.pool.intern_env([first, declared].as_slice());
+    let instance = freeze.elaborate_verified_instance(
+        pt.ref, input, id, [actual].as_slice(),
+        .runtime = env, .carriers = [ty(ptr)].as_slice(), .delivery = full,
+    )# {
+        luna_base.emit_diag(d) => std.panic.panic("instance diag {}", d.code.number),
+    }
+    let body = instance.unwrap();
+    std.panic.assert(not body.flags.has_inline_control);
+    std.panic.assert_eq(body.env_params_slice().len(), 2usize);
+    var found = false;
+    for i in 0usize..body.expr_count() {
+        if body.ops_slice()[i].* == RawOp.lit_u64 and body.data_slice()[i].* == 7u64 { found = true; }
+    }
+    std.panic.assert(found);
 }
 
 test dependent_quote_struct_carrier_preserves_env_and_rejects_mismatch {
