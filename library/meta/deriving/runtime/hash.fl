@@ -33,10 +33,10 @@ where
             let lv = enums.enum_variant_index(self);
             state.as(Hasher).write_usize(lv);
             inline for v in 0..vf_types.len() {
-                const v_u: usize = v.as(usize);
-                if lv == v_u {
-                    const field_count = vf_types[v].len();
-                    inline if field_count > 0 {
+                const field_count = vf_types[v].len();
+                inline if field_count > 0 {
+                    const v_u: usize = v.as(usize);
+                    if lv == v_u {
                         inline for f in 0..field_count {
                             const f_u: usize = f.as(usize);
                             enums.enum_variant_field_ptr(Self, self, v_u, f_u) match {
@@ -44,8 +44,8 @@ where
                                 null => {},
                             }
                         }
+                        return;
                     }
-                    return;
                 }
             }
         }

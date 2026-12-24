@@ -1,0 +1,37 @@
+use std.hash.DefaultHasher;
+
+enum Unit { left, middle, right }
+enum Mixed { start, value(u32), finish }
+
+derive Eq, Ord, Hash for Unit;
+derive Eq, Ord, Hash for Mixed;
+
+fn digest(x: *Mixed) -> u64 {
+    var h = DefaultHasher.new();
+    x.as(Hash).hash(h.ref);
+    h.finish()
+}
+
+pub fn main() -> i32 {
+    let a = Unit.middle;
+    let b = Unit.right;
+    let c = Unit.middle;
+    if not a.ref.as(Eq).eq(c.ref) or a.ref.as(Eq).eq(b.ref) { return 1; }
+    if not (a.ref.as(Ord).cmp(b.ref) matches .less) { return 2; }
+    let x = Mixed.value(42u32);
+    let y = Mixed.value(43u32);
+    let z = Mixed.value(42u32);
+    let first = Mixed.start;
+    let last = Mixed.finish;
+    if not x.ref.as(Eq).eq(z.ref) or x.ref.as(Eq).eq(y.ref) { return 3; }
+    if not last.ref.as(Eq).eq(last.ref) or last.ref.as(Eq).eq(first.ref) { return 4; }
+    if not (x.ref.as(Ord).cmp(y.ref) matches .less) { return 5; }
+    if not (last.ref.as(Ord).cmp(y.ref) matches .greater) { return 6; }
+    if digest(x.ref) != digest(z.ref) { return 7; }
+    var expected = DefaultHasher.new();
+    expected.as(Hasher).write_usize(1usize);
+    let payload = 42u32;
+    payload.ref.as(Hash).hash(expected.ref);
+    if digest(x.ref) != expected.finish() { return 8; }
+    0
+}
