@@ -102,3 +102,18 @@ test binary32_probe_and_prefix {
     let (parsed, next) = unsafe { fast_num.parse_f32_ptr(second, end) }.unwrap();
     std.panic.assert(parsed.to_bits() == 0x3F800001u32 and unsafe { next.* } == 93u8);
 }
+
+test binary32_probe_long_fraction_and_exponent {
+    let text = "1.2500000e+2,-0.1250000,1.2500000e+,12345678901234567890]";
+    let start = unsafe { text.ptr() }
+    let end = unsafe { start.padding_add(text.len()) }
+    var value = 0.0f32;
+    let comma = unsafe { fast_num.parse_f32_fast_inline(start, end, value.ref) }.unwrap();
+    std.panic.assert(value == 125.0f32 and unsafe { comma.* } == 44u8);
+    let second = unsafe { comma.padding_add(1usize) }
+    let sep = unsafe { fast_num.parse_f32_fast_inline(second, end, value.ref) }.unwrap();
+    std.panic.assert(value == -0.125f32 and unsafe { sep.* } == 44u8);
+    let invalid = unsafe { sep.padding_add(1usize) }
+    std.panic.assert(unsafe { fast_num.parse_f32_fast_inline(invalid, end, value.ref) } matches null);
+    std.panic.assert(value == -0.125f32);
+}

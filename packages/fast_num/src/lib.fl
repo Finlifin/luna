@@ -7,7 +7,7 @@
       Nigel Tao & Daniel Lemire (SPE 2021; `fast_float`, Apache-2.0 OR MIT).
     - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
-use attrs.compilation.{cold, inline_always}
+use attrs.compilation.{cold, inline_always, inline_never}
 use meta;
 use tests;
 
@@ -1513,7 +1513,7 @@ unsafe fn parse_f64_slow(pos: *u8, end: *u8) -> !NumParseErr Tuple<f64, *u8> {
 }
 
 ^inline_always
-unsafe fn parse_f64_tail_after_8(q_in: *u8, mant_in: u64, frac_in: usize, comptime check_overflow: bool) -> Tuple<*u8, u64, usize, bool> {
+unsafe fn parse_fraction_tail(q_in: *u8, mant_in: u64, frac_in: usize, comptime check_overflow: bool) -> Tuple<*u8, u64, usize, bool> {
     var q = q_in;
     var mant = mant_in;
     var frac_digits = frac_in;
@@ -1686,7 +1686,7 @@ unsafe fn try_parse_decimal_pext_bits(pos: *u8, end: *u8, out_bits: *u64) -> ?*u
     var q = p.padding_add(end_bits.wrapping_shr(3u32).as(usize));
 
     if end_bits == 64u64 {
-        let (q2, m2, fd2, ok) = parse_f64_tail_after_8(q, mant, frac_digits, true);
+        let (q2, m2, fd2, ok) = parse_fraction_tail(q, mant, frac_digits, true);
         return null while not ok;
         q = q2;
         mant = m2;
@@ -1744,6 +1744,8 @@ unsafe fn parse_f32_exact(pos: *u8, next: *u8) -> &(pos, next) !NumParseErr Tupl
     (value, next)
 }
 
+-- Keep the complete scanner out of each inlined field probe.
+^inline_never
 unsafe fn parse_float_general(comptime T: Type, pos: *u8, end: *u8) -> !NumParseErr Tuple<T, *u8>
 where requires T == f32 or T == f64
 {
@@ -2050,23 +2052,41 @@ pub unsafe fn parse_i64_fast_inline(pos: *u8, end: *u8, out: *i64) -> &pos ?*u8 
     p
 }
 
-unsafe fn parse_f64_long_after_w(p: *u8, end: *u8, neg: bool, sub: u64, dot_bits: u64, out: *f64) -> ?*u8 {
+unsafe fn parse_float_tail(comptime T: Type, p: *u8, end: *u8, neg: bool, sub: u64, dot_bits: u64, out: *T) -> ?*u8
+where requires T == f32 or T == f64
+{
     let q0 = p.padding_add(8usize);
     return null while end.byte_diff(q0) < 13usize;
     let mant0 = swar_fold_8digits(swar_remove_dot(sub, dot_bits'bitvec[0..32].as(u32)));
     let frac0 = 56u64.wrapping_sub(dot_bits).wrapping_shr(3u32).as(usize);
-    let (q, mant, frac_digits, _) = parse_f64_tail_after_8(q0, mant0, frac0, false);
-
-    return null while not is_fast_num_delim(q.*);
-    let dec_exp: i32 = 0i32.wrapping_sub(frac_digits.as(u64)'bitvec[0..32].as(i32));
-    let bits = eisel_lemire_bits(mant, dec_exp, neg);
-    return null while bits == EISEL_LEMIRE_FAIL;
-    out.* = f64.from_bits(bits);
-    q
+    let (q, mant, digits, _) = parse_fraction_tail(q0, mant0, frac0, false);
+    let exp = 0i32.wrapping_sub(digits.as(u64)'bitvec[0..32].as(i32));
+    inline if T == f32 {
+        var next = q;
+        var scale = exp;
+        if is_exp_char(q.*) {
+            let (stop, delta) = parse_exp_part(q, end) match {
+                ok! => ok,
+                error _ => return null,
+            }
+            next = stop;
+            scale = exp.wrapping_add(delta);
+        }
+        return null while end.byte_diff(next) == 0usize or not is_fast_num_delim(next.*);
+        let value? = decimal_f32(mant, scale, neg) else { return null; }
+        out.* = value;
+        next
+    } else {
+        return null while not is_fast_num_delim(q.*);
+        let bits = eisel_lemire_bits(mant, exp, neg);
+        return null while bits == EISEL_LEMIRE_FAIL;
+        out.* = f64.from_bits(bits);
+        q
+    }
 }
 
 ^inline_always
-unsafe fn parse_short_float(comptime T: Type, pos: *u8, end: *u8, out: *T) -> &pos ?*u8
+unsafe fn probe_float(comptime T: Type, pos: *u8, end: *u8, out: *T) -> &pos ?*u8
 where requires T == f32 or T == f64
 {
     return null while end.byte_diff(pos) < 10usize;
@@ -2089,11 +2109,7 @@ where requires T == f32 or T == f64
     return null while f_bytes == 0u64;
     if not is_fast_num_delim(end_p.*) {
         return null while end_bits != 64u64;
-        inline if T == f64 {
-            return parse_f64_long_after_w(p, end, neg, sub, dot_bits, out);
-        } else {
-            return null;
-        }
+        return parse_float_tail(T, p, end, neg, sub, dot_bits, out);
     }
     let merged = swar_remove_dot(sub, dot_sh).wrapping_shl(64u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)));
     let mant = swar_fold_8digits(merged);
@@ -2113,7 +2129,7 @@ where requires T == f32 or T == f64
 
 ^inline_always
 pub unsafe fn parse_f64_fast_inline(pos: *u8, end: *u8, out: *f64) -> &pos ?*u8 {
-    parse_short_float(f64, pos, end, out)
+    probe_float(f64, pos, end, out)
 }
 
 -- A failed probe leaves out untouched. The caller must provide a
@@ -2123,11 +2139,12 @@ pub unsafe fn parse_f32_fast_inline(pos: *u8, end: *u8, out: *f32) -> &pos ?*u8
 where outcomes read(pos, end) and modify(out) and system()
 {
     var value = 0.0f32;
-    let next? = parse_short_float(f32, pos, end, value.ref) else { return null; }
+    let next? = probe_float(f32, pos, end, value.ref) else { return null; }
     out.* = value;
     next
 }
 
+^inline_always
 pub unsafe fn parse_f32_ptr(pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<f32, *u8>
 where
     outcomes read(pos, end) and system(),
