@@ -32,6 +32,8 @@ use binary_kit.Cursor;
 use builtin.math.{bit_and, bit_or}
 use luna_base.{
     CompilerDiag,
+    DiagCode,
+    DiagSpan,
     DeclId,
     Digest128,
     Digest256,
@@ -1308,9 +1310,114 @@ fn receipt_config(proj: *Project, opts: SessionOptions, req: SemanticRequest, pa
     h.finish_128()
 }
 
+-- Only replay diagnostics rooted in the input source namespace. Expansion
+-- IDs and files created by compilation do not exist on an exact hit.
+fn push_warning_span(buf: *Vec<u8>, span: DiagSpan, files: usize) -> bool {
+    return false while span.expansion.is_some() or span.file.index() >= files;
+    push_u32_le(buf, span.file.index().as(u32));
+    push_u32_le(buf, span.start);
+    push_u32_le(buf, span.len);
+    true
+}
+
+fn read_warning_span(cur: *Cursor, sources: *SourceMap) -> ?DiagSpan {
+    let file = FileId.from_raw(read_u32_cur(cur)?)?;
+    let start = read_u32_cur(cur)?;
+    let len = read_u32_cur(cur)?;
+    let text = sources.text(file)?;
+    return null while start.as(u64) + len.as(u64) > text.byte_length();
+    DiagSpan.new(file, start, len)
+}
+
+fn append_warnings(buf: *Vec<u8>, diagnostics: *Vec<CompilerDiag>, files: usize) -> bool
+where requires separated(buf, diagnostics)
+{
+    push_u32_le(buf, diagnostics.len().as(u32));
+    for i in 0usize..diagnostics.len() {
+        let d = diagnostics[i];
+        return false while d.severity.* != .warning or d.code.prefix.* != .warning_code
+            or not push_warning_span(buf, d.primary.*, files);
+        push_u32_le(buf, d.code.number.*.as(u32));
+        push_str_le(buf, d.message.as_str());
+        push_u32_le(buf, d.labels.len().as(u32));
+        for j in 0usize..d.labels.len() {
+            let label = d.labels[j];
+            return false while not push_warning_span(buf, label.span.*, files);
+            buf.push(label.is_primary.*.select(1u8, 0u8));
+            push_str_le(buf, label.message.as_str());
+        }
+        push_u32_le(buf, d.notes.len().as(u32));
+        for j in 0usize..d.notes.len() { push_str_le(buf, d.notes[j].as_str()); }
+        push_u32_le(buf, d.helps.len().as(u32));
+        for j in 0usize..d.helps.len() { push_str_le(buf, d.helps[j].as_str()); }
+        push_u32_le(buf, d.suggestions.len().as(u32));
+        for j in 0usize..d.suggestions.len() {
+            let edit = d.suggestions[j];
+            return false while not push_warning_span(buf, edit.span.*, files);
+            push_str_le(buf, edit.replacement.as_str());
+            push_str_le(buf, edit.message.as_str());
+            push_str_le(buf, edit.applicability.as_str());
+        }
+        return false while buf.len() > 1048576usize;
+    }
+    let seal = Digest128.fast_hash_bytes(buf.as_slice());
+    push_d128(buf, seal);
+    true
+}
+
+fn read_warnings(record: Slice<u8>, sources: *SourceMap) -> ?Vec<CompilerDiag> {
+    var out = Vec<CompilerDiag>.new();
+    return null while record.len() < 108usize or record.len() > 1048592usize;
+    let end = record.len() - 16usize;
+    let body = record.slice(0usize, end)?;
+    return null while not d128_eq_slice_at(record, end, Digest128.fast_hash_bytes(body));
+    var cur = Cursor.new(body.slice(88usize, end)?);
+    let count = read_u32_cur(cur.ref)?;
+    for _ in 0u32..count {
+        let span = read_warning_span(cur.ref, sources)?;
+        let code = read_u32_cur(cur.ref)?;
+        return null while code > u16.MAX.as(u32);
+        let msg = read_str_cur(cur.ref)?;
+        var d = CompilerDiag.new(
+            DiagCode { prefix: .warning_code, number: code.as(u16) }, .warning, span, msg.as_str(),
+        );
+        let labels = read_u32_cur(cur.ref)?;
+        for _ in 0u32..labels {
+            let s = read_warning_span(cur.ref, sources)?;
+            let primary = read_u8_cur(cur.ref)?;
+            let text = read_str_cur(cur.ref)?;
+            d.try_add_label(s, text.as_str(), .is_primary = primary == 1u8)! { _ => return null, }
+        }
+        let notes = read_u32_cur(cur.ref)?;
+        for _ in 0u32..notes {
+            let note = read_str_cur(cur.ref)?;
+            d.try_add_note(note.as_str())! { _ => return null, }
+        }
+        let helps = read_u32_cur(cur.ref)?;
+        for _ in 0u32..helps {
+            let help = read_str_cur(cur.ref)?;
+            d.try_add_help(help.as_str())! { _ => return null, }
+        }
+        let edits = read_u32_cur(cur.ref)?;
+        for _ in 0u32..edits {
+            let s = read_warning_span(cur.ref, sources)?;
+            let replacement = read_str_cur(cur.ref)?;
+            let message = read_str_cur(cur.ref)?;
+            let applicability = read_str_cur(cur.ref)?;
+            d.try_add_suggestion(s, replacement.as_str(), message.as_str(),
+                .applicability = applicability.as_str())! { _ => return null, }
+        }
+        out.push(d);
+    }
+    return null while cur.remaining() != 0usize;
+    out
+}
+
+
 fn publish_project_receipt(
     proj: *Project, opts: SessionOptions, req: SemanticRequest, path: str,
     abi: Digest128, index: Digest128, image_digest: Digest128,
+    .diagnostics: ?*Vec<CompilerDiag> = null, .files: usize = 0usize,
 ) {
     let spath = snapshot_path(req.cache_dir, opts, req, path, abi);
     var record = Vec<u8>.with_capacity(88usize);
@@ -1320,6 +1427,9 @@ fn publish_project_receipt(
     push_d128(record.ref, receipt_config(proj, opts, req, path, abi));
     push_d128(record.ref, index);
     push_d128(record.ref, image_digest);
+    if diagnostics is warnings? do {
+        return while not append_warnings(record.ref, warnings, files);
+    }
     let _ = native_pipeline_hydrate
         .publish_file_atomic(spath.as_str(), record.as_slice(), false, .durability_fsync = false)! {
         _ => return,
@@ -1371,15 +1481,21 @@ fn can_reuse_executable(proj: *Project, cmd: DriverCommand, req: SemanticRequest
         and proj.roots.len() == 1usize
 }
 
-fn persist_executable(proj: *Project, req: SemanticRequest, opts: SessionOptions, image_digest: Digest128) {
+fn persist_executable(proj: *Project, req: SemanticRequest, opts: SessionOptions, image_digest: Digest128,
+    diagnostics: *Vec<CompilerDiag>, files: usize,
+) {
     return while image_digest == Digest128.ZERO;
     let stamp? = compiler_stamp() else { return; }
     let path = native_build.destination(req, "")! { _ => return, }
     std.fs.create_dir_all(req.cache_dir)! { _ => return, }
-    publish_project_receipt(proj, opts, req, path.as_str(), compiler_abi_hash(opts.target), stamp, image_digest);
+    publish_project_receipt(proj, opts, req, path.as_str(), compiler_abi_hash(opts.target), stamp, image_digest,
+        .diagnostics = diagnostics, .files = files);
 }
 
-fn matches_executable(proj: *Project, req: SemanticRequest, opts: SessionOptions) -> bool {
+fn matches_executable(
+    proj: *Project, req: SemanticRequest, opts: SessionOptions,
+    sources: *SourceMap, diagnostics: *Vec<CompilerDiag>,
+) -> bool {
     let path = native_build.destination(req, "")! { _ => return false, }
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var st = std.os.linux.LinuxStat.zeroed();
@@ -1393,7 +1509,12 @@ fn matches_executable(proj: *Project, req: SemanticRequest, opts: SessionOptions
     let abi = compiler_abi_hash(opts.target);
     let spath = snapshot_path(req.cache_dir, opts, req, path.as_str(), abi);
     let record? = read_file_exact_bytes(spath.as_str()) else { return false; }
-    matches_project_receipt(record.as_slice(), proj, opts, req, path.as_str(), "", abi)
+    let bytes = record.as_slice();
+    let header? = bytes.slice(0usize, 88usize) else { return false; }
+    return false while not matches_project_receipt(header, proj, opts, req, path.as_str(), "", abi);
+    var warnings? = read_warnings(bytes, sources) else { return false; }
+    diagnostics.append(warnings.ref);
+    true
 }
 
 fn persist_hotpatch_snapshot(

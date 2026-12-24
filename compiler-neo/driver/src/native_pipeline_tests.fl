@@ -984,19 +984,20 @@ test p13_exact_executable_reuse_validates_build_and_output {
         var sources = SourceMap.new();
         var strings = StringPool.new();
         let proj = project.read_project(req, opts, sources.ref, strings.ref).unwrap();
+        var diags = Vec<CompilerDiag>.new();
         std.panic.assert(native_hotpatch.can_reuse_executable(proj.ref, cmd, req, opts));
-        std.panic.assert(native_hotpatch.matches_executable(proj.ref, req, opts));
+        std.panic.assert(native_hotpatch.matches_executable(proj.ref, req, opts, sources.ref, diags.ref));
         opts.no_cache = true;
         std.panic.assert(not native_hotpatch.can_reuse_executable(proj.ref, cmd, req, opts));
         opts.no_cache = false;
         opts.opt_size = 1u8;
-        std.panic.assert(not native_hotpatch.matches_executable(proj.ref, req, opts));
+        std.panic.assert(not native_hotpatch.matches_executable(proj.ref, req, opts, sources.ref, diags.ref));
         opts.opt_size = 0u8;
         let warm = engine.execute_semantic(cmd, req).unwrap();
         std.panic.assert_eq(warm.exit_code, 0i32);
         std.panic.assert_eq(run_built_elf(bin.as_str()), 42i32);
         std.fs.write_str(bin.as_str(), "overwritten").unwrap();
-        std.panic.assert(not native_hotpatch.matches_executable(proj.ref, req, opts));
+        std.panic.assert(not native_hotpatch.matches_executable(proj.ref, req, opts, sources.ref, diags.ref));
         let restored = engine.execute_semantic(cmd, req).unwrap();
         std.panic.assert_eq(restored.exit_code, 0i32);
         std.panic.assert_eq(run_built_elf(bin.as_str()), 42i32);
@@ -1017,6 +1018,32 @@ fn matches_disk_build(req: SemanticRequest, opts: SessionOptions) -> bool {
     var strings = StringPool.new();
     let inputs = project.read_project(req, opts, sources.ref, strings.ref).unwrap();
     native_hotpatch.try_fast_incremental_hotpatch(inputs.ref, sources.ref, .build_cmd(.native_object), req, opts)
+}
+
+test p13_exact_executable_warning_roundtrip_rejects_partial_records {
+    var sources = SourceMap.new();
+    let file = sources.add("a.fl", "pub fn f() { if (true) {} }");
+    let span = luna_base.DiagSpan.new(file, 16u32, 6u32);
+    var warning = CompilerDiag.new(luna_base.diag_codes.W2901, .warning, span, "redundant");
+    warning.try_add_suggestion(span, "true", "remove parentheses").unwrap();
+    warning.try_add_label(span, "condition", .is_primary = true).unwrap();
+    warning.try_add_help("help").unwrap();
+    warning.try_add_note("note").unwrap();
+    var diags = Vec<CompilerDiag>.new();
+    diags.push(warning);
+    var record = Vec<u8>.new();
+    for _ in 0usize..88usize { record.push(0u8); }
+    std.panic.assert(native_hotpatch.append_warnings(record.ref, diags.ref, sources.len()));
+    let replay = native_hotpatch.read_warnings(record.as_slice(), sources.ref).unwrap();
+    std.panic.assert_eq(replay.len(), 1usize);
+    let d = replay[0usize];
+    std.panic.assert_eq(d.primary.*, span);
+    std.panic.assert_eq(d.suggestions[0usize].replacement.as_str(), "true");
+    std.panic.assert(d.labels[0usize].is_primary.*);
+    std.panic.assert_eq(d.notes[0usize].as_str(), "note");
+    std.panic.assert_eq(d.helps[0usize].as_str(), "help");
+    let _ = record.pop();
+    std.panic.assert(native_hotpatch.read_warnings(record.as_slice(), sources.ref).is_none());
 }
 
 test p13_mounted_hotpatch_validates_inputs_and_outputs {
