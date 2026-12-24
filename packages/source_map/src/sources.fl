@@ -272,15 +272,53 @@ where
         var scalar = 0usize;
         var byte_start = 0usize;
         var char_start = 0usize;
-        var it = input.chars();
-        while it.next() is ch? do {
-            byte += ch.len_utf8();
+        let data = unsafe { input.ptr() }
+        let len = input.len();
+        while byte < len {
+            -- Skip ASCII runs that cannot contain any line terminator.
+            -- A borrow can mark later bytes, but the first marked lane
+            -- is always a byte below 14 or a UTF-8 leading byte.
+            while len - byte >= 8usize {
+                let word = u64.from_le(unsafe { data.read_padding(byte, u64, .aligned = false) });
+                let candidates = builtin.math.bit_and(
+                    builtin.math.bit_or(word, word.wrapping_sub(0x0e0e0e0e0e0e0e0eu64)),
+                    0x8080808080808080u64,
+                );
+                if candidates != 0u64 {
+                    let run = candidates.trailing_zeros().as(usize) / 8usize;
+                    byte += run;
+                    scalar += run;
+                    break;
+                }
+                byte += 8usize;
+                scalar += 8usize;
+            }
+            break while byte == len;
+            -- str is valid UTF-8. Only NEL, LS and PS require checking
+            -- non-ASCII payloads. CRLF is one break but two scalars.
+            let start = byte;
+            let first = unsafe { data.padding_add(start).* }
+            byte += when {
+                first < 128u8 => 1usize,
+                first < 224u8 => 2usize,
+                first < 240u8 => 3usize,
+                else => 4usize,
+            }
             scalar += 1usize;
-            continue while not is_break(ch);
-            continue while policy == .editor and ch != '\n' and ch != '\r';
-
-            -- The LF of CRLF terminates the line, even when it ends the file.
-            continue while ch == '\r' and input.byte(byte.as(u64)).contains(10u8);
+            let ends_line = when {
+                first == 10u8 => true,
+                first == 13u8 => not input.byte(byte.as(u64)).contains(10u8),
+                policy == .editor => false,
+                first == 11u8 or first == 12u8 => true,
+                first == 0xc2u8 => unsafe { data.padding_add(start + 1usize).* } == 0x85u8,
+                first == 0xe2u8 => {
+                    let second = unsafe { data.padding_add(start + 1usize).* }
+                    let last = unsafe { data.padding_add(start + 2usize).* }
+                    second == 0x80u8 and (last == 0xa8u8 or last == 0xa9u8)
+                },
+                else => false,
+            }
+            continue while not ends_line;
             lines.try_push(Line { byte_start: byte_start, byte_end: byte, char_start: char_start, char_end: scalar })!;
             byte_start = byte;
             char_start = scalar;

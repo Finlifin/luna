@@ -33,6 +33,27 @@ test source_editor_positions {
     std.panic.assert(map.utf16_to_byte(file, eof).contains(12usize));
 }
 
+test block_scanning_preserves_scalar_boundaries_and_line_break_policies {
+    let padding = "0123456789abcdef";
+    for i in 0usize..16usize {
+        let head = padding.slice(0u64, i.as(u64)).unwrap();
+        let text = std.fmt.format("{}\r\n{}\x{85}{}\x{2028}{}\x{2029}水😀\t\x{0}abc", head, head, head, head);
+        var diagnostic = SourceMap.new();
+        let file = diagnostic.add("multibyte", text.as_str());
+        std.panic.assert(diagnostic.char_count(file).contains(i * 4usize + 12usize));
+        std.panic.assert(diagnostic.line_count(file).contains(5usize));
+        std.panic.assert(diagnostic.line_text(file, 4usize).unwrap() == "水😀\t\x{0}abc");
+        var editor = SourceMap.new(.line_breaks = .editor);
+        let edited = editor.add("multibyte", text.as_str());
+        std.panic.assert(editor.line_count(edited).contains(2usize));
+        std.panic.assert(editor.line_text(edited, 0usize) == diagnostic.line_text(file, 0usize));
+        for j in 0usize..i * 4usize + 12usize {
+            let byte = diagnostic.char_to_byte(file, j).unwrap();
+            std.panic.assert(diagnostic.byte_to_char(file, byte).contains(j));
+        }
+    }
+}
+
 test source_line_separators {
     var map = SourceMap.new();
     let empty = map.add("empty", "");
