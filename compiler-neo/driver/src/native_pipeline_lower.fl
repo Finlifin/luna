@@ -188,6 +188,7 @@ fn lower_batch(
 }
 
 struct LoweredFlowMeta {
+    early_idx: ?usize = null,
     unit_idx: usize,
     atom_id: CguAtomId,
     atom_key: CguAtomKey,
@@ -472,9 +473,12 @@ fn run_inlining_rounds(
     flows: *Vec<?FlowGraph>,
     unit_syms: Slice<SymId>,
     summaries: *Vec<InlineSummary>,
+    early: *Vec<native_inline.EarlyBody>,
     flow_features: FlowIsaMask,
 ) -> !DriverErr Tuple<std.collections.HashMap<SymId, usize>, Vec<u32>>
 where
+    requires separated(fc, early),
+    requires separated(flows, early),
     requires separated(fc, metas),
     requires separated(fc, flows),
     requires separated(fc, summaries),
@@ -499,7 +503,9 @@ where
     }
     -- Prefer optimized leaves before exposing nested calls in the caller.
     -- Switching eligibility invalidates every cached rejection once.
-    var wrapper_start = MAX_INLINE_ROUNDS;
+    -- Leave a final opportunity for wrappers even when leaf inlining
+    -- continues to expose calls in every prior round.
+    var wrapper_start = MAX_INLINE_ROUNDS - 1u32;
     for round in 0u32..MAX_INLINE_ROUNDS {
         var any_inlined = false;
         for i in 0usize..metas.len() {
@@ -526,6 +532,9 @@ where
             var deps = Vec<Digest128>.new();
             let previous_end = if round == wrapper_start { 0usize } else { scanned.get(i).unwrap() };
             scanned.set(i, caller_flow.node_count());
+            let seed = if changed_at.get(i).unwrap() == 0u32 and m.plan.profile.*.unwrap_or(.debug) == .max_opt {
+                native_inline.snapshot_wrapper(caller_flow.ref, summaries[i])
+            } else { null }
             let round_res = run_cross_cgu_inlining_round(
                 fc.pool,
                 caller_flow.ref,
@@ -541,6 +550,7 @@ where
                 flows,
                 summaries,
                 deps.ref,
+                early,
                 round,
                 .previous_end = previous_end,
                 .allow_wrapper = round >= wrapper_start,
@@ -571,7 +581,11 @@ where
                     );
                 summaries.push(refreshed);
                 let _ = summaries.swap(i, summaries.len() - 1usize);
-                let _ = summaries.pop();
+                let previous = summaries.pop().unwrap();
+                if seed is body? do {
+                    m.early_idx.* = early.len();
+                    early.push(native_inline.EarlyBody { graph: body, summary: previous });
+                }
             }
             flows.push(caller_flow);
             let _ = flows.swap(i, flows.len() - 1usize);
@@ -816,6 +830,7 @@ where
             DeclId.new(0u32).unwrap()
         }
         let _admitted_rules = prepare_phase1_rule_pool(req_features, .fc = fc, .decl = rule_decl)!;
+        var early = Vec<native_inline.EarlyBody>.new();
         let (index, changed_at) = run_inlining_rounds(
             fc,
             rodata.ref,
@@ -824,6 +839,7 @@ where
             flows.ref,
             unit_syms.as_slice(),
             summaries.ref,
+            early.ref,
             flow_features,
         )!;
         var positions = index;
@@ -873,6 +889,7 @@ where
                 flows.ref,
                 summaries.ref,
                 dependencies.ref,
+                early.ref,
                 0u32,
             )!;
             helper.import_syms.append(extra.ref);

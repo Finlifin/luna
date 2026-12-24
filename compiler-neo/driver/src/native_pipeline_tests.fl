@@ -2758,6 +2758,38 @@ test native_opt_aggregate_return {
     assert_native_tpde_and_max_opt_exit("opt-aggregate_return", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_aggregate_snapshot_and_guard_continuation {
+    let source =
+        "struct Row { key: u64, count: u64, total: u64 }\n"
+        "derive Clone, Copy for Row;\n"
+        "fn choose(row: Row, take: bool) -> Row {\n"
+        "    var result = row;\n"
+        "    if take { result.total += 1u64; } else { result.count += 2u64; }\n"
+        "    result\n"
+        "}\n"
+        "fn visit(pos: *u64, stop: bool) -> u64 {\n"
+        "    if stop { return 5u64; } else { pos.* += 2u64; }\n"
+        "    pos.* += 3u64;\n"
+        "    pos.*\n"
+        "}\n"
+        "fn identity(row: Row) -> Row = row;\n"
+        "pub fn main() -> i32 {\n"
+        "    var r = Row { key: 1u64, count: 2u64, total: 3u64 }\n"
+        "    let before = identity(r);\n"
+        "    let a = choose(r, true);\n"
+        "    let b = choose(r, false);\n"
+        "    r.total = 30u64;\n"
+        "    return 1i32 while before.total != 3u64 or a.total != 4u64 or b.count != 4u64;\n"
+        "    var i = 2u64;\n"
+        "    let x = visit(i.ref, true);\n"
+        "    return 2i32 while i != 2u64 or x != 5u64;\n"
+        "    let y = visit(i.ref, false);\n"
+        "    return 3i32 while i != 7u64 or y != 7u64;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-aggregate-guard", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_guarded_load {
     let source =
         "struct Item { first: u64, second: u64, third: u64 }\n"

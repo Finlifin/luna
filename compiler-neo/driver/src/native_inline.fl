@@ -411,6 +411,50 @@ fn forwards_call_error(caller: *FlowGraph, call: FlowNodeId) -> bool {
     false
 }
 
+-- Only an owned result may replace the caller's storage. For every
+-- other legal return, keep the ABI copy at the original call boundary.
+fn can_forward_result(
+    caller: *FlowGraph, call: FlowNodeId, callee: *FlowGraph, root_rid: FlowRegionId,
+    nid: FlowNodeId, hot: FlowNodeHotRow, value: FlowValId, prev_live_root_nid: ?FlowNodeId, size: u32,
+) -> bool {
+    return false while not value.is_node_out();
+    let producer? = FlowNodeId.from_index(value.slot_index()) else { return false; }
+    let row? = callee.hot_row(producer) else { return false; }
+    return false while row.flags.is_dead or row.region != root_rid;
+    if row.op == .stack_slot {
+        return false while row.data != size.as(u64)
+            or not private_result_slot(callee, root_rid, value, nid, size);
+    } else if row.op == .apply_direct {
+        -- Keep the nested call and its private destination. Its
+        -- returned pointer can replace the wrapper result only
+        -- when the complete layout and lifetime are identical.
+        let inner? = callee.decode_packet(producer) else { return false; }
+        let outer? = caller.hot_row(call) else { return false; }
+        return false while prev_live_root_nid != producer or row.result_ty != hot.result_ty
+            or outer.result_ty != row.result_ty or size == 0u32
+            or callee.packet_aux(inner, 1usize) != FLOW_RET_ABI_SRET;
+        let slot? = callee.packet_val_in(inner, 0usize) else { return false; }
+        return false while not slot.is_node_out();
+        let id? = FlowNodeId.from_index(slot.slot_index()) else { return false; }
+        let storage? = callee.hot_row(id) else { return false; }
+        return false while storage.op != .stack_slot or storage.flags.is_dead
+            or storage.flags.is_volatile or storage.region != root_rid
+            or storage.data != size.as(u64)
+            or not private_result_slot(callee, root_rid, slot, nid, size, .writer = producer);
+    } else if row.op == .mem_load {
+        -- A multiword load owns a snapshot even when its source
+        -- aliases a subsequent write. Clone the load at the call,
+        -- never substitute the pointer that produced it.
+        let load? = callee.decode_packet(producer) else { return false; }
+        return false while size <= 8u32 or row.flags.is_volatile
+            or prev_live_root_nid != producer or row.result_ty != hot.result_ty
+            or callee.packet_aux(load, 1usize) != size;
+    } else {
+        return false while row.op != .record_make or row.result_ty != hot.result_ty;
+    }
+    true
+}
+
 -- Check whether a full callee `FlowGraph` (1-region leaf OR multi-region structured
 -- `gamma_branch`/`gamma_switch`/`theta_loop`/`seq_node`/`handle_scope`) is safe to splice
 -- directly into a caller region without invalidating early-return control flow.
@@ -426,7 +470,11 @@ fn is_spliceable_callee_graph(
     used: *Vec<u32>,
     sret: bool,
     allow_guard: bool,
-) -> bool {
+    copy_bytes: *u32,
+    call_limit: usize,
+) -> bool
+where requires separated(used, copy_bytes)
+{
     let root_rid? = callee.root_region.* else { return false; }
     let root_row? = callee.region_row(root_rid) else { return false; }
     var prev_live_root_nid: ?FlowNodeId = null;
@@ -458,7 +506,7 @@ fn is_spliceable_callee_graph(
     }
 
     var checked_forwarding = false;
-    var nested_call = false;
+    var nested_calls = 0usize;
     for i in 0usize..callee.node_count() {
         let nid = FlowNodeId.from_index(i).unwrap();
         let hot? = callee.hot_row(nid) else { continue; }
@@ -483,13 +531,13 @@ fn is_spliceable_callee_graph(
                 if hot.result_ty.term() == TermId.ty_noreturn {
                     return false while not allow_guard;
                 } else {
-                    -- Replacing the wrapper must not multiply call sites.
+                    -- Bound the number of newly exposed direct calls.
                     -- A real call stays in the graph with its original ABI,
                     -- after remapping its symbol into the caller's imports.
-                    return false while not allow_wrapper or nested_call or idx.as(usize) >= callee_imports.len();
+                    return false while not allow_wrapper or nested_calls >= call_limit or idx.as(usize) >= callee_imports.len();
                     let target = callee_imports[idx.as(usize)].*;
                     return false while target == caller.symbol.* or target == callee.symbol.*;
-                    nested_call = true;
+                    nested_calls += 1usize;
                 }
             }
             used.push(idx);
@@ -511,43 +559,15 @@ fn is_spliceable_callee_graph(
             if sret {
                 return false while callee.packet_val_in(pkt, 1usize) != destination;
                 let value? = callee.packet_val_in(pkt, 0usize) else { return false; }
-                return false while not value.is_node_out();
-                let producer? = FlowNodeId.from_index(value.slot_index()) else { return false; }
-                let row? = callee.hot_row(producer) else { return false; }
-                return false while row.flags.is_dead or row.region != root_rid;
-                if row.op == .stack_slot {
-                    let size? = callee.packet_aux(pkt, 1usize) else { return false; }
-                    return false while row.data != size.as(u64)
-                        or not private_result_slot(callee, root_rid, value, nid, size);
-                } else if row.op == .apply_direct {
-                    -- Keep the nested call and its private destination. Its
-                    -- returned pointer can replace the wrapper result only
-                    -- when the complete layout and lifetime are identical.
-                    let size? = callee.packet_aux(pkt, 1usize) else { return false; }
-                    let inner? = callee.decode_packet(producer) else { return false; }
-                    let outer? = caller.hot_row(call) else { return false; }
-                    return false while prev_live_root_nid != producer or row.result_ty != hot.result_ty
-                        or outer.result_ty != row.result_ty or size == 0u32
-                        or callee.packet_aux(inner, 1usize) != FLOW_RET_ABI_SRET;
-                    let slot? = callee.packet_val_in(inner, 0usize) else { return false; }
-                    return false while not slot.is_node_out();
-                    let id? = FlowNodeId.from_index(slot.slot_index()) else { return false; }
-                    let storage? = callee.hot_row(id) else { return false; }
-                    return false while storage.op != .stack_slot or storage.flags.is_dead
-                        or storage.flags.is_volatile or storage.region != root_rid
-                        or storage.data != size.as(u64)
-                        or not private_result_slot(callee, root_rid, slot, nid, size, .writer = producer);
-                } else if row.op == .mem_load {
-                    -- A multiword load owns a snapshot even when its source
-                    -- aliases a subsequent write. Clone the load at the call,
-                    -- never substitute the pointer that produced it.
-                    let size? = callee.packet_aux(pkt, 1usize) else { return false; }
-                    let load? = callee.decode_packet(producer) else { return false; }
-                    return false while size <= 8u32 or row.flags.is_volatile
-                        or prev_live_root_nid != producer or row.result_ty != hot.result_ty
-                        or callee.packet_aux(load, 1usize) != size;
-                } else {
-                    return false while row.op != .record_make or row.result_ty != hot.result_ty;
+                let size? = callee.packet_aux(pkt, 1usize) else { return false; }
+                let actual? = caller.decode_packet(call) else { return false; }
+                let ptr? = caller.packet_val_in(actual, 0usize) else { return false; }
+                return false while not ptr.is_node_out();
+                let slot? = caller.hot_row(FlowNodeId.from_index(ptr.slot_index()).unwrap()) else { return false; }
+                return false while size <= 8u32 or slot.op != .stack_slot or slot.data != size.as(u64);
+                if not can_forward_result(caller, call, callee, root_rid, nid, hot, value, prev_live_root_nid, size) {
+                    return false while actual.state_in.is_empty() or actual.state_out.is_empty();
+                    copy_bytes.* = size;
                 }
             }
 
@@ -1194,6 +1214,7 @@ fn splice_callee_graph_inside_tx(
     callee: *FlowGraph,
     caller_has_drop: bool,
     imports: Slice<u32>,
+    copy_bytes: u32,
 ) -> !DriverErr bool
 where
     requires separated(caller, callee),
@@ -1262,10 +1283,37 @@ where
         }
     }
 
+    var spliced_result = root_exit_opt;
+    if copy_bytes != 0u32 {
+        let src? = root_exit_opt else { return false; }
+        let call? = caller.decode_packet(apply_nid) else { return false; }
+        let dst? = caller.packet_val_in(call, 0usize) else { return false; }
+        var inputs = Vec<StateChainId>.new();
+        var outputs = Vec<StateChainId>.new();
+        for k in 0usize..call.state_in.len_usize() {
+            inputs.push(caller.packet_state_in(call, k).unwrap());
+        }
+        for k in 0usize..call.state_out.len_usize() {
+            outputs.push(caller.packet_state_out(call, k).unwrap());
+        }
+        let data = caller.encode_packet(
+            [dst, src].as_slice(), inputs.as_slice(), Slice<TypeId>.empty(), outputs.as_slice(),
+            [0u32, copy_bytes].as_slice(),
+        );
+        let copy = caller.append_node(
+            FlowNodeHotRow {
+                op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: target_region,
+                result_ty: TypeId.from_term(pool, TermId.ty_unit).unwrap(), data: data,
+            },
+            caller.cold_row(apply_nid).unwrap(), RuntimeEnvId.empty,
+        );
+        root_cloned_nids.push(copy.raw_u32());
+        spliced_result = dst;
+    }
+
     -- Insert spliced root nodes strictly at `apply_nid`'s position in `target_region.nodes`.
     replace_apply_in_region_nodes(caller, target_region, apply_nid, root_cloned_nids.as_slice())!;
 
-    var spliced_result = root_exit_opt;
     if spliced_result.is_none() {
         if callee.region_row(src_root) is srow? do {
             if srow.results.len_usize() >= 1usize {
@@ -1292,8 +1340,21 @@ where
     true
 }
 
+fn trailing_return(graph: *FlowGraph, arm: FlowRegionRow) -> ?FlowNodeId {
+    var pos = arm.nodes.end_usize();
+    while pos > arm.nodes.start_usize() {
+        pos -= 1usize;
+        let id = FlowNodeId.new(graph.extra_word(pos)?)?;
+        let hot = graph.hot_row(id)?;
+        continue while hot.flags.is_dead;
+        return null while hot.op != .early_exit or hot.flags.is_volatile;
+        return id;
+    }
+    null
+}
+
 -- Convert a root-level guard into a value-producing branch. The returning
--- arm contributes its operand. Only the empty arm receives the suffix,
+-- arm contributes its operand. Only the continuing arm receives the suffix,
 -- so it runs exactly once and never on the return path. This is a view
 -- of a callee for one splice: the surrounding transaction rolls it back.
 fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
@@ -1334,13 +1395,15 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
         let l? = graph.region_row(left) else { continue; }
         let r? = graph.region_row(right) else { continue; }
         continue while not l.results.is_empty() or not r.results.is_empty()
-            or not l.args.is_empty() or not r.args.is_empty() or l.owner_node != guard or r.owner_node != guard
-            or l.nodes.is_empty() == r.nodes.is_empty();
-        let taken = if l.nodes.is_empty() { right } else { left }
-        let next = if l.nodes.is_empty() { left } else { right }
+            or not l.args.is_empty() or not r.args.is_empty() or l.owner_node != guard or r.owner_node != guard;
+        let le = trailing_return(graph, l);
+        let re = trailing_return(graph, r);
+        continue while le.is_some() == re.is_some();
+        let taken = if le.is_some() { left } else { right }
+        let next = if le.is_some() { right } else { left }
         var done = graph.region_row(taken).unwrap();
         var rest = graph.region_row(next).unwrap();
-        let stop = FlowNodeId.new(graph.extra_word(done.nodes.end_usize() - 1usize).unwrap()).unwrap();
+        let stop = if le is id? do { id } else { re.unwrap() }
         var early = graph.hot_row(stop).unwrap();
         continue while early.flags.is_dead or early.op != .early_exit or early.flags.is_volatile
             or early.result_ty != exit.result_ty;
@@ -1374,7 +1437,11 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
         graph.try_update_hot_row(stop, early)! { _ => return error DriverErr.CompilationFailed, }
         graph.try_update_hot_row(guard, branch)! { _ => return error DriverErr.CompilationFailed, }
         graph.try_update_hot_row(last, exit)! { _ => return error DriverErr.CompilationFailed, }
-        done.nodes.len -= 1u32;
+        while done.nodes.len > 0u32 {
+            let id = graph.extra_word(done.nodes.end_usize() - 1usize).unwrap();
+            done.nodes.len -= 1u32;
+            break while id == stop.raw_u32();
+        }
         done.results = graph.push_extra_words([value.raw_u32()].as_slice());
         rest.results = graph.push_extra_words([tail.raw_u32()].as_slice());
         rest.state_in = row.state_in;
@@ -1383,6 +1450,9 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
         done.state_out = row.state_out;
         var outer = Vec<u32>.new();
         var suffix = Vec<u32>.new();
+        for k in rest.nodes.start_usize()..rest.nodes.end_usize() {
+            suffix.push(graph.extra_word(k).unwrap());
+        }
         for k in 0usize..end - 1usize {
             let raw = graph.extra_word(begin + k).unwrap();
             let id = FlowNodeId.new(raw).unwrap();
@@ -1432,6 +1502,7 @@ fn try_splice_callee_graph(
     caller_imports: Slice<SymId>,
     pending: *Vec<SymId>,
     .allow_wrapper: bool = true,
+    .call_limit: usize = 1usize,
 ) -> !DriverErr bool
 where
     requires separated(caller, callee_graph),
@@ -1445,14 +1516,14 @@ where
         let tx = callee_graph.begin_tx();
         let attempt = splice_single_exit(
             pool, caller, apply_nid, callee_graph, callee_summary, call_in_loop,
-            callee_imports, caller_imports, pending, .allow_wrapper = allow_wrapper, .guarded = true,
+            callee_imports, caller_imports, pending, .allow_wrapper = allow_wrapper, .guarded = true, .call_limit = call_limit,
         );
         tx.rollback(callee_graph);
         return attempt;
     }
     splice_single_exit(
         pool, caller, apply_nid, callee_graph, callee_summary, call_in_loop,
-        callee_imports, caller_imports, pending, .allow_wrapper = allow_wrapper,
+        callee_imports, caller_imports, pending, .allow_wrapper = allow_wrapper, .call_limit = call_limit,
     )
 }
 
@@ -1468,6 +1539,7 @@ fn splice_single_exit(
     pending: *Vec<SymId>,
     .allow_wrapper: bool = true,
     .guarded: bool = false,
+    .call_limit: usize = 1usize,
 ) -> !DriverErr bool
 where
     requires separated(caller, callee_graph),
@@ -1499,9 +1571,10 @@ where
     -- Tiny indirect-return accessors also shed an entire result copy.
     let allow_guard = call_in_loop or callee_summary.hint.* == .always
         or (sret and callee_graph.node_count() <= 16usize);
+    var copy_bytes = 0u32;
     return false while not is_spliceable_callee_graph(
         caller, apply_nid, callee_graph, callee_imports, allow_wrapper and not callee_summary.is_recursive.*,
-        used.ref, sret, allow_guard,
+        used.ref, sret, allow_guard, copy_bytes.ref, call_limit,
     );
 
     var call_args = Vec<FlowValId>.new();
@@ -1546,6 +1619,7 @@ where
             callee_graph,
             caller_has_drop,
             imports.as_slice(),
+            copy_bytes,
         );
     res match {
         spliced! => {
@@ -1844,6 +1918,44 @@ where
     }
 }
 
+-- A small wrapper can become too large to import after optimizing its
+-- own callees. Keep its pre-expansion graph in a sparse, session-local
+-- table. The original import prefix stays valid because imports only append.
+struct EarlyBody {
+    graph: FlowGraph,
+    summary: InlineSummary,
+}
+
+fn snapshot_wrapper(graph: *FlowGraph, summary: *InlineSummary) -> ?FlowGraph {
+    return null while summary.is_recursive.* or summary.hint.* == .never
+        or summary.inst_cost.* > MAX_INLINE_SLICE_NODES
+        or graph.node_count() > 2usize * MAX_INLINE_SLICE_NODES.as(usize);
+    var calls = 0usize;
+    for i in 0usize..graph.node_count() {
+        let hot = graph.hot_row(FlowNodeId.from_index(i).unwrap()).unwrap();
+        continue while hot.flags.is_dead or hot.op != .apply_direct;
+        calls += 1usize;
+        return null while calls > 3usize;
+    }
+    return null while calls == 0usize;
+    var body = FlowGraph.new(graph.physical_key.*, graph.symbol.*);
+    body.root_region = graph.root_region.*;
+    let _ = body.push_extra_words(graph.extra_slice());
+    for i in 1usize..graph.state_chain_count() {
+        let id = StateChainId.from_index(i).unwrap();
+        let _ = body.push_state_chain(graph.state_chain_kind(id).unwrap());
+    }
+    for i in 0usize..graph.region_count() {
+        let id = FlowRegionId.from_index(i).unwrap();
+        let _ = body.append_region(graph.region_row(id).unwrap());
+    }
+    for i in 0usize..graph.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let _ = body.append_node(graph.hot_row(id).unwrap(), graph.cold_row(id).unwrap(), graph.env_of(id).unwrap());
+    }
+    body
+}
+
 struct InlineRoundResult {
     inlined: u32,
     frame_est: u32,
@@ -1866,11 +1978,14 @@ fn run_cross_cgu_inlining_round(
     callee_graphs: *Vec<?FlowGraph>,
     summaries: *Vec<InlineSummary>,
     dep_hashes: *Vec<Digest128>,
+    early: *Vec<EarlyBody>,
     round: u32,
     .previous_end: usize = 0usize,
     .allow_wrapper: bool = true,
 ) -> !DriverErr InlineRoundResult
 where
+    requires separated(caller, early),
+    requires separated(pool, early),
     requires separated(caller, callee_graphs),
     requires separated(pool, caller),
     requires separated(pool, callee_graphs),
@@ -1894,6 +2009,7 @@ where
         continue while i < previous_end and changed_at[si].* < round;
         let in_loop = region_is_inside_loop(caller, hot.region);
         let callee_sum = summaries.get_ref(si).unwrap();
+        dep_hashes.push(callee_sum.summary_hash.*);
         continue while callee_sum.callee_key.* == caller.physical_key.*;
         let cfg = InlineGateConfig {
             caller_features: caller_features,
@@ -1936,10 +2052,29 @@ where
         if not did_splice {
             did_splice = try_splice_single_call(pool, caller, nid, callee_sum, cfg, in_loop)!;
         }
+        var delta = callee_sum.est_frame_delta_bytes.*;
+        if not did_splice and allow_wrapper and profile == .max_opt {
+            if metas[si].early_idx.* is ei? do {
+                let last = early.len() - 1usize;
+                let _ = early.swap(ei, last);
+                var old = early.pop().unwrap();
+                dep_hashes.push(old.summary.summary_hash);
+                -- The splice only reads the body. Guard folding uses
+                -- a nested transaction that rolls back on every path.
+                let attempt = try_splice_callee_graph(
+                    pool, caller, nid, old.graph.ref, old.summary.ref, cfg, in_loop,
+                    metas[si].import_syms.as_slice(), caller_imports, pending,
+                    .call_limit = if in_loop { 3usize } else { 1usize },
+                );
+                delta = old.summary.est_frame_delta_bytes;
+                early.push(old);
+                let _ = early.swap(ei, last);
+                did_splice = attempt!;
+            }
+        }
         if did_splice {
             round_inlined += 1u32;
-            frame_est = frame_est.saturating_add(callee_sum.est_frame_delta_bytes.*);
-            dep_hashes.push(callee_sum.summary_hash.*);
+            frame_est = frame_est.saturating_add(delta);
         }
     }
     InlineRoundResult { inlined: round_inlined, frame_est: frame_est }
