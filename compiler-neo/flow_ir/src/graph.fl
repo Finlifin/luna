@@ -524,6 +524,14 @@ where
         (required + 7u32) / 8u32 * 8u32
     }
 
+    -- Propagation copies the tag and the error row's largest payload.
+    -- Only older packets use a shared width for success and failure.
+    pub fn err_elim_error_bytes(*self, pkt: FlowPacket) -> ?u32 {
+        let width = self.packet_aux(pkt, 4usize).unwrap_or(self.packet_aux(pkt, 2usize).unwrap_or(8u32));
+        return null while width > 0x7FFF_FFF0u32;
+        8u32 + width
+    }
+
     pub fn packet_aux(*self, pkt: FlowPacket, i: usize) -> ?u32 {
         return null while i >= pkt.aux.len_usize();
         self.extra.get(pkt.aux.start_usize() + i)

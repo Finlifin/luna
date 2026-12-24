@@ -1208,6 +1208,7 @@ where
                     null
                 }
                 if sret_opt is sret_v? do {
+                    let bytes? = graph.err_elim_error_bytes(pkt) else { return error X86CodegenErr.MalformedFlowGraph; }
                     let sret_r = self.try_get_val_vreg(sret_v, RegClass.gpr64)!;
                     self
                         .try_emit_multiword_copy(
@@ -1216,7 +1217,7 @@ where
                             0i32,
                             slot.unwrap(),
                             0i32,
-                            8u32 + payload_w,
+                            bytes,
                             0u16,
                         )!;
                     let sc = self.try_copy_gpr(einst.ref, sret_r)!;

@@ -11164,6 +11164,81 @@ test error_result_storage_covers_all_variants {
     }
 }
 
+test error_propagation_to_sret_uses_the_error_row_width {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let st = [StateChainId.root_io];
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    let key = make_test_cgu_key();
+    for width in [1u32, 8u32, 17u32, u32.MAX] {
+        var g = FlowGraph.new(key.physical, SymId.empty);
+        let out = g.alloc_region_arg_val().unwrap();
+        let src = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([out.raw_u32(), src.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        -- The callee's 64-byte success value need not fit the caller's
+        -- 40-byte destination. Only the tag and error payload cross it.
+        let check = g.append_node(FlowNodeHotRow {
+            op: .err_elim, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([src, out].as_slice(), st.as_slice(), [ty].as_slice(), st.as_slice(),
+                [1u32, 0u32, 64u32, FLOW_RET_ABI_SRET, width].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let ok = FlowValId.out_at(check.raw_u32()).unwrap();
+        let wrap = g.append_node(FlowNodeHotRow {
+            op: .err_wrap, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([ok].as_slice(), st.as_slice(), [ty].as_slice(), st.as_slice(),
+                [0u32, 32u32, 40u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let value = FlowValId.out_at(wrap.raw_u32()).unwrap();
+        let exit = g.append_node(FlowNodeHotRow {
+            op: .early_exit, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([value, out].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                st.as_slice(), [FLOW_RET_ABI_SRET, 40u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        row.nodes = g.push_extra_words([check.raw_u32(), wrap.raw_u32(), exit.raw_u32()].as_slice());
+        row.results = g.push_extra_words([value.raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        let isa = IsaFeatureMask.x86_64_v3();
+        let tpde = compile_flow_tpde(g.ref, TpdeConfig {
+            key: key, hydrate_group: HydrateGroupId.primary, certified_max_frame: 1024u32, features: isa,
+        });
+        let isel = lower_flow_to_mach_x86(g.ref, IselConfig { features: isa });
+        if width == u32.MAX {
+            std.panic.assert(tpde matches error X86CodegenErr.MalformedFlowGraph);
+            std.panic.assert(isel matches error X86CodegenErr.MalformedFlowGraph);
+            continue;
+        }
+        let _ = tpde.unwrap();
+        let mf = isel.unwrap();
+        var bytes = 0u32;
+        for bi in 0usize..mf.block_count() {
+            continue while not mf.blocks.get(bi).unwrap().is_cold;
+            let block = mf.block_inst_slice(MachBlockId.from_index(bi).unwrap());
+            for i in 0usize..block.len() {
+                let id = block[i].*;
+                let inst = mf.inst_row(id).unwrap();
+                continue while not inst.flags.has_mem_write;
+                std.panic.assert_eq(mf.inst_operands(id)[2usize].*.payload, bytes);
+                let stored = X86MachOp.from_code(inst.opcode).unwrap() match {
+                    .mov_mr64 => 8u32,
+                    .mov_mr8 => 1u32,
+                    _ => std.panic.panic("unexpected error payload store"),
+                }
+                bytes += stored;
+            }
+        }
+        std.panic.assert_eq(bytes, 8u32 + width);
+    }
+}
+
 test aggregate_snapshot_elision_requires_an_immediate_nonvolatile_copy {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();

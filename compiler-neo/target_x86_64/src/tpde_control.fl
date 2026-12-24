@@ -259,7 +259,7 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
-        -- `val_in = [err_slot_ptr]`, `aux = [propagates_flag, catch_rid_or_0, payload_width_bytes]`.
+        -- `val_in = [err_slot_ptr, sret_ptr?]`, `aux = [propagates, catch_rid_or_0, ok_w, ret_abi, err_max]`.
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let ev? = graph.packet_val_in(pkt, 0usize) else {
             -- Legacy register-pair fallback (`rax = tag, rdx = payload`).
@@ -311,9 +311,10 @@ where
                 null
             }
             if sret_opt is sret_v? do {
+                let bytes? = graph.err_elim_error_bytes(pkt) else { return error X86CodegenErr.MalformedFlowGraph; }
                 self.code.try_mov_rr64(Gpr64.rsi, Gpr64.r11)!;
                 self.try_materialize_slot_into(self.val_slot_of(sret_v), Gpr64.rdi)!;
-                self.try_emit_multiword_copy(Gpr64.rdi, 0i32, Gpr64.rsi, 0i32, 8u32 + payload_w)!;
+                self.try_emit_multiword_copy(Gpr64.rdi, 0i32, Gpr64.rsi, 0i32, bytes)!;
                 self.code.try_mov_rr64(Gpr64.rax, Gpr64.rdi)!;
             } else if ret_abi == FLOW_RET_ABI_SCALAR {
                 self.code.try_mov_rr64(Gpr64.rax, Gpr64.r11)!;
