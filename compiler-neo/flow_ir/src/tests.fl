@@ -14572,3 +14572,70 @@ test rotation_preserves_zero_trip_values_and_exposes_the_counted_latch {
     std.panic.assert(info.iv_init == start and info.step == 1u64);
     std.panic.assert_eq(rotate.rotate_pretested_loops(g.ref).unwrap(), 0usize);
 }
+
+test byte_stride_keeps_index_checks_and_preserves_address_displacement {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let bit = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let states = Slice<StateChainId>.empty();
+    var g = FlowGraph.new(test_phys_key(98u32), SymId.empty);
+    let base = g.alloc_region_arg_val().unwrap();
+    let limit = g.alloc_region_arg_val().unwrap();
+    let iv = g.alloc_region_arg_val().unwrap();
+    var parent = FlowRegionRow {
+        kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
+        args: g.push_extra_words([base.raw_u32(), limit.raw_u32()].as_slice()),
+        results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+    }
+    let root = g.append_region(parent);
+    g.root_region = root;
+    var body = FlowRegionRow {
+        kind: .theta, purity_bound: .p5, owner_node: null, parent: root,
+        args: g.push_extra_words([iv.raw_u32()].as_slice()),
+        results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+    }
+    let rid = g.append_region(body);
+    var setup = Vec<u32>.new();
+    var inner = Vec<u32>.new();
+    let start = unroll.try_emit_const_int(g.ref, root, word, 3u64, setup.ref)! { _ => std.panic.panic("emit failed"), }
+    let step = unroll.try_emit_const_int(g.ref, root, word, 2u64, setup.ref)! { _ => std.panic.panic("emit failed"), }
+    let p = vectorize.try_emit_ptr_elem(g.ref, rid, word, base, iv, 96u32, -8i32, inner.ref)! { _ => std.panic.panic("emit failed"), }
+    let small = vectorize.try_emit_ptr_elem(g.ref, rid, word, base, iv, 4u32, 0i32, inner.ref)! { _ => std.panic.panic("emit failed"), }
+    let next = unroll.try_emit_int_binary(g.ref, rid, word, .int_add, iv, step, inner.ref)! { _ => std.panic.panic("emit failed"), }
+    let cond = g.append_node(FlowNodeHotRow {
+        op: .scalar_cmp, flags: FlowNodeFlags.PURE_PACKET, region: rid, result_ty: bit,
+        data: g.encode_packet([next, limit].as_slice(), states, [bit].as_slice(), states,
+            [FlowCmpKind.ult.code()].as_slice()),
+    }, w8_cold(), RuntimeEnvId.empty);
+    inner.push(cond.raw_u32());
+    let owner = g.append_node(FlowNodeHotRow {
+        op: .theta_loop, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: word,
+        data: g.encode_packet([start].as_slice(), states, [word].as_slice(), states,
+            [rid.raw_u32(), 1u32].as_slice()),
+    }, w8_cold(), RuntimeEnvId.empty);
+    body.owner_node = owner;
+    body.nodes = g.push_extra_words(inner.as_slice());
+    body.results = g.push_extra_words([FlowValId.out_at(cond.raw_u32()).unwrap().raw_u32(), next.raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(rid, body));
+    setup.push(owner.raw_u32());
+    parent.nodes = g.push_extra_words(setup.as_slice());
+    parent.results = g.push_extra_words([FlowValId.out_at(owner.raw_u32()).unwrap().raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(root, parent));
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert_eq(stride.reduce_loop_strides(g.ref).unwrap(), 1usize);
+    let updated = g.region_row(rid).unwrap();
+    let index = FlowValId.new(g.extra_word(updated.args.start_usize() + 1usize).unwrap()).unwrap();
+    let addr = g.decode_packet(FlowNodeId.from_index(p.slot_index()).unwrap()).unwrap();
+    std.panic.assert_eq(g.packet_aux(addr, 0usize).unwrap(), 1u32);
+    std.panic.assert_eq(g.packet_aux(addr, 1usize).unwrap(), 0xFFFFFFF8u32);
+    std.panic.assert(g.packet_val_in(addr, 1usize) == index);
+    let unchanged = g.decode_packet(FlowNodeId.from_index(small.slot_index()).unwrap()).unwrap();
+    std.panic.assert(g.packet_val_in(unchanged, 1usize) == iv);
+    let entry = g.packet_val_in(g.decode_packet(owner).unwrap(), 1usize).unwrap();
+    std.panic.assert_eq(unroll.flow_const_int_of(g.ref, entry).unwrap(), 288u64);
+    let back = FlowValId.new(g.extra_word(updated.results.start_usize() + 2usize).unwrap()).unwrap();
+    let add = g.decode_packet(FlowNodeId.from_index(back.slot_index()).unwrap()).unwrap();
+    std.panic.assert(g.packet_val_in(add, 0usize) == index);
+    std.panic.assert_eq(unroll.flow_const_int_of(g.ref, g.packet_val_in(add, 1usize).unwrap()).unwrap(), 192u64);
+    std.panic.assert_eq(stride.reduce_loop_strides(g.ref).unwrap(), 0usize);
+}

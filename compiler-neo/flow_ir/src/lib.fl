@@ -168,6 +168,7 @@ pub use tco.{
     try_optimize_tail_calls_and_tre,
 }
 pub use tx.{FlowMark, FlowTx}
+pub use stride.{reduce_loop_strides, try_reduce_loop_strides}
 pub use rotate.{rotate_pretested_loops, try_rotate_pretested_loops}
 pub use unroll.{
     CountedThetaInfo,

@@ -62,6 +62,7 @@ use luna_flow_ir.{
     optimize_tail_calls_and_tre,
     promote_stack_slots_to_ssa,
     rotate_pretested_loops,
+    reduce_loop_strides,
     run_flow_sccp_and_copy_prop,
     slp_vectorize_graph,
     unroll_counted_loops,
@@ -2494,6 +2495,10 @@ fn optimize_flow_midend(
             counters.slp = _slp.bundles_emitted;
             counters.loops = _vloop.loops_vectorized;
             counters.scans = _scan.scan_loops_lifted;
+            counters.scanned = _vloop.loops_scanned;
+            counters.not_counted = _vloop.skipped_not_counted;
+            counters.unsupported = _vloop.skipped_unsupported_op;
+            counters.carried = _vloop.skipped_loop_carried_dep;
             counters.blocked_by_alias = _vloop.skipped_aliasing;
             counters.blocked_by_trap_or_purity = _vloop.skipped_purity_or_trap;
         }
@@ -2507,6 +2512,11 @@ fn optimize_flow_midend(
                 let dmsg = std.fmt.format("unroll_counted_loops failed: {}", e'tag_name);
                 return error fail_midend(fc, decl, "max-opt unroll", dmsg.as_str());
             },
+        }
+        if graph.region_count() > 1usize {
+            counters.reduced = reduce_loop_strides(graph)! {
+                e => return error fail_midend(fc, decl, "max-opt stride", e'tag_name),
+            }.as(u32);
         }
         let _dce_final = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
             e => {

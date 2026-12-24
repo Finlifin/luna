@@ -1,0 +1,227 @@
+-- Strength reduction for native 64-bit element addresses. Carry a byte
+-- offset, never a derived pointer. A final wrap of the unused offset is
+-- harmless and no address is materialized outside its original region.
+use errors.FlowErr;
+use graph.{FlowGraph, FlowRegionRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use lower_iir.verify_flow_graph;
+use luna_base.{ExtraSlice, deliver_domain_alloc}
+use luna_pool.{TermId, TypeId}
+use ops.{FlowIntBinOp, OverflowMode}
+use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.prelude.*;
+use unroll.{flow_const_int_of, try_emit_const_int, try_emit_int_binary, try_encode_packet_raw_tys, try_insert_nodes_before}
+
+struct Stride {
+    index: FlowValId,
+    slot: usize,
+    ty: TypeId,
+    bytes: u32,
+    increment: u64,
+}
+
+fn find_stride(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, rid: FlowRegionId, body: FlowRegionRow,
+) -> ?Stride
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    for j in 0usize..body.nodes.len_usize() {
+        let id = FlowNodeId.new(graph.extra_word(body.nodes.start_usize() + j)?)?;
+        let row = graph.hot_row(id)?;
+        continue while row.flags.is_dead or row.flags.is_volatile or not (row.op matches .ptr_elem);
+        let addr = graph.decode_packet(id)?;
+        let index = graph.packet_val_in(addr, 1usize)?;
+        continue while not index.is_region_arg();
+        let scale = graph.packet_aux(addr, 0usize)?;
+        -- Native SIB addressing already handles the common small strides.
+        continue while scale <= 8u32 or addr.val_in.len != 2u32 or addr.val_out_tys.len != 1u32
+            or addr.state_in.len != 0u32 or addr.state_out.len != 0u32 or addr.aux.len > 2u32;
+        for k in 0usize..body.args.len_usize() {
+            continue while graph.extra_word(body.args.start_usize() + k) != index.raw_u32();
+            let next = FlowValId.new(graph.extra_word(body.results.start_usize() + k + 1usize)?)?;
+            continue while not next.is_node_out();
+            let nid = FlowNodeId.from_index(next.slot_index())?;
+            let hot = graph.hot_row(nid)?;
+            continue while hot.flags.is_dead or hot.flags.is_volatile or hot.region != rid or not (hot.op matches .int_binary);
+            let t = hot.result_ty.term();
+            continue while t != TermId.ty_u64 and t != TermId.ty_usize;
+            let add = graph.decode_packet(nid)?;
+            continue while graph.packet_aux(add, 0usize) != FlowIntBinOp.int_add.code();
+            let ov = graph.packet_aux(add, 1usize)?;
+            continue while ov != OverflowMode.wrapping.code() and ov != OverflowMode.elided_proven.code();
+            let x = graph.packet_val_in(add, 0usize)?;
+            let y = graph.packet_val_in(add, 1usize)?;
+            continue while x != index and y != index;
+            let step? = flow_const_int_of(graph, if x == index { y } else { x }) else { continue; }
+            continue while step == 0u64;
+            return Stride {
+                index: index, slot: k, ty: hot.result_ty, bytes: scale,
+                increment: step.wrapping_mul(scale.as(u64)),
+            }
+        }
+    }
+    null
+}
+
+fn reduce_one(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, owner: FlowNodeId,
+) -> ![AllocErr, FlowErr] usize
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    var hot = graph.hot_row(owner).unwrap();
+    return 0usize while hot.flags.is_dead or hot.flags.is_volatile or not (hot.op matches .theta_loop);
+    let packet = graph.decode_packet(owner).unwrap();
+    let rid = FlowRegionId.new(graph.packet_aux(packet, 0usize).unwrap()).unwrap();
+    var body = graph.region_row(rid).unwrap();
+    -- Limit pressure to one extra register on small carried tuples.
+    return 0usize while body.args.len == 0u32 or body.args.len > 6u32
+        or body.results.len != body.args.len + 1u32 or packet.val_in.len != body.args.len;
+    let stride? = find_stride(graph, rid, body) else { return 0usize; }
+    let offset = graph.alloc_region_arg_val().ok_or(AllocErr.InvalidLayout)!;
+    var hits = 0usize;
+    for j in 0usize..body.nodes.len_usize() {
+        let id = FlowNodeId.new(graph.extra_word(body.nodes.start_usize() + j).unwrap()).unwrap();
+        var row = graph.hot_row(id).unwrap();
+        continue while row.flags.is_dead or row.flags.is_volatile or not (row.op matches .ptr_elem);
+        let addr = graph.decode_packet(id).unwrap();
+        continue while addr.val_in.len != 2u32 or addr.val_out_tys.len != 1u32 or addr.aux.len > 2u32
+            or addr.state_in.len != 0u32 or addr.state_out.len != 0u32
+            or graph.packet_val_in(addr, 1usize) != stride.index or graph.packet_aux(addr, 0usize) != stride.bytes;
+        let base = graph.packet_val_in(addr, 0usize).unwrap();
+        let displacement = graph.packet_aux(addr, 1usize).unwrap_or(0u32);
+        let empty = Slice<StateChainId>.empty();
+        row.data = graph.try_encode_packet([base, offset].as_slice(), empty,
+            [row.result_ty].as_slice(), empty, [1u32, displacement].as_slice())!;
+        graph.try_update_hot_row(id, row)!;
+        hits += 1usize;
+    }
+    return 0usize while hits == 0usize;
+    var setup = Vec<u32, .A = A, .allocator = alloc>.new();
+    let init = graph.packet_val_in(packet, stride.slot).unwrap();
+    let initial = if flow_const_int_of(graph, init) is c? do {
+        try_emit_const_int(graph, hot.region, stride.ty, c.wrapping_mul(stride.bytes.as(u64)), setup.ref)!
+    } else {
+        let scale = try_emit_const_int(graph, hot.region, stride.ty, stride.bytes.as(u64), setup.ref)!;
+        try_emit_int_binary(graph, hot.region, stride.ty, .int_mul, init, scale, setup.ref)!
+    }
+    let delta = try_emit_const_int(graph, hot.region, stride.ty, stride.increment, setup.ref)!;
+    try_insert_nodes_before(graph, hot.region, owner, setup.as_slice())!;
+    var tail = Vec<u32, .A = A, .allocator = alloc>.new();
+    for j in 0usize..body.nodes.len_usize() {
+        tail.try_push(graph.extra_word(body.nodes.start_usize() + j).unwrap())!;
+    }
+    let next = try_emit_int_binary(graph, rid, stride.ty, .int_add, offset, delta, tail.ref)!;
+    body.nodes = graph.try_push_extra_words(tail.as_slice())!;
+    var args = Vec<u32, .A = A, .allocator = alloc>.new();
+    var results = Vec<u32, .A = A, .allocator = alloc>.new();
+    var inputs = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+    results.try_push(graph.extra_word(body.results.start_usize()).unwrap())!;
+    for j in 0usize..body.args.len_usize() {
+        args.try_push(graph.extra_word(body.args.start_usize() + j).unwrap())!;
+        results.try_push(graph.extra_word(body.results.start_usize() + j + 1usize).unwrap())!;
+        inputs.try_push(graph.packet_val_in(packet, j).unwrap())!;
+    }
+    args.try_push(offset.raw_u32())!;
+    results.try_push(next.raw_u32())!;
+    inputs.try_push(initial)!;
+    body.args = graph.try_push_extra_words(args.as_slice())!;
+    body.results = graph.try_push_extra_words(results.as_slice())!;
+    graph.try_update_region_row(rid, body)!;
+    var reads = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+    var writes = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+    var outputs = Vec<u32, .A = A, .allocator = alloc>.new();
+    var aux = Vec<u32, .A = A, .allocator = alloc>.new();
+    for j in 0usize..packet.state_in.len_usize() { reads.try_push(graph.packet_state_in(packet, j).unwrap())!; }
+    for j in 0usize..packet.state_out.len_usize() { writes.try_push(graph.packet_state_out(packet, j).unwrap())!; }
+    for j in 0usize..packet.val_out_tys.len_usize() {
+        outputs.try_push(graph.extra_word(packet.val_out_tys.start_usize() + j).unwrap())!;
+    }
+    for j in 0usize..packet.aux.len_usize() { aux.try_push(graph.packet_aux(packet, j).unwrap())!; }
+    hot.data = try_encode_packet_raw_tys(graph, inputs.as_slice(), reads.as_slice(), outputs.as_slice(),
+        writes.as_slice(), aux.as_slice())!;
+    graph.try_update_hot_row(owner, hot)!;
+    hits
+}
+fn reduce_all(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] usize
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    var count = 0usize;
+    let end = graph.node_count();
+    for i in 0usize..end {
+        let hits = reduce_one(graph, FlowNodeId.from_index(i).unwrap())!;
+        count += hits;
+    }
+    count
+}
+
+pub fn try_reduce_loop_strides(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    let tx = graph.begin_tx();
+    let res = reduce_all(graph);
+    res match {
+        report! => {
+            let vres = verify_flow_graph(graph);
+            vres match {
+                _! => {
+                    tx.commit(graph);
+                    report
+                },
+                error e => {
+                    tx.rollback(graph);
+                    error e
+                },
+            }
+        },
+        error e => {
+            tx.rollback(graph);
+            error e
+        },
+    }
+}
+
+pub fn reduce_loop_strides(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> !DecideAllocErr(alloc) !FlowErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    deliver_domain_alloc<alloc>(FlowErr, try_reduce_loop_strides(graph))
+}

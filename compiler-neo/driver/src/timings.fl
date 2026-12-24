@@ -51,6 +51,11 @@ struct OptStats {
     loops: u32 = 0u32,
     scans: u32 = 0u32,
     unrolled: u32 = 0u32,
+    reduced: u32 = 0u32,
+    scanned: u32 = 0u32,
+    not_counted: u32 = 0u32,
+    unsupported: u32 = 0u32,
+    carried: u32 = 0u32,
     blocked_by_alias: u32 = 0u32,
     blocked_by_trap_or_purity: u32 = 0u32,
 }
@@ -61,10 +66,12 @@ impl OptStats {
         eprintln(
             "opt-stats phase={} sym={} decl={} slots_promoted={} loop_guards_eliminated={} bce_hoisted={} "
             "licm_hoisted={} slp_packed={} loop_vectorized={} scan_vectorized={} loop_unrolled={} "
-            "loop_blocked_alias={} loop_blocked_trap_or_purity={} loops_rotated={}",
+            "loop_blocked_alias={} loop_blocked_trap_or_purity={} loops_rotated={} "
+            "strides_reduced={} loops_scanned={} loop_not_counted={} loop_unsupported={} loop_carried_dep={}",
             phase, sym.raw_u32(), decl.raw_u32(), self.slots, self.loop_guards, self.bounds_hoisted,
             self.invariants, self.slp, self.loops, self.scans, self.unrolled, self.blocked_by_alias,
-            self.blocked_by_trap_or_purity, self.rotated,
+            self.blocked_by_trap_or_purity, self.rotated, self.reduced, self.scanned, self.not_counted,
+            self.unsupported, self.carried,
         )! {
             _ => {},
         }
