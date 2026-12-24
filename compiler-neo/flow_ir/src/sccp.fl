@@ -2213,6 +2213,74 @@ where
     null
 }
 
+-- An unsigned comparison may be repeated after ABI canonicalization.
+-- Strip a mask only when it preserves every bit of its source and
+-- the destination can represent the full source domain.
+fn unsigned_source(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId,
+) -> ?FlowValId
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    let (width, signed) = scalar_int_info(val_type_of(graph, v)?)?;
+    return null while signed or width < 8u32;
+    let id = FlowNodeId.from_index(v.slot_index())?;
+    let hot = graph.hot_row(id)?;
+    return v while hot.op != .int_binary or hot.flags.is_dead or hot.flags.is_volatile
+        or not hot.flags.no_trap or hot.flags.has_state_edge or hot.flags.has_dialect_ext;
+    let p = graph.decode_packet(id)?;
+    return v while p.val_in.len != 2u32 or p.aux.len != 2u32
+        or graph.packet_aux(p, 0usize) != FlowIntBinOp.bit_and.code()
+        or graph.packet_aux(p, 1usize) != OverflowMode.wrapping.code();
+    for i in 0usize..2usize {
+        let input = graph.packet_val_in(p, i)?;
+        let (bits, negative)? = scalar_int_info(val_type_of(graph, input)?) else { continue; }
+        continue while negative or bits < 8u32 or bits > width;
+        let mask = graph.packet_val_in(p, 1usize - i)?;
+        return input while flow_const_int_of(graph, mask) == mask_to_width(u64.MAX, bits);
+    }
+    v
+}
+
+fn equal_unsigned_values(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, lhs: FlowValId, rhs: FlowValId,
+) -> bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    let a? = unsigned_source(graph, lhs) else { return false; }
+    let b? = unsigned_source(graph, rhs) else { return false; }
+    return true while a == b;
+    let x? = flow_const_int_of(graph, a) else { return false; }
+    let y? = flow_const_int_of(graph, b) else { return false; }
+    let (wa, _) = scalar_int_info(val_type_of(graph, a).unwrap()).unwrap();
+    let (wb, _) = scalar_int_info(val_type_of(graph, b).unwrap()).unwrap();
+    x == y and mask_to_width(x, wa.min(wb)) == x
+}
+
+-- A guard used as data can be the identity of AND or OR. Forward the
+-- other typed boolean without changing either operand's evaluation.
+fn guarded_boolean_identity(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, id: FlowNodeId, hot: FlowNodeHotRow,
+) -> ?FlowValId
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    return null while hot.result_ty.term() != TermId.ty_bool or hot.flags.has_dialect_ext;
+    let pkt = graph.decode_packet(id)?;
+    return null while pkt.val_in.len != 2u32 or pkt.aux.len != 1u32;
+    let op = graph.packet_aux(pkt, 0usize)?;
+    return null while op != 1u32 and op != 2u32;
+    for k in 0usize..2usize {
+        let input = graph.packet_val_in(pkt, k)?;
+        let other = graph.packet_val_in(pkt, 1usize - k)?;
+        continue while val_type_of(graph, input) != hot.result_ty or val_type_of(graph, other) != hot.result_ty;
+        let def = FlowNodeId.from_index(input.slot_index())?;
+        continue while graph.op_of(def) != FlowOpKind.scalar_cmp;
+        if guard_in_region(graph, hot.region, input) is known? do {
+            return other while known == (op == 1u32);
+        }
+    }
+    null
+}
+
 -- Distinct inlined tests can still compare the same values. Keep exact
 -- comparison matching for floating point: NaNs preclude integer inversion.
 fn comparison_agrees(
@@ -2237,6 +2305,12 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         x.kind
     } else if same_guard_value(graph, x.lhs, y.rhs) and same_guard_value(graph, x.rhs, y.lhs) {
         x.kind.swap_operands()
+    } else if (x.kind matches .ule or .ult or .uge or .ugt)
+        and (x.kind == y.kind or x.kind == y.kind.invert())
+        and equal_unsigned_values(graph, x.lhs, y.lhs)
+        and equal_unsigned_values(graph, x.rhs, y.rhs)
+    {
+        x.kind
     } else {
         return null;
     }
@@ -2375,7 +2449,13 @@ where
             or hot.op.code() == FlowOpKind.err_elim.code();
         continue while hot.region.index() >= region_exec.len() or not region_exec[hot.region.index()].*;
 
-        node_lat[i].* match {
+        var fact = node_lat[i].*;
+        if cfg.enable_path_refinement and hot.op == .bool_logic and (fact matches .overdefined) {
+            if guarded_boolean_identity(graph, nid, hot) is target? do {
+                fact = LatVal.copy_of { target: target }
+            }
+        }
+        fact match {
             .const_int { value: c, ty: _ } => {
                 var folded = hot;
                 folded.op = .const_int;
