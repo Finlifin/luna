@@ -120,6 +120,14 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                     }
                 },
 
+                .error_elim => {
+                    -- Pattern/expression pairs precede the handler table.
+                    -- Each entry pairs a relocatable error type with a
+                    -- body-local match plan, including absent plans.
+                    let count = self.number(at + 4usize)!;
+                    return error BodyErr.InvalidWireData while count > (tags.len() - at - 5usize) / 2usize;
+                    series(tags, at + 5usize, count, 2usize, .term)!;
+                },
                 .effect_handle => {
                     let handlers = self.number(at)!;
                     let outer = self.number(at + 1usize)!;
@@ -277,4 +285,26 @@ test anonymous_pattern_fields_and_decision_paths_are_ordinals {
     }
     std.panic.assert(tags.get(path.start_usize() + 4usize) == Word.raw);
     std.panic.assert(tags.get(b.body.extra.len()) == Word.raw);
+}
+
+test error_handlers_relocate_only_the_type_column {
+    var b = builder.BodyIrBuilder.new(tests.owner());
+    let value = b.push_expr(body_ids.RawOp.lit_i64, 1u64, tests.num());
+    let packet = [
+        operands.BodyOperand.absent, operands.BodyOperand.absent,
+        operands.BodyOperand.absent, operands.BodyOperand.absent,
+        operands.BodyOperand.word(2u32),
+        operands.BodyOperand.term(tests.num().core), operands.BodyOperand.absent,
+        operands.BodyOperand.term(tests.num().core), operands.BodyOperand.absent,
+    ];
+    let _ = b.packet_expr(body_ids.RawOp.error_elim, .expr(value), packet.as_slice(), tests.num()).unwrap();
+    let tags = b.body.extra_tags()! {
+        _ => std.panic.panic("error handler tags"),
+    }
+    for i in 0usize..9usize {
+        let expected = if i == 5usize or i == 7usize { Word.term } else { Word.raw }
+        std.panic.assert(tags.get(i) == expected);
+    }
+    b.body.extra.get_ref(4usize).unwrap().* = 3u32;
+    std.panic.assert(b.body.extra_tags() matches error BodyErr.InvalidWireData);
 }
