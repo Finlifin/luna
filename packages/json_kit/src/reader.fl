@@ -1,7 +1,7 @@
 use attrs.compilation.{cold, inline_always}
 use builtin.mem.NonNull;
 use errors.{JsonErr, detach_deserialize_err, json_err_to_deserialize_err, num_err_as_deserialize_err, num_err_to_deserialize_err}
-use fast_num.{parse_f32_ptr, parse_f64_fast_inline, parse_f64_ptr, parse_i64_fast_inline, parse_int_ptr, parse_u64_fast_inline}
+use fast_num.{NumParseErr, parse_f32_ptr, parse_f64_fast_inline, parse_f64_ptr, parse_i64_fast_inline, parse_int_ptr, parse_u64_fast_inline}
 use luts.{HEX_VAL_LUT, UNESC_CHAR_LUT}
 use parser.{json_raw_str_equals, push_utf8_codepoint}
 use scanner.decode_hex4_digit;
@@ -946,29 +946,20 @@ impl JsonRawReader {
                 v.wrapping_add(0i64)
             },
             'f64 => {
-                var out: f64 = 0.0;
-                let fast = unsafe { parse_f64_fast_inline(p, e, out.ref) }
-                fast match {
-                    fast_p? => {
-                        self.pos.* = fast_p;
-                        return out;
-                    },
-                    null => {},
-                }
-                let (v, np) = unsafe { parse_f64_ptr(p, e) } match {
+                let (v, next) = unsafe { parse_float_ptr(f64, p, e) } match {
                     ok! => ok,
                     error err => return error num_err_as_deserialize_err(err),
                 }
-                self.pos.* = np;
-                f64.from_bits(v.to_bits().wrapping_add(0u64))
+                self.pos.* = next;
+                v
             },
             'f32 => {
-                let (v, np) = unsafe { parse_f32_ptr(p, e) } match {
+                let (v, next) = unsafe { parse_float_ptr(f32, p, e) } match {
                     ok! => ok,
                     error err => return error num_err_as_deserialize_err(err),
                 }
-                self.pos.* = np;
-                f32.from_bits(v.to_bits().wrapping_add(0u32))
+                self.pos.* = next;
+                v
             },
             'u32 => {
                 let (v, np) = unsafe { parse_int_ptr(u32, p, e) } match {
@@ -1478,5 +1469,18 @@ impl JsonRawReader {
         self.skip_value(depth, max_depth)!;
         let end = self.pos.*;
         (start, end)
+    }
+}
+
+^inline_always
+pub unsafe fn parse_float_ptr(comptime T: Type, p: *u8, end: *u8) -> &p !NumParseErr Tuple<T, *u8>
+where requires T == f32 or T == f64
+{
+    inline if T == f32 {
+        parse_f32_ptr(p, end)
+    } else {
+        var value = 0.0f64;
+        if parse_f64_fast_inline(p, end, value.ref) is next? do { return (value, next); }
+        parse_f64_ptr(p, end)
     }
 }
