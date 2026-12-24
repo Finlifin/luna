@@ -28,7 +28,7 @@ use mem2reg_scan.{
     value_ty_of,
     verify_dominating_defs_in_region,
 }
-use mem2reg_snapshot.try_split_snapshots;
+use mem2reg_snapshot.{try_split_private_fields, try_split_snapshots}
 use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind}
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -1018,6 +1018,7 @@ where
 {
     let root_rid? = graph.root_region.* else { return Mem2RegReport.EMPTY; }
     try_split_snapshots(graph, root_rid)!;
+    try_split_private_fields(graph, root_rid)!;
     var slots = scan_promotable_slots(graph)!;
     return Mem2RegReport.EMPTY while slots.is_empty();
 

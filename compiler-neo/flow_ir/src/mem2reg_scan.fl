@@ -43,7 +43,6 @@ impl Mem2RegReport {
 
 struct SlotInfo {
     nid: FlowNodeId,
-    slot_val: FlowValId,
     default_ty: TypeId,
     width_hint: u32,
     integer_loads: bool,
@@ -59,9 +58,19 @@ impl SlotInfo {
 }
 
 fn find_slot_index(slots: Slice<SlotInfo>, val: FlowValId) -> ?usize {
-    for i in 0usize..slots.len() {
-        if slots[i].*.slot_val.raw_u32() == val.raw_u32() {
-            return i;
+    return null while not val.is_node_out();
+    -- scan_promotable_slots visits nodes in ascending ID order.
+    var lo = 0usize;
+    var hi = slots.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        let index = slots[mid].nid.*.index();
+        if index < val.slot_index() {
+            lo = mid + 1usize;
+        } else if index > val.slot_index() {
+            hi = mid;
+        } else {
+            return mid;
         }
     }
     null
@@ -404,14 +413,12 @@ where
         let hot? = graph.hot_row(nid) else { continue; }
         continue while hot.flags.is_dead;
         continue while hot.op.code() != FlowOpKind.stack_slot.code();
-        let sval = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
         let slot_in_catch =
             hot.region.index() < in_catch_subtree.len() and in_catch_subtree[hot.region.index()].*;
         slots
             .try_push(
                 SlotInfo {
                     nid: nid,
-                    slot_val: sval,
                     default_ty: hot.result_ty,
                     width_hint: 0u32,
                     integer_loads: true,
