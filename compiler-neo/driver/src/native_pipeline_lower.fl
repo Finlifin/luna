@@ -189,6 +189,8 @@ fn lower_batch(
 }
 
 struct LoweredFlowMeta {
+    direct_calls: u32 = 0u32,
+    component: ?u32 = null,
     early_idx: ?usize = null,
     unit_idx: usize,
     atom_id: CguAtomId,
@@ -498,6 +500,60 @@ fn fold_byte_predicate(
     graph.* = lowered.graph;
 }
 
+-- Import tables also contain addresses and constants. Only count
+-- surviving direct calls. Multiple sites remain distinct until pricing.
+fn collect_call_sites(
+    graph: *FlowGraph, caller: usize, imports: Slice<SymId>, sites: *Vec<Tuple<u32, SymId>>,
+) {
+    for i in 0usize..graph.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot? = graph.hot_row(id) else { continue; }
+        continue while hot.flags.is_dead or hot.op != .apply_direct;
+        let pkt? = graph.decode_packet(id) else { continue; }
+        let index? = graph.packet_aux(pkt, 0usize) else { continue; }
+        continue while index.as(usize) >= imports.len();
+        sites.push((caller.as(u32), imports[index.as(usize)].*));
+    }
+}
+
+fn order_inline_sites(
+    positions: *std.collections.HashMap<SymId, usize>,
+    sites: Slice<Tuple<u32, SymId>>,
+    count: usize,
+    frequencies: *Vec<u32>,
+) -> !DriverErr luna_hydrate.SccDecomposition {
+    var edges = Vec<Tuple<u32, u32>>.with_capacity(sites.len());
+    for _ in 0usize..count { frequencies.push(0u32); }
+    for i in 0usize..sites.len() {
+        let (from, sym) = sites[i].*;
+        let dest? = positions.get(sym) else { continue; }
+        let prior = frequencies.get(dest).unwrap();
+        frequencies.set(dest, prior.saturating_add(1u32));
+        edges.push((from, dest.as(u32)));
+    }
+    let calls = luna_hydrate.CallGraphCsr.from_edge_pairs(count, edges.as_slice())! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    luna_hydrate.compute_tarjan_scc(calls.ref)! { _ => error DriverErr.CompilationFailed, }
+}
+
+test inline_order_visits_callees_before_recursive_components {
+    var positions = std.collections.HashMap<SymId, usize>.new();
+    let a = SymId.new(1u32).unwrap();
+    let b = SymId.new(2u32).unwrap();
+    let leaf = SymId.new(3u32).unwrap();
+    let _ = positions.insert(a, 0usize);
+    let _ = positions.insert(b, 1usize);
+    let _ = positions.insert(leaf, 2usize);
+    let sites = [(0u32, b), (1u32, a), (1u32, leaf), (1u32, leaf), (0u32, SymId.empty)];
+    var uses = Vec<u32>.new();
+    let plan = order_inline_sites(positions.ref, sites.as_slice(), 3usize, uses.ref).unwrap();
+    std.panic.assert_eq(plan.node_to_scc[0usize].*, plan.node_to_scc[1usize].*);
+    std.panic.assert_eq(plan.scc_members[0usize].*, 2u32);
+    std.panic.assert_eq(uses[2usize].*, 2u32);
+    std.panic.assert_eq(uses[1usize].*, 1u32);
+}
+
 fn run_inlining_rounds(
     fc: *Fcu,
     data: *RodataTable,
@@ -505,6 +561,7 @@ fn run_inlining_rounds(
     metas: *Vec<LoweredFlowMeta>,
     flows: *Vec<?FlowGraph>,
     unit_syms: Slice<SymId>,
+    sites: Slice<Tuple<u32, SymId>>,
     summaries: *Vec<InlineSummary>,
     early: *Vec<native_inline.EarlyBody>,
     features: PipelineIsaMask,
@@ -535,6 +592,14 @@ where
         changed_at.push(0u32);
         scanned.push(0usize);
     }
+    -- Process callees before callers in every round without changing the
+    -- physical unit order. Do not expand edges within a recursive SCC.
+    var uses = Vec<u32>.with_capacity(metas.len());
+    let schedule = order_inline_sites(positions.ref, sites, metas.len(), uses.ref)!;
+    for i in 0usize..metas.len() {
+        metas[i].component.* = schedule.node_to_scc[i].*;
+        metas[i].direct_calls.* = uses[i].*;
+    }
     -- Prefer optimized leaves before exposing nested calls in the caller.
     -- Switching eligibility invalidates every cached rejection once.
     -- Leave a final opportunity for wrappers even when leaf inlining
@@ -542,7 +607,8 @@ where
     var wrapper_start = MAX_INLINE_ROUNDS - 1u32;
     for round in 0u32..MAX_INLINE_ROUNDS {
         var any_inlined = false;
-        for i in 0usize..metas.len() {
+        for step in 0usize..metas.len() {
+            let i = schedule.scc_members[step].*.as(usize);
             if round > 0u32 and round != wrapper_start and changed_at.get(i).unwrap() < round {
                 let imports = metas[i].import_syms;
                 var dirty = false;
@@ -586,6 +652,7 @@ where
                 deps.ref,
                 early,
                 round,
+                .caller_component = m.component.*,
                 .previous_end = previous_end,
                 .allow_wrapper = round >= wrapper_start,
             )! {
@@ -711,6 +778,7 @@ where
     let default_aug_hash = default_plan.compute_augment_hash(fc.strings);
 
     -- Phase 1: Lower every IirUnit -> structured RVSDG FlowGraph and (when optimizing) build InlineSummary.
+    var sites = Vec<Tuple<u32, SymId>>.new();
     var metas = Vec<LoweredFlowMeta>.with_capacity(units.len());
     var flows = Vec<?FlowGraph>.with_capacity(units.len());
     var unit_syms = Vec<SymId>.with_capacity(if run_inlining { units.len() } else { 0usize });
@@ -836,6 +904,7 @@ where
                     flow_features,
                     low.call_facts.local_frame_est_bytes,
                 );
+            collect_call_sites(low.graph.ref, metas.len(), low.import_syms.as_slice(), sites.ref);
             unit_syms.push(sym);
             summaries.push(inline_sum);
         }
@@ -877,6 +946,7 @@ where
             metas.ref,
             flows.ref,
             unit_syms.as_slice(),
+            sites.as_slice(),
             summaries.ref,
             early.ref,
             req_features,

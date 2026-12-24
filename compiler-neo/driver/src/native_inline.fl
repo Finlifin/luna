@@ -2090,16 +2090,36 @@ derive Clone, Copy for InlineRoundResult;
 -- pass through the regular feature, frame and recursion gates.
 const CALLER_GROWTH_LIMIT: usize = 8usize * DEFAULT_INLINE_COST_BUDGET.as(usize);
 
-pure fn site_budget(live: usize, in_loop: bool) -> u32 {
+-- Constant operands enable folding, while a private address gives
+-- scalar promotion a chance to remove the materialized argument.
+-- These signals affect price only. They do not constitute alias proofs.
+fn has_specializable_argument(caller: *FlowGraph, call: FlowNodeId) -> bool {
+    let pkt? = caller.decode_packet(call) else { return false; }
+    for i in 0usize..pkt.val_in.len_usize() {
+        let arg? = caller.packet_val_in(pkt, i) else { continue; }
+        continue while not arg.is_node_out();
+        let id? = FlowNodeId.from_index(arg.slot_index()) else { continue; }
+        let op? = caller.op_of(id) else { continue; }
+        return true while op matches .const_int or .const_float or .stack_slot;
+    }
+    false
+}
+
+pure fn site_budget(live: usize, in_loop: bool, .discount: bool = false) -> u32 {
     let reserve = if in_loop { 0usize } else { DEFAULT_INLINE_COST_BUDGET.as(usize) }
     let left = (CALLER_GROWTH_LIMIT - reserve).saturating_sub(live);
     let unit = if in_loop { left / 4usize } else { left }
-    unit.min(DEFAULT_INLINE_COST_BUDGET.as(usize)).as(u32)
+    let ceiling = if discount {
+        DEFAULT_INLINE_COST_BUDGET + DEFAULT_INLINE_COST_BUDGET / 2u32
+    } else { DEFAULT_INLINE_COST_BUDGET }
+    unit.min(ceiling.as(usize)).as(u32)
 }
 
 test cumulative_inline_budget_reserves_loop_capacity {
     std.panic.assert_eq(site_budget(0usize, false), DEFAULT_INLINE_COST_BUDGET);
     let busy = CALLER_GROWTH_LIMIT - 32usize;
+    std.panic.assert(site_budget(0usize, false, .discount = true) > DEFAULT_INLINE_COST_BUDGET);
+    std.panic.assert_eq(site_budget(busy, false, .discount = true), 0u32);
     std.panic.assert_eq(site_budget(busy, false), 0u32);
     std.panic.assert_eq(site_budget(busy, true), 8u32);
     std.panic.assert_eq(site_budget(CALLER_GROWTH_LIMIT + 1usize, true), 0u32);
@@ -2122,6 +2142,7 @@ fn run_cross_cgu_inlining_round(
     dep_hashes: *Vec<Digest128>,
     early: *Vec<EarlyBody>,
     round: u32,
+    .caller_component: ?u32 = null,
     .previous_end: usize = 0usize,
     .allow_wrapper: bool = true,
 ) -> !DriverErr InlineRoundResult
@@ -2154,6 +2175,7 @@ where
         continue while imp_idx >= caller_imports.len();
         let callee_sym = caller_imports[imp_idx].*;
         let si? = positions.get(callee_sym) else { continue; }
+        continue while caller_component.is_some() and caller_component == metas[si].component.*;
         -- Only old sites can reuse a rejection from an earlier round.
         continue while i < previous_end and changed_at[si].* < round;
         let in_loop = region_is_inside_loop(caller, hot.region);
@@ -2161,8 +2183,10 @@ where
         dep_hashes.push(callee_sum.summary_hash.*);
         continue while callee_sum.callee_key.* == caller.physical_key.*;
         let before = caller.node_count();
+        let discounted = profile == .max_opt and not caller_is_cold and not callee_sum.is_recursive.*
+            and (metas[si].direct_calls.* == 1u32 or has_specializable_argument(caller, nid));
         let available = if profile == .max_opt {
-            site_budget(live, in_loop)
+            site_budget(live, in_loop, .discount = discounted)
         } else {
             DEFAULT_INLINE_COST_BUDGET
         }
@@ -2197,6 +2221,7 @@ where
                             caller_imports,
                             pending,
                             .allow_wrapper = allow_wrapper,
+                            .call_limit = if discounted and in_loop { 2usize } else { 1usize },
                         );
                     if allow_wrapper and profile == .max_opt {
                         splice_res match {
