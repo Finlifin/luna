@@ -462,7 +462,7 @@ fn resolve_layout(fc: *Fcu, world: *PoolLayoutWorld, id: TermId, input: ?UnitInp
     null
 }
 
-fn slot_layout(fc: *Fcu, world: *PoolLayoutWorld, t: TermId) -> ?TypeLayout {
+fn slot_layout(fc: *Fcu, world: *PoolLayoutWorld, t: TermId, input: ?UnitInput) -> ?TypeLayout {
     if fc.pool.tag_of(t) == RawTermTag.nominal_nullary {
         let decl = DeclId.new(fc.pool.data_of(t))?;
         let registered = fc.layout(decl)! {
@@ -472,10 +472,10 @@ fn slot_layout(fc: *Fcu, world: *PoolLayoutWorld, t: TermId) -> ?TypeLayout {
             return cached;
         }
     }
-    resolve_layout(fc, world, t, null)
+    resolve_layout(fc, world, t, input)
 }
 
-fn frame_bytes(fc: *Fcu, body: *BodyIr, subst: Slice<TypeRef>) -> ?u64 {
+fn frame_bytes(fc: *Fcu, body: *BodyIr, subst: Slice<TypeRef>, input: ?UnitInput) -> ?u64 {
     let word = fc.target.*.pointer_bytes().as(u32);
     let locals = body.locals_slice();
     var raw_slots = Vec<TypeRef>.new();
@@ -497,11 +497,11 @@ fn frame_bytes(fc: *Fcu, body: *BodyIr, subst: Slice<TypeRef>) -> ?u64 {
         }
         slots.push(concrete);
     }
-    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = word);
+    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = word, .query_option_cases = input.is_some());
     var total = 0u64;
     var max_align = word;
     for i in 0usize..slots.len() {
-        let item = slot_layout(fc, world.ref, slots[i].*)?;
+        let item = slot_layout(fc, world.ref, slots[i].*, input)?;
         total = align_up(total, item.align)?.checked_add(item.size)?;
         max_align = max_align.max(item.align);
     }
@@ -615,7 +615,7 @@ fn inspect_body_stack(
     depth: u32,
 ) -> StackBoundResult where quote fc: *Fcu {
     return .unbounded while body.flags.*.has_async_effect;
-    let own? = frame_bytes(fc, body, subst) else { return .unbounded; }
+    let own? = frame_bytes(fc, body, subst, input) else { return .unbounded; }
     var max_callee = 0u64;
     for i in 0usize..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
