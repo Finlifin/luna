@@ -1,0 +1,117 @@
+use errors.MachErr;
+use frame.compute_frame_layout;
+use ids.{MachBlockId, PReg, PhysLoc, VReg}
+use ir.{EditMove, FrameBudget, MachFunc, MachOperand, RegTargetConfig, SpillSlotDesc}
+use luna_base.SymId;
+use std.prelude.*;
+
+test short_frame_offsets_move_spill_colors_as_units {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block(.loop_depth = 1u16).unwrap();
+    let fixed = f.add_spill_slot(SpillSlotDesc {
+        size_bytes: 112u32, align_bytes: 8u32, kind: .local_var,
+    }).unwrap();
+    let local = f.add_spill_slot(SpillSlotDesc {
+        size_bytes: 16u32, align_bytes: 8u32, kind: .local_var, discard_if_unused: true,
+    }).unwrap();
+    let first = f.add_spill_slot(SpillSlotDesc {
+        size_bytes: 8u32, align_bytes: 8u32, kind: .spill, live_start: 1u32, live_end: 3u32,
+    }).unwrap();
+    let second = f.add_spill_slot(SpillSlotDesc {
+        size_bytes: 8u32, align_bytes: 8u32, kind: .spill, live_start: 4u32, live_end: 6u32,
+    }).unwrap();
+    let ops = [MachOperand.slot_ref(local, .gpr64)];
+    let addr = f.push_inst(3u16, ops.as_slice()).unwrap();
+    let args = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [addr].as_slice(), args, blocks, blocks, args).unwrap();
+    let reg = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
+    let home = PhysLoc.from_stack(second.raw_u32()).unwrap();
+    f.edits.push(EditMove {
+        block: entry, pos_in_block: 0u32, before_inst: true, reg_class: .gpr64, src: reg, dst: home,
+    });
+    f.edits.push(EditMove {
+        block: entry, pos_in_block: 0u32, before_inst: false, reg_class: .gpr64, src: home, dst: reg,
+    });
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    f.budget = FrameBudget { certified_max_bytes: 160u32 }
+    for _ in 0usize..2usize {
+        let frame = compute_frame_layout(f.ref, target).unwrap();
+        std.panic.assert_eq(frame.total_frame_bytes, 160u32);
+        std.panic.assert_eq(frame.reused_spill_slots, 1u32);
+        std.panic.assert_eq(frame.spill_bytes, 8u32);
+        std.panic.assert_eq(f.spill_slots[fixed.index()].rbp_offset.*, -112i32);
+        std.panic.assert_eq(f.spill_slots[first.index()].rbp_offset.*, -120i32);
+        std.panic.assert_eq(f.spill_slots[second.index()].rbp_offset.*, -120i32);
+        std.panic.assert_eq(f.spill_slots[local.index()].rbp_offset.*, -136i32);
+    }
+    f.budget = FrameBudget { certified_max_bytes: 159u32 }
+    let rejected = compute_frame_layout(f.ref, target);
+    std.panic.assert(rejected matches error MachErr.FrameBoundExceeded { actual: 160u32, limit: 159u32 });
+}
+
+test short_frame_offsets_protect_existing_fields_and_static_cost {
+    for field in [0i32, 8i32, 16i32] {
+        var f = MachFunc.new(SymId.empty);
+        let hot = f.add_block(.loop_depth = 2u16).unwrap();
+        let cold = f.add_block(.is_cold = true, .loop_depth = 3u16).unwrap();
+        let _ = f.add_spill_slot(SpillSlotDesc {
+            size_bytes: 120u32, align_bytes: 8u32, kind: .osdc_drop_frame,
+        }).unwrap();
+        let array = f.add_spill_slot(SpillSlotDesc {
+            size_bytes: 16u32, align_bytes: 8u32, kind: .local_var, discard_if_unused: true,
+        }).unwrap();
+        let value = f.add_spill_slot(SpillSlotDesc {
+            size_bytes: 8u32, align_bytes: 8u32, kind: .local_var, discard_if_unused: true,
+        }).unwrap();
+        let read = f.push_inst(3u16, [MachOperand.slot_ref(value, .gpr64)].as_slice()).unwrap();
+        let ops = [MachOperand.slot_ref(array, .gpr64), MachOperand.imm_i32(0i32), MachOperand.imm_i32(field)];
+        let store = f.push_inst(4u16, ops.as_slice()).unwrap();
+        let again = f.push_inst(4u16, ops.as_slice()).unwrap();
+        let args = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(hot, [read].as_slice(), args, [cold].as_slice(), blocks, args).unwrap();
+        f.set_block_contents(cold, [store, again].as_slice(), args, blocks, [hot].as_slice(), args).unwrap();
+        let frame = compute_frame_layout(f.ref, RegTargetConfig.x86_64_flurry_fast()).unwrap();
+        std.panic.assert_eq(frame.total_frame_bytes, 160u32);
+        -- At -136 + 8 the existing field is already short. Moving one hot
+        -- use in would displace two. A one-past address pins its object.
+        let offset = if field == 0i32 { -128i32 } else { -144i32 }
+        std.panic.assert_eq(f.spill_slots[value.index()].rbp_offset.*, offset);
+    }
+}
+
+test short_frame_offsets_respect_every_alias_constraint {
+    for mode in 0usize..3usize {
+        var f = MachFunc.new(SymId.empty);
+        let cold = f.add_block(.is_cold = true, .loop_depth = 3u16).unwrap();
+        let hot = f.add_block(.loop_depth = 2u16).unwrap();
+        let _ = f.add_spill_slot(SpillSlotDesc {
+            size_bytes: 112u32, align_bytes: 8u32, kind: .outgoing_arg,
+        }).unwrap();
+        let local = f.add_spill_slot(SpillSlotDesc {
+            size_bytes: 16u32, align_bytes: 8u32, kind: .local_var, discard_if_unused: true,
+        }).unwrap();
+        let owner = f.add_spill_slot(SpillSlotDesc {
+            size_bytes: 16u32, align_bytes: 8u32, kind: .spill, live_start: 1u32, live_end: 2u32,
+        }).unwrap();
+        let alias = f.add_spill_slot(SpillSlotDesc {
+            size_bytes: 8u32, align_bytes: if mode == 1usize { 3u32 } else { 8u32 },
+            kind: .spill, live_start: 3u32, live_end: 4u32,
+            hot_group: if mode == 2usize { 1u16 } else { 0u16 },
+        }).unwrap();
+        let args = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        let addr = f.push_inst(3u16, [MachOperand.slot_ref(local, .gpr64)].as_slice()).unwrap();
+        let read = f.push_inst(3u16, [MachOperand.slot_ref(alias, .gpr64)].as_slice()).unwrap();
+        f.set_block_contents(cold, [addr].as_slice(), args, blocks, blocks, args).unwrap();
+        f.set_block_contents(hot, [read].as_slice(), args, blocks, blocks, args).unwrap();
+        let frame = compute_frame_layout(f.ref, RegTargetConfig.x86_64_flurry_fast()).unwrap();
+        std.panic.assert_eq(frame.reused_spill_slots, 1u32);
+        -- At equal byte cost prefer the hotter use, unless moving the
+        -- owner would violate alignment or cross an alias's hot group.
+        let offset = if mode == 0usize { -128i32 } else { -144i32 }
+        std.panic.assert_eq(f.spill_slots[owner.index()].rbp_offset.*, offset);
+        std.panic.assert_eq(f.spill_slots[alias.index()].rbp_offset.*, offset);
+    }
+}
