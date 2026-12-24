@@ -1700,3 +1700,51 @@ test abstract_mutation_invalidates_a_published_buffer_but_not_its_descriptor {
     let check = transfer.output.resources.record(actual, id, .fc = fc, .body = body.ref);
     std.panic.assert(check matches error VerifyErr.FootprintExceeded(_));
 }
+
+test default_value_writes_relocate_only_to_mutable_origins {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    let item = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(item, [TermId.ty_str, ptr].as_slice()));
+    let record = fc.pool.alloc_term(RawTermTag.nominal_nullary, item.raw_u32());
+    var b = BodyIrBuilder.new(fc.decls.add());
+    let agg = b.push_local(param(TypeRef.pure_core(record))).unwrap();
+    let raw = b.push_local(param(TypeRef.pure_core(ptr))).unwrap();
+    let value = b.local_read(agg).unwrap();
+    let address = b.local_read(raw).unwrap();
+    let call = b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
+    let body = b.finish(call).unwrap();
+    let formal = Place.local(body.ref, agg).unwrap();
+    let writable = Place.local(body.ref, raw).unwrap();
+    let literal = Place { root: .constant, ordinal: 0u32 }
+    let write = Fact { action: .write, place: formal }
+    let implied = Fact { action: .write, place: formal, target: Place.DEFAULT_VALUE_WRITE }
+    std.panic.assert(write.covers(implied));
+    std.panic.assert(not implied.covers(write));
+    var lookup = oracle.Oracle {}
+    var transfer = memory_effects.Analysis {
+        fc: fc,
+        body: body.ref,
+        oracle: lookup.ref,
+        root: call,
+        output: memory_effects.MemoryEffects {
+            resources: graphs.ResourceGraph {},
+            calls: oracle.Behavior.identity(),
+            callsite_behaviors: Vec<u32>.new(),
+        },
+    }
+    var graph = graphs.DependencyGraph {}
+    graph.depend(.register(value), literal);
+    graph.depend(.register(value), writable);
+    graph.depend(.register(address), literal);
+    let target = fc.decls.add();
+    var pending = Vec<Fact>.new();
+    let site = calls.Call { callee: target, receiver: value, arguments: luna_base.ExtraSlice.EMPTY }
+    transfer.relocate(graph.ref, site, call, implied, pending.ref).unwrap();
+    std.panic.assert_eq(pending.len(), 1usize);
+    std.panic.assert_eq(pending.get(0usize).unwrap().place, writable);
+    std.panic.assert(transfer.relocate(graph.ref, site, call, write, pending.ref) matches error VerifyErr.ReadOnlyWrite(_));
+    let direct = calls.Call { callee: target, receiver: address, arguments: luna_base.ExtraSlice.EMPTY }
+    std.panic.assert(transfer.relocate(graph.ref, direct, call, implied, pending.ref) matches error VerifyErr.ReadOnlyWrite(_));
+}

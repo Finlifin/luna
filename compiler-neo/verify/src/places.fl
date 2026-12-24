@@ -133,6 +133,10 @@ impl Place {
     const ALLOC_ONLY_KILL: Self = Self { root: .external, ordinal: 1u32 }
     const SPEC_VIEW_KILL: Self = Self { root: .external, ordinal: 2u32 }
 
+    -- A default by-value write is an upper bound on mutable origins.
+    -- Unlike a declared or observed write, it excludes direct constants.
+    const DEFAULT_VALUE_WRITE: Self = Self { root: .external, ordinal: 3u32 }
+
     fn local(body: *BodyIr, idx: LocalIdx) -> !VerifyErr Self {
         let locals = body.locals_slice();
         return error VerifyErr.CfgMalformed while idx.index() >= locals.len();
@@ -467,6 +471,9 @@ impl Fact {
         }
         return false while self.action != other.action or not self.place.covers(other.place);
         if self.action == .returned {
+            return true;
+        }
+        if self.action == .write and self.target == Place.EXTERNAL and other.target == Place.DEFAULT_VALUE_WRITE {
             return true;
         }
         if self.action == .kill {

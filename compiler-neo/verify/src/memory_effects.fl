@@ -1399,6 +1399,17 @@ impl Analysis {
 
         for i in 0usize..from.len() {
             let p = from.get(i).unwrap();
+            -- A private wrapper may forward an aggregate with both literal
+            -- strings and mutable fields. Apply the same default bound as
+            -- at the original call once its actual origins are available.
+            if f.action == .write and f.target == Place.DEFAULT_VALUE_WRITE
+                and f.place.root == .param and p.direct_constant()
+            {
+                let actual = site.argument(self.body.*, f.place.ordinal.as(usize))!;
+                let ty = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+                let carrier = memory_flow.argument_carrier(self.fc.*.pool, ty.core)!;
+                continue while self.fc.*.pool.tag_of(carrier) != RawTermTag.pointer;
+            }
             if f.action == .returned {
                 self.return_path(graph, id, p, 4u32, .elements = elements, .result_view = result_view)!;
                 continue;

@@ -472,13 +472,17 @@ impl:origins Analysis {
                 not observe
                     and not read_only_view_type(self.fc.*, carrier)
                     and (not origin_is_read_only_param(self.fc.*, self.body.*, p) or pointer)
-                    and (p.root != .constant or pointer)
+                    and (not p.direct_constant() or pointer)
             {
                 self
                     .output
                     .resources
                     .record(
-                        Fact { action: .write, place: p },
+                        Fact {
+                            action: .write,
+                            place: p,
+                            target: if pointer { Place.EXTERNAL } else { Place.DEFAULT_VALUE_WRITE },
+                        },
                         id,
                         .projected = projected,
                         .fc = self.fc.*,
