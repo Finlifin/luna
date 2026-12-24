@@ -14,7 +14,7 @@ use fast_num.{
 }
 use luts.{DIGITS_100_U16 as DOM_DIGITS_100_U16, HEX_VAL_LUT as DOM_HEX_LUT, JSON_STR_CLEAN_LUT, UNESC_CHAR_LUT as DOM_UNESCAPE_LUT}
 use parser.{number_has_float_syntax, unescape_json_to_string}
-use scanner.decode_hex4_digit;
+use scanner.{decode_hex4_digit, is_json_ws}
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use simd;
 use simd_json;
@@ -5168,7 +5168,10 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: *u8, cur: *DomCursors
                             rollback_obj_fast(cur, obj_p0, obj_nl0, obj_start_idx, obj_il0, obj_sl0)
                         }
                     }
-                } else if b == 123u8 or b == 91u8 {
+                } else if b == 123u8 or b == 91u8 or is_json_ws(b) {
+                    -- This loop expects the value immediately after the colon.
+                    -- Let the general reader skip whitespace and check the
+                    -- remaining input before it probes the value.
                     return inline if borrowed {
                         let sk? = cur.sink.* else { return DOM_ERR_ALLOC; }
                         rollback_obj_borrowed_fast(cur, sk, obj_p0, obj_nl0, obj_start_idx, obj_il0, obj_sl0)

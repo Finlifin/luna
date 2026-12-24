@@ -2237,6 +2237,21 @@ test mixed_hash_preserves_prefix_cleanup_and_errors {
     std.panic.assert(from_json_str(RankedEntry, malformed) matches error .SyntaxError);
 }
 
+test dom_object_array_allows_whitespace_after_colons {
+    -- Keep enough input after the second object to exercise the direct
+    -- array loop. A handoff must preserve earlier objects and members.
+    let input = "[{\"id\":1},{\"id\":2,\"name\": \t\r\n\"value\",\"pad\":\"012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]";
+    let expected = "[{\"id\":1},{\"id\":2,\"name\":\"value\",\"pad\":\"012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]";
+    let owned = parse_json(input).unwrap();
+    let borrowed = parse_json_borrowed(input).unwrap();
+    std.panic.assert(owned.to_json_string().unwrap().as_str() == expected);
+    std.panic.assert(borrowed.to_compact_json_string().unwrap().as_str() == expected);
+
+    let missing = "[{\"id\": ,\"pad\":\"012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\"}]";
+    std.panic.assert(is_dom_err(parse_json(missing)));
+    std.panic.assert(is_borrowed_err(parse_json_borrowed(missing)));
+}
+
 struct Measurements {
     user_id: u64,
     score: f32,
