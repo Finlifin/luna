@@ -1400,6 +1400,45 @@ test native_opt_immediate_store_widths {
     assert_native_tpde_and_max_opt_exit("opt-immediate-stores", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_ordered_float_short_circuit_effects {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn bump(count: *i32, value: f32) -> f32 {\n"
+        "    count.* += 1i32;\n"
+        "    value\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn any(count: *i32, a: f32, b: f32, c: f32) -> i32 {\n"
+        "    if not (a < 0.0f32 or bump(count, b) <= 0.0f32 or bump(count, c) > 2.0f32) {\n"
+        "        return 1i32;\n"
+        "    }\n"
+        "    0i32\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn both(count: *i32, a: f64, b: f64) -> i32 {\n"
+        "    if a >= 0.0f64 and b < 1.0f64 {\n"
+        "        count.* += 1i32;\n"
+        "        return 1i32;\n"
+        "    }\n"
+        "    0i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let q = 0x7FC00001u32;\n"
+        "    let nan = q'bitvec.as(f32);\n"
+        "    let d = 0x7FF8000000000001u64;\n"
+        "    var n = 0i32;\n"
+        "    return 1i32 while any(n.ref, -1.0f32, 1.0f32, 0.0f32) != 0i32 or n != 0i32;\n"
+        "    return 2i32 while any(n.ref, -0.0f32, 0.0f32, nan) != 0i32 or n != 1i32;\n"
+        "    return 3i32 while any(n.ref, nan, nan, nan) != 1i32 or n != 3i32;\n"
+        "    return 4i32 while any(n.ref, 0.0f32, 1.0f32, 3.0f32) != 0i32 or n != 5i32;\n"
+        "    return 5i32 while both(n.ref, 1.0f64, d'bitvec.as(f64)) != 0i32 or n != 5i32;\n"
+        "    return 6i32 while both(n.ref, 0.0f64, -0.0f64) != 1i32 or n != 6i32;\n"
+        "    return 7i32 while both(n.ref, -1.0f64, 0.0f64) != 0i32 or n != 6i32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("fp-guards", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_ordered_float_branches {
     let source =
         "fn classify(a: f32, b: f32) -> i32 {\n"

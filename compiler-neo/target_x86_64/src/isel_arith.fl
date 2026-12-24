@@ -25,6 +25,7 @@ use luna_flow_ir.{
     FlowValId,
 }
 use luna_mach_ir.{MachInstFlags, MachInstId, MachOperand, PReg, RegClass, VReg}
+use luna_pool.TermId;
 use regs.CondCode;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -1949,7 +1950,23 @@ where
         let sub_op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         if pkt.val_in.len_usize() == 1usize or sub_op == 0u32 {
             let forwarded = self.try_forward_condition(lhs_v, out_slot, true)!;
-            return while forwarded and self.is_branch_only_cmp(out_slot);
+            if self.is_branch_only_cmp(out_slot) {
+                return while forwarded;
+                -- Invert the test of a typed boolean directly. In particular,
+                -- leave a join parameter visible to branch threading.
+                if lhs_v.is_node_out() and graph.result_ty_of(FlowNodeId.from_index(lhs_v.slot_index()).unwrap())
+                    .map(|ty| ty.term() == TermId.ty_bool).unwrap_or(false)
+                {
+                    let src = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+                    self.try_ensure_node(out_slot)!;
+                    self.node_cmp_lhs.set(out_slot, src);
+                    self.node_cmp_imm.set(out_slot, 0i32);
+                    self.node_cmp_cc.set(out_slot, CondCode.e.raw_u8());
+                    self.node_cmp_rr_op.set(out_slot, .cmp_rr32);
+                    self.node_cmp_active.set(out_slot, true);
+                    return;
+                }
+            }
         } else if (sub_op == 1u32 or sub_op == 2u32) and self.is_branch_only_cmp(out_slot) {
             let rhs? = graph.packet_val_in(pkt, 1usize) else { return error X86CodegenErr.MalformedFlowGraph; }
             let combined = self.try_range_branch(graph, insts, lhs_v, rhs, sub_op == 2u32, out_slot)!;
@@ -3125,6 +3142,29 @@ where
         (lhs, rhs)
     }
 
+    -- Expose the flag producer and consumer separately so that boolean
+    -- join threading can replace SETcc with Jcc before scheduling.
+    fn try_materialize_comparison(
+        *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        slot: usize, op: X86MachOp, lhs: MachOperand, rhs: MachOperand, cc: u32,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let dst = self.try_get_node_vreg(slot, RegClass.gpr64)!;
+        var flags = MachInstFlags.empty();
+        flags.is_macro_fusible = op != .ucomiss_rr and op != .ucomisd_rr;
+        flags.defs_flags = true;
+        let cmp = self.func.try_push_inst(op.code(), [lhs, rhs].as_slice(), .flags = flags)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var uses = MachInstFlags.empty();
+        uses.uses_flags = true;
+        let ops = [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(cc'bitvec.as(i32))];
+        let set = self.func.try_push_inst(X86MachOp.setcc_r8.code(), ops.as_slice(), .flags = uses)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(cmp)!;
+        insts.try_push(set)!;
+    }
+
     fn try_lower_scalar_cmp(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -3159,18 +3199,24 @@ where
             -- AE with operands exchanged for less-than comparisons so
             -- NaN makes every ordered relation false. Equality still
             -- needs the parity flag and stays on the value path.
-            if self.is_branch_only_cmp(out_slot) and self.node_use_count.get(out_slot) == 1u32
-                and (cmp_kind matches .slt or .ult or .sle or .ule or .sgt or .ugt or .sge or .uge)
-            {
+            if cmp_kind matches .slt or .ult or .sle or .ule or .sgt or .ugt or .sge or .uge {
                 let swap = cmp_kind matches .slt or .ult or .sle or .ule;
                 let strict = cmp_kind matches .slt or .ult or .sgt or .ugt;
                 let cc = if strict { CondCode.a } else { CondCode.ae }
-                self.try_ensure_node(out_slot)!;
-                self.node_cmp_lhs.set(out_slot, if swap { r_r } else { l_r });
-                self.node_cmp_rhs.set(out_slot, if swap { l_r } else { r_r });
-                self.node_cmp_cc.set(out_slot, cc.raw_u8());
-                self.node_cmp_rr_op.set(out_slot, if float_bits == 32u32 { .ucomiss_rr } else { .ucomisd_rr });
-                self.node_cmp_active.set(out_slot, true);
+                let op = if float_bits == 32u32 { X86MachOp.ucomiss_rr } else { X86MachOp.ucomisd_rr }
+                let a = if swap { r_r } else { l_r }
+                let b = if swap { l_r } else { r_r }
+                if self.is_branch_only_cmp(out_slot) and self.node_use_count.get(out_slot) == 1u32 {
+                    self.try_ensure_node(out_slot)!;
+                    self.node_cmp_lhs.set(out_slot, a);
+                    self.node_cmp_rhs.set(out_slot, b);
+                    self.node_cmp_cc.set(out_slot, cc.raw_u8());
+                    self.node_cmp_rr_op.set(out_slot, op);
+                    self.node_cmp_active.set(out_slot, true);
+                } else {
+                    self.try_materialize_comparison(insts, out_slot, op,
+                        MachOperand.use_reg(a, cls), MachOperand.use_reg(b, cls), cc.raw_u8().as(u32))!;
+                }
                 return;
             }
             let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
@@ -3287,27 +3333,8 @@ where
             self.node_cmp_imm.set(out_slot, imm);
             self.node_cmp_rhs.set(out_slot, null);
             if not branch_only {
-                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
-                var cmp_flags = MachInstFlags.empty();
-                cmp_flags.is_macro_fusible = true;
-                cmp_flags.defs_flags = true;
-                let cmp_ops = [MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.imm_i32(imm)];
-                let cmp_id = self
-                    .func
-                    .try_push_inst(cmp_imm_op.code(), cmp_ops.as_slice(), .flags = cmp_flags)! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                var set_flags = MachInstFlags.empty();
-                set_flags.uses_flags = true;
-                let set_ops =
-                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(cc_raw'bitvec.as(i32))];
-                let set_id = self
-                    .func
-                    .try_push_inst(X86MachOp.setcc_r8.code(), set_ops.as_slice(), .flags = set_flags)! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(cmp_id)!;
-                insts.try_push(set_id)!;
+                self.try_materialize_comparison(insts, out_slot, cmp_imm_op,
+                    MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.imm_i32(imm), cc_raw)!;
             }
         } else {
             let r_raw = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
@@ -3321,28 +3348,8 @@ where
             self.node_cmp_rhs.set(out_slot, r_r);
             self.node_cmp_imm.set(out_slot, null);
             if not branch_only {
-                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
-                var cmp_flags = MachInstFlags.empty();
-                cmp_flags.is_macro_fusible = true;
-                cmp_flags.defs_flags = true;
-                let cmp_ops =
-                    [MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.use_reg(r_r, RegClass.gpr64)];
-                let cmp_id = self
-                    .func
-                    .try_push_inst(cmp_rr_op.code(), cmp_ops.as_slice(), .flags = cmp_flags)! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                var set_flags = MachInstFlags.empty();
-                set_flags.uses_flags = true;
-                let set_ops =
-                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(cc_raw'bitvec.as(i32))];
-                let set_id = self
-                    .func
-                    .try_push_inst(X86MachOp.setcc_r8.code(), set_ops.as_slice(), .flags = set_flags)! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(cmp_id)!;
-                insts.try_push(set_id)!;
+                self.try_materialize_comparison(insts, out_slot, cmp_rr_op,
+                    MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.use_reg(r_r, RegClass.gpr64), cc_raw)!;
             }
         }
     }
