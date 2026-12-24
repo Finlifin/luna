@@ -1035,13 +1035,13 @@ where T: Type, requires Type.predicates.is_struct(T)
     }
     while true {
         inline if direct {
-            let pos = reader.position();
-            if not first and unsafe { e.byte_diff(pos) } > 0usize and unsafe { pos.* } == 125u8 {
-                reader.set_position(unsafe { pos.padding_add(1usize) });
-                break;
-            }
             let matched = try_compact_field<T>(reader, first, dst, seen_mask, next_depth, max_depth)!;
             if matched {
+                let end = reader.position();
+                if unsafe { e.byte_diff(end) } > 0usize and unsafe { end.* } == 125u8 {
+                    reader.set_position(unsafe { end.padding_add(1usize) });
+                    break;
+                }
                 first = false;
                 continue;
             }

@@ -2173,6 +2173,16 @@ test reordered_mixed_fields_resume_after_partial_prefix {
     std.panic.assert(from_json_str(ScoreCard, wire, .max_depth = 2usize) matches error .DepthLimitExceeded);
 }
 
+test reordered_mixed_fields_close_after_compact_or_unknown_value {
+    let input = "[{\"scores\":[],\"score\":0,\"id\":1,\"score_label\":\"compact\"},{\"score\":1,\"scores\":[],\"id\":2,\"score_label\":\"slow\",\"other\":[] }]";
+    let rows = from_json_str(Vec<ScoreCard>, input).unwrap();
+    std.panic.assert(rows.len() == 2usize);
+    std.panic.assert(rows.get_ref(0usize).unwrap().label.as_str() == "compact");
+    std.panic.assert(rows.get_ref(1usize).unwrap().label.as_str() == "slow");
+    let partial = "{\"scores\":[1],\"score_label\":\"missing fields\"}";
+    std.panic.assert(from_json_str(ScoreCard, partial) matches error .MissingField);
+}
+
 test reordered_mixed_fields_reject_invalid_keys_and_delimiters {
     let duplicate = "{\"score_label\":\"C\",\"scores\":[4],\"score_\\u006cabel\":\"D\"}";
     std.panic.assert(from_json_str(ScoreCard, duplicate) matches error .DuplicateField);
