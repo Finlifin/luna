@@ -10337,6 +10337,121 @@ test replace_packet_inputs_keeps_shared_metadata_and_rolls_back {
     }
 }
 
+test packed_dispatch_preserves_case_mapping_and_escaping_values {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let byte = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let empty = Slice<StateChainId>.empty();
+    for mode in 0usize..7usize {
+        var g = FlowGraph.new(test_phys_key(922u32), SymId.empty);
+        let pred = g.alloc_region_arg_val().unwrap();
+        let ptr = g.alloc_region_arg_val().unwrap();
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([pred.raw_u32(), ptr.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        var arm = row;
+        arm.kind = .gamma;
+        arm.args = ExtraSlice.EMPTY;
+        arm.parent = root;
+        let yes = g.append_region(arm);
+        let no = g.append_region(arm);
+        let found = g.append_region(arm);
+        let fallback = g.append_region(arm);
+        let tag = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: yes, result_ty: byte, data: 7u64,
+        }, w8_cold(), RuntimeEnvId.empty);
+        var flags = FlowNodeFlags.PURE_PACKET;
+        flags.is_volatile = mode == 3usize;
+        let load = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: flags, region: yes, result_ty: byte,
+            data: g.encode_packet([ptr].as_slice(), empty, [byte].as_slice(), empty, [0u32, 1u32].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let payload = FlowValId.out_at(load.raw_u32()).unwrap();
+        let offset = if mode == 4usize { 12u8 } else { 0u8 }
+        let record = g.append_node(FlowNodeHotRow {
+            op: .record_make, flags: FlowNodeFlags.PURE_PACKET, region: yes, result_ty: word,
+            data: g.encode_packet([payload, FlowValId.out_at(tag.raw_u32()).unwrap()].as_slice(),
+                empty, [word].as_slice(), empty, [FLOW_AGG_PACK_MAGIC, 2u32,
+                    pack_agg_field_desc(offset, 8u8), pack_agg_field_desc(16u8, 8u8)].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let absent = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: no, result_ty: word,
+            data: if mode == 5usize { 0x70000u64 } else { 0x30000u64 },
+        }, w8_cold(), RuntimeEnvId.empty);
+        let branch = g.append_node(FlowNodeHotRow {
+            op: .gamma_branch, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: word,
+            data: g.encode_packet([pred].as_slice(), empty, [word].as_slice(), empty,
+                [yes.raw_u32(), no.raw_u32()].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let aggregate = FlowValId.out_at(branch.raw_u32()).unwrap();
+        arm.owner_node = branch;
+        arm.nodes = g.push_extra_words([tag.raw_u32(), load.raw_u32(), record.raw_u32()].as_slice());
+        arm.results = g.push_extra_words([FlowValId.out_at(record.raw_u32()).unwrap().raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(yes, arm));
+        arm.nodes = g.push_extra_words([absent.raw_u32()].as_slice());
+        arm.results = g.push_extra_words([FlowValId.out_at(absent.raw_u32()).unwrap().raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(no, arm));
+        let key = g.append_node(FlowNodeHotRow {
+            op: .field_get, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: byte,
+            data: g.encode_packet([aggregate].as_slice(), empty, [byte].as_slice(), empty,
+                [1u32, 2u32, 1u32, 0u32].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let select = FlowValId.out_at(key.raw_u32()).unwrap();
+        let get = g.append_node(FlowNodeHotRow {
+            op: .field_get, flags: FlowNodeFlags.PURE_PACKET, region: found, result_ty: byte,
+            data: g.encode_packet([aggregate].as_slice(), empty, [byte].as_slice(), empty,
+                [0u32, 0u32, 1u32, 0u32].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let zero = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: fallback, result_ty: byte, data: 0u64,
+        }, w8_cold(), RuntimeEnvId.empty);
+        let one = [1u32, fallback.raw_u32(), 7u32, found.raw_u32()];
+        let two = [2u32, 0u32, 3u32, fallback.raw_u32(), 7u32, found.raw_u32()];
+        let owner = g.append_node(FlowNodeHotRow {
+            op: .gamma_switch, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: byte,
+            data: g.encode_packet([select].as_slice(), empty, [byte].as_slice(), empty,
+                if mode == 6usize { two.as_slice() } else { one.as_slice() }),
+        }, w8_cold(), RuntimeEnvId.empty);
+        arm.owner_node = owner;
+        arm.nodes = g.push_extra_words([get.raw_u32()].as_slice());
+        arm.results = g.push_extra_words([FlowValId.out_at(get.raw_u32()).unwrap().raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(found, arm));
+        arm.nodes = g.push_extra_words([zero.raw_u32()].as_slice());
+        arm.results = g.push_extra_words([FlowValId.out_at(zero.raw_u32()).unwrap().raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(fallback, arm));
+        row.nodes = g.push_extra_words([branch.raw_u32(), key.raw_u32(), owner.raw_u32()].as_slice());
+        let result = FlowValId.out_at(owner.raw_u32()).unwrap();
+        row.results = g.push_extra_words([result.raw_u32(), when {
+            mode == 1usize => aggregate.raw_u32(),
+            mode == 2usize => select.raw_u32(),
+            else => result.raw_u32(),
+        }].as_slice());
+        expect_flow_void(g.try_update_region_row(root, row));
+        let _ = verify_flow_graph(g.ref).unwrap();
+        let count = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap().switches_folded;
+        let _ = verify_flow_graph(g.ref).unwrap();
+        if mode == 0usize or mode == 6usize {
+            std.panic.assert_eq(count, 1u32);
+            let pkt = g.decode_packet(owner).unwrap();
+            std.panic.assert_eq(g.packet_val_in(pkt, 0usize).unwrap(), pred);
+            std.panic.assert_eq(g.packet_aux(pkt, 0usize).unwrap(), found.raw_u32());
+            std.panic.assert_eq(g.packet_aux(pkt, 1usize).unwrap(), fallback.raw_u32());
+            std.panic.assert_eq(g.hot_row(load).unwrap().region, found);
+            let outputs = g.region_row(found).unwrap().results;
+            std.panic.assert_eq(g.extra_word(outputs.start_usize()).unwrap(), payload.raw_u32());
+        } else {
+            std.panic.assert_eq(count, 0u32);
+            std.panic.assert_eq(g.hot_row(load).unwrap().region, yes);
+            std.panic.assert_eq(g.hot_row(owner).unwrap().op, FlowOpKind.gamma_switch);
+        }
+    }
+}
+
 test sccp_boolean_edge_facts_are_local_lazy_and_typed {
     var pool = SemanticPool.new();
     let boolean = test_type_bool(pool.ref);

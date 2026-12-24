@@ -3260,6 +3260,28 @@ test native_opt_utf8_masks {
     assert_native_tpde_and_max_opt_exit("opt-utf8_masks", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_guarded_packed_dispatch {
+    let source =
+        "fn fold(text: str, begin: u64) -> u32 {\n"
+        "    var cur = begin;\n"
+        "    var sum = 0u32;\n"
+        "    while builtin.compiler.str_byte(text, cur) is b? do {\n"
+        "        sum += b.as(u32);\n"
+        "        cur += 1u64;\n"
+        "    }\n"
+        "    sum\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while fold(\"\", 0u64) != 0u32;\n"
+        "    return 2i32 while fold(\"abc\", u64.MAX) != 0u32;\n"
+        "    return 3i32 while fold(\"abc\", 3u64) != 0u32;\n"
+        "    return 4i32 while fold(\"abc\", 1u64) != 197u32;\n"
+        "    return 5i32 while fold(\"é\", 0u64) != 364u32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("guarded-packed-dispatch", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_loop_predicate {
     let source =
         "fn visit(bytes: Slice<u8>, begin: usize, step: usize, limit: usize) -> u32 {\n"

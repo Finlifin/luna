@@ -179,12 +179,13 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     (clean, removed)
 }
 
--- A wide load owns a distinct snapshot. Share snapshots only if every
--- use observes a scalar field or tag. Returning the object, passing its
--- address, writing through it or projecting a subobject exposes identity.
-fn index_snapshot_uses(
+-- Count local operands once. Region outputs and saturation poison the
+-- count. Snapshot sharing additionally requires every use to read a
+-- scalar field or tag because other uses may observe object identity.
+fn index_local_uses(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     uses: *Vec<u8, .A = A, .allocator = alloc>,
+    .snapshot: bool = false,
 ) -> ![AllocErr, FlowErr] void
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
@@ -201,15 +202,15 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             let hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
             continue while hot.flags.is_dead or not hot.flags.is_packet;
             let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
-            let scalar = (hot.op matches .field_get or .enum_tag_get)
+            let eligible = not snapshot or ((hot.op matches .field_get or .enum_tag_get)
                 and not hot.flags.is_volatile and not hot.flags.has_dialect_ext
-                and pkt.val_in.len == 1u32 and scalar_projection(graph, hot.op, pkt);
+                and pkt.val_in.len == 1u32 and scalar_projection(graph, hot.op, pkt));
             for k in 0usize..pkt.val_in.len_usize() {
                 let value = graph.packet_val_in(pkt, k).ok_or(FlowErr.MalformedPacket)!;
                 continue while not value.is_node_out();
                 let slot = value.slot_index();
                 let count = uses.get(slot).ok_or(FlowErr.InvalidNodeId)!;
-                uses.set(slot, if scalar and count < 8u8 { count + 1u8 } else { u8.MAX });
+                uses.set(slot, if eligible and count < u8.MAX { count + 1u8 } else { u8.MAX });
             }
         }
     }
@@ -404,7 +405,7 @@ where
                         -- Pay for the all-region proof only on the first
                         -- matching pair. Bound the combined fanout for
                         -- eager register projections.
-                        if uses.is_empty() { index_snapshot_uses(graph, uses.ref)!; }
+                        if uses.is_empty() { index_local_uses(graph, uses.ref, .snapshot = true)!; }
                         let a = uses.get(prior.node.index()).unwrap();
                         let b = uses.get(id.index()).unwrap();
                         let total = a.as(u32) + b.as(u32);
