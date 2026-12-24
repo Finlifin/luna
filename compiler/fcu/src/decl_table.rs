@@ -637,6 +637,8 @@ pub enum SignatureGuarantee<'a> {
     Read(u32, &'a [u32]),
     Write(u32, &'a [u32]),
     Connect(u32, u32),
+    /// A value loaded through the source's inline field path flows into the destination.
+    ConnectDeref(u32, u32, &'a [u32]),
     ReadRegion(u32),
     WriteRegion(u32),
     KillRegion(u32),
@@ -724,6 +726,10 @@ impl<'a> SignatureGuarantee<'a> {
             }
             Self::ReachDeref(slot, []) => out.extend([7, slot]),
             Self::Connect(src, dst) => out.extend([12, src, dst]),
+            Self::ConnectDeref(src, dst, path) => {
+                out.extend([42, src, dst, path.len() as u32]);
+                out.extend_from_slice(path);
+            }
             Self::GhostWritable(a) => out.extend([15, a]),
             Self::GhostReadOnly(a) => out.extend([16, a]),
             Self::GhostAlignment(a, n) => out.extend([17, a, n]),
@@ -792,6 +798,11 @@ impl<'a> SignatureGuarantee<'a> {
                         }
                         40 => Self::DropOutcomesParam(slot),
                         41 => Self::TraitEffect(slot),
+                        42 => {
+                            let dst = *words.split_off_first()?;
+                            let n = *words.split_off_first()? as usize;
+                            Self::ConnectDeref(slot, dst, words.split_off(..n)?)
+                        }
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
                         15 => Self::GhostWritable(slot),
@@ -1265,4 +1276,28 @@ fn higher_order_guarantees_have_distinct_wire_tags() {
         facts
     );
     assert!(SignatureGuarantee::decode(&[36, 0, 2, 1]).next().is_none());
+}
+
+#[test]
+fn projected_connections_preserve_destination_and_following_guarantees() {
+    use SignatureGuarantee::*;
+    let facts = [
+        Connect(0, 1),
+        ConnectDeref(0, 2, &[12, 42]),
+        ReachDeref(1, &[2]),
+        System,
+    ];
+    let mut words = Vec::new();
+    for fact in facts {
+        fact.encode(&mut words);
+    }
+    assert_eq!(
+        SignatureGuarantee::decode(&words).collect::<Vec<_>>(),
+        facts
+    );
+    assert!(
+        SignatureGuarantee::decode(&[42, 0, 1, 2, 3])
+            .next()
+            .is_none()
+    );
 }

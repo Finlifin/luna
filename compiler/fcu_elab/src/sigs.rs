@@ -11463,7 +11463,26 @@ fn collect_sig_outcome_guarantees(
                         if let Some(src_slot) = sig_expr_root_param(file, arg0, params) {
                             let dst_slot =
                                 sig_expr_root_param(file, arg1, params).unwrap_or(u32::MAX);
-                            SignatureGuarantee::Connect(src_slot, dst_slot).encode(out);
+                            // A pointer read through an inline field retains the stored
+                            // value, not the address of the containing parameter.
+                            if let OwnedExprKind::Deref(base) = file.expr(arg0).kind
+                                && let Some((root, path)) = sig_param_path_inner(
+                                    exec,
+                                    pt,
+                                    file,
+                                    base,
+                                    params,
+                                    domains,
+                                    SigPathMode::LoadedField,
+                                )
+                                && root == src_slot
+                                && !path.is_empty()
+                            {
+                                SignatureGuarantee::ConnectDeref(src_slot, dst_slot, &path)
+                                    .encode(out);
+                            } else {
+                                SignatureGuarantee::Connect(src_slot, dst_slot).encode(out);
+                            }
                             *has_connect = true;
                         }
                     }
@@ -11506,7 +11525,13 @@ fn collect_sig_outcome_guarantees(
                                             &file.expr(*head).kind
                                         {
                                             sig_param_path_inner(
-                                                exec, pt, file, *recv, params, domains, true,
+                                                exec,
+                                                pt,
+                                                file,
+                                                *recv,
+                                                params,
+                                                domains,
+                                                SigPathMode::AllocationOwner,
                                             )
                                             .filter(|(s, _)| *s == slot)
                                             .map(|(_, p)| p)
@@ -11565,7 +11590,14 @@ fn sig_param_path(
     params: &[&str],
     domains: &[TermId],
 ) -> Option<(u32, SmallVec<[u32; 4]>)> {
-    sig_param_path_inner(exec, pt, file, expr, params, domains, false)
+    sig_param_path_inner(exec, pt, file, expr, params, domains, SigPathMode::General)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SigPathMode {
+    General,
+    AllocationOwner,
+    LoadedField,
 }
 
 fn sig_param_path_inner(
@@ -11575,8 +11607,9 @@ fn sig_param_path_inner(
     mut expr: OwnedExprId,
     params: &[&str],
     domains: &[TermId],
-    inline_only: bool,
+    mode: SigPathMode,
 ) -> Option<(u32, SmallVec<[u32; 4]>)> {
+    let inline_only = mode != SigPathMode::General;
     let mut names = SmallVec::<[&str; 4]>::new();
     while !expr.is_none() {
         match &file.expr(expr).kind {
@@ -11641,9 +11674,14 @@ fn sig_param_path_inner(
         path.push(index as u32);
         ty = semantic_pool::subst_term(&pt.fcu.pool, pt.tid, TermId(field[1]), 0, &args);
     }
-    if inline_only && (path.is_empty() || !matches!(pt.fcu.pool.view(ty), TermData::Nominal { .. }))
-    {
-        return None;
+    match mode {
+        SigPathMode::AllocationOwner
+            if path.is_empty() || !matches!(pt.fcu.pool.view(ty), TermData::Nominal { .. }) =>
+        {
+            return None;
+        }
+        SigPathMode::LoadedField if !through_pointer || path.is_empty() => return None,
+        _ => {}
     }
     Some((slot, path))
 }
@@ -12073,7 +12111,7 @@ fn collect_sig_accesses(
                 sig_expr_head_name(file, *head),
                 Some("connect" | "mem_connect" | "mem_connect_eff")
             ) {
-                // `SignatureGuarantee::Connect` is always emitted unconditionally by
+                // Connection guarantees are emitted unconditionally by
                 // `collect_sig_outcome_guarantees` so it survives alongside `.heap`/`.global`
                 // and `system()` conjuncts; treat it as representable here without duplicating.
                 return true;
@@ -12440,8 +12478,15 @@ fn collect_sig_return_reach_target(
                 && let OwnedExprKind::Application(head, args) = &file.expr(t).kind
                 && args.is_empty()
                 && let OwnedExprKind::Projection(receiver, _) = file.expr(*head).kind
-                && let Some((_, owner)) =
-                    sig_param_path_inner(exec, pt, file, receiver, params, domains, true)
+                && let Some((_, owner)) = sig_param_path_inner(
+                    exec,
+                    pt,
+                    file,
+                    receiver,
+                    params,
+                    domains,
+                    SigPathMode::AllocationOwner,
+                )
             {
                 SignatureGuarantee::Reach(slot, &owner).encode(out);
                 SignatureGuarantee::ReachAllocation(slot, &owner).encode(out);

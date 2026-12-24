@@ -4691,7 +4691,8 @@ pub fn verify_flow_and_certify_summary(
                 | fcu::decl_table::SignatureGuarantee::WriteEnv(_)
                 | fcu::decl_table::SignatureGuarantee::WriteRegion(_)
                 | fcu::decl_table::SignatureGuarantee::Kill(..)
-                | fcu::decl_table::SignatureGuarantee::Connect(..) => {
+                | fcu::decl_table::SignatureGuarantee::Connect(..)
+                | fcu::decl_table::SignatureGuarantee::ConnectDeref(..) => {
                     allows_sync = true;
                     allows_write_or_kill = true;
                 }

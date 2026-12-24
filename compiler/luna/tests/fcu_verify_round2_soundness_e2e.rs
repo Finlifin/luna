@@ -316,6 +316,99 @@ fn main() -> i32 {
 }
 
 #[test]
+fn projected_connections_retain_loaded_views_across_forwarding() {
+    let dir = fresh_temp_dir("projected_connect");
+    let common = r#"pub struct Cursor { item: *u8 }
+pub fn store(src: *Cursor, out: **u8)
+where outcomes read(src) and write(out) and connect(src.item.*, out)
+{
+    out.* = src.item.*;
+}
+pub fn forward(src: *Cursor, out: **u8)
+where outcomes read(src) and write(out) and connect(src.item.*, out)
+{
+    store(src, out);
+}
+"#;
+    let relay = r#"pub fn relay(input: *u8, out: **u8)
+where outcomes read(input) and write(out) and connect(input, out)
+{
+    var src = Cursor { item: input }
+    forward(src.ref, out);
+}
+fn main() -> i32 {
+    var byte = 42u8;
+    var other = 0u8;
+    var output = other.ref;
+    relay(byte.ref, output.ref);
+    output.*.as(i32)
+}
+"#;
+    let source = format!("{common}{relay}");
+    let (n, out) = check_case(&dir, "relay", &source);
+    assert_eq!(n, 0, "{out}");
+    assert_eq!(
+        build_and_run_case(&dir, "relay", &source, OptimizationLevel::O0),
+        42
+    );
+
+    let leak = r#"pub fn leak(out: **u8)
+where outcomes write(out)
+{
+    var byte = 0u8;
+    var src = Cursor { item: byte.ref }
+    forward(src.ref, out);
+}
+"#;
+    let (n, out) = check_case(&dir, "relay_local", &format!("{common}{leak}"));
+    assert!(
+        n > 0 && out.contains("[E7306]") && out.contains("byte"),
+        "{out}"
+    );
+
+    let leak = r#"fn leak(fallback: *u8) -> &fallback *u8 {
+    var byte = 0u8;
+    var src = Cursor { item: byte.ref }
+    var output = fallback;
+    forward(src.ref, output.ref);
+    output
+}
+"#;
+    let (n, out) = check_case(&dir, "returned_local", &format!("{common}{leak}"));
+    assert!(n > 0 && out.contains("[E7306]"), "{out}");
+}
+
+#[test]
+fn projected_connections_reject_a_field_address_or_unrelated_value() {
+    let dir = fresh_temp_dir("projected_connect_source");
+    for (name, source) in [
+        (
+            "address",
+            r#"struct Cursor { item: *u8 }
+pub fn store(src: *Cursor, out: ***u8)
+where outcomes read(src) and write(out) and connect(src.item.*, out)
+{
+    out.* = src.item;
+}
+"#,
+        ),
+        (
+            "sibling",
+            r#"struct Cursor { item: *u8, other: *u8 }
+pub fn store(src: *Cursor, out: **u8)
+where outcomes read(src) and write(out) and connect(src.item.*, out)
+{
+    out.* = src.other.*;
+}
+"#,
+        ),
+    ] {
+        let (n, out) = check_case(&dir, name, source);
+        assert!(n > 0 && out.contains("[E7301]"), "{name}: {out}");
+    }
+}
+
+#[test]
 fn issue_0022_connect_handler_and_callback_escape_matrix() {
     let dir = fresh_temp_dir("issue0022");
 

@@ -814,6 +814,20 @@ struct ViewDep {
 }
 
 impl ViewDep {
+    /// Retain a loaded field's source path through direct stores and
+    /// forwarding calls. Taking a field's address never qualifies.
+    fn connection(&self, target: Projection) -> Projection {
+        if let Projection::DerefPath(path) = &self.field {
+            let dst = match target {
+                Projection::ConnectTarget(dst) => dst,
+                Projection::Whole => u32::MAX,
+                _ => return target,
+            };
+            return Projection::ConnectDeref(dst, path.clone());
+        }
+        target
+    }
+
     #[inline]
     fn alive(node: ResourceNodeId, origin_expr: ExprId) -> Self {
         Self {
@@ -2473,6 +2487,42 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             )
     }
 
+    /// A direct address of a local record is a carrier. Keep all of its
+    /// recorded contents, including addresses of other locals and temporaries.
+    /// Unknown indirections still depend on the original address.
+    fn loaded_connect_sources(state: &TwoGraphState, sources: &DepSet, path: &[u32]) -> DepSet {
+        let mut result = DepSet::new();
+        for dep in sources {
+            if !dep.indirect_deref
+                && !dep.loaded_ptr
+                && dep.interior_generation.is_none()
+                && !dep.from_connect
+                && !path.is_empty()
+            {
+                match state.nodes.get(dep.node.0 as usize).map(|n| n.origin) {
+                    Some(ResourceOrigin::Local(l)) => {
+                        if let Some(held) = state.local_deps.get(l.index()) {
+                            union_deps(&mut result, held);
+                            continue;
+                        }
+                    }
+                    Some(ResourceOrigin::Param(_)) => {
+                        let mut loaded = dep.clone();
+                        loaded.field = dep.field.project(&Projection::deref_fields(path));
+                        loaded.indirect_deref = true;
+                        loaded.loaded_ptr = true;
+                        loaded.field_aliased = true;
+                        insert_dep(&mut result, loaded);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            insert_dep(&mut result, dep.clone());
+        }
+        result
+    }
+
     /// Issue 0050: expand the transitive closure of target resource nodes reachable from `seeds`
     /// through `state.local_deps` (with cycle protection via `visited`), stopping at non-view
     /// locals so `Connect(src, dst)` relocation updates every transitively reachable local slot
@@ -3741,6 +3791,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let base = self.param_name(entry.slot);
                 if entry.field_or_target == FootprintEntry::WHOLE_SLOT {
                     base
+                } else if let Projection::ConnectDeref(_, path) = &entry.field_or_target {
+                    let projected =
+                        self.format_param_view(entry.slot, &Projection::DerefPath(path.clone()));
+                    format!("{projected}.*")
                 } else if entry.field_or_target.is_interior() {
                     let prefix = entry.field_or_target.interior_prefix();
                     if prefix == Projection::Whole {
@@ -3772,7 +3826,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             FootprintRootKind::ReturnSlot => "return".to_string(),
         };
         if entry.kind == FootprintKind::Connect {
-            let dst = if let Projection::ConnectTarget(dst) = entry.field_or_target {
+            let dst = if let Projection::ConnectTarget(dst) | Projection::ConnectDeref(dst, _) =
+                entry.field_or_target
+                && dst != u32::MAX
+            {
                 self.param_name(dst)
             } else {
                 "target".to_string()
@@ -6914,6 +6971,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // own stack slot unless `loc` already holds one.
                         } else {
                             let mut propagated = dep.clone();
+                            // Preserve the distinction from taking the address
+                            // of this same field, including across branch joins.
+                            if !dep.indirect_deref
+                                && !dep.loaded_ptr
+                                && let Some(path) = dep.field.indices().filter(|p| !p.is_empty())
+                            {
+                                propagated.field = Projection::deref_fields(path);
+                            }
                             propagated.indirect_deref = true;
                             propagated.loaded_ptr = true;
                             propagated.field_aliased = true;
@@ -7316,7 +7381,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                     kind: FootprintKind::Connect,
                                                     root_kind: FootprintRootKind::Param,
                                                     slot: s_idx,
-                                                    field_or_target: target_proj,
+                                                    field_or_target: vdep.connection(target_proj),
                                                 },
                                                 &state.path_facts,
                                                 FootprintSite {
@@ -10306,7 +10371,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         kind: FootprintKind::Connect,
                                         root_kind: FootprintRootKind::Param,
                                         slot: s_idx,
-                                        field_or_target: dst_slot,
+                                        field_or_target: src.connection(dst_slot),
                                     },
                                     &state.path_facts,
                                     FootprintSite {
@@ -11763,8 +11828,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         //   propagate transitive `Param -> dst` `Connect` edges!
                         let src_actuals = arg_deps.get(fp.slot as usize);
                         if let Some(src_deps) = src_actuals {
+                            let loaded;
+                            let src_deps =
+                                if let Projection::ConnectDeref(_, path) = &fp.field_or_target {
+                                    loaded = Self::loaded_connect_sources(state, src_deps, path);
+                                    &loaded
+                                } else {
+                                    src_deps
+                                };
                             match fp.field_or_target {
-                                Projection::ConnectTarget(dst_slot) => {
+                                Projection::ConnectTarget(dst_slot)
+                                | Projection::ConnectDeref(dst_slot, _)
+                                    if dst_slot != u32::MAX =>
+                                {
                                     if let Some(dst_deps) = arg_deps.get(dst_slot as usize) {
                                         // Issue 0050: expand transitive closure over `state.local_deps`
                                         // (with cycle protection) so multi-hop `Connect` helpers such
@@ -11882,7 +11958,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                                         kind: FootprintKind::Connect,
                                                                         root_kind: FootprintRootKind::Param,
                                                                         slot: caller_src,
-                                                                        field_or_target: Projection::ConnectTarget(caller_dst),
+                                                                        field_or_target: sdep.connection(Projection::ConnectTarget(caller_dst)),
                                                                     },
                                                                     &state.path_facts,
                                                                     FootprintSite {
@@ -11963,7 +12039,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                                         kind: FootprintKind::Connect,
                                                                         root_kind: FootprintRootKind::Param,
                                                                         slot: caller_src,
-                                                                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                                                                        field_or_target: sdep.connection(FootprintEntry::WHOLE_SLOT),
                                                                     },
                                                                     &state.path_facts,
                                                                     FootprintSite {
@@ -12040,7 +12116,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                         kind: FootprintKind::Connect,
                                                         root_kind: FootprintRootKind::Param,
                                                         slot: caller_src,
-                                                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                                                        field_or_target: sdep
+                                                            .connection(FootprintEntry::WHOLE_SLOT),
                                                     },
                                                     &state.path_facts,
                                                     FootprintSite {
@@ -12908,8 +12985,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 kind: FootprintKind::Connect,
                                                 root_kind: FootprintRootKind::Param,
                                                 slot: caller_src,
-                                                field_or_target: Projection::ConnectTarget(
-                                                    caller_dst,
+                                                field_or_target: sdep.connection(
+                                                    Projection::ConnectTarget(caller_dst),
                                                 ),
                                             },
                                             &state.path_facts,
@@ -12981,7 +13058,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 kind: FootprintKind::Connect,
                                                 root_kind: FootprintRootKind::Param,
                                                 slot: caller_src,
-                                                field_or_target: FootprintEntry::WHOLE_SLOT,
+                                                field_or_target: sdep
+                                                    .connection(FootprintEntry::WHOLE_SLOT),
                                             },
                                             &state.path_facts,
                                             FootprintSite {
@@ -13935,7 +14013,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             any_param_connect = true;
                         }
                         let dst = match fp.field_or_target {
-                            Projection::ConnectTarget(d) => ViewTerm::param(d),
+                            Projection::ConnectTarget(d) | Projection::ConnectDeref(d, _)
+                                if d != u32::MAX =>
+                            {
+                                ViewTerm::param(d)
+                            }
                             _ => ViewTerm::Root(MemoryRootKind::External),
                         };
                         outcomes.push(CallEffectItem::Connect { src: vt, dst });
@@ -15513,12 +15595,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     .resolve_param_slot(state, dst_arg.value)
                                     .map(Projection::ConnectTarget)
                                     .unwrap_or(FootprintEntry::WHOLE_SLOT);
-                                for (rk, slot, _) in src_views {
+                                for (rk, slot, source) in src_views {
                                     out.push(FootprintEntry {
                                         kind: FootprintKind::Connect,
                                         root_kind: rk,
                                         slot,
-                                        field_or_target: dst_target.clone(),
+                                        field_or_target: self.declared_connection(
+                                            src_arg.value,
+                                            source,
+                                            dst_target.clone(),
+                                        ),
                                     });
                                 }
                             }
@@ -15575,12 +15661,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     .resolve_param_slot(state, dst_arg)
                                     .map(Projection::ConnectTarget)
                                     .unwrap_or(FootprintEntry::WHOLE_SLOT);
-                                for (rk, slot, _) in src_views {
+                                for (rk, slot, source) in src_views {
                                     out.push(FootprintEntry {
                                         kind: FootprintKind::Connect,
                                         root_kind: rk,
                                         slot,
-                                        field_or_target: dst_target.clone(),
+                                        field_or_target: self.declared_connection(
+                                            src_arg,
+                                            source,
+                                            dst_target.clone(),
+                                        ),
                                     });
                                 }
                             }
@@ -15656,7 +15746,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             root_kind: rk,
                             slot,
                             field_or_target: if fk == FootprintKind::Connect {
-                                target_slot.clone()
+                                self.declared_connection(view, field_idx, target_slot.clone())
                             } else if fk == FootprintKind::Kill
                                 && rk == FootprintRootKind::Param
                                 && is_subview
@@ -16517,6 +16607,42 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             _ => push_unique(out, prefix.with_interior()),
         }
+    }
+
+    /// Only a load from a direct inline path identifies a carried value.
+    /// Indirect paths and the address of the field retain the whole source.
+    fn declared_connection(
+        &self,
+        expr: ExprId,
+        source: Projection,
+        target: Projection,
+    ) -> Projection {
+        let ExprView::ReadPtr(mut base) = self.body.expr_view(expr) else {
+            return target;
+        };
+        let Some(path) = source.indices().filter(|p| !p.is_empty()) else {
+            return target;
+        };
+        for &expected in path.iter().rev() {
+            match self.body.expr_view(base) {
+                ExprView::PtrField { pointer, index, .. }
+                | ExprView::PtrAnonField { pointer, index, .. }
+                    if index == expected =>
+                {
+                    base = pointer;
+                }
+                _ => return target,
+            }
+        }
+        if !matches!(self.body.expr_view(base), ExprView::Local(_)) {
+            return target;
+        }
+        let dst = match target {
+            Projection::ConnectTarget(dst) => dst,
+            Projection::Whole => u32::MAX,
+            _ => return target,
+        };
+        Projection::ConnectDeref(dst, path.into())
     }
 
     fn collect_spec_view_roots(

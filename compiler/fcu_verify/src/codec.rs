@@ -161,6 +161,8 @@ pub enum Projection {
     ParametricElement,
     ParametricValue,
     ConnectTarget(u32),
+    /// Destination slot and source path for a loaded field value.
+    ConnectDeref(u32, std::sync::Arc<[u32]>),
 }
 
 impl Projection {
@@ -269,6 +271,10 @@ impl Projection {
             return true;
         }
         match (self, actual) {
+            (Self::ConnectTarget(a), Self::ConnectDeref(b, _)) => a == b,
+            (Self::ConnectDeref(a, x), Self::ConnectDeref(b, y)) => {
+                (*a == u32::MAX || a == b) && x == y
+            }
             (Self::Interior, Self::Interior | Self::InteriorPath(_)) => true,
             (Self::InteriorPath(a), Self::InteriorPath(b)) => b.starts_with(a),
             (Self::Field(i), Self::InteriorPath(b)) => b.first() == Some(i),
@@ -292,6 +298,7 @@ impl Projection {
     const DEREF_PATH: u32 = 1 << 30;
 
     const INTERIOR_PATH: u32 = 1 << 29;
+    const CONNECT_DEREF: u32 = 1 << 28;
 
     fn encode(&self, tag: u32, slot: u32, out: &mut Vec<u32>) {
         let field = match self {
@@ -300,6 +307,11 @@ impl Projection {
             Self::ParametricElement => u32::MAX - 2,
             Self::ParametricValue => u32::MAX - 3,
             Self::ConnectTarget(slot) => *slot,
+            Self::ConnectDeref(dst, path) => {
+                out.extend([tag | Self::CONNECT_DEREF, slot, path.len() as u32, *dst]);
+                out.extend_from_slice(path);
+                return;
+            }
             Self::Field(i) if *i < u32::MAX - 3 => *i,
             Self::InteriorPath(path) => {
                 out.extend([tag | Self::INTERIOR_PATH, slot, path.len() as u32]);
@@ -327,7 +339,15 @@ impl Projection {
     fn decode(words: &mut &[u32], reach: bool) -> Option<(u32, u32, Self)> {
         let (&[tag, slot, field], rest) = words.split_first_chunk::<3>()?;
         *words = rest;
-        let projection = if tag & Self::INTERIOR_PATH != 0 {
+        let projection = if tag & Self::CONNECT_DEREF != 0 {
+            if reach || tag as u8 != FootprintKind::Connect as u8 {
+                return None;
+            }
+            let (&dst, rest) = rest.split_first()?;
+            let (path, rest) = rest.split_at_checked(field as usize)?;
+            *words = rest;
+            Self::ConnectDeref(dst, path.into())
+        } else if tag & Self::INTERIOR_PATH != 0 {
             let (path, rest) = rest.split_at_checked(field as usize)?;
             *words = rest;
             Self::interior_fields(path)
@@ -357,7 +377,7 @@ impl Projection {
             Self::Field(field)
         };
         Some((
-            tag & !(Self::PATH | Self::DEREF_PATH | Self::INTERIOR_PATH),
+            tag & !(Self::PATH | Self::DEREF_PATH | Self::INTERIOR_PATH | Self::CONNECT_DEREF),
             slot,
             projection,
         ))
@@ -395,6 +415,13 @@ impl fmt::Display for Projection {
             Self::ParametricElement => f.write_str("element"),
             Self::ParametricValue => f.write_str("value"),
             Self::ConnectTarget(i) => write!(f, "(connect-target {i})"),
+            Self::ConnectDeref(dst, path) => {
+                write!(f, "(connect-target {dst} (deref-path")?;
+                for i in path.iter() {
+                    write!(f, " {i}")?;
+                }
+                f.write_str("))")
+            }
         }
     }
 }
@@ -454,6 +481,11 @@ impl FootprintEntry {
             | SignatureGuarantee::KillAllocationPath(slot, path) => {
                 (FootprintKind::Kill, slot, Projection::interior_fields(path))
             }
+            SignatureGuarantee::ConnectDeref(src, dst, path) => (
+                FootprintKind::Connect,
+                src,
+                Projection::ConnectDeref(dst, path.into()),
+            ),
             SignatureGuarantee::Connect(src, dst) => (
                 FootprintKind::Connect,
                 src,

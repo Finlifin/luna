@@ -87,3 +87,30 @@ fn summary_codecs_and_hashes_preserve_projection_prefixes() {
     draft.footprint[2].field_or_target = Projection::fields(&[1, 2, 1]);
     assert_ne!(second, draft.compute_summary_hash());
 }
+
+#[test]
+fn projected_connections_bind_source_path_and_destination() {
+    let source = Projection::ConnectDeref(1, [2, 3].into());
+    let sibling = Projection::ConnectDeref(1, [2, 4].into());
+    let other_dst = Projection::ConnectDeref(2, [2, 3].into());
+    let direct = Projection::ConnectTarget(1);
+    assert!(direct.covers(&source));
+    assert!(!source.covers(&direct));
+    assert!(!source.covers(&sibling));
+    assert!(!source.covers(&other_dst));
+    let mut draft = SummaryDraft::scc_bottom(ContractBoundary::Public, SafetyLevel::Safe);
+    draft.footprint.push(FootprintEntry {
+        kind: FootprintKind::Connect,
+        root_kind: FootprintRootKind::Param,
+        slot: 0,
+        field_or_target: source,
+    });
+    let encoded = encode_footprint(&draft.footprint);
+    assert_eq!(decode_footprint(&encoded), draft.footprint);
+    assert!(decode_footprint(&encoded[..encoded.len() - 1]).is_empty());
+    let hash = draft.compute_summary_hash();
+    draft.footprint[0].field_or_target = sibling;
+    assert_ne!(hash, draft.compute_summary_hash());
+    draft.footprint[0].field_or_target = other_dst;
+    assert_ne!(hash, draft.compute_summary_hash());
+}
