@@ -50,3 +50,33 @@ test if_conversion_must_prove_state_passthrough_in_both_arms {
         std.panic.assert_eq(g.hot_row(negate).unwrap().region, if mode == 0usize { root } else { no });
     }
 }
+
+test if_conversion_preserves_a_latch_guarding_the_carried_update {
+    var pool = SemanticPool.new();
+    let ty = tests.test_type_bool(pool.ref);
+    let none = Slice<u32>.empty();
+    for same in [true, false] {
+        var g = FlowGraph.new(tests.test_phys_key(945u32), SymId.empty);
+        let cond = g.alloc_region_arg_val().unwrap();
+        let initial = g.alloc_region_arg_val().unwrap();
+        let arg = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [cond.raw_u32(), initial.raw_u32()].as_slice());
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, [arg.raw_u32()].as_slice());
+        let yes = region(g.ref, .gamma, body, none);
+        let no = region(g.ref, .gamma, body, none);
+        let negate = node(g.ref, yes, .bool_logic, ty, [arg].as_slice(), [0u32].as_slice());
+        let branch = node(g.ref, body, .gamma_branch, ty, [cond].as_slice(),
+            [yes.raw_u32(), no.raw_u32()].as_slice());
+        let theta = node(g.ref, root, .theta_loop, ty, [initial].as_slice(), [body.raw_u32(), 1u32].as_slice());
+        set_region(g.ref, root, null, [theta.raw_u32()].as_slice(), [value(theta).raw_u32()].as_slice());
+        let latch = if same { cond } else { arg }
+        set_region(g.ref, body, theta, [branch.raw_u32()].as_slice(), [latch.raw_u32(), value(branch).raw_u32()].as_slice());
+        set_region(g.ref, yes, branch, [negate.raw_u32()].as_slice(), [value(negate).raw_u32()].as_slice());
+        set_region(g.ref, no, branch, none, [arg.raw_u32()].as_slice());
+        let report = if_convert.if_convert_pure_gammas(g.ref, .fold_identity = true).unwrap();
+        std.panic.assert_eq(report.skipped_loop_updates, same.select(1u32, 0u32));
+        std.panic.assert_eq(report.gammas_converted, same.select(0u32, 1u32));
+        std.panic.assert_eq(g.op_of(branch) == .gamma_branch, same);
+    }
+}

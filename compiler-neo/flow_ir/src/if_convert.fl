@@ -27,6 +27,7 @@ pub struct IfConvertReport {
     pub gammas_converted: u32,
     pub nodes_speculated: u32,
     pub skipped_stateful_or_trap: u32,
+    pub skipped_loop_updates: u32,
     pub skipped_too_large: u32,
     pub skipped_multi_output: u32,
 }
@@ -43,6 +44,7 @@ impl IfConvertReport {
         gammas_converted: 0u32,
         nodes_speculated: 0u32,
         skipped_stateful_or_trap: 0u32,
+        skipped_loop_updates: 0u32,
         skipped_too_large: 0u32,
         skipped_multi_output: 0u32,
     }
@@ -267,6 +269,27 @@ where
                 report.skipped_multi_output += 1u32;
                 next_nodes.try_push(nid.raw_u32())!;
                 continue;
+            }
+            -- A latch already branches on this condition. Selecting the
+            -- next induction value with the same predicate would put the
+            -- condition on the next iteration's address dependency chain
+            -- and hide the guarded update from loop rotation.
+            if rrow.kind == .theta and rrow.results.len > 1u32
+                and graph.extra_word(rrow.results.start_usize()) == cond_v.raw_u32()
+            {
+                let output = FlowValId.out_at(nid.raw_u32()).unwrap();
+                var carried = false;
+                for k in 1usize..rrow.results.len_usize() {
+                    if graph.extra_word(rrow.results.start_usize() + k) == output.raw_u32() {
+                        carried = true;
+                        break;
+                    }
+                }
+                if carried {
+                    report.skipped_loop_updates += 1u32;
+                    next_nodes.try_push(nid.raw_u32())!;
+                    continue;
+                }
             }
             let then_rid? = graph.packet_aux(pkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
                 report.skipped_multi_output += 1u32;
