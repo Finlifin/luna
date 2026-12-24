@@ -14801,3 +14801,130 @@ test byte_stride_keeps_index_checks_and_preserves_address_displacement {
     std.panic.assert_eq(unroll.flow_const_int_of(g.ref, g.packet_val_in(add, 1usize).unwrap()).unwrap(), 192u64);
     std.panic.assert_eq(stride.reduce_loop_strides(g.ref).unwrap(), 0usize);
 }
+
+test mem2reg_private_copy_fields_across_terminating_switch {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let wide = TypeId.from_term(pool.ref, TermId.ty_u128).unwrap();
+    let cold = w8_cold();
+    -- The only continuing arm initializes both words. Check duplicate
+    -- projections, missing coverage, volatility, escaping storage, an
+    -- escaping snapshot, partial overlap, and a wide address view
+    -- versus a source that does not prove a full readable footprint.
+    for mode in 0usize..8usize {
+        var g = FlowGraph.new(test_phys_key(173u32), SymId.empty);
+        let cond = g.alloc_region_arg_val().unwrap();
+        let source = g.alloc_region_arg_val().unwrap();
+        let io = [StateChainId.root_io];
+        let memory = [g.push_state_chain(StateChainKind.mem_disjoint(0u32))];
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32(), memory[0usize].*.raw_u32()].as_slice());
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p3, owner_node: null, parent: null,
+            args: g.push_extra_words([cond.raw_u32(), source.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        var arm = FlowRegionRow {
+            kind: .gamma, purity_bound: .p3, owner_node: null, parent: root,
+            args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY, state_in: state, state_out: state,
+            nodes: ExtraSlice.EMPTY,
+        }
+        let yes = g.append_region(arm);
+        let no = g.append_region(arm);
+        let slot = g.append_node(FlowNodeHotRow {
+            op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: word, data: 16u64,
+        }, cold, RuntimeEnvId.empty);
+        let ptr = FlowValId.out_at(slot.raw_u32()).unwrap();
+        let view_ty = if mode == 7usize { word } else { wide }
+        let view_width = if mode == 7usize { 8u32 } else { 16u32 }
+        let view = g.append_node(FlowNodeHotRow {
+            op: .field_get, flags: FlowNodeFlags.PURE_PACKET, region: yes, result_ty: view_ty,
+            data: g.encode_packet([source].as_slice(), Slice<StateChainId>.empty(), [view_ty].as_slice(),
+                Slice<StateChainId>.empty(), [1u32, 8u32, view_width, 1u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let input = if mode >= 6usize { FlowValId.out_at(view.raw_u32()).unwrap() } else { source }
+        let store = g.append_node(FlowNodeHotRow {
+            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: yes, result_ty: word,
+            data: g.encode_packet([ptr, input].as_slice(), memory.as_slice(), Slice<TypeId>.empty(),
+                memory.as_slice(), [0u32, 16u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        -- Overwrite the original source after the copy, before the join.
+        let overwrite = g.append_node(FlowNodeHotRow {
+            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: yes, result_ty: word,
+            data: g.encode_packet([source, cond].as_slice(), io.as_slice(), Slice<TypeId>.empty(),
+                io.as_slice(), [8u32, 8u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let trap = g.append_node(FlowNodeHotRow {
+            op: .runtime_trap, flags: FlowNodeFlags.STATEFUL_PACKET, region: no, result_ty: word,
+            data: g.encode_packet(Slice<FlowValId>.empty(), io.as_slice(), Slice<TypeId>.empty(),
+                io.as_slice(), Slice<u32>.empty()),
+        }, cold, RuntimeEnvId.empty);
+        let gamma = g.append_node(FlowNodeHotRow {
+            op: .gamma_switch, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: word,
+            data: g.encode_packet([cond].as_slice(), io.as_slice(), Slice<TypeId>.empty(),
+                io.as_slice(), [1u32, no.raw_u32(), 1u32, yes.raw_u32()].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        arm.owner_node = gamma;
+        arm.nodes = g.push_extra_words([view.raw_u32(), store.raw_u32(), overwrite.raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(yes, arm));
+        arm.nodes = g.push_extra_words([trap.raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(no, arm));
+        let load = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: wide,
+            data: g.encode_packet([ptr].as_slice(), io.as_slice(), [wide].as_slice(),
+                io.as_slice(), [0u32, 16u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let value = FlowValId.out_at(load.raw_u32()).unwrap();
+        var nodes = Vec<u32>.new();
+        nodes.push(slot.raw_u32());
+        nodes.push(gamma.raw_u32());
+        nodes.push(load.raw_u32());
+        var results = Vec<u32>.new();
+        for i in 0usize..3usize {
+            let off = when {
+                i == 0usize or mode == 1usize => 0u32,
+                mode == 5usize and i == 2usize => 4u32,
+                else => 8u32,
+            }
+            let field = g.append_node(FlowNodeHotRow {
+                op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 2usize),
+                region: root, result_ty: word,
+                data: g.encode_packet([value].as_slice(), io.as_slice(), [word].as_slice(),
+                    io.as_slice(), [off / 8u32, off, 8u32, 1u32].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(field.raw_u32());
+            results.push(FlowValId.out_at(field.raw_u32()).unwrap().raw_u32());
+        }
+        if mode == 3usize { results.push(ptr.raw_u32()); }
+        if mode == 4usize { results.push(value.raw_u32()); }
+        var row = g.region_row(root).unwrap();
+        row.nodes = g.push_extra_words(nodes.as_slice());
+        row.results = g.push_extra_words(results.as_slice());
+        expect_flow_void(g.try_update_region_row(root, row));
+        let report = promote_stack_slots_to_ssa(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        let split = mode == 0usize or mode == 6usize;
+        std.panic.assert_eq(g.flags_of(slot).unwrap().is_dead, split);
+        std.panic.assert_eq(g.flags_of(load).unwrap().is_dead, split);
+        if split {
+            std.panic.assert_eq(report.phi_merges_created, 2u32);
+            std.panic.assert_eq(report.stores_eliminated, 2u32);
+            let at = g.region_row(root).unwrap().results.start_usize();
+            std.panic.assert(g.extra_word(at) != g.extra_word(at + 1usize));
+            std.panic.assert(g.extra_word(at + 1usize) == g.extra_word(at + 2usize));
+            let reads = g.region_row(yes).unwrap().nodes;
+            std.panic.assert_eq(reads.len_usize(), 4usize);
+            std.panic.assert(g.extra_word(reads.end_usize() - 1usize) == overwrite.raw_u32());
+            for i in 0usize..2usize {
+                let id = FlowNodeId.new(g.extra_word(reads.start_usize() + 1usize + i).unwrap()).unwrap();
+                let pkt = g.decode_packet(id).unwrap();
+                std.panic.assert(g.op_of(id) == FlowOpKind.mem_load);
+                std.panic.assert(g.packet_val_in(pkt, 0usize) == input);
+                std.panic.assert(g.packet_state_in(pkt, 0usize) == StateChainId.root_io);
+                std.panic.assert(g.packet_state_in(pkt, 1usize) == memory[0usize].*);
+                std.panic.assert(g.packet_aux(pkt, 0usize) == i.as(u32) * 8u32);
+                std.panic.assert(g.packet_aux(pkt, 1usize) == 8u32);
+            }
+        }
+    }
+}

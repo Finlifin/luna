@@ -313,6 +313,19 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     }
 }
 
+fn private_scalar_bytes(ty: TypeId, pointer_bytes: u32) -> u32 {
+    ty.term() match {
+        .ty_u8 or .ty_i8 or .ty_bool => 1u32,
+        .ty_u16 or .ty_i16 => 2u32,
+        .ty_u32 or .ty_i32 or .ty_f32 or .ty_char => 4u32,
+        .ty_u64 or .ty_i64 or .ty_f64 => 8u32,
+        .ty_usize or .ty_isize => {
+            if pointer_bytes == 4u32 or pointer_bytes == 8u32 { pointer_bytes } else { 0u32 }
+        },
+        _ => 0u32,
+    }
+}
+
 -- Split disjoint fields of a private stack object before the ordinary
 -- dominance and loop-carried SSA analysis. No memory operation moves.
 struct Object {
@@ -520,16 +533,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             }
             -- SSA substitution cannot model an implicit truncation or
             -- extension. Require the exact scalar size in the active layout.
-            let bytes = ty.term() match {
-                .ty_u8 or .ty_i8 or .ty_bool => 1u32,
-                .ty_u16 or .ty_i16 => 2u32,
-                .ty_u32 or .ty_i32 or .ty_f32 or .ty_char => 4u32,
-                .ty_u64 or .ty_i64 or .ty_f64 => 8u32,
-                .ty_usize or .ty_isize => {
-                    if pointer_bytes == 4u32 or pointer_bytes == 8u32 { pointer_bytes } else { 0u32 }
-                },
-                _ => 0u32,
-            }
+            let bytes = private_scalar_bytes(ty, pointer_bytes);
             if width != bytes {
                 objects[i].valid.* = false;
                 continue;

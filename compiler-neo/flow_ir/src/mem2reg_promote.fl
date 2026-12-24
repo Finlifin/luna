@@ -28,6 +28,7 @@ use mem2reg_scan.{
     value_ty_of,
     verify_dominating_defs_in_region,
 }
+use mem2reg_copies.try_split_copy_fields;
 use mem2reg_simd.try_promote_simd_slots;
 use mem2reg_snapshot.{try_split_private_fields, try_split_snapshots}
 use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind}
@@ -998,6 +999,7 @@ where
     quote alloc: lift *A,
 {
     let root_rid? = graph.root_region.* else { return Mem2RegReport.EMPTY; }
+    try_split_copy_fields(graph, pointer_bytes)!;
     try_split_snapshots(graph, root_rid)!;
     let (first, exposed) = try_promote_slots(graph, root_rid, pointer_bytes, null)!;
     return first while not exposed or first.slots_escaped == 0u32;
