@@ -2726,6 +2726,75 @@ test native_opt_boolean_tag {
     assert_native_tpde_and_max_opt_exit("opt-boolean_tag", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_byte_dispatch_preserves_distinct_defaults {
+    -- Each byte adds one. The unlisted valid tag adds three more
+    -- and the 248 missing values each add two.
+    let source =
+        "^attrs.layout.base_type(u8)\n"
+        "^attrs.layout.width(8)\n"
+        "^attrs.layout.discrete_tag\n"
+        "enum Token {\n"
+        "    low.{ a = 2, b = 11, c = 65 },\n"
+        "    high.{ d = 201, e = 202, f = 203 },\n"
+        "    last = 255,\n"
+        "    extra = 128,\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn decode(b: u8, seen: *usize) -> u32 {\n"
+        "    seen.* += 1usize;\n"
+        "    Token.try_from(b) match {\n"
+        "        .low? => 1u32,\n"
+        "        .high? => 2u32,\n"
+        "        .last? => 3u32,\n"
+        "        null => { seen.* += 2usize; 5u32 },\n"
+        "        _ => { seen.* += 3usize; 4u32 },\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var k = 0usize;\n"
+        "    var seen = 0usize;\n"
+        "    while k < 256usize {\n"
+        "        let b = k.as(u8);\n"
+        "        let result = decode(b, seen.ref);\n"
+        "        let expected = when {\n"
+        "            k == 2usize or k == 11usize or k == 65usize => 1u32,\n"
+        "            k >= 201usize and k <= 203usize => 2u32,\n"
+        "            k == 255usize => 3u32,\n"
+        "            k == 128usize => 4u32,\n"
+        "            else => 5u32,\n"
+        "        }\n"
+        "        return 1i32 while result != expected;\n"
+        "        k += 1usize;\n"
+        "    }\n"
+        "    return 2i32 while seen != 755usize;\n"
+        "    42i32\n"
+        "}\n";
+    let path = std.fmt.format("/tmp/luna-byte-dispatch-{}.fl", std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    let run = engine.execute_semantic(.run_cmd, req).unwrap();
+    std.panic.assert(run.diagnostics.is_empty());
+    std.panic.assert_eq(run.exit_code, 42i32);
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let (_, tail) = dump.payload.as_str().split_once("(flow-graph (symbol \"decode\")").unwrap();
+    let body = if tail.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        tail
+    }
+    let (prefix, arms) = body.split_once("(op gamma_switch)").unwrap();
+    std.panic.assert(prefix.contains("(op const_addr)"));
+    std.panic.assert(not prefix.contains("(op bit_index)"));
+    std.panic.assert(not arms.contains("(op gamma_switch)"));
+}
+
 test native_opt_byte_selection {
     let source =
         "^attrs.layout.base_type(u8)\n"

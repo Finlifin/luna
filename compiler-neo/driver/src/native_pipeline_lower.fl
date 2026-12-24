@@ -936,7 +936,7 @@ where
         }
         var imports = m.import_syms;
         if backend == .max_opt and prof == .max_opt {
-            native_finite.fold_byte_selections(fc, flow.ref, imports.ref, rodata.ref)!;
+            native_finite.fold_byte_selections(fc, flow.ref, imports.ref, rodata.ref, .unit = units[m.unit_idx])!;
         }
         optimize_flow_midend(
             flow.ref,
@@ -977,6 +977,9 @@ where
     for si in 0usize..effect_synth.synth_units.len() {
         let su = effect_synth.synth_units[si];
         pre_inline_clean_flow(su.graph, synth_prof)!;
+        if backend == .max_opt and synth_prof == .max_opt and not su.is_rt_helper.* {
+            native_finite.fold_byte_selections(fc, su.graph, su.import_syms, rodata.ref)!;
+        }
         optimize_flow_midend(su.graph, default_plan.ref, synth_prof, req_features)!;
     }
 

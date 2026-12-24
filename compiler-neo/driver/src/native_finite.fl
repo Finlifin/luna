@@ -7,7 +7,7 @@ use luna_base.SymId;
 use luna_fcu.Fcu;
 use requests.DriverErr;
 use luna_flow_ir.{
-    FlowGraph, FlowRegionId, FlowNodeId, FlowValId, FlowIntBinOp, FlowCmpKind,
+    FlowGraph, FlowRegionId, FlowNodeId, FlowValId, FlowPacket, FlowIntBinOp, FlowCmpKind,
     FlowNodeFlags, FlowNodeHotRow, StateChainId,
     OverflowMode, FLOW_RET_ABI_SCALAR,
 }
@@ -26,6 +26,22 @@ derive Clone, Copy for Cell;
 
 fn number(x: u64) -> Cell = Cell { bits: x }
 
+-- Slots [0, count) name explicit cases. The last slot is the default.
+fn switch_slot(g: *FlowGraph, p: FlowPacket, selector: u64) -> ?usize {
+    let count = g.packet_aux(p, 0usize)?.as(usize);
+    return null while count > 64usize or p.aux.len_usize() != 2usize + 2usize * count;
+    for j in 0usize..count {
+        return j while selector == g.packet_aux(p, 2usize + 2usize * j)?.as(u64);
+    }
+    count
+}
+
+fn switch_arm(g: *FlowGraph, p: FlowPacket, slot: usize) -> ?FlowRegionId {
+    let n = g.packet_aux(p, 0usize)?.as(usize);
+    return null while slot > n;
+    FlowRegionId.new(g.packet_aux(p, if slot == n { 1usize } else { 3usize + 2usize * slot })?)
+}
+
 struct Evaluation {
     arg: FlowValId,
     input: u64,
@@ -34,6 +50,12 @@ struct Evaluation {
 }
 
 impl Evaluation {
+    fn new(arg: FlowValId, count: usize, fuel: usize) -> Self {
+        var slots = Vec<Cell>.with_capacity(count);
+        for _ in 0usize..count { slots.push(number(0u64)); }
+        Self { arg: arg, input: 0u64, fuel: fuel, slots: slots }
+    }
+
     fn read(*self, v: FlowValId) -> ?Cell {
         return number(self.input.*) while v == self.arg.*;
         return null while not v.is_node_out();
@@ -93,20 +115,11 @@ impl Evaluation {
             if op == .gamma_branch or op == .gamma_switch {
                 return null while p.val_in.len_usize() != 1usize or p.val_out_tys.len_usize() != 1usize;
                 let selector = self.scalar(a)?;
-                var dest = g.packet_aux(p, 1usize)?;
-                if op == .gamma_branch {
-                    if selector != 0u64 { dest = g.packet_aux(p, 0usize)?; }
+                let child = if op == .gamma_branch {
+                    FlowRegionId.new(g.packet_aux(p, if selector == 0u64 { 1usize } else { 0usize })?)?
                 } else {
-                    let count = g.packet_aux(p, 0usize)?.as(usize);
-                    return null while count > 64usize or p.aux.len_usize() != 2usize + 2usize * count;
-                    for j in 0usize..count {
-                        if selector == g.packet_aux(p, 2usize + 2usize * j)?.as(u64) {
-                            dest = g.packet_aux(p, 3usize + 2usize * j)?;
-                            break;
-                        }
-                    }
+                    switch_arm(g, p, switch_slot(g, p, selector)?)?
                 }
-                let child = FlowRegionId.new(dest)?;
                 return null while g.region_row(child)?.owner_node != id;
                 let result = self.region(g, child, imports, data, depth + 1usize)?;
                 self.save(id, result);
@@ -116,7 +129,8 @@ impl Evaluation {
                 let x = self.read(a)?;
                 let sym = x.base?;
                 return null while not hot.flags.no_trap or hot.result_ty.term() != TermId.ty_u32
-                    or g.packet_aux(p, 0usize) != 0u32 or x.bits > 1020u64;
+                    or g.packet_aux(p, 0usize) != 0u32 or g.packet_aux(p, 1usize) != 4u32
+                    or x.bits > 1020u64;
                 let word = data.tag_word(sym, x.bits.as(usize))?;
                 self.save(id, number(word.as(u64)));
                 continue;
@@ -217,10 +231,7 @@ fn byte_predicate(
     let row = graph.region_row(root)?;
     return null while row.args.len_usize() != 1usize;
     let arg = FlowValId.new(graph.extra_word(row.args.start_usize())?)?;
-    var eval = Evaluation {
-        arg: arg, fuel: 32_768usize, input: 0u64, slots: Vec<Cell>.with_capacity(graph.node_count()),
-    }
-    for _ in 0usize..graph.node_count() { eval.slots.push(number(0u64)); }
+    var eval = Evaluation.new(arg, graph.node_count(), 32_768usize);
     var first = 256u64;
     var last = 0u64;
     var table = Vec<u8>.with_capacity(256usize);
@@ -261,10 +272,7 @@ fn checked_byte_map(
     return null while other.is_region_arg();
     let c = g.hot_row(FlowNodeId.from_index(other.slot_index())?)?;
     return null while c.op != .const_int or c.data > 255u64;
-    var eval = Evaluation {
-        arg: input, fuel: 16_384usize, input: 0u64, slots: Vec<Cell>.with_capacity(g.node_count()),
-    }
-    for _ in 0usize..g.node_count() { eval.slots.push(number(0u64)); }
+    var eval = Evaluation.new(input, g.node_count(), 16_384usize);
     var bytes = Vec<u8>.with_capacity(256usize);
     for i in 0u64..256u64 {
         eval.input = i;
@@ -283,7 +291,8 @@ fn emit_lookup(
     input: FlowValId,
     id: FlowNodeId,
     index: u32,
-) -> !DriverErr void {
+    .fresh_byte: bool = false,
+) -> !DriverErr FlowNodeId {
     let word = TypeId.from_term(fc.pool, TermId.ty_u64).unwrap();
     let none = Slice<StateChainId>.empty();
     var cold = g.cold_row(id).unwrap();
@@ -316,18 +325,241 @@ fn emit_lookup(
     let ptr = g.append_node(node, cold, RuntimeEnvId.empty);
     nodes.push(ptr.raw_u32());
     let addr = FlowValId.out_at(ptr.raw_u32()).unwrap();
-    -- A masked byte indexes exactly 256 immutable bytes. The result keeps
-    -- its original representation and all users keep the same value ID.
+    -- A dispatch needs its own selector. Other users (e.g. payload
+    -- projections) retain the original representation and value ID.
     node.op = .mem_load;
-    node.result_ty = g.hot_row(id).unwrap().result_ty;
+    node.result_ty = if fresh_byte {
+        TypeId.from_term(fc.pool, TermId.ty_u8).unwrap()
+    } else {
+        g.hot_row(id).unwrap().result_ty
+    }
     node.data = g.encode_packet(
         [addr].as_slice(), none, [node.result_ty].as_slice(), none, [0u32, 1u32].as_slice(),
     );
+    if fresh_byte {
+        let selector = g.append_node(node, cold, RuntimeEnvId.empty);
+        nodes.push(selector.raw_u32());
+        return selector;
+    }
     g.try_update_hot_row(id, node)! { _ => return error DriverErr.CompilationFailed, }
+    id
+}
+
+-- A checked byte can first select a validity arm, then a second
+-- discriminant inside that arm. Keep both defaults distinct: a missing
+-- value and a valid but unhandled tag may have different effects.
+struct Dispatch {
+    outer: FlowNodeId,
+    inner: FlowNodeId,
+    middle: FlowRegionId,
+    nested_slot: usize,
+}
+
+derive Clone, Copy for Dispatch;
+
+-- A child may still need a payload extracted by the dispatch prefix.
+-- Do not move any such child out of the scope defining that payload.
+fn defined_in(g: *FlowGraph, v: FlowValId, rid: FlowRegionId) -> bool {
+    return false while not v.is_node_out();
+    let id? = FlowNodeId.from_index(v.slot_index()) else { return true; }
+    let def? = g.hot_row(id) else { return true; }
+    def.region == rid
+}
+
+fn prefix_is_local(g: *FlowGraph, middle: FlowRegionId) -> bool {
+    for i in 0usize..g.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot = g.hot_row(id).unwrap();
+        continue while hot.flags.is_dead or hot.region == middle or not hot.flags.is_packet;
+        let p? = g.decode_packet(id) else { return false; }
+        for j in 0usize..p.val_in.len_usize() {
+            let v? = g.packet_val_in(p, j) else { return false; }
+            return false while defined_in(g, v, middle);
+        }
+    }
+    for i in 0usize..g.region_count() {
+        let rid = FlowRegionId.from_index(i).unwrap();
+        continue while rid == middle;
+        let row = g.region_row(rid).unwrap();
+        for j in row.results.start_usize()..row.results.end_usize() {
+            let v? = FlowValId.new(g.extra_word(j).unwrap()) else { return false; }
+            return false while defined_in(g, v, middle);
+        }
+    }
+    true
+}
+
+fn byte_dispatch(
+    g: *FlowGraph, rid: FlowRegionId, begin: usize, input: FlowValId,
+    mapped: FlowNodeId, values: Slice<u8>, imports: Slice<SymId>, data: *RodataTable,
+) -> ?Tuple<Dispatch, Vec<u8>> {
+    let row = g.region_row(rid)?;
+    var pos = begin;
+    while pos < row.nodes.len_usize() and pos - begin <= 16usize {
+        let id = FlowNodeId.new(g.extra_word(row.nodes.start_usize() + pos)?)?;
+        let hot = g.hot_row(id)?;
+        break while hot.op == .gamma_switch and not hot.flags.is_dead;
+        return null while hot.flags.has_state_edge or hot.flags.is_volatile;
+        pos += 1usize;
+    }
+    return null while pos == begin or pos >= row.nodes.len_usize() or pos - begin > 16usize;
+    let outer = FlowNodeId.new(g.extra_word(row.nodes.start_usize() + pos)?)?;
+    let parent = g.hot_row(outer)?;
+    let op = g.decode_packet(outer)?;
+    let n = g.packet_aux(op, 0usize)?.as(usize);
+    return null while parent.flags.is_volatile or op.val_in.len_usize() != 1usize
+        or op.val_out_tys.len_usize() > 1usize or n == 0usize or n > 16usize
+        or op.aux.len_usize() != 2usize + 2usize * n;
+    var nested: ?usize = null;
+    for slot in 0usize..n + 1usize {
+        let arm = g.region_row(switch_arm(g, op, slot)?)?;
+        return null while arm.owner_node != outer or arm.parent != rid or not arm.args.is_empty();
+        continue while arm.nodes.len_usize() < 2usize or arm.nodes.len_usize() > 48usize;
+        let tail = FlowNodeId.new(g.extra_word(arm.nodes.end_usize() - 1usize)?)?;
+        if g.hot_row(tail)?.op == .gamma_switch {
+            return null while nested.is_some();
+            nested = slot;
+        }
+    }
+    let slot = nested?;
+    let middle = switch_arm(g, op, slot)?;
+    let mid = g.region_row(middle)?;
+    return null while mid.results.len_usize() != op.val_out_tys.len_usize();
+    let end = mid.nodes.len_usize() - 1usize;
+    let inner = FlowNodeId.new(g.extra_word(mid.nodes.start_usize() + end)?)?;
+    let child = g.hot_row(inner)?;
+    return null while child.op != .gamma_switch or child.flags.is_dead or child.flags.is_volatile
+        or child.result_ty != parent.result_ty or child.region != middle;
+    if not mid.results.is_empty() {
+        return null while g.extra_word(mid.results.start_usize())? != FlowValId.out_at(inner.raw_u32())?.raw_u32();
+    }
+    let ip = g.decode_packet(inner)?;
+    let count = g.packet_aux(ip, 0usize)?.as(usize);
+    return null while count < 2usize or count > 64usize or ip.aux.len_usize() != 2usize + count * 2usize
+        or ip.val_in.len_usize() != 1usize or ip.val_out_tys.len_usize() != op.val_out_tys.len_usize()
+        or ip.state_in.len_usize() != op.state_in.len_usize() or ip.state_out.len_usize() != op.state_out.len_usize();
+    if not op.val_out_tys.is_empty() {
+        return null while g.extra_word(op.val_out_tys.start_usize())? != parent.result_ty.term().raw_u32()
+            or g.extra_word(ip.val_out_tys.start_usize())? != child.result_ty.term().raw_u32();
+    }
+    for i in 0usize..op.state_in.len_usize() {
+        return null while g.packet_state_in(op, i)? != g.packet_state_in(ip, i)?;
+    }
+    for i in 0usize..op.state_out.len_usize() {
+        return null while g.packet_state_out(op, i)? != g.packet_state_out(ip, i)?;
+    }
+    for i in 0usize..count + 1usize {
+        let dest = FlowRegionId.new(g.packet_aux(ip, 1usize + i * 2usize)?)?;
+        let arm = g.region_row(dest)?;
+        return null while arm.owner_node != inner or arm.parent != middle or not arm.args.is_empty();
+    }
+    -- Only remove a straight-line prefix. The evaluator checks every
+    -- operation, including bounds and provenance for immutable tag loads.
+    for i in 0usize..end {
+        let id = FlowNodeId.new(g.extra_word(mid.nodes.start_usize() + i)?)?;
+        let hot = g.hot_row(id)?;
+        return null while hot.op == .gamma_branch or hot.op == .gamma_switch;
+    }
+    return null while not prefix_is_local(g, middle);
+    var eval = Evaluation.new(input, g.node_count(), 16_384usize);
+    var routes = Vec<u8>.with_capacity(256usize);
+    var reached = false;
+    for i in 0usize..256usize {
+        eval.input = i.as(u64);
+        eval.ref.save(mapped, number(values[i].*.as(u64)));
+        let _ = eval.ref.region(g, rid, imports, data, 0usize, .begin = begin, .end = pos)?;
+        let selected = switch_slot(g, op, eval.ref.scalar(g.packet_val_in(op, 0usize)?)?)?;
+        -- Prepend the inner cases. Its default inherits the slot
+        -- formerly occupied by the nested dispatch.
+        var route = count + selected;
+        if selected == slot {
+            reached = true;
+            let _ = eval.ref.region(g, middle, imports, data, 0usize, .end = end)?;
+            let tag = eval.ref.scalar(g.packet_val_in(ip, 0usize)?)?;
+            let branch = switch_slot(g, ip, tag)?;
+            if branch < count { route = branch; }
+        }
+        routes.push(route.as(u8));
+    }
+    return null while not reached;
+    (Dispatch { outer: outer, inner: inner, middle: middle, nested_slot: slot }, routes)
+}
+
+fn emit_dispatch(
+    fc: *Fcu, g: *FlowGraph, nodes: *Vec<u32>, input: FlowValId, plan: Dispatch, index: u32,
+) -> !DriverErr void {
+    var outer = g.hot_row(plan.outer).unwrap();
+    let op = g.decode_packet(plan.outer).unwrap();
+    let ip = g.decode_packet(plan.inner).unwrap();
+    let count = g.packet_aux(ip, 0usize).unwrap().as(usize);
+    let id = emit_lookup(fc, g, outer.region, nodes, input, plan.outer, index, .fresh_byte = true)!;
+    let total = count + g.packet_aux(op, 0usize).unwrap().as(usize);
+    var aux = Vec<u32>.with_capacity(2usize + 2usize * total);
+    aux.push(total.as(u32));
+    aux.push(0u32);
+    for i in 0usize..total + 1usize {
+        let dest = if i < count {
+            switch_arm(g, ip, i).unwrap()
+        } else if i - count == plan.nested_slot {
+            switch_arm(g, ip, count).unwrap()
+        } else {
+            switch_arm(g, op, i - count).unwrap()
+        }
+        var arm = g.region_row(dest).unwrap();
+        if arm.owner_node == plan.inner {
+            arm.parent = outer.region;
+            arm.owner_node = plan.outer;
+            g.try_update_region_row(dest, arm)! { _ => return error DriverErr.CompilationFailed, }
+        }
+        if i == total {
+            aux.set(1usize, dest.raw_u32());
+        } else {
+            aux.push(i.as(u32));
+            aux.push(dest.raw_u32());
+        }
+    }
+    var sin = Vec<StateChainId>.new();
+    var sout = Vec<StateChainId>.new();
+    for i in 0usize..op.state_in.len_usize() { sin.push(g.packet_state_in(op, i).unwrap()); }
+    for i in 0usize..op.state_out.len_usize() { sout.push(g.packet_state_out(op, i).unwrap()); }
+    let types = [outer.result_ty];
+    outer.data = g.encode_packet(
+        [FlowValId.out_at(id.raw_u32()).unwrap()].as_slice(), sin.as_slice(),
+        types.as_slice().slice(0usize, op.val_out_tys.len_usize()).unwrap(), sout.as_slice(), aux.as_slice(),
+    );
+    g.try_update_hot_row(plan.outer, outer)! { _ => return error DriverErr.CompilationFailed, }
+    var mid = g.region_row(plan.middle).unwrap();
+    for k in mid.nodes.start_usize()..mid.nodes.end_usize() {
+        let old = FlowNodeId.new(g.extra_word(k).unwrap()).unwrap();
+        var hot = g.hot_row(old).unwrap();
+        hot.flags.is_dead = true;
+        g.try_update_hot_row(old, hot)! { _ => return error DriverErr.CompilationFailed, }
+    }
+    mid.results.len = 0u32;
+    mid.nodes.len = 0u32;
+    mid.owner_node = null;
+    g.try_update_region_row(plan.middle, mid)! { _ => return error DriverErr.CompilationFailed, }
+}
+
+fn is_byte_source(g: *FlowGraph, unit: ?*IirUnit, v: FlowValId) -> bool {
+    if v.is_node_out() {
+        let id? = FlowNodeId.from_index(v.slot_index()) else { return false; }
+        let ty? = g.result_ty_of(id) else { return false; }
+        return ty.term() == TermId.ty_u8;
+    }
+    -- A direct mapping to the signature is available only without
+    -- implicit result, environment or context arguments.
+    let u? = unit else { return false; }
+    let root? = g.root_region.* else { return false; }
+    let row? = g.region_row(root) else { return false; }
+    let i = v.slot_index();
+    return false while not v.is_region_arg() or row.args.len_usize() != u.params.len()
+        or i >= u.params.len() or g.extra_word(row.args.start_usize() + i) != v.raw_u32();
+    u.params[i].ty.*.term() == TermId.ty_u8
 }
 
 fn fold_byte_selections(
-    fc: *Fcu, g: *FlowGraph, imports: *Vec<SymId>, data: *RodataTable,
+    fc: *Fcu, g: *FlowGraph, imports: *Vec<SymId>, data: *RodataTable, .unit: ?*IirUnit = null,
 ) -> !DriverErr void {
     return while g.node_count() < 12usize or g.node_count() > 4096usize;
     var budget = 8usize;
@@ -355,13 +587,10 @@ fn fold_byte_selections(
             if hot.op == .bit_slice {
                 let pkt? = g.decode_packet(id) else { continue; }
                 let v? = g.packet_val_in(pkt, 0usize) else { continue; }
-                if v.is_node_out() and input != v {
-                    let origin = FlowNodeId.from_index(v.slot_index()).unwrap();
-                    if g.result_ty_of(origin).unwrap().term() == TermId.ty_u8 {
-                        input = v;
-                        begin = k;
-                        has_index = false;
-                    }
+                if input != v and is_byte_source(g, unit, v) {
+                    input = v;
+                    begin = k;
+                    has_index = false;
                 }
             }
             let src? = input else { continue; }
@@ -370,11 +599,18 @@ fn fold_byte_selections(
             continue while not has_index or hot.op != .int_binary or k - begin < 7usize;
             budget -= 1usize;
             let bytes? = checked_byte_map(g, rid, src, begin, k + 1usize, id, imports.as_slice(), data) else { continue; }
+            for i in copied..k { nodes.push(g.extra_word(start + i).unwrap()); }
+            if byte_dispatch(g, rid, k + 1usize, src, id, bytes.as_slice(), imports.as_slice(), data) is pair? do {
+                let (plan, routes) = pair;
+                let map = data.intern_byte_map(fc, routes)!;
+                let slot = imports.len().as(u32);
+                imports.push(map);
+                emit_dispatch(fc, g, nodes.ref, src, plan, slot)!;
+            }
             let sym = data.intern_byte_map(fc, bytes)!;
             let index = imports.len().as(u32);
             imports.push(sym);
-            for i in copied..k { nodes.push(g.extra_word(start + i).unwrap()); }
-            emit_lookup(fc, g, rid, nodes.ref, src, id, index)!;
+            let _ = emit_lookup(fc, g, rid, nodes.ref, src, id, index)!;
             copied = k;
             input = null;
         }
