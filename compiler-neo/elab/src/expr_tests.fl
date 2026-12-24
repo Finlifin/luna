@@ -1621,3 +1621,72 @@ test quoted_metadata_folds_only_shape_observations {
     }
     std.panic.assert(contains(open.ref, RawOp.residual_comptime));
 }
+
+test trait_selectors_normalize_type_locals_without_guessing_open_fields {
+    let defs =
+        "pure comptime fn FieldType(comptime S:Type, comptime key:Symbol) -> Type { "
+        ".struct_field_type'builtin(S,key) } "
+        "struct Record where T, quote owner:lift *u32 { item:T, } "
+        "trait Read {} impl Read for u32 {} ";
+    let tail =
+        " inline if F :- Read { true } else { false } }";
+    var code = 0u16;
+    let closed = std.fmt.format(
+        "{}fn run() -> bool where quote q:lift *u32 {{ const F = FieldType(Record<u32,q>, .item);{}",
+        defs,
+        tail,
+    );
+    let selected = program(closed.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("closed field selector {} {}", code, err'tag_name),
+    }
+    std.panic.assert(not contains(selected.ref, RawOp.inline_control));
+    let open = std.fmt.format(
+        "{}fn run() -> bool where T, quote q:lift *u32 {{ const F = FieldType(Record<T,q>, .item);{}",
+        defs,
+        tail,
+    );
+    let deferred = program(open.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("open field selector {} {}", code, err'tag_name),
+    }
+    std.panic.assert(contains(deferred.ref, RawOp.inline_control));
+}
+
+test projected_type_bindings_keep_their_runtime_owner {
+    let defs =
+        "pure comptime fn Field(comptime S:Type, comptime key:Symbol) -> Type { "
+        ".struct_field_type'builtin(S,key) } "
+        "struct Bag where quote owner:lift *u32 {} "
+        "struct Row where quote owner:lift *u32 { value:Bag<owner>, } "
+        "fn read(p:*Bag<q>) -> bool where quote q:lift *u32 { true } ";
+    var code = 0u16;
+    let good = std.fmt.format(
+        "{}fn run(p:*Bag<q>) -> bool where quote q:lift *u32 {{ "
+        "const F = Field(Row<q>, .value); let alias:*F = p; read<q>(alias) }}",
+        defs,
+    );
+    let body = program(good.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("projected owner lost {} {}", code, err'tag_name),
+    }
+    std.panic.assert(not contains(body.ref, RawOp.residual_comptime));
+    let wrong = std.fmt.format(
+        "{}fn run(p:*Bag<q>) -> bool where quote q:lift *u32, quote r:lift *u32 {{ "
+        "const F = Field(Row<r>, .value); let alias:*F = p; read<r>(alias) }}",
+        defs,
+    );
+    let mismatch = program(wrong.as_str(), code.ref, .builtin_protocols = true);
+    std.panic.assert(mismatch matches error ElabErr.TypeMismatch);
+}
+
+test inline_type_aliases_keep_the_selected_origin {
+    let defs = "struct Bag where quote owner:lift *u32 {} ";
+    var code = 0u16;
+    let good = std.fmt.format(
+        "{}fn run(p:*Bag<q>) where quote q:lift *u32 {{ "
+        "const F:Type = inline if u32 == bool {{ void }} else {{ Bag<q> }}; let alias:*F = p; }}",
+        defs,
+    );
+    let body = program(good.as_str(), code.ref)! {
+        err => std.panic.panic("inline type alias lost {} {}", code, err'tag_name),
+    }
+    std.panic.assert(not contains(body.ref, RawOp.residual_comptime));
+}

@@ -63,16 +63,19 @@ where
     }
 }
 
--- A direct reflection wrapper cannot hide initialization, side effects
--- or an earlier exit. Inspect the root after stripping an empty block.
-fn query_root(body: *BodyIr) -> ?ExprId {
-    let root = body.root.*?;
-    let top = BodyExprView<.body = body> { id: root }
-    if top is .control_flow(.block { statements, result, ... }) do {
+-- Strip only transparent blocks. A statement, even in a pure
+-- function, can affect evaluation or introduce an earlier exit.
+fn query_root(body: *BodyIr, .start: ?ExprId = null) -> ?ExprId {
+    var current = if start is id? do { id } else { body.root.*? }
+    while true {
+        let view = BodyExprView<.body = body> { id: current }
+        let .control_flow(.block { statements, result, ... }) = view else { return current; }
         return null while statements.len != 0u32;
-        return result;
+        let tail = result?;
+        return null while tail.index() >= current.index();
+        current = tail;
     }
-    root
+    null
 }
 
 -- A VM evaluating a subexpression has a fresh frame. Only replay
@@ -137,6 +140,15 @@ fn open_comptime_call(
                     let init = BodyExprView<.body = body> { id: value }
                     if init is .constant(c) do {
                         return false while c matches .present(_) or .pending { ... };
+                        -- Do not replay a runtime origin through a VM frame
+                        -- that only carries terms. A structural selector can
+                        -- still be decided from the checked expression.
+                        if init is .constant(.type_value(t) or .comptime_value(t)) do {
+                            if t.has_runtime_env() {
+                                dependent = true;
+                                continue;
+                            }
+                        }
                         if not bindings.contains(binding) {
                             bindings.push(binding);
                         }

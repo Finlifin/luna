@@ -431,6 +431,27 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         block
     }
 
+    -- A checked const initializer can still be a conditional over
+    -- type literals. Only inspect literal tests, so this shortcut never
+    -- skips statements, user calls or a failing condition.
+    fn selected_type_literal(*self, source: ExprId) -> ?ExprId {
+        let body = self.unit.*.body.body;
+        var current = source;
+        while true {
+            let leaf = expr_stage.query_root(body, .start = current)?;
+            let view = luna_body_ir.BodyExprView<.body = body> { id: leaf }
+            return leaf while view matches .constant(.type_value(_));
+            let .control_flow(.branch { condition, yes, no }) = view else { return null; }
+            let test_expr = luna_body_ir.BodyExprView<.body = body> { id: condition }
+            return null while not (test_expr
+                matches .constant(.boolean(_)) or .type_op(.binary { op: .type_equal, ... }));
+            let active = self.known_instance_bool(condition, 0u32, self.unit.*.normalized_instance.*)?;
+            current = if active { yes } else { no? }
+            return null while current.index() >= leaf.index();
+        }
+        null
+    }
+
     fn binding_value(*self, id: HirNodeId, want: ?TypeRef, tag: HirExprTag, preserve_any: bool) -> !ElabErr ExprId {
         if tag != .const_stmt or self.phase() == .comptime_phase {
             return self.check(id, want, .deliver_value = true);
@@ -456,6 +477,15 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return value while fc.pool.tag_of(self.value_type(value).core)
             matches .contextual_code or .code_pattern;
         return value while view matches .constant(.type_value(_) or .function(_)) or .quote_op(_);
+
+        -- A selected inline branch can wrap a type literal in empty
+        -- blocks. Preserve the literal's full origin map instead of
+        -- sending that environment through a term-only VM frame.
+        if self.value_type(value) == ty(TermId.ty_type) {
+            if self.selected_type_literal(value) is leaf? do {
+                return leaf;
+            }
+        }
 
         -- Inline observation and deferred open inline control check the call
         -- without executing it. Keep its pure type application as the value
@@ -483,14 +513,19 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 and self.value_type(folded) == ty(TermId.ty_type)
                 and self.kind(id) == .call
         {
-            if self.type_at(id).ok() is term? do {
+            -- A pure type application can project a known field even when
+            -- the owner carries runtime quotes. Retain the caller's complete
+            -- environment and normalize once at the binding, as for an
+            -- explicit type argument. Open applications stay symbolic.
+            if self.local_type(id).ok() is application? do {
                 if
-                    fc.pool.tag_of(term) == RawTermTag.comptime_call
-                        and fc.pool.extra_word(term, 1usize) == TermId.ty_type.raw_u32()
+                    fc.pool.tag_of(application.core) == RawTermTag.comptime_call
+                        and fc.pool.extra_word(application.core, 1usize) == TermId.ty_type.raw_u32()
                 {
+                    let result = self.reduce_type_call(application)!;
                     self.unit.*.body.rollback(mark);
-                    return self
-                        .emit(self.node(id), RawOp.type_value, term.raw_u32().as(u64), ty(TermId.ty_type));
+                    let bits = pack2(result.core.raw_u32(), result.env.raw_u32());
+                    return self.emit(self.node(id), RawOp.type_value, bits, ty(TermId.ty_type));
                 }
             }
         }

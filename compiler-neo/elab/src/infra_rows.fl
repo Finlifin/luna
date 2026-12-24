@@ -88,8 +88,16 @@ impl:rows Binder {
                     let (_, init) = pair;
                     let view = luna_body_ir.BodyExprView<.body = body> { id: init }
                     if view is .constant(.comptime_value(v) or .type_value(v)) do {
-                        return error ElabErr.InvalidType while v.has_runtime_env();
-                        return self.fc.*.pool.try_lift_under_binders(v.core, self.frames.*)! {
+                        -- A frozen Type alias may reference the surrounding
+                        -- runtime frame. Rebase it in the use site's scope
+                        -- just like an actual supplied to a type formal.
+                        let pool = self.fc.*.pool;
+                        let core = if v.has_runtime_env() {
+                            return error ElabErr.InvalidType while local.ty.core != TermId.ty_type;
+                            let scope = self.alias_scope.*.ok_or(ElabErr.InvalidType)!;
+                            scope.import_type(pool, unit, v)!
+                        } else { v.core }
+                        return pool.try_lift_under_binders(core, self.frames.*)! {
                             _ => return error ElabErr.BudgetExhausted,
                         }
                     }
