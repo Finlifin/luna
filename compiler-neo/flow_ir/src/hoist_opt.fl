@@ -429,7 +429,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
 -- Scalar FP chains often pass through several immutable projections.
 -- Price the values crossing the loop boundary, not every temporary used
 -- while forming them in the preheader. Keep a bounded, topological list.
-fn try_hoist_float_slice(
+fn try_hoist_invariant_slice(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nesting: *NestingTree<.A = A, .allocator = alloc>,
     candidates: Slice<FlowNodeId>,
@@ -439,6 +439,7 @@ fn try_hoist_float_slice(
     moved: *Vec<u32, .A = A, .allocator = alloc>,
     uses: *Vec<u8, .A = A, .allocator = alloc>,
     report: *HoistReport,
+    allow_load_group: bool,
 ) -> ![AllocErr, FlowErr] u16
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
@@ -468,7 +469,41 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         ready.try_push(id.raw_u32())!;
         if hot.op == .float_binary { arithmetic = true; }
     }
-    return 0u16 while not arithmetic;
+    -- In a call-free loop, immutable fields sharing a single incoming
+    -- address can move as a group. Price their live outputs together.
+    -- Credit the base register only when every use moves with the group.
+    if not arithmetic {
+        return 0u16 while not allow_load_group or ready.len() < 2usize
+            or ready.len() > gpr_room.as(usize) + 1usize;
+        let head = FlowNodeId.new(ready.get(0usize).unwrap()).unwrap();
+        let first = graph.decode_packet(head).unwrap();
+        let base = graph.packet_val_in(first, 0usize).unwrap();
+        return 0u16 while not base.is_node_out();
+        let producer = FlowNodeId.from_index(base.slot_index()).unwrap();
+        let source = graph.hot_row(producer).unwrap();
+        return 0u16 while source.region != parent or source.op != .mem_load;
+        var direct = 0usize;
+        for i in 0usize..ready.len() {
+            let node = FlowNodeId.new(ready.get(i).unwrap()).unwrap();
+            let pkt = graph.decode_packet(node).unwrap();
+            let addr = graph.packet_val_in(pkt, 0usize).unwrap();
+            let ty = graph.result_ty_of(node).unwrap().term();
+            return 0u16 while graph.packet_aux(pkt, 1usize) != 8u32
+                or ty == TermId.ty_f32 or ty == TermId.ty_f64;
+            if addr == base {
+                direct += 1usize;
+            } else {
+                return 0u16 while not addr.is_node_out()
+                    or not contains_u32(ready.as_slice(), addr.slot_index().as(u32));
+            }
+        }
+        return 0u16 while direct < 2usize;
+        try_index_uses(graph, uses)!;
+        return 0u16 while direct != uses.get(producer.index()).unwrap().as(usize);
+        for i in 0usize..ready.len() { moved.try_push(ready.get(i).unwrap())!; }
+        report.separated_loads_hoisted += ready.len().as(u32);
+        return ready.len().as(u16) - 1u16;
+    }
 
     -- Walk backward from arithmetic roots. Each binary node contributes
     -- at most two internal edges, so counts for 64 nodes fit in a byte.
@@ -578,17 +613,22 @@ where
         -- plus its outputs. Respect explicit external reserves as before.
         let reserve = if includes_free_vars { fv_live } else { cur_pressure }
         var allow_group = pressure_cap > reserve and cfg.vec_budget > cfg.pressure_margin;
+        var allow_load_group = includes_free_vars and cur_pressure >= pressure_cap;
         for wi in 0usize..writers.len() {
-            if graph.hot_row(writers[wi].*).unwrap().flags.is_volatile {
+            let writer = graph.hot_row(writers[wi].*).unwrap();
+            if is_opaque_effect_or_call(writer.op) or writer.op == .intrinsic_call or writer.op == .handle_scope {
+                allow_load_group = false;
+            }
+            if writer.flags.is_volatile {
                 allow_group = false;
                 break;
             }
         }
         if allow_group {
-            let additional = try_hoist_float_slice(
+            let additional = try_hoist_invariant_slice(
                 graph, nesting.ref, cands.as_slice(), parent_rid,
                 pressure_cap - reserve, cfg.vec_budget - cfg.pressure_margin,
-                hoisted_in_loop.ref, uses.ref, report.ref,
+                hoisted_in_loop.ref, uses.ref, report.ref, allow_load_group,
             )!;
             cur_pressure = cur_pressure.saturating_add(additional);
         }

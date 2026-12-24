@@ -2333,7 +2333,7 @@ test saturated_loop_can_replace_a_single_use_pointer_with_its_immutable_load {
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let cold = w8_cold();
     let empty = Slice<StateChainId>.empty();
-    for mode in 0usize..4usize {
+    for mode in 0usize..6usize {
         var g = FlowGraph.new(test_phys_key(74u32), SymId.empty);
         let arg = g.alloc_region_arg_val().unwrap();
         let root = g.append_region(FlowRegionRow {
@@ -2368,8 +2368,12 @@ test saturated_loop_can_replace_a_single_use_pointer_with_its_immutable_load {
         let child = g.append_node(read, cold, RuntimeEnvId.empty);
         var nodes = Vec<u32>.new();
         nodes.push(child.raw_u32());
-        if mode == 1usize {
-            let other = g.append_node(read, cold, RuntimeEnvId.empty);
+        if mode == 1usize or mode >= 4usize {
+            var field = read;
+            if mode >= 4usize {
+                field.data = g.encode_packet([ptr].as_slice(), empty, [ty].as_slice(), empty, [16u32, 8u32].as_slice());
+            }
+            let other = g.append_node(field, cold, RuntimeEnvId.empty);
             nodes.push(other.raw_u32());
         }
         body.owner_node = theta;
@@ -2377,11 +2381,16 @@ test saturated_loop_can_replace_a_single_use_pointer_with_its_immutable_load {
         expect_flow_void(g.try_update_region_row(rid, body));
         var outer = g.region_row(root).unwrap();
         outer.nodes = g.push_extra_words([parent.raw_u32(), theta.raw_u32()].as_slice());
-        if mode == 3usize { outer.results = g.push_extra_words([ptr.raw_u32()].as_slice()); }
+        if mode == 3usize or mode == 5usize { outer.results = g.push_extra_words([ptr.raw_u32()].as_slice()); }
         expect_flow_void(g.try_update_region_row(root, outer));
-        let _ = hoist_loop_invariants_with_lospre(g.ref, LospreConfig.X86_64_DEFAULT, 13u16).unwrap();
+        -- Only a measured pressure peak allows charging both fields
+        -- together. A region result keeps the incoming pointer alive.
+        let report = hoist_loop_invariants_with_lospre(
+            g.ref, LospreConfig.X86_64_DEFAULT, 13u16, .includes_free_vars = mode >= 4usize,
+        ).unwrap();
         verify_flow_graph(g.ref).unwrap();
-        std.panic.assert_eq(g.region_of(child).unwrap(), if mode == 0usize { root } else { rid });
+        if mode == 4usize { std.panic.assert_eq(report.separated_loads_hoisted, 2u32); }
+        std.panic.assert_eq(g.region_of(child).unwrap(), if mode == 0usize or mode == 4usize { root } else { rid });
     }
 }
 
