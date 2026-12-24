@@ -28,10 +28,13 @@ pub struct MappedBytes {
 
 fn digest(view: ReadView) -> Digest128 {
     var hash = Blake3Hasher.new();
-    var buf = Array<u8, 1024usize>.from_repeat(0u8);
+    -- Leave one chunk for finalization after each full eight-chunk
+    -- batch. Keep mapped storage read-only and clip the final copy.
+    const batch = 9usize * 1024usize;
+    var buf = Array<u8, batch>.from_repeat(0u8);
     var pos = 0usize;
     while pos < view.len() {
-        let n = 1024usize.min(view.len() - pos);
+        let n = batch.min(view.len() - pos);
         let buffer = buf.as_slice();
         let block = buffer.slice(0usize, n).unwrap();
         std.panic.assert(view.copy_to(pos, block));
