@@ -481,7 +481,7 @@ fn branch_escape(which: u32) -> !VerifyErr void {
             b.packet_expr(RawOp.error_elim, .expr(computation), packet.as_slice(), ptr).unwrap()
         },
 
-        3u32 => {
+        3u32 or 5u32 => {
             let packet =
                 [
                     BodyOperand.word(1u32),
@@ -496,7 +496,8 @@ fn branch_escape(which: u32) -> !VerifyErr void {
                     .absent,
                     .expr(addr),
                 ];
-            b.packet_expr(RawOp.effect_handle, .expr(computation), packet.as_slice(), ptr).unwrap()
+            let result = if which == 3u32 { ptr } else { num }
+            b.packet_expr(RawOp.effect_handle, .expr(computation), packet.as_slice(), result).unwrap()
         },
 
         _ => {
@@ -528,6 +529,9 @@ test stack_origins_catch {
 }
 
 test stack_origins_handler {
+    -- The operation can supply a pointer without the computation
+    -- returning that pointer to its caller.
+    std.panic.assert(branch_escape(5u32).is_ok());
     std.panic.assert(branch_escape(3u32) matches error VerifyErr.StackEscape(_));
 }
 

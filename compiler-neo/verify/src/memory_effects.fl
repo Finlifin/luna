@@ -919,7 +919,13 @@ impl Analysis {
             },
             .effect_op(.handle { computation, handlers, ... }) => {
                 graph.transfer(.register(computation), reg, id)!;
-                self.effects(graph, handlers, computation, id)!;
+                -- An arm supplies the operation's result to the
+                -- computation. It can contribute a dependency to the
+                -- handler result only if that result can carry one.
+                let result = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
+                if not element_origins.dependency_free(self.fc.*, result, .transported = true) {
+                    self.effects(graph, handlers, computation, id)!;
+                }
             },
 
             .call(.intrinsic { inputs, checked_op, ... }) => {
