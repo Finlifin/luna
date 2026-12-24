@@ -2058,6 +2058,19 @@ pub fn eval_trait_application(
     expr_id: OwnedExprId,
     scope: &TypeEvalScope,
 ) -> ElabResult<Option<(DeclId, SmallVec<[TermId; 2]>)>> {
+    eval_trait_application_for_subject(exec, pt, file, expr_id, scope, scope.self_ty)
+}
+
+/// Explicit arguments resolve in the caller's lexical scope. A default in
+/// the trait declaration instead refers to the subject of this application.
+pub(crate) fn eval_trait_application_for_subject(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+    scope: &TypeEvalScope,
+    subject: Option<TermId>,
+) -> ElabResult<Option<(DeclId, SmallVec<[TermId; 2]>)>> {
     if expr_id.is_none() {
         return Ok(None);
     }
@@ -2121,7 +2134,7 @@ pub fn eval_trait_application(
                     bound_so_far.push(val);
                 } else if pd.default_val != TermId::ANY_TYPE {
                     let mut def_term = pd.default_val;
-                    if let Some(subj) = scope.self_ty {
+                    if let Some(subj) = subject {
                         def_term = replace_rigid_term(
                             &pt.fcu.pool,
                             pt.tid,

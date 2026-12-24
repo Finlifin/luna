@@ -28272,12 +28272,27 @@ fn try_eval_comptime_bool(
         OwnedExprKind::TraitBound(subj_expr, trait_expr) => {
             let scope = current_type_scope(elab);
             let subj_ty = eval_type_in_elab(exec, elab, file, *subj_expr, &scope)?;
-            let trait_decl = resolve_expr_to_decl(elab.pt, file, *trait_expr)?;
-            if !is_closed_concrete_term_rec(elab.pool(), subj_ty, 0, true)
+            // Use the same ordered arguments as the branch refinement. An
+            // implementation for another application is not evidence here.
+            let (trait_decl, trait_args) = crate::sigs::eval_trait_application_for_subject(
+                exec,
+                elab.pt,
+                file,
+                *trait_expr,
+                &scope,
+                Some(subj_ty),
+            )
+            .ok()
+            .flatten()?;
+            let open_subject = !is_closed_concrete_term_rec(elab.pool(), subj_ty, 0, true)
                 && !matches!(
                     elab.pool().view(subj_ty),
                     TermData::Pointer(_) | TermData::Optional(_) | TermData::Tuple(_)
-                )
+                );
+            if open_subject
+                || trait_args
+                    .iter()
+                    .any(|arg| !is_closed_concrete_term_rec(elab.pool(), *arg, 0, true))
             {
                 let mut world = FcuPtcWorld::new(elab.pt.fcu);
                 let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
@@ -28286,7 +28301,7 @@ fn try_eval_comptime_bool(
                     &mut ptc_adapter,
                     subj_ty,
                     trait_decl,
-                    &[],
+                    &trait_args,
                     &mut budget,
                 ) == fcu_tyres::PtcDecision::Valid
                 {
@@ -28296,7 +28311,7 @@ fn try_eval_comptime_bool(
                     &mut ptc_adapter,
                     subj_ty,
                     trait_decl,
-                    &[],
+                    &trait_args,
                     &mut budget,
                 ) == fcu_tyres::PtcDecision::Valid
                 {
@@ -28318,7 +28333,7 @@ fn try_eval_comptime_bool(
             let goal = fcu_tyres::TraitGoal::new(
                 TypeRef::from_closed(subj_ty),
                 trait_decl,
-                SmallVec::new(),
+                trait_args.into_iter().collect(),
                 phase,
             );
             match fcu_tyres::discharge_trait_goal(

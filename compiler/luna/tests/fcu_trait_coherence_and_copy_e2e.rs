@@ -59,6 +59,48 @@ fn build_and_run_exit_code(label: &str, src: &str, opt_level: OptimizationLevel)
     out.status.code().unwrap_or(-1)
 }
 
+#[test]
+fn inline_trait_selection_keeps_positional_and_defaulted_arguments() {
+    let src = r#"
+struct Left {}
+struct Right {}
+struct Row {}
+trait Access where Path, .Value: Type = u32 {}
+impl Access<Left, .Value = u32> for Row {}
+
+fn select(comptime Field: Type) -> i32 {
+    inline if Row :- Access<Left, .Value = Field> { 1i32 } else { 0i32 }
+}
+
+trait Same where .Other: Type = Self {}
+impl Same<.Other = Row> for Row {}
+impl Left {
+    fn accepts_row() -> bool {
+        inline if Row :- Same<.Other = Self> { return false; }
+        inline if Row :- Same { true } else { false }
+    }
+}
+
+fn main() -> i32 {
+    return 6i32 while not Left.accepts_row();
+    const P = Left;
+    inline if Row :- Access<Right> { return 1i32; }
+    inline if Row :- Access<Left, .Value = bool> { return 2i32; }
+    inline if Row :- Access<P> {
+        return 3i32 while select(u32) != 1i32;
+        return 4i32 while select(bool) != 0i32;
+        0i32
+    } else {
+        5i32
+    }
+}
+"#;
+    assert_eq!(
+        build_and_run_exit_code("inline_applied_trait", src, OptimizationLevel::O0),
+        0
+    );
+}
+
 // ── Issue 0025 ────────────────────────────────────────────────────────────────
 
 #[test]

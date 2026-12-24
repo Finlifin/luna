@@ -29,8 +29,8 @@ use crate::hir_repr::{
     OwnedPathSegment, OwnedPatternKind, OwnedUnOp,
 };
 use crate::sigs::{
-    TypeEvalScope, eval_trait_application, eval_type_expr, lookup_module_or_prelude_export,
-    resolve_expr_to_decl,
+    TypeEvalScope, eval_trait_application_for_subject, eval_type_expr,
+    lookup_module_or_prelude_export, resolve_expr_to_decl,
 };
 use crate::unit_elab::UnitElab;
 
@@ -1096,10 +1096,16 @@ pub(crate) fn lower_hir_expr_to_ptc_formula(
             if subj_ty == TermId::ANY_TYPE || elab.pool().sort(subj_ty) != Sort::Type {
                 return None;
             }
-            let (trait_decl, trait_args) =
-                eval_trait_application(exec, elab.pt, file, *trait_expr, &scope)
-                    .ok()
-                    .flatten()?;
+            let (trait_decl, trait_args) = eval_trait_application_for_subject(
+                exec,
+                elab.pt,
+                file,
+                *trait_expr,
+                &scope,
+                Some(subj_ty),
+            )
+            .ok()
+            .flatten()?;
             let args_slice = if trait_args.is_empty() {
                 ExtraSlice::EMPTY
             } else {
