@@ -61,6 +61,16 @@ where
         quote talloc: lift *TA,
         requires separated(self, tokens),
     {
+        inline if std.mem.is_default_allocator(alloc) {
+            -- Size both column groups together. The token count is a hint:
+            -- recovery and implicit nodes may still grow either group.
+            if tokens.len() >= 32usize {
+                let hint = tokens.len() - tokens.len() / 4usize;
+                self.tree.hot.try_reserve(hint)!;
+                self.tree.cold.try_reserve(hint)!;
+                self.tree.extra.try_reserve(hint)!;
+            }
+        }
         self.tree.atoms.try_reserve(tokens.len())!;
         for i in 0usize..tokens.len() {
             let id = TokenId.new(i.as(u32)).unwrap();

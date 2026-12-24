@@ -77,6 +77,14 @@ where
     requires SA :- Allocator,
     quote salloc: lift *SA,
 {
+    inline if std.mem.is_default_allocator(allocator) {
+        -- A materialized link usually corresponds to one syntax node.
+        -- Fused nodes need fewer slots and synthetic nodes can grow normally.
+        if ast.len() >= 32usize {
+            hir.nodes.try_reserve(ast.len())!;
+            hir.extra.try_reserve(ast.len())!;
+        }
+    }
     let issues = do {
         var builder = Builder<A, allocator, map, file, AA, aalloc, RA, ralloc, SA, salloc> {
             ast: ast,
