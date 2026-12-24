@@ -176,18 +176,22 @@ where
         let result = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc<.Element = T>, .allocator = cursor.ref>(rem_slice);
         cursor_result(result) match {
             val! => {
-                reader.set_position(if cursor.consumed { cursor.pos } else { end_p });
-                if cursor.consumed and cursor.batch_count > 0usize {
-                    reader.set_batch_written(cursor.batch_count);
+                if cursor.progress.is_some() {
+                    if cursor.batch_count > 0usize {
+                        reader.set_batch_written(cursor.batch_count);
+                    }
+                    reader.set_position(cursor.position(rem_slice.len())!);
+                } else {
+                    reader.set_position(end_p);
                 }
                 return val;
             },
             error err => {
-                if cursor.consumed {
-                    reader.set_position(cursor.pos);
+                if cursor.progress.is_some() {
                     if cursor.batch_count > 0usize {
                         reader.set_batch_written(cursor.batch_count);
                     }
+                    reader.set_position(cursor.position(rem_slice.len())!);
                     return error err;
                 }
             },
@@ -208,11 +212,14 @@ where
         let val = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc<.Element = T>, .allocator = cursor.ref>(rem_slice)! {
             _ => return null,
         }
-        return null while not cursor.consumed;
+        return null while cursor.progress.is_none();
+        let next = cursor.position(rem_len)! {
+            _ => return null,
+        }
         unsafe {
             out.write_ptr(val);
         }
-        cursor.pos
+        next
     }
 }
 

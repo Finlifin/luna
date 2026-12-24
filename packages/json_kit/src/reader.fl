@@ -26,10 +26,12 @@ use std.text.encode_utf8_raw;
 pub struct JsonCursorAlloc
 where .Element: Type = void
 {
-    pos: *u8,
+    base: *u8,
     depth: usize,
     max_depth: usize,
-    consumed: bool,
+    -- null until the streaming decoder accepts the frame. The offset
+    -- stays relative to the original span even for delegated sub-slices.
+    progress: ?usize,
     batch_dst: ?NonNull<u8>,
     batch_limit: usize,
     batch_count: usize,
@@ -41,19 +43,27 @@ impl JsonCursorAlloc<.Element = E>
 where E: Type
 {
     pub pure fn new(pos: *u8, depth: usize, max_depth: usize) -> &pos Self {
-        JsonCursorAlloc<.Element = E> { pos: pos, depth: depth, max_depth: max_depth, consumed: false, batch_dst: null, batch_limit: 0usize, batch_count: 0usize }
+        JsonCursorAlloc<.Element = E> { base: pos, depth: depth, max_depth: max_depth, progress: null, batch_dst: null, batch_limit: 0usize, batch_count: 0usize }
     }
 
     pub pure fn new_batch(pos: *u8, depth: usize, max_depth: usize, batch_dst: ?NonNull<u8>, batch_limit: usize) -> &(pos, batch_dst) Self {
         JsonCursorAlloc<.Element = E> {
-            pos: pos,
+            base: pos,
             depth: depth,
             max_depth: max_depth,
-            consumed: false,
+            progress: null,
             batch_dst: batch_dst,
             batch_limit: batch_limit,
             batch_count: 0usize,
         }
+    }
+
+    ^inline_always
+    fn position(*self, available: usize) -> &self.base.* !DeserializeErr *u8 {
+        let offset = self.progress.*.unwrap_or(0usize);
+        let start = self.base.*;
+        return error DeserializeErr.SyntaxError while offset > available;
+        unsafe { start.padding_add(offset) }
     }
 }
 
@@ -66,7 +76,7 @@ where A: Type, quote alloc: lift *A, T: Type
     const E: Type = inline if A == JsonCursorAlloc { void } else { T }
     inline if A == JsonCursorAlloc<.Element = E> {
         let cursor = unsafe { alloc.as(*JsonCursorAlloc<.Element = E>) }
-        cursor.consumed.* = true;
+        cursor.progress.* = 0usize;
         let reader = unsafe { JsonRawReader.from_raw_parts(input.as_ptr(), input.len()) }
         return (reader, cursor.depth.*, cursor.max_depth.*);
     }
@@ -81,7 +91,7 @@ where A: Type, quote alloc: lift *A, T: Type
     const E: Type = inline if A == JsonCursorAlloc { void } else { T }
     inline if A == JsonCursorAlloc<.Element = E> {
         let cursor = unsafe { alloc.as(*JsonCursorAlloc<.Element = E>) }
-        cursor.pos.* = reader.position();
+        cursor.progress.* = unsafe { reader.pos.*.byte_diff(cursor.base.*) };
     }
 }
 

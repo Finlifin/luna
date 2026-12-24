@@ -2514,7 +2514,7 @@ where T :- Deserialize<.json>
     var cursor = JsonCursorAlloc<.Element = T>.new(reader.position(), 0usize, 64usize);
     let result = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc<.Element = T>, .allocator = cursor.ref>(input);
     let value = cursor_result(result)!;
-    reader.set_position(cursor.pos);
+    reader.set_position(cursor.position(input.len())!);
     reader.expect_eof()!;
     value
 }
