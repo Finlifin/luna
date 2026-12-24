@@ -1,0 +1,68 @@
+-- CMP with zero and TEST of a register against itself agree on the
+-- five Jcc flags. TEST leaves AF undefined, so stop at an unknown
+-- consumer or a block boundary with live incoming flags.
+use emit_mach.{kills_incoming_flags, operand_phys_reg, terminal_pair}
+use emit_mach_inst.preg_to_gpr;
+use encode.CodeBuffer;
+use isa.ModRmByte;
+use isel.X86MachOp;
+use luna_mach_ir.{MachFunc, MachInstId, PReg}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+fn ignores_auxiliary_carry(
+    func: *MachFunc<.A = FA, .allocator = fa>, insts: Slice<MachInstId>, start: usize,
+) -> bool
+where FA :- Allocator, quote fa: lift *FA
+{
+    let n = insts.len();
+    for i in start..n.min(start + 12usize) {
+        let id = insts[i].*;
+        let row? = func.inst_row(id) else { return false; }
+        let op? = X86MachOp.from_code(row.opcode) else { return false; }
+        if i + 2usize == n and (op matches .jcc_cc or .jcc_z or .jcc_nz) {
+            let pair? = terminal_pair(func, insts) else { return false; }
+            return kills_incoming_flags(func, pair.taken) and kills_incoming_flags(func, pair.fall);
+        }
+        continue while op == .setcc_r8 or op == .cmovcc_rr64;
+        return false while row.flags.uses_flags;
+        let ops = func.inst_operands(id);
+        for j in 0usize..ops.len() {
+            let operand = ops[j].*;
+            return false while operand.is_use() and (operand.reg_class == .flags
+                or operand.as_fixed_preg() == PReg.flags_reg());
+        }
+        return true while op == .ret or op == .ud2 or op.is_integer_cmp();
+        return false while row.flags.is_call or row.flags.is_terminator;
+    }
+    false
+}
+
+fn try_emit_zero_test(
+    func: *MachFunc<.A = FA, .allocator = fa>, insts: Slice<MachInstId>, pos: usize,
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+) -> !AllocErr bool
+where FA :- Allocator, quote fa: lift *FA, A :- Allocator, quote alloc: lift *A
+{
+    let id = insts[pos].*;
+    let row? = func.inst_row(id) else { return false; }
+    return false while not row.flags.defs_flags or row.flags.uses_flags;
+    let op? = X86MachOp.from_code(row.opcode) else { return false; }
+    return false while not (op matches .cmp_ri8 or .cmp_ri16 or .cmp_ri32_w32 or .cmp_ri32);
+    let args = func.inst_operands(id);
+    return false while args.len() != 2usize or not args[0usize].*.is_use()
+        or args[1usize].role.* != .imm32 or args[1usize].payload.* != 0u32;
+    let reg? = operand_phys_reg(func, args[0usize].*) else { return false; }
+    let lhs? = preg_to_gpr(reg) else { return false; }
+    return false while not ignores_auxiliary_carry(func, insts, pos + 1usize);
+    if op == .cmp_ri8 {
+        code.try_emit_rex_opt(0, lhs.hi1(), 0, lhs.hi1(), lhs.needs_rex_for_byte_reg())!;
+        code.try_emit_2(0x84u8, ModRmByte.reg_reg(lhs.low3(), lhs.low3()).to_u8())!;
+    } else if op == .cmp_ri32 {
+        code.try_test_rr64(lhs, lhs)!;
+    } else {
+        if op == .cmp_ri16 { code.try_emit_u8(0x66u8)!; }
+        code.try_test_rr32(lhs, lhs)!;
+    }
+    true
+}

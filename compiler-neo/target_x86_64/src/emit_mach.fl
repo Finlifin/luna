@@ -77,6 +77,7 @@ use setcc.{EarlyClear, plan_early_clear}
 use relax.{LayoutEdit, try_record_branches}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
+use zero_test.try_emit_zero_test;
 use tpde.compute_canonical_section_digest;
 
 pub struct EmitMachConfig {
@@ -1155,19 +1156,24 @@ where
                     code.try_vpxor_xxx(dst, dst, dst)!;
                 }
             }
-            try_emit_mach_inst(
-                func,
-                inst_id,
-                bb_labels,
-                saved_regs,
-                has_frame,
-                emit_vzeroupper,
-                use_vex,
-                preserve_flags,
-                scratch.ref,
-                pending_tables,
-                code,
-            )!;
+            let tested = preserve_flags and try_emit_zero_test(func, inst_slice, pos, code)!;
+            if tested {
+                scratch = ScalarScratch {}
+            } else {
+                try_emit_mach_inst(
+                    func,
+                    inst_id,
+                    bb_labels,
+                    saved_regs,
+                    has_frame,
+                    emit_vzeroupper,
+                    use_vex,
+                    preserve_flags,
+                    scratch.ref,
+                    pending_tables,
+                    code,
+                )!;
+            }
             reloads.after_inst(func, inst_id);
         } else {
             scratch = ScalarScratch {}

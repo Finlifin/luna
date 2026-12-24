@@ -1,0 +1,61 @@
+use encode.CodeBuffer;
+use isel.X86MachOp;
+use luna_base.SymId;
+use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachOperand, PReg, PhysLoc, VReg}
+use std.prelude.*;
+use tests.assert_bytes_eq;
+use zero_test.try_emit_zero_test;
+
+test zero_comparisons_preserve_width_and_refuse_live_auxiliary_flags {
+    let cases = [X86MachOp.cmp_ri8, X86MachOp.cmp_ri16, X86MachOp.cmp_ri32_w32,
+        X86MachOp.cmp_ri32, X86MachOp.cmp_ri32, X86MachOp.cmp_ri32];
+    let registers = [6u8, 12u8, 0u8, 0u8, 0u8, 0u8];
+    for i in 0usize..cases.len() {
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let left = f.add_block().unwrap();
+        let right = f.add_block().unwrap();
+        let x = f.new_vreg(.gpr64).unwrap();
+        f.assign_vreg(x, PhysLoc.from_reg(PReg.gp(registers[i].*).unwrap())).unwrap();
+        var cmp = MachInstFlags.empty();
+        cmp.defs_flags = true;
+        let imm = if i == 4usize { 1i32 } else { 0i32 }
+        let id = f.push_inst(cases[i].*.code(), [
+            MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(imm),
+        ].as_slice(), .flags = cmp).unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        var read = term;
+        read.uses_flags = true;
+        let branch = f.push_inst(X86MachOp.jcc_nz.code(),
+            [MachOperand.branch_target(right)].as_slice(), .flags = read).unwrap();
+        let jump = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(left)].as_slice(), .flags = term).unwrap();
+        let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        let other = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(entry, [id, branch, jump].as_slice(), regs, [left, right].as_slice(), blocks, regs).unwrap();
+        f.set_block_contents(left, [ret].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+        if i == 5usize {
+            let flags = f.new_vreg(.flags).unwrap();
+            let inspect = f.push_inst(X86MachOp.nop.code(), [
+                MachOperand.fixed_use_reg(flags, .flags, PReg.flags_reg()),
+            ].as_slice()).unwrap();
+            f.set_block_contents(right, [inspect, other].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+        } else {
+            f.set_block_contents(right, [other].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+        }
+        var code = CodeBuffer.new();
+        let changed = try_emit_zero_test(f.ref, f.block_inst_slice(entry), 0usize, code.ref).unwrap();
+        std.panic.assert_eq(changed, i < 4usize);
+        let bytes = code.as_bytes();
+        i match {
+            0usize => assert_bytes_eq(bytes, [0x40u8, 0x84u8, 0xF6u8].as_slice()),
+            1usize => assert_bytes_eq(bytes, [0x66u8, 0x45u8, 0x85u8, 0xE4u8].as_slice()),
+            2usize => assert_bytes_eq(bytes, [0x85u8, 0xC0u8].as_slice()),
+            3usize => assert_bytes_eq(bytes, [0x48u8, 0x85u8, 0xC0u8].as_slice()),
+            _ => std.panic.assert(bytes.is_empty()),
+        }
+    }
+}
