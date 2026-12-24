@@ -34,6 +34,13 @@ class Applications(unittest.TestCase):
         self.invoke("rollup", "facts", "tags", "query", "bad", status=4)
         self.assertFalse((self.root / "bad").exists())
 
+    def test_repeated_join_keys_keep_all_label_contributions(self):
+        (self.root / "facts").write_text("k,x\n1,7\n2,3\n1,-2\n4,20\n")
+        (self.root / "tags").write_text("id,label\n1,A\n1,B\n1,A\n2,B\n3,C\n")
+        (self.root / "query").write_text("join k id group by label sum x order by sum desc")
+        self.invoke("rollup", "facts", "tags", "query", "out")
+        self.assertEqual(self.rows("out"), [["A", "4", "10"], ["B", "3", "8"]])
+
     def test_checked_sum_and_lexicographic_tie_break(self):
         (self.root / "facts").write_text("k,x\n1,10\n2,10\n")
         (self.root / "tags").write_text("id,label\n1,z\n2,a\n")

@@ -148,14 +148,21 @@ fn export_csv(groups: *Vec<Group>) -> ?String {
     output
 }
 
+-- Only matched dimension rows need a group. Reuse the resolved index
+-- when a later fact joins the same row, even across duplicate keys.
+struct Link {
+    next: ?usize,
+    group: ?usize,
+}
+
 -- Store duplicate join matches as row links. No intermediate joined rows
 -- are materialized, and index keys borrow the immutable CSV slabs.
 fn execute(plan: *Plan, left: *CsvTable, right: *CsvTable) -> ?String {
     var heads = HashMap<str, usize>.new();
-    var links = Vec<?usize>.new();
+    var links = Vec<Link>.with_capacity(right.row_count());
     for i in 0usize..right.row_count() {
         let key = right.get(i, plan.right_key.*)?;
-        links.push(heads.insert(key, i));
+        links.push(Link { next: heads.insert(key, i), group: null });
     }
     var ids = HashMap<str, usize>.new();
     var groups = Vec<Group>.new();
@@ -170,20 +177,28 @@ fn execute(plan: *Plan, left: *CsvTable, right: *CsvTable) -> ?String {
         }
         let value = integer(left.get(i, plan.measure.*)?)?;
         while cursor is row? do {
-            let name = right.get(row, plan.label.*)?;
-            let id = ids.get(name) match {
-                found? => found,
+            let link = links[row];
+            let id = link.group.* match {
+                cached? => cached,
                 null => {
-                    let fresh = groups.len();
-                    let _ = ids.insert(name, fresh);
-                    groups.push(Group { name: String.from_str(name), count: 0usize, total: 0i128 });
-                    fresh
+                    let name = right.get(row, plan.label.*)?;
+                    let index = ids.get(name) match {
+                        found? => found,
+                        null => {
+                            let fresh = groups.len();
+                            let _ = ids.insert(name, fresh);
+                            groups.push(Group { name: String.from_str(name), count: 0usize, total: 0i128 });
+                            fresh
+                        },
+                    }
+                    link.group.* = index;
+                    index
                 },
             }
             let group = groups[id];
             group.count.* += 1usize;
             group.total.* = group.total.*.checked_add(value)?;
-            cursor = links[row].*;
+            cursor = link.next.*;
         }
     }
     let rank = plan.rank.*;
