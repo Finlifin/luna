@@ -6,8 +6,10 @@
     - Snapshot is keyed by XXH3-128(`compiler_abi_hash`, target, backend, opt_level,
       target_cpu, output_path, entry) and bound to `project.configuration` and the
       exact XXH3-128 digest of `<output_path>.flpatch`.
-    - Zero-file-diff builds return immediately (`0i32`) once the snapshot, `.flpatch`
-      digest, and output executable are verified intact.
+    - For a mounted package set, reuse an unchanged build only after
+      read_project has hashed its complete input graph. Bind this receipt
+      to the emitted image and its patch index. Hydrated upstream source
+      IDs and generated files do not belong to that graph.
     - On Linux x86-64, exact nanosecond `mtime`/`ctime` timestamps from `stat_str`
       shrink the racy-clean window from 1 second to 1 nanosecond so untouched files
       and directories skip reads and `read_dir` scans even within the same second.
@@ -1270,6 +1272,70 @@ fn build_snap_owner(
     }
 }
 
+-- Only an isolated package can use the dirty-module compiler. Other
+-- configurations still benefit from exact hits. A distinct fixed-size
+-- record avoids scanning the hydrated FCU or deserializing owner tables
+-- that cannot participate in an isolated patch.
+const PROJECT_RECEIPT: u32 = 0x4D484C46u32; -- FLHM
+const PROJECT_RECEIPT_VERSION: u32 = 1u32;
+
+fn isolated_project(proj: *Project) -> bool {
+    proj.sysroot_count.* == 0usize and proj.packages.len() == 1usize and proj.roots.len() == 1usize
+}
+
+fn receipt_config(proj: *Project, opts: SessionOptions, req: SemanticRequest, path: str, abi: Digest128) -> Digest128 {
+    var h = FastHasher128.new();
+    let config = compute_config_digest(proj, opts, req, path, abi).bytes;
+    h.write_bytes(config.as_slice());
+    h.write_str(opts.debug'tag_name);
+    h.write_u32(opts.separate_debug.select(1u32, 0u32));
+    h.write_u32(opts.opt_size.as(u32));
+    h.write_u32(opts.thin_lto.select(1u32, 0u32));
+    h.write_u64(opts.hydrate_mem_budget);
+    h.write_u64(req.linker.byte_length());
+    h.write_str(req.linker);
+    if req.link_args is args? do {
+        for i in 0usize..args.len() {
+            let arg = args[i].*;
+            h.write_u64(arg.byte_length());
+            h.write_str(arg);
+        }
+    }
+    h.finish_128()
+}
+
+fn publish_project_receipt(
+    proj: *Project, opts: SessionOptions, req: SemanticRequest, path: str, abi: Digest128, index: Digest128,
+) {
+    let image? = read_file_exact_bytes(path) else { return; }
+    let spath = snapshot_path(req.cache_dir, opts, req, path, abi);
+    var record = Vec<u8>.with_capacity(88usize);
+    push_u32_le(record.ref, PROJECT_RECEIPT);
+    push_u32_le(record.ref, PROJECT_RECEIPT_VERSION);
+    push_d256(record.ref, proj.key.*);
+    push_d128(record.ref, receipt_config(proj, opts, req, path, abi));
+    push_d128(record.ref, index);
+    push_d128(record.ref, Digest128.fast_hash_bytes(image.as_slice()));
+    let _ = native_pipeline_hydrate
+        .publish_file_atomic(spath.as_str(), record.as_slice(), false, .durability_fsync = false)! {
+        _ => return,
+    }
+}
+
+fn matches_project_receipt(
+    record: Slice<u8>, proj: *Project, opts: SessionOptions, req: SemanticRequest,
+    path: str, hp_path: str, abi: Digest128,
+) -> bool {
+    return false while record.len() != 88usize or read_u32_le_at(record, 0usize) != PROJECT_RECEIPT
+        or read_u32_le_at(record, 4usize) != PROJECT_RECEIPT_VERSION
+        or read_d256_slice_at(record, 8usize) != proj.key.*
+        or not d128_eq_slice_at(record, 40usize, receipt_config(proj, opts, req, path, abi));
+    let hp? = read_file_exact_bytes(hp_path) else { return false; }
+    return false while not d128_eq_slice_at(record, 56usize, Digest128.fast_hash_bytes(hp.as_slice()));
+    let image? = read_file_exact_bytes(path) else { return false; }
+    d128_eq_slice_at(record, 72usize, Digest128.fast_hash_bytes(image.as_slice()))
+}
+
 fn persist_hotpatch_snapshot(
     fc: *Fcu,
     proj: *Project,
@@ -1287,6 +1353,14 @@ fn persist_hotpatch_snapshot(
     let hp_bytes? = read_file_exact_bytes(hp_path.as_str()) else { return; }
     let flpatch_digest = Digest128.fast_hash_bytes(hp_bytes.as_slice());
     let abi_hash = compiler_abi_hash(opts.target);
+
+    std.fs.create_dir_all(req.cache_dir)! {
+        _ => return,
+    }
+    if not isolated_project(proj) {
+        publish_project_receipt(proj, opts, req, output_path, abi_hash, flpatch_digest);
+        return;
+    }
 
     var keys = Vec<CguAtomKey>.with_capacity(products.len());
     for i in 0usize..products.len() {
@@ -1363,10 +1437,6 @@ fn persist_hotpatch_snapshot(
     let primary_entry = primary_src.entry.*;
     let primary_pkg_name = fc.strings.get(primary_src.name.*).unwrap_or("");
     let primary_entry_path = sources.name(primary_entry).unwrap_or("");
-    let single_pkg = proj.packages.len() == 1usize;
-
-    let single_no_sysroot =
-        proj.sysroot_count.* == 0usize and proj.packages.len() == 1usize and proj.roots.len() == 1usize;
     let req_env_digest =
         compute_req_env_digest(cmd, req, opts, output_path, abi_hash).unwrap_or(Digest128.ZERO);
     let (saved_sec, saved_nsec) = if stat_file_stamp(hp_path.as_str()) is hp_st? do {
@@ -1422,16 +1492,12 @@ fn persist_hotpatch_snapshot(
         }
         let fstat = stat_file_stamp(path_str).unwrap_or(FileStatStamp.ZERO);
         let owner_start = snap_owners.len().as(u32);
-        var saw_primary = single_pkg;
 
         let f_decls = file_decls[fi];
         for k in 0usize..f_decls.len() {
             let di = f_decls.get(k).unwrap().as(usize);
             let decl = DeclId.new(first_local + di.as(u32)).unwrap();
             let src? = fc.decls.source(decl) else { continue; }
-            if src.pkg == primary_pkg {
-                saw_primary = true;
-            }
             let mapped_low = decl_to_low.get(di).unwrap();
             snap_owners
                 .push(
@@ -1447,7 +1513,7 @@ fn persist_hotpatch_snapshot(
                     blob_meta_off: 0usize,
                     text_hash: Digest128.fast_hash_str(text_str),
                     stat: fstat,
-                    is_primary_pkg: saw_primary,
+                    is_primary_pkg: true,
                     is_entry_file: fid == primary_entry,
                     owner_start: owner_start,
                     owner_count: owner_count,
@@ -1461,7 +1527,7 @@ fn persist_hotpatch_snapshot(
         flpatch_digest: flpatch_digest,
         saved_sec: saved_sec,
         saved_nsec: saved_nsec,
-        single_no_sysroot: single_no_sysroot,
+        single_no_sysroot: true,
         primary_pkg_raw: primary_pkg.raw_u16(),
         primary_pkg_name: String.from_str(primary_pkg_name),
         primary_entry_path: String.from_str(primary_entry_path),
@@ -1474,9 +1540,6 @@ fn persist_hotpatch_snapshot(
         n_owners: snap_owners.len(),
     }
     let blob = serialize_snapshot(snap.ref, snap_owners.as_slice());
-    std.fs.create_dir_all(req.cache_dir)! {
-        _ => return,
-    }
     let spath = snapshot_path(req.cache_dir, opts, req, output_path, abi_hash);
     let _ = native_pipeline_hydrate
         .publish_file_atomic(spath.as_str(), blob.as_slice(), false, .durability_fsync = false)! {
@@ -2532,7 +2595,13 @@ fn try_fast_incremental_hotpatch(
     return false while not std.fs.path_exists(output_path.as_str());
 
     var snap_bytes? = read_file_exact_bytes(spath.as_str()) else { return false; }
+    if not isolated_project(proj) {
+        return matches_project_receipt(
+            snap_bytes.as_slice(), proj, opts, req, output_path.as_str(), hp_path.as_str(), abi_hash,
+        );
+    }
     var snap? = deserialize_snapshot(snap_bytes.as_slice()) else { return false; }
+    return false while not snap.single_no_sysroot;
 
     let cur_cfg = compute_config_digest(proj, opts, req, output_path.as_str(), abi_hash);
     return false while snap.config_digest != cur_cfg;
@@ -2545,9 +2614,7 @@ fn try_fast_incremental_hotpatch(
     return false while not collect_dirty_files(sources, snap.ref, dirty_files.ref, dirty_hashes.ref);
     return true while dirty_files.is_empty();
 
-    return false while proj.sysroot_count.* != 0usize
-        or proj.packages.len() != 1usize
-        or dirty_files.len() > MAX_INCREMENTAL_DIRTY_FILES
+    return false while dirty_files.len() > MAX_INCREMENTAL_DIRTY_FILES
         or not dirty_files_are_patchable_modules(snap.ref, dirty_files.as_slice());
 
     let hp_hdr? = parse_flpatch_header(hp_bytes.as_slice()) else { return false; }

@@ -820,6 +820,52 @@ test p13_wave5_loop_inversion_single_latch_and_zero_iter_correctness {
     std.panic.assert_eq(count_substr(ss_mach, "x86.jcc_"), 2usize);
 }
 
+fn matches_disk_build(req: SemanticRequest, opts: SessionOptions) -> bool {
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
+    let inputs = project.read_project(req, opts, sources.ref, strings.ref).unwrap();
+    native_hotpatch.try_fast_incremental_hotpatch(inputs.ref, sources.ref, .build_cmd(.native_object), req, opts)
+}
+
+test p13_mounted_hotpatch_validates_inputs_and_outputs {
+    let root = semantic.upstream_cache_fixture("hp-mount");
+    let app = join_paths(root.as_str(), "app");
+    let dep = join_paths(root.as_str(), "dep/src/lib.fl");
+    let cache = join_paths(root.as_str(), "cache");
+    let bin = join_paths(root.as_str(), "cache/program");
+    let hp = join_paths(root.as_str(), "cache/program.flpatch");
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.backend = .tpde;
+    opts.hydrate_mode = .hotpatch;
+    var engine = DriverEngine.new(opts);
+    let req = SemanticRequest { path: app.as_str(), output: bin.as_str(), cache_dir: cache.as_str() }
+    let cold = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(cold.exit_code, 0i32);
+    std.panic.assert_eq(run_built_elf(bin.as_str()), 42i32);
+    std.panic.assert(matches_disk_build(req, opts));
+
+    -- A different upstream input or code generation mode must miss.
+    let original = std.fs.read_str(dep.as_str()).unwrap();
+    std.fs.write_str(dep.as_str(), "pub fn helper(x: u32) -> u32 { x }").unwrap();
+    std.panic.assert(not matches_disk_build(req, opts));
+    std.fs.write_bytes(dep.as_str(), original.ref).unwrap();
+    std.panic.assert(matches_disk_build(req, opts));
+    opts.separate_debug = true;
+    std.panic.assert(not matches_disk_build(req, opts));
+    opts.separate_debug = false;
+
+    -- The patch index and ELF must both belong to the recorded build.
+    let saved = std.fs.read_str(hp.as_str()).unwrap();
+    std.fs.write_str(hp.as_str(), "invalid").unwrap();
+    std.panic.assert(not matches_disk_build(req, opts));
+    std.fs.write_bytes(hp.as_str(), saved.ref).unwrap();
+    std.panic.assert(matches_disk_build(req, opts));
+    std.fs.write_str(bin.as_str(), "replaced").unwrap();
+    std.panic.assert(not matches_disk_build(req, opts));
+    semantic.cleanup_upstream_fixture(root.as_str());
+}
+
 test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
     let base = std.env.temp_dir();
     let scratch = Scratch.create(base.as_str()).unwrap();
