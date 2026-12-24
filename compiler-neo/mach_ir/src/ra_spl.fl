@@ -18,15 +18,14 @@ use ra_chordal.{
     compute_inst_clobber_mask,
     compute_liveness_and_next_use,
     compute_vreg_affinities,
-    compute_vreg_forbidden_masks,
     fill_block_last_use_inst,
-    find_fixed_constraint,
     lower_all_edge_copies,
     materialize_spills_and_remats,
     pick_free_preg_with_avoid,
     resolve_affinity_preg,
     resolve_incoming_edge_arg_preg,
 }
+use ra_liveness.compute_register_constraints;
 use ra_unison.{UnisonConfig, UnisonOutcome, is_unison_eligible, solve_live_block}
 use ra_verify.verify_allocation;
 use sched.{MicroArchProfile, SchedInstDesc}
@@ -302,37 +301,10 @@ where
     -- Bidirectional loop-weighted copy/tied/phi back-edge affinity (zero-copy hot loops!).
     let affinity = compute_vreg_affinities(func);
 
-    -- Track VRegs with fixed or tied operand constraints (must NEVER be assigned `.remat`).
-    var vreg_has_constraint = Vec<bool>.new();
-    for vi in 0usize..vc {
-        let v = VReg.from_index(vi).unwrap();
-        vreg_has_constraint.push(find_fixed_constraint(func, v).is_some());
-    }
-    for bi in 0usize..func.block_count() {
-        let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
-        for ii in 0usize..insts.len() {
-            let ops = func.inst_operands(insts[ii].*);
-            for oi in 0usize..ops.len() {
-                let op = ops[oi].*;
-                if op.role == .tied_use_vreg {
-                    if op.as_vreg() is tv? do {
-                        vreg_has_constraint.set(tv.index(), true);
-                    }
-                    let def_idx = op.aux_u8.as(usize);
-                    if def_idx < ops.len() {
-                        if ops[def_idx].*.as_vreg() is dv? do {
-                            vreg_has_constraint.set(dv.index(), true);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     -- Perform exact zero-spill assignment inside an O(1) `MachTx` so any `.fallback(...)`
     -- rolls back cleanly with ZERO stale partial assignments left for Tier C.
     let dom_order = compute_dom_preorder(func);
-    let vreg_forbidden = compute_vreg_forbidden_masks(func, live.ref, target);
+    let (vreg_forbidden, constraints) = compute_register_constraints(func, live.ref, target);
     let peer_avoid = EdgePeerAvoid.build(func);
     let tx = MachTx.begin(func);
 
@@ -366,7 +338,7 @@ where
             continue while func.assigned_loc(pv).is_some();
             let cls = func.vreg_class(pv).unwrap_or(.gpr64);
             let bk = cls.bank_index();
-            let fixed = find_fixed_constraint(func, pv);
+            let fixed = constraints.get(pv.index()).unwrap().fixed;
             let aff_pref = if fixed.is_some() {
                 fixed
             } else {
@@ -521,7 +493,7 @@ where
                 let fixed = if op.role == .fixed_def {
                     op.as_fixed_preg()
                 } else {
-                    find_fixed_constraint(func, dv)
+                    constraints.get(dv.index()).unwrap().fixed
                 }
                 var chosen: ?PReg = null;
                 if fixed is fr? do {
@@ -550,7 +522,7 @@ where
                     if free == 0u32 {
                         -- Cheap rematerialization avoids unnecessary fallback when an unconstrained
                         -- constant VReg hits register pressure inside Tier A!
-                        if not vreg_has_constraint.get(dv.index()).unwrap() {
+                        if constraints.get(dv.index()).unwrap().can_rematerialize() {
                             if func.vreg_remat_const.get(dv.index()).unwrap() is cid? do {
                                 func.try_assign_vreg(dv, PhysLoc.from_remat(cid).unwrap()) match {
                                     _! => {},

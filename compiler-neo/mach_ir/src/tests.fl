@@ -4662,6 +4662,32 @@ test entry_scratch_argument_is_captured_before_unrelated_body_work {
     }
 }
 
+test allocation_ignores_fixed_operands_removed_from_the_block {
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let rax = PReg.gp(0u8).unwrap();
+    let rcx = PReg.gp(1u8).unwrap();
+    for mode in 0usize..2usize {
+        var f = MachFunc.new(luna_base.SymId.empty);
+        let block = f.add_block().unwrap();
+        let value = f.new_vreg(.gpr64).unwrap();
+        -- Replacing an instruction leaves its old operands in the pool.
+        let _ = f.push_inst(1u16, [MachOperand.fixed_use_reg(value, .gpr64, rcx)].as_slice()).unwrap();
+        let active = f.push_inst(1u16, [MachOperand.fixed_use_reg(value, .gpr64, rax)].as_slice()).unwrap();
+        f.set_block_contents(
+            block, [active].as_slice(), [value].as_slice(), Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(), Slice<VReg>.empty(),
+        ).unwrap();
+        if mode == 0usize {
+            let _ = allocate_chordal(f.ref, target).unwrap();
+        } else {
+            f.spl_root = f.add_spl(.leaf_block(block)).unwrap();
+            let _ = allocate_hybrid_3tier(f.ref, target, .zen4_5, test_sched_desc).unwrap();
+        }
+        std.panic.assert_eq(f.assigned_loc(value).unwrap(), PhysLoc.from_reg(rax));
+        verify_allocation(f.ref, target).unwrap();
+    }
+}
+
 test chordal_and_spl_forbid_fixed_use_def_reg_and_spill_under_tied_saturation {
     -- Regression for #888 / #889 (`flurry_cont_abort` `i10..i14` pattern):
     -- 1. `compute_vreg_forbidden_masks` must forbid a VReg's `.fixed_use` PReg (`rax`) for all

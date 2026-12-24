@@ -21,9 +21,9 @@ use ra_liveness.{
     compute_dom_preorder,
     compute_inst_clobber_mask,
     compute_liveness_and_next_use,
-    compute_vreg_forbidden_masks,
+    VRegConstraint,
+    compute_register_constraints,
     fill_block_last_use_inst,
-    find_fixed_constraint,
     lower_all_edge_copies,
 }
 use ra_spill.materialize_spills_and_remats;
@@ -82,7 +82,7 @@ fn evict_fixed_active_conflict(
     active_vregs: *Vec<VReg>,
     bank_used: *Array<u32, 4usize>,
     spilled: *Vec<bool>,
-    protected_mask: *Vec<bool>,
+    constraints: *Vec<VRegConstraint>,
     fr: PReg,
     bk: usize,
 ) -> !RegAllocErr bool
@@ -91,7 +91,7 @@ where
     quote alloc: lift *A,
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), active_vregs, bank_used, spilled, .heap)
-            and read(live, protected_mask)
+            and read(live, constraints)
             and kill(
                 func.state_view(),
                 active_vregs.sub_view(0usize, active_vregs.length()),
@@ -105,7 +105,7 @@ where
         let av = active_vregs.get(ai).unwrap();
         if func.assigned_loc(av) is aloc? do {
             if aloc.as_reg() is ap? do {
-                if ap == fr and not protected_mask.get(av.index()).unwrap() {
+                if ap == fr and not constraints.get(av.index()).unwrap().spill_protected {
                     let acls = func.vreg_class(av).unwrap_or(.gpr64);
                     let _ = spill_vreg_to_new_slot(func, live, av, acls)!;
                     spilled.set(av.index(), true);
@@ -136,8 +136,7 @@ fn try_evict_for_def(
     active_vregs: *Vec<VReg>,
     bank_used: *Array<u32, 4usize>,
     spilled: *Vec<bool>,
-    vreg_has_any_constraint: *Vec<bool>,
-    vreg_spill_protected: *Vec<bool>,
+    constraints: *Vec<VRegConstraint>,
     vreg_weights: *Vec<u64>,
     last_use: *Vec<i32>,
     ii: i32,
@@ -153,8 +152,7 @@ where
         modify(func, A.as(Allocator).alloc_state_view(alloc), active_vregs, bank_used, spilled, .heap)
             and read(
                 live,
-                vreg_has_any_constraint,
-                vreg_spill_protected,
+                constraints,
                 vreg_weights,
                 last_use,
                 input_mask,
@@ -172,7 +170,7 @@ where
     var remat_reg: ?PReg = null;
     for ai in 0usize..active_vregs.len() {
         let av = active_vregs.get(ai).unwrap();
-        continue while vreg_has_any_constraint.get(av.index()).unwrap();
+        continue while not constraints.get(av.index()).unwrap().can_rematerialize();
         continue while func.vreg_remat_const.get(av.index()).unwrap().is_none();
         if func.assigned_loc(av) is aloc? do {
             if aloc.as_reg() is ap? do {
@@ -205,7 +203,7 @@ where
     let dv_w = vreg_weights.get(dv.index()).unwrap();
     -- A tied or fixed use can extend the register commitment beyond the
     -- nominal last use. Compare raw costs when that horizon is unknown.
-    let constrained = vreg_spill_protected.get(dv.index()).unwrap();
+    let constrained = constraints.get(dv.index()).unwrap().spill_protected;
     let dv_dist = if constrained { 1u64 } else { (end - ii).as(u64) }
     var best_ai: ?usize = null;
     var best_w = dv_w * 65536u64 / dv_dist;
@@ -213,7 +211,7 @@ where
     var best_reg: ?PReg = null;
     for ai in 0usize..active_vregs.len() {
         let av = active_vregs.get(ai).unwrap();
-        continue while vreg_spill_protected.get(av.index()).unwrap();
+        continue while constraints.get(av.index()).unwrap().spill_protected;
         if func.assigned_loc(av) is aloc? do {
             if aloc.as_reg() is ap? do {
                 continue while ap.bank_bits().as(usize) != bk;
@@ -266,54 +264,13 @@ where
     let vc = func.vreg_count();
     let nb = func.block_count();
     let dom_order = compute_dom_preorder(func);
-    let vreg_forbidden = compute_vreg_forbidden_masks(func, live.ref, target);
+    let (vreg_forbidden, constraints) = compute_register_constraints(func, live.ref, target);
     let vreg_weights = compute_vreg_spill_weights(func);
     let vreg_affinity = compute_vreg_affinities(func);
     let peer_avoid = EdgePeerAvoid.build(func);
 
-    -- Phase 1: Precompute per-VReg fixed/tied constraints.
-    -- `vreg_spill_protected` protects `.fixed_use` and `.tied` VRegs while allowing active
-    -- `fixed_def`-only VRegs to be spilled (`ra_spill.fl` stores `req -> stack` after the fixed
-    -- def and reloads later unconstrained uses into scratch regs).
-    var spilled = Vec<bool>.new();
-    var vreg_has_any_constraint = Vec<bool>.new();
-    var vreg_spill_protected = Vec<bool>.new();
-    for vi in 0usize..vc {
-        spilled.push(false);
-        vreg_has_any_constraint.push(false);
-        vreg_spill_protected.push(false);
-    }
-    for bi in 0usize..nb {
-        let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
-        for ii in 0usize..insts.len() {
-            let ops = func.inst_operands(insts[ii].*);
-            for oi in 0usize..ops.len() {
-                let op = ops[oi].*;
-                if op.role == .fixed_def {
-                    if op.as_vreg() is fv? do {
-                        vreg_has_any_constraint.set(fv.index(), true);
-                    }
-                } else if op.role == .fixed_use {
-                    if op.as_vreg() is fv? do {
-                        vreg_has_any_constraint.set(fv.index(), true);
-                        vreg_spill_protected.set(fv.index(), true);
-                    }
-                } else if op.role == .tied_use_vreg {
-                    if op.as_vreg() is tv? do {
-                        vreg_has_any_constraint.set(tv.index(), true);
-                        vreg_spill_protected.set(tv.index(), true);
-                    }
-                    let def_idx = op.aux_u8.as(usize);
-                    if def_idx < ops.len() {
-                        if ops[def_idx].*.as_vreg() is dv? do {
-                            vreg_has_any_constraint.set(dv.index(), true);
-                            vreg_spill_protected.set(dv.index(), true);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    var spilled = Vec<bool>.with_capacity(vc);
+    for _ in 0usize..vc { spilled.push(false); }
 
     var spilled_count = 0u32;
     var remat_count = 0u32;
@@ -358,7 +315,7 @@ where
             continue while func.assigned_loc(pv).is_some();
             let cls = func.vreg_class(pv).unwrap_or(.gpr64);
             let bk = cls.bank_index();
-            let fixed = find_fixed_constraint(func, pv);
+            let fixed = constraints.get(pv.index()).unwrap().fixed;
             let aff_pref = if fixed.is_some() {
                 fixed
             } else {
@@ -392,7 +349,7 @@ where
                                 active_vregs.ref,
                                 bank_used.ref,
                                 spilled.ref,
-                                vreg_spill_protected.ref,
+                                constraints.ref,
                                 fr,
                                 bk,
                             )!;
@@ -510,11 +467,7 @@ where
                                             if func.assigned_loc(pv) is ploc? do {
                                                 if ploc.as_reg() is pp? do {
                                                     if pp == fp {
-                                                        if
-                                                            not vreg_spill_protected
-                                                                .get(pv.index())
-                                                                .unwrap()
-                                                        {
+                                                        if not constraints.get(pv.index()).unwrap().spill_protected {
                                                             let pcls =
                                                                 func.vreg_class(pv).unwrap_or(.gpr64);
                                                             let _ =
@@ -576,7 +529,7 @@ where
                         let bit = 1u32.wrapping_shl(ap.hw_index().as(u32));
                         if
                             builtin.math.bit_and(fixed_def_mask[bk].*, bit) != 0u32
-                                and not vreg_spill_protected.get(av.index()).unwrap()
+                                and not constraints.get(av.index()).unwrap().spill_protected
                         {
                             let acls = func.vreg_class(av).unwrap_or(.gpr64);
                             let _ = spill_vreg_to_new_slot(func, live.ref, av, acls)!;
@@ -647,7 +600,7 @@ where
                 let fixed = if op.role == .fixed_def {
                     op.as_fixed_preg()
                 } else {
-                    find_fixed_constraint(func, dv)
+                    constraints.get(dv.index()).unwrap().fixed
                 }
 
                 var tied_loc: ?PhysLoc = null;
@@ -703,7 +656,7 @@ where
 
                 let dv_can_remat =
                     func.vreg_remat_const.get(dv.index()).unwrap().is_some()
-                        and not vreg_has_any_constraint.get(dv.index()).unwrap();
+                        and constraints.get(dv.index()).unwrap().can_rematerialize();
 
                 var chosen: ?PReg = null;
                 if fixed is fr? do {
@@ -723,7 +676,7 @@ where
                                     active_vregs.ref,
                                     bank_used.ref,
                                     spilled.ref,
-                                    vreg_spill_protected.ref,
+                                    constraints.ref,
                                     fr,
                                     bk,
                                 )!;
@@ -760,8 +713,7 @@ where
                                 active_vregs.ref,
                                 bank_used.ref,
                                 spilled.ref,
-                                vreg_has_any_constraint.ref,
-                                vreg_spill_protected.ref,
+                                constraints.ref,
                                 vreg_weights.ref,
                                 last_use.ref,
                                 ii.as(i32),

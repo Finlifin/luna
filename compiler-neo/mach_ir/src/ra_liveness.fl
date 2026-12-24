@@ -409,12 +409,16 @@ where
     quote alloc: lift *A,
     outcomes modify(func, .heap) and system(),
 {
-    for i in 0usize..func.operands.len() {
-        let op = func.operands.get(i).unwrap();
-        if op.role == .fixed_def or op.role == .fixed_use {
-            if op.as_vreg() is ov? do {
-                if ov == target_v {
-                    return op.as_fixed_preg();
+    for bi in 0usize..func.block_count() {
+        let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
+        for ii in 0usize..insts.len() {
+            let ops = func.inst_operands(insts[ii].*);
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role == .fixed_def or op.role == .fixed_use {
+                    if op.as_vreg() is ov? do {
+                        return op.as_fixed_preg() while ov == target_v;
+                    }
                 }
             }
         }
@@ -778,12 +782,43 @@ where
     quote alloc: lift *A,
     outcomes modify(func, live, .heap) and kill(.heap) and system(),
 {
+    let (masks, _) = compute_register_constraints(func, live, target);
+    masks
+}
+
+-- A fixed definition may be spilled after its defining instruction.
+-- A fixed use or either side of a tie must stay available to the allocator.
+pub struct VRegConstraint {
+    pub fixed: ?PReg = null,
+    pub spill_protected: bool = false,
+}
+
+derive Clone, Copy for VRegConstraint;
+
+impl VRegConstraint {
+    pub fn can_rematerialize(self) -> bool = self.fixed.is_none() and not self.spill_protected;
+}
+
+-- Index physical constraints alongside the forbidden masks while visiting
+-- active operands. Removed instructions may still have rows in the operand pool.
+pub fn compute_register_constraints(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    live: *LivenessInfo,
+    target: RegTargetConfig,
+) -> Tuple<Vec<Array<u32, 4usize>>, Vec<VRegConstraint>>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, live, .heap) and kill(.heap) and system(),
+{
     let vc = func.vreg_count();
     let nb = func.block_count();
-    var forbidden = Vec<Array<u32, 4usize>>.new();
+    var constraints = Vec<VRegConstraint>.with_capacity(vc);
+    var forbidden = Vec<Array<u32, 4usize>>.with_capacity(vc);
     var vreg_fixed_mask = Vec<Array<u32, 4usize>>.new();
     var live_after = Vec<bool>.new();
     for _ in 0usize..vc {
+        constraints.push(VRegConstraint {});
         forbidden.push(Array<u32, 4usize>.from_repeat(0u32));
         vreg_fixed_mask.push(Array<u32, 4usize>.from_repeat(0u32));
         live_after.push(false);
@@ -803,9 +838,23 @@ where
                         if op.as_fixed_preg() is fp? do {
                             let bk = fp.bank_bits().as(usize);
                             let bit = 1u32.wrapping_shl(fp.hw_index().as(u32));
+                            var rule = constraints.get(fv.index()).unwrap();
+                            if rule.fixed.is_none() { rule.fixed = fp; }
+                            if op.role == .fixed_use { rule.spill_protected = true; }
+                            constraints.set(fv.index(), rule);
                             var fm = vreg_fixed_mask.get(fv.index()).unwrap();
                             fm[bk].* = builtin.math.bit_or(fm[bk].*, bit);
                             vreg_fixed_mask.set(fv.index(), fm);
+                        }
+                    }
+                } else if op.role == .tied_use_vreg {
+                    if op.as_vreg() is tv? do {
+                        constraints[tv.index()].spill_protected.* = true;
+                    }
+                    let index = op.aux_u8.as(usize);
+                    if index < ops.len() {
+                        if ops[index].*.as_vreg() is dv? do {
+                            constraints[dv.index()].spill_protected.* = true;
                         }
                     }
                 }
@@ -956,5 +1005,5 @@ where
         }
     }
 
-    forbidden
+    (forbidden, constraints)
 }
