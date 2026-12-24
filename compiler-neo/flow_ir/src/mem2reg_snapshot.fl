@@ -321,6 +321,7 @@ struct Object {
     first: ?usize = null,
     valid: bool = true,
     projected: bool = false,
+    scalar_read: bool = false,
     references: usize = 0usize,
     transfer: ?FlowNodeId = null,
 }
@@ -351,6 +352,7 @@ derive Clone, Copy for LaneUse;
 fn try_redirect_copy(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     obj: Object, transfer: FlowNodeId, pos: usize, first: usize,
+    scalar_target: bool,
 ) -> ![AllocErr, FlowErr] bool
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
@@ -366,7 +368,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     -- Keep a whole-value definition intact for the upcoming SSA scan.
     -- Splitting it into narrow writes prevents a uniform-width slot from
     -- becoming a loop-carried value and forces a wide reload each trip.
-    if base == 0u32 and dst.is_node_out() {
+    -- A narrow read from the destination already precludes whole-value
+    -- promotion. Direct stores can expose disjoint lanes for a new scan.
+    if base == 0u32 and dst.is_node_out() and not scalar_target {
         let target = FlowNodeId.from_index(dst.slot_index()).unwrap();
         return false while graph.op_of(target) == FlowOpKind.stack_slot;
     }
@@ -454,6 +458,17 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         for k in 0usize..pkt.val_in.len_usize() {
             let v = graph.packet_val_in(pkt, k).unwrap();
             let (i, base)? = snapshot_base(owners.as_slice(), offsets.as_slice(), v) else { continue; }
+            -- A whole-object store can make its destination ineligible
+            -- for splitting before we visit its first scalar read.
+            if k == 0usize and not hot.flags.is_volatile and (hot.op == .mem_load or hot.op == .field_get) {
+                if private_access(graph, hot.op, pkt) is (disp, len)? do {
+                    let at = base.saturating_add(disp);
+                    let size = objects[i].size.*;
+                    if at < size and len > 0u32 and len <= 8u32 and len <= size - at {
+                        objects[i].scalar_read.* = true;
+                    }
+                }
+            }
             let obj = objects[i].*;
             continue while not obj.valid;
             objects[i].references.* += 1usize;
@@ -556,7 +571,14 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 let i? = owners[src.slot_index()].* else { continue; }
                 let obj = objects[i].*;
                 continue while not obj.valid or obj.transfer != id;
-                let moved = try_redirect_copy(graph, obj, id, pos, first)!;
+                let dst = graph.packet_val_in(packet, 0usize).unwrap();
+                var scalar_target = false;
+                if dst.is_node_out() {
+                    if owners[dst.slot_index()].* is target? do {
+                        scalar_target = objects[target].scalar_read.*;
+                    }
+                }
+                let moved = try_redirect_copy(graph, obj, id, pos, first, scalar_target)!;
                 if moved { redirected += 1u32; }
             }
         }

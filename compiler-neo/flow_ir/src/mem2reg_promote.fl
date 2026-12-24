@@ -1003,8 +1003,9 @@ where
     return first while not exposed or first.slots_escaped == 0u32;
 
     -- Removing a store of a local address into a private cell can expose
-    -- its target (e.g. a captured variable). Recheck all remaining uses,
-    -- including forwarded escapes, catch subtrees and branch results.
+    -- its target (e.g. a captured variable). Redirecting a full transfer
+    -- can expose individual fields of a local destination. Recheck all
+    -- uses, including forwarded escapes, catch subtrees and branch results.
     -- Retry just once and count surviving slots only on the final scan.
     var prior = first;
     prior.slots_scanned -= first.slots_escaped;
@@ -1064,7 +1065,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             report.slots_escaped += 1u32;
         }
     }
-    return (report, false) while not any_promotable;
+    return (report, redirected != 0u32) while not any_promotable;
 
     var node_remap = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(graph.node_count())!;
     for _ in 0usize..graph.node_count() {
@@ -1089,7 +1090,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         empty_outer.as_slice(),
         0usize,
     )!;
-    (ctx.report, ctx.exposed_address)
+    (ctx.report, ctx.exposed_address or redirected != 0u32)
 }
 
 -- 在 Linear FlowTx 事务内提升所有非逃逸 stack_slot 为纯 RVSDG SSA，并经 verify_flow_graph 验真
