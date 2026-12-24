@@ -58,6 +58,7 @@ test memory_binary_and_path_errors {
         _ => fail(),
     }
     std.panic.assert(snap.text("raw") matches error VfsErr.InvalidUtf8);
+    std.panic.assert(snap.text_at(0usize) matches error VfsErr.InvalidUtf8);
     let raw = snap.read("raw")! {
         _ => fail(),
     }
@@ -106,4 +107,20 @@ test disk_read_failure_propagates {
     std.panic.assert(image.equals_str("overlay"));
     std.panic.assert(fs.clear_overlay(name));
     std.panic.assert(fs.read(name) matches error std.io.IoErr.Os(_));
+}
+
+test snapshot_indices_preserve_first_occurrences_after_an_inversion {
+    var fs = Vfs.new(.backing = .memory);
+    let paths = ["a", "a", "ab", "b", "ab", "c", "b", "a"];
+    let expected = ["a", "ab", "b", "c"];
+    for i in 0usize..expected.len() {
+        fs.set_text(expected[i].*, expected[i].*)! { _ => fail(), }
+    }
+    let snap = fs.snapshot(paths.as_slice())! { _ => fail(), }
+    std.panic.assert_eq(snap.len(), expected.len());
+    for i in 0usize..expected.len() {
+        let text = snap.text_at(i)! { _ => fail(), }
+        std.panic.assert(snap.path(i).unwrap() == expected[i].* and text == expected[i].*);
+    }
+    std.panic.assert(snap.text_at(expected.len()) matches error VfsErr.Missing);
 }

@@ -146,7 +146,7 @@ impl PackageSources {
             continue while path == entry or not path.ends_with(".fl");
             return error ResolveErr.InvalidPath while not path.starts_with(base.as_str());
             let rel = path.slice(base.len().as(u64), path.len().as(u64)).unwrap();
-            let source = snapshot.text(path)! {
+            let source = snapshot.text_at(i)! {
                 _ => return error ResolveErr.IoFailed,
             }
             let file = sources.add(path, source);

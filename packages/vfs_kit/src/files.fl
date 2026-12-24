@@ -26,6 +26,22 @@ struct Entry where A :- Allocator, quote alloc: lift *A {
     hidden: bool,
 }
 
+-- Directory enumerations often arrive in byte order. Once an inversion
+-- occurs, later inputs may duplicate any earlier path.
+fn path_order(a: str, b: str) -> Order {
+    let n = a.len().min(b.len());
+    if n != 0usize {
+        let delta = unsafe { builtin.mem.compare_bytes(a.ptr().addr(), b.ptr().addr(), n) }
+        return .less while delta < 0;
+        return .greater while delta > 0;
+    }
+    when {
+        a.len() < b.len() => .less,
+        a.len() > b.len() => .greater,
+        else => .equal,
+    }
+}
+
 -- An owned snapshot never consults a mutable filesystem after capture.
 pub struct Snapshot
 where
@@ -69,6 +85,10 @@ impl Snapshot<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
             self.files[i].hidden.* = hidden;
             return;
         }
+        self.append_file(path, data, hidden)
+    }
+
+    fn append_file(*self, path: str, data: Vec<u8, .A = A, .allocator = alloc>, hidden: bool) -> !AllocErr void {
         let name = String<.A = A, .allocator = alloc>.from_str(path)!;
         self.files.try_push(Entry<A, alloc> { path: name, data: data, hidden: hidden })
     }
@@ -81,8 +101,14 @@ impl Snapshot<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     }
 
     pub fn text(*self, path: str) -> &self.buffer() !VfsErr str {
-        let i = self.locate(path)!;
-        let bytes = self.files[i].data.as_slice();
+        self.text_at(self.locate(path)!)
+    }
+
+    -- Indexing shares the order and lifetime of path(index).
+    pub fn text_at(*self, index: usize) -> &self.buffer() !VfsErr str {
+        let entry? = self.files.get_ref(index) else { return error VfsErr.Missing; }
+        return error VfsErr.Missing while entry.hidden.*;
+        let bytes = entry.data.as_slice();
         builtin.text.validate_utf8(bytes)! {
             _ => return error VfsErr.InvalidUtf8,
         }
@@ -212,11 +238,17 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
 
     pub fn snapshot(*self, paths: Slice<str>) -> !DecideAllocErr(alloc) ![IoErr, VfsErr] Snapshot<.A = A, .allocator = alloc> {
         var result = Snapshot<.A = A, .allocator = alloc>.empty();
+        var sorted = true;
         for i in 0usize..paths.len() {
             let path = paths[i].*;
-            continue while result.find(path) != null;
+            if sorted and i > 0usize {
+                let order = path_order(paths[i - 1usize].*, path);
+                continue while order == .equal;
+                sorted = order == .less;
+            }
+            continue while not sorted and result.find(path) != null;
             let bytes = self.read(path)!;
-            deliver_alloc<alloc>(result.store(path, bytes, false))!;
+            deliver_alloc<alloc>(result.append_file(path, bytes, false))!;
         }
         result
     }
