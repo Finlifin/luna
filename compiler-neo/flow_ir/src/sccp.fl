@@ -72,6 +72,7 @@ pub struct SccpReport {
     pub rounds_run: u32,
     pub constants_folded: u32,
     pub copies_propagated: u32,
+    pub boolean_selects_reduced: u32,
     pub gammas_folded: u32,
     pub switches_folded: u32,
     pub trivial_phis_eliminated: u32,
@@ -90,6 +91,7 @@ impl SccpReport {
         rounds_run: 0u32,
         constants_folded: 0u32,
         copies_propagated: 0u32,
+        boolean_selects_reduced: 0u32,
         gammas_folded: 0u32,
         switches_folded: 0u32,
         trivial_phis_eliminated: 0u32,
@@ -100,6 +102,7 @@ impl SccpReport {
     pub pure fn total_changes(self) -> u32 {
         self.constants_folded
             + self.copies_propagated
+            + self.boolean_selects_reduced
             + self.gammas_folded
             + self.switches_folded
             + self.trivial_phis_eliminated
@@ -532,6 +535,13 @@ where
                     _ => {
                         let tl = phi_operand_lat(node_lat, arg_lat, refinements, tv);
                         let el = phi_operand_lat(node_lat, arg_lat, refinements, ev);
+                        if hot.result_ty.term() == TermId.ty_bool and val_type_of(graph, cv) == hot.result_ty {
+                            if (tl, el) is (
+                                .const_int { value: 1u64, ty: _ }, .const_int { value: 0u64, ty: _ },
+                            ) do {
+                                return phi_operand_lat(node_lat, arg_lat, refinements, cv);
+                            }
+                        }
                         return meet_lat(tl, el);
                     },
                 }
@@ -2265,6 +2275,45 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     null
 }
 
+-- If-conversion has already evaluated both arms. Preserve those producers
+-- and simplify only the pure selection. An integer predicate may use any
+-- nonzero bit pattern, so require typed Boolean values for bitwise lowering.
+fn try_reduce_boolean_select(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, nid: FlowNodeId, hot: FlowNodeHotRow,
+) -> ![AllocErr, FlowErr] bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    return false while hot.op != .int_binary or hot.result_ty.term() != TermId.ty_bool
+        or purity_rank(hot.flags.purity()) < 4u8;
+    let pkt? = graph.decode_packet(nid) else { return false; }
+    return false while pkt.val_in.len_usize() != 3usize or pkt.val_out_tys.len_usize() != 1usize
+        or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.cmov_select.code()
+        or graph.packet_aux(pkt, 1usize) != OverflowMode.wrapping.code();
+    let pred? = graph.packet_val_in(pkt, 0usize) else { return false; }
+    let yes? = graph.packet_val_in(pkt, 1usize) else { return false; }
+    let no? = graph.packet_val_in(pkt, 2usize) else { return false; }
+    return false while val_type_of(graph, pred) != hot.result_ty
+        or val_type_of(graph, yes) != hot.result_ty or val_type_of(graph, no) != hot.result_ty;
+    let t = flow_const_int_of(graph, yes);
+    let f = flow_const_int_of(graph, no);
+    let sub = when {
+        t == 0u64 and f == 1u64 => 0u32,
+        t.is_none() and f == 0u64 => 1u32,
+        t == 1u64 and f.is_none() => 2u32,
+        else => return false,
+    }
+    let inputs = [pred, if sub == 1u32 { yes } else { no }];
+    let count = if sub == 0u32 { 1usize } else { 2usize }
+    var row = hot;
+    row.op = .bool_logic;
+    row.data = graph.try_encode_packet(
+        inputs.as_slice().slice(0usize, count).unwrap(), Slice<StateChainId>.empty(),
+        [hot.result_ty].as_slice(), Slice<StateChainId>.empty(), [sub].as_slice(),
+    )!;
+    graph.try_update_hot_row(nid, row)!;
+    true
+}
+
 fn try_sccp_single_round(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: SccpConfig,
@@ -2381,7 +2430,13 @@ where
                     }
                 }
             },
-            _ => {},
+            _ => {
+                let reduced = try_reduce_boolean_select(graph, nid, hot)!;
+                if reduced {
+                    report.boolean_selects_reduced.* += 1u32;
+                    any_rewrote = true;
+                }
+            },
         }
     }
     if not copy_remaps.is_empty() {

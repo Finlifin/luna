@@ -10139,6 +10139,80 @@ test wave8_pre_lospre_theta_loop_hoist_and_high_pressure_refusal {
     std.panic.assert(g.flags_of(post_mul).unwrap().is_dead);
 }
 
+test sccp_boolean_selects_preserve_polarity_and_require_boolean_types {
+    var pool = SemanticPool.new();
+    let b = test_type_bool(pool.ref);
+    let int = test_type_i32(pool.ref);
+    let empty = Slice<StateChainId>.empty();
+    for mode in 0usize..6usize {
+        var g = FlowGraph.new(test_phys_key(913u32), SymId.empty);
+        let x = g.alloc_region_arg_val().unwrap();
+        let y = g.alloc_region_arg_val().unwrap();
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
+            args: g.push_extra_words([x.raw_u32(), y.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        let ty = if mode == 5usize { int } else { b }
+        let zero = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: 0u64,
+        }, w8_cold(), RuntimeEnvId.empty);
+        let one = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: 1u64,
+        }, w8_cold(), RuntimeEnvId.empty);
+        let lhs = g.append_node(FlowNodeHotRow {
+            op: .scalar_cmp, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: b,
+            data: g.encode_packet([x, y].as_slice(), empty, [b].as_slice(), empty, [FlowCmpKind.eq.code()].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let rhs = g.append_node(FlowNodeHotRow {
+            op: .scalar_cmp, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: b,
+            data: g.encode_packet([x, y].as_slice(), empty, [b].as_slice(), empty, [FlowCmpKind.ult.code()].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let pred = if mode == 4usize { x } else { FlowValId.out_at(lhs.raw_u32()).unwrap() }
+        let t = when {
+            mode == 0usize or mode >= 4usize => zero,
+            mode == 1usize => rhs,
+            else => one,
+        }
+        let f = when {
+            mode == 0usize or mode >= 4usize => one,
+            mode == 2usize => rhs,
+            else => zero,
+        }
+        let select = g.append_node(FlowNodeHotRow {
+            op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([
+                pred, FlowValId.out_at(t.raw_u32()).unwrap(), FlowValId.out_at(f.raw_u32()).unwrap(),
+            ].as_slice(), empty, [ty].as_slice(), empty, [CMOV_SELECT_SUBOP, OverflowMode.wrapping.code()].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        var row = g.region_row(root).unwrap();
+        row.nodes = g.push_extra_words([
+            zero.raw_u32(), one.raw_u32(), lhs.raw_u32(), rhs.raw_u32(), select.raw_u32(),
+        ].as_slice());
+        row.results = g.push_extra_words([FlowValId.out_at(select.raw_u32()).unwrap().raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(root, row));
+        let _ = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
+        if mode == 3usize {
+            let result = g.region_row(root).unwrap().results.start_usize();
+            std.panic.assert_eq(g.extra_word(result).unwrap(), pred.raw_u32());
+        } else if mode < 3usize {
+            std.panic.assert(g.op_of(select) == FlowOpKind.bool_logic);
+            let pkt = g.decode_packet(select).unwrap();
+            std.panic.assert_eq(g.packet_aux(pkt, 0usize).unwrap(), mode.as(u32));
+            std.panic.assert(g.packet_val_in(pkt, 0usize) == pred);
+            if mode == 0usize {
+                std.panic.assert_eq(pkt.val_in.len_usize(), 1usize);
+            } else {
+                std.panic.assert(g.packet_val_in(pkt, 1usize) == FlowValId.out_at(rhs.raw_u32()).unwrap());
+            }
+        } else {
+            std.panic.assert(g.op_of(select) == FlowOpKind.int_binary);
+        }
+    }
+}
+
 test wave9_sccp_const_prop_gamma_switch_fold_and_const_return_summary {
     var pool = SemanticPool.new();
     let ty_i32 = test_type_i32(pool.ref);
