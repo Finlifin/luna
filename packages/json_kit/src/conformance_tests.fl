@@ -2392,3 +2392,44 @@ test ordered_members_rejoin_direct_lookup_at_long_keys {
     let other = from_json_str(SensorReading, reversed).unwrap();
     std.panic.assert(other.value.is_none() and other.timestamp == 8u64 and other.label.as_str() == "end");
 }
+
+struct SensorReport {
+    alpha: ?String,
+    bravo: ?String,
+    charlie: ?String,
+    delta: ?String,
+    echo: ?u64,
+    foxtrot: ?u64,
+    golf: ?u64,
+    hotel: ?u64,
+    india: ?u64,
+    ^serialization.attrs.rename("juliet measurement number")
+    number: ?u64,
+}
+
+derive Deserialize<.json>.use(from_json) for SensorReport;
+
+test wide_lookup_checks_full_names_offsets_and_escapes {
+    let wire = "{\"juliet measurement numbeX\":3,\"juliet measurement number\":42,\"golf\":19,\"alpha\":\"A\",\"foxtrot\":1,\"charlie\":\"C\",\"bravo\":null,\"hotel\" : 8,\"india\":7,\"delta\":\"D\",\"echo\":5}";
+    let report = from_json_str(SensorReport, wire).unwrap();
+    std.panic.assert(report.number.unwrap() == 42u64 and report.golf.unwrap() == 19u64);
+    std.panic.assert(report.alpha.unwrap().as_str() == "A" and report.bravo.is_none());
+    std.panic.assert(report.charlie.unwrap().as_str() == "C" and report.delta.unwrap().as_str() == "D");
+    std.panic.assert(report.hotel.unwrap() == 8u64 and report.india.unwrap() == 7u64);
+    std.panic.assert(report.echo.unwrap() == 5u64 and report.foxtrot.unwrap() == 1u64);
+
+    let spaced = "{ \"juliet measurement number\" \t: 9, \"\\u0064elta\":\"end\", \"india\":null }";
+    let row = from_json_str(SensorReport, spaced).unwrap();
+    std.panic.assert(row.number.unwrap() == 9u64 and row.delta.unwrap().as_str() == "end");
+    std.panic.assert(row.india.is_none() and row.alpha.is_none());
+}
+
+test wide_lookup_preserves_prefix_cleanup_and_duplicate_checks {
+    let duplicate = "{\"alpha\":\"one\",\"juliet measurement number\":1,\"\\u0061lpha\":\"two\"}";
+    std.panic.assert(from_json_str(SensorReport, duplicate) matches error .DuplicateField);
+    let repeated = "{\"juliet measurement number\":null,\"juliet measurement number\":0,\"echo\":1}";
+    std.panic.assert(from_json_str(SensorReport, repeated) matches error .DuplicateField);
+    let invalid = "{\"bravo\":\"owned\",\"juliet measurement number\" false,\"delta\":\"other\"}";
+    std.panic.assert(from_json_str(SensorReport, invalid) matches error .SyntaxError);
+    std.panic.assert(from_json_str(SensorReport, "{\"echo\":null,}") matches error .SyntaxError);
+}

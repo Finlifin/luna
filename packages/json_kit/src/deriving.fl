@@ -19,7 +19,7 @@ use reader.{
 use serialization.{ComptimeSchemaFieldOps, Deserialize, DeserializeErr, Schema, SchemaErr, SchemaField, SchemaKind, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
-use std.simd.{Simd, native_lanes}
+use std.simd.{Simd, native_lanes, u8x32}
 use writer.{
     JsonRawSink,
     advance_opt_ptr,
@@ -867,6 +867,10 @@ pure comptime fn lowest_bit(word: u64) -> u64 {
     colon, whitespace and value bytes. Zero selects ordinary dispatch.
 -}
 pure comptime fn field_hash_mask(subject: Type) -> u64 {
+    key_hash_mask(subject, 16u64, 4u64)
+}
+
+pure comptime fn key_hash_mask(subject: Type, limit: u64, bits: u64) -> u64 {
     let names = meta.reflection.struct_field_names(subject);
     return 0u64 while names.len() < 5 or names.len() > 16 or not std.simd.has_bmi2();
     return 0u64 while uniform_key_width(subject) != 0u64;
@@ -878,7 +882,7 @@ pure comptime fn field_hash_mask(subject: Type) -> u64 {
     while i < names.len() {
         let attr = member_attr_obj(attrs, i);
         let wire = attr_wire_name(attr, names[i]);
-        return 0u64 while attr_is_skipped(attr) or baked_key_len(wire, 0u8) > 16u64 or str_needs_json_escape(wire);
+        return 0u64 while attr_is_skipped(attr) or baked_key_len(wire, 0u8) > limit or str_needs_json_escape(wire);
         let word = pack_quoted_str_word(wire, 0);
         let valid = pack_baked_key_mask(pack_quoted_str_len(wire), 0);
         var j: Integer = 0;
@@ -893,17 +897,16 @@ pure comptime fn field_hash_mask(subject: Type) -> u64 {
         masks.append(valid);
         i = i + 1;
     }
-    choose_hash_bits(diffs)
+    choose_hash_bits(diffs, bits)
 }
 
 -- Resolve the pair with the fewest distinguishing bits first. Among
 -- those bits, prefer the one that separates the most remaining pairs.
-pure comptime fn choose_hash_bits(pairs: meta.List<u64>) -> u64 {
+pure comptime fn choose_hash_bits(pairs: meta.List<u64>, bits: u64) -> u64 {
     var diffs = pairs;
     var mask = 0u64;
     while not diffs.is_empty() {
-        -- Cap the generated switch at sixteen slots.
-        return 0u64 while meta.math.count_ones<u64>(mask) == 4u64;
+        return 0u64 while meta.math.count_ones<u64>(mask) == bits;
         var candidates = diffs[0];
         var pair: Integer = 1;
         while pair < diffs.len() {
@@ -1031,10 +1034,28 @@ where requires Type.predicates.is_struct(T)
             }
         }
     }
+    inline if wide_record(T) {
+        -- The reader already consumed the colon, possibly after whitespace.
+        -- Match only the key bytes, retaining decoded equality for escapes.
+        if not key.has_escape {
+            if unsafe { key.start_ptr() } is start? do {
+                let quoted = unsafe { start.padding_sub(1usize) }
+                if unsafe { reader.end_ptr().byte_diff(quoted) } >= 8usize {
+                    let entry = wide_candidate(T, quoted);
+                    let width = unsafe { entry.padding_add(28usize).* }.as(usize);
+                    return names.len().as(usize) while width != key.len.wrapping_add(3usize);
+                    let expected = unsafe { entry.padding_add(1usize) }
+                    if unsafe { builtin.mem.compare_bytes(start.addr(), expected.addr(), key.len) } == 0i32 {
+                        return unsafe { entry.padding_add(29usize).* }.as(usize);
+                    }
+                    return names.len().as(usize);
+                }
+            }
+        }
+    }
     -- A checked span lets the backend switch on byte length and
-    -- compare each candidate in fixed-width loads. Escaped spellings
-    -- still need decoded equality, even if their lengths differ.
-    inline if mask == 0u64 and extended_record(T) {
+    -- compare each candidate in fixed-width loads.
+    inline if mask == 0u64 and extended_record(T) and not wide_record(T) {
         if not key.has_escape {
             if unsafe { key.start_ptr() } is start? do {
                 inline for i in 0..names.len() {
@@ -1478,6 +1499,111 @@ pure comptime fn extended_record(subject: Type) -> bool {
     extended and uniform_key_width(subject) == 0u64 and not grouped_record(subject)
 }
 
+-- Bound the table to 32 slots. With few distinct types we can
+-- dispatch on type masks instead of branching to each field.
+pure comptime fn wide_record(subject: Type) -> bool {
+    let names = meta.reflection.struct_field_names(subject);
+    return false while names.len() < 9 or names.len() > 16 or native_lanes(u8) < 32usize;
+    return false while not extended_record(subject) or field_hash_mask(subject) != 0u64;
+    return false while Type.size_of(subject) > 16383usize;
+    let types = meta.reflection.struct_field_types(subject);
+    var groups: Integer = 0;
+    var i: Integer = 0;
+    while i < names.len() {
+        return false while Type.align_of(subject) < Type.align_of(types[i]);
+        return false while Type.field_offset_of(subject, names[i]) % Type.align_of(types[i]) != 0usize;
+        if lowest_bit(field_type_mask(subject, types[i])) == comptime_bit_u64(i) { groups = groups + 1; }
+        i = i + 1;
+    }
+    groups * 2 <= names.len() and key_hash_mask(subject, 28u64, 5u64) != 0u64
+}
+
+{-
+    Use one contiguous string literal for the entire read-only table.
+    Each 32-byte slot holds up to 28 bytes of quoted key and colon,
+    followed by its width, the field index and two seven-bit digits
+    of the field offset. These metadata bytes are single-byte UTF-8.
+    An empty slot has width zero and never authorizes a field write.
+-}
+pure comptime fn ascii_byte(n: u32) -> str {
+    meta.str_from_char(char.as(meta.ComptimeTryFrom<u32>).try_from(n).unwrap())
+}
+
+pure comptime fn key_table(subject: Type, mask: u64) -> str {
+    let names = meta.reflection.struct_field_names(subject);
+    let attrs = meta.reflection.struct_field_attributes(subject);
+    let slots = field_hash_slots(subject, mask);
+    var table = "";
+    var i: Integer = 0;
+    while i < slots.len() {
+        if slots[i] is index? do {
+            let wire = attr_wire_name(member_attr_obj(attrs, index), names[index]);
+            let width = baked_key_len(wire, 0u8);
+            let offset = Type.field_offset_of(subject, names[index]).as(u32);
+            table = table.concat("\"").concat(wire).concat("\":").concat(" ".repeat(28u64 - width));
+            table = table.concat(ascii_byte(width.as(u32))).concat(ascii_byte(index.as(u32)));
+            table = table.concat(ascii_byte(offset % 128u32)).concat(ascii_byte(offset / 128u32));
+        } else {
+            table = table.concat("\x{00}".repeat(32u64));
+        }
+        i = i + 1;
+    }
+    table
+}
+
+-- Both callers have at least eight readable bytes at the opening quote.
+^inline_always
+fn wide_candidate(comptime T: Type, key: *u8) -> *u8 {
+    const mask = key_hash_mask(T, 28u64, 5u64);
+    const table = key_table(T, mask);
+    let word = unsafe { key.read_padding(0, u64, .aligned = false) }
+    let hash = unsafe { std.simd.x86.pext64(word, mask) }
+    unsafe { table.ptr().padding_add(hash.as(usize).wrapping_shl(5u32)) }
+}
+
+^inline_always
+fn try_wide_field(
+    reader: *JsonRawReader,
+    first: bool,
+    dst: *T,
+    seen: *u64,
+    depth: usize,
+    max_depth: usize,
+) -> !DeserializeErr bool
+where T: Type, requires Type.predicates.is_struct(T)
+{
+    let p = reader.position();
+    let end = reader.end_ptr();
+    return false while unsafe { end.byte_diff(p) } < 33usize or (not first and unsafe { p.* } != 44u8);
+    let key = unsafe { p.padding_add(first.select(0usize, 1usize)) }
+    let entry = wide_candidate(T, key);
+    let width = unsafe { entry.padding_add(28usize).* }.as(usize);
+    let actual = unsafe { u8x32.load_unaligned_addr(key.addr()) }
+    let expected = unsafe { u8x32.load_unaligned_addr(entry.addr()) }
+    let matched = actual.eq(expected).to_bitmask().trailing_ones().as(usize);
+    return false while width == 0usize or matched < width;
+    reader.set_position(member_ws(unsafe { key.padding_add(width) }, end));
+    let index = unsafe { entry.padding_add(29usize).* }
+    let bit = 1u64.wrapping_shl(index.as(u32));
+    let offset = unsafe { entry.padding_add(30usize).*.as(usize) + entry.padding_add(31usize).*.as(usize) * 128usize }
+    let target = unsafe { dst.padding_add(offset).cast_ptr(u8) }
+    decode_typed_field(T, reader, target, seen, bit, depth, max_depth)!;
+    true
+}
+
+^inline_always
+fn wide_field_offset(comptime T: Type, index: usize) -> usize
+where requires Type.predicates.is_struct(T)
+{
+    const names = meta.reflection.struct_field_names(T);
+    var offsets = Simd<u16, 16usize>.splat(0u16);
+    inline for i in 0..names.len() {
+        const offset = Type.field_offset_of(T, names[i]).as(u16);
+        offsets = offsets.with(i.as(usize), offset).unwrap();
+    }
+    offsets.get(index).unwrap().as(usize)
+}
+
 ^attrs.compilation.inline_never
 fn member_ws_slow(p: *u8, end: *u8) -> &p *u8 {
     unsafe { skip_ws_ptr(p, end) }
@@ -1609,14 +1735,28 @@ where T: Type, requires Type.predicates.is_struct(T)
                 }
             }
         }
-        let result = inline if direct {
+        inline if wide_record(T) {
+            let matched = try_wide_field<T>(reader, first, dst, seen_mask, next_depth, max_depth)!;
+            if matched {
+                first = false;
+                continue;
+            }
+        }
+        let result = inline if direct or wide_record(T) {
             read_field_index(T, reader, first)
         } else {
             next_field_index(T, reader, first)
         }
         let index? = result! else { break; }
         first = false;
-        inline if uniform_key_width(T) != 0u64 {
+        inline if wide_record(T) {
+            if index < field_count.as(usize) {
+                let bit = 1u64.wrapping_shl(index.as(u32));
+                let offset = wide_field_offset(T, index);
+                let target = unsafe { dst.padding_add(offset).cast_ptr(u8) }
+                decode_typed_field(T, reader, target, seen_mask, bit, next_depth, max_depth)!;
+            }
+        } else if uniform_key_width(T) != 0u64 {
             const sym: Symbol = field_names[first_active];
             inline if Type.predicates.has_field(T, sym) {
                 if index < field_count.as(usize) {
