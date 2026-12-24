@@ -768,6 +768,7 @@ impl UnitSymTable {
     fn from_units(fc: *Fcu, units: Slice<IirUnit>) -> Self {
         var max_decl = 0usize;
         var recs = Vec<UnitSymRecord>.with_capacity(units.len());
+        var candidates = native_rt.SymSet.with_capacity(units.len());
         for i in 0usize..units.len() {
             let u = units[i];
             let decl = u.key.decl.*;
@@ -778,6 +779,7 @@ impl UnitSymTable {
             let raw_sym = u.symbol.*;
             continue while raw_sym == SymId.empty;
             let keep_raw = u.link_attrs.no_mangle.* or u.link_attrs.export_c.*;
+            if not keep_raw { candidates.ref.insert(raw_sym); }
             recs
                 .push(
                     UnitSymRecord {
@@ -803,6 +805,10 @@ impl UnitSymTable {
         }
         let mask = cap - 1usize;
 
+        -- Bodyless declarations have no IIR unit. Reserve their external
+        -- names as well so an unrelated local definition cannot capture a
+        -- C relocation or acquire its import attributes.
+        let reserved = native_rt.resolve_extern_c_imports(fc, candidates.ref);
         -- Count occurrences of each raw symbol in O(n) to detect collisions.
         var name_keys = Vec<u32>.with_capacity(cap);
         var name_counts = Vec<u32>.with_capacity(cap);
@@ -851,7 +857,7 @@ impl UnitSymTable {
                 nslot = bit_and(nslot + 1usize, mask);
             }
 
-            let sym = if n_occ > 1u32 and not rec.keep_raw {
+            let sym = if not rec.keep_raw and (n_occ > 1u32 or reserved.ref.contains(rec.raw_sym)) {
                 let mangled = do {
                     let base_str = fc.strings.get(rec.raw_sym).unwrap_or("fn");
                     let h0 = hash_phys_key(rec.pk).as(u64);
@@ -2305,4 +2311,34 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
         )
             .unwrap();
     std.panic.assert_eq(out.import_syms.len(), 0usize);
+}
+
+test native_symbols_preserve_bodyless_imports_across_private_name_collisions {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let name = fc.strings.intern("shared_name").unwrap();
+    let abi = fc.strings.intern("c").unwrap();
+    let external = fc.decls.add(.name = name, .exported = true);
+    let owner = fc.decls.add(.name = name);
+    let pool = fc.ref.pool;
+    let sig = pool.intern_checked(RawTermTag.function, 0u32,
+        [TermId.ty_i32.raw_u32(), 0u32, abi.raw_u32()].as_slice()).unwrap();
+    std.panic.assert(fc.decls.set_signature(external, TypeId.from_term(pool, sig).unwrap()));
+    std.panic.assert(fc.decls.set_call_attributes(external, abi, false));
+    let key = luna_iir.MonoKey {
+        decl: owner, type_args: ExtraSlice.EMPTY, env_shape: luna_iir.RuntimeEnvShapeId.empty,
+    }
+    let phys = PhysicalCodegenKey {
+        decl: owner, erased_abi_args: Digest128.ZERO, env_abi_kind: .zero_default_alloc,
+        dispatch_hash: Digest128.ZERO,
+    }
+    var ir = IirUnit.new(key, phys, TypeId.from_term(pool, TermId.ty_i32).unwrap());
+    ir.symbol = name;
+    var units = Vec<IirUnit>.new();
+    units.push(ir);
+    var table = UnitSymTable.from_units(fc.ref, units.as_slice());
+    std.panic.assert(table.lookup_decl(fc.ref, external) == name);
+    std.panic.assert(table.lookup_decl(fc.ref, owner) != name);
+    units[0usize].link_attrs.no_mangle.* = true;
+    var explicit = UnitSymTable.from_units(fc.ref, units.as_slice());
+    std.panic.assert(explicit.lookup_decl(fc.ref, owner) == name);
 }
