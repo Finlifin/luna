@@ -37,25 +37,48 @@ struct FieldRead {
 
 derive Clone, Copy for FieldRead;
 
--- Follow one constant projection. A second projection, a dynamic
--- offset or any other use of the address disqualifies the whole copy.
-fn snapshot_base(
+-- Index constant field paths once. Keep the base slot on each object
+-- to distinguish whole-object transfers from derived addresses.
+-- A projection whose base has not been indexed (including a forward edge
+-- left by graph splicing) invalidates the object in the use scan below.
+fn projection_offsets(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    owners: Slice<?usize>,
-    address: FlowValId,
-) -> ?Tuple<usize, u32>
+    owners: *Vec<?usize, .A = A, .allocator = alloc>,
+) -> !AllocErr Vec<u32, .A = A, .allocator = alloc>
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
+    var offsets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(graph.node_count())!;
+    for i in 0usize..graph.node_count() {
+        offsets.try_push(0u32)!;
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = graph.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead or hot.op != .ptr_field or not hot.flags.is_packet
+            or hot.flags.has_state_edge or hot.flags.is_volatile or not hot.flags.no_trap
+            or not graph.env_of(nid).unwrap().is_empty();
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        continue while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 1usize
+            or pkt.val_out_tys.len_usize() != 1usize;
+        let base? = graph.packet_val_in(pkt, 0usize) else { continue; }
+        continue while not base.is_node_out() or base.slot_index() >= i;
+        let owner? = owners.get(base.slot_index()).unwrap() else { continue; }
+        let delta = graph.packet_aux(pkt, 0usize).unwrap();
+        -- Negative offsets and unsigned overflow cannot wrap into a field.
+        let total = offsets.get(base.slot_index()).unwrap().saturating_add(delta);
+        offsets.set(i, total);
+        owners.set(i, owner);
+    }
+    offsets
+}
+
+fn snapshot_base(
+    owners: Slice<?usize>,
+    offsets: Slice<u32>,
+    address: FlowValId,
+) -> ?Tuple<usize, u32> {
     return null while not address.is_node_out();
     let i = address.slot_index();
-    if owners[i].* is owner? do { return (owner, 0u32); }
-    let nid = FlowNodeId.from_index(i)?;
-    return null while graph.op_of(nid) != FlowOpKind.ptr_field;
-    let packet = graph.decode_packet(nid)?;
-    let base = graph.packet_val_in(packet, 0usize)?;
-    return null while not base.is_node_out();
-    let owner = owners[base.slot_index()].*?;
-    (owner, graph.packet_aux(packet, 0usize).unwrap_or(0u32))
+    let owner = owners[i].*?;
+    (owner, offsets[i].*)
 }
 
 -- Normalize only address-backed projections. Extracting a field from
@@ -117,6 +140,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     var owners = Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(graph.node_count())!;
     for _ in 0usize..graph.node_count() { owners.try_push(null)!; }
     for i in 0usize..copies.len() { owners.set(copies[i].*.slot.index(), i); }
+    let offsets = projection_offsets(graph, owners.ref)!;
     -- One entry per possible starting byte keeps duplicate lookup
     -- independent of the number of reads or other arguments.
     var fields = Vec<?FieldRead, .A = A, .allocator = alloc>.new();
@@ -127,7 +151,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         let region = graph.region_row(rid).unwrap();
         for pos in region.results.start_usize()..region.results.end_usize() {
             let val? = FlowValId.new(graph.extra_word(pos).unwrap()) else { continue; }
-            if snapshot_base(graph, owners.as_slice(), val) is (i, _)? do {
+            if snapshot_base(owners.as_slice(), offsets.as_slice(), val) is (i, _)? do {
                 copies[i].valid.* = false;
             }
         }
@@ -138,16 +162,15 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             let pkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
             for k in 0usize..pkt.val_in.len_usize() {
                 let val = graph.packet_val_in(pkt, k).unwrap();
-                let (i, base)? = snapshot_base(graph, owners.as_slice(), val) else { continue; }
+                let (i, base)? = snapshot_base(owners.as_slice(), offsets.as_slice(), val) else { continue; }
                 let copy = copies[i].*;
                 continue while not copy.valid;
                 if nid == copy.init and k == 0usize {
                     copies[i].initialized.* = true;
                     continue;
                 }
-                if hot.op == .ptr_field and val.slot_index() == copy.slot.index()
-                    and pkt.val_in.len_usize() == 1usize and not hot.flags.has_state_edge
-                    and hot.flags.no_trap and not hot.flags.is_volatile {
+                if hot.op == .ptr_field and owners[nid.index()].* == i
+                    and offsets[nid.index()].* < copy.size {
                     continue;
                 }
                 if hot.op == .mem_store or hot.flags.is_volatile or pkt.val_in.len_usize() != 1usize
@@ -408,13 +431,14 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     var owners = Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     for _ in 0usize..n { owners.try_push(null)!; }
     for i in 0usize..objects.len() { owners.set(objects[i].*.slot.index(), i); }
+    let offsets = projection_offsets(graph, owners.ref)!;
     var lanes = Vec<Lane, .A = A, .allocator = alloc>.new();
     var uses = Vec<LaneUse, .A = A, .allocator = alloc>.new();
     for ri in 0usize..graph.region_count() {
         let region = graph.region_row(FlowRegionId.from_index(ri).unwrap()).unwrap();
         for j in region.results.start_usize()..region.results.end_usize() {
             let v? = FlowValId.new(graph.extra_word(j).unwrap()) else { continue; }
-            if snapshot_base(graph, owners.as_slice(), v) is (i, _)? do { objects[i].valid.* = false; }
+            if snapshot_base(owners.as_slice(), offsets.as_slice(), v) is (i, _)? do { objects[i].valid.* = false; }
         }
     }
     var has_transfer = false;
@@ -425,7 +449,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
         for k in 0usize..pkt.val_in.len_usize() {
             let v = graph.packet_val_in(pkt, k).unwrap();
-            let (i, base)? = snapshot_base(graph, owners.as_slice(), v) else { continue; }
+            let (i, base)? = snapshot_base(owners.as_slice(), offsets.as_slice(), v) else { continue; }
             let obj = objects[i].*;
             continue while not obj.valid;
             objects[i].references.* += 1usize;
@@ -445,9 +469,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 objects[i].valid.* = false;
                 continue;
             }
-            if hot.op == .ptr_field and v.slot_index() == obj.slot.index()
-                and pkt.val_in.len_usize() == 1usize and pkt.aux.len_usize() == 1usize
-                and not hot.flags.has_state_edge and hot.flags.no_trap {
+            if hot.op == .ptr_field and owners[id.index()].* == i
+                and offsets[id.index()].* < obj.size {
                 objects[i].projected.* = true;
                 uses.try_push(LaneUse { node: id, object: i, lane: null })!;
                 continue;
@@ -543,7 +566,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         let raw = graph.extra_word(pos).unwrap();
         let id = FlowNodeId.new(raw).unwrap();
         let i? = owners[id.index()].* else { nodes.try_push(raw)!; continue; }
-        if not objects[i].valid.* { nodes.try_push(raw)!; continue; }
+        if not objects[i].valid.* or objects[i].slot.* != id { nodes.try_push(raw)!; continue; }
         var slot = graph.hot_row(id).unwrap();
         let cold = graph.cold_row(id).unwrap();
         var cur = objects[i].first.*;
