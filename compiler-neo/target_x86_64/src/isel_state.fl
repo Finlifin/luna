@@ -1090,8 +1090,8 @@ where
     -- A single-use aggregate read at the end of an arm may supply the
     -- source address to an immediately following whole-object copy. No
     -- observation or write intervenes, including on the taken edge. At
-    -- the store, capture all source words before the first destination
-    -- write, even for overlapping buffers.
+    -- the store, preserve overlapping inputs with either a register
+    -- snapshot or a directional block transfer.
     fn try_sink_snapshot(
         *self, graph: *FlowGraph<.A = FA, .allocator = fa>, row: FlowRegionRow,
         ni: usize, nid: FlowNodeId,
@@ -1132,8 +1132,14 @@ where
         return false while copy.aux.len_usize() != 2usize or graph.packet_aux(copy, 1usize) != bytes
             or graph.packet_val_in(copy, 1usize) != FlowValId.out_at(producer.raw_u32()).unwrap();
         let dst? = graph.packet_val_in(copy, 0usize) else { return false; }
-        return false while not dst.is_node_out()
-            or graph.op_of(FlowNodeId.from_index(dst.slot_index()).unwrap()) != FlowOpKind.stack_slot;
+        -- The block transfer pseudo chooses direction from the final
+        -- addresses. It implements snapshot semantics even when an
+        -- indirect destination aliases the source. Small word copies
+        -- remain local to avoid extending live ranges across stores.
+        if bytes < 128u32 {
+            return false while not dst.is_node_out()
+                or graph.op_of(FlowNodeId.from_index(dst.slot_index()).unwrap()) != FlowOpKind.stack_slot;
+        }
         self.try_ensure_node(nid.index())!;
         return false while self.node_to_vreg.get(nid.index()).unwrap().is_some();
         self.node_to_vreg.set(nid.index(), src);

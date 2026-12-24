@@ -11271,8 +11271,8 @@ test aggregate_snapshot_reads_before_writing_exact_tail {
     let cold = FlowNodeColdRow {
         span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
     }
-    for mode in 0usize..3usize {
-        let bytes = if mode == 2usize { 257u32 } else { 47u32 }
+    for mode in 0usize..4usize {
+        let bytes = if mode >= 2usize { 257u32 } else { 47u32 }
         var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
         let out = g.alloc_region_arg_val().unwrap();
         let src = g.alloc_region_arg_val().unwrap();
@@ -11284,19 +11284,25 @@ test aggregate_snapshot_reads_before_writing_exact_tail {
         }
         let root = g.append_region(row);
         g.root_region = root;
+        let indirect = mode == 3usize;
         let load = g.append_node(FlowNodeHotRow {
             op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
             data: g.encode_packet([src].as_slice(), st.as_slice(), [ty].as_slice(),
-                st.as_slice(), [3u32, bytes].as_slice()),
+                st.as_slice(), [indirect.select(0u32, 3u32), bytes].as_slice()),
         }, cold, RuntimeEnvId.empty);
         let value = FlowValId.out_at(load.raw_u32()).unwrap();
         let exit = g.append_node(FlowNodeHotRow {
-            op: .early_exit, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
-            data: g.encode_packet([value, out].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
-                st.as_slice(), [FLOW_RET_ABI_SRET, bytes].as_slice()),
+            op: if indirect { .mem_store } else { .early_exit }, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: if indirect {
+                g.encode_packet([out, value].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                    st.as_slice(), [7u32, bytes].as_slice())
+            } else {
+                g.encode_packet([value, out].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                    st.as_slice(), [FLOW_RET_ABI_SRET, bytes].as_slice())
+            },
         }, cold, RuntimeEnvId.empty);
         row.nodes = g.push_extra_words([load.raw_u32(), exit.raw_u32()].as_slice());
-        row.results = g.push_extra_words([value.raw_u32()].as_slice());
+        if not indirect { row.results = g.push_extra_words([value.raw_u32()].as_slice()); }
         g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
         let avx = mode == 1usize;
         let isa = if avx { IsaFeatureMask.x86_64_v3() } else { IsaFeatureMask.baseline_x86_64() }
@@ -11310,11 +11316,11 @@ test aggregate_snapshot_reads_before_writing_exact_tail {
             let inst = mf.inst_row(id).unwrap();
             continue while not inst.flags.has_mem_read and not inst.flags.has_mem_write;
             let op = X86MachOp.from_code(inst.opcode).unwrap();
-            if mode == 2usize {
+            if mode >= 2usize {
                 std.panic.assert(op == .copy_bytes);
                 std.panic.assert(inst.flags.has_mem_write and inst.flags.has_mem_read);
-                std.panic.assert_eq(mf.inst_operands(id)[2usize].*.payload, 0u32);
-                std.panic.assert_eq(mf.inst_operands(id)[3usize].*.payload, 3u32);
+                std.panic.assert_eq(mf.inst_operands(id)[2usize].*.payload, indirect.select(7u32, 0u32));
+                std.panic.assert_eq(mf.inst_operands(id)[3usize].*.payload, indirect.select(0u32, 3u32));
                 std.panic.assert_eq(mf.inst_operands(id)[4usize].*.payload, bytes);
                 written += bytes;
                 continue;
