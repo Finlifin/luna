@@ -1,0 +1,82 @@
+-- A register copy followed by the sole post-edit spilling its result
+-- can store the input directly if the temporary dies before any use.
+use emit_mach.operand_phys_reg;
+use isel.X86MachOp;
+use luna_mach_ir.{EditMove, MachFunc, MachInstId, PReg, PhysLoc, edit_range}
+use std.mem.Allocator;
+use std.prelude.*;
+
+fn overwritten_locally(
+    func: *MachFunc<.A = FA, .allocator = fa>, index: Slice<usize>, block: usize,
+    insts: Slice<MachInstId>, pos: usize, reg: PReg,
+) -> bool
+where FA :- Allocator, quote fa: lift *FA
+{
+    let temp = PhysLoc.from_reg(reg);
+    for i in pos + 1usize..insts.len().min(pos + 13usize) {
+        let (start, end) = edit_range(index, block, i);
+        for k in start..end {
+            let edit = func.edits.get(index[k].*).unwrap();
+            continue while not edit.before_inst;
+            return false while edit.src == temp or edit.src.as_recipe().is_some();
+            if edit.dst == temp { return edit.reg_class == .gpr64; }
+        }
+
+        -- These expansions have no implicit scratch input and define
+        -- the whole destination, including the 32-bit zero extension.
+        let id = insts[i].*;
+        let row? = func.inst_row(id) else { return false; }
+        return false while row.flags.is_terminator or row.flags.is_call or row.flags.has_side_effect;
+        let op? = X86MachOp.from_code(row.opcode) else { return false; }
+        op match {
+            .mov_rr64 or .mov_rr32 or .mov_ri32 or .mov_ri64 or .movsxd_rr
+            or .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16
+            or .mov_rm64_sib or .mov_rm32_sib or .movzx_r64_m8_sib or .movzx_r64_m16_sib
+            or .lea_disp or .lea_disp32 or .lea_sib or .lea_sib32 or .lea_rip_sym => {},
+            _ => return false,
+        }
+        let ops = func.inst_operands(id);
+        return false while ops.is_empty() or not ops[0usize].*.is_def();
+        for oi in 1usize..ops.len() {
+            if ops[oi].*.is_use() {
+                let input? = operand_phys_reg(func, ops[oi].*) else { return false; }
+                return false while input == reg;
+            }
+        }
+        if operand_phys_reg(func, ops[0usize].*) == reg { return true; }
+        for k in start..end {
+            let edit = func.edits.get(index[k].*).unwrap();
+            continue while edit.before_inst;
+            return false while edit.src == temp or edit.src.as_recipe().is_some();
+            if edit.dst == temp { return edit.reg_class == .gpr64; }
+        }
+    }
+    false
+}
+
+fn direct_spill(
+    func: *MachFunc<.A = FA, .allocator = fa>, index: Slice<usize>, block: usize,
+    insts: Slice<MachInstId>, pos: usize, edit: EditMove,
+) -> ?EditMove
+where FA :- Allocator, quote fa: lift *FA
+{
+    let id = insts[pos].*;
+    let row = func.inst_row(id)?;
+    return null while row.opcode != X86MachOp.mov_rr64.code() or not row.flags.is_copy
+        or row.flags.uses_flags or row.flags.defs_flags or row.flags.is_call or row.flags.is_terminator
+        or row.flags.has_side_effect or row.flags.has_mem_read or row.flags.has_mem_write
+        or edit.reg_class != .gpr64 or edit.before_inst;
+    let temp = edit.src.as_reg()?;
+    return null while temp != PReg.gp(11u8) and temp != PReg.gp(10u8);
+    let home = func.spill_slots.get(edit.dst.as_stack_slot()?.as(usize))?;
+    return null while home.kind != .spill or home.size_bytes != 8u32;
+    let ops = func.inst_operands(id);
+    return null while ops.len() != 2usize or ops[0usize].role.* != .def_vreg or ops[1usize].role.* != .use_vreg
+        or ops[0usize].reg_class.* != .gpr64 or ops[1usize].reg_class.* != .gpr64
+        or operand_phys_reg(func, ops[0usize].*) != temp;
+    let src = operand_phys_reg(func, ops[1usize].*)?;
+    return null while src == temp or src.bank_bits() != 0u8 or not overwritten_locally(func, index, block, insts, pos, temp);
+    var store = edit;
+    store.src = PhysLoc.from_reg(src);
+    store
+}

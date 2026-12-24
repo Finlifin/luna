@@ -10,6 +10,7 @@
     - Canonical `.flprod` `CguProduct` sealing (`IpraFnSummary`, `SectionToc`, `CompactReloc`).
     Per-opcode encoding lives in `emit_mach_inst.fl`.
 -}
+use direct_spill.direct_spill;
 use branch_load.{MemoryCompare, plan_memory_compare, try_emit_memory_compare}
 use emit_mach_inst.{
     PendingInlineTable,
@@ -1107,6 +1108,19 @@ where
             continue while src == ed.dst;
             scratch = ScalarScratch {}
             try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+        }
+        if end == start + 1usize {
+            let edit = func.edits.get(index[start].*).unwrap();
+            if not edit.before_inst and edit.dst.is_stack() {
+                if direct_spill(func, index, bi, inst_slice, pos, edit) is store? do {
+                    -- Emit the allocator store at its original position.
+                    -- The removed scratch definition has no live uses.
+                    scratch = ScalarScratch {}
+                    let src = reloads.edit_source(store);
+                    try_emit_phys_move(func, code, src, store.dst, store.reg_class)!;
+                    continue;
+                }
+            }
         }
         if pos + 4usize == n_inst {
             if memory_compare is cmp? do {

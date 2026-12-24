@@ -1,0 +1,105 @@
+use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use isel.X86MachOp;
+use luna_base.SymId;
+use luna_mach_ir.{
+    EditMove, MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand,
+    PReg, PhysLoc, SpillSlotDesc, VReg,
+}
+use luna_pipeline.HydrateGroupId;
+use std.prelude.*;
+use tests.{assert_bytes_eq, make_test_cgu_key}
+
+enum StoreCase {
+    killed,
+    load_address,
+    pre_read,
+    multiple_edits,
+    implicit_scratch,
+    successor_use,
+}
+
+derive Copy, Clone, Eq for StoreCase;
+
+test direct_spill_requires_a_proven_local_overwrite {
+    let cases = [StoreCase.killed, StoreCase.load_address, StoreCase.pre_read, StoreCase.multiple_edits,
+        StoreCase.implicit_scratch, StoreCase.successor_use];
+    for i in 0usize..cases.len() {
+        let mode = cases[i].*;
+        var f = MachFunc.new(SymId.empty);
+        let block = f.add_block().unwrap();
+        let exit = f.add_block().unwrap();
+        let slot = f.add_spill_slot(SpillSlotDesc { kind: .spill, size_bytes: 8u32, align_bytes: 8u32 }).unwrap();
+        let input = f.new_vreg(.gpr64).unwrap();
+        let tmp = f.new_vreg(.gpr64).unwrap();
+        let other = f.new_vreg(.gpr64).unwrap();
+        let rax = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
+        let r11 = PhysLoc.from_reg(PReg.gp(11u8).unwrap());
+        f.assign_vreg(input, rax).unwrap();
+        f.assign_vreg(tmp, r11).unwrap();
+        f.assign_vreg(other, r11).unwrap();
+        var copy = MachInstFlags.empty();
+        copy.is_copy = true;
+        let first = f.push_inst(X86MachOp.mov_rr64.code(), [
+            MachOperand.def_reg(tmp, .gpr64), MachOperand.use_reg(input, .gpr64),
+        ].as_slice(), .flags = copy).unwrap();
+        f.try_record_edit(EditMove {
+            block: block, pos_in_block: 0u32, before_inst: false, src: r11,
+            dst: PhysLoc.from_stack(slot.raw_u32()).unwrap(), reg_class: .gpr64,
+        }).unwrap();
+        var body = Vec<MachInstId>.new();
+        body.push(first);
+        if mode == .pre_read or mode == .multiple_edits {
+            f.try_record_edit(EditMove {
+                block: block, pos_in_block: if mode == .pre_read { 1u32 } else { 0u32 },
+                before_inst: mode == .pre_read, src: r11,
+                dst: PhysLoc.from_reg(PReg.gp(1u8).unwrap()), reg_class: .gpr64,
+            }).unwrap();
+        }
+        if mode == .implicit_scratch {
+            let count = f.new_vreg(.gpr64).unwrap();
+            f.assign_vreg(count, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+            body.push(f.push_inst(X86MachOp.bit_popcnt_fallback.code(), [
+                MachOperand.def_reg(count, .gpr64), MachOperand.use_reg(input, .gpr64), MachOperand.imm_i32(64i32),
+            ].as_slice()).unwrap());
+        }
+        if mode == .load_address {
+            body.push(f.push_inst(X86MachOp.mov_rm64.code(), [
+                MachOperand.def_reg(other, .gpr64), MachOperand.use_reg(tmp, .gpr64),
+            ].as_slice()).unwrap());
+        } else if mode != .successor_use {
+            body.push(f.push_inst(X86MachOp.mov_ri32.code(), [
+                MachOperand.def_reg(other, .gpr64), MachOperand.imm_i32(12i32),
+            ].as_slice()).unwrap());
+        }
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        body.push(f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(exit)].as_slice(), .flags = term).unwrap());
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(block, body.as_slice(), regs, [exit].as_slice(), blocks, regs).unwrap();
+        let result = f.new_vreg(.gpr64).unwrap();
+        f.assign_vreg(result, rax).unwrap();
+        let live = if mode == .successor_use { tmp } else { other }
+        let read = f.push_inst(X86MachOp.mov_rr64.code(), [
+            MachOperand.def_reg(result, .gpr64), MachOperand.use_reg(live, .gpr64),
+        ].as_slice(), .flags = copy).unwrap();
+        let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        f.set_block_contents(exit, [read, ret].as_slice(), regs, blocks, [block].as_slice(), regs).unwrap();
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary,
+        }).unwrap();
+        let head = out.product.header.bb_layout.get(block.index()).unwrap();
+        let .native_sections { sections, ... } = out.product.payload.ref else {
+            std.panic.panic("expected native code");
+        }
+        let bytes = sections[0usize].bytes.as_slice();
+        let pos = head.rel_offset.as(usize);
+        if mode == .killed {
+            assert_bytes_eq(bytes.slice(pos, pos + 4usize).unwrap(), [0x48u8, 0x89u8, 0x45u8, 0xF8u8].as_slice());
+        } else {
+            assert_bytes_eq(bytes.slice(pos, pos + 7usize).unwrap(), [
+                0x49u8, 0x89u8, 0xC3u8, 0x4Cu8, 0x89u8, 0x5Du8, 0xF8u8,
+            ].as_slice());
+        }
+    }
+}
