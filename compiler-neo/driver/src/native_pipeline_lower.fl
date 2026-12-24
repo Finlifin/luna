@@ -561,6 +561,7 @@ test inline_order_visits_callees_before_recursive_components {
 
 fn run_inlining_rounds(
     fc: *Fcu,
+    ptr_bytes: u32,
     data: *RodataTable,
     units: Slice<IirUnit>,
     metas: *Vec<LoweredFlowMeta>,
@@ -673,7 +674,7 @@ where
                 any_inlined = true;
                 changed_at[i].* = round + 1u32;
                 let prof = m.plan.profile.*.unwrap_or(.debug);
-                pre_inline_clean_flow(caller_flow.ref, prof, .fc = fc)!;
+                pre_inline_clean_flow(caller_flow.ref, prof, ptr_bytes, .fc = fc)!;
                 if prof != .debug {
                     fold_byte_predicate(fc, u, caller_flow.ref, m.import_syms, data, features)!;
                 }
@@ -910,7 +911,7 @@ where
         let atom_key = ready.atom_key;
         let plan = ready.plan;
         let profile = plan.profile.unwrap_or(.debug);
-        pre_inline_clean_flow(low.graph.ref, profile, .fc = fc)!;
+        pre_inline_clean_flow(low.graph.ref, profile, ptr_bytes, .fc = fc)!;
 
         if run_inlining {
             -- Leaf classifiers have no callees to trigger a later summary
@@ -963,6 +964,7 @@ where
         var early = Vec<native_inline.EarlyBody>.new();
         let (index, changed_at) = run_inlining_rounds(
             fc,
+            ptr_bytes,
             rodata.ref,
             units.as_slice(),
             metas.ref,
@@ -1034,7 +1036,7 @@ where
                 helper.call_facts.local_frame_est_bytes = result.frame_est;
                 break while result.inlined == 0u32 or depth != 0u32;
                 old_end = end;
-                pre_inline_clean_flow(helper.graph.ref, .max_opt, .fc = fc)!;
+                pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
             }
             -- Bound versions follow all original arms in emission order.
             if helper.bound_arm is symbol? do {
@@ -1042,14 +1044,14 @@ where
                 let last = effect_synth.synth_units.len() - 1usize;
                 let _ = effect_synth.synth_units.swap(ai, last);
                 var arm = effect_synth.synth_units.pop().unwrap();
-                let _ = native_inline.inline_private_effect(fc.pool, helper.ref, arm.ref, flow_features)!;
-                pre_inline_clean_flow(helper.graph.ref, .max_opt, .fc = fc)!;
+                let _ = native_inline.inline_private_effect(fc.pool, helper.ref, arm.ref, flow_features, ptr_bytes)!;
+                pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
                 effect_synth.synth_units.push(arm);
                 let _ = effect_synth.synth_units.swap(ai, last);
             } else {
                 if helper.arm_ctx is ctx? do {
                     if not effect_synth.bound_calls.is_empty() {
-                        pre_inline_clean_flow(helper.graph.ref, .max_opt, .fc = fc)!;
+                        pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
                         let free = native_lower_calls.context_free_arm(
                             helper.graph.ref, ctx, .imports = helper.import_syms.as_slice(), .closed = effect_synth.closed.ref,
                         );
@@ -1094,7 +1096,7 @@ where
                 let _ = effect_synth.synth_units.swap(at, tail);
                 var producer = effect_synth.synth_units.pop().unwrap();
                 let _ = native_inline.inline_private_effect(
-                    fc.pool, host.ref, producer.ref, flow_features, .loop_callee = true,
+                    fc.pool, host.ref, producer.ref, flow_features, ptr_bytes, .loop_callee = true,
                 )!;
                 effect_synth.synth_units.push(producer);
                 let _ = effect_synth.synth_units.swap(at, tail);
@@ -1136,7 +1138,7 @@ where
                 let _ = effect_synth.synth_units.swap(pos, last);
                 var producer = effect_synth.synth_units.pop().unwrap();
                 if native_inline.inline_private_effect(
-                    fc.pool, host.ref, producer.ref, flow_features,
+                    fc.pool, host.ref, producer.ref, flow_features, ptr_bytes,
                     .loop_callee = true, .ceiling = plan.max_frame_bytes,
                 )! is digest? do {
                     deps.push(digest);
@@ -1156,6 +1158,7 @@ where
             plan.ref,
             prof,
             req_features,
+            ptr_bytes,
             .self_sym_raw = self_imp_idx,
             .frame_est_bytes = frame,
             .fc = fc,
@@ -1189,11 +1192,11 @@ where
     let synth_prof = profile_for_options(backend, opts);
     for si in 0usize..effect_synth.synth_units.len() {
         let su = effect_synth.synth_units[si];
-        pre_inline_clean_flow(su.graph, synth_prof)!;
+        pre_inline_clean_flow(su.graph, synth_prof, ptr_bytes)!;
         if backend == .max_opt and synth_prof == .max_opt and not su.is_rt_helper.* {
             native_finite.fold_byte_selections(fc, su.graph, su.import_syms, rodata.ref)!;
         }
-        optimize_flow_midend(su.graph, default_plan.ref, synth_prof, req_features)!;
+        optimize_flow_midend(su.graph, default_plan.ref, synth_prof, req_features, ptr_bytes)!;
     }
 
     if backend == .max_opt and opts.opt_level >= 3u8 {
@@ -1250,7 +1253,8 @@ where
         codegen_inputs
             .snapshot(fc, units.as_slice(), option_cases, .methods = methods, .compute_digest = false)!;
     let unit_syms_tbl = UnitSymTable.from_units(fc, units.as_slice());
-    var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = 8u32);
+    let ptr_bytes = 8u32;
+    var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);
     var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref, layout_world.ref)!;
 
@@ -1310,8 +1314,8 @@ where
     return null while not low.import_syms.is_empty();
 
     let profile = plan.profile.unwrap_or(.debug);
-    pre_inline_clean_flow(low.graph.ref, profile)!;
-    optimize_flow_midend(low.graph.ref, plan.ref, profile, req_features)!;
+    pre_inline_clean_flow(low.graph.ref, profile, ptr_bytes)!;
+    optimize_flow_midend(low.graph.ref, plan.ref, profile, req_features, ptr_bytes)!;
 
     let x86_feats = x86_features_for(opts.target_cpu);
     let tcfg = TpdeConfig {

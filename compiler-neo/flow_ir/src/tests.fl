@@ -2954,13 +2954,25 @@ test mem2reg_nested_private_frame_rechecks_forwarded_addresses {
 
 test mem2reg_disjoint_private_fields_and_overlapping_aliases {
     var pool = SemanticPool.new();
-    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let cold = FlowNodeColdRow {
         span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
     }
     -- Independent writes and a repeated overwrite, then overlapping,
     -- volatile, escaping, out-of-bounds, truncating and projected variants.
-    for mode in 0usize..14usize {
+    -- Include native-sized fields under 32-bit, 64-bit and unknown layouts.
+    for mode in 0usize..19usize {
+        let ty = when {
+            mode == 14usize or mode == 16usize => TypeId.from_term(pool.ref, TermId.ty_usize).unwrap(),
+            mode >= 15usize => TypeId.from_term(pool.ref, TermId.ty_isize).unwrap(),
+            else => word,
+        }
+        let pointer_bytes = when {
+            mode == 14usize or mode == 17usize => 8u32,
+            mode == 15usize or mode == 16usize => 4u32,
+            else => 0u32,
+        }
+        let narrow = mode == 5usize or mode == 15usize or mode == 17usize;
         var g = FlowGraph.new(test_phys_key(171u32), SymId.empty);
         let io = [StateChainId.root_io];
         let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
@@ -2971,7 +2983,7 @@ test mem2reg_disjoint_private_fields_and_overlapping_aliases {
         });
         g.root_region = root;
         let slot = g.append_node(FlowNodeHotRow {
-            op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: 16u64,
+            op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: word, data: 16u64,
         }, cold, RuntimeEnvId.empty);
         let ptr = FlowValId.out_at(slot.raw_u32()).unwrap();
         var nodes = Vec<u32>.new();
@@ -2990,7 +3002,7 @@ test mem2reg_disjoint_private_fields_and_overlapping_aliases {
                 mode == 4usize and i == 2u32 => 14u32,
                 else => 8u32,
             }
-            let width = if mode == 5usize and i != 0u32 { 4u32 } else { 8u32 }
+            let width = if narrow and (mode != 5usize or i != 0u32) { 4u32 } else { 8u32 }
             let store = g.append_node(FlowNodeHotRow {
                 op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
                 data: g.encode_packet([ptr, expected].as_slice(), io.as_slice(), Slice<TypeId>.empty(),
@@ -3025,7 +3037,7 @@ test mem2reg_disjoint_private_fields_and_overlapping_aliases {
             nodes.push(projection.raw_u32());
         }
         let offset = if mode == 6usize or nested { 0u32 } else { 8u32 }
-        let size = if mode == 5usize { 4u32 } else { 8u32 }
+        let size = if narrow { 4u32 } else { 8u32 }
         -- A field index is not a byte offset. Packed extractions and
         -- volatile reads must retain the original object.
         let field = mode >= 7usize and mode <= 9usize;
@@ -3049,9 +3061,11 @@ test mem2reg_disjoint_private_fields_and_overlapping_aliases {
         }
         row.results = g.push_extra_words([out.raw_u32()].as_slice());
         expect_flow_void(g.try_update_region_row(root, row));
-        let report = promote_stack_slots_to_ssa(g.ref).unwrap();
+        let report = promote_stack_slots_to_ssa(g.ref, .pointer_bytes = pointer_bytes).unwrap();
         let results = g.region_row(root).unwrap().results;
-        if mode == 0usize or mode == 6usize or mode == 7usize or mode == 10usize {
+        if mode == 0usize or mode == 6usize or mode == 7usize or mode == 10usize
+            or mode == 14usize or mode == 15usize
+        {
             std.panic.assert_eq(report.loads_eliminated, 1u32);
             std.panic.assert_eq(report.stores_eliminated, 3u32);
             std.panic.assert_eq(g.extra_word(results.start_usize()).unwrap(), expected.raw_u32());

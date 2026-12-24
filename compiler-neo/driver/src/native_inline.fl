@@ -251,10 +251,12 @@ fn fail_midend(fc: ?*Fcu, decl: DeclId, stage: str, detail: str) -> DriverErr {
 
 -- Pre-inline FlowIR cleanup (`Mem2Reg` + branchless `Gamma -> cmov_select` + DCE) so callee
 -- `InlineSummary` costs reflect real post-SSA live sizes before cross-CGU inlining runs.
-fn pre_inline_clean_flow(graph: *FlowGraph, profile: OptProfile, .fc: ?*Fcu = null) -> !DriverErr void {
+fn pre_inline_clean_flow(
+    graph: *FlowGraph, profile: OptProfile, ptr_bytes: u32, .fc: ?*Fcu = null,
+) -> !DriverErr void {
     return while profile == .debug;
     let decl = graph.physical_key.*.decl;
-    let _m2r = promote_stack_slots_to_ssa(graph)! {
+    let _m2r = promote_stack_slots_to_ssa(graph, .pointer_bytes = ptr_bytes)! {
         e => {
             let dmsg = std.fmt.format("pre-inline mem2reg failed: {}", e'tag_name);
             return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str());
@@ -1978,6 +1980,7 @@ fn inline_private_effect(
     caller: *native_lower.SyntheticFlowUnit,
     callee: *native_lower.SyntheticFlowUnit,
     features: FlowIsaMask,
+    ptr_bytes: u32,
     .loop_callee: bool = false,
     .ceiling: ?u32 = null,
 ) -> !DriverErr ?Digest128
@@ -2037,7 +2040,7 @@ where
     -- Promote argument vectors exposed by the splice first. The regular
     -- mid-end pass can then see through their former pointer cells.
     if changed {
-        let _ = promote_stack_slots_to_ssa(caller.graph)! {
+        let _ = promote_stack_slots_to_ssa(caller.graph, .pointer_bytes = ptr_bytes)! {
             _ => return error DriverErr.CompilationFailed,
         }
         return summary.summary_hash;
@@ -2388,6 +2391,7 @@ fn optimize_flow_midend(
     plan: *AugmentPlan,
     profile: OptProfile,
     active_features: PipelineIsaMask,
+    ptr_bytes: u32,
     .self_sym_raw: ?u32 = null,
     .frame_est_bytes: u32 = 0u32,
     .fc: ?*Fcu = null,
@@ -2396,7 +2400,7 @@ fn optimize_flow_midend(
     let decl = graph.physical_key.*.decl;
     let _nest = build_nesting_tree(graph);
 
-    let _m2r = promote_stack_slots_to_ssa(graph)! {
+    let _m2r = promote_stack_slots_to_ssa(graph, .pointer_bytes = ptr_bytes)! {
         e => {
             let dmsg = std.fmt.format("promote_stack_slots_to_ssa failed: {}", e'tag_name);
             return error fail_midend(fc, decl, "max-opt mem2reg", dmsg.as_str());

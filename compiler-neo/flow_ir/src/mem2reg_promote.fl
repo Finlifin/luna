@@ -989,7 +989,9 @@ where
     }
 }
 
-fn try_promote_body(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] Mem2RegReport
+fn try_promote_body(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, pointer_bytes: u32,
+) -> ![AllocErr, FlowErr] Mem2RegReport
 where
     A: Type,
     requires A :- Allocator,
@@ -997,7 +999,7 @@ where
 {
     let root_rid? = graph.root_region.* else { return Mem2RegReport.EMPTY; }
     try_split_snapshots(graph, root_rid)!;
-    let (first, exposed) = try_promote_slots(graph, root_rid, null)!;
+    let (first, exposed) = try_promote_slots(graph, root_rid, pointer_bytes, null)!;
     return first while not exposed or first.slots_escaped == 0u32;
 
     -- Removing a store of a local address into a private cell can expose
@@ -1007,18 +1009,19 @@ where
     var prior = first;
     prior.slots_scanned -= first.slots_escaped;
     prior.slots_escaped = 0u32;
-    let (second, _) = try_promote_slots(graph, root_rid, prior)!;
+    let (second, _) = try_promote_slots(graph, root_rid, pointer_bytes, prior)!;
     second
 }
 
 fn try_promote_slots(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     root_rid: FlowRegionId,
+    pointer_bytes: u32,
     prior: ?Mem2RegReport,
 ) -> ![AllocErr, FlowErr] Tuple<Mem2RegReport, bool>
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
-    let redirected = try_split_private_fields(graph)!;
+    let redirected = try_split_private_fields(graph, pointer_bytes)!;
     var report = if prior is previous? do { previous } else { try_promote_simd_slots(graph, root_rid)! }
     report.stores_eliminated += redirected;
     report.slots_scanned += redirected;

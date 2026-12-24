@@ -411,7 +411,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
 }
 
 fn try_split_private_fields(
-    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    graph: *FlowGraph<.A = A, .allocator = alloc>, pointer_bytes: u32,
 ) -> ![AllocErr, FlowErr] u32
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
@@ -504,12 +504,15 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 ty = graph.result_ty_of(FlowNodeId.from_index(value.slot_index()).unwrap()).unwrap();
             }
             -- SSA substitution cannot model an implicit truncation or
-            -- extension. Require an exact, target-independent scalar size.
+            -- extension. Require the exact scalar size in the active layout.
             let bytes = ty.term() match {
                 .ty_u8 or .ty_i8 or .ty_bool => 1u32,
                 .ty_u16 or .ty_i16 => 2u32,
                 .ty_u32 or .ty_i32 or .ty_f32 or .ty_char => 4u32,
                 .ty_u64 or .ty_i64 or .ty_f64 => 8u32,
+                .ty_usize or .ty_isize => {
+                    if pointer_bytes == 4u32 or pointer_bytes == 8u32 { pointer_bytes } else { 0u32 }
+                },
                 _ => 0u32,
             }
             if width != bytes {
