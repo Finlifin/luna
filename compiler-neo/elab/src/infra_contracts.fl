@@ -77,6 +77,19 @@ fn is_proposition(
         let .expr(sub) = hir.element(left).unwrap() else { return false; }
         let kind = hir.expr_tag(sub).unwrap();
 
+        -- Positional type formals participate in the same proofs as
+        -- where-binders. A value argument still denotes a precondition.
+        if kind == .resolved_param {
+            let name? = hir.node(left).unwrap().name else { return false; }
+            var scope = Binder.open(fc, file, owner)! {
+                _ => return false,
+            }
+            let term = scope.ref.formal(name)! {
+                _ => return false,
+            }
+            return fc.pool.sort(term) == .ty;
+        }
+
         if kind == .path {
             let name? = hir.node(left).unwrap().name else { return false; }
             var scope = Binder.open(fc, file, owner)! {
@@ -1837,20 +1850,68 @@ fn assume_trait_test(
     )
 }
 
+-- A nested selector can narrow a type disjunction further. Keep all
+-- alternatives together so checking its opposite arm does not introduce
+-- contradictory constructor assumptions from an earlier case split.
+fn inline_type_guard(
+    state: *Expressions<fc, OwnerPhase>,
+    disjuncts: Slice<BranchDisjunct>,
+) -> bool where quote fc: *Fcu, OwnerPhase: Type {
+    var tree = Vec<luna_fcu.ImplRequirement>.new();
+    let body = state.unit.*.body.body;
+    for i in 0usize..disjuncts.len() {
+        let d = disjuncts[i].*;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: d.expr }
+        let .type_op(.binary { op, left, right }) = view else { return false; }
+        return false while op != RawOp.type_equal;
+        let a? = condition_type(state, left) else { return false; }
+        let b? = condition_type(state, right) else { return false; }
+        return false while a.has_runtime_env() or b.has_runtime_env();
+        let remaining = disjuncts.len() - i - 1usize;
+        if remaining != 0usize {
+            tree.push(.either(1u32, remaining.as(u32) * 2u32 - 1u32));
+        }
+        if d.truth {
+            tree.push(.equal(a.core, b.core));
+        } else {
+            tree.push(.unequal(a.core, b.core));
+        }
+    }
+    state.unit.*.ptc.assume_guard(fc.pool, tree.as_slice())
+}
+
 fn check_disjunctive_inline_branch(
     state: *Expressions<fc, OwnerPhase>,
     disjuncts: Slice<BranchDisjunct>,
     item: HirNodeId,
     want: ?TypeRef,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    for i in 0usize..disjuncts.len() - 1usize {
-        let d = disjuncts[i].*;
+    -- A proof under the whole guard covers every case. If individual
+    -- alternatives need distinct conversions, roll back that attempt and
+    -- check each alternative with its own assumptions as before.
+    for i in 0usize..disjuncts.len() {
         let mark = state.unit.*.begin_trial();
+        if i == 0usize and not inline_type_guard(state, disjuncts) {
+            state.unit.*.rollback_trial(mark);
+            continue;
+        }
         let warnings = state.unreachable.len();
         let issues = state.issues.len();
         let checks = state.null_checks.len();
         let indices = state.indices.len();
         let saved_site = state.site.*;
+        let input = state.input.*;
+        let scope = state.scope_start.*;
+        let floor = state.loop_floor.*;
+        let returns = state.returns.*;
+        let context = state.result_context.*;
+        let failed = state.failed_reads.*;
+        let unavailable = state.unavailable.len();
+        let facts = state.facts.len();
+        let types = state.observed_types.len();
+        let captures = state.quote_captures.len();
+        let generators = state.generator_sources.len();
+        let fragments = state.fragments.len();
         var exits = Vec<control.LoopScope>.new();
         for j in 0usize..state.loops.len() {
             exits.push(state.loops.get(j).unwrap());
@@ -1865,13 +1926,34 @@ fn check_disjunctive_inline_branch(
             aliased.push(state.aliased_locals.get(j).unwrap());
         }
 
-        let probe = check_branch(state, d.expr, d.truth, item, want);
+        let probe = if i == 0usize {
+            state.check(item, want)
+        } else {
+            let d = disjuncts[i - 1usize].*;
+            check_branch(state, d.expr, d.truth, item, want)
+        }
+        if i == 0usize and probe matches _! {
+            state.unit.*.commit_trial(mark);
+            return probe;
+        }
 
         state.unit.*.rollback_trial(mark);
         state.unreachable.truncate(warnings);
         state.null_checks.truncate(checks);
         state.indices.truncate(indices);
         state.site.* = saved_site;
+        state.input.* = input;
+        state.scope_start.* = scope;
+        state.loop_floor.* = floor;
+        state.returns.* = returns;
+        state.result_context.* = context;
+        state.failed_reads.* = failed;
+        state.unavailable.truncate(unavailable);
+        state.facts.truncate(facts);
+        state.observed_types.truncate(types);
+        state.quote_captures.truncate(captures);
+        state.generator_sources.truncate(generators);
+        state.fragments.truncate(fragments);
         state.loops.truncate(exits.len());
         for j in 0usize..exits.len() {
             state.loops.set(j, exits.get(j).unwrap());
@@ -1886,10 +1968,10 @@ fn check_disjunctive_inline_branch(
             state.aliased_locals.set(j, aliased.get(j).unwrap());
         }
 
-        probe match {
-            error err => return error err,
-            _! => state.issues.truncate(issues),
+        if i != 0usize {
+            let _ = probe!;
         }
+        state.issues.truncate(issues);
     }
 
     let last = disjuncts[disjuncts.len() - 1usize].*;
@@ -2342,6 +2424,26 @@ test destructor_projection_retains_its_operand_without_a_runtime_drop {
     std.panic.assert(invalid matches error ElabErr.InvalidExpression);
 }
 
+test positional_type_formals_forward_guards_without_erasing_value_preconditions {
+    var code = 0u16;
+    let defs =
+        "fn inner(comptime T:Type, out:*T) -> bool where requires T == u8 or T == u16 { true } ";
+    let ok =
+        "fn relay(comptime T:Type, out:*T, n:u32) -> bool "
+        "where requires T == u8 or T == u16, requires n == 3u32 { inner(T, out) }";
+    let body = expr_tests.program(std.fmt.format("{}{}", defs, ok).as_str(), code.ref)! {
+        err => std.panic.panic("positional type guard {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(body.contracts.requires_exprs.len, 1u32);
+    let bad =
+        "fn relay(comptime T:Type, out:*T) -> bool "
+        "where requires T == u8 or T == u32 { inner(T, out) }";
+    std.panic.assert(
+        expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
+            matches error ElabErr.TypeMismatch,
+    );
+}
+
 test inline_type_guards_require_all_other_choices_to_be_excluded {
     var code = 0u16;
     let ok =
@@ -2357,6 +2459,24 @@ test inline_type_guards_require_all_other_choices_to_be_excluded {
     let leaked =
         "fn pick(comptime T: Type) -> T where requires T == u8 or T == u16 { "
         "inline if T == u8 {} else { let y: T = 2u16; } 3u16 }";
+    std.panic.assert(expr_tests.program(leaked, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test nested_inline_type_guards_narrow_both_arms_without_leaking {
+    var code = 0u16;
+    let good =
+        "fn pick(v:*T) where T { inline if T == u8 or T == u16 { "
+        "inline if T == u8 { v.* = 1u8; } else { v.* = 2u16; } } }";
+    let _ = expr_tests.program(good, code.ref)! {
+        err => std.panic.panic("nested type guard {} {}", code, err'tag_name),
+    }
+    let bad =
+        "fn pick(v:*T) where T { inline if T == u8 or T == u16 { "
+        "inline if T == u8 { v.* = 1u8; } else { v.* = 2u32; } } }";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
+    let leaked =
+        "fn pick(v:*T) where T { inline if T == u8 or T == u16 {} "
+        "inline if T != u8 { v.* = 2u16; } }";
     std.panic.assert(expr_tests.program(leaked, code.ref) matches error ElabErr.TypeMismatch);
 }
 
