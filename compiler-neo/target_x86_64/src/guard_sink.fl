@@ -2,9 +2,116 @@ use errors.X86CodegenErr;
 use isel.X86MachOp;
 use luna_base.{ExtraSlice, SymId}
 use luna_flow_ir.FlowFloatBinOp;
-use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand, VReg}
+use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand, SpillSlotDesc, VReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
+
+-- A frame index is available in every block and has no register inputs.
+-- A single use block therefore suffices even after a control-flow merge.
+-- Edge arguments are consumed in the predecessor, before the transfer.
+pub fn try_sink_frame_addresses(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    return false while func.block_count() < 2usize or func.spill_slot_count() == 0usize
+        or not func.ssa_valid.* or not func.edits.is_empty()
+        or not func.edge_copies.is_empty() or not func.vreg_assigned.is_empty();
+    -- MAX means unseen. Zero pins the value (entry or several blocks).
+    var sites = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(func.vreg_count())!;
+    for _ in 0usize..func.vreg_count() { sites.try_push(u32.MAX)!; }
+    for bi in 0usize..func.block_count() {
+        let b = func.blocks.get(bi).unwrap();
+        let site = bi.as(u32);
+        for k in b.edge_args.start_usize()..b.edge_args.end_usize() {
+            let reg = func.edge_args.get(k).unwrap().index();
+            let prev = sites.get(reg).unwrap();
+            sites.set(reg, if prev == u32.MAX or prev == site { site } else { 0u32 });
+        }
+        for k in b.insts.start_usize()..b.insts.end_usize() {
+            let ops = func.inst_operands(func.block_insts.get(k).unwrap());
+            for i in 0usize..ops.len() {
+                let operand = ops[i].*;
+                continue while not operand.is_use();
+                let reg = operand.as_vreg().unwrap().index();
+                let prev = sites.get(reg).unwrap();
+                let unique = not operand.is_kill() and (prev == u32.MAX or prev == site);
+                sites.set(reg, if unique { site } else { 0u32 });
+            }
+        }
+    }
+    -- Keep source positions ordered and group incoming definitions by
+    -- destination. Reserve all growth before touching the original slices.
+    var heads = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(func.block_count())!;
+    for _ in 0usize..func.block_count() { heads.try_push(0u32)!; }
+    var moves = Vec<Tuple<usize, MachInstId, u32>, .A = A, .allocator = alloc>.new();
+    var growth = 0usize;
+    for bi in 0usize..func.block_count() {
+        let b = func.blocks.get(bi).unwrap();
+        for k in b.insts.start_usize()..b.insts.end_usize() {
+            let inst = func.block_insts.get(k).unwrap();
+            let row = func.inst_row(inst).unwrap();
+            continue while row.opcode != X86MachOp.lea_disp.code() or row.operands.len != 2u32
+                or row.flags != MachInstFlags.empty() or row.mem_chain != 0u16;
+            let ops = func.inst_operands(inst);
+            continue while ops[1usize].*.role != .mem_slot or ops[0usize].*.role != .def_vreg
+                or ops[0usize].*.reg_class != .gpr64;
+            let site = sites.get(ops[0usize].*.as_vreg().unwrap().index()).unwrap();
+            continue while site == 0u32 or site == u32.MAX or site.as(usize) == bi;
+            let dst = func.blocks.get(site.as(usize)).unwrap();
+            continue while dst.loop_depth > b.loop_depth or dst.exec_weight > b.exec_weight
+                or dst.is_loop_header or (b.is_cold and not dst.is_cold);
+            let head = heads.get(site.as(usize)).unwrap();
+            if head == 0u32 { growth += dst.insts.len_usize(); }
+            moves.try_push((k, inst, head))!;
+            heads.set(site.as(usize), moves.len().as(u32));
+        }
+    }
+    return false while moves.is_empty();
+    growth += moves.len();
+    return error X86CodegenErr.MachIrFailure while func.block_insts.len() + growth > u32.MAX.as(usize);
+    func.block_insts.try_reserve(growth)!;
+    var next = 0usize;
+    for bi in 0usize..func.block_count() {
+        var b = func.blocks.get(bi).unwrap();
+        var link = heads.get(bi).unwrap();
+        let append = link != 0u32;
+        let start = if append { func.block_insts.len() } else { b.insts.start_usize() }
+        while link != 0u32 {
+            let (_, inst, prev) = moves.get(link.as(usize) - 1usize).unwrap();
+            func.block_insts.try_push(inst)!;
+            link = prev;
+        }
+        var write = b.insts.start_usize();
+        for k in b.insts.start_usize()..b.insts.end_usize() {
+            if next < moves.len() {
+                let (pos, _, _) = moves.get(next).unwrap();
+                if pos == k {
+                    next += 1usize;
+                    continue;
+                }
+            }
+            let inst = func.block_insts.get(k).unwrap();
+            if append {
+                func.block_insts.try_push(inst)!;
+            } else if write != k {
+                func.block_insts.set(write, inst);
+            }
+            write += 1usize;
+        }
+        let last = if append { func.block_insts.len() } else { write }
+        b.insts = ExtraSlice.new(start.as(u32), (last - start).as(u32)).unwrap();
+        func.blocks.set(bi, b);
+    }
+    true
+}
 
 -- A private successor dominates its own single-predecessor descendants.
 -- Give up at merges and loop boundaries instead of guessing from layout.
@@ -165,6 +272,62 @@ where
         changed = true;
     }
     changed
+}
+
+test frame_addresses_follow_instruction_and_outgoing_edge_uses {
+    for mode in 0usize..6usize {
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let arm = f.add_block(.loop_depth = if mode == 2usize { 1u16 } else { 0u16 },
+            .exec_weight = if mode == 3usize { 2u32 } else { 1u32 }).unwrap();
+        let join = f.add_block().unwrap();
+        let slot = f.add_spill_slot(SpillSlotDesc {
+            size_bytes: 16u32, align_bytes: 8u32, kind: .local_var,
+        }).unwrap();
+        let addr = f.new_vreg(.gpr64).unwrap();
+        let param = f.new_vreg(.gpr64).unwrap();
+        let home = f.push_inst(X86MachOp.lea_disp.code(), [
+            MachOperand.def_reg(addr, .gpr64), MachOperand.slot_ref(slot, .gpr64),
+        ].as_slice()).unwrap();
+        var flags = MachInstFlags.empty();
+        flags.is_terminator = true;
+        let first = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(arm)].as_slice(),
+            .flags = flags).unwrap();
+        let last = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(),
+            .flags = flags).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        let edge = [addr];
+        let args = [param];
+        let on_edge = mode == 1usize or mode == 4usize;
+        f.set_block_contents(entry, [home, first].as_slice(), regs, [arm].as_slice(), blocks, regs).unwrap();
+        var body = Vec<MachInstId>.new();
+        if mode != 1usize {
+            let arg = MachOperand.use_reg(addr, .gpr64);
+            body.push(f.push_inst(X86MachOp.test_rr64.code(), [arg, arg].as_slice()).unwrap());
+        }
+        body.push(last);
+        f.set_block_contents(arm, body.as_slice(), regs, [join].as_slice(), [entry].as_slice(),
+            if on_edge { edge.as_slice() } else { regs }).unwrap();
+        let live = if on_edge { param } else { addr }
+        let values = [MachOperand.use_reg(live, .gpr64)];
+        let ret = f.push_inst(X86MachOp.ret.code(),
+            if on_edge or mode == 5usize { values.as_slice() } else { Slice<MachOperand>.empty() },
+            .flags = flags).unwrap();
+        f.set_block_contents(join, [ret].as_slice(), if on_edge { args.as_slice() } else { regs },
+            blocks, [arm].as_slice(), regs).unwrap();
+
+        let moved = try_sink_frame_addresses(f.ref)! { _ => std.panic.panic("frame placement failed"), }
+        std.panic.assert_eq(moved, mode == 0usize or mode == 1usize or mode == 4usize);
+        let site = if moved { arm } else { entry }
+        std.panic.assert_eq(f.block_inst_slice(site)[0usize].*, home);
+        std.panic.assert_eq(f.block_inst_slice(entry).len(), moved.select(1usize, 2usize));
+        std.panic.assert_eq(f.block_inst_slice(arm).len(), body.len() + moved.select(1usize, 0usize));
+        std.panic.assert_eq(f.block_inst_slice(join)[0usize].*, ret);
+        if on_edge { std.panic.assert_eq(f.block_edge_args_for_succ(arm, 0usize)[0usize].*, addr); }
+        let again = try_sink_frame_addresses(f.ref)! { _ => std.panic.panic("frame placement failed"), }
+        std.panic.assert(not again);
+    }
 }
 
 test guarded_arithmetic_requires_a_private_use_path {

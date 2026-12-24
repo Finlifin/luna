@@ -53,6 +53,7 @@ use luna_target_x86_64.{
     lower_flow_to_mach_x86,
     mark_immediate_remats,
     try_thread_boolean_joins,
+    try_sink_frame_addresses,
     try_sink_guarded_arithmetic,
 }
 use native_attrs.x86_features_for;
@@ -188,6 +189,9 @@ fn compile_flow_to_allocated_mach(
     if threaded { let _ = eliminate_dead_mach_insts(mfunc.ref); }
     let _ = try_sink_guarded_arithmetic(mfunc.ref)! {
         _ => return error fail_mach_stage(fc, decl, "max-opt guarded arithmetic", "mach CFG"),
+    }
+    let _ = try_sink_frame_addresses(mfunc.ref)! {
+        _ => return error fail_mach_stage(fc, decl, "max-opt frame address placement", "mach CFG"),
     }
     mark_immediate_remats(mfunc.ref);
     var scratch = BlockOrderScratch.new();
@@ -495,6 +499,9 @@ fn compile_x86_synth_unit(
     if threaded { let _ = eliminate_dead_mach_insts(mfunc.ref); }
     let _ = try_sink_guarded_arithmetic(mfunc.ref)! {
         _ => return error codegen.failure(fc, decl, "synth guarded arithmetic", sname),
+    }
+    let _ = try_sink_frame_addresses(mfunc.ref)! {
+        _ => return error codegen.failure(fc, decl, "synth frame address placement", sname),
     }
     mark_immediate_remats(mfunc.ref);
     var scratch = BlockOrderScratch.new();
