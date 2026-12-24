@@ -12,6 +12,7 @@
     - 分层冻结 `PackageSetBase`（对应 `.flres`），热编译时直接 `extend_package_set` 复用上游 ID 分配。
 -}
 use expansion.ExpansionRecord;
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use luna_base.{
     Blake3Hasher,
     DeclId,
@@ -37,7 +38,7 @@ use std.fs.File;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.os.linux;
 use std.prelude.*;
-use std.sync.{Send, Sync}
+use std.sync.{Arc, OnceLock, Send, Sync}
 
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
@@ -517,7 +518,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 }
 
-pub const FLRES_FORMAT_VERSION: u32 = 2u32;
+pub const FLRES_FORMAT_VERSION: u32 = 3u32;
 
 pub enum FlresErr {
     InvalidMagic,
@@ -939,10 +940,69 @@ fn remap_file(file_remap: Slice<FileId>, idx: u32) -> !FlresErr FileId {
     file_remap[idx.as(usize)].*
 }
 
-fn flres_seal(payload: Slice<u8>) -> Digest256 {
+-- The on-disk partition is independent of the number of workers.
+-- Include the exact length and the ordered full digests in the root.
+const FLRES_CHUNK: usize = 1048576usize;
+
+struct SealJob {
+    bytes: Slice<u8>,
+    result: Arc<OnceLock<Digest256>>,
+}
+
+-- The input stays immutable until all workers have joined. Each job
+-- publishes just one owned result in its own synchronized cell.
+unsafe impl Send for SealJob {}
+
+impl Task for SealJob {
+    fn run(self, worker: usize) -> Control {
+        let cell = unsafe { self.result.as_ptr() }
+        cell.set(Digest256.blake3_bytes(self.bytes))! { _ => return Control.cancel, }
+        Control.proceed
+    }
+}
+
+fn chunk_bytes(payload: Slice<u8>, index: usize) -> Slice<u8> {
+    let start = index * FLRES_CHUNK;
+    payload.slice(start, start + (payload.len() - start).min(FLRES_CHUNK)).unwrap()
+}
+
+fn parallel_chunks(payload: Slice<u8>, count: usize, workers: usize) -> ?Vec<Digest256> {
+    var pool = ThreadPool<SealJob>.new(workers)! { _ => return null, }
+    var tasks = TaskGroup<SealJob>.new();
+    var cells = Vec<Arc<OnceLock<Digest256>>>.with_capacity(count);
+    for i in 0usize..count {
+        let cell = Arc<OnceLock<Digest256>>.new(OnceLock<Digest256>.new());
+        tasks.push(SealJob { bytes: chunk_bytes(payload, i), result: cell.clone() });
+        cells.push(cell);
+    }
+    let stats = pool.run(tasks)! { _ => return null, }
+    return null while stats.completed() != count;
+    var chunks = Vec<Digest256>.with_capacity(count);
+    for i in 0usize..count {
+        let value = unsafe { cells[i].as_ptr().get() }?;
+        chunks.push(value.*);
+    }
+    chunks
+}
+
+fn flres_seal(payload: Slice<u8>, jobs: u16) -> Digest256 {
     var h = Blake3Hasher.new();
-    h.write_str("luna.flres.v2");
-    h.write_bytes(payload);
+    h.write_str("luna.flres.v3");
+    h.write_u64(payload.len().as(u64));
+    let count = if payload.is_empty() { 0usize } else { (payload.len() - 1usize) / FLRES_CHUNK + 1usize }
+    let workers = jobs.as(usize).min(count);
+    let computed = if workers >= 2usize { parallel_chunks(payload, count, workers) } else { null }
+    if computed is chunks? do {
+        for i in 0usize..count {
+            let b = chunks[i].bytes.*;
+            h.write_bytes(b.as_slice());
+        }
+    } else {
+        for i in 0usize..count {
+            let b = Digest256.blake3_bytes(chunk_bytes(payload, i)).bytes;
+            h.write_bytes(b.as_slice());
+        }
+    }
     h.finish_256()
 }
 
@@ -951,6 +1011,7 @@ pub fn encode_flres(
     meta: *FlresMeta,
     sources: *SourceMap,
     strings: *StringPool,
+    .jobs: u16 = 1u16,
 ) -> !FlresErr Vec<u8> {
     var strs = FlresStringTable.new();
     var files = FlresFileTable.new();
@@ -1193,7 +1254,7 @@ pub fn encode_flres(
         }
     }
 
-    var seal = flres_seal(out.bytes.as_slice()).bytes;
+    var seal = flres_seal(out.bytes.as_slice(), jobs).bytes;
     out.put_slice(seal.as_slice());
     out.bytes
 }
@@ -1204,6 +1265,7 @@ pub fn decode_flres(
     strings: *StringPool,
     .expected_abi: ?Digest128 = null,
     .expected_key: ?Digest256 = null,
+    .jobs: u16 = 1u16,
 ) -> !FlresErr FlresBundle
 where
     outcomes
@@ -1228,7 +1290,7 @@ where
     return error FlresErr.UnsupportedVersion while version != FLRES_FORMAT_VERSION;
 
     let payload_end = bytes.len() - 32usize;
-    let computed = flres_seal(bytes.slice(0usize, payload_end).unwrap()).bytes;
+    let computed = flres_seal(bytes.slice(0usize, payload_end).unwrap(), jobs).bytes;
     for i in 0usize..32usize {
         return error FlresErr.ChecksumMismatch while computed[i].* != bytes[payload_end + i].*;
     }
@@ -1589,10 +1651,11 @@ pub fn write_flres_file(
     meta: *FlresMeta,
     sources: *SourceMap,
     strings: *StringPool,
+    .jobs: u16 = 1u16,
 ) -> !FlresErr void {
-    var data = encode_flres(base, meta, sources, strings)!;
+    var data = encode_flres(base, meta, sources, strings, .jobs = jobs)!;
     let flags = linux.write_only + linux.create + linux.exclusive;
-    let identity = luna_base.stable_hash64_bytes(data.as_slice());
+    let identity = luna_base.stable_hash64_bytes(data.as_slice().slice(data.len() - 32usize, data.len()).unwrap());
     for attempt in 0usize..64usize {
         let temp = std.fmt.format("{}.{}-{}-{}.tmp", path, identity, std.process.id(), attempt);
         let file = File.open_with_flags(temp.as_str(), flags, 384u32)! {
@@ -1618,6 +1681,7 @@ pub fn read_flres_file(
     strings: *StringPool,
     .expected_abi: ?Digest128 = null,
     .expected_key: ?Digest256 = null,
+    .jobs: u16 = 1u16,
 ) -> !FlresErr FlresBundle
 where
     outcomes
@@ -1636,6 +1700,7 @@ where
         strings,
         .expected_abi = expected_abi,
         .expected_key = expected_key,
+        .jobs = jobs,
     )
 }
 
@@ -1892,4 +1957,20 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     std.panic.assert(decode_flres(short, dst_map.ref, dst_pool.ref) matches error FlresErr.Truncated);
 
     std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test flres_codec_seal_covers_chunk_order_and_partial_suffix {
+    var bytes = Vec<u8>.with_capacity(FLRES_CHUNK * 2usize + 1usize);
+    for _ in 0usize..(FLRES_CHUNK * 2usize + 1usize) { bytes.push(0u8); }
+    bytes.set(0usize, 9u8);
+    let expected = flres_seal(bytes.as_slice(), 1u16);
+    std.panic.assert_eq(expected, flres_seal(bytes.as_slice(), 3u16));
+    std.panic.assert_eq(expected, flres_seal(bytes.as_slice(), 32u16));
+    bytes.set(0usize, 0u8);
+    bytes.set(FLRES_CHUNK, 9u8);
+    std.panic.assert(expected != flres_seal(bytes.as_slice(), 2u16));
+    bytes.set(FLRES_CHUNK, 0u8);
+    bytes.set(0usize, 9u8);
+    let _ = bytes.pop();
+    std.panic.assert(expected != flres_seal(bytes.as_slice(), 2u16));
 }

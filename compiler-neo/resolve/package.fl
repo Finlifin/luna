@@ -17,6 +17,7 @@ pub const PACKAGE = {
         source_map: { path: "../../packages/source_map" },
         glob_match: { path: "../../packages/glob_match" },
         vfs_kit: { path: "../../packages/vfs_kit" },
+        parallel_kit: { path: "../../packages/parallel_kit" },
         ordered_map: { path: "../../packages/ordered_map" },
         semver_kit: { path: "../../packages/semver_kit" },
     },

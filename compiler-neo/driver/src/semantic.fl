@@ -403,7 +403,7 @@ fn publish_upstream_cache(
         template_words: template_words,
     }
     let flres_path = upstream_flres_path(cache_dir, tier.key);
-    luna_resolve.write_flres_file(flres_path.as_str(), up_base.ref, meta.ref, sources, up_fc.ref.strings)! {
+    luna_resolve.write_flres_file(flres_path.as_str(), up_base.ref, meta.ref, sources, up_fc.ref.strings, .jobs = opts.jobs)! {
         _ => return false,
     }
     true
@@ -456,6 +456,7 @@ where
             fc.strings,
             .expected_abi = abi,
             .expected_key = tier.key,
+            .jobs = jobs,
         )! {
         _ => {
             if not read_only { evict_upstream_files(flres_path.as_str(), flimg_path.as_str()); }
@@ -1410,7 +1411,7 @@ fn process(
     if cache {
         var image = Fcu.new(opts.target);
         let tier = if vfs.is_none() { select_upstream_tier(project.ref) } else { null }
-        if cached_from(image.ref, req, project.key, cmd, .tier = tier)! is hot? do {
+        if cached_from(image.ref, req, project.key, cmd, .jobs = opts.jobs, .tier = tier)! is hot? do {
             if state is shared? do {
                 shared.stats.mounts.* += 1usize;
 
@@ -1755,7 +1756,7 @@ fn cached(
     .tier: ?UpstreamTier = null,
 ) -> !DriverErr ?String {
     var image = Fcu.new(opts.target);
-    let first = cached_from(image.ref, req, key, cmd, .tier = tier)!;
+    let first = cached_from(image.ref, req, key, cmd, .jobs = opts.jobs, .tier = tier)!;
     if first is payload? do { return payload; }
     return null while tier.is_some();
     -- Standalone readers have no prepared project. Recover its upstream
@@ -1766,7 +1767,7 @@ fn cached(
     return null while project.key != key;
     let up? = select_upstream_tier(project.ref) else { return null; }
     var fresh = Fcu.new(opts.target);
-    cached_from(fresh.ref, req, key, cmd, .tier = up)
+    cached_from(fresh.ref, req, key, cmd, .jobs = opts.jobs, .tier = up)
 }
 
 fn cached_from(
@@ -1775,6 +1776,7 @@ fn cached_from(
     key: luna_base.Digest256,
     cmd: DriverCommand,
     .tier: ?UpstreamTier = null,
+    .jobs: u16 = 1u16,
 ) -> !DriverErr ?String
 where
     requires separated(req'reach, image.pool),
@@ -1791,6 +1793,7 @@ where
                 path.as_str(), scratch.ref, image.strings,
                 .expected_abi = compiler_abi_hash(image.target.*),
                 .expected_key = up.key,
+                .jobs = jobs,
             )! { _ => return null, }
             image.mount_upstream_flimg(file.as_str(), bundle.meta.flimg_merkle)! {
                 _ => return null,
