@@ -1694,6 +1694,51 @@ test abstract_mutation_invalidates_a_published_buffer_but_not_its_descriptor {
     std.panic.assert(graph.origins(.local(saved), id) matches error VerifyErr.UseAfterKill(_));
     transfer.output.resources.interface = true;
 
+    -- The same allocation stays owned below a generic by-value field.
+    -- A pointer to another descriptor must not grant the same permission.
+    let wrapper = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(wrapper, [ptr.core, t].as_slice(), .kind = .structure));
+    let row = pool.application(RawTermTag.nominal, wrapper, [subject].as_slice());
+    let nested = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, row.raw_u32()));
+    var builder = BodyIrBuilder.new(fc.decls.add());
+    let arg = builder.push_local(param(nested)).unwrap();
+    let borrowed = builder.push_local(meta).unwrap();
+    let passed = builder.local_read(arg).unwrap();
+    let call = builder.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
+    let outer_body = builder.finish(call).unwrap();
+    let contained = allocation.rebase(owner.project(1u32, call).unwrap(), call).unwrap();
+    let pointed_at = allocation.rebase(owner.project(0u32, call).unwrap().pointee(call).unwrap(), call).unwrap();
+    var effects = graphs.ResourceGraph { interface: true, drop_trait: destructor, default_signature: callable }
+    let nested_kill = Fact { action: .kill, place: contained, target: Place.ALLOC_ONLY_KILL }
+    effects.record(nested_kill, call, .fc = fc, .body = outer_body.ref).unwrap();
+    let foreign_kill = Fact { action: .kill, place: pointed_at, target: Place.ALLOC_ONLY_KILL }
+    let refused = effects.record(foreign_kill, call, .fc = fc, .body = outer_body.ref);
+    std.panic.assert(refused matches error VerifyErr.FootprintExceeded(_));
+    let plain = Fact { action: .kill, place: contained }
+    let refused_plain = effects.record(plain, call, .fc = fc, .body = outer_body.ref);
+    std.panic.assert(refused_plain matches error VerifyErr.FootprintExceeded(_));
+
+    var outer_slots = Vec<u32>.new();
+    for _ in 0usize..outer_body.expr_count() { outer_slots.push(0u32); }
+    var outer = memory_effects.Analysis {
+        fc: fc,
+        body: outer_body.ref,
+        oracle: lookup.ref,
+        root: call,
+        output: memory_effects.MemoryEffects {
+            resources: effects, calls: oracle.Behavior.identity(), callsite_behaviors: outer_slots,
+        },
+    }
+    let outer_cfg = build_cfg(outer_body.ref).unwrap();
+    var dependencies = graphs.DependencyGraph {}
+    dependencies.depend(.register(passed), owner, .structural = true);
+    dependencies.depend(.local(borrowed), contained);
+    let invoke = calls.Call { callee: exposed, receiver: passed, arguments: luna_base.ExtraSlice.EMPTY }
+    let nested_draft = oracle.Draft.from_declaration(fc, exposed).unwrap();
+    outer.apply_call(dependencies.ref, call, invoke, outer_cfg.ref, nested_draft).unwrap();
+    std.panic.assert(dependencies.origins(.local(borrowed), call) matches error VerifyErr.UseAfterKill(_));
+    std.panic.assert(dependencies.origins(.register(passed), call).is_ok());
+
     -- A concrete formal cannot silently acquire the same permission.
     transfer.output.resources.default_signature = sig;
     let actual = Fact { action: .kill, place: allocation, target: Place.ALLOC_ONLY_KILL }
