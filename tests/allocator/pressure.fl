@@ -1,0 +1,73 @@
+use builtin.fmt.ByteWriter;
+use std.io.stdout;
+use std.mem.{Allocator, Layout, MimAllocator, RawBlock}
+use std.prelude.*;
+use std.time.{Duration, sleep}
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+fn layout(bytes: u64) -> Layout {
+    let value? = Layout.new(bytes, 16u64) else { fail() }
+    value
+}
+
+fn fill_segments() {
+    var heap = MimAllocator {}
+    var blocks = Vec<RawBlock>.with_capacity(24usize);
+    for pass in 0usize..4usize {
+        for i in 0usize..24usize {
+            let block = heap.ref.as(Allocator).allocate(layout(524288u64))! { _ => fail(), }
+            unsafe { builtin.mem.write_bytes(block.ptr(), 42u8, 524288usize); }
+            blocks.ref.push(block);
+        }
+        for i in 0usize..24usize {
+            let block? = blocks.ref.pop() else { fail() }
+            unsafe { heap.ref.as(Allocator).deallocate(block); }
+        }
+    }
+    let stats = MimAllocator.medium_stats();
+    if stats.warm_segments <= 2usize or stats.warm_segments > stats.segment_limit { fail() }
+}
+
+pub fn main() -> i32 {
+    var heap = MimAllocator {}
+    let owner = heap.ref.as(Allocator).allocate(layout(131072u64))! { _ => fail(), }
+    unsafe { builtin.mem.write_bytes(owner.ptr(), 85u8, 131072usize); }
+    fill_segments();
+    sleep(Duration.from_millis(650u64));
+    let next = heap.ref.as(Allocator).allocate(layout(65536u64))! { _ => fail(), }
+    if MimAllocator.medium_stats().segment_limit != 2usize { fail() }
+    unsafe { heap.ref.as(Allocator).deallocate(next); }
+    MimAllocator.trim();
+    if MimAllocator.medium_stats().warm_segments != 0usize { fail() }
+
+    -- Cache three disjoint blocks. The parent will leave less address space
+    -- than the next request needs, forcing a trim and a single retry.
+    var large = Vec<RawBlock>.new();
+    for i in 0usize..3usize {
+        large.ref.push(heap.ref.as(Allocator).allocate(layout(4194304u64))! { _ => fail(), });
+    }
+    for i in 0usize..3usize {
+        let block? = large.ref.pop() else { fail() }
+        unsafe { heap.ref.as(Allocator).deallocate(block); }
+    }
+    var msg = Vec<u8>.new();
+    msg.ref.write_str("ready\n")! { _ => fail(), }
+    stdout().write_bytes(msg.ref)! { _ => fail(), }
+    let _? = std.io.read_byte(0i32)! { _ => fail(), } else { fail() }
+    let recovered = heap.ref.as(Allocator).allocate(layout(6291456u64))! { _ => fail(), }
+    unsafe {
+        heap.ref.as(Allocator).deallocate(recovered);
+        heap.ref.as(Allocator).reallocate(owner, layout(134217728u64)) match {
+            error std.mem.AllocErr.OutOfMemory => {},
+            _ => fail(),
+        }
+        for i in 0usize..131072usize {
+            if owner.ptr().padding_add(i).* != 85u8 { fail() }
+        }
+        heap.ref.as(Allocator).deallocate(owner);
+    }
+    0i32
+}
