@@ -1469,7 +1469,9 @@ impl FlowLowerer {
         -- until the same escape and loop checks as other locals pass.
         let by_value = is_signed_int_term(t) or is_unsigned_int_term(t)
             or t == TermId.ty_f32 or t == TermId.ty_f64 or t == TermId.ty_str;
-        return while not by_value;
+        -- The pointer binding and its pointee have distinct storage.
+        -- Localizing the former does not make the latter immutable.
+        return while not by_value and self.fc.*.pool.tag_of(t) != RawTermTag.pointer;
         for j in 0usize..self.drop_cells.len() {
             let cell = self.drop_cells.get(j).unwrap();
             return while not cell.temporary and cell.subject == i.as(u32);

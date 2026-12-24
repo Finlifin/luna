@@ -3681,6 +3681,40 @@ test native_opt_capture_ignores_unreferenced_bindings {
     std.panic.assert_eq(capture_stores("scoped", scoped), stores);
 }
 
+test native_opt_arm_binding_pointer {
+    -- A nested request observes the current arm local. Writes through
+    -- that pointer must still affect the correct outer object.
+    let source =
+        "effect step(v: i32) -> i32;\n"
+        "effect sample(x: i32) -> i32;\n"
+        "fn twice() -> #step i32 {\n"
+        "    step(2i32)# + step(3i32)#\n"
+        "}\n"
+        "fn read() -> #sample i32 {\n"
+        "    sample(1i32)#\n"
+        "}\n"
+        "fn bump(p: *i32, amount: i32) -> i32 {\n"
+        "    p.* += amount;\n"
+        "    p.*\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var left = 10i32;\n"
+        "    var right = 20i32;\n"
+        "    let total = twice()# {\n"
+        "        step(v) => {\n"
+        "            let current = if v == 2i32 { left.ref } else { right.ref }\n"
+        "            let nested = read()# {\n"
+        "                sample(x) => bump(current, x),\n"
+        "            };\n"
+        "            nested + v\n"
+        "        },\n"
+        "    };\n"
+        "    return 1i32 while left != 11i32 or right != 21i32;\n"
+        "    total + 5i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-arm-binding-pointer", source, 42i32);
+}
+
 test native_opt_arm_binding_wide {
     -- Each invocation owns its new bindings. The nested handler must
     -- see the current descriptor and both words of each integer, while
