@@ -1386,25 +1386,66 @@ fn trailing_return(graph: *FlowGraph, arm: FlowRegionRow) -> ?FlowNodeId {
     null
 }
 
--- Merge a root-level guard into the final return. Void arms join only
--- their state. Only the continuing arm receives the suffix,
--- so it runs exactly once and never on the return path. This is a view
--- of a callee for one splice: the surrounding transaction rolls it back.
+-- A nested void guard can join at the enclosing return only through
+-- resultless, tail-position alternatives. A loop edge, a cleanup or even
+-- one more live statement in any parent invalidates that continuation.
+fn void_tail(graph: *FlowGraph, start: FlowRegionId, root: FlowRegionId, exit: FlowNodeId) -> bool {
+    var id = start;
+    for _ in 0usize..graph.region_count() {
+        let arm? = graph.region_row(id) else { return false; }
+        return false while arm.kind != .gamma or not arm.results.is_empty() or not arm.args.is_empty();
+        let owner? = arm.owner_node else { return false; }
+        let op? = graph.hot_row(owner) else { return false; }
+        return false while op.flags.is_dead or op.flags.is_volatile
+            or (op.op != .gamma_branch and op.op != .gamma_switch);
+        let packet? = graph.decode_packet(owner) else { return false; }
+        return false while not packet.val_out_tys.is_empty();
+        let parent? = arm.parent else { return false; }
+        return false while op.region != parent;
+        let row? = graph.region_row(parent) else { return false; }
+        var pos = row.nodes.end_usize();
+        var tail = false;
+        while pos > row.nodes.start_usize() {
+            pos -= 1usize;
+            let node = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+            continue while graph.hot_row(node).unwrap().flags.is_dead or (parent == root and node == exit);
+            tail = node == owner;
+            break;
+        }
+        return false while not tail;
+        return true while parent == root;
+        id = parent;
+    }
+    false
+}
+
 fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
     let root? = graph.root_region.* else { return false; }
+    let row? = graph.region_row(root) else { return false; }
+    let last? = trailing_return(graph, row) else { return false; }
+    if (fold_region_guard(graph, root, last, true)!) { return true; }
+    return false while not row.results.is_empty();
+    for i in 0usize..graph.region_count() {
+        let id = FlowRegionId.from_index(i).unwrap();
+        continue while id == root or not void_tail(graph, id, root, last);
+        if (fold_region_guard(graph, id, last, false)!) { return true; }
+    }
+    false
+}
+
+-- Only the continuing arm receives the suffix. The root retains the one
+-- shared return. All changes to the callee roll back after this splice.
+fn fold_region_guard(graph: *FlowGraph, root: FlowRegionId, last: FlowNodeId, at_root: bool) -> !DriverErr bool {
     let row? = graph.region_row(root) else { return false; }
     return false while row.results.len_usize() > 1usize;
     let begin = row.nodes.start_usize();
     var end = row.nodes.len_usize();
-    while end > 0usize {
-        let raw? = graph.extra_word(begin + end - 1usize) else { return false; }
-        let id? = FlowNodeId.new(raw) else { return false; }
-        let hot? = graph.hot_row(id) else { return false; }
-        break while not hot.flags.is_dead;
-        end -= 1usize;
+    if at_root {
+        while end > 0usize {
+            end -= 1usize;
+            break while graph.extra_word(begin + end) == last.raw_u32();
+        }
     }
-    return false while end < 2usize;
-    let last = FlowNodeId.new(graph.extra_word(begin + end - 1usize).unwrap()).unwrap();
     var exit = graph.hot_row(last).unwrap();
     return false while exit.op != .early_exit or exit.flags.is_volatile;
     let ret? = graph.decode_packet(last) else { return false; }
@@ -1431,7 +1472,7 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
         return false while graph.extra_word(row.results.start_usize()) != tail.raw_u32();
     }
 
-    var pos = end - 1usize;
+    var pos = end;
     while pos > 0usize {
         pos -= 1usize;
         let guard = FlowNodeId.new(graph.extra_word(begin + pos).unwrap()).unwrap();
@@ -1517,7 +1558,7 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
         for k in rest.nodes.start_usize()..rest.nodes.end_usize() {
             suffix.push(graph.extra_word(k).unwrap());
         }
-        for k in 0usize..end - 1usize {
+        for k in 0usize..end {
             let raw = graph.extra_word(begin + k).unwrap();
             let id = FlowNodeId.new(raw).unwrap();
             var hot = graph.hot_row(id).unwrap();
@@ -1544,7 +1585,7 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
         graph.try_update_region_row(taken, done)! { _ => return error DriverErr.CompilationFailed, }
         graph.try_update_region_row(next, rest)! { _ => return error DriverErr.CompilationFailed, }
         outer.push(guard.raw_u32());
-        outer.push(last.raw_u32());
+        if at_root { outer.push(last.raw_u32()); }
         var updated = row;
         updated.nodes = graph.push_extra_words(outer.as_slice());
         if not no_result { updated.results = graph.push_extra_words([joined.raw_u32()].as_slice()); }

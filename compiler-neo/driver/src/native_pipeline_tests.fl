@@ -5334,3 +5334,35 @@ test generic_destructors_forward_nested_allocator_carriers {
         "}\n";
     assert_native_tpde_and_max_opt_exit("drop-carriers", source, 42i32, .sysroot = "library");
 }
+
+test native_opt_void_nested_tail {
+    let source =
+        "fn change(n: *i32, flag: bool, skip: bool) {\n"
+        "    if flag {\n"
+        "        n.* += 1i32;\n"
+        "        return while skip;\n"
+        "        n.* += 8i32;\n"
+        "    } else { n.* += 3i32; }\n"
+        "}\n"
+        "fn with_tail(n: *i32, flag: bool, skip: bool) {\n"
+        "    if flag {\n"
+        "        return while skip;\n"
+        "        n.* += 7i32;\n"
+        "    }\n"
+        "    n.* += 11i32;\n"
+        "}\n"
+        "fn visit(n: *i32, flag: bool, skip: bool) { change(n, flag, skip); }\n"
+        "pub fn main() -> i32 {\n"
+        "    var n = 0i32;\n"
+        "    visit(n.ref, true, true);\n"
+        "    visit(n.ref, true, false);\n"
+        "    visit(n.ref, false, true);\n"
+        "    return 1i32 while n != 13i32;\n"
+        "    with_tail(n.ref, true, true);\n"
+        "    with_tail(n.ref, true, false);\n"
+        "    with_tail(n.ref, false, true);\n"
+        "    n\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("nested-tail", source, 42i32, .sysroot = "library");
+    assert_return_graph(source, [("visit", "(op apply_direct)", 0usize)].as_slice());
+}
