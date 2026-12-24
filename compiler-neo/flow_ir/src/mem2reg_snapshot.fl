@@ -340,6 +340,13 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     let base = graph.packet_aux(copy, 0usize).unwrap();
     let size = graph.packet_aux(copy, 1usize).unwrap();
     return false while dst == src or size > obj.size or base > 0x7fffffffu32 - size;
+    -- Keep a whole-value definition intact for the upcoming SSA scan.
+    -- Splitting it into narrow writes prevents a uniform-width slot from
+    -- becoming a loop-carried value and forces a wide reload each trip.
+    if base == 0u32 and dst.is_node_out() {
+        let target = FlowNodeId.from_index(dst.slot_index()).unwrap();
+        return false while graph.op_of(target) == FlowOpKind.stack_slot;
+    }
     let start = pos - (obj.references - 1usize);
     var filled = 0u32;
     for at in start..pos {

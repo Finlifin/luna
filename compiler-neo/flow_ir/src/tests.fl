@@ -13867,8 +13867,9 @@ test mem2reg_private_transfer_requires_complete_unobserved_construction {
     let ty = test_type_i32(pool.ref);
     let source = [StateChainId.root_io];
     -- Full transfer, padding, exposed address, volatile copy, intervening
-    -- read, volatile field, overlapping writes, and an oversized copy.
-    for mode in 0usize..8usize {
+    -- read, volatile field, overlapping writes, an oversized copy, and a
+    -- destination with only whole-value stores and loads.
+    for mode in 0usize..9usize {
         var g = FlowGraph.new(test_phys_key(915u32), SymId.empty);
         let dst = g.alloc_region_arg_val().unwrap();
         let dest = [g.push_state_chain(StateChainKind.mem_disjoint(0u32))];
@@ -13887,7 +13888,18 @@ test mem2reg_private_transfer_requires_complete_unobserved_construction {
         var values = Vec<FlowValId>.new();
         var stores = Vec<FlowNodeId>.new();
         nodes.push(slot.raw_u32());
-        for i in 0usize..3usize {
+        let whole = mode == 8usize;
+        let count = whole.select(4usize, 3usize);
+        let wide = TypeId.from_term(pool.ref, TermId.ty_u128).unwrap();
+        var target = dst;
+        if whole {
+            let local = g.append_node(FlowNodeHotRow {
+                op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: 16u64,
+            }, w8_cold(), RuntimeEnvId.empty);
+            nodes.push(local.raw_u32());
+            target = FlowValId.out_at(local.raw_u32()).unwrap();
+        }
+        for i in 0usize..count {
             let field = g.append_node(FlowNodeHotRow {
                 op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root,
                 result_ty: ty, data: 10u64 + i.as(u64),
@@ -13895,7 +13907,7 @@ test mem2reg_private_transfer_requires_complete_unobserved_construction {
             nodes.push(field.raw_u32());
             values.push(FlowValId.out_at(field.raw_u32()).unwrap());
         }
-        for i in 0usize..3usize {
+        for i in 0usize..count {
             let off = when {
                 mode == 1usize and i == 2usize => 12u32,
                 mode == 6usize and i == 2usize => 4u32,
@@ -13919,24 +13931,38 @@ test mem2reg_private_transfer_requires_complete_unobserved_construction {
                 nodes.push(read.raw_u32());
             }
         }
-        let size = if mode == 1usize { 16u32 } else if mode == 7usize { 20u32 } else { 12u32 }
+        let size = if whole or mode == 1usize { 16u32 } else if mode == 7usize { 20u32 } else { 12u32 }
         let copy = g.append_node(FlowNodeHotRow {
             op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 3usize),
             region: root, result_ty: ty,
-            data: g.encode_packet([dst, ptr].as_slice(), dest.as_slice(), Slice<TypeId>.empty(),
-                dest.as_slice(), [8u32, size].as_slice()),
+            data: g.encode_packet([target, ptr].as_slice(), dest.as_slice(), Slice<TypeId>.empty(),
+                dest.as_slice(), [whole.select(0u32, 8u32), size].as_slice()),
         }, w8_cold(), RuntimeEnvId.empty);
         nodes.push(copy.raw_u32());
         var row = g.region_row(root).unwrap();
+        if whole {
+            let load = g.append_node(FlowNodeHotRow {
+                op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: wide,
+                data: g.encode_packet([target].as_slice(), dest.as_slice(), [wide].as_slice(),
+                    dest.as_slice(), [0u32, size].as_slice()),
+            }, w8_cold(), RuntimeEnvId.empty);
+            nodes.push(load.raw_u32());
+            row.results = g.push_extra_words([FlowValId.out_at(load.raw_u32()).unwrap().raw_u32()].as_slice());
+        }
         row.nodes = g.push_extra_words(nodes.as_slice());
         if mode == 2usize { row.results = g.push_extra_words([ptr.raw_u32()].as_slice()); }
         expect_flow_void(g.try_update_region_row(root, row));
         let report = promote_stack_slots_to_ssa(g.ref).unwrap();
-        std.panic.assert_eq(report.stores_eliminated, (mode == 0usize).select(1u32, 0u32));
+        std.panic.assert_eq(report.stores_eliminated, (mode == 0usize or whole).select(1u32, 0u32));
         verify_flow_graph(g.ref).unwrap();
         std.panic.assert_eq(g.flags_of(slot).unwrap().is_dead, mode == 0usize);
-        std.panic.assert_eq(g.flags_of(copy).unwrap().is_dead, mode == 0usize);
-        for i in 0usize..3usize {
+        std.panic.assert_eq(g.flags_of(copy).unwrap().is_dead, mode == 0usize or whole);
+        if whole {
+            std.panic.assert_eq(report.loads_eliminated, 1u32);
+            let results = g.region_row(root).unwrap().results;
+            std.panic.assert_eq(g.extra_word(results.start_usize()).unwrap(), ptr.raw_u32());
+        }
+        for i in 0usize..count {
             let packet = g.decode_packet(stores[i].*).unwrap();
             std.panic.assert(g.packet_val_in(packet, 1usize) == values[i].*);
             if mode == 0usize {
