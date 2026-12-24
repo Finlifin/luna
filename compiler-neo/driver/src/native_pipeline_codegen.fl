@@ -624,6 +624,7 @@ where
             feat_superset,
             extern_c.ref,
             .compact_imports = backend != .tpde,
+            .cold_hint = item.inline_hint.* == .cold or u.link_attrs.is_cold.* or u.link_attrs.call_conv.* == .cold_cc,
         )!;
         user_metas.push(build_compiled_user_meta(
             item, u.key.decl.*, raw.frame_bytes, raw.code_bytes, prod.header.wire.cgu_digest,
