@@ -387,10 +387,8 @@ fn scan_hir_refs(
         if names is name_map? do {
             for i in 0usize..hir.node_count() {
                 let nid = luna_hir.HirNodeId.new(i).unwrap();
-                if hir.node(nid) is node? do {
-                    if node.name is sym? do {
-                        let _ = name_map.insert(sym, true);
-                    }
+                if hir.node_name(nid) is sym? do {
+                    let _ = name_map.insert(sym, true);
                 }
             }
         }
@@ -419,20 +417,15 @@ fn scan_hir_refs(
         }
         stack.push(owner.node);
         while stack.pop() is n? do {
-            if n != owner.node {
-                continue while skip_body and owner.body == n;
-                if hir.element(n) matches .item(_)? {
-                    continue;
-                }
-            }
+            continue while n != owner.node and skip_body and owner.body == n;
+            let element = hir.element(n);
+            continue while n != owner.node and (element matches .item(_)?);
             if names is name_map? do {
-                if hir.node(n) is node? do {
-                    if node.name is sym? do {
-                        let _ = name_map.insert(sym, true);
-                    }
+                if hir.node_name(n) is sym? do {
+                    let _ = name_map.insert(sym, true);
                 }
             }
-            hir.element(n) match {
+            element match {
                 .expr(e)? => {
                     if hir.expr_tag(e) == .resolved_def {
                         let raw = hir.expr_raw_data(e).unwrap().as(u32);
@@ -447,9 +440,9 @@ fn scan_hir_refs(
                 },
                 _ => {},
             }
-            if hir.node(n) is node? do {
-                for k in 0usize..node.children.len_usize() {
-                    if hir.child(n, k) is child? do {
+            if hir.child_range(n) is children? do {
+                for k in 0usize..children.len_usize() {
+                    if hir.edge(children, k) is child? do {
                         stack.push(child);
                     }
                 }

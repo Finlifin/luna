@@ -142,6 +142,13 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
     ^attrs.compilation.inline_always
     pub fn element(*self, id: HirNodeId) -> ?HirElement = self.nodes.col_get(.element, id.index());
 
+    -- Dependency walks do not need source spans, tokens or take views.
+    ^attrs.compilation.inline_always
+    pub fn child_range(*self, id: HirNodeId) -> ?ExtraSlice = self.nodes.col_get(.children, id.index());
+
+    ^attrs.compilation.inline_always
+    pub fn node_name(*self, id: HirNodeId) -> ?SymId = self.nodes.col_get(.name, id.index())?;
+
     ^attrs.compilation.inline_always
     pub fn node(*self, id: HirNodeId) -> ?HirNode {
         let link = self.nodes.get(id.index())?;
@@ -179,7 +186,7 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
     pub fn expr_span(*self, id: HirExprId) -> ?ItemRelSpan = self.expr_spans.get(id.index());
 
     pub fn child(*self, id: HirNodeId, index: usize) -> ?HirNodeId {
-        self.edge(self.nodes.col_get(.children, id.index())?, index)
+        self.edge(self.child_range(id)?, index)
     }
 
     ^attrs.compilation.inline_always
