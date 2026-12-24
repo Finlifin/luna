@@ -1053,6 +1053,8 @@ struct FlowLowerer {
     shared_storage: Vec<bool>,
     local_ssa: Vec<?FlowValId>,
     local_slots: Vec<?FlowValId>,
+    capture_frame: ?FlowValId = null,
+    capture_layout: native_lower_calls.CaptureLayout = native_lower_calls.CaptureLayout.empty(),
     loops: Vec<ActiveLoop>,
     decision_subjects: Vec<DecisionSubjectSlot>,
     drop_cells: Vec<FlowDropCell>,
@@ -1410,7 +1412,7 @@ impl FlowLowerer {
     -- bindings. Only definitions can claim a slot here, never assignments
     -- to outer captures. Keep a real address until promotion proves that
     -- no nested handler, join or projection observes it.
-    fn localize_arm_binding(*self, i: usize, ty: TypeId) {
+    fn localize_arm_binding(*self, i: usize, ty: TypeId, span: ItemRelSpan) {
         return while self.arm_out_ptr.*.is_none() or self.active_cont_cell.*.is_some()
             or self.shared_storage.get(i).unwrap_or(true);
         let t = ty.term();
@@ -1423,7 +1425,9 @@ impl FlowLowerer {
         }
         -- Repeated alternatives for the same local must share one slot.
         self.shared_storage.set(i, true);
-        self.local_slots.set(i, null);
+        let bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, t);
+        let slot = self.alloc_root_stack_slot(bytes, span);
+        self.local_slots.set(i, slot);
     }
 
     fn new_child_thunk(

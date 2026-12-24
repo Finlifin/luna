@@ -187,6 +187,51 @@ fn context_free_arm(graph: *FlowGraph, ctx: FlowValId) -> bool {
     true
 }
 
+-- One append-only layout per handler. Word zero is the lexical return
+-- channel, followed by cleanup state. Arm and computation thunks intern
+-- the addresses they actually use after that fixed prefix. Nested handlers
+-- request their outer addresses through the same slot lookup.
+struct CaptureLayout {
+    offsets: Vec<i32>,
+    locals: Vec<usize>,
+    header_words: usize,
+}
+
+impl CaptureLayout {
+    fn empty() -> Self {
+        Self { offsets: Vec<i32>.new(), locals: Vec<usize>.new(), header_words: 0usize }
+    }
+
+    fn new(count: usize, cells: Slice<FlowDropCell>) -> !DriverErr Self {
+        var header = 1usize + cells.len();
+        for i in 0usize..cells.len() {
+            if cells[i].temporary.* { header += 1usize; }
+        }
+        return error DriverErr.CompilationFailed while header + count > i32.MAX.as(usize) / 8usize;
+        var offsets = Vec<i32>.with_capacity(count);
+        for _ in 0usize..count { offsets.push(0i32); }
+        Self { offsets: offsets, locals: Vec<usize>.new(), header_words: header }
+    }
+
+    fn demand(*self, index: usize) -> i32 {
+        let old = self.offsets.get(index).unwrap();
+        return old while old != 0i32;
+        let offset = ((self.header_words.* + self.locals.len()) * 8usize).as(i32);
+        self.locals.push(index);
+        self.offsets.set(index, offset);
+        offset
+    }
+}
+
+struct PreparedArm {
+    slot: EffectSlot,
+    result: TypeId,
+    symbol: SymId,
+    independent: bool,
+}
+
+derive Clone, Copy for PreparedArm;
+
 -- Valid only while lowering the lexical computation in the same graph.
 -- Arm thunks and suspended computations have their own evidence chains.
 struct LocalBinding {
@@ -1152,47 +1197,30 @@ impl:calls FlowLowerer {
         ctx_slot
     }
 
-    -- A handler splits one lexical activation across several graphs. Every
-    -- graph needs its own value IDs for the same local and cleanup storage.
-    -- Frame words: local addresses, return channel, then one flag address
-    -- and, for temporary cells only, one saved-value address per cell.
+    -- Materialize the union of all thunk demands before publishing any
+    -- evidence or invoking a direct-passing entry.
     fn emit_capture_frame(
         *self,
         rid: FlowRegionId,
+        layout: *CaptureLayout,
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !DriverErr FlowValId {
-        let n_locals = self.local_slots.len();
-        var words = n_locals + 1usize + self.drop_cells.len();
-        for i in 0usize..self.drop_cells.len() {
-            if self.drop_cells.get(i).unwrap().temporary {
-                words += 1usize;
-            }
-        }
-        return error DriverErr.CompilationFailed while words > i32.MAX.as(usize) / 8usize;
+        let words = layout.header_words.* + layout.locals.len();
         let frame = self.alloc_root_stack_slot((words * 8usize).as(u32), span);
         let pool = self.fc.*.pool;
         let u = self.unit.*;
-        for i in 0usize..n_locals {
+        for k in 0usize..layout.locals.len() {
+            let i = layout.locals.get(k).unwrap();
             let lcore = u.locals.get(i).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
             let lty = TypeId.from_term(pool, lcore).unwrap_or(self.ty_u64.*);
             let slot = self.ensure_local_slot(i, lty, span);
-            self.emit_mem_store(rid, frame, slot, self.ty_u64.*, (i * 8usize).as(i32), false, span, origin);
+            let offset = layout.offsets.get(i).unwrap();
+            self.emit_mem_store(rid, frame, slot, self.ty_u64.*, offset, false, span, origin);
         }
         let dest = self.direct_return.*.unwrap();
-        self
-            .emit_mem_store(
-                rid,
-                frame,
-                dest,
-                self.ty_u64.*,
-                (n_locals * 8usize).as(i32),
-                false,
-                span,
-                origin,
-            );
-
-        var offset = ((n_locals + 1usize) * 8usize).as(i32);
+        self.emit_mem_store(rid, frame, dest, self.ty_u64.*, 0i32, false, span, origin);
+        var offset = 8i32;
         for i in 0usize..self.drop_cells.len() {
             let cell = self.drop_cells.get(i).unwrap();
             self.emit_mem_store(rid, frame, cell.flag_slot, self.ty_u64.*, offset, false, span, origin);
@@ -1220,15 +1248,11 @@ impl:calls FlowLowerer {
     fn import_capture_frame(
         *self,
         frame: FlowValId,
-        n_locals: usize,
         cells: Slice<FlowDropCell>,
         span: ItemRelSpan,
     ) {
-        for i in 0usize..n_locals {
-            let ptr = self.capture_word(frame, (i * 8usize).as(i32), span);
-            self.local_slots.set(i, ptr);
-        }
-        var offset = ((n_locals + 1usize) * 8usize).as(i32);
+        self.capture_frame.* = frame;
+        var offset = 8i32;
         for i in 0usize..cells.len() {
             var cell = cells[i].*;
             cell.flag_slot = self.capture_word(frame, offset, span);
@@ -1342,10 +1366,10 @@ impl:calls FlowLowerer {
         h: Handler,
         slot: EffectSlot,
         arm_ret_ty: TypeId,
-        parent_n_locals: usize,
+        layout: CaptureLayout,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr Tuple<SymId, bool> {
+    ) -> !DriverErr Tuple<SymId, bool, CaptureLayout> {
         let serial = do {
             let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
             synth.next_serial()!
@@ -1357,7 +1381,7 @@ impl:calls FlowLowerer {
         let is_cap = slot.abi == .capturing or slot.abi == .async_request;
 
         var child =
-            self.new_child_thunk(name_str.as_str(), thunk_sym, parent_n_locals, arm_ret_ty, arm_ret_bytes)!;
+            self.new_child_thunk(name_str.as_str(), thunk_sym, layout.offsets.len(), arm_ret_ty, arm_ret_bytes)!;
         let crid = child.root_rid;
         let frame_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
         let ctx_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
@@ -1368,14 +1392,15 @@ impl:calls FlowLowerer {
         child.ref.set_region_args(crid, rargs.as_slice())!;
         let _ = child.ref.emit_const_unit(crid, span);
 
-        child.ref.import_capture_frame(frame_arg, parent_n_locals, self.drop_cells.as_slice(), span);
+        child.capture_layout = layout;
+        child.ref.import_capture_frame(frame_arg, self.drop_cells.as_slice(), span);
         child.active_ctx = ctx_arg;
         child.arm_out_ptr = out_arg;
         if is_cap {
             child.active_cont_cell = cont_arg;
         } else {
             child.direct_return = child.ref.emit_mem_load(
-                crid, frame_arg, (parent_n_locals * 8usize).as(i32), child.ty_u64, false, span, null,
+                crid, frame_arg, 0i32, child.ty_u64, false, span, null,
                 .proven_readable = true,
             );
         }
@@ -1522,7 +1547,7 @@ impl:calls FlowLowerer {
                     is_rt_helper: false,
                 },
             );
-        (thunk_sym, independent)
+        (thunk_sym, independent, child.capture_layout)
     }
 
     -- Synthesize a capturing computation thunk:
@@ -1531,10 +1556,10 @@ impl:calls FlowLowerer {
         *self,
         h: Handler,
         out_ty: TypeId,
-        parent_n_locals: usize,
+        layout: CaptureLayout,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr SymId {
+    ) -> !DriverErr Tuple<SymId, CaptureLayout> {
         let serial = do {
             let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
             synth.next_serial()!
@@ -1544,7 +1569,7 @@ impl:calls FlowLowerer {
 
         let out_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, out_ty.term());
 
-        var child = self.new_child_thunk(name_str.as_str(), thunk_sym, parent_n_locals, out_ty, out_bytes)!;
+        var child = self.new_child_thunk(name_str.as_str(), thunk_sym, layout.offsets.len(), out_ty, out_bytes)!;
         let crid = child.root_rid;
         let frame_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
         let out_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
@@ -1553,7 +1578,8 @@ impl:calls FlowLowerer {
         child.ref.set_region_args(crid, rargs.as_slice())!;
         let _ = child.ref.emit_const_unit(crid, span);
 
-        child.ref.import_capture_frame(frame_arg, parent_n_locals, self.drop_cells.as_slice(), span);
+        child.capture_layout = layout;
+        child.ref.import_capture_frame(frame_arg, self.drop_cells.as_slice(), span);
         child.active_ctx = ctx_arg;
         child.arm_out_ptr = out_arg;
 
@@ -1578,7 +1604,7 @@ impl:calls FlowLowerer {
                     is_rt_helper: false,
                 },
             );
-        thunk_sym
+        (thunk_sym, child.capture_layout)
     }
 
     -- Structured RVSDG OSDC capturing dispatcher (`theta_loop`) handling:
@@ -1587,17 +1613,15 @@ impl:calls FlowLowerer {
     fn emit_capture_dispatch(
         *self,
         rid: FlowRegionId,
-        h: Handler,
+        body_sym: SymId,
         out_ty: TypeId,
         ctx: FlowValId,
         frame: FlowValId,
-        parent_n_locals: usize,
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !DriverErr FlowValId {
         let pool = self.fc.*.pool;
         let out_bytes = flow_value_size_bytes(pool, self.layouts.*, out_ty.term());
-        let body_sym = self.emit_computation_thunk(h, out_ty, parent_n_locals, span, origin)!;
         let body_imp = self.intern_import(body_sym);
         let body_addr = self.emit_inline(rid, .fn_addr, self.ty_u64.*, body_imp.as(u64), span, origin);
 
@@ -1916,8 +1940,48 @@ impl:calls FlowLowerer {
             self.emit_mem_store(rid, dest, zero, self.ty_u64.*, 0i32, false, span, inst);
             self.direct_return.* = dest;
         }
-        let frame = self.emit_capture_frame(rid, span, inst)!;
-        let parent_n_locals = self.local_slots.len();
+        let out_term = unwrap_effect_term(self.fc.*.pool, ty.term());
+        let out_ty = TypeId.from_term(self.fc.*.pool, out_term).unwrap_or(ty);
+        var layout = CaptureLayout.new(self.local_slots.len(), self.drop_cells.as_slice())!;
+        var prepared = Vec<PreparedArm>.with_capacity(slot_count);
+        var any_capturing = false;
+
+        for i in 0usize..slot_count {
+            let slot = self.unit.*.handler_slot(h, i).ok_or(DriverErr.CompilationFailed)!;
+            let is_cap = slot.abi == .capturing or slot.abi == .async_request;
+            if is_cap {
+                any_capturing = true;
+            }
+            let arm_ret_ty = if is_cap {
+                out_ty
+            } else {
+                let r_raw =
+                    self
+                        .fc
+                        .*
+                        .pool
+                        .extra_word(slot.signature.core, 0usize)
+                        .ok_or(DriverErr.CompilationFailed)!;
+                let r_term = TermId.from_raw(r_raw).ok_or(DriverErr.CompilationFailed)!;
+                TypeId
+                    .from_term(self.fc.*.pool, unwrap_effect_term(self.fc.*.pool, r_term))
+                    .unwrap_or(self.ty_u64.*)
+            }
+            let (arm_sym, independent, next_layout) =
+                self.emit_arm_thunk(h, slot, arm_ret_ty, layout, span, inst)!;
+            layout = next_layout;
+            prepared.push(PreparedArm {
+                slot: slot, result: arm_ret_ty, symbol: arm_sym, independent: independent,
+            });
+        }
+        let body: ?SymId = if any_capturing {
+            let (sym, next_layout) = self.emit_computation_thunk(h, out_ty, layout, span, inst)!;
+            layout = next_layout;
+            sym
+        } else {
+            null
+        }
+        let frame = self.emit_capture_frame(rid, layout.ref, span, inst)!;
 
         let outer_ev =
             self.emit_mem_load(rid, ctx, OSDC_CTX_EVIDENCE_HEAD_OFF, self.ty_u64.*, false, span, inst);
@@ -1979,34 +2043,14 @@ impl:calls FlowLowerer {
                     inst,
                 );
 
-        let out_term = unwrap_effect_term(self.fc.*.pool, ty.term());
-        let out_ty = TypeId.from_term(self.fc.*.pool, out_term).unwrap_or(ty);
         let binding_base = self.bindings_in_scope.len();
         var installed = outer_ev;
-        var any_capturing = false;
-
-        for i in 0usize..slot_count {
-            let slot = self.unit.*.handler_slot(h, i).ok_or(DriverErr.CompilationFailed)!;
-            let is_cap = slot.abi == .capturing or slot.abi == .async_request;
-            if is_cap {
-                any_capturing = true;
-            }
-            let arm_ret_ty = if is_cap {
-                out_ty
-            } else {
-                let r_raw =
-                    self
-                        .fc
-                        .*
-                        .pool
-                        .extra_word(slot.signature.core, 0usize)
-                        .ok_or(DriverErr.CompilationFailed)!;
-                let r_term = TermId.from_raw(r_raw).ok_or(DriverErr.CompilationFailed)!;
-                TypeId
-                    .from_term(self.fc.*.pool, unwrap_effect_term(self.fc.*.pool, r_term))
-                    .unwrap_or(self.ty_u64.*)
-            }
-            let (arm_sym, independent) = self.emit_arm_thunk(h, slot, arm_ret_ty, parent_n_locals, span, inst)!;
+        for i in 0usize..prepared.len() {
+            let arm = prepared.get(i).unwrap();
+            let slot = arm.slot;
+            let arm_ret_ty = arm.result;
+            let arm_sym = arm.symbol;
+            let independent = arm.independent;
             let arm_imp = self.intern_import(arm_sym);
             let arm_addr = self.emit_inline(rid, .fn_addr, self.ty_u64.*, arm_imp.as(u64), span, inst);
 
@@ -2080,10 +2124,10 @@ impl:calls FlowLowerer {
         }
         self.effect_scopes.push(scope);
 
-        let val_res = if any_capturing {
+        let val_res = if body is body_sym? do {
             self.mark_uses_effect_rt(true);
             self.call_facts.osdc_suspend_count.* += 1u32;
-            self.emit_capture_dispatch(rid, h, out_ty, ctx, frame, parent_n_locals, span, inst)
+            self.emit_capture_dispatch(rid, body_sym, out_ty, ctx, frame, span, inst)
         } else {
             self.lower_inst(rid, h.computation)
         }

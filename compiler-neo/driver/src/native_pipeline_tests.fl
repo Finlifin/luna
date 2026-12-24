@@ -2280,6 +2280,95 @@ test native_opt_void_pair {
     assert_native_tpde_and_max_opt_exit("opt-void_pair", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_capture_union_across_handlers_and_resume {
+    let source =
+        "effect offset(v: i32) -> i32;\n"
+        "effect adjust(v: i32) -> i32;\n"
+        "effect relay(v: i32, catch k: Continuation) -> i32;\n"
+        "fn combine() -> #[offset, adjust] i32 {\n"
+        "    let x = offset(1i32)#;\n"
+        "    let y = adjust(2i32)#;\n"
+        "    x + y + offset(3i32)#\n"
+        "}\n"
+        "fn suspend_once(x: i32) -> #relay i32 {\n"
+        "    relay(x)#\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let scale = 4i32;\n"
+        "    let bias = 2i32;\n"
+        "    var state = 0i32;\n"
+        "    let d = combine()# {\n"
+        "        offset(v) => {\n"
+        "            state += 1i32;\n"
+        "            state + v + bias\n"
+        "        },\n"
+        "        adjust(v) => {\n"
+        "            state += 2i32;\n"
+        "            v * scale + state\n"
+        "        },\n"
+        "    };\n"
+        "    return 1i32 while state != 4i32 or d != 24i32;\n"
+        "    let r = suspend_once(d - scale)# {\n"
+        "        relay(x, k) => {\n"
+        "            state += 1i32;\n"
+        "            resume (x - bias);\n"
+        "        },\n"
+        "    };\n"
+        "    return 2i32 while state != 5i32;\n"
+        "    d + r\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-capture-union", source, 42i32);
+}
+
+fn capture_stores(tag: str, source: str) -> usize {
+    let path = std.fmt.format("/tmp/luna-capture-{}-{}.fl", tag, std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let request = SemanticRequest { path: path.as_str() }
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), request).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let (_, tail) = dump.payload.as_str().split_once("(flow-graph (symbol \"main\")").unwrap();
+    let body = if tail.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        tail
+    }
+    count_substr(body, "(op mem_store)")
+}
+
+test native_opt_capture_ignores_unreferenced_bindings {
+    -- Keep unrelated bindings live across the call. Only base is shared.
+    let simple =
+        "effect pick(x: i32) -> i32;\n"
+        "fn ask() -> #pick i32 { pick(2i32)# }\n"
+        "pub fn main() -> i32 {\n"
+        "    let base = 40i32;\n"
+        "    let result = ask()# { pick(x) => base + x, };\n"
+        "    result\n"
+        "}\n";
+    let scoped =
+        "effect pick(x: i32) -> i32;\n"
+        "fn ask() -> #pick i32 { pick(2i32)# }\n"
+        "pub fn main() -> i32 {\n"
+        "    let base = 40i32;\n"
+        "    let a = base + 1i32;\n"
+        "    let b = a + 1i32;\n"
+        "    let c = b + 1i32;\n"
+        "    let d = c + 1i32;\n"
+        "    let result = ask()# { pick(x) => base + x, };\n"
+        "    return 1i32 while d != 44i32;\n"
+        "    result\n"
+        "}\n";
+    let stores = capture_stores("simple", simple);
+    std.panic.assert(stores > 0usize);
+    std.panic.assert_eq(capture_stores("scoped", scoped), stores);
+}
+
 test native_opt_arm_binding_float {
     let source =
         "effect step(v: i32) -> i32;\n"

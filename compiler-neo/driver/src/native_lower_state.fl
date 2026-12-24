@@ -822,6 +822,16 @@ impl:state FlowLowerer {
         if self.local_slots.get(lidx).unwrap() is existing? do {
             return existing;
         }
+        -- New arm-local bindings already have private slots. A miss in
+        -- the inherited range requests the defining activation's address.
+        if self.capture_frame.* is frame? do {
+            if lidx < self.capture_layout.offsets.len() {
+                let offset = self.capture_layout.demand(lidx);
+                let slot = self.capture_word(frame, offset, span);
+                self.local_slots.set(lidx, slot);
+                return slot;
+            }
+        }
         let sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term());
         let slot = self.alloc_root_stack_slot(sz, span);
         self.local_slots.set(lidx, slot);
@@ -838,7 +848,7 @@ impl:state FlowLowerer {
         origin: ?IirInstId,
     ) {
         if lidx < self.needs_slot.len() and self.needs_slot.get(lidx).unwrap() {
-            self.localize_arm_binding(lidx, ty);
+            self.localize_arm_binding(lidx, ty, span);
             let slot = self.ensure_local_slot(lidx, ty, span);
             self.emit_mem_store(rid, slot, val, ty, 0i32, false, span, origin);
             return;
