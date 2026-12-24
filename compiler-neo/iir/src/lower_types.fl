@@ -85,7 +85,7 @@ impl:types Lower {
         ready.ty
     }
 
-    fn result(*self, summary: FnVerificationSummary) -> !IirVerifyErr void {
+    fn result(*self, summary: FnVerificationSummary, declared_result: ?TypeRef) -> !IirVerifyErr void {
         let fc = self.fc.*;
         let body = self.body.*;
         let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
@@ -108,30 +108,19 @@ impl:types Lower {
             }
             fc.pool.intern_env(atoms.as_slice())
         }
-        let saved = fc.signature(body.owner.*)! {
-            _ => return error IirVerifyErr.MalformedTypeRef,
-        }
-
-        if saved is signature? do {
-            var t = signature.term();
-            for _ in 0usize..128usize {
-                let tag = fc.pool.tag_of(t);
-
-                if tag == RawTermTag.function {
-                    ty = TypeRef.with_env(first(fc.pool, t)!, formal);
-                    break;
+        -- A re-elaborated declaration has already evaluated its comptime
+        -- calls, including those nested in optional and aggregate types.
+        -- Reading the template again would reintroduce those calls.
+        if declared_result is resolved? do {
+            ty = resolved;
+        } else {
+            let saved = fc.signature(body.owner.*)! {
+                _ => return error IirVerifyErr.MalformedTypeRef,
+            }
+            if saved is signature? do {
+                if fc.pool.function_core(signature.term()) is function? do {
+                    ty = TypeRef.with_env(first(fc.pool, function)!, formal);
                 }
-
-                if tag == RawTermTag.nf_function_collected {
-                    t = first(fc.pool, t)!;
-                    continue;
-                }
-
-                break while tag != RawTermTag.pure_function
-                    and tag != RawTermTag.unsafe_function
-                    and tag != RawTermTag.comptime_function
-                    and tag != RawTermTag.nf_function;
-                t = TermId.from_raw(fc.pool.data_of(t)).ok_or(IirVerifyErr.MalformedTypeRef)!;
             }
         }
 

@@ -1,0 +1,13 @@
+pure comptime fn Element(comptime T: Type) -> Type { T }
+
+fn none(comptime T: Type) -> ?Element(T) {
+    return null;
+}
+
+pub fn main() -> i32 {
+    let item: ?u32 = none(u32);
+    item match {
+        null => 42i32,
+        _ => 1i32,
+    }
+}

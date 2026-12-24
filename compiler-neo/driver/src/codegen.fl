@@ -157,13 +157,13 @@ fn expand(
             bound.carried = luna_base.ExtraSlice.EMPTY;
             bound.type_carriers = 0u32;
         }
-        let expanded = luna_elab.elaborate_verified_instance(
+        let expanded = luna_elab.elaborate_instance_with_result(
             pt.ref, input, id, actuals, .runtime = item.runtime,
             .carriers = hidden, .delivery = bound.runtime,
         )# {
             luna_base.emit_diag(diag) => fc.report(diag),
         }
-        let body = expanded! {
+        let (body, declared_result) = expanded! {
             err => {
                 let reason = std.fmt.format("could not instantiate the inline body ({})", err'tag_name);
                 return error failure(fc, id, "specialization", reason.as_str());
@@ -213,7 +213,7 @@ fn expand(
             },
         }
         let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
-        return lower_verified(queue, bound, bindings, body, local);
+        return lower_verified(queue, bound, bindings, body, local, .declared_result = declared_result);
     }
     if fc.mounted_image_count() > 0usize {
         let owned = load_owned_body(fc, id)! {
@@ -282,6 +282,7 @@ fn lower_verified(
     bindings: *Bindings,
     body: B,
     cert: luna_fcu.Certificate,
+    .declared_result: ?luna_pool.TypeRef = null,
 ) -> !DriverErr IirUnit
 where quote fc: *Fcu, B, requires B :- InstanceBody
 {
@@ -305,6 +306,7 @@ where quote fc: *Fcu, B, requires B :- InstanceBody
             item.physical,
             actuals,
             .runtime = item.runtime,
+            .declared_result = declared_result,
             .carried = queue.carriers(item),
             .overlay = bindings.world,
             .edges = edges.ref,

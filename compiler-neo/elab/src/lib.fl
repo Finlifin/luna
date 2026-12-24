@@ -4,7 +4,12 @@
 pub use build_inputs.BuildInputs;
 pub use candidate.{CandidateOutcome, TrialTx, probe_candidate}
 pub use env.{ElabEnv, ThreadView}
-pub use freeze.{elaborate_and_publish_body, elaborate_fn_body, elaborate_verified_instance}
+pub use freeze.{
+    elaborate_and_publish_body,
+    elaborate_fn_body,
+    elaborate_instance_with_result,
+    elaborate_verified_instance,
+}
 pub use infra_attrs.{PipelineAttrs, pipeline_attributes}
 pub use infra_contracts.body_assumptions;
 pub use infra_headers.{

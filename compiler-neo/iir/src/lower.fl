@@ -307,7 +307,7 @@ impl Lower {
         }
     }
 
-    fn prepare(*self, summary: FnVerificationSummary) -> !IirVerifyErr void {
+    fn prepare(*self, summary: FnVerificationSummary, declared_result: ?TypeRef) -> !IirVerifyErr void {
         let body = self.body.*;
         let meta = self.fc.*.metadata(body.owner.*)! {
             _ => return error IirVerifyErr.MalformedTypeRef,
@@ -338,7 +338,7 @@ impl Lower {
         }
 
         self.parameters(summary.words(self.words.*, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!)!;
-        self.result(summary)!;
+        self.result(summary, declared_result)!;
         let pat_count = body.pat_count();
         if pat_count > 0usize {
             self.out.*.patterns.hot.try_reserve(pat_count)! {
@@ -408,6 +408,7 @@ pub fn lower_body(
     physical: PhysicalCodegenKey,
     type_args: Slice<TypeRef>,
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
+    .declared_result: ?TypeRef = null,
     .carried: ?Slice<TermId> = null,
     .allocation: ?AllocationContract = null,
     .overlay: ?*ImplOverlay = null,
@@ -450,6 +451,7 @@ where
             overlay,
             edges,
             root,
+            declared_result,
         )!;
     verify_iir_unit(ir.ref, fc.pool, .site = verification)!;
     if not pending_discovery { ir.refresh_hash(fc.pool); }
@@ -469,6 +471,7 @@ fn materialize(
     overlay: ?*ImplOverlay,
     edges: ?*discovery.Discovered,
     root: ExprId,
+    declared_result: ?TypeRef,
 ) -> !IirVerifyErr IirInstId {
     let expr_n = body.expr_count();
     var ctx = Lower {
@@ -491,6 +494,6 @@ fn materialize(
         cleanup_next: Vec<?u32>.new(),
         captures: Vec<ExtraSlice>.new(),
     }
-    ctx.prepare(summary.*)!;
+    ctx.prepare(summary.*, declared_result)!;
     ctx.visit(root)!
 }
