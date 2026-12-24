@@ -3847,3 +3847,65 @@ test direct_icf_preserves_function_addresses_and_uses_relocation_order {
     let weak = unwrap_ok(link_path_parallel_products(marked.as_slice(), strings.ref, cfg, .native_icf = true));
     std.panic.assert_eq(weak.icf_folded_count, 0usize);
 }
+
+test direct_icf_pins_dynamic_callers_but_can_share_private_leaf_functions {
+    var strings = StringPool.new();
+    -- Call two wrappers, then exit with the result of the second.
+    let entry = [
+        0xE8u8, 0u8, 0u8, 0u8, 0u8, 0xE8u8, 0u8, 0u8, 0u8, 0u8,
+        0x89u8, 0xC7u8, 0xB8u8, 60u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x05u8,
+    ];
+    let calls = [direct_reloc(1u32, 0u32), direct_reloc(6u32, 1u32)];
+    let start = direct_product(strings.ref, 1u32, "_start", entry.as_slice(),
+        ["first", "second"].as_slice(), calls.as_slice());
+    -- Each wrapper gets -42 from its private leaf and calls libc abs.
+    let body = [
+        0x48u8, 0x83u8, 0xECu8, 8u8, 0xE8u8, 0u8, 0u8, 0u8, 0u8,
+        0x89u8, 0xC7u8, 0xE8u8, 0u8, 0u8, 0u8, 0u8,
+        0x48u8, 0x83u8, 0xC4u8, 8u8, 0xC3u8,
+    ];
+    let refs = [direct_reloc(5u32, 0u32), direct_reloc(12u32, 1u32)];
+    let first = direct_product(strings.ref, 2u32, "first", body.as_slice(),
+        ["a", "abs"].as_slice(), refs.as_slice());
+    let second = direct_product(strings.ref, 3u32, "second", body.as_slice(),
+        ["b", "abs"].as_slice(), refs.as_slice());
+    first.header.imports[1usize].is_extern_c.* = true;
+    second.header.imports[1usize].is_extern_c.* = true;
+    let leaf = [0xB8u8, 0xD6u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xC3u8];
+    let a = direct_product(strings.ref, 4u32, "a", leaf.as_slice(),
+        Slice<str>.empty(), Slice<CompactReloc>.empty());
+    let b = direct_product(strings.ref, 5u32, "b", leaf.as_slice(),
+        Slice<str>.empty(), Slice<CompactReloc>.empty());
+    let ptrs = [b.ref, first.ref, start.ref, second.ref, a.ref];
+    let cfg = LinkConfig.default_exec();
+    let out = unwrap_ok(link_path_parallel_products(ptrs.as_slice(), strings.ref, cfg, .native_icf = true));
+    std.panic.assert_eq(out.icf_folded_count, 1usize);
+    std.panic.assert_eq(out.layout.plt_size, 16u64);
+    let bytes = out.bytes.as_slice();
+    let off = out.layout.text_file_off.as(usize);
+    let x = read_u32(bytes, off + 1usize) + 5u32;
+    let y = read_u32(bytes, off + 6usize) + 10u32;
+    std.panic.assert(x != y);
+    let scfg = StreamingLinkConfig {
+        link: cfg, mem_budget_bytes: 16384usize, max_chunk_bytes: 4096usize, separate_debug: false,
+    }
+    let path = std.fmt.format("/tmp/luna_hydrate_icf_abs_{}", std.process.id());
+    let stream = unwrap_ok(link_path_streaming_to_file(
+        Slice<Slice<u8>>.empty(), strings.ref, path.as_str(), scfg,
+        .products = ptrs.as_slice(), .native_icf = true,
+    ));
+    let disk = std.fs.read_str(path.as_str()).unwrap();
+    var cmd = Command.new(path.as_str());
+    let result = cmd.output();
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.panic.assert_eq(result.unwrap().status.code().unwrap(), 42i32);
+    std.panic.assert_eq(stream.build_id, out.build_id);
+    std.panic.assert_eq(disk.len(), bytes.len());
+    for i in 0usize..bytes.len() {
+        std.panic.assert_eq(disk[i].*, bytes[i].*);
+    }
+    var closed = cfg;
+    closed.allow_dynamic_extern_c = false;
+    let bad = link_path_parallel_products(ptrs.as_slice(), strings.ref, closed, .native_icf = true);
+    std.panic.assert(bad matches error HydrateErr.UnresolvedSymbol);
+}

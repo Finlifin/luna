@@ -21,7 +21,7 @@ use luna_pipeline.{
 use product_format.compute_canonical_section_hash;
 use std.mem.AllocErr;
 use std.prelude.*;
-use symtab.RANK_STRONG;
+use symtab.{RANK_STRONG, RANK_UNDEF}
 
 -- Hash equality only proposes a fold. Check the bytes, the relocation
 -- sites and every resolved target class against the final partition.
@@ -117,8 +117,16 @@ fn fold_native_functions(
             for j in 0usize..h.imports.len() {
                 let imp = h.imports.get(j).unwrap();
                 let slot = graph.symtab.slot_ref(imports.get(j).unwrap()).unwrap();
-                return while imp.is_weak_extern or slot.winner_rank() != RANK_STRONG
-                    or not slot.is_flurry_cgu.*;
+                return while imp.is_weak_extern or not slot.is_flurry_cgu.*;
+                -- Resolution has already checked that this import can
+                -- be satisfied by the dynamic loader. It has no local
+                -- definition, and its caller must keep its own PLT edge.
+                if slot.winner_rank() == RANK_UNDEF {
+                    return while not imp.is_extern_c or not slot.is_extern_c_import.*;
+                    pinned.set(i, true);
+                    continue;
+                }
+                return while slot.winner_rank() != RANK_STRONG;
                 if imp.is_extern_c {
                     let dst? = slot.winner_cgu() else { return; }
                     pinned.set(i, true);
@@ -131,7 +139,6 @@ fn fold_native_functions(
                 let .imported { index } = rel.target else { return; }
                 let gid? = imports.get(index.as(usize)) else { return; }
                 let slot = graph.symtab.slot_ref(gid).unwrap();
-                let dst? = slot.winner_cgu() else { return; }
                 let off = rel.offset.as(usize);
                 return while rel.section_idx != 0u16 or off < end
                     or (rel.kind != R_X86_64_PLT32 and rel.kind != R_X86_64_PC32 and rel.kind != R_X86_64_64);
@@ -144,6 +151,14 @@ fn fold_native_functions(
                 let direct = text and rel.kind == R_X86_64_PLT32 and rel.addend == -4i32
                     and after_previous
                     and (bytes[off - 1usize].* == 0xE8u8 or bytes[off - 1usize].* == 0xE9u8);
+                -- An undefined symbol's registration owner is an
+                -- importer, not the destination. Only omit direct PLT
+                -- edges of pinned callers from the local partition.
+                if slot.winner_rank() == RANK_UNDEF {
+                    return while not direct or not pinned.get(i).unwrap();
+                    continue;
+                }
+                let dst? = slot.winner_cgu() else { return; }
                 if not direct { pinned.set(dst.index(), true); }
                 targets.try_push(GlobalSecId.from_index(dst.index()).unwrap())!;
             }
