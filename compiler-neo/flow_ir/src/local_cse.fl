@@ -89,14 +89,19 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
 fn try_number_conditional(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     owner: FlowNodeId,
-    region: FlowRegionId,
+    source: FlowRegionId,
     table: Slice<?Entry>,
     values: *Vec<?FlowValId, .A = A, .allocator = alloc>,
     start: usize,
     pos: usize,
+    .depth: usize = 0usize,
 ) -> ![AllocErr, FlowErr] Tuple<bool, usize>
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
+    -- The table belongs to the dominating region. Descendants only read
+    -- it, never publish entries back to a sibling or into the join.
+    return (false, 0usize) while depth >= 8usize;
+    let region = graph.hot_row(owner).ok_or(FlowErr.InvalidNodeId)!.region;
     let branch = graph.decode_packet(owner).ok_or(FlowErr.MalformedPacket)!;
     var clean = true;
     var removed = 0usize;
@@ -108,11 +113,24 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             clean = false;
             continue;
         }
+        var distance = 0usize;
         for i in 0usize..row.nodes.len_usize() {
             let raw = graph.extra_word(row.nodes.start_usize() + i).ok_or(FlowErr.MalformedPacket)!;
             let id = FlowNodeId.new(raw).ok_or(FlowErr.InvalidNodeId)!;
             var hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
             continue while hot.flags.is_dead;
+            distance += 1usize;
+            if hot.op == .gamma_branch and hot.flags.is_packet
+                and not hot.flags.is_volatile and not hot.flags.has_dialect_ext
+            {
+                let (preserved, count) = try_number_conditional(
+                    graph, id, source, table, values, start, pos + distance, .depth = depth + 1usize,
+                )!;
+                removed += count;
+                continue while preserved;
+                clean = false;
+                break;
+            }
             if hot.flags.is_volatile or hot.flags.has_dialect_ext or hot.op.is_structural()
                 or (hot.op != .mem_load and not (hot.op matches .int_binary or .int_unary
                     or .scalar_cmp or .scalar_conv or .ptr_field or .const_int))
@@ -127,10 +145,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             continue while hot.op != .mem_load and hot.op != .ptr_field;
             continue while not hot.flags.is_packet;
             if hot.op == .ptr_field {
-                -- Restrict cross-arm address reuse to short projections
-                -- feeding a load. Extending address live ranges through
-                -- a long arm can cost more spills than a folded address.
-                continue while not hot.flags.no_trap or row.nodes.len > DEFAULT_IF_CONVERT_MAX_ARM_NODES
+                -- Bound the prefix up to the load, including in long arms
+                -- with more work or nested control after the read.
+                continue while not hot.flags.no_trap or distance > DEFAULT_IF_CONVERT_MAX_ARM_NODES.as(usize)
                     or i + 1usize >= row.nodes.len_usize();
                 let next_raw = graph.extra_word(row.nodes.start_usize() + i + 1usize).ok_or(FlowErr.MalformedPacket)!;
                 let next = FlowNodeId.new(next_raw).ok_or(FlowErr.InvalidNodeId)!;
@@ -144,11 +161,13 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             continue while hot.op == .mem_load and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) > 8u32;
             let ptr = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
             let address = resolve_val(values.as_slice(), ptr);
-            continue while not address.is_node_out();
+            -- A projection of the very same incoming argument may also
+            -- match. The key and full comparison include the argument ID.
+            continue while hot.op == .mem_load and not address.is_node_out();
             let key = packet_key(graph, hot.op, pkt, values.as_slice())!;
             let prior? = table[key.as(usize) % table.len()].* else { continue; }
             continue while prior.position < start or prior.position >= pos or pos - prior.position > 32usize
-                or graph.hot_row(prior.node).unwrap().region != region
+                or graph.hot_row(prior.node).unwrap().region != source
                 or not same_expression(graph, prior.node, id, hot, values.as_slice(), .cross_region = true);
             let leader = FlowValId.out_at(prior.node.raw_u32()).ok_or(FlowErr.InvalidNodeId)!;
             values.set(id.index(), leader);
