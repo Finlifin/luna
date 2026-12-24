@@ -140,7 +140,7 @@ where
             continue while arg.role != .mem_slot;
             let si = arg.payload.as(usize);
             continue while not locals[si].eligible.*;
-            if op == .lea_disp and j == 1usize and n == 2usize {
+            if op == .lea_disp and j == 1usize and (n == 2usize or n == 3usize) {
                 let dst = func.operands[start].*;
                 if dst.as_vreg() is v? and homes[v.index()].* is home? do {
                     continue while dst.role == .def_vreg and home.index() == si;

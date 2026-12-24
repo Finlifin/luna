@@ -612,7 +612,11 @@ where
 {
     return while func.spill_slot_count() == 0usize;
     var homes = Vec<?SpillSlotId, .A = A, .allocator = alloc>.try_with_capacity(func.vreg_count())!;
-    for _ in 0usize..func.vreg_count() { homes.try_push(null)!; }
+    var offsets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(func.vreg_count())!;
+    for _ in 0usize..func.vreg_count() {
+        homes.try_push(null)!;
+        offsets.try_push(0u32)!;
+    }
     for i in 0usize..func.inst_count() {
         let row = func.inst_row(MachInstId.from_index(i).unwrap()).unwrap();
         let op? = X86MachOp.from_code(row.opcode) else { continue; }
@@ -643,6 +647,23 @@ where
         continue while base.role != .use_vreg;
         let v? = base.as_vreg() else { continue; }
         let slot? = homes[v.index()].* else { continue; }
+        -- Flatten chains of constant field addresses. Preserve an
+        -- unfused use on overflow, truncation or an unsupported operand.
+        let prior = offsets[v.index()].*;
+        if n == 3usize and func.operands[start + 2usize].role.* == .imm32 {
+            let disp = func.operands[start + 2usize].payload.*;
+            continue while prior > 0x7fff_ffffu32 - disp;
+            let offset = prior + disp;
+            func.operands.set(start + 2usize, MachOperand.imm_i32(offset.as(i32)));
+            if op == .lea_disp and func.operands[start].role.* == .def_vreg {
+                if func.operands[start].*.as_vreg() is dst? do {
+                    homes.set(dst.index(), slot);
+                    offsets.set(dst.index(), offset);
+                }
+            }
+        } else {
+            continue while prior != 0u32;
+        }
         func.operands.set(start + pos, MachOperand.slot_ref(slot, base.reg_class));
     }
     if forward { try_forward_frame_values(func, homes.as_slice())!; }

@@ -13463,6 +13463,60 @@ test private_frame_word_forwarding_preserves_overlaps_and_extensions {
     }
 }
 
+test frame_projection_preserves_nested_offsets_and_pointer_escapes {
+    for mode in 0usize..4usize {
+        var f = MachFunc.new(SymId.empty);
+        let block = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
+        let slot = f.add_spill_slot(
+            SpillSlotDesc { size_bytes: 32u32, align_bytes: 8u32, kind: .local_var },
+        ).unwrap();
+        let base = f.new_vreg(.gpr64).unwrap();
+        let sub = f.new_vreg(.gpr64).unwrap();
+        let field = f.new_vreg(.gpr64).unwrap();
+        let value = f.new_vreg(.gpr64).unwrap();
+        let lea = f.push_inst(X86MachOp.lea_disp.code(), [
+            MachOperand.def_reg(base, .gpr64), MachOperand.slot_ref(slot, .gpr64),
+        ].as_slice()).unwrap();
+        let first = f.push_inst(X86MachOp.lea_disp.code(), [
+            MachOperand.def_reg(sub, .gpr64), MachOperand.use_reg(base, .gpr64), MachOperand.imm_i32(8i32),
+        ].as_slice()).unwrap();
+        let delta = if mode == 2usize { i32.MAX } else { 4i32 }
+        let next = if mode == 3usize { X86MachOp.lea_disp32 } else { X86MachOp.lea_disp }
+        let second = f.push_inst(next.code(), [
+            MachOperand.def_reg(field, .gpr64), MachOperand.use_reg(sub, .gpr64), MachOperand.imm_i32(delta),
+        ].as_slice()).unwrap();
+        var writes = MachInstFlags.empty();
+        writes.has_mem_write = true;
+        let store = f.push_inst(X86MachOp.mov_mi32.code(), [
+            MachOperand.slot_ref(slot, .gpr64), MachOperand.imm_i32(13i32), MachOperand.imm_i32(16i32),
+        ].as_slice(), .flags = writes).unwrap();
+        var reads = MachInstFlags.empty();
+        reads.has_mem_read = true;
+        let load = f.push_inst(X86MachOp.mov_rm32.code(), [
+            MachOperand.def_reg(value, .gpr64), MachOperand.use_reg(field, .gpr64), MachOperand.imm_i32(4i32),
+        ].as_slice(), .flags = reads).unwrap();
+        let empty = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(block, [lea, first, second, store, load].as_slice(),
+            empty, blocks, blocks, empty).unwrap();
+        if mode == 1usize { f.edge_args.push(field); }
+        try_fold_frame_bases(f.ref, .forward = true).unwrap();
+        let row = f.inst_row(load).unwrap();
+        let args = f.inst_operands(load);
+        if mode == 0usize {
+            std.panic.assert_eq(row.opcode, X86MachOp.mov_ri32.code());
+            std.panic.assert_eq(args[1usize].payload.*, 13u32);
+        } else if mode == 1usize {
+            std.panic.assert(row.flags.has_mem_read);
+            std.panic.assert_eq(args[2usize].payload.*, 16u32);
+            std.panic.assert_eq(f.block_inst_slice(block).len(), 5usize);
+        } else {
+            std.panic.assert(args[1usize].role.* == .use_vreg);
+            std.panic.assert_eq(args[2usize].payload.*, 4u32);
+        }
+    }
+}
+
 test frame_forwarding_crosses_only_unique_jump_edges_and_preserves_extension {
     for mode in 0usize..3usize {
         var f = MachFunc.new(SymId.empty);
