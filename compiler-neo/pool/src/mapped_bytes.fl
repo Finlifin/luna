@@ -31,11 +31,13 @@ fn digest(view: ReadView) -> Digest128 {
     -- Leave one chunk for finalization after each full eight-chunk
     -- batch. Keep mapped storage read-only and clip the final copy.
     const batch = 9usize * 1024usize;
-    var buf = Array<u8, batch>.from_repeat(0u8);
+    -- Zeroed bytes are valid u8 values. Borrow the initialized storage
+    -- in place so that no full array crosses a call or return boundary.
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, batch>>.zeroed() }
+    let buffer = unsafe { buf.as_mut_ptr() }.as_slice();
     var pos = 0usize;
     while pos < view.len() {
         let n = batch.min(view.len() - pos);
-        let buffer = buf.as_slice();
         let block = buffer.slice(0usize, n).unwrap();
         std.panic.assert(view.copy_to(pos, block));
         hash.write_bytes(block);
