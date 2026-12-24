@@ -627,13 +627,25 @@ where
                         let s = fv.slot_index();
                         if s < n_nodes {
                             self.node_use_count.set(s, self.node_use_count.get(s).unwrap() + 1u32);
-                            -- A producer cannot also be a projection. Use one
-                            -- column for list heads and field successors.
-                            if vi == 0usize and (hot.op == .field_get or hot.op == .enum_tag_get)
-                                and (graph.hot_row(FlowNodeId.from_index(s).unwrap()).unwrap().op matches .mem_load or .gamma_branch or .apply_direct)
-                            {
-                                self.projection_links.set(ni, self.projection_links.get(s).unwrap());
-                                self.projection_links.set(s, nid.raw_u32());
+                            if vi == 0usize and (hot.op == .field_get or hot.op == .enum_tag_get) {
+                                let base = FlowNodeId.from_index(s).unwrap();
+                                let op = graph.op_of(base).unwrap();
+                                if op matches .mem_load or .gamma_branch or .apply_direct {
+                                    self.projection_links.set(ni, self.projection_links.get(s).unwrap());
+                                    self.projection_links.set(s, nid.raw_u32());
+                                } else if op == .field_get {
+                                    -- A wide field can have both siblings and children.
+                                    -- Keep child heads separate from next-sibling links.
+                                    if graph.decode_packet(base) is parent? do {
+                                        if graph.packet_aux(parent, 2usize).unwrap_or(0u32) > 8u32 {
+                                            while self.nested_projection_heads.len() <= s {
+                                                self.nested_projection_heads.try_push(u32.MAX)!;
+                                            }
+                                            self.projection_links.set(ni, self.nested_projection_heads.get(s).unwrap());
+                                            self.nested_projection_heads.set(s, nid.raw_u32());
+                                        }
+                                    }
+                                }
                             }
                             if (scalar_fp and vi < 2usize)
                                 or (vi == 1usize and hot.op == .mem_store and self.features.avx2.*

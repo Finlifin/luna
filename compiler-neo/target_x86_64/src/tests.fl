@@ -11220,8 +11220,9 @@ test direct_result_projections_keep_only_unaliased_words_in_registers {
         span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
     }
     -- A volatile field, an unaligned field and a separate result port
-    -- all require a stable copy. Unused results need no storage.
-    for mode in 0usize..6usize {
+    -- all require a stable copy. Unused results need no storage. Repeat
+    -- with a nested view and check its own bounds and address escapes.
+    for mode in 0usize..11usize {
         var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
         let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
         var row = FlowRegionRow {
@@ -11240,27 +11241,44 @@ test direct_result_projections_keep_only_unaliased_words_in_registers {
         var nodes = Vec<u32>.new();
         nodes.push(call.raw_u32());
         if mode != 4usize {
+            var address = ptr;
+            if mode >= 6usize {
+                let view = g.append_node(FlowNodeHotRow {
+                    op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 10usize),
+                    region: root, result_ty: ty,
+                    data: g.encode_packet([ptr].as_slice(), st.as_slice(), [ty].as_slice(), st.as_slice(),
+                        [1u32, 8u32, 16u32, 1u32].as_slice()),
+                }, cold, RuntimeEnvId.empty);
+                nodes.push(view.raw_u32());
+                address = FlowValId.out_at(view.raw_u32()).unwrap();
+            }
             var flags = FlowNodeFlags.STATEFUL_PACKET;
-            flags.is_volatile = mode == 1usize;
+            flags.is_volatile = mode == 1usize or mode == 9usize;
             let offset = when {
                 mode == 2usize => 21u32,
                 mode == 5usize => 28u32,
+                mode == 7usize => 16u32,
+                mode >= 6usize => 8u32,
                 else => 24u32,
             }
             let width = if mode == 5usize { 4u32 } else { 8u32 }
             let load = g.append_node(FlowNodeHotRow {
                 op: .field_get, flags: flags, region: root, result_ty: ty,
-                data: g.encode_packet([ptr].as_slice(), st.as_slice(), [ty].as_slice(), st.as_slice(),
+                data: g.encode_packet([address].as_slice(), st.as_slice(), [ty].as_slice(), st.as_slice(),
                     [3u32, offset, width, 1u32].as_slice()),
             }, cold, RuntimeEnvId.empty);
             nodes.push(load.raw_u32());
-            let result = if mode == 3usize { ptr } else { FlowValId.out_at(load.raw_u32()).unwrap() }
+            let result = if mode == 3usize or mode == 8usize {
+                address
+            } else {
+                FlowValId.out_at(load.raw_u32()).unwrap()
+            }
             row.results = g.push_extra_words([result.raw_u32()].as_slice());
         }
         row.nodes = g.push_extra_words(nodes.as_slice());
         g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
         var mf = lower_flow_to_mach_x86(g.ref, IselConfig {}).unwrap();
-        let direct = mode == 0usize or mode >= 4usize;
+        let direct = mode == 0usize or (mode >= 4usize and mode <= 6usize);
         std.panic.assert_eq(mf.spill_slot_count(), if direct { 0usize } else { 1usize });
         let target = RegTargetConfig.x86_64_flurry_fast();
         let _ = allocate_chordal(mf.ref, target).unwrap();

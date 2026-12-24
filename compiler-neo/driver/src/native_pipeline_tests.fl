@@ -1611,6 +1611,26 @@ fn assert_return_graph(source: str, checks: Slice<Tuple<str, str, usize>>) {
     }
 }
 
+test native_opt_private_returns_nested {
+    let source =
+        "struct Pair { x: f32, y: f32, bias: u64 }\n"
+        "struct Section { pair: Pair, tail: u64 }\n"
+        "struct Envelope { id: u64, payload: Section }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn make(id: u64, x: f32) -> Envelope {\n"
+        "    let pair = Pair { x: x, y: x + 1.0f32, bias: 8u64 }\n"
+        "    let payload = Section { pair: pair, tail: 11u64 }\n"
+        "    Envelope { id: id, payload: payload }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let packet = make(3u64, 4.0f32);\n"
+        "    let product = packet.payload.pair.x * packet.payload.pair.y;\n"
+        "    let total = packet.id + packet.payload.pair.bias + packet.payload.tail;\n"
+        "    total.as(i32) + product.as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("nested-return-fields", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_private_returns_packed_fields {
     let source =
         "struct Point { x: f32, y: f32, z: f32 }\n"

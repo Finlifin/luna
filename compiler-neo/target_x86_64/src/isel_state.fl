@@ -331,6 +331,7 @@ where
 
     -- Pre-analysis: branch-only `scalar_cmp` elision, single-use `shl 32` / `mask32` / `scaled` / `addr` fusion, and `region_out`.
     projection_links: Vec<u32, .A = A, .allocator = alloc>,
+    nested_projection_heads: Vec<u32, .A = A, .allocator = alloc>,
     node_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_fp_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_branch_use_count: Vec<u32, .A = A, .allocator = alloc>,
@@ -1789,21 +1790,30 @@ where
         self.private_words(graph, slot, row.nodes.end_usize() - 2usize, 3u32)
     }
 
-    -- Every consumer must read one scalar within a returned word.
+    -- Every leaf must fit in a returned word. A wide field is an address
+    -- view, so validate its full use list before omitting that address.
     -- Counting region results too excludes escaping and merged objects.
     fn projected_words(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         nid: FlowNodeId,
         bytes: u32,
+        .origin: u32 = 0u32, .depth: u32 = 0u32,
     ) -> bool
     where
         FA: Type,
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
+        -- Keep analysis stack use bounded even for deeply nested views.
+        return false while depth > 16u32;
+        let direct = depth != 0u32 or graph.op_of(nid) == FlowOpKind.apply_direct;
         let n = self.node_use_count.get(nid.index()).unwrap_or(0u32);
-        var raw = self.projection_links.get(nid.index()).unwrap();
+        var raw = if depth == 0u32 {
+            self.projection_links.get(nid.index()).unwrap()
+        } else {
+            self.nested_projection_heads.get(nid.index()).unwrap_or(u32.MAX)
+        }
         for _ in 0u32..n {
             return false while raw == u32.MAX;
             let field? = FlowNodeId.new(raw) else { return false; }
@@ -1811,11 +1821,17 @@ where
             return false while hot.flags.is_volatile;
             let pkt? = graph.decode_packet(field) else { return false; }
             let (off, width)? = projection_range(graph, hot, pkt, bytes) else { return false; }
-            return false while width > 8u32 - off % 8u32;
-            -- Only a direct call defines every input as a GPR. Keep
-            -- branch joins on their existing scalar-word contract.
-            return false while graph.op_of(nid) != .apply_direct
-                and (off % 8u32 != 0u32 or self.scalar_load_class(field.index(), hot, width) != .gpr64);
+            let offset = origin + off;
+            if width > 8u32 {
+                return false while not direct or not self.projected_words(
+                    graph, field, width, .origin = offset, .depth = depth + 1u32,
+                );
+            } else {
+                return false while width > 8u32 - offset % 8u32;
+                -- Branch joins retain their aligned scalar-word contract.
+                return false while not direct and (offset % 8u32 != 0u32
+                    or self.scalar_load_class(field.index(), hot, width) != .gpr64);
+            }
             raw = self.projection_links.get(field.index()).unwrap();
         }
         raw == u32.MAX
@@ -1827,13 +1843,18 @@ where
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         nid: FlowNodeId,
         words: Slice<VReg>,
+        .origin: u32 = 0u32,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
-        var raw = self.projection_links.get(nid.index()).unwrap();
+        var raw = if graph.op_of(nid) == FlowOpKind.field_get {
+            self.nested_projection_heads.get(nid.index()).unwrap_or(u32.MAX)
+        } else {
+            self.projection_links.get(nid.index()).unwrap()
+        }
         while raw != u32.MAX {
             let id = FlowNodeId.new(raw).unwrap();
             let slot = id.index();
@@ -1841,7 +1862,13 @@ where
             let pkt = graph.decode_packet(id).unwrap();
             let base = if hot.op == .field_get { 1usize } else { 0usize }
             let width = graph.packet_aux(pkt, base + 1usize).unwrap();
-            let off = graph.packet_aux(pkt, base).unwrap();
+            let off = origin + graph.packet_aux(pkt, base).unwrap();
+            raw = self.projection_links.get(slot).unwrap();
+            self.projection_links.set(slot, id.raw_u32());
+            if width > 8u32 {
+                self.try_bind_word_fields(graph, insts, id, words, .origin = off)!;
+                continue;
+            }
             let word = words[(off / 8u32).as(usize)].*;
             let shift = (off % 8u32) * 8u32;
             let src = self.try_shift_field_word(insts, word, shift)!;
@@ -1856,8 +1883,6 @@ where
                 let bits = width * 8u32;
                 self.try_emit_unsigned_copy(insts, src, dst, slot, bits, bits + shift == 64u32)!;
             }
-            raw = self.projection_links.get(slot).unwrap();
-            self.projection_links.set(slot, id.raw_u32());
         }
     }
 
