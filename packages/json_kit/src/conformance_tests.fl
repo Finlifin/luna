@@ -2330,3 +2330,65 @@ test mixed_hash_falls_back_for_indistinguishable_prefixes {
     std.panic.assert(item.product_name.as_str() == "P" and item.product_code == 42u32);
     std.panic.assert(item.a == 1u8 and item.g == 7u8);
 }
+
+struct WeatherStation {
+    station: String,
+    ^serialization.attrs.rename("average temperature (C)")
+    average: ?f64,
+    ^serialization.attrs.rename("average temperature (F)")
+    fahrenheit: ?f64,
+    city: ?String,
+    outages: ?u32,
+    active: bool,
+    latitude: f64,
+    longitude: f64,
+    year: u32,
+}
+
+derive Deserialize<.json>.use(from_json) for WeatherStation;
+
+test spaced_members_can_follow_unknown_keys_and_resume_in_any_order {
+    let wire = "{ \"extra\":[{}],\r\n  \"station\" \t: \"A\", \"average temperature (C)\": 12,\n \"average temperature (F)\" : null, \"city\": \"Wien\", \"outages\": null, \"active\": true, \"latitude\": 48, \"longitude\": 16, \"year\": 2025 }";
+    let row = from_json_str(WeatherStation, wire).unwrap();
+    std.panic.assert(row.station.as_str() == "A" and row.average.unwrap() == 12.0f64);
+    std.panic.assert(row.fahrenheit.is_none() and row.outages.is_none() and row.active);
+    std.panic.assert(row.city.unwrap().as_str() == "Wien" and row.year == 2025u32);
+    std.panic.assert(row.latitude == 48.0f64 and row.longitude == 16.0f64);
+
+    let partial = "{\"station\": \"B\", \"average temperature (C)\": -0, \"average temperature (K)\": 500, \"year\":2024, \"longitude\": 0, \"active\":false, \"average temperature (\\u0046)\":32.5, \"latitude\":-8}";
+    let other = from_json_str(WeatherStation, partial).unwrap();
+    std.panic.assert(other.average.unwrap().to_bits() == 0x8000000000000000u64);
+    std.panic.assert(other.fahrenheit.unwrap() == 32.5f64 and other.city.is_none());
+    std.panic.assert(other.longitude == 0.0f64 and other.latitude == -8.0f64 and not other.active);
+}
+
+test spaced_members_validate_separators_duplicates_and_truncated_values {
+    let dup = "{ \"station\": \"A\", \"average temperature (C)\": null, \"average temperature (\\u0043)\": 5 }";
+    std.panic.assert(from_json_str(WeatherStation, dup) matches error .DuplicateField);
+    let nested = "{ \"station\": \"A\", \"average temperature (C)\": null, \"unknown\": [[1]] }";
+    std.panic.assert(from_json_str(WeatherStation, nested, .max_depth = 2usize) matches error .DepthLimitExceeded);
+    std.panic.assert(from_json_str(WeatherStation, "{ \"station\": \"A\" }") matches error .MissingField);
+    std.panic.assert(from_json_str(WeatherStation, "{ \"station\": \"A\", \"average temperature (C)\" 4 }") matches error .SyntaxError);
+    std.panic.assert(from_json_str(WeatherStation, "{ \"station\": \"A\" \"year\": 1 }") matches error .SyntaxError);
+    std.panic.assert(from_json_str(WeatherStation, "{ \"station\": \"A\", \"average temperature (C)\": ") matches error .UnexpectedEof);
+}
+
+struct SensorReading {
+    label: String,
+    value: ?f64,
+    ^serialization.attrs.rename("measurement_timestamp_milliseconds")
+    timestamp: u64,
+}
+
+derive Deserialize<.json>.use(from_json) for SensorReading;
+
+test ordered_members_rejoin_direct_lookup_at_long_keys {
+    let wire = "{ \"label\": \"probe\", \"value\": -125, \"measurement_timestamp_millisecondX\": 3, \"measurement_timestamp_milliseconds\": 1234567890123 }";
+    let sample = from_json_str(SensorReading, wire).unwrap();
+    std.panic.assert(sample.label.as_str() == "probe" and sample.value.unwrap() == -125.0f64);
+    std.panic.assert(sample.timestamp == 1234567890123u64);
+
+    let reversed = "{ \"measurement_timestamp_milliseconds\" : 8, \"label\": \"end\" }";
+    let other = from_json_str(SensorReading, reversed).unwrap();
+    std.panic.assert(other.value.is_none() and other.timestamp == 8u64 and other.label.as_str() == "end");
+}

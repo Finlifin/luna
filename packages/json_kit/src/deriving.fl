@@ -753,17 +753,24 @@ pub fn batch_key_p3(p: *u8, e: *u8, word0: u64, word1: u64, word2: u64, mask2: u
 pub fn batch_decode_val(p: *u8, e: *u8, out: *T, depth: usize, max_depth: usize) -> &p ?*u8
 where T: Type, requires T :- JsonDecode
 {
-    T.try_decode_at(p, e, out, depth, max_depth)
-}
-
-^inline_always
-fn batch_decode_double(p: *u8, e: *u8, out: *f64) -> &p ?*u8 {
-    if f64.try_decode_inline(p, e, out) is next? do { return next; }
-    var value = 0i64;
-    let next? = unsafe { parse_i64_fast_inline(p, e, value.ref) } else { return null; }
-    return null while value == 0i64 and unsafe { p.* } == 45u8;
-    out.* = value.as(f64);
-    next
+    inline if T == f64 or T == ?f64 {
+        if T.try_decode_at(p, e, out, depth, max_depth) is next? do { return next; }
+        return null while depth >= max_depth;
+        -- A short integer is exact in f64. Keep negative zero on the
+        -- full float path and only initialize the slot on success.
+        var value = 0i64;
+        let next? = unsafe { parse_i64_fast_inline(p, e, value.ref) } else { return null; }
+        return null while value == 0i64 and unsafe { p.* } == 45u8;
+        inline if T == f64 {
+            unsafe { out.write_ptr(value.as(f64)); }
+        } else if T == ?f64 {
+            let some: ?f64 = value.as(f64);
+            unsafe { out.write_ptr(some); }
+        }
+        next
+    } else {
+        T.try_decode_at(p, e, out, depth, max_depth)
+    }
 }
 
 ^inline_always
@@ -1018,6 +1025,23 @@ where requires Type.predicates.is_struct(T)
                             return i.as(usize) while reader.key_equals(key, wire)!;
                             return names.len().as(usize);
                         }
+                    }
+                }
+                return names.len().as(usize);
+            }
+        }
+    }
+    -- A checked span lets the backend switch on byte length and
+    -- compare each candidate in fixed-width loads. Escaped spellings
+    -- still need decoded equality, even if their lengths differ.
+    inline if mask == 0u64 and extended_record(T) {
+        if not key.has_escape {
+            if unsafe { key.start_ptr() } is start? do {
+                inline for i in 0..names.len() {
+                    const wire = attr_wire_name(member_attr_obj(attrs, i), names[i]);
+                    const len = pack_raw_str_len(wire).as(usize);
+                    if key.len == len and unsafe { builtin.mem.compare_bytes(start.addr(), wire.ptr().addr(), len) } == 0i32 {
+                        return i.as(usize);
                     }
                 }
                 return names.len().as(usize);
@@ -1432,6 +1456,99 @@ where T: Type, requires Type.predicates.is_struct(T)
     false
 }
 
+-- Bound the unrolled second pass to records that can lose the
+-- compact path on key width or omitted fields. Keep the existing
+-- homogeneous and grouped decoders for their respective layouts.
+pure comptime fn extended_record(subject: Type) -> bool {
+    let names = meta.reflection.struct_field_names(subject);
+    return false while names.len() < 3 or names.len() > 16;
+    let attrs = meta.reflection.struct_field_attributes(subject);
+    let types = meta.reflection.struct_field_types(subject);
+    var extended = false;
+    var i: Integer = 0;
+    while i < names.len() {
+        let attr = member_attr_obj(attrs, i);
+        let wire = attr_wire_name(attr, names[i]);
+        return false while attr_is_skipped(attr) or str_needs_json_escape(wire);
+        if baked_key_len(wire, 0u8) > 16u64 or Type.predicates.is_optional(types[i]) {
+            extended = true;
+        }
+        i = i + 1;
+    }
+    extended and uniform_key_width(subject) == 0u64 and not grouped_record(subject)
+}
+
+^attrs.compilation.inline_never
+fn member_ws_slow(p: *u8, end: *u8) -> &p *u8 {
+    unsafe { skip_ws_ptr(p, end) }
+}
+
+^inline_always
+fn member_ws(p: *u8, end: *u8) -> &p *u8 {
+    return p while unsafe { end.byte_diff(p) } == 0usize or unsafe { p.* } > 32u8;
+    if unsafe { p.* } == 32u8 and unsafe { end.byte_diff(p) } > 1usize and unsafe { p.padding_add(1usize).* } > 32u8 {
+        return unsafe { p.padding_add(1usize) }
+    }
+    member_ws_slow(p, end)
+}
+
+-- Match the next declared key without moving the cursor on a miss.
+-- A full spelling and both quotes are required, even for common prefixes.
+^inline_always
+fn ordered_value(comptime wire: str, p: *u8, end: *u8, first: bool) -> &p ?*u8 {
+    const size = pack_quoted_str_len(wire);
+    -- Leave unusually long keys to the length dispatch, without
+    -- unrolling an arbitrary number of loads for a user-defined key.
+    inline if size > 32u64 { return null; }
+    const count = baked_key_word_count(size);
+    var q = member_ws(p, end);
+    if not first {
+        return null while unsafe { end.byte_diff(q) } == 0usize or unsafe { q.* } != 44u8;
+        q = unsafe { skip_ws_ptr(q.padding_add(1usize), end) }
+    }
+    return null while unsafe { end.byte_diff(q) } < count.as(usize) * 8usize;
+    inline for j in 0..count {
+        const word = pack_quoted_str_word(wire, j);
+        const mask = pack_baked_key_mask(size, j);
+        let actual = unsafe { q.read_padding(j.as(usize) * 8usize, u64, .aligned = false) }
+        return null while builtin.math.bit_and(actual, mask) != word;
+    }
+    let colon = member_ws(unsafe { q.padding_add(size.as(usize)) }, end);
+    return null while unsafe { end.byte_diff(colon) } == 0usize or unsafe { colon.* } != 58u8;
+    let value = member_ws(unsafe { colon.padding_add(1usize) }, end);
+    return null while unsafe { end.byte_diff(value) } == 0usize;
+    value
+}
+
+-- A projected record may begin with unknown members. As long as no
+-- declared field has been seen, the next key can still begin the run.
+^attrs.compilation.inline_never
+fn ordered_prefix(
+    reader: *JsonRawReader,
+    first: bool,
+    dst: *T,
+    seen: *u64,
+    depth: usize,
+    max_depth: usize,
+) -> &(reader.pos.*, reader.end.*) void
+where T: Type, requires Type.predicates.is_struct(T)
+{
+    const names = meta.reflection.struct_field_names(T);
+    const attrs = meta.reflection.struct_field_attributes(T);
+    return while depth >= max_depth;
+    let end = reader.end_ptr();
+    inline for i in 0..names.len() {
+        const sym = names[i];
+        const wire = attr_wire_name(member_attr_obj(attrs, i), sym);
+        let val? = ordered_value(wire, reader.position(), end, first and i == 0) else { return; }
+        let fptr = meta.structs.field_ptr(dst, sym);
+        let next? = batch_decode_val(val, end, fptr, depth, max_depth) else { return; }
+        reader.set_position(next);
+        const initialized = comptime_low_bits_u64(i + 1);
+        seen.* = initialized;
+    }
+}
+
 ^inline_always
 pub fn decode_fields(
     reader: *JsonRawReader,
@@ -1477,9 +1594,22 @@ where T: Type, requires Type.predicates.is_struct(T)
                 first = false;
                 continue;
             }
+            if first { reader.expect_lbrace()!; }
+        }
+        inline if extended_record(T) {
+            if seen_mask.* == 0u64 {
+                ordered_prefix<T>(reader, first, dst, seen_mask, next_depth, max_depth);
+                if seen_mask.* != 0u64 {
+                    first = false;
+                    let end = unsafe { skip_ws_ptr(reader.position(), e) }
+                    if unsafe { e.byte_diff(end) } > 0usize and unsafe { end.* } == 125u8 {
+                        reader.set_position(unsafe { end.padding_add(1usize) });
+                        break;
+                    }
+                }
+            }
         }
         let result = inline if direct {
-            if first { reader.expect_lbrace()!; }
             read_field_index(T, reader, first)
         } else {
             next_field_index(T, reader, first)
@@ -2341,15 +2471,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             },
                                         }
                                         let np = kp match {
-                                            kp_p? => {
-                                                -- An integer-valued float should not end the ordered
-                                                -- batch and enter the grouped decoder mid-record.
-                                                inline if grouped_record(Self) and meta.structs.FieldType(Self, sym) == f64 {
-                                                    batch_decode_double(kp_p, e, fptr)
-                                                } else {
-                                                    batch_decode_val(kp_p, e, fptr, next_depth, max_depth)
-                                                }
-                                            },
+                                            kp_p? => batch_decode_val(kp_p, e, fptr, next_depth, max_depth),
                                             null => null,
                                         }
                                         np match {

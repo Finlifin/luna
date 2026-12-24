@@ -695,6 +695,7 @@ where
         Self.try_decode_at(p, e, out, 0usize, 64usize)
     }
 
+    ^inline_always
     fn try_decode_at(p: *u8, e: *u8, out: *Self, depth: usize, max_depth: usize) -> &p ?*u8 {
         return null while depth >= max_depth;
         if unsafe { e.byte_diff(p) } >= 4usize and unsafe { p.read_padding(0, u32, .aligned = false) } == 0x6C6C756Eu32 {
