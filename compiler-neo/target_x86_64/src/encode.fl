@@ -43,6 +43,8 @@ where
     -- the byte stream and recomputes each alignment gap.
     long_nops: bool = false,
     avx512f: bool = false,
+    -- Set by post-RA emission only for a body with invariant RBP - RSP.
+    fixed_frame_depth: i32 = 0i32,
 
     impl use encode_mov.mov;
     impl use encode_alu.alu;
@@ -94,6 +96,7 @@ where
                 and kill(self.bytes.sub_view(0usize, self.bytes.length()), self.fixups.entries_view(), .heap)
                 and system(),
     {
+        self.fixed_frame_depth.* = 0i32;
         self.bytes.clear();
         self.fixups.clear();
     }

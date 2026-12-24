@@ -1375,11 +1375,16 @@ where
     var uses_wide = false;
     var can_clear = config.features.avx2 and config.target.vec_caller_saved_mask == 0xFFFFu32;
 
+    -- IPRA includes assigned registers, fixed definitions, explicit
+    -- clobbers, edit destinations and edge copies. Stack adjustments
+    -- for outgoing arguments have no register operand.
+    var stable_frame = builtin.math.bit_and(ipra_mach.gpr_clobber_mask, 0x30u16) == 0u16;
     -- Record implicit scratch clobbers for baseline bit operations and scalar SSE2 floats.
     for ii in 0usize..func.inst_count() {
         let iid? = MachInstId.from_index(ii) else { continue; }
         let row? = func.inst_row(iid) else { continue; }
         let mop? = X86MachOp.from_code(row.opcode) else { continue; }
+        if mop matches .sub_rsp_imm32 or .add_rsp_imm32 { stable_frame = false; }
         if can_clear {
             let boundary = mop matches .call_sym or .call_r or .ret or .jmp_sym or .jmp_r;
             if boundary or not uses_wide {
@@ -1470,6 +1475,11 @@ where
         0u32
     }
     if aligned_below_rbp > saved_bytes {
+        -- This includes all pushes following MOV RBP, RSP. The prologue
+        -- push patches are unpaired and cannot be removed by IPRA.
+        if stable_frame and aligned_below_rbp > 128u32 and aligned_below_rbp <= i32.MAX.as(u32) {
+            code.fixed_frame_depth = aligned_below_rbp.as(i32);
+        }
         let sub_imm = aligned_below_rbp - saved_bytes;
         if sub_imm >= 4096u32 {
             map_enc(code.try_emit_inline_stack_probe_r11(sub_imm))!;
