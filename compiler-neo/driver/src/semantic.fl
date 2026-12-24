@@ -582,7 +582,7 @@ where
                         sources,
                         project.original_files.*,
                     )!;
-            pipeline_session.insert_sorted_hir(all_files.ref, all_ranges.ref, u_hir, u_range);
+            pipeline_session.insert_sorted_hir(fc, all_files.ref, all_ranges.ref, u_hir, u_range);
             upstream_files[ui].hydrated.* = true;
         }
     }
@@ -1840,7 +1840,7 @@ fn upstream_cache_fixture(tag: str) -> String {
             "pub struct Pair { pub a: u32, pub b: u32 } "
             "impl Pair { pub fn sum(*self) -> u32 { self.a.* + self.b.* } } "
             "pub fn add_const(comptime k: u32, x: u32) -> u32 { x + k } "
-            "pub fn helper(x: u32) -> u32 { x + 1u32 }",
+            "pub fn helper(x: u32, .label: str = \"line\\nbreak\") -> u32 { x + 1u32 }",
         )
         .unwrap();
 

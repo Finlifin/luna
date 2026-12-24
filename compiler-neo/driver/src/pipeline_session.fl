@@ -234,6 +234,7 @@ fn find_range_index(ranges: Slice<ExtraSlice>, id: DeclId) -> ?usize {
 }
 
 fn insert_sorted_hir(
+    fc: *Fcu,
     files: *Vec<luna_hir.FileHir>,
     ranges: *Vec<ExtraSlice>,
     hir: luna_hir.FileHir,
@@ -253,6 +254,9 @@ fn insert_sorted_hir(
         return while ranges[pos].len.* == range.len;
         pos += 1usize;
     }
+    -- Hydrated syntax can supply default arguments and operator names
+    -- to another unit. Intern decoded tokens before publishing the HIR.
+    luna_elab.prepare_literals(fc, luna_elab.UnitInput.new(hir.ref, range).unwrap());
     let _ = files.insert(pos, hir);
     let _ = ranges.insert(pos, range);
 }
@@ -638,7 +642,7 @@ fn hydrate_closure(
                     queue.ref,
                     null,
                 );
-                insert_sorted_hir(files, ranges, hir, entry_range);
+                insert_sorted_hir(fc, files, ranges, hir, entry_range);
                 upstream_files[fidx].hydrated.* = true;
                 upstream_files[fidx].body_scanned.* = include_runtime_bodies;
                 added = true;
@@ -702,7 +706,7 @@ fn hydrate_closure(
                         queue.ref,
                         null,
                     );
-                    insert_sorted_hir(files, ranges, u_hir, u_range);
+                    insert_sorted_hir(fc, files, ranges, u_hir, u_range);
                     upstream_files[ui].hydrated.* = true;
                     upstream_files[ui].body_scanned.* = include_runtime_bodies;
                     added = true;
@@ -736,7 +740,7 @@ fn hydrate_closure(
                     queue.ref,
                     null,
                 );
-                insert_sorted_hir(files, ranges, u_hir, u_range);
+                insert_sorted_hir(fc, files, ranges, u_hir, u_range);
                 upstream_files[ui].hydrated.* = true;
                 upstream_files[ui].body_scanned.* = include_runtime_bodies;
                 added = true;
@@ -759,7 +763,7 @@ fn hydrate_closure(
                         queue.ref,
                         null,
                     );
-                    insert_sorted_hir(files, ranges, candidate, derived_range);
+                    insert_sorted_hir(fc, files, ranges, candidate, derived_range);
                     upstream_derived[di].hydrated.* = true;
                     upstream_derived[di].body_scanned.* = include_runtime_bodies;
                     added = true;
