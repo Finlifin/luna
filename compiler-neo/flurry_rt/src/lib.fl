@@ -149,6 +149,12 @@ pub use soft_arith.{
 pub use int128_x86_64.flurry_int128_x86_64_bytes;
 pub use soft_math_x86_64.{
     flurry_f32_cos_x86_64_bytes,
+    flurry_f32_exp_x86_64_bytes,
+    flurry_f64_exp_x86_64_bytes,
+    flurry_f32_cbrt_x86_64_bytes,
+    flurry_f64_cbrt_x86_64_bytes,
+    flurry_f32_pow_x86_64_bytes,
+    flurry_f64_pow_x86_64_bytes,
     flurry_f32_atan2_x86_64_bytes,
     flurry_f64_atan2_x86_64_bytes,
     flurry_f32_sin_x86_64_bytes,
@@ -223,7 +229,7 @@ use tests;
     Canonical runtime primitive symbol registry consumed by `luna_pipeline` & `luna_hydrate`
     when lazily pulling `EntryRole.rt_primitive` atomic CGUs.
 -}
-pub const RT_PRIMITIVE_SPECS: Array<RtSymbolSpec, 41usize> =
+pub const RT_PRIMITIVE_SPECS: Array<RtSymbolSpec, 47usize> =
     [
         RtSymbolSpec { name: "_start", min_frame_bytes: 0u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_stack_probe", min_frame_bytes: 0u32, zero_tls: true, cold: false },
@@ -254,6 +260,12 @@ pub const RT_PRIMITIVE_SPECS: Array<RtSymbolSpec, 41usize> =
         RtSymbolSpec { name: "flurry_muloti4", min_frame_bytes: 48u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_f32_to_f16", min_frame_bytes: 16u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_int128", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+        RtSymbolSpec { name: "flurry_f32_exp", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+        RtSymbolSpec { name: "flurry_f64_exp", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+        RtSymbolSpec { name: "flurry_f32_cbrt", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+        RtSymbolSpec { name: "flurry_f64_cbrt", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+        RtSymbolSpec { name: "flurry_f32_pow", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+        RtSymbolSpec { name: "flurry_f64_pow", min_frame_bytes: 0u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_f32_atan2", min_frame_bytes: 0u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_f64_atan2", min_frame_bytes: 0u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_f32_sin", min_frame_bytes: 0u32, zero_tls: true, cold: false },

@@ -4856,3 +4856,31 @@ test native_atan2_preserves_quadrants_signed_zero_and_x87_depth {
         "}\n";
     assert_native_tpde_and_max_opt_exit("atan2", source, 42i32, .sysroot = "library");
 }
+
+test native_scalar_powers_preserve_sign_domain_and_precision {
+    let source =
+        "use std.prelude.*;\n"
+        "fn cube(x: f32) -> f32 { builtin.math.cbrt(x) }\n"
+        "fn power(x: f64, y: f64) -> f64 { builtin.math.pow(x, y) }\n"
+        "pub fn main() -> i32 {\n"
+        "    for _ in 0usize..24usize {\n"
+        "        return 1i32 while cube(-27.0f32) != -3.0f32;\n"
+        "        return 2i32 while not builtin.math.signbit(cube(-0.0f32));\n"
+        "        let a = builtin.math.cbrt(2.0f64);\n"
+        "        return 3i32 while not (a > 1.25992104989f64 and a < 1.25992104990f64);\n"
+        "        return 4i32 while power(-2.0f64, -3.0f64) != -0.125f64;\n"
+        "        return 5i32 while power(-2.0f64, 4.0f64) != 16.0f64;\n"
+        "        return 6i32 while not builtin.math.isnan(power(-2.0f64, 1.5f64));\n"
+        "        return 7i32 while power(0.0f64, 0.0f64) != 1.0f64;\n"
+        "        return 8i32 while not builtin.math.signbit(power(-0.0f64, 3.0f64));\n"
+        "        let b = builtin.math.pow(9.0f32, 0.5f32);\n"
+        "        return 9i32 while b != 3.0f32;\n"
+        "        let c = builtin.math.exp(1.0f32);\n"
+        "        return 10i32 while not (c > 2.71828f32 and c < 2.71829f32);\n"
+        "        let d = builtin.math.exp(-1.0f64);\n"
+        "        return 11i32 while not (d > 0.36787944116f64 and d < 0.36787944118f64);\n"
+        "    }\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("scalar-powers", source, 42i32, .sysroot = "library");
+}
