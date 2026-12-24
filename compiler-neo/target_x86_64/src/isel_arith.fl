@@ -2005,7 +2005,8 @@ where
                     MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
                     MachOperand.imm_i32(1i32),
                 ];
-            let id = self.func.try_push_inst(X86MachOp.xor_ri32.code(), ops.as_slice(), .flags = flags)! {
+            let op = if self.is_zext32_val(lhs_v) { X86MachOp.xor_ri32_w32 } else { X86MachOp.xor_ri32 }
+            let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             insts.try_push(id)!;
@@ -2014,7 +2015,16 @@ where
                 return error X86CodegenErr.MalformedFlowGraph;
             }
             let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
-            let op = if sub_op == 1u32 { X86MachOp.and_rr64 } else { X86MachOp.or_rr64 }
+            -- Match the boolean branch test width so its ZF can come
+            -- directly from the logical operation. Require a proof
+            -- that narrowing leaves the materialized value unchanged.
+            let narrow = self.is_zext32_val(lhs_v) and self.is_zext32_val(rhs_v);
+            let op = when {
+                sub_op == 1u32 and narrow => X86MachOp.and_rr32,
+                sub_op == 1u32 => X86MachOp.and_rr64,
+                narrow => X86MachOp.or_rr32,
+                else => X86MachOp.or_rr64,
+            }
             flags.is_commutable = true;
             let ops =
                 [

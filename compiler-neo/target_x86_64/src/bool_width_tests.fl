@@ -1,0 +1,67 @@
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_flow_ir.{
+    FlowCmpKind, FlowGraph, FlowNodeColdRow, FlowNodeFlags, FlowNodeHotRow, FlowRegionRow,
+    FlowValId, StateChainId,
+}
+use luna_mach_ir.MachInstId;
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use regs.CondCode;
+use std.prelude.*;
+use tests.make_test_cgu_key;
+
+test boolean_logic_narrows_only_proven_zero_extended_operands {
+    var pool = SemanticPool.new();
+    let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    let empty = Slice<StateChainId>.empty();
+    for mode in 0usize..3usize {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let x = g.alloc_region_arg_val().unwrap();
+        let y = g.alloc_region_arg_val().unwrap();
+        let input = g.alloc_region_arg_val().unwrap();
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p0, owner_node: null, parent: null,
+            args: g.push_extra_words([x.raw_u32(), y.raw_u32(), input.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let cmp = g.append_node(FlowNodeHotRow {
+            op: .scalar_cmp, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: boolean,
+            data: g.encode_packet([x, y].as_slice(), empty, [boolean].as_slice(), empty,
+                [FlowCmpKind.slt.code(), 32u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let lhs = FlowValId.out_at(cmp.raw_u32()).unwrap();
+        let rhs = if mode == 2usize { input } else { lhs }
+        let op = if mode == 0usize { 1u32 } else { 2u32 }
+        let result = g.append_node(FlowNodeHotRow {
+            op: .bool_logic, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: boolean,
+            data: g.encode_packet([lhs, rhs].as_slice(), empty, [boolean].as_slice(), empty, [op].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        row.nodes = g.push_extra_words([cmp.raw_u32(), result.raw_u32()].as_slice());
+        row.results = g.push_extra_words([FlowValId.out_at(result.raw_u32()).unwrap().raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        var f = lower_flow_to_mach_x86(g.ref, IselConfig {}).unwrap();
+        let expected = when {
+            mode == 0usize => X86MachOp.and_rr32,
+            mode == 1usize => X86MachOp.or_rr32,
+            else => X86MachOp.or_rr64,
+        }
+        var saw_logic = false;
+        var saw_ordered = false;
+        for i in 0usize..f.inst_count() {
+            let id = MachInstId.from_index(i).unwrap();
+            let inst = f.inst_row(id).unwrap();
+            if inst.opcode == expected.code() { saw_logic = inst.flags.defs_flags; }
+            if inst.opcode == X86MachOp.setcc_r8.code() {
+                -- Reversed operands and A reject unordered input (CF = ZF = 1).
+                saw_ordered = f.inst_operands(id)[1usize].payload.* == CondCode.a.raw_u8().as(u32);
+            }
+        }
+        std.panic.assert(saw_logic and saw_ordered);
+    }
+}

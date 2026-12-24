@@ -1,0 +1,72 @@
+-- Clear a dead destination before a flag producer. SETcc can then
+-- write its low byte without a false dependency or a trailing MOVZX.
+use emit_mach.operand_phys_reg;
+use emit_mach_inst.preg_to_gpr;
+use isel.X86MachOp;
+use luna_mach_ir.{MachBlockId, MachFunc, MachInstId, edit_range}
+use regs.{CondCode, Gpr64}
+use std.mem.Allocator;
+use std.prelude.*;
+
+struct EarlyClear {
+    pos: usize,
+    dst: Gpr64,
+    cc: CondCode,
+}
+
+derive Clone, Copy for EarlyClear;
+
+fn plan_early_clear(
+    func: *MachFunc<.A = A, .allocator = alloc>, index: Slice<usize>,
+    block: MachBlockId, insts: Slice<MachInstId>, start: usize, live_after: Slice<bool>,
+) -> ?EarlyClear
+where A :- Allocator, quote alloc: lift *A
+{
+    let producer = func.inst_row(insts[start].*)?;
+    return null while not producer.flags.defs_flags or producer.flags.uses_flags;
+    let op = X86MachOp.from_code(producer.opcode)?;
+    let is_test = op matches .test_rr32 or .test_rr64;
+    return null while not is_test and not op.is_integer_cmp() and not (op matches .ucomiss_rr or .ucomisd_rr);
+    let inputs = func.inst_operands(insts[start].*);
+    return null while inputs.len() != 2usize;
+
+    -- Only cross explicitly vector-only arithmetic. Memory addresses,
+    -- implicit scratch uses, calls, control flow and edits are barriers.
+    for pos in start..insts.len().min(start + 7usize) {
+        let (first, end) = edit_range(index, block.index(), pos);
+        return null while first != end;
+        let id = insts[pos].*;
+        let row = func.inst_row(id)?;
+        let flags = row.flags;
+        return null while flags.has_mem_read or flags.has_mem_write or flags.has_side_effect
+            or flags.is_call or flags.is_terminator or row.mem_chain != 0u16;
+        continue while pos == start;
+        let next = X86MachOp.from_code(row.opcode)?;
+        let ops = func.inst_operands(id);
+        if next == .setcc_r8 {
+            return null while not flags.uses_flags or flags.defs_flags or ops.len() != 2usize
+                or ops[0usize].role.* != .def_vreg or ops[1usize].role.* != .imm32;
+            -- TEST leaves AF undefined. Retain the original chain if
+            -- another instruction could inspect the incoming flags.
+            return null while is_test and (live_after[pos].* or not func.block_succ_slice(block).is_empty());
+            let dest = operand_phys_reg(func, ops[0usize].*)?;
+            let dst = preg_to_gpr(dest)?;
+            return null while dst == .rsp or dst == .rbp;
+            for i in 0usize..inputs.len() {
+                let operand = inputs[i].*;
+                continue while operand.role == .imm32;
+                return null while not operand.is_use() or operand_phys_reg(func, operand)? == dest;
+            }
+            let cc = CondCode.from_u8(ops[1usize].payload.*.as(u8))?;
+            return EarlyClear { pos: pos, dst: dst, cc: cc }
+        }
+        return null while flags.uses_flags or flags.defs_flags
+            or not (next matches .vpxor_zero_x or .float_binary);
+        for i in 0usize..ops.len() {
+            let operand = ops[i].*;
+            continue while next == .float_binary and i >= 3usize and operand.role == .imm32;
+            return null while operand.reg_class != .vec128 or operand_phys_reg(func, operand)?.bank_bits() != 1u8;
+        }
+    }
+    null
+}

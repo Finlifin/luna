@@ -72,6 +72,7 @@ use luna_pipeline.{
     SymbolVisibility,
 }
 use regs.{CondCode, Gpr64}
+use setcc.{EarlyClear, plan_early_clear}
 use relax.{LayoutEdit, try_record_branches}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -1026,11 +1027,13 @@ where
         flags_live_after.try_push(false)!;
     }
     var live_flags = false;
+    var has_setcc = false;
     var scan = n_inst;
     while scan > 0usize {
         scan -= 1usize;
         flags_live_after.set(scan, live_flags);
         if func.inst_row(inst_slice[scan].*) is r? do {
+            if r.opcode == X86MachOp.setcc_r8.code() { has_setcc = true; }
             if r.flags.defs_flags {
                 live_flags = false;
             }
@@ -1050,7 +1053,19 @@ where
     }
     var scratch = ScalarScratch {}
     var reloads = ReloadState {}
+    var clear: ?EarlyClear = null;
+    let allow_clear = has_setcc and not (plan matches .hoist { pos: _, target: _ });
     for pos in 0usize..n_inst {
+        if clear is ready? do {
+            if ready.pos == pos {
+                -- The complete span was checked for allocator edits.
+                code.try_setcc_r8(ready.cc, ready.dst)!;
+                clear = null;
+                scratch = ScalarScratch {}
+                reloads.known = 0u32;
+                continue;
+            }
+        }
         continue while reuse_flags and pos + 3usize == n_inst;
         if pos + 3usize == n_inst {
             if memory_compare is cmp? do {
@@ -1105,6 +1120,13 @@ where
         }
         if not handled {
             let preserve_flags = flags_live_after.get(pos).unwrap_or(false);
+            if allow_clear and preserve_flags and clear.is_none() {
+                if plan_early_clear(func, index, b_id, inst_slice, pos, flags_live_after.as_slice()) is next? do {
+                    code.try_xor_rr32(next.dst, next.dst)!;
+                    reloads.forget(next.dst.raw_u8());
+                    clear = next;
+                }
+            }
             try_emit_mach_inst(
                 func,
                 inst_id,
