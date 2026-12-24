@@ -15271,3 +15271,96 @@ test first_loop_read_stays_below_the_entry_guard_and_respects_prior_failures {
         }
     }
 }
+
+test mem2reg_keeps_backedge_snapshots_of_address_backed_values {
+    var pool = SemanticPool.new();
+    let ty = test_type_i32(pool.ref);
+    let io = [StateChainId.root_io];
+    -- A fresh wide load in the body reuses one physical buffer. The
+    -- previous iteration's bytes must remain available after that load.
+    -- Check both a loop-only use and an additional use after the loop.
+    for mode in 0usize..4usize {
+        let scalar = mode == 0usize;
+        let local = mode == 1usize;
+        let post = mode == 3usize;
+        let width = if scalar { 4u32 } else { 12u32 }
+        var g = FlowGraph.new(test_phys_key(183u32), SymId.empty);
+        let repeat = g.alloc_region_arg_val().unwrap();
+        let source = g.alloc_region_arg_val().unwrap();
+        let initial = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p3, owner_node: null, parent: null,
+            args: g.push_extra_words([repeat.raw_u32(), source.raw_u32(), initial.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        let body = g.append_region(FlowRegionRow {
+            kind: .theta, purity_bound: .p3, owner_node: null, parent: root,
+            args: ExtraSlice.EMPTY, results: g.push_extra_words([repeat.raw_u32()].as_slice()),
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        });
+        let slot = g.append_node(FlowNodeHotRow {
+            op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty,
+            data: width.as(u64),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let ptr = FlowValId.out_at(slot.raw_u32()).unwrap();
+        let next = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: body, result_ty: ty,
+            data: g.encode_packet([source].as_slice(), io.as_slice(), [ty].as_slice(),
+                io.as_slice(), [0u32, width].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let prev = FlowNodeHotRow {
+            op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: body, result_ty: ty,
+            data: g.encode_packet([ptr].as_slice(), io.as_slice(), [ty].as_slice(),
+                io.as_slice(), [0u32, width].as_slice()),
+        }
+        let read = g.append_node(prev, w8_cold(), RuntimeEnvId.empty);
+        let update = g.append_node(FlowNodeHotRow {
+            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: body, result_ty: ty,
+            data: g.encode_packet([ptr, FlowValId.out_at(next.raw_u32()).unwrap()].as_slice(),
+                io.as_slice(), Slice<TypeId>.empty(), io.as_slice(), [0u32, width].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        let theta = g.append_node(FlowNodeHotRow {
+            op: .theta_loop, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet(Slice<FlowValId>.empty(), io.as_slice(), Slice<TypeId>.empty(),
+                io.as_slice(), [body.raw_u32()].as_slice()),
+        }, w8_cold(), RuntimeEnvId.empty);
+        var inner = g.region_row(body).unwrap();
+        inner.owner_node = theta;
+        inner.nodes = if local {
+            g.push_extra_words([next.raw_u32(), update.raw_u32(), read.raw_u32()].as_slice())
+        } else {
+            g.push_extra_words([next.raw_u32(), read.raw_u32(), update.raw_u32()].as_slice())
+        }
+        expect_flow_void(g.try_update_region_row(body, inner));
+        var outer = g.region_row(root).unwrap();
+        var nodes = Vec<u32>.new();
+        nodes.push(slot.raw_u32());
+        if not local {
+            let init = g.append_node(FlowNodeHotRow {
+                op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+                data: g.encode_packet([ptr, initial].as_slice(), io.as_slice(), Slice<TypeId>.empty(),
+                    io.as_slice(), [0u32, width].as_slice()),
+            }, w8_cold(), RuntimeEnvId.empty);
+            nodes.push(init.raw_u32());
+        }
+        nodes.push(theta.raw_u32());
+        if post {
+            var final_read = prev;
+            final_read.region = root;
+            let out = g.append_node(final_read, w8_cold(), RuntimeEnvId.empty);
+            nodes.push(out.raw_u32());
+            outer.results = g.push_extra_words([FlowValId.out_at(out.raw_u32()).unwrap().raw_u32()].as_slice());
+        }
+        outer.nodes = g.push_extra_words(nodes.as_slice());
+        expect_flow_void(g.try_update_region_row(root, outer));
+        verify_flow_graph(g.ref).unwrap();
+        let report = promote_stack_slots_to_ssa(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(report.loop_carried_promoted, if scalar { 1u32 } else { 0u32 });
+        std.panic.assert_eq(g.flags_of(slot).unwrap().is_dead, scalar or local);
+        std.panic.assert_eq(g.flags_of(read).unwrap().is_dead, scalar or local);
+        std.panic.assert_eq(g.flags_of(update).unwrap().is_dead, scalar or local);
+    }
+}

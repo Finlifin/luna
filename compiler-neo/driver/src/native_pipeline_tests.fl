@@ -3999,6 +3999,36 @@ test native_opt_aggregate_return {
     assert_native_tpde_and_max_opt_exit("opt-aggregate_return", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_aggregate_loop_snapshot {
+    let source =
+        "use std.prelude.*;\n"
+        "struct Point { x: u32, y: u32, flags: u32 }\n"
+        "derive Clone, Copy for Point;\n"
+        "\n"
+        "^attrs.compilation.inline_never\n"
+        "fn links(pts: *Vec<Point>) -> u32 {\n"
+        "    var prev = Point { x: 0u32, y: 0u32, flags: 0u32 }\n"
+        "    var sum = 0u32;\n"
+        "    for i in 0usize..pts.len() {\n"
+        "        let p = pts[i].*;\n"
+        "        if p.flags == 1u32 {\n"
+        "            if prev.y != p.y { sum += prev.y; }\n"
+        "            prev = p;\n"
+        "        }\n"
+        "    }\n"
+        "    sum + prev.y\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    var pts = Vec<Point>.new();\n"
+        "    pts.push(Point { x: 0u32, y: 7u32, flags: 1u32 });\n"
+        "    pts.push(Point { x: 0u32, y: 14u32, flags: 1u32 });\n"
+        "    pts.push(Point { x: 0u32, y: 21u32, flags: 1u32 });\n"
+        "    links(pts.ref).as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-aggregate-loop-snapshot", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_aggregate_snapshot_and_guard_continuation {
     let source =
         "struct Row { key: u64, count: u64, total: u64 }\n"

@@ -765,7 +765,6 @@ where
                         }
                         collect_written_slots_in_region(graph, br, slots.as_slice(), written.ref, 0usize)!;
 
-                        -- 只要循环入口已有支配初始化且 theta 端口兼容，任意多个携带槽均可提升（超出 1 个出口走 region_out！）
                         for s in 0usize..slots.len() {
                             continue while not slots[s].*.promotable or not written[s].*;
                             -- A loop-local temporary needs no incoming value
@@ -776,7 +775,14 @@ where
                                 body_outer_read.set(s, false);
                                 continue;
                             }
-                            if not theta_compatible or not defined[s].* {
+                            -- A whole value wider than a scalar is represented by
+                            -- an address into its producer's reusable storage.
+                            -- Carrying that address across a backedge lets the
+                            -- next execution overwrite the previous value, even
+                            -- when an intervening branch forwards it unchanged.
+                            -- Retain the copy unless the fields were split.
+                            let wide_carry = slots[s].*.has_any_load and slots[s].*.width_hint > 8u32;
+                            if not theta_compatible or not defined[s].* or wide_carry {
                                 var info = slots[s].*;
                                 info.promotable = false;
                                 slots.set(s, info);
