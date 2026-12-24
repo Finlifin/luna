@@ -3,6 +3,7 @@ use builtin.fmt.ByteWriter;
 use builtin.mem.NonNull;
 use codec.{JsonDecode, JsonEncode, cursor_result}
 use dom.write_escaped_json_str;
+use fast_num.parse_i64_fast_inline;
 use meta;
 use reader.{
     JsonCursorAlloc,
@@ -756,6 +757,16 @@ where T: Type, requires T :- JsonDecode
 }
 
 ^inline_always
+fn batch_decode_double(p: *u8, e: *u8, out: *f64) -> &p ?*u8 {
+    if f64.try_decode_inline(p, e, out) is next? do { return next; }
+    var value = 0i64;
+    let next? = unsafe { parse_i64_fast_inline(p, e, value.ref) } else { return null; }
+    return null while value == 0i64 and unsafe { p.* } == 45u8;
+    out.* = value.as(f64);
+    next
+}
+
+^inline_always
 pub fn field_match_and_decode_mask(
     reader: *JsonRawReader,
     seen_mask: *u64,
@@ -974,7 +985,23 @@ where requires Type.predicates.is_struct(T)
     const names = meta.reflection.struct_field_names(T);
     const attrs = meta.reflection.struct_field_attributes(T);
     const mask = field_hash_mask(T);
-    inline if mask != 0u64 {
+    inline if grouped_record(T) {
+        -- The reader has already validated the colon. Include both
+        -- quotes so a longer unknown key cannot match a known prefix.
+        if not key.has_escape {
+            if unsafe { key.start_ptr() } is start? do {
+                let quoted = unsafe { start.padding_sub(1usize) }
+                if unsafe { reader.end_ptr().byte_diff(quoted) } >= 16usize {
+                    let lo = unsafe { quoted.read_padding(0, u64, .aligned = false) }
+                    let hi = unsafe { quoted.read_padding(8usize, u64, .aligned = false) }
+                    let bit = compact_field_bit(T, false, lo, hi);
+                    return names.len().as(usize) while bit == 0u64;
+                    return bit.trailing_zeros().as(usize);
+                }
+            }
+        }
+    }
+    inline if mask != 0u64 and not grouped_record(T) {
         const slots = field_hash_slots(T, mask);
         -- The span starts after the opening quote. All keys share it,
         -- so the mask never selects bits from that byte.
@@ -1107,6 +1134,236 @@ where requires Type.predicates.is_struct(T)
 }
 
 {-
+    Use a field's declaration bit for matching, type selection and
+    initialization tracking. One mask per distinct type lets all of its
+    fields share a decoder, even when their offsets are not consecutive.
+-}
+pure comptime fn field_type_mask(subject: Type, target: Type) -> u64 {
+    let types = meta.reflection.struct_field_types(subject);
+    var mask = 0u64;
+    var i: Integer = 0;
+    while i < types.len() {
+        if types[i] == target { mask = mask + comptime_bit_u64(i); }
+        i = i + 1;
+    }
+    mask
+}
+
+pure comptime fn grouped_record(subject: Type) -> bool {
+    let names = meta.reflection.struct_field_names(subject);
+    return false while names.len() < 8 or names.len() > 16 or native_lanes(u64) < 8usize;
+    -- Keep the offsets in two immediates. Check alignment before using
+    -- an offset to form a typed pointer in the general decoder.
+    return false while Type.size_of(subject) > 255usize;
+    let types = meta.reflection.struct_field_types(subject);
+    var i: Integer = 0;
+    var count: Integer = 0;
+    while i < types.len() {
+        let t = types[i];
+        return false while Type.align_of(subject) < Type.align_of(t);
+        return false while Type.field_offset_of(subject, names[i]) % Type.align_of(t) != 0usize;
+        if t == i32 or t == u32 or t == f32 or t == i64 or t == u64 or t == f64 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    -- Amortize the vector comparisons over numeric fields. Sparse
+    -- records and the uniform SIMD layout retain their usual probes.
+    count * 2 >= names.len() and field_hash_mask(subject) != 0u64
+}
+
+pure comptime fn field_offsets(subject: Type, start: Integer) -> u64 {
+    let names = meta.reflection.struct_field_names(subject);
+    var table = 0u64;
+    var i = start + 8;
+    while i > start {
+        i = i - 1;
+        if i < names.len() { table = table * 256u64 + Type.field_offset_of(subject, names[i]).as(u64); }
+    }
+    table
+}
+
+-- The perfect hash indexes up to sixteen four-bit lengths. Bias by one
+-- so that a complete sixteen-byte key fits. Only read a slot after
+-- validating the full key, including the colon.
+pure comptime fn hashed_key_widths(subject: Type) -> u64 {
+    let names = meta.reflection.struct_field_names(subject);
+    let attrs = meta.reflection.struct_field_attributes(subject);
+    let slots = field_hash_slots(subject, field_hash_mask(subject));
+    var widths = 0u64;
+    var i = slots.len();
+    while i > 0 {
+        i = i - 1;
+        widths = widths * 16u64;
+        if slots[i] is j? do {
+            let wire = attr_wire_name(member_attr_obj(attrs, j), names[j]);
+            widths = widths + (baked_key_len(wire, 0u8) - 1u64);
+        }
+    }
+    widths
+}
+
+-- Compare both halves in parallel. The hash builder excludes skipped
+-- fields and ambiguous names, so at most one active lane can match.
+^inline_always
+fn compact_field_bit(comptime T: Type, comptime colon: bool, lo: u64, hi: u64) -> u64
+where requires Type.predicates.is_struct(T)
+{
+    const names = meta.reflection.struct_field_names(T);
+    const attrs = meta.reflection.struct_field_attributes(T);
+    const lanes: usize = if names.len() <= 8 { 8usize } else { 16usize }
+    var lows = Simd<u64, lanes>.splat(0u64);
+    var highs = Simd<u64, lanes>.splat(0u64);
+    var low_masks = Simd<u64, lanes>.splat(0u64);
+    var high_masks = Simd<u64, lanes>.splat(0u64);
+    inline for i in 0..names.len() {
+        const wire = attr_wire_name(member_attr_obj(attrs, i), names[i]);
+        const width = if colon { baked_key_len(wire, 0u8) } else { pack_quoted_str_len(wire) }
+        const first = if colon { pack_baked_key_word(wire, 0u8, 0) } else { pack_quoted_str_word(wire, 0) }
+        const second = if colon { pack_baked_key_word(wire, 0u8, 1) } else { pack_quoted_str_word(wire, 1) }
+        const lane = i.as(usize);
+        lows = lows.with(lane, first).unwrap();
+        highs = highs.with(lane, second).unwrap();
+        low_masks = low_masks.with(lane, pack_baked_key_mask(width, 0)).unwrap();
+        high_masks = high_masks.with(lane, pack_baked_key_mask(width, 1)).unwrap();
+    }
+    let a = Simd<u64, lanes>.splat(lo).bit_and(low_masks).eq(lows);
+    let b = Simd<u64, lanes>.splat(hi).bit_and(high_masks).eq(highs);
+    const active = comptime_low_bits_u64(names.len());
+    builtin.math.bit_and(a.bit_and(b).to_bitmask(), active)
+}
+
+{-
+    A signed probe consumes at most eight decimal digits. Its magnitude
+    fits every 32/64-bit integer, and floating targets convert directly
+    from the integer in their own precision. Leave negative zero and
+    negative unsigned inputs to the exact type's normal decoder.
+-}
+^inline_always
+fn try_short_integer(
+    comptime T: Type,
+    start: *u8,
+    end: *u8,
+    bit: u64,
+    target: *u8,
+) -> &start ?*u8 {
+    const floats = field_type_mask(T, f32);
+    const doubles = field_type_mask(T, f64);
+    const wide = field_type_mask(T, i64) + field_type_mask(T, u64) + doubles;
+    const narrow = field_type_mask(T, i32) + field_type_mask(T, u32) + floats;
+    return null while builtin.math.bit_and(bit, wide + narrow) == 0u64;
+    var val = 0i64;
+    let next? = unsafe { parse_i64_fast_inline(start, end, val.ref) } else { return null; }
+    const unsigned = field_type_mask(T, u32) + field_type_mask(T, u64);
+    let neg = unsafe { start.* } == 45u8;
+    let disallowed = (val == 0i64).select(bit, unsigned);
+    return null while builtin.math.bit_and(neg.select(bit, 0u64), disallowed) != 0u64;
+    let num = (builtin.math.bit_and(bit, doubles) != 0u64).select(val.as(f64).to_bits(), val'bitvec.as(u64));
+    let raw = (builtin.math.bit_and(bit, floats) != 0u64).select(val.as(f32).to_bits().as(u64), num);
+    -- BMI2 targets are little-endian. For a narrow field both stores
+    -- address its low word, written last. Neither touches a neighbor.
+    let upper = (builtin.math.bit_and(bit, wide) != 0u64).select(4usize, 0usize);
+    unsafe {
+        target.write_padding(upper, raw'bitvec[32..64].as(u32), .aligned = false);
+        target.write_padding(0, raw'bitvec[0..32].as(u32), .aligned = false);
+    }
+    next
+}
+
+^inline_always
+fn decode_typed_field(
+    comptime T: Type,
+    reader: *JsonRawReader,
+    target: *u8,
+    seen: *u64,
+    bit: u64,
+    depth: usize,
+    max_depth: usize,
+) -> !DeserializeErr void
+where requires Type.predicates.is_struct(T)
+{
+    const names = meta.reflection.struct_field_names(T);
+    inline for i in 0..names.len() {
+        const sym: Symbol = names.get(i).unwrap();
+        inline if Type.predicates.has_field(T, sym) {
+            const F = meta.structs.FieldType(T, sym);
+            const group = field_type_mask(T, F);
+            inline if lowest_bit(group) == comptime_bit_u64(i) {
+                if builtin.math.bit_and(bit, group) != 0u64 {
+                    let ptr = unsafe { target.cast_ptr(F) }
+                    return field_match_and_decode_mask(reader, seen, bit, ptr, depth, max_depth);
+                }
+            }
+        }
+    }
+}
+
+-- Keep the ordered batch loop independent of unordered decoder size.
+^attrs.compilation.inline_never
+fn grouped_fields(
+    reader: *JsonRawReader,
+    at_start: bool,
+    dst: *T,
+    seen: *u64,
+    depth: usize,
+    max_depth: usize,
+) -> &(reader.pos.*, reader.end.*) !DeserializeErr void
+where T: Type, requires Type.predicates.is_struct(T)
+{
+    const names = meta.reflection.struct_field_names(T);
+    const mask = field_hash_mask(T);
+    const widths = hashed_key_widths(T);
+    const low = field_offsets(T, 0);
+    const high = field_offsets(T, 8);
+    let end = reader.end_ptr();
+    var first = at_start;
+    while true {
+        let p = reader.position();
+        var bit = 0u64;
+        if unsafe { end.byte_diff(p) } >= 17usize and unsafe { p.* } == first.select(123u8, 44u8) {
+            let key = unsafe { p.padding_add(1usize) }
+            let lo = unsafe { key.read_padding(0, u64, .aligned = false) }
+            let hi = unsafe { key.read_padding(8usize, u64, .aligned = false) }
+            bit = compact_field_bit(T, true, lo, hi);
+            if bit != 0u64 {
+                let hash = unsafe { std.simd.x86.pext64(lo, mask) }
+                let shift = hash.as(u32).wrapping_shl(2u32);
+                let size = builtin.math.bit_and(widths.wrapping_shr(shift), 15u64).as(usize).wrapping_add(1usize);
+                reader.set_position(unsafe { key.padding_add(size) });
+            }
+        }
+        if bit == 0u64 {
+            if first { reader.expect_lbrace()!; }
+            let idx? = read_field_index(T, reader, first)! else { return; }
+            first = false;
+            if idx == names.len().as(usize) {
+                reader.skip_value(depth, max_depth)!;
+                continue;
+            }
+            bit = 1u64.wrapping_shl(idx.as(u32));
+        }
+        first = false;
+        return error DeserializeErr.DuplicateField while builtin.math.bit_and(seen.*, bit) != 0u64;
+        let offsets = (bit > 255u64).select(high, low);
+        let shift = builtin.math.bit_and(bit.trailing_zeros().as(u32), 7u32).wrapping_shl(3u32);
+        let offset = builtin.math.bit_and(offsets.wrapping_shr(shift), 255u64).as(usize);
+        let target = unsafe { dst.padding_add(offset).cast_ptr(u8) }
+        let next = if depth < max_depth { try_short_integer(T, reader.position(), end, bit, target) } else { null }
+        if next is np? do {
+            reader.set_position(np);
+            seen.* = builtin.math.bit_or(seen.*, bit);
+        } else {
+            decode_typed_field(T, reader, target, seen, bit, depth, max_depth)!;
+        }
+        let pos = reader.position();
+        if unsafe { end.byte_diff(pos) } > 0usize and unsafe { pos.* } == 125u8 {
+            reader.set_position(unsafe { pos.padding_add(1usize) });
+            return;
+        }
+    }
+}
+
+{-
     Match the separator and the full key before advancing. Keeping the
     field pointer and presence bit constant at the match site avoids a
     second dispatch through the field index. A miss consumes nothing.
@@ -1186,6 +1443,9 @@ pub fn decode_fields(
 ) -> &(reader.pos.*, reader.end.*) !DeserializeErr void
 where T: Type, requires Type.predicates.is_struct(T)
 {
+    inline if grouped_record(T) {
+        return grouped_fields<T>(reader, at_start, dst, seen_mask, next_depth, max_depth);
+    }
     const field_names = meta.reflection.struct_field_names(T);
     const field_attrs = meta.reflection.struct_field_attributes(T);
     const field_count = field_names.len();
@@ -2081,7 +2341,15 @@ pub derive fn from_json for Deserialize<.json> {
                                             },
                                         }
                                         let np = kp match {
-                                            kp_p? => batch_decode_val(kp_p, e, fptr, next_depth, max_depth),
+                                            kp_p? => {
+                                                -- An integer-valued float should not end the ordered
+                                                -- batch and enter the grouped decoder mid-record.
+                                                inline if grouped_record(Self) and meta.structs.FieldType(Self, sym) == f64 {
+                                                    batch_decode_double(kp_p, e, fptr)
+                                                } else {
+                                                    batch_decode_val(kp_p, e, fptr, next_depth, max_depth)
+                                                }
+                                            },
                                             null => null,
                                         }
                                         np match {
