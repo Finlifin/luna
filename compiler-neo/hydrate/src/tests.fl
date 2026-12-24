@@ -520,6 +520,10 @@ test emit_real_linux_x86_64_exit_group_42_and_prove_path2_equals_path3 {
     std.panic.assert(out_p3.peak_payload_bytes <= stream_cfg.mem_budget_bytes);
     std.panic.assert_eq(out_p3.dwarf_stats.cu_count, 2usize);
 
+    -- Only STN_UNDEF, the entry and its live target belong in .symtab.
+    std.panic.assert_eq(out_p2_a.layout.symtab_size, 3u64 * 24u64);
+    std.panic.assert_eq(out_p2_a.layout.strtab_size, 1u64 + 7u64 + 9u64);
+
     -- 3. Verify emitted ELF64 headers, PHDRs (ZERO PT_INTERP!), entry vaddr, and patched `call get_code` rel32!
     let elf = out_p2_a.bytes.as_slice();
     std.panic.assert_eq(elf[0usize].*, 0x7Fu8);

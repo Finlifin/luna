@@ -461,9 +461,23 @@ pub fn layout_collected_link_graph(
         .try_push(
             Elf64SymEntry { name_off: 0u32, info: 0u8, other: 0u8, shndx: 0u16, value: 0u64, size: 0u64 },
         )!;
+    var emitted_symbols = 0usize;
     var sym_str_offs = Vec<u32>.try_with_capacity(symtab.len())!;
     for i in 0usize..symtab.len() {
         let slot = symtab.slot_ref(GlobalSymId.from_index(i).unwrap()).unwrap();
+        -- Keep global IDs stable for relocations. A discarded definition
+        -- has no address and must not alias the first byte of the segment.
+        if slot.winner_cgu() is wc? do {
+            let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+            if gidx < total_secs and not placed.get(gidx).unwrap().alive {
+                sym_str_offs.try_push(0u32)!;
+                continue;
+            }
+        } else if not live_sym_flags.get(i).unwrap() {
+            sym_str_offs.try_push(0u32)!;
+            continue;
+        }
+        emitted_symbols += 1usize;
         let name = strings.get(slot.name.*).unwrap_or("");
         let off = strtab.len().as(u32);
         sym_str_offs.try_push(off)!;
@@ -486,7 +500,7 @@ pub fn layout_collected_link_graph(
         }
     }
 
-    let symtab_bytes = ((1usize + symtab.len()) * 24usize).as(u64);
+    let symtab_bytes = ((1usize + emitted_symbols) * 24usize).as(u64);
     let elf_layout =
         compute_elf64_layout(
             config.base_vaddr,
@@ -567,6 +581,7 @@ pub fn layout_collected_link_graph(
         } else {
             sym_plt_vaddrs.try_push(0u64)!;
         }
+        continue while sym_str_offs.get(i).unwrap() == 0u32;
         let info = when {
             shndx == elf_layout.text_shndx => 0x12u8,
             shndx == 0u16 => 0x10u8,
