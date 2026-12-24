@@ -254,6 +254,7 @@ fn expand(
     diags: *Vec<CompilerDiag>,
     .structural_markers: Slice<DeclId> = Slice<DeclId>.empty(),
     .only_file: ?source_map.FileId = null,
+    .first_application_file: usize = 0usize,
 ) -> !DriverErr Vec<FileHir> {
     var strategies = Vec<Strategy>.new();
     var next = 0u32;
@@ -283,8 +284,10 @@ fn expand(
         }
     }
 
+    -- Mounted strategy providers still contribute names and declaration
+    -- identities. Their own applications already belong to the image.
     var additions = Vec<FileHir>.new();
-    for i in 0usize..files.len() {
+    for i in first_application_file..files.len() {
         let file = files[i];
         if only_file is target? do {
             continue while file.file.* != target;

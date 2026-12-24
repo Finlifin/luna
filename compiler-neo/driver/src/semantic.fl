@@ -653,6 +653,7 @@ where
         }
     }
 
+    let paths = module_paths<scope.ref>(fc)!;
     let pre_user_count = all_files.len();
     all_files.append(user_files.ref);
 
@@ -661,14 +662,18 @@ where
         let markers =
             mounted_structural_markers(
                 fc,
-                project,
-                upstream_files.as_slice(),
+                scope.ref,
+                metadata.std_pkg,
+                paths.as_slice(),
                 item_records.as_slice(),
                 links.as_slice(),
             );
         var generated =
             derivations
-                .expand(fc, all_files.as_slice(), problems.ref, .structural_markers = markers.as_slice())!;
+                .expand(
+                    fc, all_files.as_slice(), problems.ref, .structural_markers = markers.as_slice(),
+                    .first_application_file = pre_user_count,
+                )!;
         var user_problem = false;
         while problems.pop() is d? do {
             if scope.tree.module_for_file(d.primary.file) is mod_id? do {
@@ -800,7 +805,6 @@ where
     for i in 0usize..project.packages.len() {
         names.push(project.packages[i].name.*);
     }
-    let paths = module_paths<scope.ref>(fc)!;
     let features = native_attrs.target_feature_names(project.target_features.*);
     let snapshot = luna_elab.BuildInputs.capture(
         fc, project.build_mode.*, .enabled = features.as_slice(),
@@ -947,8 +951,9 @@ fn collect_structural_markers(
 
 fn mounted_structural_markers(
     fc: *Fcu,
-    project: *Project,
-    upstream_files: Slice<pipeline_session.UpstreamFileEntry>,
+    scope: *luna_resolve.ResolvedPackageSet,
+    standard: ?luna_base.PackageId,
+    paths: Slice<SymId>,
     item_records: Slice<Tuple<u32, SymId, DeclId, u32>>,
     links: Slice<?DeclId>,
 ) -> Vec<DeclId> {
@@ -966,40 +971,23 @@ fn mounted_structural_markers(
         }
     }
     return out while not out.is_empty();
-    let send_sym = fc.strings.lookup("Send");
-    let sync_sym = fc.strings.lookup("Sync");
-    return out while send_sym.is_none() and sync_sym.is_none();
-    for ui in 0usize..upstream_files.len() {
-        let pkg_idx = upstream_files[ui].pkg.*.index();
-        continue while pkg_idx >= project.packages.len();
-        continue while fc.strings.get(project.packages[pkg_idx].name.*).unwrap_or("") != "std";
-        let range = upstream_files[ui].range.*;
-        for off in 0u32..range.len {
-            let fcu_decl? = DeclId.new(range.start + off) else { continue; }
-            let meta = fc.metadata(fcu_decl)! {
-                _ => continue,
-            }
-            continue while not meta.exported;
-            var matched = false;
-            if send_sym is ss? do {
-                if meta.name == ss {
-                    matched = true;
-                }
-            }
-            if sync_sym is sy? do {
-                if meta.name == sy {
-                    matched = true;
-                }
-            }
-            continue while not matched;
-            for idx in 0usize..links.len() {
-                if links[idx].* == fcu_decl {
-                    if DeclId.new(idx.as(u32)) is res_decl? do {
-                        out.push(res_decl);
-                    }
-                    break;
-                }
-            }
+    -- Older images can lack marker protocol records. Resolve the
+    -- canonical declarations in the same module as the source path.
+    -- Avoid decoding every exported header in the standard library.
+    let pkg? = standard else { return out; }
+    let names = [fc.strings.lookup("Send"), fc.strings.lookup("Sync")];
+    for i in 0usize..scope.tree.modules.len() {
+        let node = scope.tree.modules.get(i).unwrap();
+        continue while node.pkg != pkg or fc.strings.get(paths.get(i).unwrap()).unwrap_or("") != "std.sync.marker";
+        for k in 0usize..2usize {
+            let name? = names[k].* else { continue; }
+            let binding? = scope.tree.local(node.id, name) else { continue; }
+            let .decl(id) = binding.target else { continue; }
+            let (origin, symbol)? = scope.tree.canonical_decl(id) else { continue; }
+            continue while origin != node.id or symbol != name or id.index() >= links.len();
+            let decl? = links[id.index()].* else { continue; }
+            let meta = fc.metadata(decl)! { _ => continue, }
+            if meta.exported and meta.name == name { out.push(id); }
         }
     }
     out
