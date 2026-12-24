@@ -13596,6 +13596,54 @@ test frame_forwarding_crosses_only_unique_incoming_edges_and_preserves_extension
     }
 }
 
+test frame_forwarding_follows_control_order_and_stops_at_partial_overwrites {
+    for partial in [false, true] {
+        var f = MachFunc.new(SymId.empty);
+        let start = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
+        let join = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
+        let middle = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
+        let source = f.new_vreg(.gpr64).unwrap();
+        let result = f.new_vreg(.gpr64).unwrap();
+        let slot = f.add_spill_slot(
+            SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .local_var },
+        ).unwrap();
+        let frame = MachOperand.slot_ref(slot, .gpr64);
+        let zero = MachOperand.imm_i32(0i32);
+        var writes = MachInstFlags.empty();
+        writes.has_mem_write = true;
+        let store = f.push_inst(X86MachOp.mov_mr64.code(), [
+            frame, MachOperand.use_reg(source, .gpr64), zero,
+        ].as_slice(), .flags = writes).unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        let enter = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(middle)].as_slice(), .flags = term).unwrap();
+        var body = Vec<MachInstId>.new();
+        if partial {
+            body.push(f.push_inst(X86MachOp.mov_mi8.code(), [
+                frame, zero, MachOperand.imm_i32(1i32),
+            ].as_slice(), .flags = writes).unwrap());
+        }
+        body.push(f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(join)].as_slice(), .flags = term).unwrap());
+        var reads = MachInstFlags.empty();
+        reads.has_mem_read = true;
+        let load = f.push_inst(X86MachOp.mov_rm64.code(), [
+            MachOperand.def_reg(result, .gpr64), frame, zero,
+        ].as_slice(), .flags = reads).unwrap();
+        let empty = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(start, [store, enter].as_slice(), [source].as_slice(),
+            [middle].as_slice(), blocks, empty).unwrap();
+        f.set_block_contents(middle, body.as_slice(), empty,
+            [join].as_slice(), [start].as_slice(), empty).unwrap();
+        f.set_block_contents(join, [load].as_slice(), empty, blocks, [middle].as_slice(), empty).unwrap();
+        try_fold_frame_bases(f.ref, .forward = true).unwrap();
+        std.panic.assert_eq(f.inst_row(load).unwrap().flags.has_mem_read, partial);
+        std.panic.assert_eq(f.block_inst_slice(start).len(), partial.select(2usize, 1usize));
+    }
+}
+
 test frame_forwarding_keeps_stores_observed_in_successors {
     var f = MachFunc.new(SymId.empty);
     let first = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();

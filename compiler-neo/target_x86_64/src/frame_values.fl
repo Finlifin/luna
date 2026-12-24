@@ -38,7 +38,7 @@ pure fn width_of(op: X86MachOp) -> u32 {
 
 -- Every instruction before the final branch pair dominates both
 -- successors with one incoming edge. Verify the targets as well as
--- the recorded CFG. Never carry facts through a join or a backedge.
+-- the recorded CFG. Do not cross joins, loop headers or self edges.
 fn unique_predecessor(func: *MachFunc<.A = A, .allocator = alloc>, bi: usize) -> ?usize
 where A :- Allocator, quote alloc: lift *A
 {
@@ -47,7 +47,7 @@ where A :- Allocator, quote alloc: lift *A
     let preds = func.block_pred_slice(block);
     return null while preds.len() != 1usize;
     let pred = preds[0usize].*;
-    return null while pred.index() >= bi;
+    return null while pred.index() == bi;
     let succs = func.block_succ_slice(pred);
     return null while succs.is_empty() or succs.len() > 2usize;
     let insts = func.block_inst_slice(pred);
@@ -119,6 +119,47 @@ where A :- Allocator, quote alloc: lift *A
         _ => X86MachOp.mov_rr64,
     }
     return (op, src);
+}
+
+-- A continuation may be allocated before the branch that fills its
+-- result. On a table miss, walk a short distance in control-flow order,
+-- starting at the load itself so a collision cannot hide a newer store.
+-- Only eligible locals reach this path, with no address escapes and no
+-- accesses spanning two words. Stop even on partial writes to this word.
+fn preceding_store(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: usize,
+    before: usize,
+    slot: u32,
+    offset: u32,
+    width: u32,
+) -> ?Tuple<X86MachOp, MachOperand>
+where A :- Allocator, quote alloc: lift *A
+{
+    var bi = block;
+    var pos = before;
+    var budget = 32usize;
+    for _ in 0usize..4usize {
+        let start = func.blocks[bi].insts.start_usize();
+        while pos > start {
+            return null while budget == 0usize;
+            budget -= 1usize;
+            pos -= 1usize;
+            let row = func.inst_row(func.block_insts[pos].*)?;
+            continue while not row.flags.has_mem_write or row.operands.len_usize() != 3usize;
+            let base = row.operands.start_usize();
+            let mem = func.operands[base].*;
+            continue while mem.role != .mem_slot or mem.payload != slot;
+            let off = func.operands[base + 2usize].payload.*;
+            continue while off / 8u32 != offset / 8u32;
+            return null while off != offset or width_of(X86MachOp.from_code(row.opcode)?) < width;
+            return replacement(func, func.operands[base + 1usize].*, width);
+        }
+        bi = unique_predecessor(func, bi)?;
+        return null while bi == block;
+        pos = func.blocks[bi].insts.end_usize();
+    }
+    null
 }
 
 fn try_forward_frame_values(
@@ -205,7 +246,7 @@ where
                 continue;
             }
             let dst = func.operands[start].*;
-            let rewrite = if words[index].* is prior? do {
+            var rewrite = if words[index].* is prior? do {
                 if (prior.block == bi or predecessor == prior.block)
                     and prior.slot == base.payload and prior.offset == off
                     and prior.width >= width and dst.role == .def_vreg and dst.reg_class == .gpr64
@@ -213,6 +254,9 @@ where
                     replacement(func, prior.src, width)
                 } else { null }
             } else { null }
+            if rewrite.is_none() and predecessor.is_some() and dst.role == .def_vreg and dst.reg_class == .gpr64 {
+                rewrite = preceding_store(func, bi, pos, base.payload, off, width);
+            }
             if rewrite is pair? do {
                 let (op, src) = pair;
                 row.opcode = op.code();
