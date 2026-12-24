@@ -1,0 +1,52 @@
+use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use isa.IsaFeatureMask;
+use isel.X86MachOp;
+use luna_base.SymId;
+use luna_flow_ir.FlowScalarConvKind;
+use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachOperand, PReg, PhysLoc, VReg}
+use luna_pipeline.HydrateGroupId;
+use std.prelude.*;
+use tests.{assert_bytes_eq, make_test_cgu_key}
+
+test scalar_unsigned_loop_conversion_clears_only_unobserved_merge_lanes {
+    for mode in 0usize..5usize {
+        var f = MachFunc.new(SymId.empty);
+        let depth = if mode == 1usize { 0u16 } else { 1u16 }
+        let block = f.add_block(.loop_depth = depth, .is_cold = mode == 2usize).unwrap();
+        let x = f.new_vreg(.gpr64).unwrap();
+        let d = f.new_vreg(.vec128).unwrap();
+        f.assign_vreg(x, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+        f.assign_vreg(d, PhysLoc.from_reg(PReg.vec_reg(0u8).unwrap())).unwrap();
+        let args = [
+            MachOperand.def_reg(d, .vec128), MachOperand.use_reg(x, .gpr64),
+            MachOperand.imm_i32(FlowScalarConvKind.u64_to_f32.code().as(i32)), MachOperand.imm_i32(1i32),
+        ];
+        let count = if mode == 3usize { 3usize } else { 4usize }
+        let id = f.push_inst(X86MachOp.float_conv.code(), args.as_slice().slice(0usize, count).unwrap()).unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(block, [id, ret].as_slice(), regs, blocks, blocks, regs).unwrap();
+        let features = if mode == 4usize { IsaFeatureMask.x86_64_v3() } else { IsaFeatureMask.x86_64_v4() }
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary, features: features,
+        }).unwrap();
+        let start = out.product.header.bb_layout.get(block.index()).unwrap().rel_offset.as(usize);
+        let .native_sections { sections, ... } = out.product.payload.ref else {
+            std.panic.panic("expected native code");
+        }
+        let b = sections[0usize].bytes.as_slice();
+        if mode == 0usize {
+            assert_bytes_eq(b.slice(start, start + 10usize).unwrap(), [
+                0xC5u8, 0xF9u8, 0xEFu8, 0xC0u8, 0x62u8, 0xF1u8, 0xFEu8, 8u8, 0x7Bu8, 0xC0u8,
+            ].as_slice());
+        } else if mode == 4usize {
+            assert_bytes_eq(b.slice(start, start + 3usize).unwrap(), [0x48u8, 0x85u8, 0xC0u8].as_slice());
+        } else {
+            assert_bytes_eq(b.slice(start, start + 6usize).unwrap(),
+                [0x62u8, 0xF1u8, 0xFEu8, 8u8, 0x7Bu8, 0xC0u8].as_slice());
+        }
+    }
+}

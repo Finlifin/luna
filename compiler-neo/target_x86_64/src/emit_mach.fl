@@ -25,6 +25,7 @@ use fixup.LabelId;
 use isa.IsaFeatureMask;
 use isel.X86MachOp;
 use luna_base.{Digest128, DiskHandle, deliver_domain_alloc}
+use luna_flow_ir.FlowScalarConvKind;
 use luna_mach_ir.{
     EditMove,
     FrameLayout,
@@ -71,7 +72,7 @@ use luna_pipeline.{
     SectionToc,
     SymbolVisibility,
 }
-use regs.{CondCode, Gpr64}
+use regs.{CondCode, Gpr64, XmmReg}
 use setcc.{EarlyClear, plan_early_clear}
 use relax.{LayoutEdit, try_record_branches}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
@@ -995,6 +996,26 @@ impl ReloadState {
     }
 }
 
+-- VCVTUSI2SS/SD merges the previous destination above the low
+-- scalar. Only break that dependency for fresh scalar-only results.
+fn scalar_merge_destination(
+    func: *MachFunc<.A = FA, .allocator = fa>, id: MachInstId,
+) -> ?XmmReg
+where FA :- Allocator, quote fa: lift *FA
+{
+    let row = func.inst_row(id)?;
+    return null while row.opcode != X86MachOp.float_conv.code() or row.flags.is_cold;
+    let ops = func.inst_operands(id);
+    return null while ops.len() != 4usize or ops[0usize].role.* != .def_vreg
+        or ops[0usize].reg_class.* != .vec128 or ops[1usize].reg_class.* != .gpr64
+        or ops[2usize].role.* != .imm32 or ops[3usize].role.* != .imm32 or ops[3usize].payload.* != 1u32;
+    let kind = FlowScalarConvKind.from_code(ops[2usize].payload.*)?;
+    return null while not (kind matches .u64_to_f32 or .u64_to_f64);
+    let dst = operand_phys_reg(func, ops[0usize].*)?;
+    return null while dst.bank_bits() != 1u8;
+    XmmReg.from_u8(dst.hw_index())
+}
+
 fn try_emit_block_body(
     func: *MachFunc<.A = FA, .allocator = fa>,
     index: Slice<usize>,
@@ -1053,6 +1074,8 @@ where
     }
     var scratch = ScalarScratch {}
     var reloads = ReloadState {}
+    let meta = func.blocks.get(bi).unwrap();
+    let break_merge = use_vex and code.avx512f.* and meta.loop_depth != 0u16 and not meta.is_cold;
     var clear: ?EarlyClear = null;
     let allow_clear = has_setcc and not (plan matches .hoist { pos: _, target: _ });
     for pos in 0usize..n_inst {
@@ -1125,6 +1148,11 @@ where
                     code.try_xor_rr32(next.dst, next.dst)!;
                     reloads.forget(next.dst.raw_u8());
                     clear = next;
+                }
+            }
+            if break_merge {
+                if scalar_merge_destination(func, inst_id) is dst? do {
+                    code.try_vpxor_xxx(dst, dst, dst)!;
                 }
             }
             try_emit_mach_inst(

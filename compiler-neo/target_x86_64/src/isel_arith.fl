@@ -2226,16 +2226,22 @@ where
             let dst = self.try_get_node_vreg(out_slot, cls)!;
             var flags = MachInstFlags.empty();
             flags.defs_flags = true;
+            -- An optional fourth immediate records that no consumer
+            -- observes the merged upper lanes of this scalar result.
+            let disposable = keep and self.features.avx512f.*
+                and (kind matches .u64_to_f32 or .u64_to_f64);
+            let operands = [
+                MachOperand.def_reg(dst, cls),
+                MachOperand.use_reg(s_r, self.func.vreg_class(s_r).unwrap()),
+                MachOperand.imm_i32(conv_kind.as(i32)),
+                MachOperand.imm_i32(1i32),
+            ];
+            let end = if disposable { 4usize } else { 3usize }
             let id = self
                 .func
                 .try_push_inst(
                     X86MachOp.float_conv.code(),
-                    [
-                        MachOperand.def_reg(dst, cls),
-                        MachOperand.use_reg(s_r, self.func.vreg_class(s_r).unwrap()),
-                        MachOperand.imm_i32(conv_kind.as(i32)),
-                    ]
-                        .as_slice(),
+                    operands.as_slice().slice(0usize, end).unwrap(),
                     .flags = flags,
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
