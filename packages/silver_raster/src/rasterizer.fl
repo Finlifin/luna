@@ -752,11 +752,21 @@ impl RasterCanvas {
                 and (y1 - y0).as(f32) == rect.height
         {
             self.image_bytes.clear();
+            -- pixel_bounds gives a nonempty region inside the checked
+            -- RGBA allocation, so both the pitch and span fit in usize.
+            let pitch = self.width.*.as(usize) * 4usize;
             let length = (x1 - x0).as(usize) * 4usize;
-            let source = self.fb.rgba_bytes();
-            for y in y0..y1 {
-                let off = (y.as(usize) * self.width.*.as(usize) + x0.as(usize)) * 4usize;
-                self.image_bytes.extend_from_slice(source.slice(off, off + length).unwrap());
+            let total = length * (y1 - y0).as(usize);
+            if length == pitch {
+                let off = y0.as(usize) * pitch;
+                self.image_bytes.extend_from_slice(self.fb.rgba_bytes().slice(off, off + total).unwrap());
+            } else {
+                self.image_bytes.reserve(total);
+                let left = x0.as(usize) * 4usize;
+                for y in y0..y1 {
+                    let off = y.as(usize) * pitch + left;
+                    self.image_bytes.extend_from_slice(self.fb.rgba_bytes().slice(off, off + length).unwrap());
+                }
             }
             self.image_rect.* = rect;
             self.image_key.* = paint;

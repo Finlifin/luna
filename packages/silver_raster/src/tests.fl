@@ -370,6 +370,27 @@ test monochrome_odd_levels_damage_and_tint {
     check(canvas.pixel_srgb(3u32, 2u32)[0].* == 240u8 and canvas.pixel_srgb(3u32, 2u32)[1].* == 0u8);
 }
 
+test monochrome_full_width_cache_starts_below_first_row {
+    var atlas = GlyphAtlas.new(8u32, 64u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let pixels = [16u8, 72u8, 128u8, 240u8];
+    let image = monochrome.Monochrome.load(atlas.ref, 2u32, 2u32, pixels.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let paint = image.paint(Rect.new(0.0f32, 0.0f32, 1.0f32, 1.0f32));
+    var canvas = RasterCanvas.new(2u32, 3u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let rect = Rect.new(0.0f32, 1.0f32, 2.0f32, 2.0f32);
+    canvas.blit_luma(atlas.ref, rect, 0.0f32, paint);
+    canvas.clear(LinearColor.from_hex(0u32, 1.0f32));
+    canvas.blit_luma(atlas.ref, rect, 0.0f32, paint);
+    check(canvas.pixel_srgb(0u32, 0u32)[0].* == 0u8);
+    check(canvas.pixel_srgb(0u32, 1u32)[0].* == 16u8);
+    check(canvas.pixel_srgb(1u32, 2u32)[0].* == 240u8);
+}
+
 test custom_mesh_grain_and_halo {
     let gradient = color.MeshGradient {
         top_left: 0u32,
