@@ -11286,6 +11286,54 @@ test direct_result_projections_keep_only_unaliased_words_in_registers {
     }
 }
 
+test direct_result_relay_checks_active_bytes_before_forwarding {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let st = [StateChainId.root_io];
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    -- Three or four registers, a partial final word, a short error
+    -- payload and a caller with an extra inactive register.
+    for bytes in [24u32, 32u32, 19u32, 25u32, 17u32] {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY,
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let call = g.append_node(FlowNodeHotRow {
+            op: .apply_direct, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet(Slice<FlowValId>.empty(), st.as_slice(), [ty].as_slice(),
+                st.as_slice(), [0u32, FLOW_RET_ABI_GPRS, bytes].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let value = FlowValId.out_at(call.raw_u32()).unwrap();
+        let active = if bytes == 25u32 { 8u32 } else { bytes }
+        let total = if bytes == 17u32 { 32u32 } else { bytes }
+        let exit = g.append_node(FlowNodeHotRow {
+            op: .early_exit, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([value].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                st.as_slice(), [FLOW_RET_ABI_GPRS, active, total].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        row.nodes = g.push_extra_words([call.raw_u32(), exit.raw_u32()].as_slice());
+        row.results = g.push_extra_words([value.raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        var mf = lower_flow_to_mach_x86(g.ref, IselConfig {}).unwrap();
+        let direct = active == total;
+        std.panic.assert_eq(mf.spill_slot_count(), if direct { 0usize } else { 1usize });
+        let block = mf.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+        let last = block[block.len() - 1usize].*;
+        std.panic.assert_eq(mf.inst_row(last).unwrap().opcode, X86MachOp.ret.code());
+        std.panic.assert_eq(mf.inst_operands(last).len(), (total.as(usize) + 7usize) / 8usize);
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(mf.ref, target).unwrap();
+        verify_allocation(mf.ref, target).unwrap();
+    }
+}
+
 test private_result_registers_respect_width_and_convention {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();

@@ -796,6 +796,13 @@ where
             insts.try_push(add_id)!;
         }
         if word_count > 1usize {
+            -- Stack arguments can prevent a sibling jump. After restoring
+            -- the argument area, keep a matching private result in the
+            -- return registers when the following exit forwards it whole.
+            if ret_abi == FLOW_RET_ABI_GPRS and tail_ret_abi == ret_abi {
+                self.try_emit_return_words(bb, returned.as_slice().slice(0usize, word_count).unwrap())!;
+                return;
+            }
             if word_count == 2usize {
                 if capture is dest? do {
                     let lo = self.try_copy_gpr(insts, ret0)!;

@@ -1978,6 +1978,16 @@ where
             return null while rv != out_fv;
             let exit_ret_abi = graph.packet_aux(epkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR);
             return null while exit_ret_abi == FLOW_RET_ABI_SRET;
+            if exit_ret_abi == FLOW_RET_ABI_GPRS {
+                -- Equal ABI tags do not imply equal register counts. A
+                -- short error path must still clear inactive words.
+                let call = graph.decode_packet(nid)?;
+                let bytes = graph.packet_aux(call, 2usize)?;
+                return null while graph.op_of(nid) != .apply_direct
+                    or graph.packet_aux(call, 1usize) != FLOW_RET_ABI_GPRS
+                    or graph.packet_aux(epkt, 1usize) != bytes
+                    or graph.packet_aux(epkt, 2usize) != bytes;
+            }
             return exit_ret_abi;
         }
         return null while not in_tail_pos or row.kind == .theta;
