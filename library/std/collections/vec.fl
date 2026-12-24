@@ -1111,6 +1111,10 @@ where
 {
     assoc Err: Type = AllocErr;
 
+    spec fn spare_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
     fn write_byte(*self, byte: u8) -> !AllocErr void
     where
         outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer(), .heap) and system(),

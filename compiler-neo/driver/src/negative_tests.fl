@@ -2813,3 +2813,17 @@ test symbolic_view_forwarding_preserves_both_spec_and_receiver {
     repair(7304u16, distinct.as_str(), same.as_str());
     repair(7304u16, whole.as_str(), same.as_str());
 }
+
+test vector_spare_views_expire_on_reservation {
+    let setup =
+        "use builtin.fmt.ByteWriter; use std.prelude.*; "
+        "pub fn main() -> i32 { var bytes = Vec<u8>.new(); unsafe { "
+        "let _ = bytes.ref.reserve_spare(2usize)! { _ => return 1, } ";
+    let acquire = "let p? = bytes.ref.spare_ptr() else { return 2; } ";
+    let grow = "let _ = bytes.ref.reserve_spare(65536usize)! { _ => return 3, } ";
+    let finish =
+        "p.* = 42u8; bytes.ref.advance_spare(1usize); } bytes[0usize].*.as(i32) }";
+    let stale = std.fmt.format("{}{}{}{}", setup, acquire, grow, finish);
+    let fresh = std.fmt.format("{}{}{}{}", setup, grow, acquire, finish);
+    repair(7302u16, stale.as_str(), fresh.as_str(), .sysroot = "library");
+}
