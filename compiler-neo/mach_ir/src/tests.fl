@@ -432,6 +432,36 @@ test tier_b_bounded_unison_joint_solves_tiny_kernel_and_respects_fuel {
     verify_allocation(f.ref, target).unwrap();
 }
 
+test unison_does_not_count_a_producer_latency_twice {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let block = f.add_block(.exec_weight = 100u32, .loop_depth = 1u16).unwrap();
+    let a = f.new_vreg(.gpr64).unwrap();
+    let b = f.new_vreg(.gpr64).unwrap();
+    let c = f.new_vreg(.gpr64).unwrap();
+    -- Two three-cycle producers compete for one port. Only the second
+    -- feeds a one-cycle consumer, so it should issue first.
+    let independent = f.push_inst(2u16, [MachOperand.def_reg(a, .gpr64)].as_slice()).unwrap();
+    let producer = f.push_inst(2u16, [MachOperand.def_reg(b, .gpr64)].as_slice()).unwrap();
+    let consumer = f.push_inst(1u16, [
+        MachOperand.def_reg(c, .gpr64), MachOperand.use_reg(b, .gpr64),
+    ].as_slice()).unwrap();
+    f.set_block_contents(
+        block, [independent, producer, consumer].as_slice(), Slice<VReg>.empty(),
+        Slice<MachBlockId>.empty(), Slice<MachBlockId>.empty(), Slice<VReg>.empty(),
+    ).unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let cutoff = solve_unison_block(
+        f.ref, block, target, .zen4_5, test_sched_desc, .cfg = UnisonConfig { max_search_nodes: 2u64 },
+    ).unwrap();
+    std.panic.assert(cutoff matches .fallback);
+    std.panic.assert_eq(f.block_inst_slice(block)[0usize].*, independent);
+    std.panic.assert(f.assigned_loc(b).is_none());
+    let result = solve_unison_block(f.ref, block, target, .zen4_5, test_sched_desc).unwrap();
+    std.panic.assert(result matches .optimal { makespan: 4u32, nodes_explored: _, frame: _ });
+    std.panic.assert_eq(f.block_inst_slice(block)[0usize].*, producer);
+    verify_allocation(f.ref, target).unwrap();
+}
+
 test tier_c_spills_under_tight_regs_and_verifier_catches_injected_clobber_bug {
     var strings = StringPool.new();
     let sym = strings.intern("demo.pressure_and_verify").unwrap();

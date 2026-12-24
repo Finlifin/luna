@@ -45,6 +45,46 @@ where
     n > 0usize and n <= cfg.max_insts and func.vreg_count() <= cfg.max_vregs
 }
 
+struct Candidate {
+    local: usize,
+    desc: SchedInstDesc,
+    clobbers: Array<u32, 4usize>,
+    tail_cycles: u32,
+}
+
+derive Clone, Copy for Candidate;
+
+-- DDG edges go from earlier instructions to later ones. Count the time
+-- from issue to completion along each path, including the final result.
+-- An edge latency measures the delay between issues, so adding the
+-- producer's latency again would overestimate the bound.
+fn prioritize(candidates: *Vec<Candidate>, ddg: *MachDdg) {
+    var i = candidates.len();
+    while i > 0usize {
+        i -= 1usize;
+        var item = candidates.get(i).unwrap();
+        let out = ddg.outgoing(i);
+        for j in 0usize..out.len() {
+            let edge = out[j].*;
+            let tail = candidates.get(edge.to_local.as(usize)).unwrap().tail_cycles;
+            item.tail_cycles = item.tail_cycles.max(edge.latency.as(u32) + tail);
+        }
+        candidates.set(i, item);
+    }
+    -- Blocks are bounded and usually short. Preserve source order for ties.
+    for k in 1usize..candidates.len() {
+        let item = candidates.get(k).unwrap();
+        var pos = k;
+        while pos > 0usize {
+            let prior = candidates.get(pos - 1usize).unwrap();
+            break while prior.tail_cycles >= item.tail_cycles;
+            candidates.set(pos, prior);
+            pos -= 1usize;
+        }
+        candidates.set(pos, item);
+    }
+}
+
 struct SearchState {
     nodes_explored: u64,
     fuel_exhausted: bool,
@@ -52,6 +92,12 @@ struct SearchState {
     has_incumbent: bool,
     best_order: Vec<usize>,
     best_vreg_reg: Vec<?PReg>,
+    candidates: Vec<Candidate>,
+    -- Recursive branches share the buffers and restore each suffix on
+    -- backtracking, including when the search runs out of fuel.
+    saved_uses: Vec<Tuple<usize, u32>>,
+    assigned: Vec<usize>,
+    saved_ready: Vec<Tuple<usize, u32>>,
 }
 
 fn search_joint(
@@ -59,7 +105,6 @@ fn search_joint(
     insts: Slice<MachInstId>,
     ddg: *MachDdg,
     target: RegTargetConfig,
-    desc_of: fn(u16) -> SchedInstDesc,
     vreg_affinity: *Vec<?VReg>,
     cfg: UnisonConfig,
     step: usize,
@@ -68,7 +113,7 @@ fn search_joint(
     rem_in: *Vec<u16>,
     rem_uses: *Vec<u32>,
     ready_cyc: *Vec<u32>,
-    bank_used: *Array<u32, 4usize>,
+    entry_banks: Array<u32, 4usize>,
     table: X64ReservationTable,
     cur_makespan: u32,
     state: *SearchState,
@@ -97,46 +142,28 @@ fn search_joint(
         return;
     }
 
-    -- Collect ready candidates sorted by critical-path height desc (best-first pruning).
-    var ready = Vec<usize>.new();
-    for u in 0usize..n {
-        if rem_in.get(u).unwrap() == 0u16 {
-            var already = false;
-            for j in 0usize..cur_order.len() {
-                if cur_order.get(j).unwrap() == u {
-                    already = true;
-                    break;
-                }
-            }
-            if not already {
-                ready.push(u);
-            }
-        }
-    }
-
-    for ri in 0usize..ready.len() {
+    for ri in 0usize..n {
         return while state.fuel_exhausted.*;
-        let u = ready.get(ri).unwrap();
-        let iid = insts[u].*;
-        let row = func.inst_row(iid).unwrap();
-        let d = desc_of(row.scheduling_key());
-        let ops = func.inst_operands(iid);
-
-        var next_table = table;
-        let issue_cyc = next_table.earliest_issue(ready_cyc.get(u).unwrap(), d.uops, d.port_mask);
+        let item = state.candidates.get(ri).unwrap();
+        let u = item.local;
+        continue while rem_in.get(u).unwrap() != 0u16;
+        let d = item.desc;
+        let issue_cyc = table.earliest_issue(ready_cyc.get(u).unwrap(), d.uops, d.port_mask);
         let finish_cyc = issue_cyc + d.latency.as(u32);
-        let lb = finish_cyc + ddg.height.get(u).unwrap().as(u32);
+        let lb = issue_cyc + item.tail_cycles;
 
         -- Branch-and-bound lower-bound prune against incumbent makespan.
         continue while finish_cyc > cfg.max_cycles;
         continue while state.has_incumbent.* and lb >= state.best_makespan.*;
 
+        let ops = func.inst_operands(insts[u].*);
+        var next_table = table;
         next_table.advance_to(issue_cyc);
         next_table.reserve(issue_cyc, d.uops, d.port_mask);
 
         -- Save & update register allocation state (diffn non-overlap + fixed/tied/clobber soundness).
-        let saved_bank = bank_used.*;
-        var saved_rem_uses = Vec<Tuple<usize, u32>>.new();
+        var bank_used = entry_banks;
+        let use_base = state.saved_uses.len();
         var input_mask = Array<u32, 4usize>.from_repeat(0u32);
         var feasible = true;
 
@@ -162,7 +189,7 @@ fn search_joint(
                         feasible = false;
                     }
                     let old_rem = rem_uses.get(ui).unwrap();
-                    saved_rem_uses.push((ui, old_rem));
+                    state.saved_uses.push((ui, old_rem));
                     if old_rem > 0u32 {
                         let nr = old_rem - 1u32;
                         rem_uses.set(ui, nr);
@@ -183,7 +210,7 @@ fn search_joint(
 
         -- Enforce explicit `.clobber_preg` and call caller-saved clobbers against live-across regs.
         if feasible {
-            let clobber_mask = compute_inst_clobber_mask(func, iid, target);
+            let clobber_mask = item.clobbers;
             for bk in 0usize..4usize {
                 if builtin.math.bit_and(bank_used[bk].*, clobber_mask[bk].*) != 0u32 {
                     feasible = false;
@@ -192,7 +219,7 @@ fn search_joint(
             }
         }
 
-        var assigned_defs = Vec<usize>.new();
+        let def_base = state.assigned.len();
         if feasible {
             for oi in 0usize..ops.len() {
                 let op = ops[oi].*;
@@ -291,7 +318,7 @@ fn search_joint(
 
                 if picked is pr? do {
                     cur_vreg_reg.set(di, pr);
-                    assigned_defs.push(di);
+                    state.assigned.push(di);
                     if rem_uses.get(di).unwrap() > 0u32 {
                         let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
                         bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
@@ -305,13 +332,16 @@ fn search_joint(
 
         if feasible {
             cur_order.push(u);
-            var saved_ready = Vec<Tuple<usize, u32>>.new();
+            -- A scheduled node has no remaining predecessors. Mark it
+            -- unavailable until this branch has been unwound.
+            rem_in.set(u, u16.MAX);
+            let ready_base = state.saved_ready.len();
             let out_len = ddg.outgoing(u).len();
             for ei in 0usize..out_len {
                 let e = ddg.outgoing(u)[ei].*;
                 let v = e.to_local.as(usize);
                 let old_rc = ready_cyc.get(v).unwrap();
-                saved_ready.push((v, old_rc));
+                state.saved_ready.push((v, old_rc));
                 let arr = issue_cyc + e.latency.as(u32);
                 if arr > old_rc {
                     ready_cyc.set(v, arr);
@@ -325,7 +355,6 @@ fn search_joint(
                 insts,
                 ddg,
                 target,
-                desc_of,
                 vreg_affinity,
                 cfg,
                 step + 1usize,
@@ -341,28 +370,23 @@ fn search_joint(
             );
 
             -- Undo DDG successor updates.
-            for ei in 0usize..out_len {
-                let v = ddg.outgoing(u)[ei].*.to_local.as(usize);
+            while state.saved_ready.len() > ready_base {
+                let (v, old_rc) = state.saved_ready.pop().unwrap();
                 rem_in.set(v, rem_in.get(v).unwrap() + 1u16);
-            }
-            for si in 0usize..saved_ready.len() {
-                let (v, old_rc) = saved_ready.get(si).unwrap();
                 ready_cyc.set(v, old_rc);
             }
+            rem_in.set(u, 0u16);
             let _ = cur_order.pop();
         }
 
         -- Undo register & rem_uses state.
-        for di in 0usize..assigned_defs.len() {
-            cur_vreg_reg.set(assigned_defs.get(di).unwrap(), null);
+        while state.assigned.len() > def_base {
+            cur_vreg_reg.set(state.assigned.pop().unwrap(), null);
         }
-        var ri_u = saved_rem_uses.len();
-        while ri_u > 0usize {
-            ri_u -= 1usize;
-            let (ui, old_r) = saved_rem_uses.get(ri_u).unwrap();
+        while state.saved_uses.len() > use_base {
+            let (ui, old_r) = state.saved_uses.pop().unwrap();
             rem_uses.set(ui, old_r);
         }
-        bank_used.* = saved_bank;
     }
 }
 
@@ -418,10 +442,18 @@ where
     }
     let insts = inst_ids.as_slice();
     let n = insts.len();
-    var lats = Vec<u16>.new();
+    var lats = Vec<u16>.with_capacity(n);
+    var candidates = Vec<Candidate>.with_capacity(n);
     for i in 0usize..n {
         let op = func.inst_row(insts[i].*).unwrap().scheduling_key();
-        lats.push(desc_of(op).latency.as(u16));
+        let d = desc_of(op);
+        lats.push(d.latency.as(u16));
+        candidates.push(Candidate {
+            local: i,
+            desc: d,
+            clobbers: compute_inst_clobber_mask(func, insts[i].*, target),
+            tail_cycles: d.latency.as(u32),
+        });
     }
     let ddg = build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = false, .target = target)! {
         _ => return .fallback,
@@ -541,14 +573,19 @@ where
         ready_cyc.push(0u32);
     }
 
-    var cur_order = Vec<usize>.new();
+    prioritize(candidates.ref, ddg.ref);
+    var cur_order = Vec<usize>.with_capacity(n);
     var state = SearchState {
         nodes_explored: 0u64,
         fuel_exhausted: false,
         best_makespan: u32.MAX,
         has_incumbent: false,
-        best_order: Vec<usize>.new(),
-        best_vreg_reg: Vec<?PReg>.new(),
+        best_order: Vec<usize>.with_capacity(n),
+        best_vreg_reg: Vec<?PReg>.with_capacity(vc),
+        candidates: candidates,
+        saved_uses: Vec<Tuple<usize, u32>>.with_capacity(n),
+        assigned: Vec<usize>.with_capacity(n),
+        saved_ready: Vec<Tuple<usize, u32>>.with_capacity(ddg.edge_count()),
     }
 
     let vreg_affinity = compute_vreg_affinities(func);
@@ -558,7 +595,6 @@ where
         insts,
         ddg.ref,
         target,
-        desc_of,
         vreg_affinity.ref,
         cfg,
         0usize,
@@ -567,7 +603,7 @@ where
         rem_in.ref,
         rem_uses.ref,
         ready_cyc.ref,
-        bank_used.ref,
+        bank_used,
         table,
         0u32,
         state.ref,
