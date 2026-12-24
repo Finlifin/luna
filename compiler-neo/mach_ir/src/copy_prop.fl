@@ -361,20 +361,22 @@ where
     -- Keep all successor arities intact until every edge is compacted.
     -- (Crucial because `block_edge_args_for_succ` sums `block_param_slice(succ).len()`!)
     for from_i in 0usize..n_blocks {
-        let from_id = MachBlockId.from_index(from_i).unwrap();
         let blk = func.blocks.get(from_i).unwrap();
-        let succs = func.block_succ_slice(from_id);
+        let succs = blk.succs;
         let ea_start = blk.edge_args.start_usize();
         var read_off: usize = ea_start;
         var write_off: usize = ea_start;
 
-        for si in 0usize..succs.len() {
-            let target = succs[si].*;
-            let params = func.block_param_slice(target);
-            let n_p = params.len();
+        -- Keep offsets across edge edits instead of borrowing a sibling
+        -- buffer through the write. Parameter ranges stay fixed here.
+        for si in succs.start_usize()..succs.end_usize() {
+            let target = func.block_succs.get(si).unwrap();
+            let params = func.blocks.get(target.index()).unwrap().params;
+            let n_p = params.len_usize();
             for pi in 0usize..n_p {
                 let raw_arg = func.edge_args.get(read_off + pi).unwrap();
-                if param_keep[params[pi].*.index()].* {
+                let param = func.block_params.get(params.start_usize() + pi).unwrap();
+                if param_keep[param.index()].* {
                     let new_arg = resolve_subst(param_subst, raw_arg);
                     if new_arg != raw_arg {
                         rewritten += 1u32;
