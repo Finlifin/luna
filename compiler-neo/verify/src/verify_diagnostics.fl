@@ -19,6 +19,7 @@ struct Context {
     source: DeclSource,
     hir: ?*FileHir,
     sig: ?*Signature,
+    scope: ?graphs.ClosureScope = null,
 }
 
 derive Clone, Copy for Context;
@@ -83,6 +84,17 @@ impl Context {
         if p.root == .stack {
             return null while p.ordinal.as(usize) >= all.len();
             return LocalIdx.new(p.ordinal);
+        }
+        if self.scope is closure? do {
+            let i = p.ordinal.as(usize);
+            if p.root == .param {
+                return null while i >= closure.parameters.len_usize();
+                return LocalIdx.new(self.body.extra_slice().get(closure.parameters.start_usize() + i)?);
+            }
+            if p.root == .env_param {
+                let _ty = alias_domain.scoped_formal(self.body, p.root, p.ordinal, closure)?;
+                return LocalIdx.new(self.body.extra_slice().get(closure.captures.start_usize() + 4usize * i)?);
+            }
         }
         if p.root == .env_param {
             let env = self.body.env_params_slice();
@@ -238,6 +250,9 @@ impl Context {
 
     fn dependency(self, p: Place) -> String {
         let path = self.path(p);
+        if self.scope.is_some() and p.root == .env_param {
+            return std.fmt.format("capture `{}`", path.as_str());
+        }
         p.root match {
             .param or .env_param => std.fmt.format("parameter `{}`", path.as_str()),
             .stack => std.fmt.format("local `{}`", path.as_str()),
@@ -749,8 +764,21 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
     }
 }
 
-fn memory(ctx: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
+fn enclosing_closure(body: *BodyIr, site: ExprId) -> ?graphs.ClosureScope {
+    let map = cfg.build_cfg(body)! { _ => return null, }
+    let region = map.owner.get(site.index())??;
+    let literal = map.regions.get(region)?.closure?;
+    let node = BodyExprView<.body = body> { id: literal }
+    let .closure(c) = node else { return null; }
+    graphs.ClosureScope { parameters: c.parameters, captures: c.captures }
+}
+
+fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
+    var ctx = context;
     let fact = issue.fact;
+    if fact.place.root == .env_param or issue.alias.is_some() {
+        ctx.scope = enclosing_closure(ctx.body, issue.id);
+    }
     let owner = ctx.dependency(fact.place);
     let place = owner.as_str();
     let op = ctx.footprint(fact);
@@ -844,15 +872,14 @@ fn memory(ctx: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
                 std.fmt.format("killing {} may invalidate {} here", ctx.dependency(other).as_str(), place);
             label(d.ref, ctx.span(id), relation.as_str());
 
-            let hint =
-                std
-                    .fmt
-                    .format(
-                        "declare `requires separated({}, {})` if the two inputs are disjoint",
-                        ctx.path(fact.place).as_str(),
-                        ctx.path(other).as_str(),
-                    );
-            help(d.ref, hint.as_str());
+            if not other.overlaps(fact.place) and ctx.scope.is_none() {
+                let hint = std.fmt.format(
+                    "declare `requires separated({}, {})` if the two inputs are disjoint",
+                    ctx.path(fact.place).as_str(),
+                    ctx.path(other).as_str(),
+                );
+                help(d.ref, hint.as_str());
+            }
         } else {
             label(d.ref, ctx.span(id), text);
         }

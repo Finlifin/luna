@@ -43,6 +43,7 @@ struct Analysis {
     root: ExprId,
     scalar_signature: ?TermId = null,
     local_arms: Vec<?ExprId> = Vec<?ExprId>.new(),
+    bindings: Vec<PointerBinding> = Vec<PointerBinding>.new(),
     async_arm: ?ExprId = null,
     captures: ExtraSlice = ExtraSlice.EMPTY,
     escaping_exit: bool = false,
@@ -1909,6 +1910,103 @@ impl Analysis {
     }
 }
 
+-- A closure's environment is not a new source of arbitrary aliases.
+-- Preserve the storage identity of immutable address bindings without
+-- importing the factory's effects into the deferred body.
+struct PointerBinding {
+    value: ?ExprId = null,
+    exposed: bool = false,
+}
+
+derive Clone, Copy for PointerBinding;
+
+fn index_bindings(body: *BodyIr) -> Vec<PointerBinding> {
+    var slots = Vec<PointerBinding>.with_capacity(body.locals_slice().len());
+    for i in 0usize..body.locals_slice().len() {
+        slots.push(PointerBinding { exposed: body.locals_slice()[i].is_mutable.* });
+    }
+    for i in 0usize..body.expr_count() {
+        let op = body.ops_slice()[i].*;
+        continue while not (op matches .let_op or .assign_local or .address_of);
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let node = BodyExprView<.body = body> { id: id }
+        node match {
+            .local_write(.bind { local, value }) => {
+                continue while local.index() >= slots.len();
+                let slot = slots[local.index()];
+                if slot.value.is_some() {
+                    slot.exposed.* = true;
+                }
+                slot.value.* = value;
+            },
+            .local_write(.assign { local, ... }) => {
+                if local.index() < slots.len() {
+                    slots[local.index()].exposed.* = true;
+                }
+            },
+            .memory(.unary { op: .address_of, value }) => {
+                let target = BodyExprView<.body = body> { id: value }
+                if target is .local_read(local) do {
+                    if local.index() < slots.len() {
+                        slots[local.index()].exposed.* = true;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    slots
+}
+
+fn capture_address(
+    body: *BodyIr,
+    bindings: Slice<PointerBinding>,
+    id: ExprId,
+    depth: u32,
+) -> ?Place {
+    return null while depth >= Place.MAX_DEPTH or id.index() >= body.expr_count();
+    let node = BodyExprView<.body = body> { id: id }
+    node match {
+        .local_read(local) => {
+            let binding = bindings.get(local.index())?;
+            return null while binding.exposed;
+            let meta = body.locals_slice().get(local.index())?;
+            if meta.is_param and not meta.is_env_param {
+                return Place.local(body, local)! { _ => return null, }
+            }
+            capture_address(body, bindings, binding.value?, depth + 1u32)
+        },
+        .memory(.unary { op: .address_of, value }) => {
+            let target = BodyExprView<.body = body> { id: value }
+            let .local_read(local) = target else { return null; }
+            -- Pattern payloads need not have independent storage.
+            return null while bindings.get(local.index())?.value.is_none();
+            Place { root: .stack, ordinal: local.raw_u32() }
+        },
+        .memory(.field { pointer, index, ... }) => {
+            let origin = capture_address(body, bindings, pointer, depth + 1u32)?;
+            origin.project(index, id)! { _ => return null, }
+        },
+        _ => null,
+    }
+}
+
+fn capture_origin(ctx: *Analysis, scope: graphs.ClosureScope, i: usize, local: LocalIdx) -> ?Place {
+    let body = ctx.body.*;
+    let ty = alias_domain.scoped_formal(body, .env_param, i.as(u32), scope)?;
+    return null while ctx.fc.*.pool.tag_of(ty.core) != .pointer;
+    let binding = ctx.bindings.get(local.index())?;
+    return null while binding.exposed;
+    let at = scope.captures.start_usize() + 4usize * i;
+    let init = ExprId.new(body.extra_slice().get(at + 3usize)?);
+    let meta = body.locals_slice().get(local.index())?;
+    if init.is_none() and meta.is_param and not meta.is_env_param {
+        return Place.local(body, local)! { _ => return null, }
+    }
+    let value = if init is explicit? do { explicit } else { binding.value? }
+    capture_address(body, ctx.bindings.as_slice(), value, 0u32)
+}
+
 fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
     let count = ctx.body.*.locals_slice().len();
     var start = DependencyGraph {}
@@ -1920,7 +2018,8 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
         let v = BodyExprView<.body = body> { id: expr }
         let .closure(c) = v else { return error VerifyErr.CfgMalformed; }
         ctx.captures.* = c.captures;
-        ctx.output.resources.scope.* = graphs.ClosureScope { parameters: c.parameters, captures: c.captures }
+        let scope = graphs.ClosureScope { parameters: c.parameters, captures: c.captures }
+        ctx.output.resources.scope.* = scope;
 
         for i in 0usize..c.parameters.len_usize() {
             let slot =
@@ -1938,6 +2037,8 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
         for i in 0usize..c.captures.len_usize() / 4usize {
             let slot = ctx.capture(i.as(u32))!;
             return error VerifyErr.CfgMalformed while slot.index() >= ctx.body.*.locals_slice().len();
+            let origin = capture_origin(ctx, scope, i, slot);
+            ctx.output.resources.capture_origins.push(origin);
 
             let local = ctx.body.*.locals_slice()[slot.index()].*;
             if not local.is_comptime and carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*) {
@@ -2359,6 +2460,10 @@ fn analyze(
                 break;
             }
         }
+    }
+
+    if cfg.regions.len() > 1usize {
+        ctx.bindings = index_bindings(body);
     }
 
     -- Closure bodies have independent entry states. Keep per-call flags

@@ -2878,6 +2878,7 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
     local_place: Place,
     .drop_trait: ?DeclId = null,
     .scope: ?graphs.ClosureScope = null,
+    .whole_stack: bool = false,
 ) -> bool {
     let direct_ok =
         local_place.indirect == 0u32
@@ -2890,6 +2891,11 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
     return false while not resolve_place_storage(fc, body, local_place, sq.ref, .allow_stack = true, .scope = scope);
     let .direct_slot { ty: sq_ty, owner_ty: sq_owner_ty } = sq.region else { return false; }
     let rt_owner = resolve_in_env(fc.pool, sq_owner_ty, sq.owner_env.as_slice());
+    if whole_stack {
+        return false while local_place.root != .stack or local_place.depth != 0u32;
+        let local? = body.locals_slice().get(local_place.ordinal.as(usize)) else { return false; }
+        return false while local.ty.core != rt_owner.core or not rt_owner.env.is_empty();
+    }
     return false while not rt_owner.env.is_empty()
         and term_mentions_bound_index(fc.pool, rt_owner.core, null, 0u32);
     var skip_param_owning = false;
@@ -2910,8 +2916,16 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
     let q_read_only_view = memory_flow.read_only_view_type(fc, sq_ty);
     for i in 0usize..p_elems.len() {
         let e_p = p_elems[i].*;
+        -- A pointer formal can point into a larger buffer element. An
+        -- address of an entire stack object cannot. Still reject any
+        -- element that fits inside the object or its reachable storage.
+        let overlaps = if whole_stack {
+            type_contains_aliasing_subobject(fc, rt_owner.core, e_p, empty, 0u32, .target_env = p_elem_env)
+        } else {
+            subobject_pair_may_alias(fc, e_p, rt_owner.core, .a_env = p_elem_env)
+        }
         return false while (q_read_only_view and buffer_elem_may_back_str(fc, e_p, p_elem_env))
-            or subobject_pair_may_alias(fc, e_p, rt_owner.core, .a_env = p_elem_env)
+            or overlaps
             or any_target_aliased_by(fc, e_p, leaf_ptrs.as_slice(), .outer_env = p_elem_env)
             or container_owns_buffer_of_elem(
                 fc,

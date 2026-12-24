@@ -20,6 +20,7 @@ derive Clone, Copy for ClosureScope;
 struct ResourceGraph {
     aliases: alias_domain.AliasMemo = alias_domain.AliasMemo {},
     scope: ?ClosureScope = null,
+    capture_origins: Vec<?Place> = Vec<?Place>.new(),
     facts: Vec<Fact> = Vec<Fact>.new(),
     sites: Vec<ExprId> = Vec<ExprId>.new(),
     obligations: Vec<Fact> = Vec<Fact>.new(),
@@ -386,6 +387,19 @@ impl ResourceGraph {
 
     fn separated(*self, a: Place, b: Place, .fc: ?*luna_fcu.Fcu = null) -> bool {
         return true while a.disjoint(b);
+        -- Direct fields of proven distinct addresses remain disjoint.
+        -- Following a stored pointer invalidates that proof.
+        if
+            a.root == .env_param and b.root == .env_param and a.ordinal != b.ordinal
+                and a.indirect == 0u32 and b.indirect == 0u32
+                and a.projection.is_none() and b.projection.is_none()
+        {
+            if self.capture_origins.get(a.ordinal.as(usize)).unwrap_or(null) is first? do {
+                if self.capture_origins.get(b.ordinal.as(usize)).unwrap_or(null) is second? do {
+                    return true while first.disjoint(second);
+                }
+            }
+        }
         return true while not a.overlaps(b)
             and (stateless_global_singleton(fc, a) or stateless_global_singleton(fc, b));
         view_relations.separated(self.obligations.as_slice(), a, b)
@@ -1192,9 +1206,18 @@ impl DependencyGraph {
                                 .alloc_only = alloc_only,
                                 .scope = scope,
                             );
+                        if link.structural and link.capture_entry and link.place.root == .env_param
+                            and link.place.depth == 0u32 and p.indirect != 0u32
+                        {
+                            if proof.capture_origins.get(link.place.ordinal.as(usize)).unwrap_or(null) is origin? do {
+                                continue while alias_domain.typed_buffer_disjoint_from_direct_local_ordered(
+                                    unit, ir, p, origin,
+                                    .scope = scope, .drop_trait = proof.drop_trait.*, .whole_stack = true,
+                                );
+                            }
+                        }
                     }
                 }
-                link.alias = p;
             }
             if layout_only {
                 let owner? = link.layout_owner else { continue; }
@@ -1203,6 +1226,9 @@ impl DependencyGraph {
                 }
             } else if link.killed.is_none() {
                 link.killed = at;
+                if p != link.place {
+                    link.alias = p;
+                }
             }
             self.edges.set(i, link);
         }

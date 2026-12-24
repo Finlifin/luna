@@ -1429,3 +1429,108 @@ test implicit_pointer_capture_keeps_its_private_origin_but_rejects_the_same_targ
     std.panic.assert(captured_pointer_separation(true, .copies = 3usize) matches error VerifyErr.SeparationUnproven(_));
     std.panic.assert(captured_pointer_separation(true) matches error VerifyErr.SeparationUnproven(_));
 }
+
+-- Both pointers are captured by value. Only immutable bindings with a
+-- single known source identify the address used by the deferred call.
+fn deferred_pointer_separation(same: bool, .mutable: bool = false, .expose: bool = false) -> !VerifyErr void {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let external = fc.decls.add(.exported = true);
+    let empty = TypeRef.pure_core(TermId.ty_unit);
+    let word = TypeRef.pure_core(TermId.ty_usize);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, word.core.raw_u32()));
+    var b = BodyIrBuilder.new(fc.decls.add());
+    var scalar = param(word);
+    scalar.is_param = false;
+    scalar.is_mutable = true;
+    let x = b.push_local(scalar).unwrap();
+    let y = b.push_local(scalar).unwrap();
+    var alias = param(ptr);
+    alias.is_param = false;
+    let left = b.push_local(alias).unwrap();
+    alias.is_mutable = mutable;
+    let right = b.push_local(alias).unwrap();
+    var pre = Vec<luna_body_ir.ExprId>.new();
+    for local in [x, y] {
+        let zero = b.push_expr(RawOp.lit_u64, 0u64, word);
+        pre.push(b.push_expr(RawOp.let_op, pack2(local.raw_u32(), zero.raw_u32()), empty));
+    }
+    for local in [left, right] {
+        let slot = if same or local == left { x } else { y }
+        let value = b.local_read(slot).unwrap();
+        let addr = b.push_expr(RawOp.address_of, value.raw_u32().as(u64), ptr);
+        pre.push(b.push_expr(RawOp.let_op, pack2(local.raw_u32(), addr.raw_u32()), empty));
+    }
+    if expose {
+        let pp = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, ptr.core.raw_u32()));
+        let value = b.local_read(right).unwrap();
+        pre.push(b.push_expr(RawOp.address_of, value.raw_u32().as(u64), pp));
+    }
+    let required = Fact {
+        action: .separated,
+        place: Place { root: .param, ordinal: 0u32 },
+        target: Place { root: .param, ordinal: 1u32 },
+    }
+    var encoded = Vec<u32>.new();
+    required.encode(encoded.ref);
+    std.panic.assert(fc.decls.set_contract(external, encoded.as_slice()));
+    let signature = [empty.core.raw_u32(), 0u32];
+    let sig = TypeRef.pure_core(fc.pool.intern(RawTermTag.function, 0u32, signature.as_slice()));
+    let target = b.push_expr(RawOp.function, external.raw_u32().as(u64), sig);
+    let a = b.push_expr(RawOp.capture_read, 0u64, ptr);
+    let c = b.push_expr(RawOp.capture_read, 1u64, ptr);
+    let call = b.call(target, [a, c].as_slice(), empty).unwrap();
+    let packet = [
+        BodyOperand.word(0u32), .word(2u32),
+        .local(left), .ty(ptr), .absent,
+        .local(right), .ty(ptr), .absent,
+    ];
+    let literal = b.packet_expr(RawOp.closure, .expr(call), packet.as_slice(), sig).unwrap();
+    pre.push(literal);
+    let result = b.push_expr(RawOp.lit_u64, 0u64, word);
+    let root = b.block(pre.as_slice(), result, word).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let _ = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+}
+
+test deferred_pointer_capture_preserves_only_proven_stack_separation {
+    deferred_pointer_separation(false).unwrap();
+    std.panic.assert(deferred_pointer_separation(true) matches error VerifyErr.SeparationUnproven(_));
+    std.panic.assert(deferred_pointer_separation(false, .mutable = true) matches error VerifyErr.SeparationUnproven(_));
+    std.panic.assert(deferred_pointer_separation(false, .expose = true) matches error VerifyErr.SeparationUnproven(_));
+}
+
+test a_whole_stack_slot_cannot_be_an_interior_field_of_a_buffer_element {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let storage = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(storage, [TermId.ty_usize, TermId.ty_usize].as_slice()));
+    let pair = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(pair, [TermId.ty_u32, TermId.ty_u32].as_slice()));
+    let pair_ty = pool.alloc_term(RawTermTag.nominal_nullary, pair.raw_u32());
+    for element in [pair_ty, TermId.ty_u32] {
+        let buffer = pool.intern(
+            RawTermTag.nominal,
+            0u32,
+            [storage.raw_u32(), 0u32, element.raw_u32()].as_slice(),
+        );
+        let recv = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, buffer.raw_u32()));
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let source = b.push_local(param(recv)).unwrap();
+        var slot = param(TypeRef.pure_core(TermId.ty_u32));
+        slot.is_param = false;
+        let field = b.push_local(slot).unwrap();
+        let root = b.local_read(source).unwrap();
+        let body = b.finish(root).unwrap();
+        let owner = Place { root: .param, ordinal: 0u32 }
+        let kill = owner.project(0u32, root).unwrap().pointee(root).unwrap();
+        let local = Place { root: .stack, ordinal: field.raw_u32() }
+        std.panic.assert(not alias_domain.typed_buffer_disjoint_from_direct_local(fc, body.ref, kill, local));
+        std.panic.assert_eq(
+            alias_domain.typed_buffer_disjoint_from_direct_local_ordered(fc, body.ref, kill, local, .whole_stack = true),
+            element == pair_ty,
+        );
+    }
+}
