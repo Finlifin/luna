@@ -20,6 +20,7 @@ use luna_flow_ir.{
     FlowIntBinOp,
     FlowNodeHotRow,
     FlowNodeId,
+    FlowOpKind,
     FlowValId,
 }
 use luna_mach_ir.{MachInstFlags, MachInstId, MachOperand, PReg, RegClass, VReg}
@@ -1069,6 +1070,24 @@ where
             return error X86CodegenErr.MalformedFlowGraph;
         }
 
+        -- A logical shift discards exactly the swapped high input word.
+        -- BSWAP r32 also clears the upper half of the result. Keep the
+        -- original swap for shared uses and arithmetic shifts.
+        if bin_op == .bit_shr and self.node_const_u64_of(rhs_v) == 32u64
+            and lhs_v.is_node_out() and self.node_use_count.get(lhs_v.slot_index()) == 1u32
+        {
+            let producer = FlowNodeId.from_index(lhs_v.slot_index()).ok_or(X86CodegenErr.MalformedFlowGraph)!;
+            if graph.op_of(producer) == FlowOpKind.int_unary {
+                let swap = graph.decode_packet(producer).ok_or(X86CodegenErr.MalformedFlowGraph)!;
+                if graph.packet_aux(swap, 0usize) == 5u32 {
+                    let arg = graph.packet_val_in(swap, 0usize).ok_or(X86CodegenErr.MalformedFlowGraph)!;
+                    let src = self.try_get_val_vreg(arg, RegClass.gpr64)!;
+                    self.try_emit_bit_unary(insts, X86MachOp.bswap_r32, dst, src)!;
+                    self.node_is_zext32.set(out_slot, true);
+                    return;
+                }
+            }
+        }
         if bin_op == .bit_sar or bin_op == .bit_shr {
             let fused =
                 self.try_lower_shl32_right_shift_fusion(insts, bin_op, lhs_v, rhs_v, dst, out_slot)!;
@@ -1543,6 +1562,26 @@ where
         }
     }
 
+    fn try_emit_bit_unary(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        op: X86MachOp,
+        dst: VReg,
+        src: VReg,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let tmp = self.try_copy_gpr(insts, src)!;
+        var flags = MachInstFlags.empty();
+        flags.is_two_addr = true;
+        let ops = [
+            MachOperand.def_reg(dst, RegClass.gpr64),
+            MachOperand.tied_use(tmp, RegClass.gpr64, 0u8),
+        ];
+        let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
     fn try_lower_int_unary(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -1676,18 +1715,7 @@ where
             1u32 or 5u32 => {
                 -- `not` and `bswap` do NOT modify RFLAGS on x86-64.
                 let op = if sub_op == 1u32 { X86MachOp.not_r64 } else { X86MachOp.bswap_r64 }
-                let st_v = self.try_copy_gpr(insts, s_r)!;
-                var flags = MachInstFlags.empty();
-                flags.is_two_addr = true;
-                let ops =
-                    [
-                        MachOperand.def_reg(dst, RegClass.gpr64),
-                        MachOperand.tied_use(st_v, RegClass.gpr64, 0u8),
-                    ];
-                let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(id)!;
+                self.try_emit_bit_unary(insts, op, dst, s_r)!;
             },
             _ => {
                 let st_v = self.try_copy_gpr(insts, s_r)!;

@@ -1142,6 +1142,18 @@ where
         deliver_alloc<alloc>(self.try_bswap_r64(reg))
     }
 
+    pub fn try_bswap_r32(*self, reg: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_bswap_r(false, reg)
+    }
+
     pub fn bswap_r32(*self, reg: Gpr64) -> !DecideAllocErr(alloc) void
     where
         outcomes
@@ -1151,6 +1163,6 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_bswap_r(false, reg))
+        deliver_alloc<alloc>(self.try_bswap_r32(reg))
     }
 }

@@ -1178,6 +1178,25 @@ test native_opt_sret {
     assert_native_tpde_and_max_opt_exit("opt-sret", source, 42i32);
 }
 
+test native_opt_bswap_width {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn reverse_word(x: u32) -> u64 {\n"
+        "    x.swap_bytes().as(u64)\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn reverse_pair(x: u64) -> u64 {\n"
+        "    x.swap_bytes()\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while reverse_word(0x010203FEu32) != 0xFE030201u64;\n"
+        "    return 2i32 while reverse_word(0x81020300u32) != 0x00030281u64;\n"
+        "    return 3i32 while reverse_pair(0x0123456789ABCDEFu64) != 0xEFCDAB8967452301u64;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-bswap", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_immediate_store_widths {
     let source =
         "struct Cells {\n"

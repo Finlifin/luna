@@ -354,6 +354,13 @@ test baseline_rex_and_alu_byte_exact {
     code.bswap_r64(Gpr64.r15);
     let e9 = [0x49u8, 0x0Fu8, 0xCFu8];
     assert_bytes_eq(code.as_bytes(), e9.as_slice());
+
+    -- The 32-bit form needs REX.B for r15d, but never REX.W.
+    code.clear();
+    code.bswap_r32(Gpr64.rax);
+    code.bswap_r32(Gpr64.r15);
+    let e10 = [0x0Fu8, 0xC8u8, 0x41u8, 0x0Fu8, 0xCFu8];
+    assert_bytes_eq(code.as_bytes(), e10.as_slice());
 }
 
 test memory_sib_rbp_r12_r13_and_rip_quirks {

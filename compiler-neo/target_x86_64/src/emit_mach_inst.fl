@@ -745,7 +745,7 @@ where
             }
             true
         },
-        .neg_r64 or .not_r64 or .bswap_r64 => {
+        .neg_r64 or .not_r64 or .bswap_r64 or .bswap_r32 => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let src = resolve_operand_gpr(func, ops[1usize].*)!;
             if dst != src {
@@ -754,6 +754,7 @@ where
             op match {
                 .neg_r64 => code.try_neg_r64(dst)!,
                 .not_r64 => code.try_not_r64(dst)!,
+                .bswap_r32 => code.try_bswap_r32(dst)!,
                 _ => code.try_bswap_r64(dst)!,
             }
             true

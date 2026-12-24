@@ -266,6 +266,7 @@ pub enum X86MachOp {
     mov_mi16_sib = 236,
     mov_mi32_sib = 237,
     mov_mi64_sib = 238,
+    bswap_r32 = 239,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -335,6 +336,7 @@ impl X86MachOp {
             .blsr_rr64 => "x86.blsr_rr64",
             .andn_rrr64 => "x86.andn_rrr64",
             .bswap_r64 => "x86.bswap_r64",
+            .bswap_r32 => "x86.bswap_r32",
             .movzx_r64_m8 => "x86.movzx_r64_m8",
             .mov_mr8 => "x86.mov_mr8",
             .mov_rm32 => "x86.mov_rm32",
