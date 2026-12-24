@@ -100,14 +100,30 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         self.emit(self.node(self.site.*), RawOp.lit_term, token.raw_u32().as(u64), domain)
     }
 
+    -- A completed immutable Type binding is already available to the
+    -- lexical binder, including its runtime origins. Reading it through
+    -- a term-only VM frame would turn a known application back into an
+    -- open computation. Parameters and computed locals still need the VM.
+    fn bound_type_literal(*self, n: HirNode) -> bool {
+        let name? = n.name else { return false; }
+        let slot? = self.local(name) else { return false; }
+        let body = self.unit.*.body.body;
+        let meta = body.locals_slice()[slot.index()].*;
+        return false while meta.is_param or meta.is_mutable or not meta.is_comptime
+            or meta.ty.core != TermId.ty_type;
+        let (_, init)? = expr_stage.local_binding(body, slot, body.expr_count()) else { return false; }
+        let value = luna_body_ir.BodyExprView<.body = body> { id: init }
+        value matches .constant(.type_value(_))
+    }
+
     fn computed_input(*self, id: HirNodeId, depth: u32) -> !ElabErr bool {
         return error ElabErr.BudgetExhausted while depth > 128u32;
         let n = self.node(id);
         if n.element is .expr(_) do {
             let k = self.kind(id);
+            return not self.bound_type_literal(n) while k == .resolved_local;
             return true while k
-                matches .resolved_local
-                or .resolved_param
+                matches .resolved_param
                 or .index_expr
                 or .call
                 or .if_expr
@@ -194,4 +210,16 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let expr = self.packet(n, op, .decl(decl), words.as_slice(), result)!;
         self.finish_steps(n, steps.as_slice(), expr)
     }
+}
+
+test type_applications_reuse_quoted_type_literals_from_local_aliases {
+    var code = 0u16;
+    let body = expr_tests.program(
+        "struct Row where quote owner:lift *u32 { field:u32, } "
+        "struct Boxed where T { value:T, } "
+        "fn run() -> bool where quote q:lift *u32 { "
+        "const Item = Row<q>; inline if Type.predicates.is_struct(Boxed<Item>) { true } else { false } }",
+        code.ref,
+    ).unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.inline_control));
 }
