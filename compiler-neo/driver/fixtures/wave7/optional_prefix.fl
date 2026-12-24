@@ -1,0 +1,63 @@
+use std.prelude.*;
+
+pub struct Quad {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+}
+
+derive Clone, Copy for Quad;
+
+enum FetchErr { Missing }
+
+^attrs.compilation.inline_never
+fn byte_value(p: *Array<u8, 35usize>, present: bool) -> ?Array<u8, 35usize> {
+    if present { return p.*; }
+    null
+}
+
+^attrs.compilation.inline_never
+fn half_value(p: *Array<u16, 19usize>, present: bool) -> ?Array<u16, 19usize> {
+    if present { return p.*; }
+    null
+}
+
+^attrs.compilation.inline_never
+pub fn word_value(p: *Quad, present: bool) -> ?Quad {
+    if present { return p.*; }
+    null
+}
+
+^attrs.compilation.inline_never
+fn fetch(p: *Quad, missing: bool) -> !FetchErr ?Quad {
+    if missing { return error FetchErr.Missing; }
+    word_value(p, true)
+}
+
+^attrs.compilation.inline_never
+fn bit_value(bit: bool, present: bool) -> ?bool {
+    if present { return bit; }
+    null
+}
+
+pub fn main() -> i32 {
+    var bytes = Array<u8, 35usize>.from_repeat(0xE3u8);
+    var half = Array<u16, 19usize>.from_repeat(0xE3A1u16);
+    var words = Quad { a: 0xF17E_239Au32, b: 0u32, c: 0xFFFF_FFFFu32, d: 42u32 }
+    let x? = byte_value(bytes.ref, true) else { return 1i32; }
+    let y? = half_value(half.ref, true) else { return 2i32; }
+    let z? = word_value(words.ref, true) else { return 3i32; }
+    for i in 0usize..35usize { return 4i32 while x[i].* != 0xE3u8; }
+    for j in 0usize..19usize { return 5i32 while y[j].* != 0xE3A1u16; }
+    return 6i32 while z.a != words.a or z.b != words.b or z.c != words.c or z.d != words.d;
+    return 7i32 while byte_value(bytes.ref, false).is_some() or half_value(half.ref, false).is_some();
+    return 8i32 while word_value(words.ref, false).is_some() or bit_value(true, false).is_some();
+    let flag? = bit_value(false, true) else { return 9i32; }
+    return 10i32 while flag;
+    let ok = fetch(words.ref, false)! { FetchErr.Missing => return 11i32, }
+    let result? = ok else { return 12i32; }
+    return 13i32 while result.a != words.a or result.d != 42u32;
+    let _ = fetch(words.ref, true)! { FetchErr.Missing => return 42i32, }
+    14i32
+}

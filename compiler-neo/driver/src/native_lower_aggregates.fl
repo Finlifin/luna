@@ -482,7 +482,16 @@ impl:aggregates FlowLowerer {
         }
         if opt_sz > 8u32 {
             let slot = self.alloc_root_stack_slot(opt_sz, span);
-            self.initialize_tag_word(rid, slot, 1u32, span, inst);
+            -- A narrow prefix shares the first ABI word with the payload.
+            -- Initialize exactly the tag and its padding so a later payload
+            -- transfer can target the result buffer without being overwritten.
+            if child_sz > 8u32 and (pay_off == 1u32 or pay_off == 2u32 or pay_off == 4u32) {
+                let (_, prefix) = self.next_word_part(pay_off);
+                let tag = self.emit_const_int(rid, prefix, 1u64, span);
+                self.emit_mem_store(rid, slot, tag, prefix, 0i32, false, span, inst);
+            } else {
+                self.initialize_tag_word(rid, slot, 1u32, span, inst);
+            }
             if child_sz > 0u32 {
                 self.emit_mem_store(rid, slot, v, child_ty, pay_off.as(i32), false, span, inst);
             }
