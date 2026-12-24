@@ -14772,6 +14772,15 @@ fn check_rotation(multiple: bool, permuted: bool) {
 }
 
 test byte_stride_keeps_index_checks_and_preserves_address_displacement {
+    check_byte_stride(false, false);
+}
+
+test explicit_byte_strides_reuse_the_carried_offset_and_preserve_checked_arithmetic {
+    check_byte_stride(true, false);
+    check_byte_stride(true, true);
+}
+
+fn check_byte_stride(expanded: bool, descending: bool) {
     var pool = SemanticPool.new();
     let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let bit = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
@@ -14797,9 +14806,45 @@ test byte_stride_keeps_index_checks_and_preserves_address_displacement {
     var inner = Vec<u32>.new();
     let start = unroll.try_emit_const_int(g.ref, root, word, 3u64, setup.ref)! { _ => std.panic.panic("emit failed"), }
     let step = unroll.try_emit_const_int(g.ref, root, word, 2u64, setup.ref)! { _ => std.panic.panic("emit failed"), }
-    let p = vectorize.try_emit_ptr_elem(g.ref, rid, word, base, iv, 96u32, -8i32, inner.ref)! { _ => std.panic.panic("emit failed"), }
+    let scale = if descending { 64u64 } else { 96u64 }
+    let factor = unroll.try_emit_const_int(g.ref, root, word, if descending { 6u64 } else { scale }, setup.ref)! {
+        _ => std.panic.panic("emit failed"),
+    }
+    let p = if expanded {
+        let offset = if descending {
+            unroll.try_emit_int_binary(g.ref, rid, word, .bit_shl, iv, factor, inner.ref)! {
+                _ => std.panic.panic("emit failed"),
+            }
+        } else {
+            unroll.try_emit_int_binary(g.ref, rid, word, .int_mul, factor, iv, inner.ref)! {
+                _ => std.panic.panic("emit failed"),
+            }
+        }
+        unroll.try_emit_int_binary(g.ref, rid, word, .int_add, base, offset, inner.ref)! {
+            _ => std.panic.panic("emit failed"),
+        }
+    } else {
+        vectorize.try_emit_ptr_elem(g.ref, rid, word, base, iv, scale.as(u32), -8i32, inner.ref)! {
+            _ => std.panic.panic("emit failed"),
+        }
+    }
+    let checked = g.append_node(FlowNodeHotRow {
+        op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: rid, result_ty: word,
+        data: g.encode_packet([iv, factor].as_slice(), states, [word].as_slice(), states,
+            [FlowIntBinOp.int_mul.code(), OverflowMode.checked_trap.code()].as_slice()),
+    }, w8_cold(), RuntimeEnvId.empty);
+    inner.push(checked.raw_u32());
     let small = vectorize.try_emit_ptr_elem(g.ref, rid, word, base, iv, 4u32, 0i32, inner.ref)! { _ => std.panic.panic("emit failed"), }
-    let next = unroll.try_emit_int_binary(g.ref, rid, word, .int_add, iv, step, inner.ref)! { _ => std.panic.panic("emit failed"), }
+    let op = if descending { FlowIntBinOp.int_sub } else { FlowIntBinOp.int_add }
+    let next = unroll.try_emit_int_binary(g.ref, rid, word, op, iv, step, inner.ref)! { _ => std.panic.panic("emit failed"), }
+    if descending {
+        let update = FlowNodeId.from_index(next.slot_index()).unwrap();
+        var row = g.hot_row(update).unwrap();
+        row.flags.no_trap = false;
+        row.data = g.encode_packet([iv, step].as_slice(), states, [word].as_slice(), states,
+            [op.code(), OverflowMode.checked_trap.code()].as_slice());
+        expect_flow_void(g.try_update_hot_row(update, row));
+    }
     let cond = g.append_node(FlowNodeHotRow {
         op: .scalar_cmp, flags: FlowNodeFlags.PURE_PACKET, region: rid, result_ty: bit,
         data: g.encode_packet([next, limit].as_slice(), states, [bit].as_slice(), states,
@@ -14821,20 +14866,32 @@ test byte_stride_keeps_index_checks_and_preserves_address_displacement {
     expect_flow_void(g.try_update_region_row(root, parent));
     verify_flow_graph(g.ref).unwrap();
     std.panic.assert_eq(stride.reduce_loop_strides(g.ref).unwrap(), 1usize);
+    if descending {
+        let update = FlowNodeId.from_index(next.slot_index()).unwrap();
+        std.panic.assert(not g.hot_row(update).unwrap().flags.no_trap);
+        std.panic.assert(g.packet_aux(g.decode_packet(update).unwrap(), 1usize) == OverflowMode.checked_trap.code());
+    }
     let updated = g.region_row(rid).unwrap();
     let index = FlowValId.new(g.extra_word(updated.args.start_usize() + 1usize).unwrap()).unwrap();
     let addr = g.decode_packet(FlowNodeId.from_index(p.slot_index()).unwrap()).unwrap();
-    std.panic.assert_eq(g.packet_aux(addr, 0usize).unwrap(), 1u32);
-    std.panic.assert_eq(g.packet_aux(addr, 1usize).unwrap(), 0xFFFFFFF8u32);
+    if expanded {
+        std.panic.assert(g.packet_val_in(addr, 0usize) == base);
+    } else {
+        std.panic.assert_eq(g.packet_aux(addr, 0usize).unwrap(), 1u32);
+        std.panic.assert_eq(g.packet_aux(addr, 1usize).unwrap(), 0xFFFFFFF8u32);
+    }
+    std.panic.assert(not g.hot_row(checked).unwrap().flags.is_dead);
+    std.panic.assert(g.packet_val_in(g.decode_packet(checked).unwrap(), 0usize) == iv);
     std.panic.assert(g.packet_val_in(addr, 1usize) == index);
     let unchanged = g.decode_packet(FlowNodeId.from_index(small.slot_index()).unwrap()).unwrap();
     std.panic.assert(g.packet_val_in(unchanged, 1usize) == iv);
     let entry = g.packet_val_in(g.decode_packet(owner).unwrap(), 1usize).unwrap();
-    std.panic.assert_eq(unroll.flow_const_int_of(g.ref, entry).unwrap(), 288u64);
+    std.panic.assert_eq(unroll.flow_const_int_of(g.ref, entry).unwrap(), scale * 3u64);
     let back = FlowValId.new(g.extra_word(updated.results.start_usize() + 2usize).unwrap()).unwrap();
     let add = g.decode_packet(FlowNodeId.from_index(back.slot_index()).unwrap()).unwrap();
     std.panic.assert(g.packet_val_in(add, 0usize) == index);
-    std.panic.assert_eq(unroll.flow_const_int_of(g.ref, g.packet_val_in(add, 1usize).unwrap()).unwrap(), 192u64);
+    let delta = if descending { 0u64.wrapping_sub(scale * 2u64) } else { scale * 2u64 }
+    std.panic.assert_eq(unroll.flow_const_int_of(g.ref, g.packet_val_in(add, 1usize).unwrap()).unwrap(), delta);
     std.panic.assert_eq(stride.reduce_loop_strides(g.ref).unwrap(), 0usize);
 }
 

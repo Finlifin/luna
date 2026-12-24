@@ -8,6 +8,7 @@ use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
 use luna_pool.{TermId, TypeId}
 use ops.{FlowIntBinOp, OverflowMode}
+use sccp.{ValRemapPair, try_apply_val_remaps_global}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use unroll.{flow_const_int_of, try_emit_const_int, try_emit_int_binary, try_encode_packet_raw_tys, try_insert_nodes_before}
@@ -20,6 +21,48 @@ struct Stride {
     increment: u64,
 }
 
+-- The front end can expose a scaled address as either ptr_elem or
+-- explicit wrapping word arithmetic. Both use the same byte recurrence.
+struct ScaledIndex {
+    index: FlowValId,
+    scale: u32,
+}
+
+fn scaled_index(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, id: FlowNodeId,
+) -> ?ScaledIndex
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    let row = graph.hot_row(id)?;
+    return null while row.flags.is_dead or row.flags.is_volatile or row.flags.has_dialect_ext
+        or row.flags.has_state_edge or not row.flags.no_trap
+        or not (row.op matches .ptr_elem or .int_binary);
+    let p = graph.decode_packet(id)?;
+    return null while p.val_in.len != 2u32 or p.val_out_tys.len != 1u32
+        or p.state_in.len != 0u32 or p.state_out.len != 0u32 or p.aux.len > 2u32;
+    let x = graph.packet_val_in(p, 0usize)?;
+    let y = graph.packet_val_in(p, 1usize)?;
+    let op = graph.packet_aux(p, 0usize)?;
+    if row.op == .ptr_elem {
+        return null while not y.is_region_arg() or op <= 8u32;
+        return ScaledIndex { index: y, scale: op }
+    }
+    let mode = graph.packet_aux(p, 1usize)?;
+    return null while mode != OverflowMode.wrapping.code() and mode != OverflowMode.elided_proven.code();
+    let index = if x.is_region_arg() { x } else { y }
+    return null while not index.is_region_arg();
+    let factor = flow_const_int_of(graph, if index == x { y } else { x })?;
+    let scale = if op == FlowIntBinOp.int_mul.code() {
+        return null while factor > u32.MAX.as(u64);
+        factor.as(u32)
+    } else if op == FlowIntBinOp.bit_shl.code() and index == x and factor < 32u64 {
+        1u32.wrapping_shl(factor.as(u32))
+    } else { return null; }
+    -- Smaller powers of two fold into native SIB addressing.
+    return null while scale <= 8u32;
+    ScaledIndex { index: index, scale: scale }
+}
+
 fn find_stride(
     graph: *FlowGraph<.A = A, .allocator = alloc>, rid: FlowRegionId, body: FlowRegionRow,
 ) -> ?Stride
@@ -27,15 +70,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 {
     for j in 0usize..body.nodes.len_usize() {
         let id = FlowNodeId.new(graph.extra_word(body.nodes.start_usize() + j)?)?;
-        let row = graph.hot_row(id)?;
-        continue while row.flags.is_dead or row.flags.is_volatile or not (row.op matches .ptr_elem);
-        let addr = graph.decode_packet(id)?;
-        let index = graph.packet_val_in(addr, 1usize)?;
-        continue while not index.is_region_arg();
-        let scale = graph.packet_aux(addr, 0usize)?;
-        -- Native SIB addressing already handles the common small strides.
-        continue while scale <= 8u32 or addr.val_in.len != 2u32 or addr.val_out_tys.len != 1u32
-            or addr.state_in.len != 0u32 or addr.state_out.len != 0u32 or addr.aux.len > 2u32;
+        let scaled? = scaled_index(graph, id) else { continue; }
+        let index = scaled.index;
+        let scale = scaled.scale;
         for k in 0usize..body.args.len_usize() {
             continue while graph.extra_word(body.args.start_usize() + k) != index.raw_u32();
             let next = FlowValId.new(graph.extra_word(body.results.start_usize() + k + 1usize)?)?;
@@ -43,17 +80,29 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
             let nid = FlowNodeId.from_index(next.slot_index())?;
             let hot = graph.hot_row(nid)?;
             continue while hot.flags.is_dead or hot.flags.is_volatile or hot.region != rid or not (hot.op matches .int_binary);
+            continue while hot.flags.has_dialect_ext or hot.flags.has_state_edge;
             let t = hot.result_ty.term();
             continue while t != TermId.ty_u64 and t != TermId.ty_usize;
+            let row = graph.hot_row(id)?;
+            continue while row.op == .int_binary and row.result_ty != hot.result_ty;
             let add = graph.decode_packet(nid)?;
-            continue while graph.packet_aux(add, 0usize) != FlowIntBinOp.int_add.code();
+            continue while add.val_in.len != 2u32 or add.val_out_tys.len != 1u32 or add.aux.len != 2u32
+                or add.state_in.len != 0u32 or add.state_out.len != 0u32;
+            let op = graph.packet_aux(add, 0usize)?;
+            continue while op != FlowIntBinOp.int_add.code() and op != FlowIntBinOp.int_sub.code();
             let ov = graph.packet_aux(add, 1usize)?;
-            continue while ov != OverflowMode.wrapping.code() and ov != OverflowMode.elided_proven.code();
+            -- A checked update remains in the loop. The extra offset
+            -- reaches the backedge only when that original update did
+            -- not trap. Saturation would change the recurrence itself.
+            continue while ov != OverflowMode.wrapping.code() and ov != OverflowMode.elided_proven.code()
+                and ov != OverflowMode.checked_trap.code();
             let x = graph.packet_val_in(add, 0usize)?;
             let y = graph.packet_val_in(add, 1usize)?;
-            continue while x != index and y != index;
-            let step? = flow_const_int_of(graph, if x == index { y } else { x }) else { continue; }
-            continue while step == 0u64;
+            let subtract = op == FlowIntBinOp.int_sub.code();
+            continue while x != index and (y != index or subtract);
+            let value? = flow_const_int_of(graph, if x == index { y } else { x }) else { continue; }
+            continue while value == 0u64;
+            let step = if subtract { 0u64.wrapping_sub(value) } else { value }
             return Stride {
                 index: index, slot: k, ty: hot.result_ty, bytes: scale,
                 increment: step.wrapping_mul(scale.as(u64)),
@@ -65,6 +114,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 
 fn reduce_one(
     graph: *FlowGraph<.A = A, .allocator = alloc>, owner: FlowNodeId,
+    remaps: *Vec<ValRemapPair, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] usize
 where A: Type, requires A :- Allocator, quote alloc: lift *A
 {
@@ -81,12 +131,20 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     var hits = 0usize;
     for j in 0usize..body.nodes.len_usize() {
         let id = FlowNodeId.new(graph.extra_word(body.nodes.start_usize() + j).unwrap()).unwrap();
+        let scaled? = scaled_index(graph, id) else { continue; }
+        continue while scaled.index != stride.index or scaled.scale != stride.bytes;
         var row = graph.hot_row(id).unwrap();
-        continue while row.flags.is_dead or row.flags.is_volatile or not (row.op matches .ptr_elem);
+        if row.op == .int_binary {
+            continue while row.result_ty != stride.ty;
+            remaps.try_push(ValRemapPair {
+                old_val: FlowValId.out_at(id.raw_u32()).unwrap(), new_val: offset,
+            })!;
+            row.flags.is_dead = true;
+            graph.try_update_hot_row(id, row)!;
+            hits += 1usize;
+            continue;
+        }
         let addr = graph.decode_packet(id).unwrap();
-        continue while addr.val_in.len != 2u32 or addr.val_out_tys.len != 1u32 or addr.aux.len > 2u32
-            or addr.state_in.len != 0u32 or addr.state_out.len != 0u32
-            or graph.packet_val_in(addr, 1usize) != stride.index or graph.packet_aux(addr, 0usize) != stride.bytes;
         let base = graph.packet_val_in(addr, 0usize).unwrap();
         let displacement = graph.packet_aux(addr, 1usize).unwrap_or(0u32);
         let empty = Slice<StateChainId>.empty();
@@ -108,7 +166,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     try_insert_nodes_before(graph, hot.region, owner, setup.as_slice())!;
     var tail = Vec<u32, .A = A, .allocator = alloc>.new();
     for j in 0usize..body.nodes.len_usize() {
-        tail.try_push(graph.extra_word(body.nodes.start_usize() + j).unwrap())!;
+        let raw = graph.extra_word(body.nodes.start_usize() + j).unwrap();
+        continue while graph.hot_row(FlowNodeId.new(raw).unwrap()).unwrap().flags.is_dead;
+        tail.try_push(raw)!;
     }
     let next = try_emit_int_binary(graph, rid, stride.ty, .int_add, offset, delta, tail.ref)!;
     body.nodes = graph.try_push_extra_words(tail.as_slice())!;
@@ -147,10 +207,14 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 {
     var count = 0usize;
     let end = graph.node_count();
+    var remaps = Vec<ValRemapPair, .A = A, .allocator = alloc>.new();
     for i in 0usize..end {
-        let hits = reduce_one(graph, FlowNodeId.from_index(i).unwrap())!;
+        let hits = reduce_one(graph, FlowNodeId.from_index(i).unwrap(), remaps.ref)!;
         count += hits;
     }
+    -- One substitution pass also handles uses in nested branches and
+    -- region results. Every replacement is a dominating body parameter.
+    if not remaps.is_empty() { try_apply_val_remaps_global(graph, remaps.as_slice())!; }
     count
 }
 
