@@ -2881,15 +2881,19 @@ fn try_fold_stack_constants(
 ) -> ![AllocErr, FlowErr] bool
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
-    var has_switch = false;
+    var has_dispatch = false;
     for i in 0usize..graph.region_count() {
         let rid = FlowRegionId.from_index(i).unwrap();
         let row? = graph.region_row(rid) else { continue; }
+        var seen_branch = false;
         let start = row.nodes.start_usize();
         for pos in start..row.nodes.end_usize() {
             let nid = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
             let hot? = graph.hot_row(nid) else { continue; }
-            if hot.op == .gamma_switch and not hot.flags.is_dead { has_switch = true; }
+            if not hot.flags.is_dead and (hot.op matches .gamma_branch or .gamma_switch) {
+                if seen_branch { has_dispatch = true; }
+                seen_branch = hot.op == .gamma_branch;
+            }
             continue while hot.flags.is_dead or hot.flags.is_volatile or not hot.flags.is_packet
                 or not (hot.op matches .mem_load or .field_get or .enum_tag_get);
             let value? = stored_integer(graph, start, pos, nid, hot) else { continue; }
@@ -2901,7 +2905,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             report.constants_folded.* += 1u32;
         }
     }
-    has_switch
+    has_dispatch
 }
 
 fn try_sccp_body(
@@ -2914,9 +2918,9 @@ where
     quote alloc: lift *A,
 {
     var report = SccpReport.EMPTY;
-    let has_switch = try_fold_stack_constants(graph, report.ref)!;
-    if has_switch and cfg.enable_gamma_switch_fold {
-        report.switches_folded += try_thread_tag_dispatch(graph)!;
+    let has_dispatch = try_fold_stack_constants(graph, report.ref)!;
+    if has_dispatch and (cfg.enable_gamma_switch_fold or cfg.enable_path_refinement) {
+        try_thread_tag_dispatch(graph, cfg, report.ref)!;
     }
     let outer_rounds = if cfg.max_rounds > 8u32 {
         8u32

@@ -3300,6 +3300,10 @@ test native_opt_utf8_masks {
 
 test native_opt_guarded_packed_dispatch {
     let source =
+        "fn extract(text: str, index: u64) -> u32 {\n"
+        "    let byte? = builtin.compiler.str_byte(text, index) else { return 256u32; }\n"
+        "    byte.as(u32)\n"
+        "}\n"
         "fn fold(text: str, begin: u64) -> u32 {\n"
         "    var cur = begin;\n"
         "    var sum = 0u32;\n"
@@ -3315,6 +3319,9 @@ test native_opt_guarded_packed_dispatch {
         "    return 3i32 while fold(\"abc\", 3u64) != 0u32;\n"
         "    return 4i32 while fold(\"abc\", 1u64) != 197u32;\n"
         "    return 5i32 while fold(\"é\", 0u64) != 364u32;\n"
+        "    return 6i32 while extract(\"\", 0u64) != 256u32;\n"
+        "    return 7i32 while extract(\"abc\", u64.MAX) != 256u32;\n"
+        "    return 8i32 while extract(\"é\", 1u64) != 169u32;\n"
         "    42i32\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("guarded-packed-dispatch", source, 42i32, .sysroot = "library");
