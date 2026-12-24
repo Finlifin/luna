@@ -11164,6 +11164,106 @@ test error_result_storage_covers_all_variants {
     }
 }
 
+test aggregate_snapshot_elision_requires_an_immediate_nonvolatile_copy {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let st = [StateChainId.root_io];
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    for mode in 0usize..6usize {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let src = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([src.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let slot = g.append_node(FlowNodeHotRow {
+            op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: 24u64,
+        }, cold, RuntimeEnvId.empty);
+        let dst = FlowValId.out_at(slot.raw_u32()).unwrap();
+        var nodes = Vec<u32>.new();
+        nodes.push(slot.raw_u32());
+        var flags = FlowNodeFlags.STATEFUL_PACKET;
+        flags.is_volatile = mode == 1usize;
+        let load = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: flags, region: root, result_ty: ty,
+            data: g.encode_packet([src].as_slice(), st.as_slice(), [ty].as_slice(),
+                st.as_slice(), [0u32, 24u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(load.raw_u32());
+        let value = FlowValId.out_at(load.raw_u32()).unwrap();
+        if mode == 2usize {
+            let overwrite = g.append_node(FlowNodeHotRow {
+                op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+                data: g.encode_packet([src, src].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                    st.as_slice(), [0u32, 8u32].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(overwrite.raw_u32());
+        }
+        let copy = g.append_node(FlowNodeHotRow {
+            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([dst, value].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                st.as_slice(), [0u32, 24u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(copy.raw_u32());
+        var result = if mode == 3usize { value } else { dst }
+        if mode >= 4usize {
+            if mode == 5usize {
+                let change = g.append_node(FlowNodeHotRow {
+                    op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+                    data: g.encode_packet([src, src].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                        st.as_slice(), [8u32, 8u32].as_slice()),
+                }, cold, RuntimeEnvId.empty);
+                nodes.push(change.raw_u32());
+            }
+            let field = g.append_node(FlowNodeHotRow {
+                op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+                data: g.encode_packet([dst].as_slice(), st.as_slice(), [ty].as_slice(),
+                    st.as_slice(), [1u32, 8u32, 8u32, 1u32].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(field.raw_u32());
+            result = FlowValId.out_at(field.raw_u32()).unwrap();
+        }
+        row.nodes = g.push_extra_words(nodes.as_slice());
+        row.results = g.push_extra_words([result.raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        var mf = lower_flow_to_mach_x86(g.ref, IselConfig { features: IsaFeatureMask.baseline_x86_64() }).unwrap();
+        std.panic.assert_eq(mf.spill_slot_count(), if mode == 0usize or mode >= 4usize { 1usize } else { 2usize });
+        if mode >= 4usize {
+            let block = mf.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+            -- Frame forwarding can remove the local stores. The original
+            -- source must still be read before it is overwritten.
+            var reads = 0usize;
+            var writes = 0usize;
+            for i in 0usize..block.len() {
+                let flags = mf.inst_row(block[i].*).unwrap().flags;
+                if flags.has_mem_read {
+                    std.panic.assert_eq(writes, 0usize);
+                    reads += 1usize;
+                }
+                if flags.has_mem_write { writes += 1usize; }
+            }
+            std.panic.assert_eq(reads, if mode == 4usize { 1usize } else { 3usize });
+            std.panic.assert_eq(writes, if mode == 4usize { 0usize } else { 1usize });
+        }
+        if mode == 0usize {
+            let block = mf.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+            var reads = 0usize;
+            for i in 0usize..block.len() {
+                let inst = mf.inst_row(block[i].*).unwrap();
+                if inst.flags.has_mem_read { reads += 1usize; }
+                if inst.flags.has_mem_write { std.panic.assert_eq(reads, 3usize); }
+            }
+            std.panic.assert_eq(reads, 3usize);
+        }
+    }
+}
+
 test aggregate_snapshot_reads_before_writing_exact_tail {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();

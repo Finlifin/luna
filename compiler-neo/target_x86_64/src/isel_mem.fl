@@ -20,6 +20,7 @@ use luna_flow_ir.{
     FlowGraph,
     FlowNodeHotRow,
     FlowNodeId,
+    FlowOpKind,
     FlowValId,
     unpack_agg_field_bit_off,
     unpack_agg_field_bit_width,
@@ -56,14 +57,15 @@ where
         byte_len: u32,
         mem_chain: u16,
         .snapshot: bool = false,
+        .scalar_words: bool = false,
     ) -> ![AllocErr, X86CodegenErr] void {
         -- Capture every source word before writing a possibly overlapping result.
         var pending = Vec<MachInstId, .A = A, .allocator = alloc>.new();
-        -- Only the nonvolatile direct-return plan buffers every load.
+        -- Snapshot copies buffer every load before the first write.
         -- Use unaligned XMM chunks to bound its register pressure. Keep
         -- scalar granularity on ordinary copies of freshly stored words
         -- so store forwarding does not have to merge adjacent writes.
-        let use_xmm = self.features.avx2.* and snapshot;
+        let use_xmm = self.features.avx2.* and snapshot and not scalar_words;
         var off: u32 = 0u32;
         while off < byte_len {
             let rem = byte_len - off;
@@ -1078,7 +1080,14 @@ where
             (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
         }
         if width_hint > 8u32 {
-            self.try_emit_multiword_copy(insts, base_r, total_disp, val_r, 0i32, width_hint, mem_chain)!;
+            -- A branch can forward an address instead of allocating a
+            -- temporary home. The original read may use another chain.
+            let capture = if width_hint <= 32u32 and not hot.flags.is_volatile and val_v.is_node_out() {
+                let op = graph.op_of(FlowNodeId.from_index(val_v.slot_index()).unwrap());
+                op == FlowOpKind.mem_load or op == FlowOpKind.gamma_branch or op == FlowOpKind.field_get
+            } else { false }
+            self.try_emit_multiword_copy(insts, base_r, total_disp, val_r, 0i32, width_hint,
+                if capture { 0u16 } else { mem_chain }, .snapshot = capture, .scalar_words = true)!;
         } else {
             var flags = MachInstFlags.empty();
             flags.has_mem_write = true;
