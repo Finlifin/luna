@@ -7,6 +7,7 @@
 use errors.RegAllocErr;
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, VReg}
 use ir.{EdgeCopy, MachFunc, RegClass, RegTargetConfig, SpillSlotDesc}
+use ra_affinity.loop_depth_weight;
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -780,6 +781,10 @@ where
 pub struct VRegConstraint {
     pub fixed: ?PReg = null,
     pub spill_protected: bool = false,
+    -- Never relax the ordinary masks. This second mask in the value's
+    -- own bank excludes only the clobber of a single returning call.
+    pub split_forbidden: u32 = 0u32,
+    pub call_weight: u64 = 0u64,
 }
 
 derive Clone, Copy for VRegConstraint;
@@ -817,6 +822,7 @@ pub fn compute_register_constraints(
     func: *MachFunc<.A = A, .allocator = alloc>,
     live: *LivenessInfo,
     target: RegTargetConfig,
+    .split_calls: bool = false,
 ) -> Tuple<Vec<Array<u32, 4usize>>, Vec<VRegConstraint>>
 where
     A :- Allocator,
@@ -904,6 +910,16 @@ where
             let iid = insts[ii].*;
             let ops = func.inst_operands(iid);
             var inst_kill_mask = compute_inst_clobber_mask(func, iid, target);
+            let flags = func.inst_row(iid).unwrap().flags;
+            let call = split_calls and flags.is_call and not flags.is_terminator;
+            let cost = if call {
+                let block = func.blocks.get(bi).unwrap();
+                if block.is_cold { 1u64 }
+                else { loop_depth_weight(block.loop_depth) * block.exec_weight.max(1u32).as(u64) }
+            } else { 0u64 }
+            -- Fixed inputs and results stay hard constraints. In
+            -- particular a restore may never overwrite a call result.
+            var hard = if call { Array<u32, 4usize>.from_repeat(0u32) } else { inst_kill_mask }
 
             for oi in 0usize..ops.len() {
                 let op = ops[oi].*;
@@ -911,12 +927,12 @@ where
                     if op.as_fixed_preg() is fp? do {
                         let bk = fp.bank_bits().as(usize);
                         let bit = 1u32.wrapping_shl(fp.hw_index().as(u32));
-                        inst_kill_mask[bk].* = builtin.math.bit_or(inst_kill_mask[bk].*, bit);
+                        hard[bk].* = builtin.math.bit_or(hard[bk].*, bit);
                     }
                     if op.as_vreg() is dv? do {
                         let dfm = vreg_fixed_mask.get(dv.index()).unwrap();
                         for bk in 0usize..4usize {
-                            inst_kill_mask[bk].* = builtin.math.bit_or(inst_kill_mask[bk].*, dfm[bk].*);
+                            hard[bk].* = builtin.math.bit_or(hard[bk].*, dfm[bk].*);
                         }
                     }
                 }
@@ -931,6 +947,9 @@ where
                 }
             }
 
+            for bk in 0usize..4usize {
+                inst_kill_mask[bk].* = builtin.math.bit_or(inst_kill_mask[bk].*, hard[bk].*);
+            }
             let any_kill =
                 inst_kill_mask[0usize].* != 0u32
                     or inst_kill_mask[1usize].* != 0u32
@@ -939,6 +958,15 @@ where
             if any_kill {
                 for at in 0usize..live_after.values.len() {
                     let vi = live_after.values.get(at).unwrap();
+                    if split_calls {
+                        let bank = func.vreg_classes[vi].*.bank_index();
+                        var rule = constraints[vi].*;
+                        rule.split_forbidden = builtin.math.bit_or(rule.split_forbidden, hard[bank].*);
+                        if call {
+                            rule.call_weight = if rule.call_weight == 0u64 { cost } else { u64.MAX }
+                        }
+                        constraints.set(vi, rule);
+                    }
                     var fm = forbidden.get(vi).unwrap();
                     for bk in 0usize..4usize {
                         fm[bk].* = builtin.math.bit_or(fm[bk].*, inst_kill_mask[bk].*);
@@ -960,6 +988,10 @@ where
                         for at in 0usize..live_after.values.len() {
                             let vi = live_after.values.get(at).unwrap();
                             continue while vi == self_vi;
+                            if split_calls and func.vreg_classes[vi].*.bank_index() == bk {
+                                let old = constraints[vi].split_forbidden.*;
+                                constraints[vi].split_forbidden.* = builtin.math.bit_or(old, bit);
+                            }
                             var fm = forbidden.get(vi).unwrap();
                             fm[bk].* = builtin.math.bit_or(fm[bk].*, bit);
                             forbidden.set(vi, fm);
@@ -969,6 +1001,10 @@ where
                             continue while not peer.is_use();
                             if peer.as_vreg() is pv? do {
                                 continue while pv.index() == self_vi;
+                                if split_calls and func.vreg_classes[pv.index()].*.bank_index() == bk {
+                                    let old = constraints[pv.index()].split_forbidden.*;
+                                    constraints[pv.index()].split_forbidden.* = builtin.math.bit_or(old, bit);
+                                }
                                 var pfm = forbidden.get(pv.index()).unwrap();
                                 pfm[bk].* = builtin.math.bit_or(pfm[bk].*, bit);
                                 forbidden.set(pv.index(), pfm);

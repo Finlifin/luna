@@ -1,0 +1,124 @@
+use ids.{MachBlockId, MachInstId, PReg, VReg}
+use ir.{FrameBudget, MachFunc, MachInstFlags, MachOperand, RegClass, RegTargetConfig}
+use luna_base.SymId;
+use ra_chordal.allocate_chordal;
+use ra_verify.verify_allocation;
+use std.prelude.*;
+
+test chordal_splits_only_at_the_cold_call_on_one_arm {
+    for cls in [RegClass.gpr64, RegClass.vec128, RegClass.vec256] {
+        var f = MachFunc.new(SymId.empty);
+        let head = f.add_block(.loop_depth = 2u16).unwrap();
+        let cold = f.add_block(.loop_depth = 2u16, .is_cold = true).unwrap();
+        let join = f.add_block(.loop_depth = 2u16).unwrap();
+        let value = f.new_vreg(cls).unwrap();
+        let def = f.push_inst(1u16, [MachOperand.def_reg(value, cls)].as_slice()).unwrap();
+        var flags = MachInstFlags.empty();
+        flags.is_call = true;
+        let call = f.push_inst(2u16, Slice<MachOperand>.empty(), .flags = flags).unwrap();
+        let read = f.push_inst(3u16, [MachOperand.use_reg(value, cls)].as_slice()).unwrap();
+        let args = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(head, [def].as_slice(), args, [cold, join].as_slice(), blocks, args).unwrap();
+        f.set_block_contents(cold, [call].as_slice(), args, [join].as_slice(), [head].as_slice(), args).unwrap();
+        f.set_block_contents(join, [read].as_slice(), args, blocks, [head, cold].as_slice(), args).unwrap();
+        var target = RegTargetConfig.x86_64_flurry_fast();
+        target.gpr_allocable_mask = 1u32;
+        let result = allocate_chordal(f.ref, target).unwrap();
+        verify_allocation(f.ref, target).unwrap();
+        let loc = f.assigned_loc(value).unwrap();
+        std.panic.assert(loc.as_reg().is_some());
+        std.panic.assert_eq(result.frame.spill_bytes, cls.byte_size());
+        std.panic.assert_eq(f.edits.len(), 2usize);
+        let save = f.edits[0usize].*;
+        let restore = f.edits[1usize].*;
+        std.panic.assert(save.block == cold and restore.block == cold);
+        std.panic.assert(save.before_inst and not restore.before_inst);
+        std.panic.assert(save.src == loc and restore.dst == loc and save.dst == restore.src and save.dst.is_stack());
+        std.panic.assert(save.reg_class == cls and restore.reg_class == cls);
+    }
+}
+
+enum SplitCase {
+    single,
+    fixed_input,
+    clobber,
+    multiple,
+    bounded,
+}
+
+derive Clone, Copy, Eq for SplitCase;
+
+test chordal_call_split_keeps_fixed_inputs_results_and_other_clobbers_hard {
+    for mode in [SplitCase.single, SplitCase.fixed_input, SplitCase.clobber, SplitCase.multiple, SplitCase.bounded] {
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let value = f.new_vreg(.gpr64).unwrap();
+        let ret = f.new_vreg(.gpr64).unwrap();
+        let rax = PReg.gp(0u8).unwrap();
+        let rcx = PReg.gp(1u8).unwrap();
+        var ids = Vec<MachInstId>.new();
+        ids.push(f.push_inst(1u16, [MachOperand.def_reg(value, .gpr64)].as_slice()).unwrap());
+        let result = MachOperand.fixed_def_reg(ret, .gpr64, rax);
+        var flags = MachInstFlags.empty();
+        flags.is_call = true;
+        if mode == .fixed_input {
+            let arg = f.new_vreg(.gpr64).unwrap();
+            ids.push(f.push_inst(1u16, [MachOperand.def_reg(arg, .gpr64)].as_slice()).unwrap());
+            let ops = [result, MachOperand.fixed_use_reg(arg, .gpr64, rcx)];
+            ids.push(f.push_inst(2u16, ops.as_slice(), .flags = flags).unwrap());
+        } else {
+            ids.push(f.push_inst(2u16, [result].as_slice(), .flags = flags).unwrap());
+        }
+        if mode == .clobber {
+            ids.push(f.push_inst(3u16, [MachOperand.clobber(rcx, .gpr64)].as_slice()).unwrap());
+        }
+        if mode == .multiple {
+            ids.push(f.push_inst(2u16, Slice<MachOperand>.empty(), .flags = flags).unwrap());
+        }
+        if mode == .bounded { f.budget = FrameBudget { certified_max_bytes: 128u32 } }
+        for _ in 0usize..4usize {
+            ids.push(f.push_inst(4u16, [MachOperand.use_reg(value, .gpr64)].as_slice()).unwrap());
+        }
+        let args = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(entry, ids.as_slice(), args, blocks, blocks, args).unwrap();
+        var target = RegTargetConfig.x86_64_flurry_fast();
+        target.gpr_allocable_mask = 3u32;
+        let _ = allocate_chordal(f.ref, target).unwrap();
+        verify_allocation(f.ref, target).unwrap();
+        let loc = f.assigned_loc(value).unwrap();
+        if mode == .single {
+            std.panic.assert_eq(loc.as_reg().unwrap(), rcx);
+            std.panic.assert_eq(f.assigned_loc(ret).unwrap().as_reg().unwrap(), rax);
+        } else { std.panic.assert(loc.is_stack()); }
+    }
+}
+
+test chordal_late_eviction_drops_a_pending_call_save {
+    var f = MachFunc.new(SymId.empty);
+    let block = f.add_block().unwrap();
+    let value = f.new_vreg(.gpr64).unwrap();
+    let other = f.new_vreg(.gpr64).unwrap();
+    var flags = MachInstFlags.empty();
+    flags.is_call = true;
+    let def = f.push_inst(1u16, [MachOperand.def_reg(value, .gpr64)].as_slice()).unwrap();
+    let call = f.push_inst(2u16, Slice<MachOperand>.empty(), .flags = flags).unwrap();
+    let first = f.push_inst(1u16, [MachOperand.def_reg(other, .gpr64)].as_slice()).unwrap();
+    let last = f.push_inst(3u16, [MachOperand.use_reg(other, .gpr64)].as_slice()).unwrap();
+    let a = f.push_inst(3u16, [MachOperand.use_reg(value, .gpr64)].as_slice()).unwrap();
+    let b = f.push_inst(3u16, [MachOperand.use_reg(value, .gpr64)].as_slice()).unwrap();
+    let args = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(block, [def, call, first, last, a, b].as_slice(), args, blocks, blocks, args).unwrap();
+    var target = RegTargetConfig.x86_64_flurry_fast();
+    target.gpr_allocable_mask = 1u32;
+    let result = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+    std.panic.assert(f.assigned_loc(value).unwrap().is_stack());
+    std.panic.assert(f.assigned_loc(other).unwrap().as_reg().is_some());
+    std.panic.assert_eq(result.spilled_vregs, 1u32);
+    for i in 0usize..f.edits.len() {
+        std.panic.assert(f.edits[i].pos_in_block.* != 1u32);
+    }
+}

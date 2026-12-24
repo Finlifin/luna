@@ -247,6 +247,36 @@ where
     EvictOutcome { reg: null, spilled_delta: 0u32, remat_delta: 0u32 }
 }
 
+-- If preserving a value at one call costs less than a store plus
+-- reloads at its uses, keep it in a free volatile register elsewhere.
+-- Restrict this fallback to untied, unconstrained values. The normal
+-- color, including a callee-saved register, always takes priority.
+fn pick_split_reg(
+    rule: VRegConstraint, cls: RegClass, target: RegTargetConfig, weight: u64,
+    live: u32, preferred: ?PReg, fallback: ?PReg, avoid: u32,
+) -> ?PReg {
+    return null while rule.fixed.is_some() or rule.spill_protected
+        or rule.call_weight == 0u64 or rule.call_weight == u64.MAX
+        or not (cls matches .gpr32 or .gpr64 or .vec128 or .vec256);
+    let bank = cls.bank_index();
+    -- The allocator charges double for both vector stores and loads.
+    let transfers = if bank == 1usize { 4u64 } else { 2u64 }
+    return null while weight <= rule.call_weight * transfers;
+    let mask = builtin.math.bit_and(target.allocable_mask(bank), target.caller_saved_mask(bank));
+    pick_free_preg_with_avoid(
+        bank, mask, builtin.math.bit_or(live, rule.split_forbidden), preferred, fallback, avoid,
+    )
+}
+
+struct CallSave {
+    block: MachBlockId,
+    pos: u32,
+    value: VReg,
+    loc: PhysLoc,
+}
+
+derive Clone, Copy for CallSave;
+
 -- Tier C: SSA Chordal Decoupled Spilling (loop-weighted cost per live instruction + remat-first) +
 -- Dominator-Preorder Chordal k-Coloring + Zero-Copy Loop Coalescing + Parallel Copy Lowering.
 pub fn allocate_chordal(
@@ -265,7 +295,10 @@ where
     let vc = func.vreg_count();
     let nb = func.block_count();
     let dom_order = compute_dom_preorder(func);
-    let (vreg_forbidden, constraints) = compute_register_constraints(func, live.ref, target);
+    let (vreg_forbidden, constraints) = compute_register_constraints(
+        func, live.ref, target, .split_calls = func.budget.*.certified_max_bytes.is_none(),
+    );
+    var saves = Vec<CallSave>.new();
     let vreg_weights = compute_vreg_spill_weights(func);
     let vreg_affinity = compute_vreg_affinities(func);
     let peer_avoid = EdgePeerAvoid.build(func);
@@ -363,6 +396,12 @@ where
             } else {
                 chosen_reg =
                     pick_free_preg_with_avoid(bk, alloc_mask, pv_forbid, pref, fallback_pref, pv_avoid);
+                if chosen_reg.is_none() and func.vreg_remat_const[pv.index()].*.is_none() {
+                    chosen_reg = pick_split_reg(
+                        constraints[pv.index()].*, cls, target, vreg_weights[pv.index()].*,
+                        builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*), pref, fallback_pref, pv_avoid,
+                    );
+                }
             }
 
             if chosen_reg is pr? do {
@@ -542,48 +581,7 @@ where
                             continue;
                         }
                         if builtin.math.bit_and(clobber_mask[bk].*, bit) != 0u32 {
-                            let acls = func.vreg_class(av).unwrap_or(.gpr64);
-                            let gpos = live.block_start_pos.get(bi).unwrap() + ii.as(u32);
-                            let slot = func
-                                .try_add_spill_slot(
-                                    SpillSlotDesc {
-                                        size_bytes: acls.byte_size(),
-                                        align_bytes: acls.align_bytes(),
-                                        kind: .spill,
-                                        live_start: gpos,
-                                        live_end: gpos + 1u32,
-                                    },
-                                )! {
-                                _ => return error RegAllocErr.NoAllocatableRegister,
-                            }
-                            let sloc = PhysLoc.from_stack(slot.raw_u32()).unwrap();
-                            func
-                                .try_record_edit(
-                                    EditMove {
-                                        block: bid,
-                                        pos_in_block: ii.as(u32),
-                                        before_inst: true,
-                                        src: aloc,
-                                        dst: sloc,
-                                        reg_class: acls,
-                                    },
-                                )! {
-                                _ => return error RegAllocErr.NoAllocatableRegister,
-                            }
-                            func
-                                .try_record_edit(
-                                    EditMove {
-                                        block: bid,
-                                        pos_in_block: ii.as(u32),
-                                        before_inst: false,
-                                        src: sloc,
-                                        dst: aloc,
-                                        reg_class: acls,
-                                    },
-                                )! {
-                                _ => return error RegAllocErr.NoAllocatableRegister,
-                            }
-                            spilled_count += 1u32;
+                            saves.push(CallSave { block: bid, pos: ii.as(u32), value: av, loc: aloc });
                         }
                     }
                 }
@@ -707,6 +705,12 @@ where
                     let dv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity.ref, dv, bk);
                     chosen = pick_free_preg_with_avoid(bk, alloc_mask, forbid, eff_pref, fb_pref, dv_avoid);
                     if chosen.is_none() and not dv_can_remat {
+                        chosen = pick_split_reg(
+                            constraints[dv.index()].*, cls, target, vreg_weights[dv.index()].*,
+                            live_forbid, eff_pref, fb_pref, dv_avoid,
+                        );
+                    }
+                    if chosen.is_none() and not dv_can_remat {
                         let ev =
                             try_evict_for_def(
                                 func,
@@ -762,6 +766,58 @@ where
                 }
             }
         }
+    }
+
+    -- A later high-pressure use may evict the value globally. Emit
+    -- brackets only for values that still own the recorded register.
+    for i in 0usize..saves.len() {
+        let save = saves[i].*;
+        let bid = save.block;
+        let av = save.value;
+        let aloc = save.loc;
+        continue while func.assigned_loc(av).unwrap() != aloc;
+        let acls = func.vreg_class(av).unwrap_or(.gpr64);
+        let gpos = live.block_start_pos.get(bid.index()).unwrap() + save.pos;
+        let slot = func
+            .try_add_spill_slot(
+                SpillSlotDesc {
+                    size_bytes: acls.byte_size(),
+                    align_bytes: acls.align_bytes(),
+                    kind: .spill,
+                    live_start: gpos,
+                    live_end: gpos + 1u32,
+                },
+            )! {
+            _ => return error RegAllocErr.NoAllocatableRegister,
+        }
+        let sloc = PhysLoc.from_stack(slot.raw_u32()).unwrap();
+        func
+            .try_record_edit(
+                EditMove {
+                    block: bid,
+                    pos_in_block: save.pos,
+                    before_inst: true,
+                    src: aloc,
+                    dst: sloc,
+                    reg_class: acls,
+                },
+            )! {
+            _ => return error RegAllocErr.NoAllocatableRegister,
+        }
+        func
+            .try_record_edit(
+                EditMove {
+                    block: bid,
+                    pos_in_block: save.pos,
+                    before_inst: false,
+                    src: sloc,
+                    dst: aloc,
+                    reg_class: acls,
+                },
+            )! {
+            _ => return error RegAllocErr.NoAllocatableRegister,
+        }
+        spilled_count += 1u32;
     }
 
     -- Phase 3: lower parallel edge copies, materialize spilled/remat operands to scratch regs,
