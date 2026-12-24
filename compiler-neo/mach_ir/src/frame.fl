@@ -4,7 +4,7 @@
     and strict monotonic `CertifiedBound` enforcement.
 -}
 use errors.MachErr;
-use ids.{PReg, PhysLoc}
+use ids.{MachBlockId, MachInstId, PReg, PhysLoc}
 use ir.{MachFunc, RegTargetConfig, SpillSlotDesc, SpillSlotKind}
 use std.mem.Allocator;
 use std.prelude.*;
@@ -118,6 +118,65 @@ struct SpillColor {
 
 derive Clone, Copy, Eq, Debug for SpillColor;
 
+-- A local with no remaining machine references needs no address. Scan
+-- actual block contents, not the append-only instruction arena. A removed
+-- LEA can still be issued as an allocator rematerialization recipe.
+fn mark_instruction_slots(
+    func: *MachFunc<.A = A, .allocator = alloc>, id: MachInstId, live: *Vec<bool>,
+)
+where A :- Allocator, quote alloc: lift *A,
+{
+    let ops = func.inst_operands(id);
+    for i in 0usize..ops.len() {
+        let op = ops[i].*;
+        if op.role == .mem_slot and op.payload.as(usize) < live.len() {
+            live.set(op.payload.as(usize), true);
+        }
+    }
+}
+
+fn mark_location_slots(
+    func: *MachFunc<.A = A, .allocator = alloc>, loc: PhysLoc, live: *Vec<bool>,
+)
+where A :- Allocator, quote alloc: lift *A,
+{
+    if loc.as_stack_slot() is slot? do {
+        if slot.as(usize) < live.len() { live.set(slot.as(usize), true); }
+    } else if loc.as_recipe() is id? do {
+        mark_instruction_slots(func, id, live);
+    }
+}
+
+fn referenced_slots(func: *MachFunc<.A = A, .allocator = alloc>) -> Vec<bool>
+where A :- Allocator, quote alloc: lift *A,
+{
+    let n = func.spill_slot_count();
+    var live = Vec<bool>.with_capacity(n);
+    for _ in 0usize..n { live.push(false); }
+    for i in 0usize..func.block_count() {
+        let block = func.block_inst_slice(MachBlockId.from_index(i).unwrap());
+        for j in 0usize..block.len() {
+            mark_instruction_slots(func, block[j].*, live.ref);
+        }
+    }
+    for i in 0usize..func.vreg_assigned.len() {
+        if func.vreg_assigned.get(i).unwrap() is loc? do {
+            mark_location_slots(func, loc, live.ref);
+        }
+    }
+    for i in 0usize..func.edits.len() {
+        let edit = func.edits.get(i).unwrap();
+        mark_location_slots(func, edit.src, live.ref);
+        mark_location_slots(func, edit.dst, live.ref);
+    }
+    for i in 0usize..func.edge_copies.len() {
+        let edge = func.edge_copies.get(i).unwrap();
+        mark_location_slots(func, edge.src, live.ref);
+        mark_location_slots(func, edge.dst, live.ref);
+    }
+    live
+}
+
 -- Compute deterministic 16B-aligned frame layout, pack spill slots by non-overlapping
 -- liveness intervals, assign rbp_offset to every SpillSlotDesc, and enforce CertifiedBound.
 pub fn compute_frame_layout(
@@ -137,9 +196,11 @@ where
     -- Count any explicit `.callee_save` SpillSlotDesc entries so they are never double-counted
     -- against `inferred_callee_save_bytes`.
     let n = func.spill_slots.len();
+    var inspect_locals = false;
     var explicit_callee_save_bytes = 0u32;
     for i in 0usize..n {
         let d = func.spill_slots.get(i).unwrap();
+        if d.kind == .local_var and d.discard_if_unused { inspect_locals = true; }
         if d.kind == .callee_save {
             explicit_callee_save_bytes += if d.size_bytes == 0u32 { 8u32 } else { d.size_bytes }
         }
@@ -151,11 +212,21 @@ where
     }
 
     -- Sort indices by (hot_group asc, live_start asc, align desc) for PLDI '22 cache clustering.
-    var order = Vec<usize>.new();
+    let live = if inspect_locals { referenced_slots(func) } else { Vec<bool>.new() }
+    var order = Vec<usize>.with_capacity(n);
     for i in 0usize..n {
+        if inspect_locals and not live[i].* {
+            var desc = func.spill_slots.get(i).unwrap();
+            if desc.kind == .local_var and desc.discard_if_unused {
+                -- Retain slot IDs and clear any stale offset on relayout.
+                desc.rbp_offset = 0i32;
+                func.spill_slots.set(i, desc);
+                continue;
+            }
+        }
         order.push(i);
     }
-    for i in 1usize..n {
+    for i in 1usize..order.len() {
         var j = i;
         while j > 0usize {
             let a = func.spill_slots.get(order.get(j - 1usize).unwrap()).unwrap();
@@ -185,7 +256,7 @@ where
     var reused = 0u32;
     var spill_colors = Vec<SpillColor>.new();
 
-    for idx in 0usize..n {
+    for idx in 0usize..order.len() {
         let slot_i = order.get(idx).unwrap();
         var desc = func.spill_slots.get(slot_i).unwrap();
 

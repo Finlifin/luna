@@ -330,7 +330,10 @@ where
         let slot_id = self
             .func
             .try_add_spill_slot(
-                SpillSlotDesc { size_bytes: sz, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+                SpillSlotDesc {
+                    size_bytes: sz, align_bytes: 8u32, kind: SpillSlotKind.local_var,
+                    discard_if_unused: not hot.flags.is_volatile and not hot.flags.has_dialect_ext,
+                },
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }

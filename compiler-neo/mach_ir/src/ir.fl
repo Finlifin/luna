@@ -271,6 +271,9 @@ pub struct SpillSlotDesc {
     pub size_bytes: u32,
     pub align_bytes: u32,
     pub kind: SpillSlotKind,
+    -- Opt in only for local storage with fully symbolic machine
+    -- references. Debug, ABI and externally reserved slots stay pinned.
+    pub discard_if_unused: bool = false,
     pub hot_group: u16 = 0u16,
     pub rbp_offset: i32 = 0i32,
     pub live_start: u32 = 0u32,

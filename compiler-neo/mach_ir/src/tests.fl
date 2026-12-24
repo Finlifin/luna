@@ -623,6 +623,60 @@ test tier_c_spills_under_tight_regs_and_verifier_catches_injected_clobber_bug {
         .assert(bad matches error VerifyAllocErr.UseValueMismatch { block: _, inst: _, expected_vreg: _ });
 }
 
+test frame_layout_omits_only_unreferenced_symbolic_locals {
+    var strings = StringPool.new();
+    let sym = strings.intern("demo.frame_refs").unwrap();
+    var f = MachFunc.new(sym);
+    let entry = f.add_block().unwrap();
+    let cold = f.add_block(.is_cold = true).unwrap();
+    let normal = SpillSlotDesc {
+        size_bytes: 8u32, align_bytes: 8u32, kind: .local_var, discard_if_unused: true,
+    }
+    let live = f.add_spill_slot(normal).unwrap();
+    let via_recipe = f.add_spill_slot(normal).unwrap();
+    let via_edge = f.add_spill_slot(normal).unwrap();
+    let via_reg = f.add_spill_slot(normal).unwrap();
+    let dead = f.add_spill_slot(SpillSlotDesc {
+        size_bytes: 4096u32, align_bytes: 16u32, kind: .local_var, discard_if_unused: true,
+    }).unwrap();
+    let reserved = f.add_spill_slot(SpillSlotDesc {
+        size_bytes: 8u32, align_bytes: 8u32, kind: .local_var,
+    }).unwrap();
+    let from_cold = f.push_inst(3u16, [MachOperand.slot_ref(live, .gpr64)].as_slice()).unwrap();
+    let recipe = f.push_inst(3u16, [MachOperand.slot_ref(via_recipe, .gpr64)].as_slice()).unwrap();
+    let removed = f.push_inst(3u16, [MachOperand.slot_ref(dead, .gpr64)].as_slice()).unwrap();
+    let args = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [removed].as_slice(), args, [cold].as_slice(), blocks, args).unwrap();
+    f.set_block_contents(cold, [from_cold].as_slice(), args, blocks, [entry].as_slice(), args).unwrap();
+    let value = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(value, PhysLoc.from_stack(via_reg.raw_u32()).unwrap()).unwrap();
+    let reg = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
+    f.edits.push(EditMove {
+        block: cold, pos_in_block: 0u32, before_inst: true, reg_class: .gpr64, dst: reg,
+        src: PhysLoc.from_remat_token(PhysLoc.recipe_token(recipe).unwrap()).unwrap(),
+    });
+    f.edge_copies.push(EdgeCopy {
+        from_block: entry, to_block: cold, src: reg,
+        dst: PhysLoc.from_stack(via_edge.raw_u32()).unwrap(), reg_class: .gpr64,
+    });
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let before = compute_frame_layout(f.ref, target).unwrap();
+    std.panic.assert(before.needs_stack_probe);
+    f.budget = FrameBudget { certified_max_bytes: 64u32 }
+    let rejected = compute_frame_layout(f.ref, target);
+    std.panic.assert(rejected matches error MachErr.FrameBoundExceeded { actual: _, limit: 64u32 });
+    f.set_block_contents(entry, Slice<MachInstId>.empty(), args, [cold].as_slice(), blocks, args).unwrap();
+    let after = compute_frame_layout(f.ref, target).unwrap();
+    std.panic.assert_eq(after.locals_bytes, 40u32);
+    std.panic.assert_eq(after.total_frame_bytes, 64u32);
+    std.panic.assert(not after.needs_stack_probe);
+    for slot in [live, via_recipe, via_edge, via_reg, reserved] {
+        std.panic.assert(f.spill_slots.get(slot.index()).unwrap().rbp_offset < 0i32);
+    }
+    std.panic.assert_eq(f.spill_slots.get(dead.index()).unwrap().rbp_offset, 0i32);
+}
+
 test frame_layout_reuses_spill_slots_and_enforces_certified_bound {
     var strings = StringPool.new();
     let sym = strings.intern("demo.frame_bound").unwrap();
