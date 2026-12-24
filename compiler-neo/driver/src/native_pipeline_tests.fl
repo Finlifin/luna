@@ -1795,6 +1795,57 @@ test native_opt_private_returns_propagation {
     ].as_slice());
 }
 
+test native_opt_private_returns_error_cleanup {
+    let source =
+        "use std.prelude.*;\n"
+        "enum OuterErr { Busy }\n"
+        "enum ReadErr { Invalid(u64) }\n"
+        "struct Batch { x: u64, y: u64, code: u8 }\n"
+        "struct Ticket { trace: *u64 }\n"
+        "impl Drop for Ticket {\n"
+        "    fn drop(*self) {\n"
+        "        let trace = self.trace.*;\n"
+        "        trace.* += 1u64;\n"
+        "    }\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn read(stop: bool) -> !ReadErr Batch {\n"
+        "    return error ReadErr.Invalid(71u64) while stop;\n"
+        "    Batch { x: 11u64, y: 13u64, code: 18u8 }\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn relay(trace: *u64, stop: bool) -> ![OuterErr, ReadErr] u64 {\n"
+        "    let ticket = Ticket { trace: trace }\n"
+        "    let b = read(stop)!;\n"
+        "    b.x + b.y + b.code.as(u64)\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn recover(stop: bool) -> u64 {\n"
+        "    let b = read(stop)! {\n"
+        "        ReadErr.Invalid(n) => Batch { x: n, y: 2u64, code: 3u8 },\n"
+        "    }\n"
+        "    b.x + b.y + b.code.as(u64)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var trace = 0u64;\n"
+        "    relay(trace.ref, true) match {\n"
+        "        error ReadErr.Invalid(71u64) => {},\n"
+        "        error _ => return 1i32,\n"
+        "        _! => return 2i32,\n"
+        "    }\n"
+        "    return 3i32 while trace != 1u64;\n"
+        "    let sum = relay(trace.ref, false)! { _ => return 4i32, }\n"
+        "    return 5i32 while trace != 2u64 or sum != 42u64;\n"
+        "    return 6i32 while recover(true) != 76u64 or recover(false) != 42u64;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("private-error-cleanup", source, 42i32, .sysroot = "library");
+    assert_return_graph(source, [
+        ("relay", "(return-abi gprs (bytes 32))", 1usize),
+        ("recover", "(return-abi gprs (bytes 32))", 1usize),
+    ].as_slice());
+}
+
 test native_opt_private_returns_escape {
     let source =
         "struct Batch { a: u64, b: u64, c: u64 }\n"

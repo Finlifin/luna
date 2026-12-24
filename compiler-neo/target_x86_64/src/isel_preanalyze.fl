@@ -630,7 +630,7 @@ where
                             if vi == 0usize and (hot.op == .field_get or hot.op == .enum_tag_get) {
                                 let base = FlowNodeId.from_index(s).unwrap();
                                 let op = graph.op_of(base).unwrap();
-                                if op matches .mem_load or .gamma_branch or .apply_direct {
+                                if op matches .mem_load or .gamma_branch or .apply_direct or .err_elim {
                                     self.projection_links.set(ni, self.projection_links.get(s).unwrap());
                                     self.projection_links.set(s, nid.raw_u32());
                                 } else if op == .field_get {

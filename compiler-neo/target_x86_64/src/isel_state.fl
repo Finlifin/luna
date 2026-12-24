@@ -234,6 +234,15 @@ struct LoopLatch {
     source: ?MachBlockId = null,
 }
 
+-- A private call and its immediate, single-use error check. Keep all
+-- returned words live until the error branch has its own address.
+struct RegisterError {
+    words: Array<VReg, 4usize>,
+    count: usize,
+}
+
+derive Clone, Copy for RegisterError;
+
 -- A propagating elimination can accept the success word alone when
 -- every error leaf has already returned through the enclosing pair ABI.
 struct Propagation {
@@ -1690,6 +1699,48 @@ where
     -- A register result needs no temporary address when its only
     -- consumer is the immediately following return or error check.
     -- Root results can mirror the explicit return.
+    fn projected_success(
+        *self, graph: *FlowGraph<.A = FA, .allocator = fa>, call: FlowNodeId,
+        check: FlowNodeId, packet: FlowPacket,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let producer? = graph.hot_row(call) else { return false; }
+        return false while producer.op != .apply_direct or producer.flags.is_volatile
+            or producer.flags.has_dialect_ext;
+        let result? = graph.decode_packet(call) else { return false; }
+        return false while graph.packet_aux(result, 1usize) != FLOW_RET_ABI_GPRS;
+        let bytes = graph.packet_aux(result, 2usize).unwrap_or(0u32);
+        let width = graph.packet_aux(packet, 2usize).unwrap_or(0u32);
+        return false while bytes < 17u32 or bytes > 32u32 or width <= 8u32 or width > bytes - 8u32;
+        if graph.packet_aux(packet, 0usize) == 1u32 {
+            let active? = graph.err_elim_error_bytes(packet) else { return false; }
+            return false while active > bytes;
+            let abi = graph.packet_aux(packet, 3usize).unwrap_or(FLOW_RET_ABI_PAIR16);
+            if abi == FLOW_RET_ABI_SRET {
+                return false while packet.val_in.len_usize() != 2usize;
+            } else {
+                return false while packet.val_in.len_usize() != 1usize
+                    or (abi != FLOW_RET_ABI_GPRS and (abi != FLOW_RET_ABI_PAIR16 or active > 16u32));
+            }
+        } else {
+            -- Only terminal catches leave the success words dominant at
+            -- the join. A recovering catch needs the ordinary address phi.
+            return false while packet.val_in.len_usize() != 1usize;
+            let rid? = graph.packet_aux(packet, 1usize).and_then(|r| FlowRegionId.new(r)) else { return false; }
+            let row? = graph.region_row(rid) else { return false; }
+            return false while row.owner_node != check or row.args.len_usize() != 1usize
+                or row.results.len_usize() != 0usize or row.nodes.len_usize() == 0usize;
+            let raw? = graph.extra_word(row.nodes.start_usize() + row.nodes.len_usize() - 1usize) else { return false; }
+            let last? = FlowNodeId.new(raw).and_then(|id| graph.hot_row(id)) else { return false; }
+            return false while last.flags.is_dead or last.op != .early_exit;
+        }
+        self.projected_words(graph, check, width)
+    }
+
     fn direct_consumer(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -1735,6 +1786,8 @@ where
                     and graph.packet_aux(packet, 0usize) == FLOW_RET_ABI_PAIR16;
                 return null;
             }
+            return next while uses == 1u32 and not hot.flags.has_dialect_ext
+                and self.projected_success(graph, nid, next, packet);
             return null while packet.val_in.len_usize() != 1usize;
             return next while uses == 1u32 and graph.packet_aux(packet, 0usize) == 1u32
                 and graph.packet_aux(packet, 2usize).unwrap_or(u32.MAX) <= 8u32
@@ -1812,7 +1865,8 @@ where
     {
         -- Keep analysis stack use bounded even for deeply nested views.
         return false while depth > 16u32;
-        let direct = depth != 0u32 or graph.op_of(nid) == FlowOpKind.apply_direct;
+        let direct = depth != 0u32 or graph.op_of(nid) == FlowOpKind.apply_direct
+            or graph.op_of(nid) == FlowOpKind.err_elim;
         let n = self.node_use_count.get(nid.index()).unwrap_or(0u32);
         var raw = if depth == 0u32 {
             self.projection_links.get(nid.index()).unwrap()
@@ -2084,6 +2138,7 @@ where
         .loop_latch: ?*LoopLatch = null,
         .pair_out: ?*?Tuple<VReg, VReg> = null,
         .propagate: ?*Propagation = null,
+        .error_frame: ?RegisterError = null,
         .in_tail_pos: bool = false,
     ) -> ![AllocErr, X86CodegenErr] Tuple<MachBlockId, MachBlockId, SplNodeId>
     where
@@ -2201,13 +2256,21 @@ where
                 if graph.extra_word(row.args.start_usize() + ai) is raw_v? do {
                     if FlowValId.new(raw_v) is fv? do {
                         let v = self.try_get_val_vreg(fv, RegClass.gpr64)!;
-                        bb.params.try_push(v)!;
+                        if error_frame is frame? do {
+                            -- A terminal catch receives the original error
+                            -- address, materialized only on this cold edge.
+                            self.try_store_call_result(bb.insts.ref, v,
+                                frame.words.as_slice().slice(0usize, frame.count).unwrap())!;
+                        } else {
+                            bb.params.try_push(v)!;
+                        }
                     }
                 }
             }
         }
 
         var pair: ?Tuple<VReg, VReg> = null;
+        var wide: ?RegisterError = null;
         var propagated = Propagation { error_bytes: 0u32 }
         var merged_copy: ?FlowNodeId = null;
         var result = self.direct_result(graph, row);
@@ -2350,17 +2413,22 @@ where
                     }
                     var capture: ?*?Tuple<VReg, VReg> = null;
                     var sret: ?FlowValId = null;
+                    var projected: ?*?RegisterError = null;
                     if hot.op == .apply_direct {
                         if self.direct_consumer(graph, row, ni, nid) is consumer? do {
                             let pkt = graph.decode_packet(consumer).unwrap();
                             if graph.op_of(consumer) == .early_exit and graph.packet_aux(pkt, 0usize) == FLOW_RET_ABI_SRET {
                                 sret = graph.packet_val_in(pkt, 1usize);
+                            } else if graph.op_of(consumer) == .err_elim
+                                and graph.packet_aux(pkt, 2usize).unwrap_or(0u32) > 8u32
+                            {
+                                projected = wide.ref;
                             } else {
                                 capture = pair.ref;
                             }
                         }
                     }
-                    self.try_lower_apply_direct(graph, bb.ref, nid, hot, out_slot, tail_abi, capture, sret)!;
+                    self.try_lower_apply_direct(graph, bb.ref, nid, hot, out_slot, tail_abi, capture, sret, projected)!;
                 },
                 .apply_indirect or .apply_dyn => {
                     let tail_abi = if hot.op == .apply_indirect {
@@ -2410,7 +2478,8 @@ where
                     self.try_lower_err_wrap(graph, bb.insts.ref, nid, hot, out_slot)!;
                 },
                 .err_elim => {
-                    self.try_lower_err_elim(graph, bb.ref, nid, hot, out_slot, pair, propagated.success)!;
+                    self.try_lower_err_elim(graph, bb.ref, nid, hot, out_slot, pair, propagated.success, wide)!;
+                    wide = null;
                     propagated.success = null;
                     pair = null;
                     self.clear_block_ext32_cache();

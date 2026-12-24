@@ -11,7 +11,7 @@
 -}
 use errors.X86CodegenErr;
 use isel.X86MachOp;
-use isel_state.{IselBlockBuilder, IselState, LoopLatch, Propagation, block_has_terminator, try_add_block_pred, try_patch_block_tail}
+use isel_state.{IselBlockBuilder, IselState, LoopLatch, Propagation, RegisterError, block_has_terminator, try_add_block_pred, try_patch_block_tail}
 use luna_flow_ir.{
     FLOW_RET_ABI_GPRS,
     FLOW_RET_ABI_PAIR16,
@@ -635,6 +635,34 @@ where
         true
     }
 
+    fn try_store_call_result(
+        *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>, dst: VReg, words: Slice<VReg>,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let slot_id = self
+            .func
+            .try_add_spill_slot(
+                SpillSlotDesc { size_bytes: words.len().as(u32) * 8u32, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let lid = self
+            .func
+            .try_push_inst(
+                X86MachOp.lea_disp.code(),
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.slot_ref(slot_id, RegClass.gpr64),
+                ]
+                    .as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(lid)!;
+        for i in 0usize..words.len() {
+            self.try_store_result_word(insts, dst, words[i].*, (i * 8usize).as(i32))!;
+        }
+    }
+
     fn try_lower_apply_direct(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -645,6 +673,7 @@ where
         tail_ret_abi: ?u32,
         capture: ?*?Tuple<VReg, VReg>,
         sret: ?FlowValId,
+        projected: ?*?RegisterError,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -829,6 +858,13 @@ where
             -- Shorten fixed-register lifetimes before leaving the call.
             -- A consumer may be in a later block or beyond another call.
             let bytes = if word_count == 2usize { 16u32 } else { graph.packet_aux(pkt, 2usize).unwrap() }
+            if projected is dest? do {
+                for i in 0usize..word_count {
+                    returned[i].* = self.try_copy_gpr(insts, returned[i].*)!;
+                }
+                dest.* = RegisterError { words: returned, count: word_count }
+                return;
+            }
             if self.projected_words(graph, nid, bytes) {
                 for i in 0usize..word_count {
                     returned[i].* = self.try_copy_gpr(insts, returned[i].*)!;
@@ -837,29 +873,7 @@ where
                 return;
             }
             let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
-            let slot_id = self
-                .func
-                .try_add_spill_slot(
-                    SpillSlotDesc { size_bytes: word_count.as(u32) * 8u32, align_bytes: 8u32, kind: SpillSlotKind.local_var },
-                )! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
-            let lid = self
-                .func
-                .try_push_inst(
-                    X86MachOp.lea_disp.code(),
-                    [
-                        MachOperand.def_reg(dst, RegClass.gpr64),
-                        MachOperand.slot_ref(slot_id, RegClass.gpr64),
-                    ]
-                        .as_slice(),
-                )! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
-            insts.try_push(lid)!;
-            for i in 0usize..word_count {
-                self.try_store_result_word(insts, dst, returned[i].*, (i * 8usize).as(i32))!;
-            }
+            self.try_store_call_result(insts, dst, returned.as_slice().slice(0usize, word_count).unwrap())!;
         } else {
             let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
             var cf = MachInstFlags.empty();
@@ -1121,6 +1135,7 @@ where
         out_slot: usize,
         pair: ?Tuple<VReg, VReg>,
         propagated: ?VReg,
+        wide: ?RegisterError,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -1148,7 +1163,9 @@ where
             var rf = MachInstFlags.empty();
             rf.has_mem_read = true;
             var slot: ?VReg = null;
-            let tag_r = if pair is (tag, _)? do {
+            let tag_r = if wide is result? do {
+                result.words[0usize].*
+            } else if pair is (tag, _)? do {
                 tag
             } else {
                 let address = self.try_get_val_vreg(ev, RegClass.gpr64)!;
@@ -1216,6 +1233,14 @@ where
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
                 var einst = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+                if wide is result? do {
+                    let address = self.func.try_new_vreg(RegClass.gpr64)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    self.try_store_call_result(einst.ref, address,
+                        result.words.as_slice().slice(0usize, result.count).unwrap())!;
+                    slot = address;
+                }
                 let sret_opt = if ret_abi == FLOW_RET_ABI_SRET {
                     graph.packet_val_in(pkt, 1usize)
                 } else {
@@ -1326,11 +1351,11 @@ where
             } else if catch_rid_opt is crid? do {
                 if graph.region_row(crid) is crow0? do {
                     if crow0.args.len_usize() >= 1usize {
-                        pass_slot_to_catch = true;
+                        pass_slot_to_catch = wide.is_none();
                     }
                 }
                 let (c_entry, c_exit, c_spl) =
-                    self.try_lower_region_to_mach(graph, crid, loop_depth, true)!;
+                    self.try_lower_region_to_mach(graph, crid, loop_depth, true, .error_frame = wide)!;
                 try_add_block_pred(self.func, c_entry, bb.cur_bb.*)!;
                 if not block_has_terminator(self.func, c_exit) {
                     var c_edge = Vec<VReg, .A = A, .allocator = alloc>.new();
@@ -1404,7 +1429,9 @@ where
             let ok_val = self.func.try_new_vreg(RegClass.gpr64)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
-            if pair is (_, word)? do {
+            if wide is result? do {
+                self.try_bind_word_fields(graph, ok_insts.ref, nid, result.words.as_slice(), .origin = 8u32)!;
+            } else if pair is (_, word)? do {
                 self.try_extract_success(ok_insts.ref, ok_val, word, payload_w)!;
             } else if payload_w == 0u32 {
                 self.try_emit_load_imm64_into(ok_insts.ref, ok_val, 0u64)!;
@@ -1456,6 +1483,8 @@ where
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             ok_insts.try_push(ok_j)!;
+            let value = [ok_val];
+            let edge = if wide.is_some() { Slice<VReg>.empty() } else { value.as_slice() }
             self
                 .func
                 .try_set_block_contents(
@@ -1464,7 +1493,7 @@ where
                     Slice<VReg>.empty(),
                     [join_bb].as_slice(),
                     [bb.cur_bb.*].as_slice(),
-                    [ok_val].as_slice(),
+                    edge,
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -1528,7 +1557,9 @@ where
             bb.cur_bb.* = join_bb;
             bb.insts.clear();
             bb.params.clear();
-            bb.params.try_push(dst)!;
+            if wide.is_none() {
+                bb.params.try_push(dst)!;
+            }
             bb.succs.clear();
             bb.preds.* = join_preds;
             bb.edge_args.clear();
