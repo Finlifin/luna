@@ -1059,6 +1059,34 @@ where
             }
         }
     }
+    -- An outer request body can itself contain a private producer.
+    -- Work from the original import prefix, once per helper. Keep the
+    -- synthetic table in stable order for emission and symbol lookup.
+    if run_inlining and not loop_positions.is_empty() {
+        let last = effect_synth.synth_units.len() - 1usize;
+        for i in 0usize..effect_synth.synth_units.len() {
+            continue while effect_synth.synth_units[i].bound_arm.*.is_none();
+            let _ = effect_synth.synth_units.swap(i, last);
+            var host = effect_synth.synth_units.pop().unwrap();
+            let prefix = host.import_syms.len();
+            for j in 0usize..prefix {
+                let sym = host.import_syms.get(j).unwrap();
+                let pos? = loop_positions.get(sym) else { continue; }
+                continue while pos == i;
+                let at = if pos == last { i } else { pos }
+                let tail = last - 1usize;
+                let _ = effect_synth.synth_units.swap(at, tail);
+                var producer = effect_synth.synth_units.pop().unwrap();
+                let _ = native_inline.inline_private_effect(
+                    fc.pool, host.ref, producer.ref, flow_features, .loop_callee = true,
+                )!;
+                effect_synth.synth_units.push(producer);
+                let _ = effect_synth.synth_units.swap(at, tail);
+            }
+            effect_synth.synth_units.push(host);
+            let _ = effect_synth.synth_units.swap(i, last);
+        }
+    }
     metas.reverse();
     flows.reverse();
     var lowered = Vec<LoweredFlowUnit>.with_capacity(metas.len());
