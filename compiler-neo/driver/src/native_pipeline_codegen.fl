@@ -23,7 +23,6 @@ use luna_mach_ir.{
     apply_post_ra_schedule,
     elide_redundant_post_ra_moves,
     eliminate_dead_mach_insts,
-    materialize_spills_and_remats,
     propagate_ssa_mach_copies,
     schedule_post_ra,
     schedule_pre_ra,
@@ -212,13 +211,20 @@ fn compile_flow_to_allocated_mach(
         }
     }
 
-    -- 3-tier hybrid SSA RA: Tier A SPL-DP + Tier B Unison + Tier C Chordal + mandatory verifier.
+    -- Both allocators return materialized operands. The hybrid allocator
+    -- verifies its final solution internally, including any Unison edits.
     let uarch = microarch_for(opts.target_cpu);
     if plan.joint_ra_sched.*.unwrap_or(.auto_select) == .ssa_chordal {
         let _ch = allocate_chordal(mfunc.ref, reg_target)! {
             e => {
                 let dmsg = std.fmt.format("allocate_chordal failed: {}", e'tag_name);
                 return error fail_mach_stage(fc, decl, "max-opt chordal_ra", dmsg.as_str());
+            },
+        }
+        verify_allocation(mfunc.ref, reg_target)! {
+            e => {
+                let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "max-opt verify_ra_pre", dmsg.as_str());
             },
         }
     } else {
@@ -234,20 +240,6 @@ fn compile_flow_to_allocated_mach(
                 return error fail_mach_stage(fc, decl, "max-opt hybrid_ra", dmsg.as_str());
             },
         }
-    }
-
-    -- Materialize `.stack`/`.remat` operands into physical scratch registers and verify.
-    let _mat = materialize_spills_and_remats(mfunc.ref, reg_target)! {
-        e => {
-            let dmsg = std.fmt.format("materialize_spills_and_remats failed: {}", e'tag_name);
-            return error fail_mach_stage(fc, decl, "max-opt spill_mat", dmsg.as_str());
-        },
-    }
-    verify_allocation(mfunc.ref, reg_target)! {
-        e => {
-            let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", e'tag_name);
-            return error fail_mach_stage(fc, decl, "max-opt verify_ra_pre", dmsg.as_str());
-        },
     }
 
     -- Post-RA 64-cycle reservation-table scheduling + redundant move elision + re-verification.
@@ -527,12 +519,6 @@ fn compile_x86_synth_unit(
             let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
             return error codegen.failure(fc, decl, "synth hybrid_ra", dmsg.as_str());
         },
-    }
-    let _mat = materialize_spills_and_remats(mfunc.ref, reg_target)! {
-        _ => return error codegen.failure(fc, decl, "synth spill_mat", sname),
-    }
-    verify_allocation(mfunc.ref, reg_target)! {
-        _ => return error codegen.failure(fc, decl, "synth verify_ra_pre", sname),
     }
     for bi in 0usize..mfunc.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
