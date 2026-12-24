@@ -608,6 +608,33 @@ test native_opt_nested_direct_import {
         "    return 1i32 while hits != 12i32;\n"
         "    value\n"
         "}\n";
+    assert_nested_calls(source);
+}
+
+test native_opt_nested_direct_sret {
+    -- Two results must have distinct storage even while both stay live.
+    let source =
+        "struct Batch { value: i64, before: i64, after: i64 }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn produce(x: i64, hits: *i64) -> Batch {\n"
+        "    let before = hits.*;\n"
+        "    hits.* += 1i64;\n"
+        "    Batch { value: x, before: before, after: hits.* }\n"
+        "}\n"
+        "fn adjusted(x: i64, hits: *i64) -> Batch {\n"
+        "    produce(x + 6i64, hits)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var hits = 0i64;\n"
+        "    let a = adjusted(11i64, hits.ref);\n"
+        "    let b = adjusted(13i64, hits.ref);\n"
+        "    return 1i32 while hits != 2i64 or a.before != 0i64 or b.before != 1i64;\n"
+        "    (a.value + b.value + a.after + b.after + b.before + hits).as(i32)\n"
+        "}\n";
+    assert_nested_calls(source);
+}
+
+fn assert_nested_calls(source: str) {
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
     opts.backend = BackendKind.max_opt;
@@ -628,8 +655,8 @@ test native_opt_nested_direct_import {
     } else {
         tail
     }
-    -- Both non-inlineable calls survive in order. The addition from
-    -- adjusted is in main, with twice imported after seed.
+    -- The addition from adjusted moved into main. Both effectful calls
+    -- survive in order, with the callee imports remapped into main.
     std.panic.assert(body.contains("(val 6)"));
     let (_, after_seed) = body.split_once("(op apply_direct)").unwrap();
     let (_, after_twice) = after_seed.split_once("(op apply_direct)").unwrap();

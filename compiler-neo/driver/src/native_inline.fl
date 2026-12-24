@@ -339,6 +339,7 @@ pure fn has_inline_import(op: FlowOpKind) -> bool =
 -- that storage is private, with no interior pointers or escaping aliases.
 fn private_result_slot(
     graph: *FlowGraph, root: FlowRegionId, slot: FlowValId, exit: FlowNodeId, size: u32,
+    .writer: ?FlowNodeId = null,
 ) -> bool {
     var initialized = false;
     for i in 0usize..graph.node_count() {
@@ -348,8 +349,13 @@ fn private_result_slot(
         let pkt? = graph.decode_packet(nid) else { return false; }
         for k in 0usize..pkt.val_in.len_usize() {
             continue while graph.packet_val_in(pkt, k) != slot;
-            return false while k != 0usize or hot.op != .mem_store or hot.flags.is_volatile
-                or hot.region != root or pkt.val_in.len_usize() != 2usize;
+            return false while k != 0usize or hot.flags.is_volatile or hot.region != root;
+            if writer is call? do {
+                return false while nid != call or initialized;
+                initialized = true;
+                continue;
+            }
+            return false while hot.op != .mem_store or pkt.val_in.len_usize() != 2usize;
             let offset? = graph.packet_aux(pkt, 0usize) else { return false; }
             let width? = graph.packet_aux(pkt, 1usize) else { return false; }
             return false while offset > size or width > size - offset;
@@ -513,6 +519,24 @@ fn is_spliceable_callee_graph(
                     let size? = callee.packet_aux(pkt, 1usize) else { return false; }
                     return false while row.data != size.as(u64)
                         or not private_result_slot(callee, root_rid, value, nid, size);
+                } else if row.op == .apply_direct {
+                    -- Keep the nested call and its private destination. Its
+                    -- returned pointer can replace the wrapper result only
+                    -- when the complete layout and lifetime are identical.
+                    let size? = callee.packet_aux(pkt, 1usize) else { return false; }
+                    let inner? = callee.decode_packet(producer) else { return false; }
+                    let outer? = caller.hot_row(call) else { return false; }
+                    return false while prev_live_root_nid != producer or row.result_ty != hot.result_ty
+                        or outer.result_ty != row.result_ty or size == 0u32
+                        or callee.packet_aux(inner, 1usize) != FLOW_RET_ABI_SRET;
+                    let slot? = callee.packet_val_in(inner, 0usize) else { return false; }
+                    return false while not slot.is_node_out();
+                    let id? = FlowNodeId.from_index(slot.slot_index()) else { return false; }
+                    let storage? = callee.hot_row(id) else { return false; }
+                    return false while storage.op != .stack_slot or storage.flags.is_dead
+                        or storage.flags.is_volatile or storage.region != root_rid
+                        or storage.data != size.as(u64)
+                        or not private_result_slot(callee, root_rid, slot, nid, size, .writer = producer);
                 } else if row.op == .mem_load {
                     -- A multiword load owns a snapshot even when its source
                     -- aliases a subsequent write. Clone the load at the call,
