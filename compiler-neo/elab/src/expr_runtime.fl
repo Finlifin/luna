@@ -734,7 +734,15 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     self.local_type(src)!
                 }
 
-                let actual = self.unit.*.inf.try_intern_term(.frozen(resolved)).unwrap();
+                -- An explicit type belongs to the caller. Evaluate its
+                -- available comptime applications before it fixes a meta
+                -- that argument and result inference must agree with.
+                let argument = if sort == .ty and not defaulted {
+                    self.reduce_type_call(resolved)!
+                } else {
+                    resolved
+                }
+                let actual = self.unit.*.inf.try_intern_term(.frozen(argument)).unwrap();
                 let ok = self.unit.*.inf.unify_in(fc.pool, t, actual)! {
                     _ => return error ElabErr.InvalidType,
                 }

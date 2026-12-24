@@ -4,10 +4,20 @@ fn none(comptime T: Type) -> ?Element(T) {
     return null;
 }
 
+fn empty() -> ?T where T { null }
+
+fn forwarded(comptime T: Type) -> ?Element(T) {
+    empty<Element(T)>()
+}
+
 pub fn main() -> i32 {
     let item: ?u32 = none(u32);
+    let other: ?u64 = forwarded(u64);
     item match {
-        null => 42i32,
+        null => other match {
+            null => 42i32,
+            _ => 2i32,
+        },
         _ => 1i32,
     }
 }
