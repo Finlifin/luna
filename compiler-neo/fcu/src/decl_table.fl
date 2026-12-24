@@ -24,6 +24,9 @@ pub struct DeclMeta {
     -- The containing module index is shared by all its members.
     -- Only the declaration introducing a namespace has this identity.
     pub is_module: bool = false,
+    -- Layout roles are not declaration kinds. In particular a trait and
+    -- an empty structure can both have the default layout role.
+    pub is_struct: bool = false,
     pub is_static: bool = false,
     pub is_mutable_static: bool = false,
     pub is_uninit_static: bool = false,

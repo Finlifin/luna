@@ -51,9 +51,18 @@ const PUBLIC_MEMBER: u32 = 32768u32;
 -- independently of whether a verification summary was serialized.
 const SPEC_DECL: u32 = 65536u32;
 
+-- Preserve the source constructor independently of its storage layout.
+const STRUCT_DECL: u32 = 131072u32;
+
 fn check_roles(attributes: u32, flags: u32, fields: u32) -> !FlimgErr void {
-    return error FlimgErr.InvalidRecord while attributes >= 2u32 * SPEC_DECL;
-    let is_spec = attributes >= SPEC_DECL;
+    return error FlimgErr.InvalidRecord while attributes >= 2u32 * STRUCT_DECL;
+    let is_spec = attributes % STRUCT_DECL >= SPEC_DECL;
+    if attributes >= STRUCT_DECL {
+        let storage = attributes % PUBLIC_MEMBER;
+        return error FlimgErr.InvalidRecord while is_spec or storage >= C_VARIADIC
+            or storage % PACKAGE_SOURCE == role(.enumeration)
+            or storage % PACKAGE_SOURCE == ENCODED_ENUM;
+    }
     let without_spec = attributes % SPEC_DECL;
     let is_public_member = without_spec >= PUBLIC_MEMBER;
     let base = without_spec % PUBLIC_MEMBER;
@@ -274,6 +283,9 @@ fn declarations(
                 or row.fields.len != 0u32
                 or row.kind != .structure;
             kind += SPEC_DECL;
+        }
+        if row.is_struct {
+            kind += STRUCT_DECL;
         }
         check_roles(kind, flags, row.fields.len)!;
         out.word(kind);
@@ -857,7 +869,7 @@ impl:decl_access MappedFlimg {
         }
 
         let raw_attrs = col(v, 4usize);
-        let is_spec = raw_attrs >= SPEC_DECL;
+        let is_spec = raw_attrs % STRUCT_DECL >= SPEC_DECL;
         let without_spec = raw_attrs % SPEC_DECL;
         let public_member = without_spec >= PUBLIC_MEMBER;
         let attrs = without_spec % PUBLIC_MEMBER;
@@ -868,6 +880,7 @@ impl:decl_access MappedFlimg {
             transparent: flags % 4u32 >= 2u32,
             public_member: public_member,
             is_spec: is_spec,
+            is_struct: raw_attrs >= STRUCT_DECL,
             abi: if op == 7u8 { null } else { abi },
             builtin_callable: if op == 7u8 { abi } else { null },
             c_variadic: attrs % INTRINSIC_ENUM >= C_VARIADIC,
@@ -1116,7 +1129,10 @@ test module_predicate_preserves_v4_reserved_bit_checks {
     check_roles(STATIC_STORAGE + MUTABLE_STATIC + UNINIT_STATIC, 65u32, 0u32).unwrap();
     let invalid =
         [
-            SPEC_DECL * 2u32,
+            STRUCT_DECL * 2u32,
+            STRUCT_DECL + SPEC_DECL,
+            STRUCT_DECL + MODULE,
+            STRUCT_DECL + role(.enumeration),
             SPEC_DECL + MODULE,
             SPEC_DECL + STATIC_STORAGE,
             SPEC_DECL + C_VARIADIC,

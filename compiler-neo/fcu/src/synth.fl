@@ -278,6 +278,8 @@ fn materialize(
         std.panic.assert(cols.set_layout(id, info, offsets));
     }
 
+    let index = cols.local_index(id).unwrap();
+    cols.meta[index].is_struct.* = true;
     cols.generated.push(Generated { key: key, decl: id, names: descriptor.names });
     published.publish(cols, id);
     ty

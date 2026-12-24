@@ -62,11 +62,14 @@ pub fn type_kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool {
                 }
             }
 
-            -- A successfully published constructor has no source owner.
-            -- Declaration defaults alone cannot distinguish a synthesized
-            -- structure from a signature-only or incomplete declaration.
-            return axis == 7u32 while fc.decls.generated_names(owner).is_some();
-            return info.kind == .enumeration while axis == 8u32;
+            -- Mounted and synthesized constructors have no source owner.
+            -- Never infer a structure from the default layout of an opaque
+            -- declaration (including a normal-form head).
+            return axis == 7u32 while info.is_struct;
+            return axis == 8u32 while info.kind == .enumeration;
+            return axis == 9u32 while info.kind == .transparent;
+            return axis == 11u32 while info.kind == .shared_storage;
+            return false while axis == 8u32;
 
             return null;
         },

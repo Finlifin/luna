@@ -2183,3 +2183,32 @@ test extended_variadic_call_collects_properties_for_comptime_const_type_and_reje
     let bad = "fn plain(x: u32) -> u32 { x } fn run() -> u32 { plain { a: 1u32 } }";
     std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.InvalidCall);
 }
+
+test mounted_type_predicates_distinguish_structures_from_trait_heads {
+    let path = std.fmt.format("/tmp/luna-nominal-kinds-{}.flimg", std.process.id());
+    let target = TargetSpec.host_x86_64_linux();
+    let (key, empty, marker, choice) = do {
+        var fc = Fcu.new(target);
+        let hir = frontend(
+            "pub struct Empty {} pub trait Marker {} pub enum Choice { one, two, }",
+            fc.ref.strings,
+        );
+        let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+        do {
+            var pt = PerThread<fc.ref>.new(0u8);
+            register(input, pt.ref);
+        }
+        let digest = fc.export_flimg(hir.pkg, path.as_str()).unwrap();
+        (digest, find(fc.ref, input, "Empty"), find(fc.ref, input, "Marker"), find(fc.ref, input, "Choice"))
+    }
+    var reader = Fcu.new(target);
+    reader.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let a = reader.signature(empty).unwrap().unwrap().term();
+    let b = reader.signature(marker).unwrap().unwrap().term();
+    let c = reader.signature(choice).unwrap().unwrap().term();
+    std.panic.assert(luna_resolution.type_kind(reader.ref, a, 7u32).unwrap());
+    std.panic.assert(not luna_resolution.type_kind(reader.ref, b, 7u32).unwrap_or(false));
+    std.panic.assert(not luna_resolution.type_kind(reader.ref, c, 7u32).unwrap());
+    std.panic.assert(luna_resolution.type_kind(reader.ref, c, 8u32).unwrap());
+    std.fs.remove_file(path.as_str()).unwrap();
+}
