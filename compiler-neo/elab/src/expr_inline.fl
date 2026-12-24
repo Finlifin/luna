@@ -83,28 +83,38 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         var args = Vec<TermId>.new();
         let iface = infra_impls.trait_head(binder.ref, right, args.ref, .subject = subject.core)!;
         let result = ty(TermId.ty_bool);
-        if self.checking_inline.* {
-            var words = Vec<luna_body_ir.BodyOperand>.new();
-            words.push(.ty(subject));
-            words.push(.word(args.len().as(u32)));
+        if not self.checking_inline.* {
+            var values = Vec<TypeRef>.new();
             for i in 0usize..args.len() {
-                words.push(.term(args.get(i).unwrap()));
+                values.push(self.component(subject, args.get(i).unwrap()));
             }
-            return self.packet(n, RawOp.trait_test, .decl(iface), words.as_slice(), result);
+            let phase = infra_contracts.trait_phase(fc, iface, .runtime_phase);
+            let selected = self.trial_method(subject, iface, values.as_slice(), false, .requested = phase)!;
+            if selected.is_some() {
+                return self.emit(n, RawOp.lit_bool, 1u64, result);
+            }
+            -- A miss only proves absence for a closed application. Preserve
+            -- each actual's own origin map, and defer an open selector until
+            -- the enclosing body is instantiated.
+            var closed = closed_instance_type(fc.pool, subject, .allow_rigid_env = false);
+            for i in 0usize..values.len() {
+                let arg = values.get(i).unwrap();
+                closed = closed and fc.pool.sort(arg.core) != .runtime_val
+                    and closed_instance_type(fc.pool, arg, .allow_rigid_env = false);
+            }
+            if closed {
+                return self.emit(n, RawOp.lit_bool, 0u64, result);
+            }
+            return error ElabErr.UnresolvedMandatoryObligation while not self.staging.*;
+            self.open_selector.* = true;
         }
-
-        var values = Vec<TypeRef>.new();
+        var words = Vec<luna_body_ir.BodyOperand>.new();
+        words.push(.ty(subject));
+        words.push(.word(args.len().as(u32)));
         for i in 0usize..args.len() {
-            values.push(self.component(subject, args.get(i).unwrap()));
+            words.push(.term(args.get(i).unwrap()));
         }
-        let phase = infra_contracts.trait_phase(fc, iface, .runtime_phase);
-        let selected = self.trial_method(subject, iface, values.as_slice(), false, .requested = phase)!;
-        if selected.is_none() {
-            args.push(subject.core);
-            return error ElabErr.UnresolvedMandatoryObligation while not luna_pool
-                .all_closed(fc.pool, args.as_slice());
-        }
-        self.emit(n, RawOp.lit_bool, selected.is_some().select(1u64, 0u64), result)
+        self.packet(n, RawOp.trait_test, .decl(iface), words.as_slice(), result)
     }
 
     fn staged_block(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
@@ -878,6 +888,17 @@ test inline_trait_conditions_select_in_the_branch_phase {
             .unwrap();
     std.panic.assert_eq(miss.witnesses_slice().len(), 0usize);
     std.panic.assert(not expr_tests.contains(miss.ref, RawOp.call_trait_witness));
+}
+
+test open_trait_selector_defers_missing_evidence_until_specialization {
+    var code = 0u16;
+    let body = expr_tests.program(
+        "trait Marker {} impl Marker for u32 {} "
+        "fn select() -> u32 where T { inline if T :- Marker { 1u32 } else { 2u32 } }",
+        code.ref,
+    ).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.inline_control));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.trait_test));
 }
 
 test inline_trait_selector_uses_the_exact_immutable_type_slot {
