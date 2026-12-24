@@ -39,6 +39,7 @@ use luna_pipeline.{
     CguAtomKey,
     DomainId,
     EntryRole,
+    IsaFeatureMask as PipelineIsaMask,
     PassDag,
     PassId,
     StageKind,
@@ -418,11 +419,12 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
 
 fn fold_byte_predicate(
     fc: *Fcu, unit: *IirUnit, graph: *FlowGraph, imports: *Vec<SymId>, data: *RodataTable,
+    features: PipelineIsaMask,
 ) -> !DriverErr void {
     let (lo, hi, table)? = native_finite.byte_predicate(unit, graph, imports.as_slice(), data) else { return; }
-    -- A contiguous interval needs one unsigned range check. For sparse
-    -- predicates share a total, immutable byte map across call sites.
-    -- The mask above bounds the address even for dirty high ABI bits.
+    -- Prefer one range check for a contiguous interval. Sparse sets
+    -- confined to one word use a bounded bit index. Larger sets share
+    -- an immutable table with an explicitly masked address.
     var contiguous = true;
     for i in lo.as(usize)..hi.as(usize) + 1usize {
         if table[i].* == 0u8 {
@@ -430,8 +432,19 @@ fn fold_byte_predicate(
             break;
         }
     }
+    let base_byte = if hi < 64u64 { 0u64 } else { lo }
+    -- Without a free shift-count register the baseline sequence may
+    -- need a callee-save spill just to put the index in CL.
+    let compact = features.bmi2 and hi - base_byte < 64u64;
     let index = imports.len();
-    if not contiguous {
+    var bits = 0u64;
+    if not contiguous and compact {
+        for i in lo..hi + 1u64 {
+            if table[i.as(usize)].* == 1u8 {
+                bits = builtin.math.bit_or(bits, 1u64.wrapping_shl((i - base_byte).as(u32)));
+            }
+        }
+    } else if not contiguous {
         let sym = data.intern_byte_map(fc, table)!;
         imports.push(sym);
     }
@@ -447,6 +460,26 @@ fn fold_byte_predicate(
         let delta = b.ref.bin64(root, .int_sub, byte, low);
         let span = b.ref.c64(root, hi - lo);
         b.ref.cmp(root, .ule, delta, span)
+    } else if compact {
+        let delta = if base_byte == 0u64 { byte } else {
+            let low = b.ref.c64(root, base_byte);
+            b.ref.bin64(root, .int_sub, byte, low)
+        }
+        let span = b.ref.c64(root, hi - base_byte);
+        let inside = b.ref.cmp(root, .ule, delta, span);
+        let mask = b.ref.c64(root, 63u64);
+        let shift = b.ref.bin64(root, .bit_and, delta, mask);
+        let word = b.ref.c64(root, bits);
+        let none = Slice<StateChainId>.empty();
+        let (_, hit) = b.ref.emit_pkt(
+            root, .bit_index, FlowNodeFlags.PURE_PACKET, b.ty_bool,
+            [word, shift].as_slice(), none, [b.ty_bool].as_slice(), none, Slice<u32>.empty(),
+        );
+        let (_, valid) = b.ref.emit_pkt(
+            root, .bool_logic, FlowNodeFlags.PURE_PACKET, b.ty_bool,
+            [inside, hit].as_slice(), none, [b.ty_bool].as_slice(), none, [1u32].as_slice(),
+        );
+        valid
     } else {
         let base = b.ref.emit_inline(root, .const_addr, b.ty_u64, index.as(u64));
         let addr = b.ref.bin64(root, .int_add, base, byte);
@@ -474,7 +507,7 @@ fn run_inlining_rounds(
     unit_syms: Slice<SymId>,
     summaries: *Vec<InlineSummary>,
     early: *Vec<native_inline.EarlyBody>,
-    flow_features: FlowIsaMask,
+    features: PipelineIsaMask,
 ) -> !DriverErr Tuple<std.collections.HashMap<SymId, usize>, Vec<u32>>
 where
     requires separated(fc, early),
@@ -486,6 +519,7 @@ where
     requires separated(metas, summaries),
     requires separated(flows, summaries),
 {
+    let flow_features = FlowIsaMask { bits: features.bits() }
     -- Index by physical symbol, retaining the original first-match order.
     -- Only revisit callers whose imports changed in the preceding round.
     var positions = std.collections.HashMap<SymId, usize>.with_capacity(unit_syms.len());
@@ -569,7 +603,7 @@ where
                 let prof = m.plan.profile.*.unwrap_or(.debug);
                 pre_inline_clean_flow(caller_flow.ref, prof, .fc = fc)!;
                 if prof != .debug {
-                    fold_byte_predicate(fc, u, caller_flow.ref, m.import_syms, data)!;
+                    fold_byte_predicate(fc, u, caller_flow.ref, m.import_syms, data, features)!;
                 }
                 let refreshed =
                     build_unit_summary(
@@ -789,6 +823,11 @@ where
         pre_inline_clean_flow(low.graph.ref, profile, .fc = fc)!;
 
         if run_inlining {
+            -- Leaf classifiers have no callees to trigger a later summary
+            -- refresh. Prove their byte domain before pricing the first call.
+            if profile == .max_opt {
+                fold_byte_predicate(fc, u, low.graph.ref, low.import_syms.ref, rodata.ref, req_features)!;
+            }
             let inline_sum =
                 build_unit_summary(
                     u,
@@ -840,7 +879,7 @@ where
             unit_syms.as_slice(),
             summaries.ref,
             early.ref,
-            flow_features,
+            req_features,
         )!;
         var positions = index;
         -- Visit calls in handler thunks and bound versions once while

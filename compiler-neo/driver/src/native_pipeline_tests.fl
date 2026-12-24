@@ -2268,6 +2268,44 @@ test native_opt_checked_index {
     assert_native_tpde_and_max_opt_exit("opt-checked_index", source, 132i32, .sysroot = "library");
 }
 
+test native_opt_byte_guarded_predicates {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "pure fn window(b: u8) -> bool {\n"
+        "    return false while b < 129u8;\n"
+        "    return false while b > 192u8;\n"
+        "    b == 129u8 or b == 130u8 or b == 171u8 or b == 192u8\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "pure fn guarded(b: u8) -> bool {\n"
+        "    return true while b == 255u8;\n"
+        "    return false while b >= 100u8;\n"
+        "    b == 0u8 or (b >= 61u8 and b <= 63u8) or b == 99u8\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "pure fn delegated(b: u8) -> bool {\n"
+        "    return guarded(b) while b == 255u8;\n"
+        "    b == 2u8 or b == 9u8 or b == 16u8 or b == 20u8 or b == 33u8\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var i = 0usize;\n"
+        "    while i < 256usize {\n"
+        "        let b = i.as(u8);\n"
+        "        let inside = i == 129usize or i == 130usize or i == 171usize or i == 192usize;\n"
+        "        return 1i32 while window(b) != inside;\n"
+        "        let sparse = i == 0usize or i == 61usize or i == 62usize or i == 63usize\n"
+        "            or i == 99usize or i == 255usize;\n"
+        "        return 2i32 while guarded(b) != sparse;\n"
+        "        let other = i == 2usize or i == 9usize or i == 16usize or i == 20usize\n"
+        "            or i == 33usize or i == 255usize;\n"
+        "        return 3i32 while delegated(b) != other;\n"
+        "        i += 1usize;\n"
+        "    }\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("guarded-byte-predicates", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_byte_domains {
     let source =
         "^attrs.layout.base_type(u8)\n"
