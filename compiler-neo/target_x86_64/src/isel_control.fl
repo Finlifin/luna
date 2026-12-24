@@ -1273,8 +1273,8 @@ where
                         einst.try_push(ldp)!;
                         loaded
                     }
-                    let tag_c = self.try_copy_gpr(einst.ref, tag_r)!;
-                    let pay_c = self.try_copy_gpr(einst.ref, epay)!;
+                    let tag_c = self.try_pair_word(einst.ref, tag_r)!;
+                    let pay_c = self.try_pair_word(einst.ref, epay)!;
                     let ret_id = self
                         .func
                         .try_push_inst(
@@ -3757,13 +3757,35 @@ where
         bb.has_terminator.* = false;
     }
 
+    -- The two fixed return registers need independent definitions. Materialize a short
+    -- literal directly at that constraint so the allocator can choose the
+    -- ABI register without a second move. DCE drops an unused original.
+    fn try_pair_word(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        src: VReg,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        if self.func.vreg_def_inst.get(src.index()).unwrap() is id? do {
+            let def = self.func.inst_row(id).unwrap();
+            if def.opcode == X86MachOp.mov_ri32.code() {
+                let ops = self.func.inst_operands(id);
+                if ops.len() == 2usize and ops[0usize].*.role == .def_vreg
+                    and ops[0usize].*.as_vreg() == src and ops[1usize].*.role == .imm32 {
+                    let literal = ops[1usize].*.payload.as(u64);
+                    return self.try_emit_load_imm64(insts, literal)!;
+                }
+            }
+        }
+        self.try_copy_gpr(insts, src)!
+    }
+
     fn try_emit_pair_ret(
         *self, bb: *IselBlockBuilder<A, alloc>, w0: VReg, w1: VReg,
     ) -> ![AllocErr, X86CodegenErr] void {
         var ret_flags = MachInstFlags.empty();
         ret_flags.is_terminator = true;
-        let c0 = self.try_copy_gpr(bb.insts, w0)!;
-        let c1 = self.try_copy_gpr(bb.insts, w1)!;
+        let c0 = self.try_pair_word(bb.insts, w0)!;
+        let c1 = self.try_pair_word(bb.insts, w1)!;
         let id = self
             .func
             .try_push_inst(

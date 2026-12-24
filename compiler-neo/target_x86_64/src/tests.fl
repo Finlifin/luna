@@ -80,6 +80,7 @@ use luna_mach_ir.{
     allocate_hybrid_3tier,
     apply_post_ra_schedule,
     materialize_spills_and_remats,
+    eliminate_dead_mach_insts,
     propagate_ssa_mach_copies,
     schedule_post_ra,
     schedule_pre_ra,
@@ -14640,5 +14641,70 @@ test cold_returns_share_only_completed_abi_moves {
         } else {
             std.panic.panic("expected cold return code");
         }
+    }
+}
+
+test fixed_pair_return_materializes_unsigned_literals_without_extra_copies {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let st = [StateChainId.root_io];
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    for payload in [0u64, 17u64, 0xffffffffu64, 0x100000000u64] {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY,
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let literal = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: payload,
+        }, cold, RuntimeEnvId.empty);
+        let value = FlowValId.out_at(literal.raw_u32()).unwrap();
+        let wrap = g.append_node(FlowNodeHotRow {
+            op: .err_wrap, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([value].as_slice(), st.as_slice(), [ty].as_slice(), st.as_slice(),
+                [0u32, 8u32, 16u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let pair = FlowValId.out_at(wrap.raw_u32()).unwrap();
+        let exit = g.append_node(FlowNodeHotRow {
+            op: .early_exit, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([pair].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                st.as_slice(), [FLOW_RET_ABI_PAIR16].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        row.nodes = g.push_extra_words([literal.raw_u32(), wrap.raw_u32(), exit.raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("could not update return"), }
+        var mf = lower_flow_to_mach_x86(g.ref, IselConfig { features: IsaFeatureMask.x86_64_v3() }).unwrap();
+        let _ = propagate_ssa_mach_copies(mf.ref)! { _ => std.panic.panic("copy propagation failed"), }
+        let _ = eliminate_dead_mach_insts(mf.ref);
+        let body = mf.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+        let ret = body[body.len() - 1usize].*;
+        std.panic.assert_eq(mf.inst_row(ret).unwrap().opcode, X86MachOp.ret.code());
+        let args = mf.inst_operands(ret);
+        std.panic.assert_eq(args.len(), 2usize);
+        for i in 0usize..2usize {
+            let v = args[i].*.as_vreg().unwrap();
+            let def = mf.vreg_def_inst.get(v.index()).unwrap().unwrap();
+            let op = mf.inst_row(def).unwrap().opcode;
+            let arg = mf.inst_operands(def)[1usize].*;
+            if i == 1usize and payload > 0xffffffffu64 {
+                let src = if op == X86MachOp.mov_rr64.code() {
+                    mf.vreg_def_inst.get(arg.as_vreg().unwrap().index()).unwrap().unwrap()
+                } else { def }
+                std.panic.assert_eq(mf.inst_row(src).unwrap().opcode, X86MachOp.mov_ri64.code());
+                let idx = mf.inst_operands(src)[1usize].*.payload;
+                std.panic.assert_eq(mf.imm64_pool.get(idx.as(usize)).unwrap(), payload);
+            } else {
+                std.panic.assert_eq(op, X86MachOp.mov_ri32.code());
+                std.panic.assert_eq(arg.payload.as(u64), (i == 0usize).select(0u64, payload));
+            }
+        }
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(mf.ref, target).unwrap();
+        verify_allocation(mf.ref, target).unwrap();
     }
 }
