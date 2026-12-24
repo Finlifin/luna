@@ -319,6 +319,9 @@ pub struct HirOwnerRecord {
     pub name: SymId,
     pub module: ModuleId,
     pub lexical_parent: ?DeclId,
+    -- Cloned strategy bodies keep definition-site field visibility in
+    -- addition to the application module that owns the generated impl.
+    pub template_module: ?ModuleId = null,
     pub visibility: Visibility,
     pub modifiers: FnModifiers,
     pub named_impl_or_derive: ?SymId,

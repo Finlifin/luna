@@ -173,7 +173,9 @@ impl Expansion {
             children.push(mapped);
         }
         if owner is original? do {
-            return self.member(original, key, parent, body, children.as_slice());
+            var copied = original;
+            if remap_params { copied.template_module = original.module; }
+            return self.member(copied, key, parent, body, children.as_slice());
         }
 
         var cloned_attrs = Vec<HirNodeId>.new();
@@ -427,6 +429,9 @@ impl Derivation {
                 name: SymId.empty,
                 module: owner.module,
                 lexical_parent: null,
+                -- Explicit arguments originate at the application. Only
+                -- defaults can refer to helpers private to the strategy.
+                template_module: if bound.get(pi).unwrap().is_none() { self.strategy.module } else { null },
                 visibility: Visibility.private_vis,
                 modifiers: FnModifiers.NONE,
                 named_impl_or_derive: null,
@@ -702,6 +707,8 @@ test derive_instantiation_relocates_owners_and_typed_edges {
     let cross = cross_selected.instantiate(consumer.ref, file.ref, 500u32).unwrap();
     std.panic.assert_eq(cross.pkg, consumer.pkg);
     std.panic.assert_eq(cross.strategy_pkg, file.pkg);
+    std.panic.assert_eq(cross.ref.owners_slice()[0usize].template_module.*, original.unwrap().module);
+    std.panic.assert(cross.ref.owners_slice()[1usize].template_module.*.is_none());
 }
 
 test parameterized_derive_instantiation_binds_args_defaults_and_rejects_bad_calls {
@@ -756,6 +763,9 @@ test parameterized_derive_instantiation_binds_args_defaults_and_rejects_bad_call
     let c_wrap = out0.ref.owners_slice()[1usize].*;
     let c_bonus = out0.ref.owners_slice()[2usize].*;
     let impl0 = out0.ref.owners_slice()[6usize].*;
+    std.panic.assert(c_scale.template_module.is_none());
+    std.panic.assert(c_wrap.template_module.is_none());
+    std.panic.assert_eq(c_bonus.template_module, strat.module);
     std.panic.assert_eq(c_scale.item_tag, ir.HirItemTag.const_def);
     std.panic.assert_eq(c_wrap.item_tag, ir.HirItemTag.const_def);
     std.panic.assert_eq(c_bonus.item_tag, ir.HirItemTag.const_def);

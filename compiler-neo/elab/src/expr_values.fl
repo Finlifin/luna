@@ -100,10 +100,15 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let owner_id = scope.unwrap_or(self.source_owner());
                 let origin = self.input.*.for_decl(owner_id).ok_or(ElabErr.InvalidDeclaration)!;
                 let here = origin.owner(owner_id).ok_or(ElabErr.InvalidDeclaration)!;
-                if
-                    (entry.flags != 1u16 and input.hir.pkg.* != origin.hir.pkg.*)
-                        or (entry.flags == 2u16 and owner.module != here.module)
-                {
+                -- Check package and module as a pair. The implementation
+                -- belongs to the application, but strategy-authored bodies
+                -- also retain their original lexical access to helper fields.
+                let local = input.hir.pkg.* == origin.hir.pkg.*
+                    and (entry.flags != 2u16 or owner.module == here.module);
+                let in_strategy = here.template_module.is_some()
+                    and origin.hir.strategy_pkg.* == input.hir.pkg.*
+                    and (entry.flags != 2u16 or here.template_module == owner.module);
+                if entry.flags != 1u16 and not local and not in_strategy {
                     let msg =
                         std
                             .fmt
