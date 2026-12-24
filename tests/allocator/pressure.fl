@@ -28,6 +28,7 @@ fn fill_segments() {
         }
     }
     let stats = MimAllocator.medium_stats();
+    if stats.cold_releases == 0u64 or stats.warm_hits == 0u64 { fail() }
     if stats.warm_segments <= 2usize or stats.warm_segments > stats.segment_limit { fail() }
 }
 

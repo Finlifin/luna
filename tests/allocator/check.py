@@ -68,7 +68,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="luna-slab-") as work:
         cases = ["medium"]
         if sys.platform == "linux" and os.uname().machine == "x86_64":
-            cases.extend(["reuse", "pressure"])
+            cases.extend(["reuse", "pressure", "concurrent"])
         for case in cases:
             binary = Path(work) / case
             subprocess.run([
