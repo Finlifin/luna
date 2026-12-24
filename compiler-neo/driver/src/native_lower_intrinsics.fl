@@ -1004,6 +1004,11 @@ impl:intrinsics FlowLowerer {
             let sym = self.runtime_symbol(name)!;
             return self.emit_apply_direct(rid, sym, ty, [args[0usize].*].as_slice(), span, inst);
         }
+        if op == .scalar_atan2 and args.len() == 2usize and (fb == 32u32 or fb == 64u32) {
+            let name = if fb == 32u32 { "flurry_f32_atan2" } else { "flurry_f64_atan2" }
+            let sym = self.runtime_symbol(name)!;
+            return self.emit_apply_direct(rid, sym, ty, args, span, inst);
+        }
         if op == .scalar_powi and args.len() >= 2usize {
             return self.lower_intrinsic_powi(rid, args[0usize].*, args[1usize].*, fb, ty, span, inst)!;
         }
@@ -3168,6 +3173,11 @@ impl:intrinsics FlowLowerer {
                 "native X86 intrinsic lowering", detail, .at = span);
         }
 
+        if target_decl_name == "Scalar" or (op_opt.is_some() and op_opt.unwrap().family() == "Scalar") {
+            let detail = if op_opt is op? do { op.member() } else { "unknown Scalar variant" }
+            return error codegen.failure(self.fc.*, self.unit.*.key.decl.*,
+                "native scalar intrinsic lowering", detail, .at = span);
+        }
         let target_sym = self.lookup_decl_symbol(call.target);
         let imp_idx = self.intern_import(target_sym);
         let st = [self.state_plan.io_chain.*];

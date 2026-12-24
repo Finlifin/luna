@@ -1,6 +1,6 @@
 {-
     `flurry_rt.soft_math_x86_64` — Self-contained zero-`libm`, zero-frame Linux
-    x86-64 machine-code primitives for scalar IEEE-754 trigonometry (`sin`/`cos`
+    x86-64 machine-code primitives for scalar IEEE-754 trigonometry (`sin`/`cos`/`atan2`
     for `f32` and `f64`).
 
     ABI contract (matching Flurry's GP scalar-bit representation):
@@ -214,5 +214,34 @@ pub fn flurry_f64_cos_x86_64_bytes() -> Array<u8, 47usize> {
         0x24u8,
         0xF8u8, -- mov rax, [rsp - 8]
         0xC3u8, -- ret
+    ]
+}
+
+-- Arguments are y then x in the scalar GP ABI. Loading y first leaves
+-- ST(1) = y, ST(0) = x for FPATAN. It consumes both operands, including
+-- the signs of zero, and FSTP rounds once to the result precision.
+pub fn flurry_f32_atan2_x86_64_bytes() -> Array<u8, 27usize> {
+    [
+        0x89u8, 0x7Cu8, 0x24u8, 0xFCu8, -- mov [rsp - 4], edi
+        0xD9u8, 0x44u8, 0x24u8, 0xFCu8, -- fld dword ptr [rsp - 4]
+        0x89u8, 0x74u8, 0x24u8, 0xFCu8, -- mov [rsp - 4], esi
+        0xD9u8, 0x44u8, 0x24u8, 0xFCu8, -- fld dword ptr [rsp - 4]
+        0xD9u8, 0xF3u8, -- fpatan
+        0xD9u8, 0x5Cu8, 0x24u8, 0xFCu8, -- fstp dword ptr [rsp - 4]
+        0x8Bu8, 0x44u8, 0x24u8, 0xFCu8, -- mov eax, [rsp - 4]
+        0xC3u8,
+    ]
+}
+
+pub fn flurry_f64_atan2_x86_64_bytes() -> Array<u8, 30usize> {
+    [
+        0x48u8, 0x89u8, 0x7Cu8, 0x24u8, 0xF8u8, -- mov [rsp - 8], rdi
+        0xDDu8, 0x44u8, 0x24u8, 0xF8u8, -- fld qword ptr [rsp - 8]
+        0x48u8, 0x89u8, 0x74u8, 0x24u8, 0xF8u8, -- mov [rsp - 8], rsi
+        0xDDu8, 0x44u8, 0x24u8, 0xF8u8, -- fld qword ptr [rsp - 8]
+        0xD9u8, 0xF3u8, -- fpatan
+        0xDDu8, 0x5Cu8, 0x24u8, 0xF8u8, -- fstp qword ptr [rsp - 8]
+        0x48u8, 0x8Bu8, 0x44u8, 0x24u8, 0xF8u8, -- mov rax, [rsp - 8]
+        0xC3u8,
     ]
 }

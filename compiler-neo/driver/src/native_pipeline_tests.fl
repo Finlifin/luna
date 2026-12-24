@@ -4837,3 +4837,22 @@ test native_owned_elements_retire_in_order_and_utf8_offsets_survive_word_boundar
         "}\n";
     assert_native_tpde_and_max_opt_exit("owned-elements", source, 42i32, .sysroot = "library");
 }
+
+test native_atan2_preserves_quadrants_signed_zero_and_x87_depth {
+    let source =
+        "use std.prelude.*;\n"
+        "fn angle(y: f32, x: f32) -> f32 { builtin.math.atan2(y, x) }\n"
+        "fn wide(y: f64, x: f64) -> f64 { builtin.math.atan2(y, x) }\n"
+        "pub fn main() -> i32 {\n"
+        "    for _ in 0usize..24usize {\n"
+        "        let a = angle(1.0f32, -1.0f32);\n"
+        "        return 1i32 while not (a > 2.3561f32 and a < 2.3563f32);\n"
+        "        let b = wide(-1.0f64, 0.0f64);\n"
+        "        return 2i32 while not (b < -1.57079f64 and b > -1.57080f64);\n"
+        "        return 3i32 while not builtin.math.signbit(wide(-0.0f64, 1.0f64));\n"
+        "        return 4i32 while angle(0.0f32, -1.0f32) < 3.14159f32;\n"
+        "    }\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("atan2", source, 42i32, .sysroot = "library");
+}

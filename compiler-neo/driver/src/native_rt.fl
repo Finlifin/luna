@@ -21,6 +21,8 @@ use flurry_rt.{
     flurry_ctx_switch_x86_64_bytes,
     flurry_ctx_trampoline_x86_64_bytes,
     flurry_f32_cos_x86_64_bytes,
+    flurry_f32_atan2_x86_64_bytes,
+    flurry_f64_atan2_x86_64_bytes,
     flurry_f32_sin_x86_64_bytes,
     flurry_f64_cos_x86_64_bytes,
     flurry_f64_sin_x86_64_bytes,
@@ -1255,6 +1257,38 @@ where
             0x7FFF_FFE0u32,
             SectionKind.text_hot,
             rt_min_frame_for("flurry_int128"),
+            bytes.as_slice(),
+        )!;
+    }
+    let f32_atan2_sym = intern_rt_sym(fc, "flurry_f32_atan2")!;
+    if rt_idx.needs(f32_atan2_sym) {
+        let bytes = flurry_f32_atan2_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            f32_atan2_sym,
+            "flurry_f32_atan2",
+            0x7FFF_FFDFu32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_f32_atan2"),
+            bytes.as_slice(),
+        )!;
+    }
+    let f64_atan2_sym = intern_rt_sym(fc, "flurry_f64_atan2")!;
+    if rt_idx.needs(f64_atan2_sym) {
+        let bytes = flurry_f64_atan2_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            f64_atan2_sym,
+            "flurry_f64_atan2",
+            0x7FFF_FFDEu32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_f64_atan2"),
             bytes.as_slice(),
         )!;
     }
