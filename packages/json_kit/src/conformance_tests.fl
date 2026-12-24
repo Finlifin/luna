@@ -2511,3 +2511,69 @@ test string_writer_preserves_the_last_active_byte {
         prefix.push_str("x");
     }
 }
+
+struct BatchItem
+where
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- Allocator,
+    quote .storage: lift *A = std.mem.DefaultAllocator.default,
+{
+    label: JsonString<.A = A, .allocator = storage>,
+    number: u32,
+}
+
+derive Deserialize<.json>.use(from_json) for BatchItem<.A = A, .storage = storage>
+where A :- Allocator, quote storage: lift *A;
+
+test batch_error_releases_prefix_and_partial_record {
+    var bytes = Array<u8, 96>.from_repeat(0u8);
+    let layout = Layout.array(u8, 96u64).unwrap();
+    var fixed = unsafe {
+        FixedBufferAllocator.from_raw_block(RawBlock.from_ptr(bytes.as_mut_ptr(), layout))
+    }
+    let wire = "[{\"label\":\"123456789012345678901234\",\"number\":1},{\"number\":2,\"label\":\"123456789012345678901234\"},\n {\"label\":\"123456789012345678901234\",\"number\":3},{\"label\":\"123456789012345678901234\",\"number\":false}]";
+    var issue: ?JsonDiagnostic = null;
+    let result = from_json_str(Vec<BatchItem<.A = FixedBufferAllocator, .storage = fixed.ref>>, wire, .diagnostic = issue.ref);
+    std.panic.assert(result matches error .TypeMismatch);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == wire.byte_length() - 7u64);
+    std.panic.assert(fixed.live_allocations() == 0usize);
+}
+
+struct WrappedCount {
+    number: i64,
+    extra: i64,
+}
+
+impl Deserialize<.json> for WrappedCount {
+    fn deserialize(input: Slice<u8>) -> !std.mem.DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = std.mem.DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+    {
+        let inner = SmallStruct.as(Deserialize<.json>).deserialize<.A = A, .allocator = allocator>(input)!;
+        WrappedCount { number: inner.a, extra: inner.a + 1i64 }
+    }
+}
+
+test delegated_decoder_cannot_use_outer_array_slots {
+    let values = from_json_str(Vec<WrappedCount>, "[{\"a\":5},{\"a\":6},{\"a\":7},{\"a\":8}]").unwrap();
+    std.panic.assert(values.len() == 4usize);
+    for i in 0usize..values.len() {
+        let item = values.get_ref(i).unwrap();
+        std.panic.assert(item.number.* == i.as(i64) + 5i64 and item.extra.* == i.as(i64) + 6i64);
+    }
+}
+
+test nested_record_batches_stop_at_capacity_and_array_boundaries {
+    let input = "[[{\"a\":1},{\"a\":2},{\"a\":3},{\"a\":4}, {\"a\":5},\n{\"b\":0,\"a\":6},{\"a\":7},{\"a\":8},{\"a\":9}],[],[{\"a\":10}]]";
+    let groups = from_json_str(Vec<Vec<SmallStruct>>, input).unwrap();
+    std.panic.assert(groups.len() == 3usize);
+    let first = groups.get_ref(0usize).unwrap();
+    std.panic.assert(first.len() == 9usize);
+    for i in 0usize..9usize {
+        std.panic.assert(first.get_ref(i).unwrap().a.* == i.as(i64) + 1i64);
+    }
+    std.panic.assert(groups.get_ref(1usize).unwrap().len() == 0usize);
+    std.panic.assert(groups.get_ref(2usize).unwrap().get_ref(0usize).unwrap().a.* == 10i64);
+}

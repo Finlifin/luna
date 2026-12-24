@@ -20,7 +20,12 @@ use std.text.encode_utf8_raw;
     Eliminates per-byte `Option` checks, intermediate `JsonToken` slicing,
     redundant O(depth) UTF-8 re-validation, and DOM round-trips.
 -}
-pub struct JsonCursorAlloc {
+-- A cursor carrying spare array slots is specific to the element type.
+-- A custom decoder may delegate to another type using the same allocator.
+-- That type must never treat the outer slots as its own storage.
+pub struct JsonCursorAlloc
+where .Element: Type = void
+{
     pos: *u8,
     depth: usize,
     max_depth: usize,
@@ -30,15 +35,17 @@ pub struct JsonCursorAlloc {
     batch_count: usize,
 }
 
-derive Clone, Copy for JsonCursorAlloc;
+derive Clone, Copy for JsonCursorAlloc<.Element = E> where E: Type;
 
-impl JsonCursorAlloc {
+impl JsonCursorAlloc<.Element = E>
+where E: Type
+{
     pub pure fn new(pos: *u8, depth: usize, max_depth: usize) -> &pos Self {
-        JsonCursorAlloc { pos: pos, depth: depth, max_depth: max_depth, consumed: false, batch_dst: null, batch_limit: 0usize, batch_count: 0usize }
+        JsonCursorAlloc<.Element = E> { pos: pos, depth: depth, max_depth: max_depth, consumed: false, batch_dst: null, batch_limit: 0usize, batch_count: 0usize }
     }
 
     pub pure fn new_batch(pos: *u8, depth: usize, max_depth: usize, batch_dst: ?NonNull<u8>, batch_limit: usize) -> &(pos, batch_dst) Self {
-        JsonCursorAlloc {
+        JsonCursorAlloc<.Element = E> {
             pos: pos,
             depth: depth,
             max_depth: max_depth,
@@ -50,65 +57,47 @@ impl JsonCursorAlloc {
     }
 }
 
-pub fn cursor_begin(alloc: *A) -> Tuple<usize, usize> where A {
-    let cur = unsafe { alloc.as(*JsonCursorAlloc) }
-    cur.consumed.* = true;
-    (cur.depth.*, cur.max_depth.*)
-}
-
-pub fn cursor_finish(alloc: *A, pos: *u8)
-where
-    A,
-    outcomes write(alloc) and connect(pos, alloc),
-{
-    let cur = unsafe { alloc.as(*JsonCursorAlloc) }
-    cur.pos.* = pos;
-}
-
-pub fn cursor_batch_info() -> Tuple<?NonNull<u8>, usize> where A: Type, quote alloc: lift *A {
-    let cur = unsafe { alloc.as(*JsonCursorAlloc) };
-    (cur.batch_dst.*, cur.batch_limit.*)
-}
-
-pub fn cursor_set_batch_count(written: usize) where A: Type, quote alloc: lift *A {
-    let cur = unsafe { alloc.as(*JsonCursorAlloc) }
-    cur.batch_count.* = written;
-}
-
-fn is_cursor_alloc(comptime A: Type) -> bool {
-    inline if A == JsonCursorAlloc { true } else { false }
-}
-
 pub fn deserialize_init_reader(
     input: Slice<u8>,
     default_max_depth: usize,
-) -> &input !DeserializeErr Tuple<JsonRawReader, usize, usize> where A: Type, quote alloc: lift *A {
-    if is_cursor_alloc(A) {
-        let (d, md) = cursor_begin(alloc);
+) -> &input !DeserializeErr Tuple<JsonRawReader, usize, usize>
+where A: Type, quote alloc: lift *A, T: Type
+{
+    const E: Type = inline if A == JsonCursorAlloc { void } else { T }
+    inline if A == JsonCursorAlloc<.Element = E> {
+        let cursor = unsafe { alloc.as(*JsonCursorAlloc<.Element = E>) }
+        cursor.consumed.* = true;
         let reader = unsafe { JsonRawReader.from_raw_parts(input.as_ptr(), input.len()) }
-        return (reader, d, md);
+        return (reader, cursor.depth.*, cursor.max_depth.*);
     }
     let reader = JsonRawReader.from_validated_slice(input)!;
     (reader, 0usize, default_max_depth)
 }
 
--- A derived frame owns a local reader. Publish its cursor on failure so
--- a parent decoder can report the location of a nested field.
-pub fn deserialize_failed(reader: *JsonRawReader) where A: Type, quote alloc: lift *A {
-    if is_cursor_alloc(A) {
-        cursor_finish(alloc, reader.position());
+-- Publish a derived frame's position on both success and failure.
+pub fn publish_position(reader: *JsonRawReader)
+where A: Type, quote alloc: lift *A, T: Type
+{
+    const E: Type = inline if A == JsonCursorAlloc { void } else { T }
+    inline if A == JsonCursorAlloc<.Element = E> {
+        let cursor = unsafe { alloc.as(*JsonCursorAlloc<.Element = E>) }
+        cursor.pos.* = reader.position();
     }
 }
 
-pub fn deserialize_finish_reader(reader: *JsonRawReader) -> !DeserializeErr void where A: Type, quote alloc: lift *A {
-    if is_cursor_alloc(A) {
-        cursor_finish(alloc, reader.position());
-        return;
+pub fn deserialize_finish_reader(reader: *JsonRawReader) -> !DeserializeErr void
+where A: Type, quote alloc: lift *A, T: Type
+{
+    inline if A == JsonCursorAlloc<.Element = T> or A == JsonCursorAlloc {
+        publish_position<A, alloc, T>(reader);
+    } else {
+        reader.expect_eof()!;
     }
-    reader.expect_eof()
 }
 
-unsafe impl Allocator for JsonCursorAlloc {
+unsafe impl Allocator for JsonCursorAlloc<.Element = E>
+where E: Type
+{
     fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock
     where
         outcomes modify(Self.as(Allocator).alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap),

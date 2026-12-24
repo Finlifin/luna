@@ -9,9 +9,7 @@ use reader.{
     JsonCursorAlloc,
     JsonRawReader,
     RawKeySpan,
-    cursor_batch_info,
-    cursor_set_batch_count,
-    deserialize_failed,
+    publish_position,
     deserialize_finish_reader,
     deserialize_init_reader,
     skip_ws_ptr,
@@ -1845,7 +1843,7 @@ where
     quote alloc: lift *A,
     requires Type.predicates.is_struct(T),
 {
-    deserialize_failed<A, alloc>(reader);
+    publish_position<A, alloc, T>(reader);
     return while mask == 0u64;
     const field_names: meta.List<Symbol> = meta.reflection.struct_field_names(T);
     const field_count: Integer = field_names.len();
@@ -1866,7 +1864,7 @@ where
     quote alloc: lift *A,
     requires Type.predicates.is_struct(T),
 {
-    deserialize_failed<A, alloc>(reader);
+    publish_position<A, alloc, T>(reader);
     const field_names: meta.List<Symbol> = meta.reflection.struct_field_names(T);
     const field_count: Integer = field_names.len();
     inline for j in 0..field_count {
@@ -2507,8 +2505,8 @@ pub fn read_document(input: Slice<u8>) -> &input !DeserializeErr T
 where T :- Deserialize<.json>
 {
     var reader = JsonRawReader.from_validated_slice(input)!;
-    var cursor = JsonCursorAlloc.new(reader.position(), 0usize, 64usize);
-    let result = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>(input);
+    var cursor = JsonCursorAlloc<.Element = T>.new(reader.position(), 0usize, 64usize);
+    let result = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc<.Element = T>, .allocator = cursor.ref>(input);
     let value = cursor_result(result)!;
     reader.set_position(cursor.pos);
     reader.expect_eof()!;
@@ -2528,12 +2526,12 @@ pub derive fn from_json for Deserialize<.json> {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         inline when {
-            not (A == JsonCursorAlloc) => {
+            not (A == JsonCursorAlloc<.Element = Self> or A == JsonCursorAlloc) => {
                 let value = read_document<Self>(input)!;
                 value
             },
             Type.predicates.is_struct(Self) => {
-                let (init_r, depth, max_depth) = deserialize_init_reader<A, allocator>(input, 64usize)!;
+                let (init_r, depth, max_depth) = deserialize_init_reader<A, allocator, Self>(input, 64usize)!;
                 var reader = init_r;
                 return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
                 const field_names = meta.reflection.struct_field_names(Self);
@@ -2547,10 +2545,11 @@ pub derive fn from_json for Deserialize<.json> {
                 var out_uninit = unsafe { builtin.mem.MaybeUninit<Self>.uninit() }
                 let out_ptr = unsafe { out_uninit.as_mut_ptr() }
 
-                let (
-                    batch_dst_opt,
-                    batch_limit,
-                ): Tuple<?NonNull<u8>, usize> = inline if A == JsonCursorAlloc { cursor_batch_info<A, allocator>() } else { (null, 0usize) }
+                -- This branch is reachable only for a matching cursor.
+                const E: Type = inline if A == JsonCursorAlloc { void } else { Self }
+                let cursor = unsafe { allocator.as(*JsonCursorAlloc<.Element = E>) }
+                let batch_dst_opt = cursor.batch_dst.*;
+                let batch_limit = cursor.batch_limit.*;
                 let elem_stride = builtin.mem.size_of(Self);
                 let use_batch = batch_dst_opt.is_some() and elem_stride != 0usize;
 
@@ -2647,72 +2646,71 @@ pub derive fn from_json for Deserialize<.json> {
                     elem_init_count = cur_init;
                     batch_ok = false;
                 }
+                if batch_written != 0usize { cursor.batch_count.* = batch_written; }
                 if have_ret {
-                    inline if A == JsonCursorAlloc {
-                        if use_batch and batch_written > 0usize {
-                            cursor_set_batch_count<A, allocator>(batch_written);
-                        }
-                    }
                     let value = unsafe { builtin.mem.read(dst) }
                     reader.set_position(p);
-                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                    deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                     return value;
-                }
-                inline if A == JsonCursorAlloc {
-                    if use_batch and batch_written > 0usize {
-                        cursor_set_batch_count<A, allocator>(batch_written);
-                    }
                 }
 
                 inline if field_count <= 64 {
                     const all_fields_mask: u64 = comptime_low_bits_u64(field_count);
-                    let slow_ptr = dst;
-                    var seen_mask: u64 = 0u64;
-                    let first = elem_init_count == 0usize;
-                    if first {
-                        reader.set_position(elem_start);
+                    var seen_mask = if elem_init_count == 64usize {
+                        all_fields_mask
                     } else {
-                        seen_mask = if elem_init_count >= 64usize {
-                            0xFFFFFFFFFFFFFFFFu64
-                        } else {
-                            1u64.wrapping_shl(elem_init_count.as(u32)).wrapping_sub(1u64)
+                        1u64.wrapping_shl(elem_init_count.as(u32)).wrapping_sub(1u64)
+                    }
+                    reader.set_position(p);
+                    while true {
+                        let first = seen_mask == 0u64;
+                        decode_fields<Self>(reader.ref, first, dst, seen_mask.ref, next_depth, max_depth)! {
+                            err => {
+                                abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
+                                return error err;
+                            },
                         }
-                        reader.set_position(p);
-                    }
-                    decode_fields<Self>(reader.ref, first, dst, seen_mask.ref, next_depth, max_depth)! {
-                        err => {
-                            abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
-                            return error err;
-                        },
-                    }
-                    if seen_mask != all_fields_mask {
-                        inline for i in 0..field_count {
-                            const sym: Symbol = field_names[i];
-                            const field_attr: meta.Object = member_attr_obj(field_attrs, i);
-                            const bit_i: u64 = comptime_bit_u64(i);
-                            inline if attr_is_skipped(field_attr) {
-                                inline if Type.predicates.has_field(Self, sym) {
-                                    let fptr = meta.structs.field_ptr(slow_ptr, sym);
-                                    if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
-                                        field_write_default(fptr);
-                                        seen_mask = builtin.math.bit_or(seen_mask, bit_i);
+                        if seen_mask != all_fields_mask {
+                            inline for i in 0..field_count {
+                                const sym: Symbol = field_names[i];
+                                const field_attr: meta.Object = member_attr_obj(field_attrs, i);
+                                const bit_i: u64 = comptime_bit_u64(i);
+                                inline if attr_is_skipped(field_attr) {
+                                    inline if Type.predicates.has_field(Self, sym) {
+                                        let fptr = meta.structs.field_ptr(dst, sym);
+                                        if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
+                                            field_write_default(fptr);
+                                            seen_mask = builtin.math.bit_or(seen_mask, bit_i);
+                                        }
                                     }
-                                }
-                            } else {
-                                inline if Type.predicates.has_field(Self, sym) {
-                                    let fptr = meta.structs.field_ptr(slow_ptr, sym);
-                                    field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
-                                        err => {
-                                            abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
-                                            return error err;
-                                        },
-                                    };
+                                } else {
+                                    inline if Type.predicates.has_field(Self, sym) {
+                                        let fptr = meta.structs.field_ptr(dst, sym);
+                                        field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
+                                            err => {
+                                                abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
+                                                return error err;
+                                            },
+                                        };
+                                    }
                                 }
                             }
                         }
+                        break while not use_batch or batch_written >= batch_limit;
+                        let comma = member_ws(reader.position(), e);
+                        break while comma == e or unsafe { comma.* } != 44u8;
+                        let next = member_ws(unsafe { comma.padding_add(1usize) }, e);
+                        break while next == e or unsafe { next.* } != 123u8;
+                        -- Only fully initialized records belong to the vector.
+                        -- The final record is returned by value to the caller.
+                        batch_written += 1usize;
+                        cursor.batch_count.* = batch_written;
+                        dst = unsafe { dst.padding_add(elem_stride) }
+                        seen_mask = 0u64;
+                        reader.set_position(next);
                     }
                     let value = unsafe { builtin.mem.read(dst) }
-                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                    deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                     value
                 } else {
                     if elem_init_count > 0usize {
@@ -2813,12 +2811,12 @@ pub derive fn from_json for Deserialize<.json> {
                         }
                     }
                     let value = unsafe { builtin.mem.read(dst) }
-                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                    deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                     value
                 }
             },
             Type.predicates.is_enum(Self) => {
-                let (init_r, depth, max_depth) = deserialize_init_reader<A, allocator>(input, 64usize)!;
+                let (init_r, depth, max_depth) = deserialize_init_reader<A, allocator, Self>(input, 64usize)!;
                 var reader = init_r;
                 const variant_paths = meta.reflection.enum_variant_paths(Self);
                 const variant_shapes = meta.reflection.enum_variant_shapes(Self);
@@ -2856,7 +2854,7 @@ pub derive fn from_json for Deserialize<.json> {
                                                     == v_w0
                                         {
                                             reader.set_position(unsafe { ep.padding_add(v_sz) });
-                                            deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                            deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                             return meta.enums.construct_enum(Self, variant_index, ());
                                         }
                                     }
@@ -2893,7 +2891,7 @@ pub derive fn from_json for Deserialize<.json> {
                                                     np? => {
                                                         if unsafe { ee.byte_diff(np) } > 0usize and unsafe { np.* } == 125u8 {
                                                             reader.set_position(unsafe { np.padding_add(1usize) });
-                                                            deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                                            deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                                             return meta.enums.construct_enum(Self, variant_index, (unsafe { slot.assume_init() },));
                                                         }
                                                         unsafe {
@@ -2972,7 +2970,7 @@ pub derive fn from_json for Deserialize<.json> {
                                         let nr = reader.read_null();
                                         nr match {
                                             _! => {
-                                                let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
                                                 fin match {
                                                     _! => return meta.enums.construct_enum(Self, variant_index, ()),
                                                     error _ => {},
@@ -2983,17 +2981,17 @@ pub derive fn from_json for Deserialize<.json> {
                                     },
                                     .adjacent => {
                                         reader_restore_pos(reader.ref, header.after_obj_pos);
-                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                         return meta.enums.construct_enum(Self, variant_index, ());
                                     },
                                     .internal => {
                                         reader_restore_pos(reader.ref, header.after_obj_pos);
-                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                         return meta.enums.construct_enum(Self, variant_index, ());
                                     },
                                     _ => {
                                         return error DeserializeErr.TypeMismatch while not header.is_unit_external;
-                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                         return meta.enums.construct_enum(Self, variant_index, ());
                                     },
                                 }
@@ -3017,7 +3015,7 @@ pub derive fn from_json for Deserialize<.json> {
                                         let tr = decode_single_tuple_val<SingleFT>(reader.ref, single_depth, max_depth);
                                         tr match {
                                             tuple_val! => {
-                                                let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
                                                 fin match {
                                                     _! => return meta.enums.construct_enum(Self, variant_index, tuple_val),
                                                     error _ => {},
@@ -3035,7 +3033,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             .internal => {},
                                             _ => reader.expect_rbrace()!,
                                         }
-                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                         return val;
                                     }
                                 } else {
@@ -3059,7 +3057,7 @@ pub derive fn from_json for Deserialize<.json> {
                                                                     let up = unpack_all_slots(vslots.ref);
                                                                     up match {
                                                                         tuple_val! => {
-                                                                            let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                                            let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
                                                                             fin match {
                                                                                 _! =>
                                                                                     return meta.enums.construct_enum(Self, variant_index, tuple_val),
@@ -3096,7 +3094,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             .internal => {},
                                             _ => reader.expect_rbrace()!,
                                         }
-                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                         return val;
                                     }
                                 }
@@ -3200,7 +3198,7 @@ pub derive fn from_json for Deserialize<.json> {
                                                     let up = unpack_all_slots(vslots.ref);
                                                     up match {
                                                         tuple_val! => {
-                                                            let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                            let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
                                                             fin match {
                                                                 _! => return meta.enums.construct_enum(Self, variant_index, tuple_val),
                                                                 error _ => {},
@@ -3247,7 +3245,7 @@ pub derive fn from_json for Deserialize<.json> {
                                         .internal => {},
                                         _ => reader.expect_rbrace()!,
                                     }
-                                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                    deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                                     return val;
                                 }
                             },
@@ -3257,7 +3255,7 @@ pub derive fn from_json for Deserialize<.json> {
                 inline if repr == .untagged {
                     reader.set_position(untagged_start);
                     reader.skip_value(depth, max_depth)!;
-                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                    deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                     error DeserializeErr.TypeMismatch
                 } else {
                     error DeserializeErr.UnknownField
@@ -3284,7 +3282,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("json_kit.deserialize_json only supports structs")
         } else {
-            let (init_r, cur_depth, caller_max) = deserialize_init_reader<A, allocator>(input, max_depth)!;
+            let (init_r, cur_depth, caller_max) = deserialize_init_reader<A, allocator, Self>(input, max_depth)!;
             let eff_max = if caller_max < max_depth { caller_max } else { max_depth }
             var reader = init_r;
             return error DeserializeErr.DepthLimitExceeded while cur_depth >= eff_max;
@@ -3379,7 +3377,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     }
                 }
                 let value = unsafe { builtin.mem.read(dst) }
-                deserialize_finish_reader<A, allocator>(reader.ref)!;
+                deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                 value
             } else {
                 var present_heap = Vec<bool>.new();
@@ -3471,7 +3469,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     }
                 }
                 let value = unsafe { builtin.mem.read(dst) }
-                deserialize_finish_reader<A, allocator>(reader.ref)!;
+                deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
                 value
             }
         }
