@@ -1,0 +1,5 @@
+pub trait Shift {
+    fn adjust(n: i32, comptime amount: i32) -> i32 {
+        n - amount
+    }
+}

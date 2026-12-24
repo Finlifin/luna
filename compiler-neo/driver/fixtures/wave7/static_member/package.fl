@@ -1,0 +1,1 @@
+pub const PACKAGE = { name: "static_member", version: "0.1.0", namespace: "dispatch", entry: "src/main.fl" }

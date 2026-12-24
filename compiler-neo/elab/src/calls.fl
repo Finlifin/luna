@@ -1134,7 +1134,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- An inline trial only checks the branch's type. Its rows are
         -- rolled back before the selected branch requests any values.
         return while self.checking_inline.*;
-        let owner? = source.owner(decl) else { return; }
+        -- Parameters belong to the visible contract, even when the
+        -- selected implementation and its signature live in a different file.
+        let owner? = source.owner(source.default_owner.unwrap_or(decl)) else { return; }
         return while owner.modifiers.is_comptime or owner.modifiers.is_quote;
         for i in 0usize..params.len() {
             let param = source.hir.node(params[i].*).unwrap();
@@ -1427,7 +1429,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         if self.phase() == .runtime_phase {
             if target_decl is d? do {
-                if clauses.input.owner(d) is owner? do {
+                if clauses.input.owner(invoke.contract.unwrap_or(d)) is owner? do {
                     if not owner.modifiers.is_comptime and not owner.modifiers.is_quote {
                         for j in 0usize..args.len() {
                             let a = args.get(j).unwrap();
@@ -1449,7 +1451,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- A positional quote carries an identity into the comptime call.
         -- Do not evaluate the runtime carrier in the VM.
         if target_decl is d? do {
-            if clauses.input.owner(d) is owner? do {
+            if clauses.input.owner(invoke.contract.unwrap_or(d)) is owner? do {
                 if owner.modifiers.is_comptime {
                     for j in 0usize..args.len() {
                         let a = args.get(j).unwrap();

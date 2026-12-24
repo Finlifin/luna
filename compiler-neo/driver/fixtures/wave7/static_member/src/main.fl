@@ -1,0 +1,24 @@
+mod api;
+use api.Shift;
+
+struct Add {}
+struct Sub {}
+
+impl Shift for Add {
+    fn adjust(n: i32, comptime amount: i32) -> i32 {
+        n + amount
+    }
+}
+impl Shift for Sub {}
+
+fn apply(n: i32, comptime by: i32) -> i32
+where T :- Shift
+{
+    T.adjust(n, by)
+}
+
+pub fn main() -> i32 {
+    let x = apply<Add>(38i32, 7i32);
+    let y = apply<Sub>(x, 5i32);
+    Add.adjust(y, 2i32)
+}
