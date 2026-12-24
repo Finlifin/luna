@@ -175,7 +175,9 @@ fn expand(
             "specialization",
             "the inline selector is still open",
         ) while body.flags.has_inline_control;
-        var scope = luna_elab.body_assumptions<fc>(input, id)! {
+        var scope = luna_elab.body_assumptions<fc>(
+            input, id, .actuals = actuals, .frame = body.impl_frame,
+        )! {
             _ =>
                 return error failure(
                     fc,

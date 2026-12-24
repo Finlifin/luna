@@ -762,7 +762,9 @@ fn bind_parameters(
     let root = hir.node(item.node).unwrap();
     if binder.ref.parent() is parent? do {
         let outer = input.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
-        if outer.item_tag matches .impl_def or .impl_trait_def {
+        -- Inherited defaults receive the trait arguments in the same
+        -- prefix where an override receives its impl arguments.
+        if outer.item_tag matches .impl_def or .impl_trait_def or .trait_def {
             var frame = luna_body_ir.ImplFrame {
                 ordinary: 0u32,
                 quotes: 0u32,
@@ -1005,7 +1007,7 @@ fn bind_parameters(
     }
 }
 
--- A specialized method body carries enclosing impl arguments in its
+-- A specialized method body carries enclosing impl or trait arguments in its
 -- `unit.subst` prefix and method-local arguments after `impl_frame.prefix()`.
 -- `Binder.enclosing` reads the prefix; the method's own binder must only
 -- alias the suffix so method-local formals do not read enclosing impl args.
@@ -1164,4 +1166,53 @@ test specialized_associated_error_and_param_normalize_during_instantiation {
     let multi_root_ty = multi_body.ty_of(multi_body.root.unwrap()).unwrap().core;
     let expected_multi = fc.ref.pool.error_result(TermId.ty_u32, [io_err_ty, extra_err_ty].as_slice());
     std.panic.assert_eq(multi_root_ty, expected_multi);
+}
+
+test specialized_trait_default_keeps_receiver_arguments_distinct_from_method_arguments {
+    let source =
+        "trait Pair where .Rhs: Type = Self { "
+        "    fn compare(*self, other: *Rhs) -> bool; "
+        "    fn compare_again(*self, other: *Rhs, tag: U) -> bool where U { "
+        "        self.as(Pair<.Rhs = Rhs>).compare(other) } "
+        "}";
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let iface = infra_tests.find(fc.ref, input, "Pair");
+    var binder = Binder.open(fc.ref, input, iface).unwrap();
+    let id = binder.ref.member(iface, fc.ref.strings.lookup("compare_again").unwrap()).unwrap();
+    let published = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+        luna_base.emit_diag(d) => std.panic.panic("body diag {} {}", d.code.number, d.message.as_str()),
+    }
+    published.unwrap();
+    let summary =
+        luna_fcu.FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
+    std.panic.assert(fc.ref.decls.set_summary(id, sealed));
+
+    let args = [TypeRef.pure_core(TermId.ty_u32), TypeRef.pure_core(TermId.ty_bool)];
+    let instance = freeze.elaborate_verified_instance(pt.ref, input, id, args.as_slice())# {
+        luna_base.emit_diag(d) => std.panic.panic("instance diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let body = instance.unwrap();
+    let params = body.ref.locals_slice();
+    std.panic.assert_eq(fc.ref.pool.data_of(params[1usize].ty.core.*), TermId.ty_u32.raw_u32());
+    std.panic.assert_eq(params[2usize].ty.core.*, TermId.ty_bool);
+    let witness = body.ref.witnesses_slice()[0usize].*;
+    std.panic.assert(witness.kind matches .caller_assumption(_));
+
+    var assumptions = infra_contracts.body_assumptions<fc.ref>(
+        input, id, .actuals = args.as_slice(), .frame = body.impl_frame,
+    ).unwrap();
+    let inputs = assumptions.ref.ptc.arguments(args.as_slice().slice(0usize, 1usize).unwrap());
+    let prop = luna_resolution.PtcProp.trait_sat {
+        subject: witness.subject,
+        trait_decl: witness.trait_decl,
+        args: inputs,
+        phase: witness.phase,
+    }
+    std.panic.assert(assumptions.ref.ptc.prove(prop, .pool = fc.ref.pool) matches .proved(_));
 }

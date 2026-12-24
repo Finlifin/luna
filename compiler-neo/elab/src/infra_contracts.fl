@@ -23,8 +23,14 @@ use unit_elab.{ElabErr, UnitElab}
 pub fn body_assumptions(
     input: UnitInput,
     owner: DeclId,
+    .actuals: ?Slice<TypeRef> = null,
+    .frame: ?luna_body_ir.ImplFrame = null,
 ) -> !ElabErr luna_resolution.BodyAssumptions where quote fc: *Fcu {
     var unit = UnitElab.new(owner);
+    if actuals is args? do {
+        unit.ref.subst.extend_from_slice(args);
+        unit.ref.body.body.impl_frame.* = frame;
+    }
     ingest.register_protocols<fc>(input, unit.ref);
     bind<fc>(unit.ref, input, owner)!;
     luna_resolution.BodyAssumptions { owner: owner, overlay: unit.overlay, ptc: unit.ptc }
@@ -700,8 +706,15 @@ fn bind(
     let hir = file.hir;
     let phase: StagePhase = if row.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
 
+    let actuals = unit.subst.as_slice();
     var split = false;
     if row.item_tag == .trait_def {
+        -- The body of an inherited default sees the same trait arguments
+        -- in its caller assumption and in its qualified method calls.
+        if depth == 1u32 and not actuals.is_empty() {
+            let frame = unit.body.body.impl_frame.*.ok_or(ElabErr.InvalidCall)!;
+            b.alias_args = actuals.slice(0usize, frame.prefix()).ok_or(ElabErr.InvalidCall)!;
+        }
         let subject = b.ref.receiver()!;
         let head = b.ref.nominal(decl)!;
         var args = Vec<TermId>.new();
