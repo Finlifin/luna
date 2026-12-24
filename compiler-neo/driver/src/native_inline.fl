@@ -1958,6 +1958,7 @@ where
         let spliced = try_splice_callee_graph(
             pool, caller.graph, nid, arm.graph, summary.ref, cfg, in_loop,
             arm.import_syms.as_slice(), caller.import_syms.as_slice(), pending.ref,
+            .call_limit = if in_loop { 2usize } else { 1usize },
         )!;
         if spliced {
             changed = true;

@@ -952,7 +952,7 @@ where
             req_features,
         )!;
         var positions = index;
-        -- Visit calls in handler thunks and bound versions once while
+        -- Visit calls in handler thunks and bound versions while
         -- every ordinary callee graph and its final summary are still available.
         -- Runtime helpers are synthesized later and never enter this pass.
         var pending = Vec<SyntheticFlowUnit>.with_capacity(effect_synth.synth_units.len());
@@ -982,27 +982,38 @@ where
                 }
             }
             var dependencies = Vec<Digest128>.new();
-            var extra = Vec<SymId>.new();
-            let result = run_cross_cgu_inlining_round(
-                fc.pool,
-                helper.graph.ref,
-                helper.import_syms.as_slice(),
-                metas.ref,
-                extra.ref,
-                default_plan.ref,
-                flow_features,
-                false,
-                helper.call_facts.local_frame_est_bytes,
-                positions.ref,
-                changed_at.as_slice(),
-                flows.ref,
-                summaries.ref,
-                dependencies.ref,
-                early.ref,
-                0u32,
-            )!;
-            helper.import_syms.append(extra.ref);
-            helper.call_facts.local_frame_est_bytes = result.frame_est;
+            -- Resolve the calls exposed by a successful wrapper splice
+            -- while the ordinary callee table is still available. Never
+            -- redrive the entire helper to a fixed point.
+            var old_end = 0usize;
+            for depth in 0u32..2u32 {
+                let end = helper.graph.node_count();
+                var extra = Vec<SymId>.new();
+                let result = run_cross_cgu_inlining_round(
+                    fc.pool,
+                    helper.graph.ref,
+                    helper.import_syms.as_slice(),
+                    metas.ref,
+                    extra.ref,
+                    default_plan.ref,
+                    flow_features,
+                    false,
+                    helper.call_facts.local_frame_est_bytes,
+                    positions.ref,
+                    changed_at.as_slice(),
+                    flows.ref,
+                    summaries.ref,
+                    dependencies.ref,
+                    early.ref,
+                    depth,
+                    .previous_end = old_end,
+                )!;
+                helper.import_syms.append(extra.ref);
+                helper.call_facts.local_frame_est_bytes = result.frame_est;
+                break while result.inlined == 0u32 or depth != 0u32;
+                old_end = end;
+                pre_inline_clean_flow(helper.graph.ref, .max_opt, .fc = fc)!;
+            }
             -- Bound versions follow all original arms in emission order.
             if helper.bound_arm is symbol? do {
                 let ai = arm_positions.get(symbol).ok_or(DriverErr.CompilationFailed)!;
