@@ -549,6 +549,11 @@ impl FrozenImageEncoder {
             direct = self.col.*.fc.*.pool.tag_of(core) != RawTermTag.record;
         }
 
+        let packed = if nominal_decl_for_term(self.col.*.fc.*, self.col.*.info.*, core) is decl? do {
+            not direct and decl.kind == .packed_bit
+        } else {
+            false
+        }
         let stride = sequence_stride(self.col.*.layouts.*, self.col.*.fc.*, self.col.*.info.*, core)!;
         let elem_layout: ?luna_pool.TypeLayout = self.col.*.layouts.*.layout_of(core) match {
             layout! => layout,
@@ -583,18 +588,29 @@ impl FrozenImageEncoder {
             } else {
                 i.as(u64) * 8u64
             }
+            if packed {
+                let width = self.col.*.layouts.*.try_bit_width(field_ty)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                continue while width == 0u32;
+                return error DriverErr.CompilationFailed while offset + width.as(u64) > (u32.MAX - base).as(u64);
+                self.encode_image(child, field_ty, base + offset.as(u32), depth + 1u32, .bits = width)!;
+                continue;
+            }
             return error DriverErr.CompilationFailed while offset > (u32.MAX - base).as(u64) / 8u64;
             let shift_bits = offset.as(u32) * 8u32;
             self.encode_image(child, field_ty, base + shift_bits, depth + 1u32)!;
         }
     }
 
-    fn encode_image(*self, term: TermId, ty: TermId, bit_at: u32, depth: u32) -> !DriverErr void {
+    fn encode_image(*self, term: TermId, ty: TermId, bit_at: u32, depth: u32, .bits: ?u32 = null) -> !DriverErr void {
         return while depth > 256u32 or not self.col.*.fc.*.pool.contains(term);
         let tag = self.col.*.fc.*.pool.tag_of(term);
         let data = self.col.*.fc.*.pool.data_of(term);
         let (ty_bytes, _) = rodata_type_size_and_align(self.col.*.fc.*.pool, self.col.*.layouts.*, ty);
-        let width_bits = if self.col.*.fc.*.pool.tag_of(ty) == RawTermTag.primitive_bitvec {
+        let width_bits = if bits is exact? do {
+            exact
+        } else if self.col.*.fc.*.pool.tag_of(ty) == RawTermTag.primitive_bitvec {
             self.col.*.fc.*.pool.data_of(ty)
         } else if ty == TermId.ty_bool {
             8u32
@@ -654,7 +670,7 @@ impl FrozenImageEncoder {
             or .val_char
             or .val_f16
             or .val_bf16
-            or .val_f32 => write_le_bits(self.bytes, bit_at, width_bits.max(8u32), data.as(u64)),
+            or .val_f32 => write_le_bits(self.bytes, bit_at, width_bits, data.as(u64)),
             .val_int => {
                 let eff_w = if width_bits == 0u32 { 64u32 } else { width_bits }
                 write_le_bits(self.bytes, bit_at, eff_w.min(32u32), data.as(u64));

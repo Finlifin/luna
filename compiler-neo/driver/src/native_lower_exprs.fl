@@ -936,6 +936,8 @@ impl:exprs FlowLowerer {
         let sel_start = bs.selections.start_usize();
         let sel_end = bs.selections.end_usize();
         var bit_start = 0u32;
+        var packed_base: ?TermId = null;
+        var storage_offset = 0i32;
         var bit_width =
             bitvec_width_of_term(
                 self.fc.*.pool,
@@ -949,9 +951,16 @@ impl:exprs FlowLowerer {
             for _ in 0usize..fcount {
                 break while pos + 2usize > sel_end;
                 let fidx = u.extra_slice().get(pos + 1usize).unwrap_or(0u32);
-                let foff_bytes = layout_field_byte_offset(self.layouts.*, self.fc.*, cur_term, fidx);
-                if foff_bytes > 0i32 {
-                    bit_start += foff_bytes.as(u32) * 8u32;
+                if self.packed_record(cur_term) {
+                    if packed_base.is_none() {
+                        packed_base = cur_term;
+                        storage_offset = (bit_start / 8u32).as(i32);
+                        bit_start = 0u32;
+                    }
+                    bit_start += self.packed_offset(cur_term, fidx.as(usize))!;
+                } else {
+                    let foff_bytes = layout_field_byte_offset(self.layouts.*, self.fc.*, cur_term, fidx);
+                    if foff_bytes > 0i32 { bit_start += foff_bytes.as(u32) * 8u32; }
                 }
                 cur_term = layout_member_term(self.fc.*, self.info.*, cur_term, fidx.as(usize));
                 pos += 2usize;
@@ -978,6 +987,13 @@ impl:exprs FlowLowerer {
             }
         }
 
+        if packed_base is storage? do {
+            let source = u.ty_of(bs.source).ok_or(DriverErr.CompilationFailed)!.term();
+            self.packed_write(
+                rid, slot, storage_offset, storage, bit_start, bit_width, val, source, span, inst,
+            )!;
+            return self.emit_const_unit(rid, span);
+        }
         let byte_off = (bit_start / 64u32 * 8u32).as(i32);
         let word_bit_start = bit_start % 64u32;
         let word_ty = if

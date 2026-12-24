@@ -1372,6 +1372,9 @@ impl:aggregates FlowLowerer {
         let elem = if direct { kind } else { layout_member_term(self.fc.*, self.info.*, kind, field) }
         let value = if direct {
             base
+        } else if self.packed_record(kind) {
+            let ty = TypeId.from_term(self.fc.*.pool, elem).ok_or(DriverErr.CompilationFailed)!;
+            self.packed_read(rid, base, kind, field, ty, span, origin)!
         } else {
             let foff = layout_field_byte_offset(self.layouts.*, self.fc.*, kind, field.as(u32));
             self.emit_extract_value(rid, base, kind, foff, elem, span, origin, .field_idx = field.as(u32))
@@ -2004,6 +2007,8 @@ impl:aggregates FlowLowerer {
             self.emit_cleanup_drops(rid, drops)!;
         }
         var byte_off = 0i32;
+        var storage: ?TermId = null;
+        var bit_off = 0u32;
         if st.path.len_usize() >= 2usize {
             let mode = self.unit.*.extra_slice().get(pos + 1usize).unwrap_or(0u32);
             var at = pos + 2usize;
@@ -2012,14 +2017,25 @@ impl:aggregates FlowLowerer {
                 let where_idx = at + (mode == 0u32).select(1usize, 0usize);
                 break while where_idx >= st.path.end_usize();
                 let field_idx = self.unit.*.extra_slice().get(where_idx).unwrap_or(0u32);
-                byte_off += layout_field_byte_offset(self.layouts.*, self.fc.*, cur_term, field_idx);
+                if self.packed_record(cur_term) {
+                    if storage.is_none() { storage = cur_term; }
+                    bit_off += self.packed_offset(cur_term, field_idx.as(usize))!;
+                } else {
+                    return error DriverErr.CompilationFailed while storage.is_some();
+                    byte_off += layout_field_byte_offset(self.layouts.*, self.fc.*, cur_term, field_idx);
+                }
                 at += if mode == 0u32 { 2usize } else { 1usize }
                 if at < st.path.end_usize() {
                     cur_term = layout_member_term(self.fc.*, self.info.*, cur_term, field_idx.as(usize));
                 }
             }
         }
-        self.emit_mem_store(rid, slot, rhs, vty, byte_off, false, span, inst);
+        if storage is packed? do {
+            let width = self.packed_width(vty.term())!;
+            self.packed_write(rid, slot, byte_off, packed, bit_off, width, rhs, vty.term(), span, inst)!;
+        } else {
+            self.emit_mem_store(rid, slot, rhs, vty, byte_off, false, span, inst);
+        }
         self.set_place_drop_flags(rid, st.target.raw_u32(), st.path, span, inst);
         self.emit_const_unit(rid, span)
     }
@@ -2177,6 +2193,154 @@ impl:aggregates FlowLowerer {
         self.emit_pure_packet(rid, .ptr_elem, ty, vin.as_slice(), aux.as_slice(), span, inst)
     }
 
+    fn packed_record(*self, core: TermId) -> bool {
+        let decl? = nominal_decl_for_term(self.fc.*, self.info.*, core) else { return false; }
+        decl.kind == .packed_bit
+    }
+
+    fn packed_width(*self, core: TermId) -> !DriverErr u32 {
+        self.layouts.*.try_bit_width(core)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+
+    -- Layout offsets inside packed records count bits. Only the outer
+    -- storage contributes padding, including for nested field paths.
+    fn packed_offset(*self, core: TermId, field: usize) -> !DriverErr u32 {
+        let layout = self.layouts.*.layout_of(core)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        self.layouts.*.field_offset(layout, field).ok_or(DriverErr.CompilationFailed)!.as(u32)
+    }
+
+    fn packed_read(
+        *self,
+        rid: FlowRegionId,
+        value: FlowValId,
+        core: TermId,
+        field: usize,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let start = self.packed_offset(core, field)!;
+        let width = self.packed_width(ty.term())!;
+        return self.emit_const_unit(rid, span) while width == 0u32;
+        if width <= 64u32 {
+            let result = if flow_value_size_bytes(self.fc.*.pool, self.layouts.*, core) <= 8u32 {
+                let args = [value];
+                let range = [start, start + width];
+                self.emit_pure_packet(rid, .bit_slice, ty, args.as_slice(), range.as_slice(), span, inst)
+            } else {
+                self.emit_extract_bits(rid, value, core, start, width, ty, span, inst)
+            }
+            if width < 64u32 {
+                if self.fc.*.pool.integer_shape(ty.term()) is shape? do {
+                    if shape.signed {
+                        return self.emit_sign_extend_shift(rid, result, 64u64 - width.as(u64), ty, span, inst);
+                    }
+                }
+            }
+            return result;
+        }
+        let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term());
+        let result = self.alloc_root_stack_slot(size, span);
+        let word = self.ty_u64.*;
+        for i in 0u32..size / 8u32 {
+            let lo = i * 64u32;
+            let bits = self.emit_extract_bits(
+                rid, value, core, start + lo, width.saturating_sub(lo).min(64u32), word, span, inst,
+            );
+            self.emit_mem_store(rid, result, bits, word, (i * 8u32).as(i32), false, span, inst);
+        }
+        result
+    }
+
+    -- Split writes at destination word boundaries. A narrow parent uses
+    -- its actual access width, even when it is part of a larger object.
+    fn packed_write(
+        *self,
+        rid: FlowRegionId,
+        slot: FlowValId,
+        offset: i32,
+        storage: TermId,
+        start: u32,
+        width: u32,
+        rhs: FlowValId,
+        source: TermId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr void {
+        return while width == 0u32;
+        let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, storage);
+        return error DriverErr.CompilationFailed while start.as(u64) + width.as(u64) > size.as(u64) * 8u64;
+        let word = if size <= 8u32 {
+            TypeId.from_term(self.fc.*.pool, storage).ok_or(DriverErr.CompilationFailed)!
+        } else {
+            self.ty_u64.*
+        }
+        var done = 0u32;
+        while done < width {
+            let bit = start + done;
+            let pos = bit % 64u32;
+            let disp = offset + (bit / 64u32 * 8u32).as(i32);
+            let count = (width - done).min(64u32 - pos);
+            let part = if width <= 64u32 and done == 0u32 {
+                rhs
+            } else {
+                self.emit_extract_bits(rid, rhs, source, done, count, self.ty_u64.*, span, inst)
+            }
+            let old = self.emit_mem_load(rid, slot, disp, word, false, span, inst);
+            let args = [old, part];
+            let range = [pos, count];
+            let next = self.emit_pure_packet(rid, .bit_update, word, args.as_slice(), range.as_slice(), span, inst);
+            self.emit_mem_store(rid, slot, next, word, disp, false, span, inst);
+            done += count;
+        }
+    }
+
+    fn packed_make(
+        *self,
+        rid: FlowRegionId,
+        ty: TypeId,
+        fields: Slice<FlowValId>,
+        types: Slice<TypeId>,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr FlowValId {
+        let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term());
+        return self.emit_const_unit(rid, span) while size == 0u32;
+        if size <= 8u32 {
+            var values = Vec<FlowValId>.new();
+            var desc = Vec<u32>.new();
+            desc.push(FLOW_AGG_PACK_MAGIC);
+            desc.push(0u32);
+            for i in 0usize..fields.len() {
+                let width = self.packed_width(types[i].*.term())!;
+                continue while width == 0u32;
+                let start = self.packed_offset(ty.term(), i)!;
+                return error DriverErr.CompilationFailed while start + width > 64u32;
+                values.push(fields[i].*);
+                desc.push(pack_agg_field_desc(start.as(u8), width.as(u8)));
+            }
+            desc[1usize].* = values.len().as(u32);
+            return self.emit_pure_packet(rid, .record_make, ty, values.as_slice(), desc.as_slice(), span, inst);
+        }
+        let slot = self.alloc_root_stack_slot(size, span);
+        let word = self.ty_u64.*;
+        let zero = self.emit_const_int(rid, word, 0u64, span);
+        for i in 0u32..size / 8u32 {
+            self.emit_mem_store(rid, slot, zero, word, (i * 8u32).as(i32), false, span, inst);
+        }
+        for i in 0usize..fields.len() {
+            let field = types[i].*.term();
+            let width = self.packed_width(field)!;
+            let start = self.packed_offset(ty.term(), i)!;
+            self.packed_write(rid, slot, 0i32, ty.term(), start, width, fields[i].*, field, span, inst)!;
+        }
+        slot
+    }
+
     fn lower_field_proj(
         *self,
         rid: FlowRegionId,
@@ -2187,6 +2351,9 @@ impl:aggregates FlowLowerer {
     ) -> !DriverErr FlowValId {
         let base_v = self.lower_inst(rid, proj.base)!;
         let base_term = self.unit.*.ty_of(proj.base).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+        if self.packed_record(base_term) {
+            return self.packed_read(rid, base_v, base_term, proj.index.as(usize), ty, span, inst);
+        }
         let byte_off = layout_field_byte_offset(self.layouts.*, self.fc.*, base_term, proj.index);
         self
             .emit_extract_value(
@@ -2216,6 +2383,10 @@ impl:aggregates FlowLowerer {
         var vin = Vec<FlowValId>.with_capacity(items.len());
         var vtys = Vec<TypeId>.with_capacity(items.len());
         self.lower_inst_list_with_tys(rid, items, vin.ref, vtys.ref)!;
+
+        if op == .record_make and self.packed_record(ty.term()) {
+            return self.packed_make(rid, ty, vin.as_slice(), vtys.as_slice(), span, inst);
+        }
 
         -- Transparent single-field `.vector` wrapper (`Simd<T, N>`): zero-copy YMM passthrough.
         if

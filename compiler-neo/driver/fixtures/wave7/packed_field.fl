@@ -1,0 +1,47 @@
+^attrs.packed.bit
+struct Bits {
+    low: bool,
+    value: i8,
+    high: bool,
+}
+
+^attrs.packed.bit
+struct Header {
+    mark: bool,
+    flags: Bits,
+    tail: bool,
+}
+
+^attrs.packed.bit
+struct Wide {
+    before: bool,
+    count: u64,
+    after: bool,
+}
+
+fn change(n: i8) -> Header {
+    var header = Header {
+        mark: true,
+        flags: Bits { low: false, value: n, high: true },
+        tail: true,
+    }
+    header.flags.low = true;
+    header.flags.high = false;
+    header
+}
+
+fn update(n: u64) -> Wide {
+    var w = Wide { before: true, count: 0u64, after: true }
+    w.count = n;
+    w
+}
+
+pub fn main() -> i32 {
+    let h = change(-17i8);
+    if not h.mark or not h.tail or h.flags.high or not h.flags.low { return 1i32; }
+    if h.flags.value != -17i8 { return 2i32; }
+    let w = update(0x8F11_2233_4455_6677u64);
+    if not w.before or not w.after { return 3i32; }
+    if w.count != 0x8F11_2233_4455_6677u64 { return 4i32; }
+    42i32
+}
