@@ -209,6 +209,17 @@ enum CursorPhase {
 
 derive Clone, Copy for CursorPhase;
 
+-- The scanner owns all grammar and validation decisions. The table
+-- consumer needs the span and record boundary, while streaming also
+-- needs row, column and header metadata on every field.
+struct ScannedField {
+    start: usize,
+    end: usize,
+    quoted: bool,
+    escaped: bool,
+    row_done: bool,
+}
+
 pub struct CsvCursor {
     input: str,
     len: usize,
@@ -291,35 +302,26 @@ impl CsvCursor {
         error CsvErr.UnclosedQuote(quote_open_line)
     }
 
-    pub fn next_step(*self) -> !CsvErr CsvStep {
-        let record_idx = self.record_idx.*;
-        let is_header = self.options.has_header.* and record_idx == 0usize;
+    fn begin_row(*self) -> bool {
+        let pos = self.pos.*;
+        return false while pos >= self.len.*;
+        self.phase.* = .fields;
+        self.row_start.* = pos;
+        self.row_line.* = self.line.*;
+        true
+    }
+
+    fn finish_row(*self) -> void {
+        self.phase.* = .start;
+        self.record_idx.* = self.record_idx.*.wrapping_add(1usize);
+        self.col.* = 0usize;
+    }
+
+    -- A delimiter at EOF starts a final empty field. Only begin_row
+    -- tests for end of input, never the continuation of an open row.
+    fn scan_field(*self) -> !CsvErr ScannedField {
         let len = self.len.*;
         var pos = self.pos.*;
-        self.phase.* match {
-            .row(end) => {
-                let ev = CsvRowEvent {
-                    row_index: record_idx,
-                    line_number: self.row_line.*,
-                    start_offset: self.row_start.*.as(u64),
-                    end_offset: end.as(u64),
-                    field_count: self.col.*,
-                    is_header: is_header,
-                }
-                self.phase.* = .start;
-                self.record_idx.* = record_idx.wrapping_add(1usize);
-                self.col.* = 0usize;
-                return CsvStep.row(ev);
-            },
-            .start => {
-                return CsvStep.eof while pos >= len;
-                self.phase.* = .fields;
-                self.row_start.* = pos;
-                self.row_line.* = self.line.*;
-            },
-            .fields => {},
-        }
-        let col = self.col.*;
         let raw_start = pos;
 
         let base = unsafe { self.input.*.ptr() }
@@ -380,18 +382,44 @@ impl CsvCursor {
             }
         }
         self.pos.* = next_pos;
-        self.col.* = col.wrapping_add(1usize);
+        self.col.* = self.col.*.wrapping_add(1usize);
         self.line.* = line;
         if row_done {
             self.phase.* = CursorPhase.row(after);
         }
+        ScannedField { start: start, end: end, quoted: is_quoted, escaped: escaped, row_done: row_done }
+    }
+
+    pub fn next_step(*self) -> !CsvErr CsvStep {
+        let record_idx = self.record_idx.*;
+        let is_header = self.options.has_header.* and record_idx == 0usize;
+        self.phase.* match {
+            .row(end) => {
+                let ev = CsvRowEvent {
+                    row_index: record_idx,
+                    line_number: self.row_line.*,
+                    start_offset: self.row_start.*.as(u64),
+                    end_offset: end.as(u64),
+                    field_count: self.col.*,
+                    is_header: is_header,
+                }
+                self.finish_row();
+                return CsvStep.row(ev);
+            },
+            .start => {
+                return CsvStep.eof while not self.begin_row();
+            },
+            .fields => {},
+        }
+        let col = self.col.*;
+        let field = self.scan_field()!;
         CsvStep.field(CsvFieldEvent {
             row_index: record_idx,
             col_index: col,
-            start_offset: start.as(u64),
-            end_offset: end.as(u64),
-            quoted: is_quoted,
-            has_escaped_quote: escaped,
+            start_offset: field.start.as(u64),
+            end_offset: field.end.as(u64),
+            quoted: field.quoted,
+            has_escaped_quote: field.escaped,
             is_header: is_header,
         })
     }

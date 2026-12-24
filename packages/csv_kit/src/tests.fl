@@ -332,3 +332,35 @@ test replace_cell_roundtrip {
     }
     assert(copy.get(0usize, 1usize).contains("x,y\nz"));
 }
+
+test csv_table_and_cursor_share_validation_and_record_boundaries {
+    let input = "  key ; value \r\n 'α;β' ; 'one''two\r\nthree' \r;\nend;";
+    var cursor = CsvCursor.new(input, .delimiter = 59u8, .quote_char = 39u8, .trim_whitespace = true);
+    let table = parse_csv(input, .delimiter = 59u8, .quote_char = 39u8, .trim_whitespace = true).unwrap();
+    std.panic.assert_eq(table.ref.row_count(), 3usize);
+    std.panic.assert(table.ref.get_by_name(0usize, "key").unwrap() == "α;β");
+    std.panic.assert(table.ref.get_by_name(0usize, "value").unwrap() == "one'two\r\nthree");
+    let lines = [1usize, 2usize, 4usize, 5usize];
+    for row in 0usize..4usize {
+        for col in 0usize..2usize {
+            let .field(field) = cursor.ref.next_step().unwrap() else { fail(); }
+            std.panic.assert_eq(field.is_header(), row == 0usize);
+            if row > 0usize {
+                var text = String.new();
+                field.write_unescaped(input, text.ref, .quote_char = 39u8)! { _ => fail(), }
+                std.panic.assert(table.ref.get(row - 1usize, col).unwrap() == text.ref.as_str());
+            }
+        }
+        let .row(done) = cursor.ref.next_step().unwrap() else { fail(); }
+        std.panic.assert_eq(done.field_count(), 2usize);
+        std.panic.assert_eq(done.line_number(), lines[row].*);
+    }
+    std.panic.assert(cursor.ref.next_step().unwrap() matches .eof);
+    let bad = "x\r\n\"a\nb\"!\n";
+    std.panic.assert(parse_csv(bad) matches error CsvErr.InvalidQuote(3usize));
+    var invalid = CsvCursor.new(bad);
+    std.panic.assert(invalid.ref.next_step().unwrap() matches .field(_));
+    std.panic.assert(invalid.ref.next_step().unwrap() matches .row(_));
+    std.panic.assert(invalid.ref.next_step() matches error CsvErr.InvalidQuote(3usize));
+    std.panic.assert(invalid.ref.next_step() matches error CsvErr.InvalidQuote(3usize));
+}

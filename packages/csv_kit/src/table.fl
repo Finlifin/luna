@@ -3,12 +3,12 @@
     direct-to-slab unescaping, and Tier 2 `Serialize<.csv>` / `Deserialize<.csv>`.
 -}
 use builtin.fmt.ByteWriter;
-use cursor.{CsvCursor, CsvFieldEvent, CsvRowSlice, CsvSpan}
+use cursor.{CsvCursor, CsvRowSlice, CsvSpan}
 use errors.CsvErr;
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, is_default_allocator}
 use std.prelude.*;
-use writer.CsvWriter;
+use writer.{CsvWriter, QuoteMode, write_quote_runs}
 
 pub struct CsvTable
 where
@@ -111,18 +111,6 @@ where
         self.get(row, self.column_index(col_name)?)
     }
 
-    fn push_field_event(*self, input: str, ev: CsvFieldEvent, quote_char: u8) -> !AllocErr CsvSpan {
-        let start = self.text_slab.len();
-        if ev.has_escaped_quote() {
-            ev.write_unescaped(input, self.text_slab, .quote_char = quote_char)!;
-        } else {
-            -- This event belongs to the cursor over this exact input.
-            let text = input.slice(ev.start_offset(), ev.end_offset()).unwrap();
-            self.text_slab.try_push_str(text)!;
-        }
-        CsvSpan.new(start, self.text_slab.len() - start)
-    }
-
     fn write_span_range(
         *self,
         writer: *CsvWriter,
@@ -187,27 +175,33 @@ where
 {
     var table = CsvTable<.A = A, .allocator = allocator>.with_estimated_capacity(input.len(), has_header)!;
     var cursor = CsvCursor.new(input, .delimiter = delimiter, .quote_char = quote_char, .has_header = has_header, .trim_whitespace = trim_whitespace);
-    var row_start_cell: usize = 0usize;
-
-    while true {
-        cursor.ref.next_step()! match {
-            .field(ev) => {
-                let sp = table.ref.push_field_event(input, ev, quote_char)!;
-                if ev.is_header() {
-                    table.ref.headers.try_push(sp)!;
-                } else {
-                    table.ref.cells.try_push(sp)!;
-                }
-            },
-            .row(row_ev) => {
-                if row_ev.is_header() {
-                    continue;
-                }
-                let count = table.ref.cells.len().wrapping_sub(row_start_cell);
-                table.ref.rows.try_push(CsvRowSlice.new(row_start_cell, count))!;
-                row_start_cell = table.ref.cells.len();
-            },
-            .eof => break,
+    var header = has_header;
+    while cursor.ref.begin_row() {
+        let row_start_cell = table.ref.cells.len();
+        while true {
+            let field = cursor.ref.scan_field()!;
+            -- Both offsets have been validated against this exact input.
+            let text = input.slice(field.start.as(u64), field.end.as(u64)).unwrap();
+            let start = table.ref.text_slab.len();
+            if field.escaped {
+                write_quote_runs(text, quote_char, QuoteMode.unescape, table.ref.text_slab)!;
+            } else {
+                table.ref.text_slab.try_push_str(text)!;
+            }
+            let span = CsvSpan.new(start, table.ref.text_slab.len() - start);
+            if header {
+                table.ref.headers.try_push(span)!;
+            } else {
+                table.ref.cells.try_push(span)!;
+            }
+            break while field.row_done;
+        }
+        cursor.ref.finish_row();
+        if header {
+            header = false;
+        } else {
+            let count = table.ref.cells.len().wrapping_sub(row_start_cell);
+            table.ref.rows.try_push(CsvRowSlice.new(row_start_cell, count))!;
         }
     }
 
