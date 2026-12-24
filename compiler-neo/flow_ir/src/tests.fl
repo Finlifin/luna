@@ -14357,3 +14357,78 @@ test mem2reg_private_transfer_requires_complete_unobserved_construction {
         }
     }
 }
+
+test simd_private_packets_require_an_exact_dominating_store {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    for mode in 0usize..8usize {
+        var g = FlowGraph.new(test_phys_key(172u32), SymId.empty);
+        let io = [StateChainId.root_io];
+        let none = Slice<StateChainId>.empty();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p3, owner_node: null, parent: null,
+            args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY, state_in: state, state_out: state,
+            nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        let slot = g.append_node(FlowNodeHotRow {
+            op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: 64u64,
+        }, cold, RuntimeEnvId.empty);
+        let ptr = FlowValId.out_at(slot.raw_u32()).unwrap();
+        let fill = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: 42u64,
+        }, cold, RuntimeEnvId.empty);
+        let byte = FlowValId.out_at(fill.raw_u32()).unwrap();
+        let splat = g.append_node(FlowNodeHotRow {
+            op: .simd_op, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([byte].as_slice(), none, [ty].as_slice(), none,
+                [SimdSubOp.splat.code(), 8u32, 32u32, 0u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let vector = FlowValId.out_at(splat.raw_u32()).unwrap();
+        let store = g.append_node(FlowNodeHotRow {
+            op: .simd_mem, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([ptr, if mode == 7usize { byte } else { vector }].as_slice(),
+                io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
+                [SimdMemMode.storeu.code(), 32u32, 32u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let off = mode match {
+            1usize => 0u32,
+            2usize => 24u32,
+            _ => 32u32,
+        }
+        let width = if mode == 3usize { 16u32 } else { 32u32 }
+        let masked = mode == 4usize;
+        let read_mode = if masked { SimdMemMode.masked_load } else { SimdMemMode.loadu }
+        let full_in = [ptr];
+        let masked_in = [ptr, byte, vector];
+        let read = g.append_node(FlowNodeHotRow {
+            op: .simd_mem, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 5usize),
+            region: root, result_ty: ty,
+            data: g.encode_packet(if masked { masked_in.as_slice() } else { full_in.as_slice() },
+                io.as_slice(), [ty].as_slice(), io.as_slice(), [read_mode.code(), width, off, 8u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let mut_addr = if mode == 6usize { ptr } else { FlowValId.out_at(read.raw_u32()).unwrap() }
+        var row = g.region_row(root).unwrap();
+        row.nodes = g.push_extra_words([
+            slot.raw_u32(), fill.raw_u32(), splat.raw_u32(), store.raw_u32(), read.raw_u32(),
+        ].as_slice());
+        row.results = g.push_extra_words([mut_addr.raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(root, row));
+        let report = promote_stack_slots_to_ssa(g.ref).unwrap();
+        if mode == 0usize {
+            let results = g.region_row(root).unwrap().results;
+            std.panic.assert_eq(g.extra_word(results.start_usize()).unwrap(), vector.raw_u32());
+            std.panic.assert_eq(report.loads_eliminated, 1u32);
+            std.panic.assert_eq(report.stores_eliminated, 1u32);
+            std.panic.assert(g.hot_row(slot).unwrap().flags.is_dead);
+        } else {
+            std.panic.assert(not g.hot_row(read).unwrap().flags.is_dead);
+            std.panic.assert(not g.hot_row(store).unwrap().flags.is_dead);
+            std.panic.assert(not g.hot_row(slot).unwrap().flags.is_dead);
+        }
+    }
+}

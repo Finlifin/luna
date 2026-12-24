@@ -28,6 +28,7 @@ use mem2reg_scan.{
     value_ty_of,
     verify_dominating_defs_in_region,
 }
+use mem2reg_simd.try_promote_simd_slots;
 use mem2reg_snapshot.{try_split_private_fields, try_split_snapshots}
 use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind}
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
@@ -989,11 +990,11 @@ where
 {
     let root_rid? = graph.root_region.* else { return Mem2RegReport.EMPTY; }
     try_split_snapshots(graph, root_rid)!;
-    var report = Mem2RegReport.EMPTY;
     let redirected = try_split_private_fields(graph, root_rid)!;
-    report.stores_eliminated = redirected;
-    report.slots_scanned = redirected;
-    report.slots_promoted = redirected;
+    var report = try_promote_simd_slots(graph, root_rid)!;
+    report.stores_eliminated += redirected;
+    report.slots_scanned += redirected;
+    report.slots_promoted += redirected;
     var slots = scan_promotable_slots(graph)!;
     return report while slots.is_empty();
 

@@ -1,0 +1,266 @@
+{-
+    Forward physical SIMD packets through private aggregate backing without
+    moving any user-memory access. Each promoted offset must hold one whole
+    packet of the same width and be defined before use in the same region.
+    Unknown aliases, masked accesses to the slot and mixed-width accesses
+    reject the entire backing store.
+-}
+use dce.single_state_chain_exact;
+use errors.FlowErr;
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use mem2reg_promote.try_remap_packet_inputs;
+use mem2reg_scan.{Mem2RegReport, resolve_val}
+use ops.{FlowOpKind, FlowPacket, SimdMemMode, SimdSubOp}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+struct Backing {
+    size: u32,
+    width: u32,
+    chain: StateChainId,
+    first: usize,
+    valid: bool = true,
+    observed: bool = false,
+}
+
+derive Clone, Copy for Backing;
+
+struct Access {
+    owner: usize,
+    id: FlowNodeId,
+    value: ?FlowValId,
+}
+
+derive Clone, Copy for Access;
+
+-- Accept actual vector producers only. An arbitrary GPR address as
+-- store input would require a dereference at the original store.
+fn packet_width(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    value: FlowValId,
+) -> ?u32
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    return null while not value.is_node_out();
+    let nid = FlowNodeId.from_index(value.slot_index())?;
+    let hot = graph.hot_row(nid)?;
+    return null while hot.flags.is_dead or not hot.flags.is_packet;
+    let pkt = graph.decode_packet(nid)?;
+    if hot.op == .simd_mem {
+        let mode = SimdMemMode.decode(graph.packet_aux(pkt, 0usize)?)?;
+        return null while mode.is_store();
+        return graph.packet_aux(pkt, 1usize);
+    }
+    return null while hot.op != .simd_op;
+    let op = SimdSubOp.decode(graph.packet_aux(pkt, 0usize)?)?;
+    return null while op.result_is_gpr();
+    let bits = graph.packet_aux(pkt, 1usize)?;
+    let lanes = graph.packet_aux(pkt, 2usize)?;
+    return null while lanes > 32u32 or not (bits == 8u32 or bits == 16u32 or bits == 32u32 or bits == 64u32);
+    lanes * (bits / 8u32)
+}
+
+fn same_address(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    op: FlowOpKind,
+    pkt: FlowPacket,
+    size: u32,
+) -> bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    return false while pkt.val_in.len_usize() != 1usize or pkt.val_out_tys.len_usize() != 1usize
+        or not pkt.state_in.is_empty() or not pkt.state_out.is_empty();
+    if op == .field_get {
+        return pkt.aux.len_usize() == 4usize and graph.packet_aux(pkt, 0usize) == 0u32
+            and graph.packet_aux(pkt, 1usize) == 0u32 and graph.packet_aux(pkt, 2usize) == size
+            and graph.packet_aux(pkt, 3usize) == 0u32;
+    }
+    op == .record_make and pkt.aux.len_usize() <= 1usize
+}
+
+fn try_promote_simd_slots(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    root: FlowRegionId,
+) -> ![AllocErr, FlowErr] Mem2RegReport
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let entry = graph.region_row(root).unwrap();
+    var objects = Vec<Backing, .A = A, .allocator = alloc>.new();
+    var owners = Vec<?usize, .A = A, .allocator = alloc>.new();
+    var definitions = Vec<?FlowValId, .A = A, .allocator = alloc>.new();
+    let n = graph.node_count();
+    -- Delay the node-index allocation until a direct candidate is found.
+    for pos in entry.nodes.start_usize()..entry.nodes.end_usize() {
+        let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+        let hot = graph.hot_row(id).unwrap();
+        continue while hot.flags.is_dead or hot.op != .simd_mem or hot.flags.is_volatile;
+        let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+        continue while graph.packet_aux(pkt, 0usize) != SimdMemMode.storeu.code();
+        let ptr? = graph.packet_val_in(pkt, 0usize) else { continue; }
+        continue while not ptr.is_node_out();
+        let idx = ptr.slot_index();
+        continue while not owners.is_empty() and owners[idx].*.is_some();
+        let slot = FlowNodeId.from_index(idx).unwrap();
+        let row = graph.hot_row(slot).unwrap();
+        continue while row.op != .stack_slot or row.region != root or row.flags.is_dead
+            or row.flags.is_packet or row.flags.is_volatile or not graph.env_of(slot).unwrap().is_empty();
+        let width? = graph.packet_aux(pkt, 1usize) else { continue; }
+        continue while (width != 16u32 and width != 32u32) or row.data < width.as(u64) or row.data > 512u64;
+        let (simple, state) = single_state_chain_exact(graph, id);
+        let chain? = state else { continue; }
+        continue while not simple;
+        if owners.is_empty() {
+            owners.try_reserve(n)!;
+            for _ in 0usize..n { owners.try_push(null)!; }
+        }
+        owners.set(idx, objects.len());
+        objects.try_push(Backing {
+            size: row.data.as(u32), width: width, chain: chain, first: definitions.len(),
+        })!;
+        for _ in 0usize..(row.data.as(usize) / width.as(usize)) { definitions.try_push(null)!; }
+    }
+    return Mem2RegReport.EMPTY while objects.is_empty();
+
+    -- Discover transparent pointer carriers in program order. Unknown
+    -- projections will reject their base in the complete use scan.
+    for pos in entry.nodes.start_usize()..entry.nodes.end_usize() {
+        let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+        let hot = graph.hot_row(id).unwrap();
+        continue while hot.flags.is_dead or not hot.flags.is_packet or hot.flags.is_volatile
+            or hot.flags.has_state_edge or not hot.flags.no_trap
+            or (hot.op != .record_make and hot.op != .field_get);
+        let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+        let addr? = graph.packet_val_in(pkt, 0usize) else { continue; }
+        continue while not addr.is_node_out();
+        let owner? = owners[addr.slot_index()].* else { continue; }
+        if same_address(graph, hot.op, pkt, objects[owner].size.*) and graph.env_of(id).unwrap().is_empty() {
+            owners.set(id.index(), owner);
+        }
+    }
+    var uses = Vec<Access, .A = A, .allocator = alloc>.new();
+    for ri in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(ri).unwrap();
+        let row = graph.region_row(rid).unwrap();
+        for pos in row.results.start_usize()..row.results.end_usize() {
+            let value = FlowValId.new(graph.extra_word(pos).unwrap()).ok_or(FlowErr.MalformedPacket)!;
+            continue while not value.is_node_out();
+            if owners[value.slot_index()].* is owner? do {
+                objects[owner].valid.* = false;
+            }
+        }
+        for pos in row.nodes.start_usize()..row.nodes.end_usize() {
+            let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+            let hot = graph.hot_row(id).unwrap();
+            continue while hot.flags.is_dead or not hot.flags.is_packet;
+            let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+            for k in 0usize..pkt.val_in.len_usize() {
+                let val = graph.packet_val_in(pkt, k).unwrap();
+                continue while not val.is_node_out();
+                let index? = owners[val.slot_index()].* else { continue; }
+                let obj = objects[index].*;
+                continue while not obj.valid;
+                continue while owners[id.index()].* == index;
+                if rid != root or k != 0usize or hot.op != .simd_mem or hot.flags.is_volatile
+                    or not graph.env_of(id).unwrap().is_empty() {
+                    objects[index].valid.* = false;
+                    continue;
+                }
+                let mode = graph.packet_aux(pkt, 0usize).unwrap();
+                let store = mode == SimdMemMode.storeu.code();
+                let (simple, chain) = single_state_chain_exact(graph, id);
+                let width = graph.packet_aux(pkt, 1usize).unwrap();
+                let off = graph.packet_aux(pkt, 2usize).unwrap();
+                if not simple or chain != obj.chain or width != obj.width or off > obj.size - obj.width
+                    or off % obj.width != 0u32 or (not store and mode != SimdMemMode.loadu.code())
+                    or pkt.val_in.len_usize() != (if store { 2usize } else { 1usize })
+                    or pkt.val_out_tys.len_usize() != (if store { 0usize } else { 1usize }) {
+                    objects[index].valid.* = false;
+                    continue;
+                }
+                let lane = obj.first + (off / obj.width).as(usize);
+                if store {
+                    let value = graph.packet_val_in(pkt, 1usize).unwrap();
+                    if packet_width(graph, value) != obj.width {
+                        objects[index].valid.* = false;
+                        continue;
+                    }
+                    definitions.set(lane, value);
+                    uses.try_push(Access { owner: index, id: id, value: null })!;
+                } else {
+                    let prev? = definitions[lane].* else {
+                        objects[index].valid.* = false;
+                        continue;
+                    }
+                    objects[index].observed.* = true;
+                    uses.try_push(Access { owner: index, id: id, value: prev })!;
+                }
+            }
+        }
+    }
+
+    var report = Mem2RegReport.EMPTY;
+    for i in 0usize..objects.len() {
+        if objects[i].valid.* and objects[i].observed.* {
+            report.slots_promoted += 1u32;
+        } else {
+            objects[i].valid.* = false;
+        }
+    }
+    return report while report.slots_promoted == 0u32;
+    report.slots_scanned = report.slots_promoted;
+
+    var remap = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n { remap.try_push(null)!; }
+    for i in 0usize..uses.len() {
+        let access = uses[i].*;
+        continue while not objects[access.owner].valid.*;
+        var dead = graph.hot_row(access.id).unwrap();
+        dead.flags.is_dead = true;
+        graph.try_update_hot_row(access.id, dead)!;
+        if access.value is value? do {
+            remap.set(access.id.index(), value);
+            report.loads_eliminated += 1u32;
+        } else {
+            report.stores_eliminated += 1u32;
+        }
+    }
+    var nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+    var results = Vec<u32, .A = A, .allocator = alloc>.new();
+    for ri in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(ri).unwrap();
+        var row = graph.region_row(rid).unwrap();
+        nodes.clear();
+        results.clear();
+        for pos in row.nodes.start_usize()..row.nodes.end_usize() {
+            let raw = graph.extra_word(pos).unwrap();
+            let id = FlowNodeId.new(raw).unwrap();
+            var hot = graph.hot_row(id).unwrap();
+            continue while hot.flags.is_dead;
+            if owners[id.index()].* is owner? do {
+                if objects[owner].valid.* {
+                    hot.flags.is_dead = true;
+                    graph.try_update_hot_row(id, hot)!;
+                    continue;
+                }
+            }
+            try_remap_packet_inputs(graph, id, remap.as_slice())!;
+            nodes.try_push(raw)!;
+        }
+        var changed = nodes.len() != row.nodes.len_usize();
+        if changed { row.nodes = graph.try_push_extra_words(nodes.as_slice())!; }
+        var result_changed = false;
+        for pos in row.results.start_usize()..row.results.end_usize() {
+            let value = FlowValId.new(graph.extra_word(pos).unwrap()).ok_or(FlowErr.MalformedPacket)!;
+            let resolved = resolve_val(remap.as_slice(), value);
+            if resolved != value { result_changed = true; }
+            results.try_push(resolved.raw_u32())!;
+        }
+        if result_changed {
+            row.results = graph.try_push_extra_words(results.as_slice())!;
+            changed = true;
+        }
+        if changed { graph.try_update_region_row(rid, row)!; }
+    }
+    report
+}
