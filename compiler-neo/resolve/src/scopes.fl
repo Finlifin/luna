@@ -1297,6 +1297,41 @@ fn decode_template_words(bytes: Slice<u8>, range: TemplateRange, jobs: u16) -> !
     words
 }
 
+-- On little-endian hosts the sealed words already have their final
+-- layout. Keep the vector unpublished until the whole range is read
+-- and authenticated. A short read cannot publish a partial word.
+fn read_template_words(file: *File, range: TemplateRange, jobs: u16) -> !FlresErr Vec<u32> {
+    let length = range.words * 4usize;
+    inline if build.target.is_little_endian() {
+        if length > 0usize and length <= 268435456usize {
+            var words = Vec<u32>.with_capacity(range.words);
+            let base = words.as_addr();
+            var pos = 0usize;
+            while pos < length {
+                let remaining = length - pos;
+                let n = unsafe { file.as(Reader).read_raw(base + pos, remaining) }! {
+                    _ => return error FlresErr.IoFailed,
+                }
+                return error FlresErr.IoFailed while n == 0usize or n > remaining;
+                pos += n;
+            }
+            -- Every bit pattern is a valid u32. No element is accessed
+            -- until all four bytes of every word have been written.
+            unsafe { words.set_len(range.words); }
+            let bytes = unsafe { Slice<u8>.from_raw_parts(base, length) }
+            return error FlresErr.ChecksumMismatch while flres_seal(bytes, jobs) != range.digest;
+            return words;
+        }
+    }
+    var data = Vec<u8>.new();
+    if length <= 268435456usize {
+        file.as(Reader).read_exact(data.ref, length)! { _ => return error FlresErr.IoFailed, }
+    } else {
+        let _ = file.as(Reader).read_to_end(data.ref)! { _ => return error FlresErr.IoFailed, }
+    }
+    decode_template_words(data.as_slice(), range, jobs)
+}
+
 impl FlresMeta {
     -- A replacement between opens is harmless. The exact length and
     -- digest must match the index already consumed by this session.
@@ -1316,14 +1351,8 @@ impl FlresMeta {
         return error FlresErr.InvalidRecord while stat.size() < 0i64
             or stat.size().as(u64) != (range.offset + length).as(u64);
         let _ = file.seek(range.offset.as(i64), 0i32)! { _ => return error FlresErr.IoFailed, }
-        var data = Vec<u8>.new();
-        if length <= 268435456usize {
-            file.as(Reader).read_exact(data.ref, length)! { _ => return error FlresErr.IoFailed, }
-        } else {
-            let _ = file.as(Reader).read_to_end(data.ref)! { _ => return error FlresErr.IoFailed, }
-        }
+        let words = read_template_words(file.ref, range, jobs)!;
         file.close()! { _ => return error FlresErr.IoFailed, }
-        let words = decode_template_words(data.as_slice(), range, jobs)!;
         self.template_words.* = words;
         self.deferred_template.* = null;
     }
