@@ -147,6 +147,46 @@ fn stateless_global_singleton(fc: ?*luna_fcu.Fcu, p: Place) -> bool {
     lay.size == 0u64
 }
 
+fn indirect_return_allowed(
+    obs: Slice<Fact>,
+    explicit_return: bool,
+    p: Place,
+    id: ExprId,
+    fc: ?*luna_fcu.Fcu,
+    body: ?*luna_body_ir.BodyIr,
+) -> !VerifyErr bool {
+    for i in 0usize..obs.len() {
+        let ob = obs[i].*;
+        continue while ob.action != .returned;
+
+        -- An explicit indirect return obligation `&prefix.*` (e.g. `&self.*`
+        -- or `&self.rows.*`) covers views reached through an indirection
+        -- below a field of `prefix`, NOT a second-level heap buffer behind
+        -- `prefix.*` itself (`p.reached_through(ob.place)`), paired with the
+        -- exact caller-side Galois dual `indirect_view_covers_kill`.
+        -- For unannotated generic functions relying on automatic element
+        -- transport (`explicit_return == false`), only allow stepping into a
+        -- raw backing storage handle (`usize`, `*T`, or a closed single-field
+        -- address wrapper such as `NonNull<u8>`) so phantom nested containers
+        -- (e.g. `Buffer<Phantom<T>>`) remain strictly rejected.
+        if
+            ob.place.projection.is_none()
+                and ob.place.depth >= 1u32
+                and builtin.math.bit_and(ob.place.indirect, 1u32) == 1u32
+                and ob.place.field_from_end(0u32) == 0u32
+        {
+            if explicit_return and (signatures.direct_projection(ob.place, p)!) {
+                return true;
+            }
+            let prefix = ob.place.prefix(ob.place.depth - 1u32, id)!;
+            continue while not p.reached_through(prefix) or p.reached_through(ob.place);
+            return true while explicit_return
+                or alias_domain.raw_storage_handle_step(fc, body, prefix, p);
+        }
+    }
+    false
+}
+
 impl ResourceGraph {
     fn permits_indirect_return(
         *self,
@@ -155,37 +195,7 @@ impl ResourceGraph {
         fc: ?*luna_fcu.Fcu,
         body: ?*luna_body_ir.BodyIr,
     ) -> !VerifyErr bool {
-        let obs = self.obligations.as_slice();
-        for i in 0usize..obs.len() {
-            let ob = obs[i].*;
-            continue while ob.action != .returned;
-
-            -- An explicit indirect return obligation `&prefix.*` (e.g. `&self.*`
-            -- or `&self.rows.*`) covers views reached through an indirection
-            -- below a field of `prefix`, NOT a second-level heap buffer behind
-            -- `prefix.*` itself (`p.reached_through(ob.place)`), paired with the
-            -- exact caller-side Galois dual `indirect_view_covers_kill`.
-            -- For unannotated generic functions relying on automatic element
-            -- transport (`explicit_return == false`), only allow stepping into a
-            -- raw backing storage handle (`usize`, `*T`, or a closed single-field
-            -- address wrapper such as `NonNull<u8>`) so phantom nested containers
-            -- (e.g. `Buffer<Phantom<T>>`) remain strictly rejected.
-            if
-                ob.place.projection.is_none()
-                    and ob.place.depth >= 1u32
-                    and builtin.math.bit_and(ob.place.indirect, 1u32) == 1u32
-                    and ob.place.field_from_end(0u32) == 0u32
-            {
-                if self.explicit_return.* and (signatures.direct_projection(ob.place, p)!) {
-                    return true;
-                }
-                let prefix = ob.place.prefix(ob.place.depth - 1u32, id)!;
-                continue while not p.reached_through(prefix) or p.reached_through(ob.place);
-                return true while self.explicit_return.*
-                    or alias_domain.raw_storage_handle_step(fc, body, prefix, p);
-            }
-        }
-        false
+        indirect_return_allowed(self.obligations.as_slice(), self.explicit_return.*, p, id, fc, body)
     }
 
     -- When an explicit return bound expands through multi-hop `AsCell` (e.g.

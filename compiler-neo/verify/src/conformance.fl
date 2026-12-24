@@ -180,6 +180,7 @@ fn check_method(fc: *Fcu, member: DeclId, root: ExprId, resources: *ResourceGrap
     -- separation requirements and return paths in the ordinary checker.
     let interface = signatures.Signature.read(fc, required, .implementation = member)!;
     let interface_pure = interface.pure_call;
+    let explicit_return = interface.declares_reach;
     let trusted = interface.comptime_phase and interface_pure;
     var contract = Draft.from_signature(fc, interface, required, .implementation = member)!;
     if not contract.default_bound and (has_trait_effect_contract(fc, required)!) {
@@ -191,7 +192,7 @@ fn check_method(fc: *Fcu, member: DeclId, root: ExprId, resources: *ResourceGrap
         }
     }
     resources.requirement.* = required;
-    check_bounds(resources, contract.ref, root)!;
+    check_bounds(resources, contract.ref, root, .explicit_return = explicit_return)!;
     let value_receiver = receiver_input(fc, required)!;
     if interface_pure or value_receiver {
         let sig = signatures.Signature.read(fc, member)!;
@@ -210,7 +211,7 @@ fn check_method(fc: *Fcu, member: DeclId, root: ExprId, resources: *ResourceGrap
     }
 }
 
-fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !VerifyErr void {
+fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId, .explicit_return: bool = false) -> !VerifyErr void {
     let required = contract.facts.as_slice();
     for i in 0usize..resources.obligations.len() {
         let obligation = resources.obligations.get(i).unwrap();
@@ -261,6 +262,11 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
         continue while access.action matches .separated or .sub_view or .capability;
         if access.action == .returned {
             continue while not (access.place.root matches .param or .env_param or .impl_quote);
+            -- A method may return a field of the indirect view promised
+            -- by its trait. Inferred element transport is not that promise.
+            if explicit_return {
+                continue while graphs.indirect_return_allowed(required, true, access.place, root, null, null)!;
+            }
         } else {
             -- The signature default permits a read or mutation of the
             -- borrowed input. Retaining its address needs an explicit edge.
@@ -337,4 +343,25 @@ test dynamic_method_default_bound_cannot_capture_a_formal_address {
     std.panic.assert(check_bounds(resources.ref, bound.ref, id) matches error VerifyErr.TraitContract(_));
     bound.facts.push(capture);
     check_bounds(resources.ref, bound.ref, id).unwrap();
+}
+
+test trait_indirect_result_covers_only_projected_views_of_the_declared_input {
+    let id = ExprId.new(1u32).unwrap();
+    let receiver = Place { root: .param, ordinal: 0u32 }
+    let other = Place { root: .param, ordinal: 1u32 }
+    let field = receiver.project(1u32, id).unwrap();
+    let view = field.pointee(id).unwrap();
+    var allowed = Draft.seed();
+    allowed.facts.push(Fact { action: .returned, place: receiver.pointee(id).unwrap() });
+    for p in [view, field, other.project(1u32, id).unwrap().pointee(id).unwrap()] {
+        var resources = ResourceGraph {}
+        resources.record(Fact { action: .returned, place: p }, id).unwrap();
+        std.panic.assert(check_bounds(resources.ref, allowed.ref, id) matches error VerifyErr.TraitContract(_));
+        let checked = check_bounds(resources.ref, allowed.ref, id, .explicit_return = true);
+        if p == view {
+            checked.unwrap();
+        } else {
+            std.panic.assert(checked matches error VerifyErr.TraitContract(_));
+        }
+    }
 }
