@@ -14673,7 +14673,19 @@ test rotation_preserves_zero_trip_values_and_exposes_the_counted_latch {
     check_rotation(true, true);
 }
 
-fn check_rotation(multiple: bool, permuted: bool) {
+test rotation_proves_only_the_strictly_bounded_unit_increment {
+    check_rotation(false, false, .checked = true);
+    check_rotation(true, false, .checked = true, .reversed = true);
+    check_rotation(true, true, .checked = true);
+    check_rotation(true, false, .checked = true, .delta = 2u64);
+    check_rotation(true, false, .checked = true, .descending = true);
+    check_rotation(true, false, .checked = true, .other_lane = true);
+}
+
+fn check_rotation(
+    multiple: bool, permuted: bool, .checked: bool = false,
+    .reversed: bool = false, .delta: u64 = 1u64, .descending: bool = false, .other_lane: bool = false,
+) {
     var pool = SemanticPool.new();
     let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let bit = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
@@ -14708,19 +14720,26 @@ fn check_rotation(multiple: bool, permuted: bool) {
     let run = g.append_region(arm);
     let skip = g.append_region(arm);
     let states = Slice<StateChainId>.empty();
+    let comparison = if reversed { [limit, iv] } else { [iv, limit] }
+    let cc = if reversed or descending { FlowCmpKind.ugt } else { FlowCmpKind.ult }
     let cond = g.append_node(FlowNodeHotRow {
         op: .scalar_cmp, flags: FlowNodeFlags.PURE_PACKET, region: loop_body, result_ty: bit,
-        data: g.encode_packet([iv, limit].as_slice(), states, [bit].as_slice(), states,
-            [FlowCmpKind.ult.code()].as_slice()),
+        data: g.encode_packet(comparison.as_slice(), states, [bit].as_slice(), states, [cc.code()].as_slice()),
     }, w8_cold(), RuntimeEnvId.empty);
     let pred = FlowValId.out_at(cond.raw_u32()).unwrap();
     let step = g.append_node(FlowNodeHotRow {
-        op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: run, result_ty: word, data: 1u64,
+        op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: run, result_ty: word, data: delta,
     }, w8_cold(), RuntimeEnvId.empty);
+    let amount = FlowValId.out_at(step.raw_u32()).unwrap();
+    let source = if other_lane { acc } else { iv }
+    let operands = if reversed { [amount, source] } else { [source, amount] }
+    let mode = if checked { OverflowMode.checked_trap } else { OverflowMode.wrapping }
+    var flags = FlowNodeFlags.PURE_PACKET;
+    flags.no_trap = not checked;
     let inc = g.append_node(FlowNodeHotRow {
-        op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: run, result_ty: word,
-        data: g.encode_packet([iv, FlowValId.out_at(step.raw_u32()).unwrap()].as_slice(),
-            states, [word].as_slice(), states, [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice()),
+        op: .int_binary, flags: flags, region: run, result_ty: word,
+        data: g.encode_packet(operands.as_slice(), states, [word].as_slice(), states,
+            [FlowIntBinOp.int_add.code(), mode.code()].as_slice()),
     }, w8_cold(), RuntimeEnvId.empty);
     let branch = g.append_node(FlowNodeHotRow {
         op: .gamma_branch, flags: FlowNodeFlags.PURE_PACKET, region: loop_body, result_ty: word,
@@ -14767,6 +14786,7 @@ fn check_rotation(multiple: bool, permuted: bool) {
     verify_flow_graph(g.ref).unwrap();
     if permuted {
         std.panic.assert_eq(rotate.rotate_pretested_loops(g.ref).unwrap(), 0usize);
+        std.panic.assert(g.packet_aux(g.decode_packet(inc).unwrap(), 1usize) == mode.code());
         return;
     }
     std.panic.assert_eq(rotate.rotate_pretested_loops(g.ref).unwrap(), 1usize);
@@ -14775,6 +14795,16 @@ fn check_rotation(multiple: bool, permuted: bool) {
     let initial = if multiple { limit } else { start }
     std.panic.assert_eq(g.extra_word(empty.results.start_usize()).unwrap(), initial.raw_u32());
     std.panic.assert_eq(g.region_row(run).unwrap().args.len_usize(), width);
+    let proven = checked and delta == 1u64 and not descending and not other_lane;
+    let actual = g.packet_aux(g.decode_packet(inc).unwrap(), 1usize).unwrap();
+    if checked and not proven {
+        std.panic.assert_eq(actual, OverflowMode.checked_trap.code());
+        std.panic.assert(not g.hot_row(inc).unwrap().flags.no_trap);
+        std.panic.assert(unroll.analyze_counted_theta(g.ref, branch).is_none());
+        return;
+    }
+    std.panic.assert_eq(actual, if proven { OverflowMode.elided_proven.code() } else { mode.code() });
+    std.panic.assert(g.hot_row(inc).unwrap().flags.no_trap);
     let info = unroll.analyze_counted_theta(g.ref, branch).unwrap();
     std.panic.assert(info.iv_init == start and info.step == 1u64);
     std.panic.assert_eq(rotate.rotate_pretested_loops(g.ref).unwrap(), 0usize);

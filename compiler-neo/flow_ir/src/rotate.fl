@@ -6,10 +6,43 @@ use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
-use ops.FlowCmpKind;
+use luna_pool.TermId;
+use ops.{FlowCmpKind, FlowIntBinOp, OverflowMode}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
-use unroll.{is_val_loop_invariant, try_clone_flat_node_remapped, try_encode_packet_raw_tys, try_insert_nodes_before}
+use unroll.{flow_const_int_of, is_val_loop_invariant, try_clone_flat_node_remapped, try_encode_packet_raw_tys, try_insert_nodes_before}
+
+-- Rotation guards the first iteration and each subsequent iteration
+-- with the same strict bound. On a taken edge IV < bound <= MAX, so
+-- IV + 1 fits. This says nothing about larger steps or other carries.
+fn prove_unit_step(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, body: FlowRegionId,
+    iv: FlowValId, next: FlowValId, lane_ty: u32,
+) -> ![AllocErr, FlowErr] void
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    return while not next.is_node_out();
+    let id = FlowNodeId.from_index(next.slot_index()).unwrap();
+    var hot? = graph.hot_row(id) else { return; }
+    return while hot.region != body or hot.op != .int_binary or hot.flags.is_dead
+        or hot.flags.is_volatile or hot.flags.has_state_edge or hot.flags.has_dialect_ext;
+    let ty = hot.result_ty.term();
+    return while ty.raw_u32() != lane_ty or (ty != TermId.ty_u64 and ty != TermId.ty_usize);
+    let packet? = graph.decode_packet(id) else { return; }
+    return while packet.val_in.len != 2u32 or packet.val_out_tys.len != 1u32
+        or packet.state_in.len != 0u32 or packet.state_out.len != 0u32 or packet.aux.len != 2u32
+        or graph.packet_aux(packet, 0usize) != FlowIntBinOp.int_add.code()
+        or graph.packet_aux(packet, 1usize) != OverflowMode.checked_trap.code();
+    let x = graph.packet_val_in(packet, 0usize).unwrap();
+    let y = graph.packet_val_in(packet, 1usize).unwrap();
+    return while x != iv and y != iv;
+    return while flow_const_int_of(graph, if x == iv { y } else { x }) != 1u64;
+    let empty = Slice<StateChainId>.empty();
+    hot.data = graph.try_encode_packet([x, y].as_slice(), empty, [hot.result_ty].as_slice(), empty,
+        [FlowIntBinOp.int_add.code(), OverflowMode.elided_proven.code()].as_slice())!;
+    hot.flags.no_trap = true;
+    graph.try_update_hot_row(id, hot)!;
+}
 
 fn rotate_one(
     graph: *FlowGraph<.A = A, .allocator = alloc>, loop_id: FlowNodeId,
@@ -173,6 +206,11 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     outer.data = try_encode_packet_raw_tys(graph, [pred].as_slice(), inputs.as_slice(),
         types.as_slice().slice(0usize, visible).unwrap(), exits.as_slice(), [head_id.raw_u32(), exit_id.raw_u32()].as_slice())!;
     graph.try_update_hot_row(loop_id, outer)!;
+    if not cmp.flags.has_dialect_ext and check_pkt.aux.len == 1u32
+        and ((cc == .ult and lhs == iv) or (cc == .ugt and rhs == iv))
+    {
+        prove_unit_step(graph, body_id, iv, next, types[slot].*)!;
+    }
     true
 }
 
