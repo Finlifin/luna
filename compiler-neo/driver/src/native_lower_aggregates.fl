@@ -54,6 +54,7 @@ use native_lower.{
     closure_fn_offset,
     discriminant_bytes,
     error_row_tag_for,
+    float_bit_width,
     flow_value_size_bytes,
     int_bit_width,
     is_signed_narrow_int,
@@ -1332,6 +1333,11 @@ impl:aggregates FlowLowerer {
             let lit_v = self.lower_lit_term(rid, lit_term, core_ty, span, origin)!;
             if pool.tag_of(lit_term) == RawTermTag.val_str {
                 return self.emit_str_eq(rid, input, lit_v, span, origin);
+            }
+            -- Use the same ordered equality as an ordinary comparison.
+            -- The two encodings of zero compare equal, NaNs never do.
+            if float_bit_width(core) is bits? do {
+                return self.emit_float_cmp(rid, .eq, bits, self.ty_bool.*, input, lit_v, span, origin);
             }
             let lit_c = self.emit_canonicalize_int(rid, lit_v, core_ty, span, origin);
             return self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, input, lit_c, span, origin);

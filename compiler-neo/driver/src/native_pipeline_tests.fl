@@ -5740,3 +5740,20 @@ test native_opt_bound_indirect_argument_preserves_ambient_calls {
         "}\n";
     assert_native_tpde_and_max_opt_exit("opt-indirect-argument", source, 42i32);
 }
+
+test native_float_patterns_use_ordered_equality_across_signed_zero {
+    let source =
+        "fn check(x: f32, y: f64) -> bool {\n"
+        "    (x matches 0.0f32) and (y matches 0.0f64)\n"
+        "}\n"
+        "fn at(x: f32) -> ?f32 { x }\n"
+        "pub fn main() -> i32 {\n"
+        "    if not check(-0.0f32, -0.0f64) { return 1; }\n"
+        "    if check(1.0f32, 0.0f64) { return 2; }\n"
+        "    if check(0.0f32, 1.0f64) { return 3; }\n"
+        "    if not (at(1.5f32) matches 1.5f32?) { return 4; }\n"
+        "    if at(1.0f32) matches 1.5f32? { return 5; }\n"
+        "    42\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("float-pattern-eq", source, 42i32, .sysroot = "library");
+}
