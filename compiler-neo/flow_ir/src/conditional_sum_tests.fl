@@ -1,0 +1,120 @@
+use graph.{FlowGraph, FlowNodeHotRow}
+use ids.FlowNodeId;
+use loop_guard_tests.{region, node, set_region, value}
+use luna_base.SymId;
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use ops.{FlowCmpKind, FlowNodeFlags, FlowIntBinOp, OverflowMode}
+use std.prelude.*;
+
+test conditional_sums_select_the_delta_and_preserve_checked_arithmetic {
+    var pool = SemanticPool.new();
+    let bit = tests.test_type_bool(pool.ref);
+    let word = TypeId.from_term(pool.ref, TermId.ty_usize).unwrap();
+    let none = Slice<u32>.empty();
+    let byte = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    for mode in 0usize..11usize {
+        let reverse = mode == 1usize;
+        let shared = mode == 2usize;
+        let latch = mode == 3usize;
+        let other = mode == 4usize;
+        let volatile = mode == 5usize;
+        let divide = mode == 6usize;
+        var g = FlowGraph.new(tests.test_phys_key(969u32), SymId.empty);
+        var cond = g.alloc_region_arg_val().unwrap();
+        let more = g.alloc_region_arg_val().unwrap();
+        let initial = g.alloc_region_arg_val().unwrap();
+        let acc = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null,
+            [cond.raw_u32(), more.raw_u32(), initial.raw_u32()].as_slice());
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, [acc.raw_u32()].as_slice());
+        let active = region(g.ref, .gamma, body, none);
+        let idle = region(g.ref, .gamma, body, none);
+        let delta = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: active, result_ty: word, data: 17u64,
+        }, tests.w8_cold(), RuntimeEnvId.empty);
+        let op = if divide { FlowIntBinOp.int_udiv } else { FlowIntBinOp.int_add }
+        let sum = node(g.ref, active, .int_binary, word, [acc, value(delta)].as_slice(),
+            [op.code(), OverflowMode.checked_trap.code()].as_slice());
+        var arithmetic = g.hot_row(sum).unwrap();
+        arithmetic.flags.no_trap = reverse;
+        arithmetic.flags.is_volatile = volatile;
+        tests.expect_flow_void(g.try_update_hot_row(sum, arithmetic));
+        let arms = if reverse { [idle.raw_u32(), active.raw_u32()] } else { [active.raw_u32(), idle.raw_u32()] }
+        var ids = Vec<u32>.new();
+        let tag_match = mode >= 7usize;
+        let invert = mode == 8usize;
+        if tag_match {
+            let tag = g.append_node(FlowNodeHotRow {
+                op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: body, result_ty: byte, data: 3u64,
+            }, tests.w8_cold(), RuntimeEnvId.empty);
+            let a = region(g.ref, .gamma, body, none);
+            let b = region(g.ref, .gamma, body, none);
+            let yes = g.append_node(FlowNodeHotRow {
+                op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: a, result_ty: bit,
+                data: invert.select(0u64, 1u64),
+            }, tests.w8_cold(), RuntimeEnvId.empty);
+            let no = g.append_node(FlowNodeHotRow {
+                op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: b, result_ty: bit,
+                data: invert.select(1u64, 0u64),
+            }, tests.w8_cold(), RuntimeEnvId.empty);
+            let label = if mode == 9usize { 256u32 } else { 3u32 }
+            let which = node(g.ref, body, .gamma_switch, bit, [value(tag)].as_slice(),
+                [1u32, b.raw_u32(), label, a.raw_u32()].as_slice());
+            if mode == 10usize {
+                var row = g.hot_row(no).unwrap();
+                row.flags.is_volatile = true;
+                tests.expect_flow_void(g.try_update_hot_row(no, row));
+            }
+            set_region(g.ref, a, which, [yes.raw_u32()].as_slice(), [value(yes).raw_u32()].as_slice());
+            set_region(g.ref, b, which, [no.raw_u32()].as_slice(), [value(no).raw_u32()].as_slice());
+            ids.push(tag.raw_u32());
+            ids.push(which.raw_u32());
+            cond = value(which);
+        }
+        let branch = node(g.ref, body, .gamma_branch, word, [cond].as_slice(), arms.as_slice());
+        ids.push(branch.raw_u32());
+        var repeat = if latch { cond } else { more }
+        if shared {
+            let observed = node(g.ref, body, .bit_eq, bit, [acc, initial].as_slice(), none);
+            repeat = value(observed);
+            ids.push(observed.raw_u32());
+        }
+        let theta = node(g.ref, root, .theta_loop, word, [initial].as_slice(), [body.raw_u32(), 1u32].as_slice());
+        set_region(g.ref, root, null, [theta.raw_u32()].as_slice(), [value(theta).raw_u32()].as_slice());
+        set_region(g.ref, body, theta, ids.as_slice(), [repeat.raw_u32(), value(branch).raw_u32()].as_slice());
+        set_region(g.ref, active, branch, [delta.raw_u32(), sum.raw_u32()].as_slice(), [value(sum).raw_u32()].as_slice());
+        set_region(g.ref, idle, branch, none, [if other { initial.raw_u32() } else { acc.raw_u32() }].as_slice());
+        tests.expect_flow_void(conditional_sum.fold_rotated_sums(g.ref));
+        lower_iir.verify_flow_graph(g.ref).unwrap();
+        if (mode >= 2usize and mode < 7usize) or mode >= 9usize {
+            std.panic.assert(g.op_of(branch) == .gamma_branch);
+            continue;
+        }
+        std.panic.assert(g.op_of(branch) == .int_binary);
+        if tag_match {
+            let cmp = FlowNodeId.from_index(cond.slot_index()).unwrap();
+            std.panic.assert(g.op_of(cmp) == .scalar_cmp);
+            let packet = g.decode_packet(cmp).unwrap();
+            let expected = if invert { FlowCmpKind.ne } else { FlowCmpKind.eq }
+            std.panic.assert(g.packet_aux(packet, 0usize) == expected.code());
+            let rhs = g.packet_val_in(packet, 1usize).unwrap();
+            let label = g.hot_row(FlowNodeId.from_index(rhs.slot_index()).unwrap()).unwrap();
+            std.panic.assert(label.result_ty == byte and label.data == 3u64 and label.region == body);
+        }
+        std.panic.assert(g.hot_row(branch).unwrap().flags == arithmetic.flags);
+        let update = g.decode_packet(branch).unwrap();
+        std.panic.assert(g.packet_aux(update, 0usize) == FlowIntBinOp.int_add.code());
+        std.panic.assert(g.packet_aux(update, 1usize) == OverflowMode.checked_trap.code());
+        std.panic.assert(g.packet_val_in(update, 0usize) == acc and g.packet_val_in(update, 1usize) == value(sum));
+        let pick = g.decode_packet(sum).unwrap();
+        std.panic.assert(g.packet_aux(pick, 0usize) == FlowIntBinOp.cmov_select.code());
+        std.panic.assert(g.packet_val_in(pick, 0usize) == cond);
+        std.panic.assert(g.packet_val_in(pick, reverse.select(2usize, 1usize)) == value(delta));
+        let zero = g.packet_val_in(pick, reverse.select(1usize, 2usize)).unwrap();
+        let id = FlowNodeId.from_index(zero.slot_index()).unwrap();
+        std.panic.assert(g.op_of(id) == .const_int and g.hot_row(id).unwrap().data == 0u64);
+        std.panic.assert(g.region_row(active).unwrap().owner_node.is_none());
+        std.panic.assert(g.region_row(idle).unwrap().owner_node.is_none());
+    }
+}

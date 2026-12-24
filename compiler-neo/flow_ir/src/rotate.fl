@@ -1,6 +1,7 @@
 -- Rotate a pretested loop after scalar promotion. The entry comparison
 -- remains in the parent. Only the taken arm acquires a backedge, so an
 -- empty range executes neither a memory operation nor a checked access.
+use conditional_sum.fold_rotated_sums;
 use errors.FlowErr;
 use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
@@ -223,6 +224,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         let rotated = rotate_one(graph, FlowNodeId.from_index(i).unwrap())!;
         if rotated { count += 1usize; }
     }
+    if count != 0usize { fold_rotated_sums(graph)!; }
     count
 }
 

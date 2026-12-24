@@ -1,0 +1,263 @@
+-- Conditional increments in pretested loops only become private
+-- recurrences once rotation exposes the guarded backedge.
+use errors.FlowErr;
+use graph.{FlowGraph, FlowRegionRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use if_convert.{CMOV_SELECT_SUBOP, identity_ports}
+use luna_base.ExtraSlice;
+use luna_pool.TermId;
+use ops.{FlowCmpKind, FlowIntBinOp, FlowNodeFlags, OverflowMode}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+-- A carried value can feed an address, latch or nested control-flow
+-- predicate. Only optimize a private recurrence. Bound the combined
+-- use scans across all candidates, including nested regions.
+fn private_accumulator(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    body: FlowRegionRow, branch: FlowNodeId, update: FlowNodeId,
+    acc: FlowValId, work: *usize,
+) -> bool
+where A :- Allocator, quote alloc: lift *A
+{
+    let next = FlowValId.out_at(branch.raw_u32()).unwrap();
+    let sum = FlowValId.out_at(update.raw_u32()).unwrap();
+    return false while body.results.len_usize() != body.args.len_usize() + 1usize;
+    var carried = false;
+    for i in 0usize..body.args.len_usize() {
+        if graph.extra_word(body.args.start_usize() + i) == acc.raw_u32()
+            and graph.extra_word(body.results.start_usize() + i + 1usize) == next.raw_u32()
+        {
+            carried = true;
+            break;
+        }
+    }
+    let total = graph.node_count() + graph.region_count();
+    return false while not carried or work.* < total;
+    work.* -= total;
+    for i in 0usize..graph.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let row = graph.hot_row(id).unwrap();
+        continue while row.flags.is_dead or not row.flags.is_packet or id == update;
+        let pkt? = graph.decode_packet(id) else { return false; }
+        return false while work.* < pkt.val_in.len_usize();
+        work.* -= pkt.val_in.len_usize();
+        for k in 0usize..pkt.val_in.len_usize() {
+            let v? = graph.packet_val_in(pkt, k) else { return false; }
+            return false while v == acc or v == next or v == sum;
+        }
+    }
+    -- One return of the unchanged value, one of the addition and one
+    -- loop result. The checks above already identify all three sites.
+    var results = 0usize;
+    for i in 0usize..graph.region_count() {
+        let row = graph.region_row(FlowRegionId.from_index(i).unwrap()).unwrap();
+        return false while work.* < row.results.len_usize();
+        work.* -= row.results.len_usize();
+        for j in row.results.start_usize()..row.results.end_usize() {
+            let raw = graph.extra_word(j).unwrap();
+            if raw == acc.raw_u32() or raw == next.raw_u32() or raw == sum.raw_u32() { results += 1usize; }
+        }
+    }
+    results == 3usize
+}
+
+-- A one-tag match often materializes a boolean by branching to
+-- constant arms. Expose the comparison before consuming its result
+-- in a select, otherwise that separate branch remains on the hot path.
+fn prepare_predicate(
+    graph: *FlowGraph<.A = A, .allocator = alloc>, parent: FlowRegionId, cond: FlowValId,
+    out: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] bool
+where A :- Allocator, quote alloc: lift *A
+{
+    return true while cond.is_region_arg();
+    let owner = FlowNodeId.from_index(cond.slot_index()).unwrap();
+    var row = graph.hot_row(owner).unwrap();
+    return true while row.op != .gamma_switch;
+    return false while row.result_ty.term() != TermId.ty_bool or row.region != parent
+        or row.flags.is_volatile or row.flags.has_dialect_ext or out.len() == 0usize
+        or out[out.len() - 1usize].* != owner.raw_u32();
+    let pkt? = graph.decode_packet(owner) else { return false; }
+    return false while pkt.val_in.len != 1u32 or pkt.val_out_tys.len != 1u32
+        or pkt.aux.len != 4u32 or graph.packet_aux(pkt, 0usize) != 1u32;
+    let input = graph.packet_val_in(pkt, 0usize).unwrap();
+    return false while input.is_region_arg();
+    let src = graph.hot_row(FlowNodeId.from_index(input.slot_index()).unwrap()).unwrap();
+    let term = src.result_ty.term();
+    let tag = graph.packet_aux(pkt, 2usize).unwrap();
+    return false while term != TermId.ty_u64 and term != TermId.ty_usize and term != TermId.ty_u32
+        and not (term == TermId.ty_u16 and tag <= 65535u32)
+        and not (term == TermId.ty_u8 and tag <= 255u32);
+    let yes? = FlowRegionId.new(graph.packet_aux(pkt, 3usize).unwrap()) else { return false; }
+    let no? = FlowRegionId.new(graph.packet_aux(pkt, 1usize).unwrap()) else { return false; }
+    return false while no.raw_u32() == 0u32 or yes == no;
+    var values = [0u64, 0u64];
+    var ids = [owner, owner];
+    for i in 0usize..2usize {
+        let arm = if i == 0usize { yes } else { no }
+        return false while not identity_ports(graph, pkt, owner, parent, arm);
+        let side = graph.region_row(arm).unwrap();
+        return false while not side.args.is_empty() or side.results.len != 1u32 or side.nodes.len != 1u32;
+        let id = FlowNodeId.new(graph.extra_word(side.nodes.start_usize()).unwrap()).unwrap();
+        let k = graph.hot_row(id).unwrap();
+        return false while k.op != .const_int or k.flags != FlowNodeFlags.PURE_INLINE
+            or k.result_ty != row.result_ty or k.region != arm or k.data > 1u64
+            or graph.extra_word(side.results.start_usize()) != FlowValId.out_at(id.raw_u32()).unwrap().raw_u32();
+        ids[i].* = id;
+        values[i].* = k.data;
+    }
+    return false while values[0usize].* == values[1usize].*;
+    let literal = ids[0usize].*;
+    let other = ids[1usize].*;
+    var k = graph.hot_row(literal).unwrap();
+    k.region = parent;
+    k.result_ty = src.result_ty;
+    k.data = tag.as(u64);
+    graph.try_update_hot_row(literal, k)!;
+    var dead = graph.hot_row(other).unwrap();
+    dead.flags.is_dead = true;
+    graph.try_update_hot_row(other, dead)!;
+    clear_arm(graph, yes)!;
+    clear_arm(graph, no)!;
+    let cc = if values[0usize].* == 1u64 { FlowCmpKind.eq } else { FlowCmpKind.ne }
+    let inputs = [input, FlowValId.out_at(literal.raw_u32()).unwrap()];
+    let states = Slice<StateChainId>.empty();
+    row.op = .scalar_cmp;
+    row.flags = FlowNodeFlags.PURE_PACKET;
+    row.data = graph.try_encode_packet(inputs.as_slice(), states, [row.result_ty].as_slice(), states,
+        [cc.code()].as_slice())!;
+    graph.try_update_hot_row(owner, row)!;
+    out.set(out.len() - 1usize, literal.raw_u32());
+    out.try_push(owner.raw_u32())!;
+    true
+}
+
+-- Select the increment, never a speculatively computed checked sum.
+-- Adding zero to an integer cannot overflow. A selected update retains
+-- its original arithmetic mode, type and diagnostic source location.
+fn try_select_increment(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    parent: FlowRegionId, branch: FlowNodeId, cond: FlowValId,
+    yes: FlowRegionId, no: FlowRegionId,
+    out: *Vec<u32, .A = A, .allocator = alloc>, work: *usize,
+) -> ![AllocErr, FlowErr] bool
+where A :- Allocator, quote alloc: lift *A
+{
+    let body = graph.region_row(parent).unwrap();
+    return false while body.kind != .theta;
+    let t = graph.region_row(yes).unwrap();
+    let e = graph.region_row(no).unwrap();
+    return false while not t.args.is_empty() or not e.args.is_empty() or t.results.len != 1u32 or e.results.len != 1u32;
+    let positive = e.nodes.is_empty();
+    let (active, idle, owner) = if positive { (t, e, yes) } else { (e, t, no) }
+    return false while active.nodes.len != 2u32 or not idle.nodes.is_empty();
+    let constant = FlowNodeId.new(graph.extra_word(active.nodes.start_usize()).unwrap()).unwrap();
+    let update = FlowNodeId.new(graph.extra_word(active.nodes.start_usize() + 1usize).unwrap()).unwrap();
+    let amount = FlowValId.out_at(constant.raw_u32()).unwrap();
+    let acc = FlowValId.new(graph.extra_word(idle.results.start_usize()).unwrap()).unwrap();
+    let output = FlowValId.out_at(update.raw_u32()).unwrap();
+    var k = graph.hot_row(constant).unwrap();
+    var add = graph.hot_row(update).unwrap();
+    var select = graph.hot_row(branch).unwrap();
+    var arithmetic = FlowNodeFlags.PURE_PACKET;
+    arithmetic.no_trap = add.flags.no_trap;
+    let ty = add.result_ty;
+    let term = ty.term();
+    return false while term != TermId.ty_u64 and term != TermId.ty_usize
+        and term != TermId.ty_i64 and term != TermId.ty_isize;
+    return false while k.op != .const_int or k.flags != FlowNodeFlags.PURE_INLINE
+        or k.result_ty != ty or k.region != owner or k.data == 0u64
+        or add.op != .int_binary or add.region != owner or add.flags != arithmetic
+        or select.result_ty != ty or select.flags.has_dialect_ext
+        or graph.env_of(branch) != graph.env_of(update)
+        or graph.extra_word(active.results.start_usize()) != output.raw_u32();
+    let pkt? = graph.decode_packet(update) else { return false; }
+    return false while pkt.val_in.len != 2u32 or pkt.val_out_tys.len != 1u32 or pkt.aux.len != 2u32
+        or not pkt.state_in.is_empty() or not pkt.state_out.is_empty()
+        or graph.packet_val_in(pkt, 0usize) != acc or graph.packet_val_in(pkt, 1usize) != amount
+        or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.int_add.code()
+        or graph.packet_aux(pkt, 1usize) != OverflowMode.checked_trap.code()
+        or not private_accumulator(graph, body, branch, update, acc, work)
+        or not prepare_predicate(graph, parent, cond, out)!;
+
+    k.region = parent;
+    graph.try_update_hot_row(constant, k)!;
+    k.data = 0u64;
+    let zero_id = graph.try_append_node(k, graph.cold_row(constant).unwrap(), graph.env_of(constant).unwrap())!;
+    let zero = FlowValId.out_at(zero_id.raw_u32()).unwrap();
+    let inputs = if positive { [cond, amount, zero] } else { [cond, zero, amount] }
+    let states = Slice<StateChainId>.empty();
+    select.op = .int_binary;
+    select.flags = FlowNodeFlags.PURE_PACKET;
+    select.data = graph.try_encode_packet(inputs.as_slice(), states, [ty].as_slice(), states,
+        [CMOV_SELECT_SUBOP, OverflowMode.wrapping.code()].as_slice())!;
+    add.region = parent;
+    add.data = graph.try_encode_packet([acc, output].as_slice(), states, [ty].as_slice(), states,
+        [FlowIntBinOp.int_add.code(), OverflowMode.checked_trap.code()].as_slice())!;
+    let origin = graph.cold_row(update).unwrap();
+    graph.try_update_cold_row(update, graph.cold_row(branch).unwrap())!;
+    graph.try_update_cold_row(branch, origin)!;
+    graph.try_update_hot_row(update, select)!;
+    graph.try_update_hot_row(branch, add)!;
+    out.try_push(constant.raw_u32())!;
+    out.try_push(zero_id.raw_u32())!;
+    out.try_push(update.raw_u32())!;
+    true
+}
+
+fn clear_arm(graph: *FlowGraph<.A = A, .allocator = alloc>, arm: FlowRegionId) -> ![AllocErr, FlowErr] void
+where A :- Allocator, quote alloc: lift *A
+{
+    var row = graph.region_row(arm).unwrap();
+    row.nodes = ExtraSlice.EMPTY;
+    row.results = ExtraSlice.EMPTY;
+    row.state_in = ExtraSlice.EMPTY;
+    row.state_out = ExtraSlice.EMPTY;
+    row.owner_node = null;
+    graph.try_update_region_row(arm, row)!;
+}
+
+fn fold_rotated_sums(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] void
+where A :- Allocator, quote alloc: lift *A
+{
+    var work = 8usize * (graph.node_count() + graph.region_count());
+    for r in 0usize..graph.region_count() {
+        let parent = FlowRegionId.from_index(r).unwrap();
+        var body = graph.region_row(parent).unwrap();
+        continue while body.kind != .theta or body.args.is_empty() or body.results.is_empty();
+        let latch = graph.extra_word(body.results.start_usize()).unwrap();
+        var nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+        var cursor = body.nodes.start_usize();
+        var changed = false;
+        for i in body.nodes.start_usize()..body.nodes.end_usize() {
+            let id = FlowNodeId.new(graph.extra_word(i).unwrap()).unwrap();
+            let row = graph.hot_row(id).unwrap();
+            continue while row.op != .gamma_branch or row.flags.is_dead or row.flags.is_volatile
+                or row.region != parent or row.flags.has_dialect_ext;
+            let pkt? = graph.decode_packet(id) else { continue; }
+            continue while pkt.val_in.len != 1u32 or pkt.val_out_tys.len != 1u32 or pkt.aux.len != 2u32;
+            let cond = graph.packet_val_in(pkt, 0usize).unwrap();
+            continue while cond.raw_u32() == latch;
+            let yes? = FlowRegionId.new(graph.packet_aux(pkt, 0usize).unwrap()) else { continue; }
+            let no? = FlowRegionId.new(graph.packet_aux(pkt, 1usize).unwrap()) else { continue; }
+            continue while yes == no or not identity_ports(graph, pkt, id, parent, yes)
+                or not identity_ports(graph, pkt, id, parent, no);
+            for j in cursor..i {
+                nodes.try_push(graph.extra_word(j).unwrap())!;
+            }
+            cursor = i;
+            let folded = try_select_increment(graph, parent, id, cond, yes, no, nodes.ref, work.ref)!;
+            continue while not folded;
+            clear_arm(graph, yes)!;
+            clear_arm(graph, no)!;
+            changed = true;
+        }
+        continue while not changed;
+        for j in cursor..body.nodes.end_usize() {
+            nodes.try_push(graph.extra_word(j).unwrap())!;
+        }
+        body.nodes = graph.try_push_extra_words(nodes.as_slice())!;
+        graph.try_update_region_row(parent, body)!;
+    }
+}
