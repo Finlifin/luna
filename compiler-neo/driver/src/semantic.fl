@@ -1322,11 +1322,12 @@ fn finish_analysis(
 fn process(
     cmd: DriverCommand,
     req: SemanticRequest,
-    opts: SessionOptions,
+    options: SessionOptions,
     .backend: ?*luna_backend_llvm.LlvmBackend = null,
     .vfs: ?*vfs_kit.Vfs = null,
     .state: ?*resident.Session = null,
 ) -> !DriverErr DriverResponse {
+    let opts = native_attrs.resolve_cpu(options);
     var sources = SourceMap.new();
     var diags = Vec<CompilerDiag>.new();
     var fc = Fcu.new(opts.target);

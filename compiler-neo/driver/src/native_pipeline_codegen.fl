@@ -75,7 +75,7 @@ use std.sync.Send;
 pure fn microarch_for(cpu: TargetCpuProfile) -> MicroArchProfile {
     cpu match {
         .baseline => .generic_x86_64,
-        .x86_64_v3 or .native_cpu => .zen4_5,
+        .x86_64_v3 or .native_cpu or .x86_64_v3_avx512f => .zen4_5,
     }
 }
 

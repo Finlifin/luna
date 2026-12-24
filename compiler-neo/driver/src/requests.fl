@@ -44,6 +44,7 @@ pub enum TargetCpuProfile {
     baseline,
     x86_64_v3,
     native_cpu,
+    x86_64_v3_avx512f,
 }
 
 derive Clone, Copy, Eq, Debug for TargetCpuProfile;

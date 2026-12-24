@@ -100,6 +100,7 @@ pure fn pipeline_features_for(backend: BackendKind, cpu: TargetCpuProfile) -> Pi
     cpu match {
         .baseline => PipelineIsaMask.X86_64_BASELINE,
         .x86_64_v3
+        or .x86_64_v3_avx512f
         or .native_cpu =>
             PipelineIsaMask {
                 sse2: true,
@@ -113,7 +114,7 @@ pure fn pipeline_features_for(backend: BackendKind, cpu: TargetCpuProfile) -> Pi
                 bmi2: true,
                 avx2: true,
                 fma: true,
-                avx512f: false,
+                avx512f: cpu == .x86_64_v3_avx512f,
                 avx512bw: false,
                 avx512vl: false,
                 wasm_simd128: false,
@@ -127,11 +128,63 @@ pure fn x86_features_for(cpu: TargetCpuProfile) -> X86IsaMask {
     cpu match {
         .baseline => X86IsaMask.baseline_x86_64(),
         .x86_64_v3 or .native_cpu => X86IsaMask.x86_64_v3(),
+        .x86_64_v3_avx512f => {
+            var isa = X86IsaMask.x86_64_v3();
+            isa.avx512f = true;
+            isa
+        },
     }
 }
 
--- Publish exactly the ISA selected for code generation. In particular the
--- native preset currently stops at v3 even when the host also supports AVX512.
+-- Resolve once before computing request, artifact and hotpatch keys.
+-- Linux reports usable extended state in each processor's flags. Only
+-- select features common to every processor and supported by both tracks.
+fn linux_cpu_profile(info: str) -> TargetCpuProfile {
+    var rest = info;
+    var cores = 0usize;
+    var lists = 0usize;
+    var wide = true;
+    while not rest.is_empty() {
+        let (line, next) = rest.split_once("\n").unwrap_or((rest, ""));
+        rest = next;
+        let (name, flags)? = line.split_once(":") else { continue; }
+        if name.trim() == "processor" { cores += 1usize; }
+        continue while name.trim() != "flags";
+        lists += 1usize;
+        let padded = std.fmt.format(" {} ", flags);
+        let text = padded.as_str();
+        return .baseline while not text.contains(" avx2 ") or not text.contains(" fma ")
+            or not text.contains(" bmi1 ") or not text.contains(" bmi2 ")
+            or not text.contains(" pclmulqdq ") or not text.contains(" popcnt ")
+            or not text.contains(" ssse3 ") or not text.contains(" sse4_1 ")
+            or not text.contains(" sse4_2 ") or not text.contains(" abm ");
+        wide = wide and text.contains(" avx512f ");
+    }
+    return .baseline while lists == 0usize or lists != cores;
+    if wide { .x86_64_v3_avx512f } else { .x86_64_v3 }
+}
+
+fn resolve_cpu(options: SessionOptions) -> SessionOptions {
+    return options while options.target_cpu != .native_cpu or options.target.arch != .x86_64
+        or options.backend == .wasm;
+    var opts = options;
+    opts.target_cpu = .baseline;
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let data = std.fs.read_to_string("/proc/cpuinfo")! { _ => return opts, }
+        opts.target_cpu = linux_cpu_profile(data.as_str());
+    }
+    opts
+}
+
+test native_cpu_intersects_usable_features {
+    let prefix = "processor : 0\nflags : avx2 fma bmi1 bmi2 pclmulqdq popcnt ssse3 sse4_1 sse4_2 abm";
+    let full = std.fmt.format("{} avx512f\n", prefix);
+    let mixed = std.fmt.format("{}{} avx512fp16\n", full.as_str(), prefix);
+    std.panic.assert_eq(linux_cpu_profile(full.as_str()), TargetCpuProfile.x86_64_v3_avx512f);
+    std.panic.assert_eq(linux_cpu_profile(mixed.as_str()), TargetCpuProfile.x86_64_v3);
+    std.panic.assert_eq(linux_cpu_profile("processor : 0\nflags : avx512f"), TargetCpuProfile.baseline);
+    std.panic.assert_eq(linux_cpu_profile(""), TargetCpuProfile.baseline);
+}
 fn target_feature_mask(opts: SessionOptions) -> ?X86IsaMask {
     return null while opts.target.arch != .x86_64 or opts.backend == .wasm;
     x86_features_for(opts.target_cpu)
@@ -152,6 +205,7 @@ fn target_feature_names(mask: ?X86IsaMask) -> Vec<str> {
     if isa.bmi2 { names.push("bmi2"); }
     if isa.lzcnt { names.push("lzcnt"); }
     if isa.fma { names.push("fma"); }
+    if isa.avx512f { names.push("avx512f"); }
     names
 }
 
