@@ -5429,3 +5429,39 @@ test native_opt_bound_nested {
         text = tail;
     }
 }
+
+test native_opt_producer_order_preserves_nested_captures {
+    let source =
+        "fn sweep(n: usize, total: *usize) {\n"
+        "    for z in 0usize..2usize { paint(n, z, total); }\n"
+        "}\n"
+        "fn paint(n: usize, z: usize, total: *usize) {\n"
+        "    for y in 0usize..n {\n"
+        "        for x in 0usize..3usize {\n"
+        "            total.* += z + 2usize * y + x + 1usize;\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var total = 0usize;\n"
+        "    sweep(0usize, total.ref);\n"
+        "    return 1i32 while total != 0usize;\n"
+        "    sweep(2usize, total.ref);\n"
+        "    total.as(i32)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("producer-order", source, 42i32, .sysroot = "library");
+    let path = std.fmt.format("/tmp/luna-producer-order-{}.fl", std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let (_, rest) = dump.payload.as_str().split_once("(flow-graph (symbol \"sweep\")").unwrap();
+    let (host, _) = rest.split_once("(flow-graph ").unwrap();
+    std.panic.assert_eq(count_substr(host, "(op theta_loop)"), 3usize);
+    std.panic.assert(not host.contains("(op apply_direct)"));
+}

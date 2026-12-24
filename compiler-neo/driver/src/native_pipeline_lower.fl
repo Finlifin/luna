@@ -1077,29 +1077,45 @@ where
             }
         }
     }
-    -- An outer request body can itself contain a private producer.
-    -- Work from the original import prefix, once per helper. Keep the
-    -- synthetic table in stable order for emission and symbol lookup.
+    -- Producer numbering follows discovery, not lexical nesting. Visit
+    -- callees before their consumers so a later splice cannot expose a
+    -- descendant whose caller has already left this round. Keep table
+    -- indices stable and never expand an edge inside a recursive group.
     if run_inlining and not loop_positions.is_empty() {
-        let last = effect_synth.synth_units.len() - 1usize;
-        for i in 0usize..effect_synth.synth_units.len() {
+        let count = effect_synth.synth_units.len();
+        let last = count - 1usize;
+        var producer_sites = Vec<Tuple<u32, SymId>>.new();
+        for i in 0usize..count {
+            let item = effect_synth.synth_units[i];
+            continue while item.bound_arm.*.is_none();
+            collect_call_sites(item.graph, i, item.import_syms.as_slice(), producer_sites.ref);
+        }
+        var counts = Vec<u32>.new();
+        let order = order_inline_sites(loop_positions.ref, producer_sites.as_slice(), count, counts.ref)!;
+        for index in 0usize..count {
+            let i = order.scc_members.get(index).unwrap().as(usize);
             continue while effect_synth.synth_units[i].bound_arm.*.is_none();
             let _ = effect_synth.synth_units.swap(i, last);
             var host = effect_synth.synth_units.pop().unwrap();
+            var changed = false;
             let prefix = host.import_syms.len();
             for j in 0usize..prefix {
                 let sym = host.import_syms.get(j).unwrap();
                 let pos? = loop_positions.get(sym) else { continue; }
-                continue while pos == i;
+                continue while order.node_to_scc.get(pos) == order.node_to_scc.get(i);
                 let at = if pos == last { i } else { pos }
                 let tail = last - 1usize;
                 let _ = effect_synth.synth_units.swap(at, tail);
                 var producer = effect_synth.synth_units.pop().unwrap();
-                let _ = native_inline.inline_private_effect(
+                let merged = native_inline.inline_private_effect(
                     fc.pool, host.ref, producer.ref, flow_features, ptr_bytes, .loop_callee = true,
                 )!;
+                changed = changed or merged.is_some();
                 effect_synth.synth_units.push(producer);
                 let _ = effect_synth.synth_units.swap(at, tail);
+            }
+            if changed {
+                pre_inline_clean_flow(host.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
             }
             effect_synth.synth_units.push(host);
             let _ = effect_synth.synth_units.swap(i, last);
