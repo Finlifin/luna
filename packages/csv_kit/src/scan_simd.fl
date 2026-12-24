@@ -17,31 +17,53 @@ pure fn swar_eq_mask(word: u64, byte: u8) -> u64 {
     math.bit_and(math.bit_and(lo, inv), 0x8080_8080_8080_8080u64)
 }
 
--- Scans `base[start..len]` for any of `{delim, quote, '\n' (10), '\r' (13)}`.
--- Returns offset relative to `base`, or `len` if none found.
+-- Save a whole block of separators for adjacent short fields. The
+-- caller resumes at the next raw offset, skipping all separators
+-- consumed inside quotes and both bytes of CRLF.
+struct CsvMatches {
+    origin: usize,
+    bits: u64,
+}
+
+derive Clone, Copy for CsvMatches;
+
+impl CsvMatches {
+    pure fn first(self) -> usize {
+        self.origin.wrapping_add(self.bits.trailing_zeros().as(usize))
+    }
+}
+
 pub unsafe fn find_csv_special(base: *u8, start: usize, len: usize, delim: u8, qch: u8) -> usize {
+    find_csv_matches(base, start, len, delim, qch).first()
+}
+
+-- Scans `base[start..len]` for any of `{delim, quote, '\n' (10), '\r' (13)}`.
+-- Vector matches are exact. SWAR subtraction can borrow across byte
+-- boundaries, so cache only its first match. EOF is a single sentinel.
+unsafe fn find_csv_matches(base: *u8, start: usize, len: usize, delim: u8, qch: u8) -> CsvMatches {
     var i = start;
 
-    if i.wrapping_add(SIMD_BYTES) <= len {
+    if i < len and len - i >= SIMD_BYTES {
         let v_d = Simd<u8, SIMD_BYTES>.splat(delim);
         let v_q = Simd<u8, SIMD_BYTES>.splat(qch);
         let v_lf = Simd<u8, SIMD_BYTES>.splat(10u8);
         let v_cr = Simd<u8, SIMD_BYTES>.splat(13u8);
-        while i.wrapping_add(SIMD_BYTES) <= len {
+        while len - i >= SIMD_BYTES {
             let chunk = Simd<u8, SIMD_BYTES>.load_unaligned_addr(base.padding_add(i).addr());
-            chunk.eq(v_d).bit_or(chunk.eq(v_q)).bit_or(chunk.eq(v_lf)).bit_or(chunk.eq(v_cr)).first_set() match {
-                idx? => return i.wrapping_add(idx),
-                null => {},
+            let bits = chunk.eq(v_d).bit_or(chunk.eq(v_q)).bit_or(chunk.eq(v_lf)).bit_or(chunk.eq(v_cr)).to_bitmask();
+            if bits != 0u64 {
+                return CsvMatches { origin: i, bits: bits };
             }
             i = i.wrapping_add(SIMD_BYTES);
         }
     }
 
-    while i.wrapping_add(8usize) <= len {
+    while i < len and len - i >= 8usize {
         let w = base.read_padding(i, u64, .aligned = false);
         let m = math.bit_or(math.bit_or(swar_eq_mask(w, delim), swar_eq_mask(w, qch)), math.bit_or(swar_eq_mask(w, 10u8), swar_eq_mask(w, 13u8)));
         if m != 0u64 {
-            return i.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
+            let pos = i.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
+            return CsvMatches { origin: pos, bits: 1u64 };
         }
         i = i.wrapping_add(8usize);
     }
@@ -49,11 +71,11 @@ pub unsafe fn find_csv_special(base: *u8, start: usize, len: usize, delim: u8, q
     while i < len {
         let b = base.read_padding(i, u8);
         if b == delim or b == qch or b == 10u8 or b == 13u8 {
-            return i;
+            return CsvMatches { origin: i, bits: 1u64 };
         }
         i = i.wrapping_add(1usize);
     }
-    len
+    CsvMatches { origin: len, bits: 1u64 }
 }
 
 -- Scans `base[start..len]` for either `qch` or `'\n' (10)` inside quoted fields.

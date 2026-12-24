@@ -4,7 +4,7 @@
 -}
 use builtin.fmt.ByteWriter;
 use errors.CsvErr;
-use scan_simd.{find_csv_special, find_quote_or_lf}
+use scan_simd.{CsvMatches, find_csv_matches, find_quote_or_lf}
 use std.prelude.*;
 use writer.{QuoteMode, write_quote_runs}
 
@@ -230,6 +230,7 @@ pub struct CsvCursor {
     row_line: usize,
     col: usize,
     phase: CursorPhase,
+    matches_cache: CsvMatches,
     options: CsvOptions,
 }
 
@@ -259,6 +260,7 @@ impl CsvCursor {
             row_line: 1usize,
             col: 0usize,
             phase: .start,
+            matches_cache: CsvMatches { origin: 0usize, bits: 0u64 },
             options: options,
         }
     }
@@ -347,7 +349,16 @@ impl CsvCursor {
             escaped = has_escape;
         } else {
             let qch = self.options.quote_char.*;
-            after = unsafe { find_csv_special(base, raw_start, len, delimiter, qch) }
+            let origin = self.matches_cache.origin.*;
+            let offset = raw_start.wrapping_sub(origin);
+            let bits = self.matches_cache.bits.*.wrapping_shr(offset.as(u32));
+            if raw_start >= origin and offset < 64usize and bits != 0u64 {
+                after = raw_start.wrapping_add(bits.trailing_zeros().as(usize));
+            } else {
+                let block = unsafe { find_csv_matches(base, raw_start, len, delimiter, qch) }
+                self.matches_cache.* = block;
+                after = block.first();
+            }
             if after < len and unsafe { base.read_padding(after, u8) } == qch {
                 return error CsvErr.InvalidQuote(line);
             }

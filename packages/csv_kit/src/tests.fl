@@ -364,3 +364,17 @@ test csv_table_and_cursor_share_validation_and_record_boundaries {
     std.panic.assert(invalid.ref.next_step() matches error CsvErr.InvalidQuote(3usize));
     std.panic.assert(invalid.ref.next_step() matches error CsvErr.InvalidQuote(3usize));
 }
+
+test csv_reuses_only_exact_separators_after_quoted_fields_and_crlf {
+    let input = "a,\"x,y\r\nz\",b\r\nc,\"d\"\"e\",f\r\n0,1,2\n3,4,5\n6,7,8\n9,10,11\n12,13,14\n15,16,17\n18,19,20";
+    let rows = parse_csv(input, .has_header = false).unwrap();
+    std.panic.assert_eq(rows.ref.row_count(), 9usize);
+    std.panic.assert(rows.ref.get(0usize, 1usize).unwrap() == "x,y\r\nz");
+    std.panic.assert(rows.ref.get(1usize, 1usize).unwrap() == "d\"e");
+    std.panic.assert(rows.ref.get(8usize, 2usize).unwrap() == "20");
+    -- A comma followed by '-' (0x2d) can set a spurious second bit
+    -- in the SWAR equality test. It is still a single delimiter.
+    let tail = parse_csv("a,-,z\n123", .has_header = false).unwrap();
+    std.panic.assert(tail.ref.get(0usize, 1usize).unwrap() == "-");
+    std.panic.assert(tail.ref.get(1usize, 0usize).unwrap() == "123");
+}
