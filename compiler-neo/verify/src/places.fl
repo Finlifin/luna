@@ -443,6 +443,15 @@ derive Clone, Copy, Eq, Debug for Fact;
 impl Fact {
     const WIDTH: usize = 9usize;
 
+    -- Separation is symmetric. Put a sole projection first so that
+    -- its side-table row has the same meaning as a unary effect.
+    fn projected_first(self) -> Self {
+        if self.action == .separated and self.place.projection.is_none() and self.target.projection.is_some() {
+            return Self { action: .separated, place: self.target, target: self.place };
+        }
+        self
+    }
+
     fn encode(self, out: *Vec<u32>) {
         out.push(self.action.tag());
         self.place.encode(out);
@@ -466,7 +475,7 @@ impl Fact {
     }
 
     fn covers(self, other: Self) -> bool {
-        if self.place.projection.is_some() {
+        if self.place.projection.is_some() or self.target.projection.is_some() {
             return self == other;
         }
         return false while self.action != other.action or not self.place.covers(other.place);

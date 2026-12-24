@@ -1421,6 +1421,22 @@ pub fn checked_contract_data(
     }
 }
 
+-- Record checked declaration identities, never method spellings.
+fn append_projection(body: *BodyIr, views: *Vec<u32>, index: usize, member: DeclId) -> bool {
+    for j in 0usize..body.expr_count() {
+        let id = ExprId.new(j.as(u32)).unwrap();
+        let head = BodyExprView<.body = body> { id: id }
+        if head is .call(.method { member: candidate, iface, ... }) do {
+            continue while member != candidate;
+            views.push(index.as(u32));
+            views.push(member.raw_u32());
+            views.push(iface.raw_u32());
+            return true;
+        }
+    }
+    false
+}
+
 fn contract_data(
     body: *BodyIr,
     pool: ?*SemanticPool,
@@ -1441,26 +1457,20 @@ fn contract_data(
     }
     var words = Vec<u32>.new();
     for i in 0usize..facts.len() {
-        let f = facts.get(i).unwrap();
-
+        let f = facts.get(i).unwrap().projected_first();
         if f.place.projection is member? do {
-            -- A local refinement references the checked method, never
-            -- its spelling. The portable record keeps the full place.
-            if
+            if f.action == .separated {
+                -- Two adjacent rows for one fact describe left, then right.
+                -- A missing row would strengthen a narrow precondition.
+                return error VerifyErr.CfgMalformed while not append_projection(body, views.ref, i, member);
+                if f.target.projection is other? do {
+                    return error VerifyErr.CfgMalformed while not append_projection(body, views.ref, i, other);
+                }
+            } else if
                 (f.place.root matches .param or .impl_quote or .env_param)
                     and (f.action matches .read or .write or .kill or .sub_view)
             {
-                for j in 0usize..body.expr_count() {
-                    let id = ExprId.new(j.as(u32)).unwrap();
-                    let head = BodyExprView<.body = body> { id: id }
-                    if head is .call(.method { member: candidate, iface, ... }) do {
-                        continue while member != candidate;
-                        views.push(i.as(u32));
-                        views.push(member.raw_u32());
-                        views.push(iface.raw_u32());
-                        break;
-                    }
-                }
+                let _ = append_projection(body, views.ref, i, member);
             }
         }
         f.encode(words.ref);
@@ -1706,4 +1716,85 @@ test memory_effect_block_accumulator_collects_joined_facts {
     std.panic.assert_eq(facts.len(), 2usize);
     std.panic.assert_eq(facts.get(0usize).unwrap().place, Place { root: .param, ordinal: 0u32 });
     std.panic.assert_eq(facts.get(1usize).unwrap().place, Place { root: .param, ordinal: 1u32 });
+}
+
+test separated_contracts_preserve_each_checked_projection {
+    var pool = SemanticPool.new();
+    let subject = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let ptr = pool.alloc_term(luna_pool.RawTermTag.pointer, subject.raw_u32());
+    let iface = DeclId.new(2u32).unwrap();
+    let first = DeclId.new(3u32).unwrap();
+    let second = DeclId.new(4u32).unwrap();
+    var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
+    let witness = luna_body_ir.BodyWitnessRecord {
+        kind: .caller_assumption(0u32),
+        trait_decl: iface,
+        phase: .runtime_phase,
+        subject: TypeRef.pure_core(subject),
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
+    let slot =
+        b
+            .install_witness(witness, Slice<TypeRef>.empty(), Slice<luna_body_ir.RuntimeDelivery>.empty())
+            .unwrap();
+    let parameter = LocalMeta {
+        name: SymId.empty,
+        ty: TypeRef.pure_core(ptr),
+        is_mutable: false,
+        is_param: true,
+        is_env_param: false,
+        is_comptime: false,
+    }
+    let left = b.push_local(parameter).unwrap();
+    let right = b.push_local(parameter).unwrap();
+    let x = b.local_read(left).unwrap();
+    let y = b.local_read(right).unwrap();
+    let view = TypeRef.pure_core(TermId.ty_memory_view);
+    let plain_x = b.push_expr(RawOp.mem_ref_cell_view, pack2(x.raw_u32(), u32.MAX), view);
+    let plain_y = b.push_expr(RawOp.mem_ref_cell_view, pack2(y.raw_u32(), u32.MAX), view);
+    let args = [BodyOperand.decl(iface), .word(0u32), .word(0u32), .ty(TypeRef.pure_core(subject))];
+    let unit = TypeRef.pure_core(TermId.ty_unit);
+    let a = b.packet_expr(RawOp.trait_method, .decl(first), args.as_slice(), unit).unwrap();
+    let c = b.packet_expr(RawOp.trait_method, .decl(second), args.as_slice(), unit).unwrap();
+    let ax = b.call_witness(slot, [a, x].as_slice(), view).unwrap();
+    let cy = b.call_witness(slot, [c, y].as_slice(), view).unwrap();
+    let bit = TypeRef.pure_core(TermId.ty_bool);
+    let single = b.push_expr(RawOp.mem_separated, pack2(ax.raw_u32(), plain_y.raw_u32()), bit);
+    let reversed = b.push_expr(RawOp.mem_separated, pack2(plain_x.raw_u32(), cy.raw_u32()), bit);
+    let both = b.push_expr(RawOp.mem_separated, pack2(ax.raw_u32(), cy.raw_u32()), bit);
+    let plain = b.push_expr(RawOp.mem_separated, pack2(plain_x.raw_u32(), plain_y.raw_u32()), bit);
+    var contract = BodyContracts.EMPTY;
+    contract.requires_exprs = b.push_exprs([single, reversed, both, plain].as_slice()).unwrap();
+    b.set_contracts(contract).unwrap();
+    let body = b.finish(x).unwrap();
+    let (words, views) = contract_data(body.ref, pool.ref).unwrap();
+    var decoded = oracle.Draft.seed();
+    decoded.decode(words.as_slice(), .spec_projection = true, .views = views.ref).unwrap();
+    let p = Place { root: .param, ordinal: 0u32 }
+    let q = Place { root: .param, ordinal: 1u32 }
+    let ap = Place { root: .param, ordinal: 0u32, projection: first }
+    let cq = Place { root: .param, ordinal: 1u32, projection: second }
+    std.panic.assert_eq(decoded.facts.len(), 4usize);
+    std.panic.assert_eq(decoded.facts.get(0usize).unwrap(), Fact { action: .separated, place: ap, target: q });
+    std.panic.assert_eq(decoded.facts.get(1usize).unwrap(), Fact { action: .separated, place: cq, target: p });
+    std.panic.assert_eq(decoded.facts.get(3usize).unwrap(), Fact { action: .separated, place: p, target: q });
+    let two = decoded.facts.get(2usize).unwrap();
+    let pair = [two];
+    std.panic.assert(view_relations.separated(pair.as_slice(), cq, ap));
+    std.panic.assert(not view_relations.separated(pair.as_slice(), p, cq));
+    std.panic.assert(not view_relations.separated(pair.as_slice(), ap, q));
+    let sibling = Place { root: .param, ordinal: 1u32, projection: first }
+    std.panic.assert(not view_relations.separated(pair.as_slice(), ap, sibling));
+
+    var physical = Vec<u32>.new();
+    var members = Vec<u32>.new();
+    let _ = pipeline.encoded_facts(physical.ref, decoded.facts.as_slice(), false, .members = members.ref).unwrap();
+    var restored = oracle.Draft.seed();
+    restored.decode(physical.as_slice(), .views = members.ref).unwrap();
+    std.panic.assert_eq(restored.facts.get(2usize).unwrap(), two);
+    members.push(2u32);
+    members.push(first.raw_u32());
+    var invalid = oracle.Draft.seed();
+    std.panic.assert(invalid.decode(physical.as_slice(), .views = members.ref) matches error VerifyErr.CfgMalformed);
 }

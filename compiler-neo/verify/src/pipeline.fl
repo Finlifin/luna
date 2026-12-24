@@ -143,13 +143,20 @@ fn encoded_facts(
 ) -> !VerifyErr ExtraSlice {
     let start = out.len();
     for i in 0usize..facts.len() {
-        let item = facts[i].*;
+        let item = facts[i].*.projected_first();
         if item.action == .returned == reach {
             if members is projections? do {
                 if item.place.projection is member? do {
-                    if item.action matches .read or .write or .kill {
-                        projections.push(((out.len() - start) / Fact.WIDTH).as(u32));
+                    if item.action matches .read or .write or .kill or .separated {
+                        let index = ((out.len() - start) / Fact.WIDTH).as(u32);
+                        projections.push(index);
                         projections.push(member.raw_u32());
+                        if item.action == .separated {
+                            if item.target.projection is other? do {
+                                projections.push(index);
+                                projections.push(other.raw_u32());
+                            }
+                        }
                     }
                 }
             }

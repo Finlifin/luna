@@ -129,7 +129,13 @@ impl Draft {
                 if list.get(at) == i.as(u32) {
                     let raw = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
                     fact.place.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
-                    at += spec_projection.select(3usize, 2usize);
+                    let width = spec_projection.select(3usize, 2usize);
+                    at += width;
+                    if fact.action == .separated and list.get(at) == i.as(u32) {
+                        let other = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
+                        fact.target.projection = DeclId.new(other).ok_or(VerifyErr.CfgMalformed)!;
+                        at += width;
+                    }
                 }
             }
 

@@ -1084,6 +1084,7 @@ fn impl_member_projects_quote_via_trait(
         let idx = views.get(3usize * j).unwrap().as(usize);
         continue while idx >= fact_count;
         let f? = places.Fact.decode(words.as_slice(), idx * places.Fact.WIDTH) else { continue; }
+        continue while f.action == .separated;
         return true while f.place.root == .impl_quote and f.place.ordinal == q_pos;
     }
     false

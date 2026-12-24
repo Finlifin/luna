@@ -25,7 +25,7 @@ pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
     var h = Blake3Hasher.new();
     h
         .write_str(
-            "luna.flimg.v4/8-24/1-31/term72-int2/decl80-const1-attrs8-contract13-owner1-vector2/"
+            "luna.flimg.v4/8-24/1-31/term72-int2/decl80-const1-attrs8-contract14-owner1-vector2/"
             "summary96-verified2-paths3/bir11/impl20/dual-csr1/synth1",
         );
     h
