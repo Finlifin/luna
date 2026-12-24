@@ -11009,6 +11009,91 @@ test direct_result_requires_disjoint_private_field_initialization {
     }
 }
 
+test wide_snapshot_defers_distinct_reads_only_in_a_read_only_prefix {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let st = [StateChainId.root_io];
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    -- Exercise disjoint scalar fields with a bit slice between them.
+    -- A write to the second field must preserve the earlier snapshot.
+    for mode in 0usize..3usize {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let ptr = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([ptr.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        var nodes = Vec<u32>.new();
+        let width = if mode == 0usize { 56u32 } else { 80u32 }
+        let load = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: word,
+            data: g.encode_packet([ptr].as_slice(), st.as_slice(), [word].as_slice(),
+                st.as_slice(), [0u32, width].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(load.raw_u32());
+        let snapshot = FlowValId.out_at(load.raw_u32()).unwrap();
+        let mutates = mode == 2usize;
+        var values = [snapshot, snapshot];
+        for k in 0usize..2usize {
+            let offset = if k == 0usize { 0u32 } else { width - 8u32 }
+            let field = g.append_node(FlowNodeHotRow {
+                op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: word,
+                data: g.encode_packet([snapshot].as_slice(), st.as_slice(), [word].as_slice(),
+                    st.as_slice(), [k.as(u32), offset, 8u32, 1u32].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(field.raw_u32());
+            values[k].* = FlowValId.out_at(field.raw_u32()).unwrap();
+            continue while k != 0usize;
+            let bits = g.append_node(FlowNodeHotRow {
+                op: .bit_slice, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: word,
+                data: g.encode_packet([values[0usize].*].as_slice(), Slice<StateChainId>.empty(),
+                    [word].as_slice(), Slice<StateChainId>.empty(), [0u32, 8u32].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(bits.raw_u32());
+            values[0usize].* = FlowValId.out_at(bits.raw_u32()).unwrap();
+            if mutates {
+                let write = g.append_node(FlowNodeHotRow {
+                    op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: word,
+                    data: g.encode_packet([ptr, values[0usize].*].as_slice(), st.as_slice(),
+                        Slice<TypeId>.empty(), st.as_slice(), [width - 8u32, 8u32].as_slice()),
+                }, cold, RuntimeEnvId.empty);
+                nodes.push(write.raw_u32());
+            }
+        }
+        let sum = g.append_node(FlowNodeHotRow {
+            op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: word,
+            data: g.encode_packet(values.as_slice(), Slice<StateChainId>.empty(), [word].as_slice(),
+                Slice<StateChainId>.empty(), [FlowIntBinOp.int_add.code()].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(sum.raw_u32());
+        row.nodes = g.push_extra_words(nodes.as_slice());
+        row.results = g.push_extra_words([FlowValId.out_at(sum.raw_u32()).unwrap().raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        var mf = lower_flow_to_mach_x86(g.ref, IselConfig { certified_max_frame: 128u32 }).unwrap();
+        var reads = 0usize;
+        for i in 0usize..mf.inst_count() {
+            if mf.inst_row(MachInstId.from_index(i).unwrap()).unwrap().flags.has_mem_read {
+                reads += 1usize;
+            }
+        }
+        if mutates {
+            std.panic.assert_eq(mf.spill_slots.get(0usize).unwrap().size_bytes, width);
+        } else {
+            std.panic.assert_eq(reads, 2usize);
+            std.panic.assert_eq(mf.spill_slot_count(), 0usize);
+        }
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(mf.ref, target).unwrap();
+        verify_allocation(mf.ref, target).unwrap();
+    }
+}
+
 test repeated_float_fields_share_only_compatible_snapshot_reads {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_f32).unwrap();

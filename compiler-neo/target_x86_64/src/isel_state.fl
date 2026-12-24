@@ -1007,13 +1007,16 @@ where
         quote fa: lift *FA,
     {
         var remaining = count;
-        let stop = row.nodes.len_usize().min(ni + 33usize);
-        for i in (ni + 1usize)..stop {
+        -- Walk the read-only prefix in live operations. A bit projection
+        -- between two fields does not invalidate the source snapshot.
+        var budget = 32usize;
+        for i in (ni + 1usize)..row.nodes.len_usize() {
             let raw? = graph.extra_word(row.nodes.start_usize() + i) else { return false; }
             let id? = FlowNodeId.new(raw) else { return false; }
             let hot? = graph.hot_row(id) else { return false; }
             continue while hot.flags.is_dead;
-            return false while hot.flags.is_volatile;
+            return false while budget == 0usize or hot.flags.is_volatile or hot.flags.has_dialect_ext;
+            budget -= 1usize;
             if hot.op == .field_get or hot.op == .enum_tag_get {
                 let field? = graph.decode_packet(id) else { return false; }
                 continue while graph.packet_val_in(field, 0usize) != value;
@@ -1022,7 +1025,9 @@ where
             } else if hot.op != .mem_load {
                 return false while hot.flags.has_state_edge or not hot.flags.no_trap
                     or not (hot.op matches .float_binary or .float_unary or .int_binary
-                        or .int_unary or .const_int or .const_float or .scalar_conv or .scalar_cmp);
+                        or .int_unary or .const_int or .const_float or .scalar_conv or .scalar_cmp
+                        or .bit_eq or .bit_slice or .bit_concat or .bit_index or .bit_window
+                        or .bit_update or .bool_logic or .ptr_field or .ptr_elem);
             }
         }
         false
@@ -1089,7 +1094,9 @@ where
         -- Only the read-only prefix permits keeping repeated floating
         -- projections in XMM. Across control edges keep the existing
         -- bound on eager integer snapshots.
-        let local = bytes <= 64u32 and self.can_defer_fields(graph, row, ni, value, count);
+        -- Distinct local projections stay at their original uses, so the
+        -- aggregate size imposes no extra live-register pressure.
+        let local = (distinct or bytes <= 64u32) and self.can_defer_fields(graph, row, ni, value, count);
         return false while not local and (not scalar_words or bytes > 32u32);
         let src = self.try_get_val_vreg(ptr, RegClass.gpr64)!;
         return false while self.func.vreg_class(src) != RegClass.gpr64;
