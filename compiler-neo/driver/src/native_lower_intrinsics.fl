@@ -1936,6 +1936,23 @@ impl:intrinsics FlowLowerer {
         slot
     }
 
+    -- The checked vector API guards the index before entering the
+    -- intrinsic. Preserve the full index across packet boundaries.
+    fn simd_lane_address(
+        *self,
+        rid: FlowRegionId,
+        slot: FlowValId,
+        lane: FlowValId,
+        bytes: u32,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        let word = self.ty_u64.*;
+        let stride = self.emit_const_int(rid, word, bytes.as(u64), span);
+        let offset = self.emit_int_binop(rid, .int_mul, .wrapping, word, lane, stride, span, inst);
+        self.emit_int_binop(rid, .int_add, .wrapping, word, slot, offset, span, inst)
+    }
+
     -- Native byte comparisons use a byte movemask. For larger lanes
     -- compare the whole element exactly once and pack one bit per lane.
     fn simd_lane_mask(
@@ -2015,9 +2032,7 @@ impl:intrinsics FlowLowerer {
         let lhs = vin[0usize].*;
         if op == .extract_lane {
             let slot = self.simd_input_slot(rid, lhs, width, span, inst);
-            let stride = self.emit_const_int(rid, word, (lb / 8u32).as(u64), span);
-            let offset = self.emit_int_binop(rid, .int_mul, .wrapping, word, vin[1usize].*, stride, span, inst);
-            let addr = self.emit_int_binop(rid, .int_add, .wrapping, word, slot, offset, span, inst);
+            let addr = self.simd_lane_address(rid, slot, vin[1usize].*, lb / 8u32, span, inst);
             return self.emit_mem_load(rid, addr, 0i32, ty, false, span, inst);
         }
         if width < 16u32 {
@@ -2516,6 +2531,31 @@ impl:intrinsics FlowLowerer {
                         span,
                         inst,
                     )
+            },
+            .simd_insert if args.len() >= 3usize => {
+                let bytes = def_lb / 8u32;
+                let width = def_ln * bytes;
+                let src = args[0usize].*;
+                -- Insertion constructs a new vector. A multi-packet operand
+                -- already has backing storage, which still belongs to the
+                -- source value and may be read again after this operation.
+                let dst = if width > SIMD_PACKET_BYTES {
+                    let slot = self.alloc_root_stack_slot(width, span);
+                    for i in 0u32..(width / SIMD_PACKET_BYTES) {
+                        let off = (i * SIMD_PACKET_BYTES).as(i32);
+                        let part = self.simd_chunk_load(rid, src, off, span, inst);
+                        self.simd_chunk_store(rid, slot, off, part, span, inst);
+                    }
+                    slot
+                } else {
+                    self.simd_input_slot(rid, src, width, span, inst)
+                }
+                let addr = self.simd_lane_address(rid, dst, args[1usize].*, bytes, span, inst);
+                let lane_ty = TypeId.from_term(self.fc.*.pool, def_elem).unwrap();
+                self.emit_mem_store(rid, addr, args[2usize].*, lane_ty, 0i32, false, span, inst);
+                return dst while width > SIMD_PACKET_BYTES;
+                return self.emit_mem_load(rid, dst, 0i32, ty, false, span, inst) while width < 16u32;
+                self.emit_simd_mem(rid, 0u32, width, 0i32, ty, [dst].as_slice(), span, inst)
             },
             .simd_extract if args.len() >= 2usize => {
                 let v0_term = self.intrinsic_arg_term(call, 0usize);
@@ -3483,4 +3523,40 @@ impl:intrinsics FlowLowerer {
                 );
         fv
     }
+}
+
+test native_simd_insert_preserves_all_other_lanes {
+    let source =
+        "use std.simd.Simd;\n"
+        "^attrs.compilation.inline_never\n"
+        "fn change(index: usize) -> bool {\n"
+        "    let narrow = Simd<u8, 4>.splat(231u8);\n"
+        "    let single = Simd<i16, 8>.splat(2177i16);\n"
+        "    let packet = Simd<u32, 8>.splat(7777777u32);\n"
+        "    let wide = Simd<u64, 16>.splat(0x100000005u64);\n"
+        "    let fp = Simd<f32, 8>.splat(2.5f32);\n"
+        "    let pair = Simd<f64, 2>.splat(12.25f64);\n"
+        "    if index >= 16usize {\n"
+        "        return wide.with(index, 3u64).is_none() and wide.get(index).is_none();\n"
+        "    }\n"
+        "    let a = narrow.with(index % 4usize, 5u8).unwrap();\n"
+        "    let b = single.with(index % 8usize, -11i16).unwrap();\n"
+        "    let c = packet.with(index % 8usize, 42u32).unwrap();\n"
+        "    let d = wide.with(index, 0x20000000Au64).unwrap();\n"
+        "    let e = fp.with(index % 8usize, -5.25f32).unwrap();\n"
+        "    let f = pair.with(index % 2usize, -3.5f64).unwrap();\n"
+        "    for k in 0usize..16usize {\n"
+        "        return false while wide.get(k).unwrap() != 0x100000005u64;\n"
+        "        return false while d.get(k).unwrap() != (if index == k { 0x20000000Au64 } else { 0x100000005u64 });\n"
+        "    }\n"
+        "    a.get(index % 4usize).unwrap() == 5u8 and b.get(index % 8usize).unwrap() == -11i16\n"
+        "        and c.get(index % 8usize).unwrap() == 42u32 and e.get(index % 8usize).unwrap() == -5.25f32\n"
+        "        and f.get(index % 2usize).unwrap() == -3.5f64\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    for k in 0usize..17usize { return 1i32 while not change(k); }\n"
+        "    return 2i32 while not change(usize.MAX);\n"
+        "    42i32\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("simd-insert", source, 42i32, .sysroot = "library");
 }
