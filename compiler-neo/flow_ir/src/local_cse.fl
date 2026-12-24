@@ -6,12 +6,12 @@
 use dce.disjoint_scalar_accesses;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeHotRow}
-use ids.{FlowNodeId, FlowRegionId, FlowValId}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use if_convert.DEFAULT_IF_CONVERT_MAX_ARM_NODES;
 use luna_base.deliver_domain_alloc;
 use mem2reg_promote.try_remap_packet_inputs;
 use mem2reg_scan.resolve_val;
-use ops.{FlowOpKind, FlowPacket}
+use ops.{FlowNodeFlags, FlowOpKind, FlowPacket, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use verify.verify_flow_graph;
@@ -256,6 +256,50 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     true
 }
 
+-- A field of a proven immutable snapshot reads the same bytes as the
+-- original load. Preserve the address provenance and require containment
+-- within that snapshot. An immutable pointer alone says nothing about
+-- the object it points to.
+fn try_project_immutable_read(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    id: FlowNodeId,
+    hot: FlowNodeHotRow,
+    values: Slice<?FlowValId>,
+) -> ![AllocErr, FlowErr] FlowNodeHotRow
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let p? = graph.decode_packet(id) else { return hot; }
+    return hot while p.val_in.len != 1u32 or p.val_out_tys.len != 1u32
+        or p.aux.len != 4u32 or not scalar_projection(graph, hot.op, p);
+    let input? = graph.packet_val_in(p, 0usize) else { return hot; }
+    let v = resolve_val(values, input);
+    return hot while not v.is_node_out();
+    let base? = FlowNodeId.from_index(v.slot_index()) else { return hot; }
+    let load? = graph.hot_row(base) else { return hot; }
+    return hot while load.op != .mem_load or load.flags.is_volatile or load.flags.is_dead
+        or load.flags.has_state_edge or load.flags.has_dialect_ext
+        or not load.flags.no_trap or purity_rank(load.flags.purity()) < 4u8;
+    let source? = graph.decode_packet(base) else { return hot; }
+    return hot while source.val_in.len != 1u32 or source.val_out_tys.len != 1u32
+        or source.aux.len != 2u32 or not source.state_in.is_empty() or not source.state_out.is_empty()
+        or graph.packet_aux(source, 0usize) != 0u32;
+    let total = graph.packet_aux(source, 1usize).unwrap();
+    let offset = graph.packet_aux(p, 1usize).unwrap();
+    let width = graph.packet_aux(p, 2usize).unwrap();
+    return hot while total <= 8u32 or offset > 0x7FFF_FFFFu32 or offset > total or width > total - offset;
+    let ptr = graph.packet_val_in(source, 0usize).unwrap();
+    let empty = Slice<StateChainId>.empty();
+    var folded = hot;
+    folded.op = .mem_load;
+    folded.flags = FlowNodeFlags.PURE_PACKET;
+    folded.flags.is_cold = hot.flags.is_cold;
+    folded.data = graph.try_encode_packet(
+        [ptr].as_slice(), empty, [hot.result_ty].as_slice(), empty, [offset, width].as_slice(),
+    )!;
+    graph.try_update_hot_row(id, folded)!;
+    folded
+}
+
 fn try_number_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] usize
@@ -265,7 +309,7 @@ where
     quote alloc: lift *A,
 {
     let n = graph.node_count();
-    return 0usize while n < 3usize;
+    return 0usize while n < 2usize;
     var values = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     for _ in 0usize..n { values.try_push(null)!; }
     var uses = Vec<u8, .A = A, .allocator = alloc>.new();
@@ -285,8 +329,11 @@ where
             let word = row.nodes.start_usize() + index_in_region;
             let raw = graph.extra_word(word).ok_or(FlowErr.MalformedPacket)!;
             let id = FlowNodeId.new(raw).ok_or(FlowErr.InvalidNodeId)!;
-            let hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
+            var hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
             continue while hot.flags.is_dead;
+            if hot.op == .field_get and not hot.flags.is_volatile and not hot.flags.has_dialect_ext {
+                hot = try_project_immutable_read(graph, id, hot, values.as_slice())!;
+            }
             pos += 1usize;
             let projection = hot.op matches .field_get or .enum_tag_get;
             let load = hot.op == .mem_load or projection;

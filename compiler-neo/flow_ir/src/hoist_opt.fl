@@ -8,9 +8,8 @@
          均严格位于 `parent_region` 或其祖先；
       2. **HO-DOSL 分离只读/独立链载荷**（`op == .mem_load`, `not is_volatile`）：地址操作数不变量，
          且其 `StateChainId` 与循环体内所有写内存/调用/效应/展开节点两两严格不相交（`separated`）；
-    - **LOSPRE 寄存器压力封顶门禁**：实时追踪循环头活跃 GPR 压力，达到 `gpr_budget - pressure_margin`
-      立即停提（`skipped_high_pressure`），根治传统盲目 LICM 撑爆寄存器诱发的 spill 风暴（目标：
-      `graph_csr`、`simd_memops`、`json_scan`、`utf8_validate`）；
+    - 逐节点外提使用 GPR 压力上限；浮点表达式按整组跨循环存活的 GPR 和向量值计费，
+      仅在父区域使用的中间值不占用循环预算；
     - 全程包裹 `Linear FlowTx` 事务并校验 `verify_flow_graph`，失败零污染回滚。
 -}
 use errors.FlowErr;
@@ -20,7 +19,8 @@ use lospre.LospreConfig;
 use lower_iir.verify_flow_graph;
 use luna_base.deliver_domain_alloc;
 use nesting.{NestingTree, try_build_nesting_tree}
-use ops.{FlowIntBinOp, FlowOpKind, OverflowMode, RegionKind, StateChainKind, purity_rank}
+use luna_pool.TermId;
+use ops.{FlowFloatBinOp, FlowIntBinOp, FlowOpKind, OverflowMode, RegionKind, StateChainKind, purity_rank}
 use spl_liveness.try_analyze_flow_liveness;
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
@@ -230,28 +230,14 @@ where
     (uses, used_by_mulhi64)
 }
 
--- A non-trapping immutable projection can replace its only live-in
--- pointer in the same register class. Check all uses, including region
--- results, before crediting the released register at a saturated loop.
-fn try_replaces_live_in(
+-- Code motion does not change use counts. Build this table at most
+-- once. Region results always count as uses outside any selected slice.
+fn try_index_uses(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    nid: FlowNodeId,
-    parent: FlowRegionId,
     uses: *Vec<u8, .A = A, .allocator = alloc>,
-) -> !AllocErr bool
+) -> !AllocErr void
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
-    let hot = graph.hot_row(nid).unwrap();
-    return false while hot.op != .mem_load or hot.flags.has_state_edge
-        or not hot.flags.no_trap or hot.flags.is_volatile or purity_rank(hot.flags.purity()) < 4u8;
-    let packet? = graph.decode_packet(nid) else { return false; }
-    return false while packet.val_in.len != 1u32 or not packet.state_in.is_empty()
-        or not packet.state_out.is_empty() or graph.packet_aux(packet, 1usize) != 8u32;
-    let ptr? = graph.packet_val_in(packet, 0usize) else { return false; }
-    return false while not ptr.is_node_out();
-    let def? = FlowNodeId.from_index(ptr.slot_index()) else { return false; }
-    let leader? = graph.hot_row(def) else { return false; }
-    return false while leader.region != parent or leader.op != .mem_load or leader.result_ty != hot.result_ty;
     if uses.is_empty() {
         uses.try_reserve(graph.node_count())!;
         for _ in 0usize..graph.node_count() { uses.try_push(0u8)!; }
@@ -271,11 +257,38 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             for j in region.results.start_usize()..region.results.end_usize() {
                 let v? = FlowValId.new(graph.extra_word(j).unwrap()) else { continue; }
                 if v.is_node_out() and v.slot_index() < uses.len() {
-                    uses.set(v.slot_index(), 2u8);
+                    uses.set(v.slot_index(), u8.MAX);
                 }
             }
         }
     }
+}
+
+-- A non-trapping immutable projection can replace its only live-in
+-- pointer in the same register class. Check all uses, including region
+-- results, before crediting the released register at a saturated loop.
+fn try_replaces_live_in(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    parent: FlowRegionId,
+    moved: Slice<u32>,
+    uses: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let hot = graph.hot_row(nid).unwrap();
+    return false while hot.op != .mem_load or hot.flags.has_state_edge
+        or not hot.flags.no_trap or hot.flags.is_volatile or purity_rank(hot.flags.purity()) < 4u8;
+    let packet? = graph.decode_packet(nid) else { return false; }
+    return false while packet.val_in.len != 1u32 or not packet.state_in.is_empty()
+        or not packet.state_out.is_empty() or graph.packet_aux(packet, 1usize) != 8u32;
+    let ptr? = graph.packet_val_in(packet, 0usize) else { return false; }
+    return false while not ptr.is_node_out();
+    let def? = FlowNodeId.from_index(ptr.slot_index()) else { return false; }
+    let leader? = graph.hot_row(def) else { return false; }
+    return false while leader.op != .mem_load or leader.result_ty != hot.result_ty
+        or (leader.region != parent and not contains_u32(moved, def.raw_u32()));
+    try_index_uses(graph, uses)!;
     uses.get(ptr.slot_index()).unwrap() == 1u8
 }
 
@@ -304,7 +317,7 @@ where
             let nid? = FlowNodeId.new(nw) else { continue; }
             let hot? = graph.hot_row(nid) else { continue; }
             continue while hot.flags.is_dead;
-            if rid == loop_rid or ((collect_nested or hot.op == .mem_load)
+            if rid == loop_rid or ((collect_nested or hot.op == .mem_load or hot.op == .float_binary)
                 and nested_loop_candidate(graph, nid, loop_rid)) {
                 candidates.try_push(nid)!;
             }
@@ -316,7 +329,7 @@ where
 }
 
 -- Branches can be skipped even on a taken iteration. Only speculate
--- total integer operations and proven immutable, non-trapping reads.
+-- non-trapping arithmetic and proven immutable, non-trapping reads.
 -- Never cross another loop, an effect scope or a function boundary.
 fn nested_loop_candidate(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
@@ -335,6 +348,10 @@ where
     if hot.op == .mem_load {
         return false while not pkt.state_in.is_empty() or not pkt.state_out.is_empty()
             or purity_rank(hot.flags.purity()) < 4u8;
+    } else if hot.op == .float_binary {
+        let code? = graph.packet_aux(pkt, 0usize) else { return false; }
+        let op? = FlowFloatBinOp.from_code(code) else { return false; }
+        return false while not (op matches .add or .sub or .mul);
     } else {
         return false while hot.op != .int_binary;
         let code? = graph.packet_aux(pkt, 0usize) else { return false; }
@@ -355,63 +372,144 @@ where
     true
 }
 
--- 在事务内将 `nid` 从 `loop_rid` 迁出并插入 `parent_rid` 中 `owner_theta` 之前
-fn try_relocate_node_before_theta(
+-- Rewrite each touched region once. The selected nodes are already in
+-- dependency order, even when their original regions differ.
+fn try_relocate_before_theta(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    nid: FlowNodeId,
-    loop_rid: FlowRegionId,
-    parent_rid: FlowRegionId,
-    owner_theta: ?FlowNodeId,
+    moved: Slice<u32>,
+    parent: FlowRegionId,
+    owner: FlowNodeId,
 ) -> ![AllocErr, FlowErr] void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
-    let hot? = graph.hot_row(nid) else { return error FlowErr.InvalidNodeId; }
-    var moved_hot = hot;
-    moved_hot.region = parent_rid;
-    graph.try_update_hot_row(nid, moved_hot)!;
-
-    -- 1. 从 loop_rid.nodes 移除 nid
-    let lrow? = graph.region_row(loop_rid) else { return error FlowErr.InvalidRegionId; }
-    var next_loop_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
-    for k in 0usize..lrow.nodes.len_usize() {
-        if graph.extra_word(lrow.nodes.start_usize() + k) is w? do {
-            if w != nid.raw_u32() {
-                next_loop_nodes.try_push(w)!;
+    return while moved.is_empty();
+    var sources = Vec<u32, .A = A, .allocator = alloc>.new();
+    for i in 0usize..moved.len() {
+        let id = FlowNodeId.new(moved[i].*).ok_or(FlowErr.InvalidNodeId)!;
+        var hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
+        if not contains_u32(sources.as_slice(), hot.region.raw_u32()) {
+            sources.try_push(hot.region.raw_u32())!;
+        }
+        hot.region = parent;
+        graph.try_update_hot_row(id, hot)!;
+    }
+    var nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+    for i in 0usize..sources.len() {
+        let source = FlowRegionId.new(sources.get(i).unwrap()).ok_or(FlowErr.InvalidRegionId)!;
+        var row = graph.region_row(source).ok_or(FlowErr.InvalidRegionId)!;
+        nodes.clear();
+        for k in row.nodes.start_usize()..row.nodes.end_usize() {
+            let raw = graph.extra_word(k).ok_or(FlowErr.MalformedPacket)!;
+            let id = FlowNodeId.new(raw).ok_or(FlowErr.InvalidNodeId)!;
+            if graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!.region == source {
+                nodes.try_push(raw)!;
             }
         }
+        row.nodes = graph.try_push_extra_words(nodes.as_slice())!;
+        graph.try_update_region_row(source, row)!;
     }
-    let lslice = graph.try_push_extra_words(next_loop_nodes.as_slice())!;
-    var updated_lrow = lrow;
-    updated_lrow.nodes = lslice;
-    graph.try_update_region_row(loop_rid, updated_lrow)!;
-
-    -- 2. 插入 parent_rid.nodes 中 owner_theta 节点之前（保证支配顺序）
-    let prow? = graph.region_row(parent_rid) else { return error FlowErr.InvalidRegionId; }
-    var next_parent_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+    nodes.clear();
+    var row = graph.region_row(parent).ok_or(FlowErr.InvalidRegionId)!;
     var inserted = false;
-    for k in 0usize..prow.nodes.len_usize() {
-        if graph.extra_word(prow.nodes.start_usize() + k) is w? do {
-            if not inserted {
-                if owner_theta is owner? do {
-                    if w == owner.raw_u32() {
-                        next_parent_nodes.try_push(nid.raw_u32())!;
-                        inserted = true;
-                    }
+    for k in row.nodes.start_usize()..row.nodes.end_usize() {
+        let raw = graph.extra_word(k).ok_or(FlowErr.MalformedPacket)!;
+        if raw == owner.raw_u32() {
+            nodes.try_extend_from_slice(moved)!;
+            inserted = true;
+        }
+        nodes.try_push(raw)!;
+    }
+    return error FlowErr.InvalidNodeId while not inserted;
+    row.nodes = graph.try_push_extra_words(nodes.as_slice())!;
+    graph.try_update_region_row(parent, row)!;
+}
+
+-- Scalar FP chains often pass through several immutable projections.
+-- Price the values crossing the loop boundary, not every temporary used
+-- while forming them in the preheader. Keep a bounded, topological list.
+fn try_hoist_float_slice(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nesting: *NestingTree<.A = A, .allocator = alloc>,
+    candidates: Slice<FlowNodeId>,
+    parent: FlowRegionId,
+    gpr_room: u16,
+    vec_room: u16,
+    moved: *Vec<u32, .A = A, .allocator = alloc>,
+    uses: *Vec<u8, .A = A, .allocator = alloc>,
+    report: *HoistReport,
+) -> ![AllocErr, FlowErr] u16
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let nest? = nesting.nest_for_region(parent) else { return 0u16; }
+    var ready = Vec<u32, .A = A, .allocator = alloc>.new();
+    var arithmetic = false;
+    for i in 0usize..candidates.len() {
+        let id = candidates[i].*;
+        let hot = graph.hot_row(id).unwrap();
+        continue while not (hot.op matches .mem_load or .float_binary)
+            or hot.flags.has_state_edge or hot.flags.is_cold or hot.flags.is_volatile
+            or not hot.flags.no_trap or hot.flags.has_dialect_ext or purity_rank(hot.flags.purity()) < 4u8;
+        let pkt? = graph.decode_packet(id) else { continue; }
+        continue while not pkt.state_in.is_empty() or not pkt.state_out.is_empty();
+        if hot.op == .mem_load {
+            continue while pkt.val_in.len != 1u32;
+            let bytes = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            continue while bytes == 0u32 or bytes > 8u32;
+        } else {
+            continue while pkt.val_in.len != 2u32;
+            let sub? = graph.packet_aux(pkt, 0usize) else { continue; }
+            let op? = FlowFloatBinOp.from_code(sub) else { continue; }
+            continue while not (op matches .add or .sub or .mul);
+        }
+        continue while not all_operands_invariant(graph, nesting, id, nest, ready.as_slice());
+        return 0u16 while ready.len() >= 64usize;
+        ready.try_push(id.raw_u32())!;
+        if hot.op == .float_binary { arithmetic = true; }
+    }
+    return 0u16 while not arithmetic;
+
+    -- Walk backward from arithmetic roots. Each binary node contributes
+    -- at most two internal edges, so counts for 64 nodes fit in a byte.
+    try_index_uses(graph, uses)!;
+    var internal = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(ready.len())!;
+    for _ in 0usize..ready.len() { internal.try_push(0u8)!; }
+    var cursor = ready.len();
+    while cursor > 0usize {
+        cursor -= 1usize;
+        let id = FlowNodeId.new(ready.get(cursor).unwrap()).unwrap();
+        continue while graph.op_of(id) != .float_binary and internal.get(cursor) == 0u8;
+        let pkt = graph.decode_packet(id).unwrap();
+        for k in 0usize..pkt.val_in.len_usize() {
+            let v = graph.packet_val_in(pkt, k).unwrap();
+            continue while not v.is_node_out();
+            for j in 0usize..cursor {
+                if ready.get(j) == v.slot_index().as(u32) {
+                    internal.set(j, internal.get(j).unwrap() + 1u8);
+                    break;
                 }
             }
-            next_parent_nodes.try_push(w)!;
         }
     }
-    if not inserted {
-        next_parent_nodes.try_push(nid.raw_u32())!;
+    var gprs = 0u16;
+    var vecs = 0u16;
+    for i in 0usize..ready.len() {
+        let id = FlowNodeId.new(ready.get(i).unwrap()).unwrap();
+        let count = internal.get(i).unwrap();
+        continue while (count == 0u8 and graph.op_of(id) != .float_binary)
+            or count == uses.get(id.index()).unwrap();
+        let ty = graph.result_ty_of(id).unwrap().term();
+        if ty == TermId.ty_f32 or ty == TermId.ty_f64 { vecs += 1u16; } else { gprs += 1u16; }
     }
-    let pslice = graph.try_push_extra_words(next_parent_nodes.as_slice())!;
-    var updated_prow = prow;
-    updated_prow.nodes = pslice;
-    graph.try_update_region_row(parent_rid, updated_prow)!;
+    return 0u16 while gprs > gpr_room or vecs > vec_room;
+    for i in 0usize..ready.len() {
+        let id = FlowNodeId.new(ready.get(i).unwrap()).unwrap();
+        continue while internal.get(i) == 0u8 and graph.op_of(id) != .float_binary;
+        let hot = graph.hot_row(id).unwrap();
+        moved.try_push(id.raw_u32())!;
+        if hot.op == .mem_load { report.separated_loads_hoisted += 1u32; }
+        else { report.pure_hoisted += 1u32; }
+    }
+    gprs
 }
 
 fn try_hoist_body(
@@ -473,9 +571,30 @@ where
         )!;
 
         var hoisted_in_loop = Vec<u32, .A = A, .allocator = alloc>.new();
+        -- The function-wide peak includes the very temporaries that
+        -- disappear from this loop. For a whole slice use loop live-ins
+        -- plus its outputs. Respect explicit external reserves as before.
+        let reserve = if includes_free_vars { fv_live } else { cur_pressure }
+        var allow_group = pressure_cap > reserve and cfg.vec_budget > cfg.pressure_margin;
+        for wi in 0usize..writers.len() {
+            if graph.hot_row(writers[wi].*).unwrap().flags.is_volatile {
+                allow_group = false;
+                break;
+            }
+        }
+        if allow_group {
+            let additional = try_hoist_float_slice(
+                graph, nesting.ref, cands.as_slice(), parent_rid,
+                pressure_cap - reserve, cfg.vec_budget - cfg.pressure_margin,
+                hoisted_in_loop.ref, uses.ref, report.ref,
+            )!;
+            cur_pressure = cur_pressure.saturating_add(additional);
+        }
         for ci in 0usize..cands.len() {
             let nid = cands[ci].*;
             let hot? = graph.hot_row(nid) else { continue; }
+            continue while (hot.op == .float_binary and hot.region != loop_rid)
+                or contains_u32(hoisted_in_loop.as_slice(), nid.raw_u32());
             continue while hot.flags.is_dead or hot.flags.is_volatile;
             continue while hot.op.is_structural();
             continue while hot.op.code() == FlowOpKind.early_exit.code();
@@ -494,7 +613,6 @@ where
                     report.skipped_high_pressure += 1u32;
                     continue;
                 }
-                try_relocate_node_before_theta(graph, nid, loop_rid, parent_rid, owner_theta)!;
                 hoisted_in_loop.try_push(nid.raw_u32())!;
                 cur_pressure = cur_pressure.saturating_add(1u16);
                 report.pure_hoisted += 1u32;
@@ -539,14 +657,12 @@ where
 
             -- 3. LOSPRE 寄存器压力封顶门禁（拒绝会诱发循环内栈 spill 的外提！）
             if cur_pressure >= pressure_cap and (pressure_cap == 0u16
-                or not try_replaces_live_in(graph, nid, parent_rid, uses.ref)!)
+                or not try_replaces_live_in(graph, nid, parent_rid, hoisted_in_loop.as_slice(), uses.ref)!)
             {
                 report.skipped_high_pressure += 1u32;
                 continue;
             }
 
-            -- 4. 执行安全外提（重定位至父区域 owner_theta 之前，保持区域节点顺序与 NestingTree 合法）
-            try_relocate_node_before_theta(graph, nid, hot.region, parent_rid, lrow.owner_node)!;
             hoisted_in_loop.try_push(nid.raw_u32())!;
             cur_pressure = cur_pressure.saturating_add(1u16);
             if is_load_cand {
@@ -555,6 +671,7 @@ where
                 report.pure_hoisted += 1u32;
             }
         }
+        try_relocate_before_theta(graph, hoisted_in_loop.as_slice(), parent_rid, owner_theta)!;
     }
 
     verify_flow_graph(graph)!;

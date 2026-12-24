@@ -41,6 +41,7 @@ use luna_iir.{
 use luna_pool.{CaptureFields, RawTermTag, TermId, TypeId}
 use native_lower.{
     FlowLowerer,
+    SlotState,
     bitvec_width_of_term,
     discriminant_bytes,
     error_row_tag_for,
@@ -450,7 +451,13 @@ impl:exprs FlowLowerer {
         let i = lidx.index();
         if i < self.needs_slot.len() and self.needs_slot.get(i).unwrap() {
             let slot = self.ensure_local_slot(i, ty, span);
-            return self.emit_mem_load(rid, slot, 0i32, ty, false, span, inst);
+            -- The caller initialized this private slot before installing
+            -- the handler. Stability stops at the slot, even for pointers.
+            let stable = self.slot_states.get(i) == SlotState.inherited;
+            return self.emit_mem_load(
+                rid, slot, 0i32, ty, false, span, inst,
+                .proven_readable = stable, .immutable = stable,
+            );
         }
         if i < self.local_ssa.len() {
             if self.local_ssa.get(i).unwrap() is bound? do {
@@ -473,11 +480,16 @@ impl:exprs FlowLowerer {
         let i = st.target.index();
         if i < self.needs_slot.len() and self.needs_slot.get(i).unwrap() {
             let vty = self.unit.*.ty_of(st.value).unwrap_or(ty);
-            if self.arm_out_ptr.*.is_some() and self.unit.*.op_of(inst) == RawIirOp.let_local {
-                self.localize_arm_binding(i, vty, span);
-            }
+            let defines = self.unit.*.op_of(inst) == RawIirOp.let_local;
+            let private_def = defines and self.slot_states.get(i) == SlotState.eligible;
+            if defines { self.localize_arm_binding(i, vty, span); }
             let slot = self.ensure_local_slot(i, vty, span);
             self.emit_mem_store(rid, slot, rhs, vty, 0i32, false, span, inst);
+            -- An arm may also initialize an outer cell. Only a newly
+            -- allocated local slot can establish a new immutable binding.
+            if private_def and (self.arm_out_ptr.*.is_none() or self.slot_states.get(i) == SlotState.localized) {
+                self.slot_states.set(i, SlotState.initialized);
+            }
             self.set_local_drop_flags(rid, i, 1u64, span, inst);
             return self.emit_const_unit(rid, span);
         }

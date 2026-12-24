@@ -519,6 +519,51 @@ test p13_wave4_loop_helper_inlines_zero_calls_and_eliminates_loop_slots {
     std.panic.assert(not kl_body.contains("x86.call_sym"));
 }
 
+test native_opt_inherited_immutable_float_inputs {
+    let source =
+        "struct Basis { x: f32, y: f32, z: f32 }\n"
+        "derive Clone, Copy for Basis;\n"
+        "\n"
+        "fn sample(b: Basis, gain: f32, n: usize, state: *f32) -> i32 {\n"
+        "    var total = 0.0f32;\n"
+        "    for i in 0usize..n {\n"
+        "        let scale = (b.y - b.x) * gain;\n"
+        "        state.* += 1.0f32;\n"
+        "        total += scale + state.* + i.as(f32);\n"
+        "    }\n"
+        "    total.as(i32)\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    let b = Basis { x: 1.0f32, y: 4.0f32, z: 3.0f32 }\n"
+        "    var state = 0.0f32;\n"
+        "    return 1i32 while sample(b, 10.0f32, 0usize, state.ref) != 0i32;\n"
+        "    return 2i32 while state != 0.0f32;\n"
+        "    let a = sample(b, 2.0f32, 3usize, state.ref);\n"
+        "    return 3i32 while a != 27i32 or state != 3.0f32;\n"
+        "    a + sample(b, 1.0f32, 2usize, state.ref) - 1i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("captured-float", source, 42i32, .sysroot = "library");
+
+    let path = std.fmt.format("/tmp/luna-captured-float-{}.fl", std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let (_, bound) = dump.payload.as_str().split_once("(flow-graph (symbol \"flurry_bound_").unwrap();
+    let (before, loop_body) = bound.split_once("(op theta_loop)").unwrap();
+    -- Only the subtraction and multiplication forming scale are invariant.
+    -- State reached through the captured pointer must still change on each trip.
+    std.panic.assert_eq(count_substr(before, "(op float_binary)"), 2usize);
+    std.panic.assert(not before.contains("(op mem_store)"));
+    std.panic.assert(loop_body.contains("(op mem_store)"));
+}
+
 test native_opt_nested_loop_invariant {
     let path = std.fmt.format("/tmp/luna-hoist-{}.fl", std.process.id());
     let source =

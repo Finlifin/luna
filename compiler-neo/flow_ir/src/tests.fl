@@ -2562,6 +2562,61 @@ test dominating_load_survives_only_read_only_conditional_arms {
     }
 }
 
+test immutable_field_projection_requires_contained_readable_bytes {
+    var pool = SemanticPool.new();
+    let scalar = test_type_i32(pool.ref);
+    let wide = TypeId.from_term(pool.ref, TermId.ty_u128).unwrap();
+    let io = [StateChainId.root_io];
+    let empty = Slice<StateChainId>.empty();
+    let cold = w8_cold();
+    for mode in 0usize..6usize {
+        var g = FlowGraph.new(test_phys_key(163u32), SymId.empty);
+        let p = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p3, owner_node: null, parent: null,
+            args: g.push_extra_words([p.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        var flags = FlowNodeFlags.PURE_PACKET;
+        flags.no_trap = mode != 1usize;
+        let width = if mode == 2usize { 8u32 } else { 16u32 }
+        let snap = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: flags, region: root, result_ty: wide,
+            data: g.encode_packet([p].as_slice(), empty, [wide].as_slice(),
+                empty, [0u32, width].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let v = FlowValId.out_at(snap.raw_u32()).unwrap();
+        let offset = if mode == 3usize { 13u32 } else if mode == 4usize { u32.MAX } else { 12u32 }
+        var read = FlowNodeFlags.STATEFUL_PACKET;
+        read.is_volatile = mode == 5usize;
+        let field = g.append_node(FlowNodeHotRow {
+            op: .field_get, flags: read, region: root, result_ty: scalar,
+            data: g.encode_packet([v].as_slice(), io.as_slice(), [scalar].as_slice(),
+                io.as_slice(), [0u32, offset, 4u32, 1u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        var row = g.region_row(root).unwrap();
+        row.nodes = g.push_extra_words([snap.raw_u32(), field.raw_u32()].as_slice());
+        row.results = g.push_extra_words([FlowValId.out_at(field.raw_u32()).unwrap().raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(root, row));
+        let _ = eliminate_local_redundancies(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        let pkt = g.decode_packet(field).unwrap();
+        if mode == 0usize {
+            std.panic.assert(g.op_of(field) == FlowOpKind.mem_load);
+            std.panic.assert(g.packet_val_in(pkt, 0usize) == p);
+            std.panic.assert(g.packet_aux(pkt, 0usize) == 12u32);
+            std.panic.assert(g.packet_aux(pkt, 1usize) == 4u32);
+            std.panic.assert(pkt.state_in.is_empty() and pkt.state_out.is_empty());
+        } else {
+            std.panic.assert(g.op_of(field) == FlowOpKind.field_get);
+            std.panic.assert(g.packet_val_in(pkt, 0usize) == v);
+            std.panic.assert(not pkt.state_in.is_empty());
+        }
+    }
+}
+
 test local_cse_shares_only_unobservable_snapshots {
     var pool = SemanticPool.new();
     let scalar = test_type_i32(pool.ref);

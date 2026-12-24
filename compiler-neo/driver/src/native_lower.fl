@@ -1028,6 +1028,19 @@ enum ActiveEffectScope {
 
 derive Clone, Copy for ActiveEffectScope;
 
+-- Only a direct child can inherit an initialized private value. An
+-- addressable local may also belong to a pattern, a drop or a handler
+-- scratch cell, none of which establishes this invariant.
+enum SlotState {
+    shared,
+    eligible,
+    localized,
+    initialized,
+    inherited,
+}
+
+derive Clone, Copy, Eq for SlotState;
+
 struct FlowLowerer {
     impl use native_lower_state.state;
     impl use native_lower_loops.loops;
@@ -1050,7 +1063,7 @@ struct FlowLowerer {
     root_rid: FlowRegionId,
     region_nodes: Vec<Vec<u32>>,
     needs_slot: Vec<bool>,
-    shared_storage: Vec<bool>,
+    slot_states: Vec<SlotState>,
     local_ssa: Vec<?FlowValId>,
     local_slots: Vec<?FlowValId>,
     capture_frame: ?FlowValId = null,
@@ -1320,7 +1333,7 @@ fn mark_invocation_ref_locals(unit: *IirUnit, inv: luna_iir.Invocation, needs: *
     }
 }
 
-fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Tuple<Vec<bool>, Vec<bool>> {
+fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Tuple<Vec<bool>, Vec<SlotState>> {
     var max_local: usize = unit.locals.len().max(16usize);
     for p in 0usize..unit.params.len() {
         if unit.params[p].local.* is lidx? do {
@@ -1381,9 +1394,12 @@ fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Tuple<Vec<bool>, Vec<bo
     }
     -- Keep mutation and escape information separate from the need for
     -- storage at pattern joins or across an effect boundary.
-    var shared = Vec<bool>.new();
+    var states = Vec<SlotState>.new();
     if has_effect_handle {
-        shared.extend_from_slice(needs.as_slice());
+        states.reserve(needs.len());
+        for i in 0usize..needs.len() {
+            states.push(if needs.get(i).unwrap() { SlotState.shared } else { SlotState.eligible });
+        }
     }
     for i in 0usize..patterns.len() {
         mark_pattern_bound_locals(unit, patterns.get(i).unwrap(), needs.ref, 0u32);
@@ -1393,7 +1409,7 @@ fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Tuple<Vec<bool>, Vec<bo
             needs.set(li, true);
         }
     }
-    (needs, shared)
+    (needs, states)
 }
 
 fn region_ends_with_exit(lowerer: *FlowLowerer, rid: FlowRegionId) -> bool {
@@ -1414,7 +1430,7 @@ impl FlowLowerer {
     -- no nested handler, join or projection observes it.
     fn localize_arm_binding(*self, i: usize, ty: TypeId, span: ItemRelSpan) {
         return while self.arm_out_ptr.*.is_none() or self.active_cont_cell.*.is_some()
-            or self.shared_storage.get(i).unwrap_or(true);
+            or self.slot_states.get(i) != SlotState.eligible;
         let t = ty.term();
         let scalar = is_signed_int_term(t) or is_unsigned_int_term(t)
             or t == TermId.ty_f32 or t == TermId.ty_f64;
@@ -1424,7 +1440,7 @@ impl FlowLowerer {
             return while not cell.temporary and cell.subject == i.as(u32);
         }
         -- Repeated alternatives for the same local must share one slot.
-        self.shared_storage.set(i, true);
+        self.slot_states.set(i, SlotState.localized);
         let bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, t);
         let slot = self.alloc_root_stack_slot(bytes, span);
         self.local_slots.set(i, slot);
@@ -1437,6 +1453,7 @@ impl FlowLowerer {
         n_locals: usize,
         arm_ret_ty: TypeId,
         arm_ret_bytes: u32,
+        .direct_handler: bool = false,
     ) -> !DriverErr FlowLowerer {
         let pkey = PhysicalCodegenKey {
             decl: self.unit.*.key.decl.*,
@@ -1470,8 +1487,15 @@ impl FlowLowerer {
         graph.root_region = root_rid;
 
         let cap = n_locals.max(self.local_slots.len());
-        var shared_storage = Vec<bool>.new();
-        shared_storage.extend_from_slice(self.shared_storage.as_slice());
+        var slot_states = Vec<SlotState>.with_capacity(self.slot_states.len());
+        for i in 0usize..self.slot_states.len() {
+            let state = self.slot_states.get(i).unwrap();
+            slot_states.push(state match {
+                .localized => SlotState.shared,
+                .initialized or .inherited => if direct_handler { SlotState.inherited } else { SlotState.shared },
+                _ => state,
+            });
+        }
         var needs_slot = Vec<bool>.with_capacity(cap);
         var local_ssa = Vec<?FlowValId>.with_capacity(cap);
         var local_slots = Vec<?FlowValId>.with_capacity(cap);
@@ -1497,7 +1521,7 @@ impl FlowLowerer {
             root_rid: root_rid,
             region_nodes: region_nodes,
             needs_slot: needs_slot,
-            shared_storage: shared_storage,
+            slot_states: slot_states,
             local_ssa: local_ssa,
             local_slots: local_slots,
             loops: Vec<ActiveLoop>.new(),
@@ -1597,6 +1621,9 @@ impl FlowLowerer {
                 arg_fv = self.emit_canonicalize_int(root_rid, arg_fv, pty, ItemRelSpan.SYNTHETIC, null);
             }
             self.bind_local_val(root_rid, lidx.index(), arg_fv, pty, ItemRelSpan.SYNTHETIC, null);
+            if self.slot_states.get(lidx.index()) == SlotState.eligible {
+                self.slot_states.set(lidx.index(), SlotState.initialized);
+            }
         }
 
         -- 2b. Bind `quote` runtime environment parameter locals (`unit.env_params`).
@@ -1675,7 +1702,7 @@ fn lower_unit_structured(
             );
     graph.root_region = root_rid;
 
-    let (needs_slot, shared_storage) = classify_mutated_or_escaped_locals(unit);
+    let (needs_slot, slot_states) = classify_mutated_or_escaped_locals(unit);
     var local_ssa = Vec<?FlowValId>.with_capacity(needs_slot.len());
     var local_slots = Vec<?FlowValId>.with_capacity(needs_slot.len());
     for _ in 0usize..needs_slot.len() {
@@ -1701,7 +1728,7 @@ fn lower_unit_structured(
         root_rid: root_rid,
         region_nodes: region_nodes,
         needs_slot: needs_slot,
-        shared_storage: shared_storage,
+        slot_states: slot_states,
         local_ssa: local_ssa,
         local_slots: local_slots,
         loops: Vec<ActiveLoop>.new(),

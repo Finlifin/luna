@@ -1239,8 +1239,8 @@ impl:calls FlowLowerer {
 
     -- emit_capture_frame initializes all of these pointer words before
     -- the handler can run. The capture block is private and read-only for
-    -- the activation. Only its pointer words are invariant. Loads through
-    -- the pointers (including drop flags) retain normal memory edges.
+    -- the activation. This proof covers only the pointer words. Reading
+    -- their targets requires a separate proof for each inherited slot.
     fn capture_word(*self, frame: FlowValId, offset: i32, span: ItemRelSpan) -> FlowValId {
         self.emit_mem_load(
             self.root_rid.*, frame, offset, self.ty_u64.*, false, span, null,
@@ -1383,8 +1383,10 @@ impl:calls FlowLowerer {
         let arm_ret_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, arm_ret_ty.term());
         let is_cap = slot.abi == .capturing or slot.abi == .async_request;
 
-        var child =
-            self.new_child_thunk(name_str.as_str(), thunk_sym, layout.offsets.len(), arm_ret_ty, arm_ret_bytes)!;
+        var child = self.new_child_thunk(
+            name_str.as_str(), thunk_sym, layout.offsets.len(), arm_ret_ty, arm_ret_bytes,
+            .direct_handler = not is_cap,
+        )!;
         let crid = child.root_rid;
         let frame_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
         let ctx_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
