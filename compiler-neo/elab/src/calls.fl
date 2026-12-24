@@ -772,7 +772,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let matched = inf.unify_in(fc.pool, a, b)! {
             _ => return error ElabErr.TypeMismatch,
         }
-        return error ElabErr.TypeMismatch while not matched;
+        return while matched;
+
+        -- Unification rolled back any speculative bindings. A fully
+        -- determined application may still be equal under a scoped type
+        -- equation. Never use that proof to solve a meta or rewrite the
+        -- runtime identities of either operand.
+        let formal? = self.apply_type(t, metas, env) else { return error ElabErr.TypeMismatch; }
+        return error ElabErr.TypeMismatch while formal.env != actual.env
+            or not (self.unit.*.ptc.prove(.ty_eq(formal.core, actual.core), .pool = fc.pool)
+                matches .proved(_));
     }
 
     fn order_args(
@@ -2029,6 +2038,28 @@ test default_method_propagates_its_implementations_associated_error {
             )
             .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.error_propagate));
+}
+
+test applied_result_uses_only_in_scope_type_equations {
+    var code = 0u16;
+    let good =
+        expr_tests
+            .program(
+                "enum ReadErr { Failed, } fn one(x:U) -> !ReadErr U where U { x } "
+                "fn read() -> !ReadErr T where T { inline if T == i64 { "
+                "return one<i64>(42i64); } error ReadErr.Failed }",
+                code.ref,
+            );
+    std.panic.assert(good matches _!);
+    let bad =
+        expr_tests
+            .program(
+                "enum ReadErr { Failed, } fn one(x:U) -> !ReadErr U where U { x } "
+                "fn read() -> !ReadErr T where T { inline if T == i64 { "
+                "return one<i64>(42i64); } one<i64>(42i64) }",
+                code.ref,
+            );
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
 
 test generic_call_infers_success_before_error_row_embedding {
