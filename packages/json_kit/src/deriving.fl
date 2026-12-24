@@ -1720,7 +1720,13 @@ where T: Type, requires Type.predicates.is_struct(T)
             }
             if first { reader.expect_lbrace()!; }
         }
-        inline if extended_record(T) {
+        -- Indexed records without a direct probe can still match a
+        -- declared run after whitespace. Bound unrolling as for extended
+        -- records, and leave uniform keys to their shared SIMD decoder.
+        inline if extended_record(T) or (
+            not direct and field_count <= 16 and uniform_key_width(T) == 0u64
+                and struct_can_swar_fast(field_names, field_attrs)
+        ) {
             if seen_mask.* == 0u64 {
                 ordered_prefix<T>(reader, first, dst, seen_mask, next_depth, max_depth);
                 if seen_mask.* != 0u64 {

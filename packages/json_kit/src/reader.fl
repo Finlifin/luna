@@ -186,10 +186,13 @@ unsafe fn parse_hex4_fast(p: *u8, end: *u8) -> u32 {
 unsafe fn skip_ws_ptr_slow(p_in: *u8, e: *u8) -> *u8 {
     var cur = p_in;
     while e.byte_diff(cur) >= 8 {
-        if cur.read_padding(0, u64, .aligned = false) == 0x2020202020202020 {
+        let diff = builtin.math.bit_xor(cur.read_padding(0, u64, .aligned = false), 0x2020202020202020);
+        if diff == 0u64 {
             cur = cur.padding_add(8);
             continue;
         }
+        cur = cur.padding_add(cttz_usize(diff).wrapping_shr(3));
+        return cur while cur.* > 32u8;
         if e.byte_diff(cur) >= 64 {
             return cur.padding_add(simd_json.skip_json_ws(cur.addr(), 0, e.byte_diff(cur)));
         }

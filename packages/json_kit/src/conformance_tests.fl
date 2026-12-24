@@ -2577,3 +2577,24 @@ test nested_record_batches_stop_at_capacity_and_array_boundaries {
     std.panic.assert(groups.get_ref(1usize).unwrap().len() == 0usize);
     std.panic.assert(groups.get_ref(2usize).unwrap().get_ref(0usize).unwrap().a.* == 10i64);
 }
+
+struct NestedList {
+    index: u32,
+    entries: Vec<JsonString>,
+}
+
+derive Deserialize<.json>.use(from_json) for NestedList;
+
+test ordered_records_with_nested_lists_validate_empty_spans {
+    let wire = "[{\"index\":1,\"entries\":[]},\n                    {\n                            \"index\" : 2,\r\n                    \"entries\": [ \t\r\n ] },{\"entries\":[\"x\"],\"index\":3}]";
+    let values = from_json_str(Vec<NestedList>, wire).unwrap();
+    std.panic.assert(values.len() == 3usize);
+    let middle = values.get_ref(1usize).unwrap();
+    std.panic.assert(middle.index.* == 2u32 and middle.entries.len() == 0usize);
+    std.panic.assert(values.get_ref(2usize).unwrap().entries.get_ref(0usize).unwrap().as_str() == "x");
+    std.panic.assert(from_json_str(Vec<NestedList>, wire, .max_depth = 2usize) matches error .DepthLimitExceeded);
+    let invalid = "{\"index\":1,\"entries\":[                        \x{0B}]}";
+    std.panic.assert(from_json_str(NestedList, invalid) matches error _);
+    let duplicate = "{\"index\":1,\"entries\":[],\"entries\":[]}";
+    std.panic.assert(from_json_str(NestedList, duplicate) matches error .DuplicateField);
+}

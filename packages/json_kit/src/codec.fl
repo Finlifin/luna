@@ -1284,6 +1284,14 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    -- Empty arrays need neither an element decoder nor an allocation.
+    if unsafe { e.byte_diff(p0) } >= 2usize and unsafe { p0.* } == 91u8 {
+        let close = unsafe { skip_ws_ptr(p0.padding_add(1usize), e) }
+        if close != e and unsafe { close.* } == 93u8 {
+            unsafe { out.write_ptr(Vec<T, .A = A, .allocator = alloc>.new()); }
+            return unsafe { close.padding_add(1usize) }
+        }
+    }
     inline if T is do {
         'i64 => try_decode_vec_int64_inline_alloc<i64, A, alloc>(true, p0, e, unsafe { out.cast_ptr(Vec<i64, .A = A, .allocator = alloc>) }),
         'u64 => try_decode_vec_int64_inline_alloc<u64, A, alloc>(false, p0, e, unsafe { out.cast_ptr(Vec<u64, .A = A, .allocator = alloc>) }),
