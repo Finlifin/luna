@@ -192,6 +192,12 @@ examples=compiler-neo/driver/fixtures/wave5
 - `build --emit` 可选 `object`、`bitcode`、`llvm`、`asm`，每次生成单个文件。独立产物按需嵌入续体运行时。
   可执行文件按 CGU 并行编译。用 `--cache-dir DIR` 选择缓存位置，`--no-cache` 禁用缓存。
   驱动用内容摘要核验 `.flobj` 和 `.flbc`，通过临时目录链接后再替换目标。
+- TPDE 和 max-opt 可从 `LUNA_PREBUILT_DIR` 指向的独立目录只读挂载依赖镜像。
+  用相同工具链、sysroot 路径和目标特性执行一次 `build --cache-dir DIR`，保留配套的
+  `.up.flimg` 与 `.up.flres`。后续构建将 `LUNA_PREBUILT_DIR` 设为该目录，另选可写的
+  项目缓存目录。驱动优先使用项目中的完整依赖镜像，再查只读目录中的完整依赖或
+  sysroot 镜像。源文件摘要、ABI 或镜像校验不匹配时重建项目缓存。`--no-cache`
+  同时禁用镜像挂载和可执行文件复用。
 - `--release` 对应 `-O2`。LLVM 23 使用 `-O2` 配合 `optsize` 或 `minsize` 表达 `-Os` 和 `-Oz`。
   `--lto=thin` 需要与 LLVM 动态库版本匹配的 `opt`、`llvm-bcanalyzer` 以及可配合 lld 的 clang。
   `-L`、`-l` 和 `--link-arg` 按原顺序传给链接驱动。

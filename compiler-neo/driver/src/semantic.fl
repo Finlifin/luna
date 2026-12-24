@@ -73,6 +73,24 @@ fn upstream_flres_path(cache_dir: str, key: Digest256) -> String {
     std.fmt.format("{}/{}.up.flres", cache_dir, hex.as_str())
 }
 
+-- A prepared upstream image is an input, never an eviction target.
+-- Prefer the local full tier, then the same tier in the toolchain, then
+-- just the prepared sysroot. The latter leaves user dependencies local.
+fn has_upstream_pair(dir: str, key: Digest256) -> bool {
+    std.fs.path_exists(upstream_flres_path(dir, key).as_str())
+        and std.fs.path_exists(upstream_flimg_path(dir, key).as_str())
+}
+
+fn prepared_tier(project: *Project, tier: UpstreamTier, local: str, prepared: str) -> ?UpstreamTier {
+    return null while prepared.is_empty() or prepared == local or has_upstream_pair(local, tier.key);
+    return tier while has_upstream_pair(prepared, tier.key);
+    let count = project.sysroot_count.*;
+    return null while count == 0usize or count >= tier.upstream_count;
+    let key = project.sysroot_key.*;
+    return null while not has_upstream_pair(prepared, key);
+    UpstreamTier { upstream_count: count, key: key }
+}
+
 fn file_has_deriver(fc: *Fcu, file: *luna_hir.FileHir) -> bool {
     let owners = file.owners_slice();
     for i in 0usize..owners.len() {
@@ -398,6 +416,7 @@ fn compile_mounted(
     cache_dir: str,
     target: luna_base.TargetSpec,
     .keep_sources: bool = false,
+    .read_only: bool = false,
     .prof: ?*timings.PhaseTimings = null,
 ) -> !DriverErr MountAttempt
 where
@@ -422,21 +441,21 @@ where
             .expected_key = tier.key,
         )! {
         _ => {
-            evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
+            if not read_only { evict_upstream_files(flres_path.as_str(), flimg_path.as_str()); }
             return .miss;
         },
     }
 
     fc.mount_upstream_flimg(flimg_path.as_str(), bundle.meta.flimg_merkle)! {
         _ => {
-            evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
+            if not read_only { evict_upstream_files(flres_path.as_str(), flimg_path.as_str()); }
             return .miss;
         },
     }
 
     let upstream_decl_end = bundle.meta.upstream_decl_end;
     if fc.decls.first_local() != upstream_decl_end {
-        evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
+        if not read_only { evict_upstream_files(flres_path.as_str(), flimg_path.as_str()); }
         return error DriverErr.CacheCorrupted;
     }
 
@@ -1415,6 +1434,11 @@ fn process(
     if vfs.is_none() and not edit.incremental {
         if upstream_cache_dir is udir? do {
             if select_upstream_tier(project.ref) is tier? do {
+                let prepared = if use_p13_stack {
+                    non_empty_env_var("LUNA_PREBUILT_DIR")
+                } else { null }
+                let shared_dir = if prepared is dir? do { dir } else { String.new() }
+                let shared = prepared_tier(project.ref, tier, udir.as_str(), shared_dir.as_str());
                 let first_try = compile_mounted(
                     fc.ref,
                     project.ref,
@@ -1426,9 +1450,10 @@ fn process(
                     discard_bodies,
                     maybe_bindings,
                     expansions.ref,
-                    tier,
-                    udir.as_str(),
+                    shared.unwrap_or(tier),
+                    if shared.is_some() { shared_dir.as_str() } else { udir.as_str() },
                     opts.target,
+                    .read_only = shared.is_some(),
                     .keep_sources = use_p13_stack,
                     .prof = prof.ref,
                 )! {
@@ -2734,5 +2759,35 @@ test explicit_check_cache_reuses_upstream_and_remounts_primary {
     assert_ok_response(warm.ref, "edited explicit check");
     std.fs.write_str(edited.as_str(), "pub fn main() -> u32 { false }").unwrap();
     std.panic.assert(process(.check_cmd, req, opts).unwrap().exit_code == 1i32);
+    cleanup_upstream_fixture(root.as_str());
+}
+
+
+test upstream_cache_treats_prepared_images_as_read_only_inputs {
+    let root = upstream_cache_fixture("prepared");
+    let cache = join_paths(root.as_str(), "cache");
+    let app = join_paths(root.as_str(), "app");
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    var sources = SourceMap.new();
+    var diags = Vec<CompilerDiag>.new();
+    var fc = Fcu.new(opts.target);
+    let req = SemanticRequest { path: app.as_str() }
+    let project = read_project(req, opts, sources.ref, fc.ref.strings).unwrap();
+    let tier = select_upstream_tier(project.ref).unwrap();
+    let image = upstream_flimg_path(cache.as_str(), tier.key);
+    let resolution = upstream_flres_path(cache.as_str(), tier.key);
+    std.fs.write_str(image.as_str(), "incomplete").unwrap();
+    std.panic.assert(prepared_tier(project.ref, tier, root.as_str(), cache.as_str()).is_none());
+    std.fs.write_str(resolution.as_str(), "invalid").unwrap();
+    let candidate = prepared_tier(project.ref, tier, root.as_str(), cache.as_str()).unwrap();
+    std.panic.assert_eq(candidate, tier);
+    std.panic.assert(prepared_tier(project.ref, tier, cache.as_str(), cache.as_str()).is_none());
+    var bindings = codegen.Bindings {}
+    var exps = Vec<luna_resolve.ExpansionRecord>.new();
+    let result = compile_mounted(fc.ref, project.ref, sources.ref, diags.ref, opts.jobs, req.fuel,
+        "", false, bindings.ref, exps.ref, candidate, cache.as_str(), opts.target, .read_only = true).unwrap();
+    std.panic.assert(result matches .miss);
+    std.panic.assert(has_upstream_pair(cache.as_str(), tier.key));
     cleanup_upstream_fixture(root.as_str());
 }
