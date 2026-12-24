@@ -1981,6 +1981,20 @@ test hot_loop_inline_profitability_and_beta_reduction_remap {
 
     var splice_cfg = gate_cfg;
     splice_cfg.cost_budget = 160u32;
+    -- The same graph can pass policy without exporting a compact body.
+    -- Frozen import must still reject it without consuming the call.
+    var resident = build_inline_summary(callee.ref, .normal, IsaFeatureMask.BASELINE, 16u32, false, 0u32);
+    std.panic.assert(not resident.has_body_slice);
+    std.panic.assert(is_hot_inline_profitable(resident.ref, splice_cfg, false));
+    var tight = splice_cfg;
+    tight.caller_budget.certified_max_bytes = 8u32;
+    std.panic.assert(not is_hot_inline_profitable(resident.ref, tight, true));
+    let missing = try_splice_lambda_into_call(caller.ref, apply_nid, resident.ref, splice_cfg, false) match {
+        error FlowErr.InvalidSummary => true,
+        _ => false,
+    }
+    std.panic.assert(missing);
+    std.panic.assert(not caller.hot_row(apply_nid).unwrap().flags.is_dead);
     let rep = try_splice_lambda_into_call(caller.ref, apply_nid, summary.ref, splice_cfg, false) match {
         r! => r,
         error _ => std.panic.panic("unexpected splice error"),

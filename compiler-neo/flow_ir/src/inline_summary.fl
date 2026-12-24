@@ -335,10 +335,10 @@ where
     return error FlowErr.InlineRejected while summary.is_recursive.*
         and cfg.current_depth >= MAX_INLINE_DEPTH;
 
-    -- 门禁 4: 体积预算与只读切片存在性
+    -- Storage and profitability are independent. The driver may already
+    -- hold a complete graph even when the compact export was too large.
     let over_budget = not (summary.hint.* matches .always) and summary.inst_cost.* > cfg.cost_budget;
     return error FlowErr.InlineRejected while over_budget;
-    return error FlowErr.InvalidSummary while not summary.has_body_slice.*;
 }
 
 -- Phase-1 热点辅助函数内联收益判定：循环内调用的热点纯/叶小函数（如 fnv_mix/rotl64/xorshift64/short memcpy）
@@ -622,6 +622,7 @@ where
             and system(),
 {
     check_inline_gates(callee, cfg)!;
+    return error FlowErr.InvalidSummary while not callee.has_body_slice.*;
     let apply_hot? = caller.hot_row(apply_node) else { return error FlowErr.InvalidNodeId; }
     return error FlowErr.InlineRejected while apply_hot.flags.is_dead;
     let is_apply = apply_hot.op.code() == FlowOpKind.apply_direct.code();
