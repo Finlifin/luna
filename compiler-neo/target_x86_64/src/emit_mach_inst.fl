@@ -983,6 +983,14 @@ where
             }
             true
         },
+        .bt_rr64 => {
+            code
+                .try_bt_rr64(
+                    resolve_operand_gpr(func, ops[0usize].*)!,
+                    resolve_operand_gpr(func, ops[1usize].*)!,
+                )!;
+            true
+        },
         .cmp_rr64 => {
             code
                 .try_cmp_rr64(

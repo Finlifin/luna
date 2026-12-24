@@ -818,15 +818,18 @@ where
             let hot? = graph.hot_row(nid) else { continue; }
             continue while hot.flags.is_dead;
             let pkt? = graph.decode_packet(nid) else { continue; }
-            if hot.op == .bool_logic and self.is_branch_only_cmp(ni) {
-                let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
-                if pkt.val_in.len_usize() == 1usize or sub == 0u32 {
-                    if graph.packet_val_in(pkt, 0usize) is cv? do {
-                        if not cv.is_region_arg() and cv.slot_index() < n_nodes {
-                            let cs = cv.slot_index();
-                            self
-                                .node_branch_use_count
-                                .set(cs, self.node_branch_use_count.get(cs).unwrap() + 1u32);
+            if hot.op == .bool_logic and (pkt.val_in.len == 1u32 or graph.packet_aux(pkt, 0usize) == 0u32) {
+                if graph.packet_val_in(pkt, 0usize) is cv? do {
+                    if cv.is_node_out() and cv.slot_index() < n_nodes {
+                        let cs = cv.slot_index();
+                        let producer = graph.hot_row(FlowNodeId.from_index(cs).unwrap()).unwrap();
+                        -- A single-use condition can select its inverse SETcc
+                        -- even when the negation is passed to a join as a value.
+                        if self.is_branch_only_cmp(ni) or (self.node_use_count.get(cs) == 1u32
+                            and producer.region == hot.region
+                            and (producer.op matches .scalar_cmp or .bit_eq or .bit_index))
+                        {
+                            self.node_branch_use_count.set(cs, self.node_branch_use_count.get(cs).unwrap() + 1u32);
                         }
                     }
                 }

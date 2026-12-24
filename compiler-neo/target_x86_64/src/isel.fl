@@ -276,6 +276,7 @@ pub enum X86MachOp {
     vmulpd_yyy = 245,
     vdivps_yyy = 246,
     vdivpd_yyy = 247,
+    bt_rr64 = 248,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -307,6 +308,7 @@ impl X86MachOp {
             .sar_ri8 => "x86.sar_ri8",
             .neg_r64 => "x86.neg_r64",
             .not_r64 => "x86.not_r64",
+            .bt_rr64 => "x86.bt_rr64",
             .cmp_rr64 => "x86.cmp_rr64",
             .cmp_ri32 => "x86.cmp_ri32",
             .test_rr64 => "x86.test_rr64",

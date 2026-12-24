@@ -7,7 +7,7 @@
     - Uses canonical `FlowIntBinOp` and `FlowCmpKind` enums (zero raw `u32` codes).
     - Delegates `shl 32` / `mask32` / `mulhi32` / `mulhi64` to `isel_mulhi`,
       `cmov_select` to `isel_control`, and `simd_byte_lut` to `isel_simd`.
-    - Elides dead `setcc` for branch/cmov-only `scalar_cmp`/`bit_eq` nodes.
+    - Forwards conditions to branches, selects and negations before emitting SETcc.
 -}
 use errors.X86CodegenErr;
 use isel.X86MachOp;
@@ -1965,6 +1965,12 @@ where
         let sub_op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         if pkt.val_in.len_usize() == 1usize or sub_op == 0u32 {
             let forwarded = self.try_forward_condition(lhs_v, out_slot, true)!;
+            if forwarded and not self.is_branch_only_cmp(out_slot)
+                and self.is_branch_only_cmp(lhs_v.slot_index())
+            {
+                self.try_materialize_pending_condition(insts, out_slot)!;
+                return;
+            }
             if self.is_branch_only_cmp(out_slot) {
                 return while forwarded;
                 -- Invert the test of a typed boolean directly. In particular,
@@ -2245,7 +2251,7 @@ where
         }
     }
 
-    -- SHRX and SHR r64, CL only read the low six count bits.
+    -- Register BT and 64-bit shifts only read the low six count bits.
     -- Preserve every scalar producer, peeling only masks and concatenations
     -- whose low six output bits are exactly those of the source.
     fn shift_count_source(
@@ -2264,7 +2270,19 @@ where
             let hot? = graph.hot_row(node) else { break; }
             break while hot.flags.is_dead or hot.flags.is_volatile;
             let pkt? = graph.decode_packet(node) else { break; }
-            if hot.op == .bit_concat and graph.packet_aux(pkt, 0usize).unwrap_or(0u32) >= 6u32 {
+            if hot.op == .int_binary and hot.flags.no_trap and pkt.val_in.len == 2u32
+                and graph.packet_aux(pkt, 0usize) == FlowIntBinOp.bit_and.code()
+            {
+                let a = graph.packet_val_in(pkt, 0usize).unwrap();
+                let b = graph.packet_val_in(pkt, 1usize).unwrap();
+                if builtin.math.bit_and(self.node_const_u64_of(b).unwrap_or(0u64), 63u64) == 63u64 {
+                    v = a;
+                } else if builtin.math.bit_and(self.node_const_u64_of(a).unwrap_or(0u64), 63u64) == 63u64 {
+                    v = b;
+                } else {
+                    break;
+                }
+            } else if hot.op == .bit_concat and graph.packet_aux(pkt, 0usize).unwrap_or(0u32) >= 6u32 {
                 let low? = graph.packet_val_in(pkt, 1usize) else { break; }
                 v = low;
             } else if hot.op == .bit_slice and pkt.val_in.len_usize() == 1usize
@@ -2301,52 +2319,35 @@ where
             return error X86CodegenErr.MalformedFlowGraph;
         }
         let s_r = self.try_get_val_vreg(src_v, RegClass.gpr64)!;
-        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         let feats = self.features.*;
         if hot.op == .bit_index and pkt.val_in.len_usize() >= 2usize {
             let idx_v = graph.packet_val_in(pkt, 1usize).unwrap();
             let count = self.shift_count_source(graph, idx_v);
             let idx_r = self.try_get_val_vreg(count, RegClass.gpr64)!;
+            -- Carry is the selected bit. Defer the test until its sole
+            -- consumer, or materialize it without a fixed RCX on baseline.
+            if not feats.bmi2 or self.is_branch_only_cmp(out_slot) {
+                self.try_register_condition(insts, out_slot, .bt_rr64, s_r, idx_r, .b)!;
+                return;
+            }
+            let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
             let shifted = self.func.try_new_vreg(RegClass.gpr64)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
-            if feats.bmi2 {
-                let sid = self
-                    .func
-                    .try_push_inst(
-                        X86MachOp.shrx_rrr64.code(),
-                        [
-                            MachOperand.def_reg(shifted, RegClass.gpr64),
-                            MachOperand.use_reg(s_r, RegClass.gpr64),
-                            MachOperand.use_reg(idx_r, RegClass.gpr64),
-                        ]
-                            .as_slice(),
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(sid)!;
-            } else {
-                let lt = self.try_copy_gpr(insts, s_r)!;
-                let rt = self.try_copy_gpr(insts, idx_r)!;
-                var sf = MachInstFlags.empty();
-                sf.is_two_addr = true;
-                sf.defs_flags = true;
-                let sid = self
-                    .func
-                    .try_push_inst(
-                        X86MachOp.shr_cl64.code(),
-                        [
-                            MachOperand.def_reg(shifted, RegClass.gpr64),
-                            MachOperand.tied_use(lt, RegClass.gpr64, 0u8),
-                            MachOperand.fixed_use_reg(rt, RegClass.gpr64, PReg.gp(1u8).unwrap()),
-                        ]
-                            .as_slice(),
-                        .flags = sf,
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(sid)!;
+            let sid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.shrx_rrr64.code(),
+                    [
+                        MachOperand.def_reg(shifted, RegClass.gpr64),
+                        MachOperand.use_reg(s_r, RegClass.gpr64),
+                        MachOperand.use_reg(idx_r, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
             }
+            insts.try_push(sid)!;
             let sh_in = self.try_copy_gpr(insts, shifted)!;
             var af = MachInstFlags.empty();
             af.is_two_addr = true;
@@ -2368,6 +2369,7 @@ where
             insts.try_push(aid)!;
             return;
         }
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         if hot.op == .bit_window and pkt.val_in.len_usize() >= 3usize {
             -- Runtime `[lo, hi)`: branchless `(word >> lo) & mask(hi - lo)` with `w==0 => 0`, `w>=64 => u64.MAX`.
             let lo_r = self.try_get_val_vreg(graph.packet_val_in(pkt, 1usize).unwrap(), RegClass.gpr64)!;
@@ -3170,13 +3172,48 @@ where
 
     -- Expose the flag producer and consumer separately so that boolean
     -- join threading can replace SETcc with Jcc before scheduling.
+    fn try_register_condition(
+        *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        slot: usize, op: X86MachOp, lhs: VReg, rhs: VReg, cc: CondCode,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        if self.is_branch_only_cmp(slot) and self.node_use_count.get(slot) == 1u32 {
+            self.try_ensure_node(slot)!;
+            self.node_cmp_lhs.set(slot, lhs);
+            self.node_cmp_rhs.set(slot, rhs);
+            self.node_cmp_cc.set(slot, cc.raw_u8());
+            self.node_cmp_rr_op.set(slot, op);
+            self.node_cmp_active.set(slot, true);
+        } else {
+            self.try_materialize_comparison(insts, slot, op,
+                MachOperand.use_reg(lhs, self.func.vreg_class(lhs).unwrap()),
+                MachOperand.use_reg(rhs, self.func.vreg_class(rhs).unwrap()), cc.raw_u8().as(u32))!;
+        }
+    }
+
+    fn try_materialize_pending_condition(
+        *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>, slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let left = self.node_cmp_lhs.get(slot).unwrap().unwrap();
+        let lhs = MachOperand.use_reg(left, self.func.vreg_class(left).unwrap());
+        let cc = self.node_cmp_cc.get(slot).unwrap().as(u32);
+        let op = self.node_cmp_rr_op.get(slot).unwrap();
+        if self.node_cmp_imm.get(slot).unwrap() is imm? do {
+            let cmp = if op == .cmp_rr32 { X86MachOp.cmp_ri32_w32 } else { X86MachOp.cmp_ri32 }
+            self.try_materialize_comparison(insts, slot, cmp, lhs, MachOperand.imm_i32(imm), cc)!;
+        } else {
+            let right = self.node_cmp_rhs.get(slot).unwrap().unwrap();
+            let rhs = MachOperand.use_reg(right, self.func.vreg_class(right).unwrap());
+            self.try_materialize_comparison(insts, slot, op, lhs, rhs, cc)!;
+        }
+    }
+
     fn try_materialize_comparison(
         *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         slot: usize, op: X86MachOp, lhs: MachOperand, rhs: MachOperand, cc: u32,
     ) -> ![AllocErr, X86CodegenErr] void {
         let dst = self.try_get_node_vreg(slot, RegClass.gpr64)!;
         var flags = MachInstFlags.empty();
-        flags.is_macro_fusible = op != .ucomiss_rr and op != .ucomisd_rr;
+        flags.is_macro_fusible = op matches .cmp_rr32 or .cmp_rr64 or .cmp_ri32 or .cmp_ri32_w32;
         flags.defs_flags = true;
         let cmp = self.func.try_push_inst(op.code(), [lhs, rhs].as_slice(), .flags = flags)! {
             _ => return error X86CodegenErr.MachIrFailure,
@@ -3232,17 +3269,7 @@ where
                 let op = if float_bits == 32u32 { X86MachOp.ucomiss_rr } else { X86MachOp.ucomisd_rr }
                 let a = if swap { r_r } else { l_r }
                 let b = if swap { l_r } else { r_r }
-                if self.is_branch_only_cmp(out_slot) and self.node_use_count.get(out_slot) == 1u32 {
-                    self.try_ensure_node(out_slot)!;
-                    self.node_cmp_lhs.set(out_slot, a);
-                    self.node_cmp_rhs.set(out_slot, b);
-                    self.node_cmp_cc.set(out_slot, cc.raw_u8());
-                    self.node_cmp_rr_op.set(out_slot, op);
-                    self.node_cmp_active.set(out_slot, true);
-                } else {
-                    self.try_materialize_comparison(insts, out_slot, op,
-                        MachOperand.use_reg(a, cls), MachOperand.use_reg(b, cls), cc.raw_u8().as(u32))!;
-                }
+                self.try_register_condition(insts, out_slot, op, a, b, cc)!;
                 return;
             }
             let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
@@ -3352,16 +3379,9 @@ where
                 return;
             }
         }
-        let cmp_imm_op = if is_w32 { X86MachOp.cmp_ri32_w32 } else { X86MachOp.cmp_ri32 }
-        let cmp_rr_op = if is_w32 { X86MachOp.cmp_rr32 } else { X86MachOp.cmp_rr64 }
-
         if rhs_imm_opt is imm? do {
             self.node_cmp_imm.set(out_slot, imm);
             self.node_cmp_rhs.set(out_slot, null);
-            if not branch_only {
-                self.try_materialize_comparison(insts, out_slot, cmp_imm_op,
-                    MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.imm_i32(imm), cc_raw)!;
-            }
         } else {
             let r_raw = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
             let r_r = if is_sub32 and (is_signed_cmp
@@ -3373,10 +3393,9 @@ where
             }
             self.node_cmp_rhs.set(out_slot, r_r);
             self.node_cmp_imm.set(out_slot, null);
-            if not branch_only {
-                self.try_materialize_comparison(insts, out_slot, cmp_rr_op,
-                    MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.use_reg(r_r, RegClass.gpr64), cc_raw)!;
-            }
+        }
+        if not branch_only {
+            self.try_materialize_pending_condition(insts, out_slot)!;
         }
     }
 }

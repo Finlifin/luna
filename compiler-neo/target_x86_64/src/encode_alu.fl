@@ -137,6 +137,22 @@ where
         self.try_alu_rr(false, 0x31u8, dst, src)
     }
 
+    pub fn try_bt_rr64(*self, word: Gpr64, index: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        -- BT r/m64, r64 places the register index in ModRM.reg.
+        self.try_emit_rex_opt(1, index.hi1(), 0, word.hi1(), true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xA3u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(index.low3(), word.low3()).to_u8())!;
+    }
+
     pub fn try_cmp_rr64(*self, lhs: Gpr64, rhs: Gpr64) -> !AllocErr void
     where
         outcomes

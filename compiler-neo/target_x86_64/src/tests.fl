@@ -11335,6 +11335,115 @@ test direct_result_requires_disjoint_private_field_initialization {
     }
 }
 
+test dynamic_bit_conditions_keep_the_index_low_bits_and_carry_polarity {
+    var code = CodeBuffer.new();
+    code.try_bt_rr64(Gpr64.r8, Gpr64.rcx)! { _ => std.panic.panic("encode bt failed"), }
+    code.try_bt_rr64(Gpr64.rax, Gpr64.r10)! { _ => std.panic.panic("encode bt failed"), }
+    assert_bytes_eq(code.as_bytes(), [
+        0x49u8, 0x0Fu8, 0xA3u8, 0xC8u8, 0x4Cu8, 0x0Fu8, 0xA3u8, 0xD0u8,
+    ].as_slice());
+
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    let empty = Slice<StateChainId>.empty();
+    -- Direct and inverted selects, a negated return and a raw baseline
+    -- return. A mask that changes bit five is observable in each case.
+    for mode in 0usize..4usize {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let x = g.alloc_region_arg_val().unwrap();
+        let y = g.alloc_region_arg_val().unwrap();
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p4, owner_node: null, parent: null,
+            args: g.push_extra_words([x.raw_u32(), y.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        var nodes = Vec<u32>.new();
+        let narrow = mode == 1usize or mode == 3usize;
+        let mask = g.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: word,
+            data: if narrow { 31u64 } else { 63u64 },
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(mask.raw_u32());
+        let m = FlowValId.out_at(mask.raw_u32()).unwrap();
+        let index = g.append_node(FlowNodeHotRow {
+            op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: word,
+            data: g.encode_packet([y, m].as_slice(), empty, [word].as_slice(), empty,
+                [FlowIntBinOp.bit_and.code()].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(index.raw_u32());
+        let bit = g.append_node(FlowNodeHotRow {
+            op: .bit_index, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: boolean,
+            data: g.encode_packet([x, FlowValId.out_at(index.raw_u32()).unwrap()].as_slice(),
+                empty, [boolean].as_slice(), empty, Slice<u32>.empty()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(bit.raw_u32());
+        var result = FlowValId.out_at(bit.raw_u32()).unwrap();
+        let invert = mode == 1usize or mode == 2usize;
+        if invert {
+            let flip = g.append_node(FlowNodeHotRow {
+                op: .bool_logic, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: boolean,
+                data: g.encode_packet([result].as_slice(), empty, [boolean].as_slice(), empty, [0u32].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(flip.raw_u32());
+            result = FlowValId.out_at(flip.raw_u32()).unwrap();
+        }
+        if mode < 2usize {
+            let select = g.append_node(FlowNodeHotRow {
+                op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: word,
+                data: g.encode_packet([result, x, y].as_slice(), empty, [word].as_slice(),
+                    empty, [FlowIntBinOp.cmov_select.code()].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(select.raw_u32());
+            result = FlowValId.out_at(select.raw_u32()).unwrap();
+        }
+        let exit = g.append_node(FlowNodeHotRow {
+            op: .early_exit, flags: FlowNodeFlags.PURE_PACKET, region: root,
+            result_ty: if mode < 2usize { word } else { boolean },
+            data: g.encode_packet([result].as_slice(), empty, Slice<TypeId>.empty(), empty, Slice<u32>.empty()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(exit.raw_u32());
+        row.nodes = g.push_extra_words(nodes.as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        let features = if mode == 3usize { IsaFeatureMask.baseline_x86_64() } else { IsaFeatureMask.x86_64_v3() }
+        var mf = lower_flow_to_mach_x86(g.ref, IselConfig { features: features }).unwrap();
+        let _ = eliminate_dead_mach_insts(mf.ref);
+        let body = mf.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+        var tests = 0usize;
+        var consumers = 0usize;
+        var masks = 0usize;
+        for i in 0usize..body.len() {
+            let id = body[i].*;
+            let inst = mf.inst_row(id).unwrap();
+            let op = X86MachOp.from_code(inst.opcode).unwrap();
+            if op == .bt_rr64 {
+                std.panic.assert(inst.flags.defs_flags and not inst.flags.is_macro_fusible);
+                tests += 1usize;
+            }
+            if op == .and_ri32 { masks += 1usize; }
+            if op == .setcc_r8 or op == .cmovcc_rr64 {
+                std.panic.assert(inst.flags.uses_flags);
+                std.panic.assert_eq(op == .cmovcc_rr64, mode < 2usize);
+                let args = mf.inst_operands(id);
+                let cc = if invert { CondCode.ae } else { CondCode.b }
+                std.panic.assert_eq(args[args.len() - 1usize].*.payload, cc.raw_u8().as(u32));
+                consumers += 1usize;
+            }
+        }
+        std.panic.assert_eq(tests, 1usize);
+        std.panic.assert_eq(consumers, 1usize);
+        std.panic.assert_eq(masks, narrow.select(1usize, 0usize));
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(mf.ref, target).unwrap();
+        verify_allocation(mf.ref, target).unwrap();
+    }
+}
+
 test wide_snapshot_defers_distinct_reads_only_in_a_read_only_prefix {
     var pool = SemanticPool.new();
     let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
