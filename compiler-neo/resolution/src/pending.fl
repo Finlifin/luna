@@ -6,7 +6,7 @@
 -}
 use luna_base.{DeclId, ExtraSlice}
 use luna_pool.{InferTermId, MetaId, RawTermTag, TermId, TypeRef, data_is_term}
-use overlay.{Candidate, abstract_head}
+use overlay.{Candidates, abstract_head}
 use search.{Search, TrialErr}
 use solver.{SelectOutcome, TermNormalizer}
 use std.mem.Allocator;
@@ -145,7 +145,7 @@ where
         var pending_depth = 0u32;
         var certain_depth = 0u32;
         var matched = false;
-        var choices = Vec<Candidate>.new();
+        var choices = Candidates {}
         let parallel = self.world.*.lookup(.comptime_trait(iface));
         for layer in 0u8..4u8 {
             break while matched;

@@ -30,7 +30,26 @@ pub enum Protocol {
 
 derive Clone, Copy, Eq, Debug for Protocol;
 
+-- Resource queries use dedicated chains. The staged counterpart of a
+-- trait is keyed by its complete declaration identity, even on collision.
+impl Protocol {
+    fn bucket(self) -> usize {
+        self match {
+            .resource(.copy) => 0usize,
+            .resource(.clone) => 1usize,
+            .resource(.linear) => 2usize,
+            .resource(.once) => 3usize,
+            .resource(.drop) => 4usize,
+            .resource(.send) => 5usize,
+            .resource(.sync) => 6usize,
+            .comptime_trait(d) => 8usize + d.raw_u32().as(usize) % 8usize,
+            _ => 7usize,
+        }
+    }
+}
+
 struct Registration {
+    previous: usize,
     key: Protocol,
     decl: DeclId,
 }
