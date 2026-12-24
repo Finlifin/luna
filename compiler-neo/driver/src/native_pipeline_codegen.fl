@@ -51,6 +51,7 @@ use luna_target_x86_64.{
     emit_mach_func_x86,
     lower_flow_to_mach_x86,
     mark_immediate_remats,
+    try_fold_byte_masks,
     try_thread_boolean_joins,
     try_sink_frame_addresses,
     try_sink_guarded_arithmetic,
@@ -180,6 +181,9 @@ fn compile_flow_to_allocated_mach(
             let dmsg = std.fmt.format("propagate_ssa_mach_copies failed: {}", e'tag_name);
             return error fail_mach_stage(fc, decl, "max-opt copy_prop", dmsg.as_str());
         },
+    }
+    let _ = try_fold_byte_masks(mfunc.ref)! {
+        _ => return error fail_mach_stage(fc, decl, "max-opt byte masks", "mach SSA"),
     }
     let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
     let threaded = try_thread_boolean_joins(mfunc.ref)! {
@@ -491,6 +495,9 @@ fn compile_x86_synth_unit(
     }
     let _cprop = propagate_ssa_mach_copies(mfunc.ref)! {
         _ => return error codegen.failure(fc, decl, "synth copy_prop", sname),
+    }
+    let _ = try_fold_byte_masks(mfunc.ref)! {
+        _ => return error codegen.failure(fc, decl, "synth byte masks", sname),
     }
     let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
     let threaded = try_thread_boolean_joins(mfunc.ref)! {

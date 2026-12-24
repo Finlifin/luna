@@ -1,0 +1,204 @@
+use errors.X86CodegenErr;
+use isel.X86MachOp;
+use luna_base.SymId;
+use luna_mach_ir.{
+    MachBlockId, MachFunc, MachInstFlags, MachInstId, MachOperand, VReg,
+    compute_rflags_live_out, count_vreg_uses, rflags_live_before,
+}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+struct ByteMask {
+    vector: VReg,
+    pos: usize,
+}
+
+derive Copy, Clone for ByteMask;
+
+pure fn vector_op(code: u16) -> ?X86MachOp {
+    return X86MachOp.vpand_yyy while code == X86MachOp.and_rr64.code() or code == X86MachOp.and_rr32.code();
+    return X86MachOp.vpor_yyy while code == X86MachOp.or_rr64.code() or code == X86MachOp.or_rr32.code();
+    return X86MachOp.vpxor_yyy while code == X86MachOp.xor_rr64.code() or code == X86MachOp.xor_rr32.code();
+    null
+}
+
+-- Extracting the high bit of each byte commutes with AND, OR and XOR.
+-- YMM VPMOVMSKB already zeros the upper half of the scalar register.
+-- Keep each input private so that the following SSA DCE can discard
+-- the old extractions and their two-address copies.
+pub fn try_fold_byte_masks(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    return false while not func.ssa_valid.* or not func.edits.is_empty()
+        or not func.edge_copies.is_empty() or not func.vreg_assigned.is_empty();
+    let extract = X86MachOp.vpmovmskb_ry.code();
+    var n = 0usize;
+    let opcodes = func.opcodes();
+    for i in 0usize..opcodes.len() {
+        if opcodes[i].* == extract {
+            n += 1usize;
+            break while n == 2usize;
+        }
+    }
+    return false while n < 2usize;
+    let uses = count_vreg_uses(func);
+    let live_out = compute_rflags_live_out(func);
+    var masks = Vec<?ByteMask, .A = A, .allocator = alloc>.new();
+    for _ in 0usize..uses.len() { masks.try_push(null)!; }
+    var live = Vec<bool, .A = A, .allocator = alloc>.new();
+    var changed = false;
+    for bi in 0usize..func.block_count() {
+        let block = func.blocks.get(bi).unwrap().insts;
+        let start = block.start_usize();
+        let end = block.end_usize();
+        var after = live_out.get(bi).unwrap();
+        live.clear();
+        var k = end;
+        while k > start {
+            k -= 1usize;
+            live.try_push(after)!;
+            let id = func.block_insts.get(k).unwrap();
+            after = rflags_live_before(func.inst_row(id).unwrap(), func.inst_operands(id), after);
+        }
+        var floor = start;
+        for pos in start..end {
+            let id = func.block_insts.get(pos).unwrap();
+            let row = func.inst_row(id).unwrap();
+            let f = row.flags;
+            if f.is_call or f.is_terminator or f.has_side_effect {
+                floor = pos + 1usize;
+                continue;
+            }
+            continue while f.has_mem_read or f.has_mem_write or f.uses_flags or row.mem_chain != 0u16;
+            let ops = func.inst_operands(id);
+            continue while ops.len() < 2usize or ops[0usize].*.role != .def_vreg
+                or ops[0usize].*.reg_class != .gpr64;
+            let dst = ops[0usize].*.as_vreg().unwrap();
+            let private_result = uses.get(dst.index()).unwrap() == 1u32;
+            if ops.len() == 2usize {
+                continue while not private_result or ops[1usize].*.role != .use_vreg
+                    or f.defs_flags or f.is_macro_fusible;
+                let src = ops[1usize].*.as_vreg().unwrap();
+                if row.opcode == extract and ops[1usize].*.reg_class == .vec256 {
+                    masks.set(dst.index(), ByteMask { vector: src, pos: pos });
+                } else if (row.opcode == X86MachOp.mov_rr64.code() or row.opcode == X86MachOp.mov_rr32.code())
+                    and ops[1usize].*.reg_class == .gpr64 {
+                    let input? = masks.get(src.index()).unwrap() else { continue; }
+                    continue while input.pos < floor or input.pos >= pos;
+                    masks.set(dst.index(), ByteMask { vector: input.vector, pos: pos });
+                }
+                continue;
+            }
+            continue while ops.len() != 3usize or live.get(end - 1usize - pos).unwrap()
+                or not (ops[1usize].*.role matches .tied_use_vreg or .use_vreg)
+                or ops[2usize].*.role != .use_vreg
+                or ops[1usize].*.reg_class != .gpr64 or ops[2usize].*.reg_class != .gpr64;
+            let op? = vector_op(row.opcode) else { continue; }
+            let lhs? = masks.get(ops[1usize].*.as_vreg().unwrap().index()).unwrap() else { continue; }
+            let rhs? = masks.get(ops[2usize].*.as_vreg().unwrap().index()).unwrap() else { continue; }
+            continue while lhs.pos < floor or rhs.pos < floor or lhs.pos >= pos or rhs.pos >= pos
+                or pos - lhs.pos > 24usize or pos - rhs.pos > 24usize;
+            let later = if lhs.pos > rhs.pos { lhs.pos } else { rhs.pos }
+            let span = func.debug_spans.get(id.index()).unwrap();
+            let tmp = func.try_new_vreg(.vec256)! { _ => return error X86CodegenErr.MachIrFailure, }
+            let logic = func.try_push_inst(op.code(), [
+                MachOperand.def_reg(tmp, .vec256), MachOperand.use_reg(lhs.vector, .vec256),
+                MachOperand.use_reg(rhs.vector, .vec256),
+            ].as_slice(), .span = span)! { _ => return error X86CodegenErr.MachIrFailure, }
+            let result = func.try_push_inst(extract, [
+                MachOperand.def_reg(dst, .gpr64), MachOperand.use_reg(tmp, .vec256),
+            ].as_slice(), .span = span)! { _ => return error X86CodegenErr.MachIrFailure, }
+            func.block_insts.set(later, logic);
+            func.block_insts.set(pos, result);
+            if private_result { masks.set(dst.index(), ByteMask { vector: tmp, pos: pos }); }
+            changed = true;
+        }
+    }
+    changed
+}
+
+test private_byte_masks_fold_unless_scalar_flags_or_inputs_escape {
+    for mode in 0usize..7usize {
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let exit = f.add_block().unwrap();
+        let a = f.new_vreg(.vec256).unwrap();
+        let b = f.new_vreg(.vec256).unwrap();
+        let x = f.new_vreg(.gpr64).unwrap();
+        let y = f.new_vreg(.gpr64).unwrap();
+        let t = f.new_vreg(.gpr64).unwrap();
+        let z = f.new_vreg(.gpr64).unwrap();
+        let param = f.new_vreg(.gpr64).unwrap();
+        let extract = X86MachOp.vpmovmskb_ry.code();
+        let left = f.push_inst(extract, [
+            MachOperand.def_reg(x, .gpr64), MachOperand.use_reg(a, .vec256),
+        ].as_slice()).unwrap();
+        let right = f.push_inst(extract, [
+            MachOperand.def_reg(y, .gpr64), MachOperand.use_reg(b, .vec256),
+        ].as_slice()).unwrap();
+        var copy = MachInstFlags.empty();
+        copy.is_copy = true;
+        let tmp = f.push_inst(X86MachOp.mov_rr64.code(), [
+            MachOperand.def_reg(t, .gpr64), MachOperand.use_reg(x, .gpr64),
+        ].as_slice(), .flags = copy).unwrap();
+        var flags = MachInstFlags.empty();
+        flags.defs_flags = true;
+        flags.is_two_addr = true;
+        flags.has_side_effect = mode == 6usize;
+        let scalar = mode match {
+            0usize => X86MachOp.and_rr64,
+            1usize => X86MachOp.xor_rr32,
+            _ => X86MachOp.or_rr64,
+        }
+        let calc = f.push_inst(scalar.code(), [
+            MachOperand.def_reg(z, .gpr64), MachOperand.tied_use(t, .gpr64, 0u8),
+            MachOperand.use_reg(y, .gpr64),
+        ].as_slice(), .flags = flags).unwrap();
+        var branch = MachInstFlags.empty();
+        branch.is_terminator = true;
+        let jmp = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(exit)].as_slice(),
+            .flags = branch).unwrap();
+        let edge_value = mode match {
+            4usize => x,
+            5usize => y,
+            _ => z,
+        }
+        f.set_block_contents(entry, [left, right, tmp, calc, jmp].as_slice(), [a, b].as_slice(),
+            [exit].as_slice(), Slice<MachBlockId>.empty(), [edge_value].as_slice()).unwrap();
+        branch.uses_flags = mode == 3usize;
+        let ret = f.push_inst(X86MachOp.ret.code(), [MachOperand.use_reg(param, .gpr64)].as_slice(),
+            .flags = branch).unwrap();
+        f.set_block_contents(exit, [ret].as_slice(), [param].as_slice(), Slice<MachBlockId>.empty(),
+            [entry].as_slice(), Slice<VReg>.empty()).unwrap();
+        let folded = try_fold_byte_masks(f.ref)! { _ => std.panic.panic("byte mask fold failed"), }
+        std.panic.assert_eq(folded, mode < 3usize);
+        let insts = f.block_inst_slice(entry);
+        if folded {
+            let vector = mode match {
+                0usize => X86MachOp.vpand_yyy,
+                1usize => X86MachOp.vpxor_yyy,
+                _ => X86MachOp.vpor_yyy,
+            }
+            std.panic.assert_eq(f.inst_row(insts[2usize].*).unwrap().opcode, vector.code());
+            std.panic.assert_eq(f.inst_row(insts[3usize].*).unwrap().opcode, extract);
+            let args = f.inst_operands(insts[2usize].*);
+            let mask = f.inst_operands(insts[3usize].*);
+            std.panic.assert_eq(args[1usize].*.as_vreg().unwrap(), a);
+            std.panic.assert_eq(args[2usize].*.as_vreg().unwrap(), b);
+            std.panic.assert_eq(mask[1usize].*.as_vreg().unwrap(), args[0usize].*.as_vreg().unwrap());
+            std.panic.assert_eq(mask[0usize].*.as_vreg().unwrap(), z);
+        } else {
+            std.panic.assert_eq(insts[2usize].*, tmp);
+            std.panic.assert_eq(insts[3usize].*, calc);
+        }
+    }
+}

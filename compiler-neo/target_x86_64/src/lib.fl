@@ -3,6 +3,7 @@
 -}
 pub use schedule.{x86_post_ra_desc, x86_pre_ra_latency}
 pub use abi.{AbiRegSpec, CallingConv, OsdcContextLayout, gp_mask_2, gp_mask_6}
+pub use mask_logic.try_fold_byte_masks;
 pub use branch_threading.try_thread_boolean_joins;
 pub use guard_sink.{try_sink_frame_addresses, try_sink_guarded_arithmetic}
 pub use crocus_rules.{BUILTIN_CROCUS_RULE_COUNT, CrocusRule, builtin_crocus_rules, count_enabled_rules}

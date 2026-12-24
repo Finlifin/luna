@@ -128,8 +128,12 @@ pub fn compute_rflags_live_out(
     live_out
 }
 
+pub fn rflags_live_before(row: MachInstHotRow, ops: Slice<MachOperand>, after: bool) -> bool {
+    inst_uses_flags(row, ops) or (after and not inst_writes_flags(row, ops))
+}
+
 -- Count uses of every VReg across all live block instructions and CFG edge arguments.
-fn count_vreg_uses(
+pub fn count_vreg_uses(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> Vec<u32> where A :- Allocator, quote alloc: lift *A {
     let vc = func.vreg_count();
