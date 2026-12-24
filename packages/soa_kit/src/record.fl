@@ -28,6 +28,9 @@ pub trait SoaRecord {
     fn soa_is_all_zst() -> bool;
     fn soa_block_layout(cap: usize) -> ?Layout;
     fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize;
+    fn soa_col_offset(cap: usize, comptime field: Symbol) -> usize {
+        Self.soa_col_offset_by_name(cap, field'tag_name)
+    }
     fn soa_copy_columns(new_base: *u8, new_cap: usize, old_base: ?*u8, old_cap: usize, len: usize);
     fn soa_drop_columns(base: ?*u8, cap: usize, start: usize, end: usize);
     fn soa_scatter_row(base: ?*u8, cap: usize, index: usize, value: Self);
@@ -68,6 +71,24 @@ where
         }
         let total? = align_up_checked(off, max_align) else { return null; }
         make_layout(total, max_align)
+    }
+
+    -- Pick the column at specialization. Only the capacity and the
+    -- layout of preceding fields contribute to the runtime address.
+    ^attrs.compilation.inline_always
+    fn soa_col_offset(cap: usize, comptime field: Symbol) -> usize {
+        const names = meta.reflection.struct_field_names(Self);
+        const fields = meta.reflection.struct_field_types(Self);
+        var off: usize = 0usize;
+        inline for i in 0..names.len() {
+            const F = fields[i];
+            const sym = names[i];
+            inline if field == sym {
+                return align_up_validated(off, Type.align_of(F));
+            }
+            off = step_offset<F>(off, cap);
+        }
+        std.process.abort()
     }
 
     ^attrs.compilation.inline_always

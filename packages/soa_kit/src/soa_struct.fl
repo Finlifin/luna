@@ -271,8 +271,8 @@ where
     pub fn clear(*self) = self.truncate(0usize);
 
     ^attrs.compilation.inline_always
-    fn col_offset_for(*self, name: str) -> usize {
-        T.soa_col_offset_by_name(self.raw_cap.*, name)
+    fn col_offset_for(*self, comptime field: Symbol) -> usize {
+        T.soa_col_offset(self.raw_cap.*, field)
     }
 
     ^attrs.compilation.inline_always
@@ -280,7 +280,7 @@ where
     where
         requires Type.predicates.has_field(T, field),
     {
-        let off = self.col_offset_for(field'tag_name);
+        let off = self.col_offset_for(field);
         layout_col_base_ptr<meta.structs.FieldType(T, field)>(self.data_ptr(), off)
     }
 
@@ -289,7 +289,7 @@ where
     where
         requires Type.predicates.has_field(T, field),
     {
-        let off = self.col_offset_for(field'tag_name);
+        let off = self.col_offset_for(field);
         col_slice_at<meta.structs.FieldType(T, field)>(self.data_ptr(), off, self.raw_len.*)
     }
 
@@ -299,7 +299,7 @@ where
         requires Type.predicates.has_field(T, field),
     {
         return null while index >= self.raw_len.*;
-        let off = self.col_offset_for(field'tag_name);
+        let off = self.col_offset_for(field);
         col_ptr_at<meta.structs.FieldType(T, field)>(self.data_ptr(), off, index)
     }
 
@@ -312,7 +312,7 @@ where
             retire_value(value);
             return false;
         }
-        let off = self.col_offset_for(field'tag_name);
+        let off = self.col_offset_for(field);
         col_replace_at(self.data_ptr(), off, index, value);
         true
     }
@@ -323,7 +323,8 @@ where
         requires Type.predicates.has_field(T, field),
         requires meta.structs.FieldType(T, field) :- Copy,
     {
-        self.col(field).get(index)
+        let ptr = self.col_ptr(field, index)?;
+        ptr.*
     }
 }
 
