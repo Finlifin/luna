@@ -14364,7 +14364,7 @@ test simd_private_packets_require_an_exact_dominating_store {
     let cold = FlowNodeColdRow {
         span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
     }
-    for mode in 0usize..8usize {
+    for mode in 0usize..11usize {
         var g = FlowGraph.new(test_phys_key(172u32), SymId.empty);
         let io = [StateChainId.root_io];
         let none = Slice<StateChainId>.empty();
@@ -14389,8 +14389,32 @@ test simd_private_packets_require_an_exact_dominating_store {
                 [SimdSubOp.splat.code(), 8u32, 32u32, 0u32].as_slice()),
         }, cold, RuntimeEnvId.empty);
         let vector = FlowValId.out_at(splat.raw_u32()).unwrap();
+        let arm_shape = FlowRegionRow {
+            kind: .gamma, purity_bound: .p3, owner_node: null, parent: root,
+            args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY, state_in: state, state_out: state,
+            nodes: ExtraSlice.EMPTY,
+        }
+        var branch = slot;
+        var yes = root;
+        var no = root;
+        if mode >= 8usize {
+            branch = g.append_node(FlowNodeHotRow {
+                op: .gamma_branch, flags: FlowNodeFlags.STATEFUL_PACKET, region: root,
+                result_ty: ty, data: 0u64,
+            }, cold, RuntimeEnvId.empty);
+            var arm = arm_shape;
+            arm.owner_node = branch;
+            yes = g.append_region(arm);
+            no = g.append_region(arm);
+            var branch_hot = g.hot_row(branch).unwrap();
+            branch_hot.data = g.encode_packet(
+                [byte].as_slice(), io.as_slice(), [ty].as_slice(), io.as_slice(),
+                [yes.raw_u32(), no.raw_u32()].as_slice(),
+            );
+            expect_flow_void(g.try_update_hot_row(branch, branch_hot));
+        }
         let store = g.append_node(FlowNodeHotRow {
-            op: .simd_mem, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            op: .simd_mem, flags: FlowNodeFlags.STATEFUL_PACKET, region: yes, result_ty: ty,
             data: g.encode_packet([ptr, if mode == 7usize { byte } else { vector }].as_slice(),
                 io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
                 [SimdMemMode.storeu.code(), 32u32, 32u32].as_slice()),
@@ -14407,20 +14431,48 @@ test simd_private_packets_require_an_exact_dominating_store {
         let masked_in = [ptr, byte, vector];
         let read = g.append_node(FlowNodeHotRow {
             op: .simd_mem, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 5usize),
-            region: root, result_ty: ty,
+            region: if mode == 9usize { no } else { yes }, result_ty: ty,
             data: g.encode_packet(if masked { masked_in.as_slice() } else { full_in.as_slice() },
                 io.as_slice(), [ty].as_slice(), io.as_slice(), [read_mode.code(), width, off, 8u32].as_slice()),
         }, cold, RuntimeEnvId.empty);
         let mut_addr = if mode == 6usize { ptr } else { FlowValId.out_at(read.raw_u32()).unwrap() }
         var row = g.region_row(root).unwrap();
-        row.nodes = g.push_extra_words([
-            slot.raw_u32(), fill.raw_u32(), splat.raw_u32(), store.raw_u32(), read.raw_u32(),
-        ].as_slice());
-        row.results = g.push_extra_words([mut_addr.raw_u32()].as_slice());
+        if mode >= 8usize {
+            row.nodes = g.push_extra_words([
+                slot.raw_u32(), fill.raw_u32(), splat.raw_u32(), branch.raw_u32(),
+            ].as_slice());
+            row.results = g.push_extra_words([FlowValId.out_at(branch.raw_u32()).unwrap().raw_u32()].as_slice());
+            var left = g.region_row(yes).unwrap();
+            var right = g.region_row(no).unwrap();
+            let forwarded = g.push_extra_words([vector.raw_u32()].as_slice());
+            let loaded = g.push_extra_words([mut_addr.raw_u32()].as_slice());
+            if mode == 9usize {
+                -- The store in the other arm cannot dominate this load.
+                left.nodes = g.push_extra_words([store.raw_u32()].as_slice());
+                right.nodes = g.push_extra_words([read.raw_u32()].as_slice());
+                left.results = forwarded;
+                right.results = loaded;
+            } else {
+                left.nodes = if mode == 10usize {
+                    g.push_extra_words([read.raw_u32(), store.raw_u32()].as_slice())
+                } else {
+                    g.push_extra_words([store.raw_u32(), read.raw_u32()].as_slice())
+                }
+                left.results = loaded;
+                right.results = forwarded;
+            }
+            expect_flow_void(g.try_update_region_row(yes, left));
+            expect_flow_void(g.try_update_region_row(no, right));
+        } else {
+            row.nodes = g.push_extra_words([
+                slot.raw_u32(), fill.raw_u32(), splat.raw_u32(), store.raw_u32(), read.raw_u32(),
+            ].as_slice());
+            row.results = g.push_extra_words([mut_addr.raw_u32()].as_slice());
+        }
         expect_flow_void(g.try_update_region_row(root, row));
         let report = promote_stack_slots_to_ssa(g.ref).unwrap();
-        if mode == 0usize {
-            let results = g.region_row(root).unwrap().results;
+        if mode == 0usize or mode == 8usize {
+            let results = g.region_row(yes).unwrap().results;
             std.panic.assert_eq(g.extra_word(results.start_usize()).unwrap(), vector.raw_u32());
             std.panic.assert_eq(report.loads_eliminated, 1u32);
             std.panic.assert_eq(report.stores_eliminated, 1u32);

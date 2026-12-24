@@ -19,6 +19,7 @@ struct Backing {
     size: u32,
     width: u32,
     chain: StateChainId,
+    region: FlowRegionId,
     first: usize,
     valid: bool = true,
     observed: bool = false,
@@ -85,16 +86,19 @@ fn try_promote_simd_slots(
 ) -> ![AllocErr, FlowErr] Mem2RegReport
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
-    let entry = graph.region_row(root).unwrap();
+    let ops = graph.ops_slice();
     var objects = Vec<Backing, .A = A, .allocator = alloc>.new();
     var owners = Vec<?usize, .A = A, .allocator = alloc>.new();
     var definitions = Vec<?FlowValId, .A = A, .allocator = alloc>.new();
     let n = graph.node_count();
     -- Delay the node-index allocation until a direct candidate is found.
-    for pos in entry.nodes.start_usize()..entry.nodes.end_usize() {
-        let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+    -- Slots are allocated at entry, while their packet operations may
+    -- all execute inside one branch arm or one loop body.
+    for i in 0usize..n {
+        continue while ops[i].* != .simd_mem;
+        let id = FlowNodeId.from_index(i).unwrap();
         let hot = graph.hot_row(id).unwrap();
-        continue while hot.flags.is_dead or hot.op != .simd_mem or hot.flags.is_volatile;
+        continue while hot.flags.is_dead or hot.flags.is_volatile;
         let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
         continue while graph.packet_aux(pkt, 0usize) != SimdMemMode.storeu.code();
         let ptr? = graph.packet_val_in(pkt, 0usize) else { continue; }
@@ -116,20 +120,21 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         }
         owners.set(idx, objects.len());
         objects.try_push(Backing {
-            size: row.data.as(u32), width: width, chain: chain, first: definitions.len(),
+            size: row.data.as(u32), width: width, chain: chain, region: hot.region, first: definitions.len(),
         })!;
         for _ in 0usize..(row.data.as(usize) / width.as(usize)) { definitions.try_push(null)!; }
     }
     return Mem2RegReport.EMPTY while objects.is_empty();
 
-    -- Discover transparent pointer carriers in program order. Unknown
+    -- Discover transparent pointer carriers in node order. Unknown
     -- projections will reject their base in the complete use scan.
-    for pos in entry.nodes.start_usize()..entry.nodes.end_usize() {
-        let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+    for i in 0usize..n {
+        let op = ops[i].*;
+        continue while op != .record_make and op != .field_get;
+        let id = FlowNodeId.from_index(i).unwrap();
         let hot = graph.hot_row(id).unwrap();
         continue while hot.flags.is_dead or not hot.flags.is_packet or hot.flags.is_volatile
-            or hot.flags.has_state_edge or not hot.flags.no_trap
-            or (hot.op != .record_make and hot.op != .field_get);
+            or hot.flags.has_state_edge or not hot.flags.no_trap;
         let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
         let addr? = graph.packet_val_in(pkt, 0usize) else { continue; }
         continue while not addr.is_node_out();
@@ -161,7 +166,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 let obj = objects[index].*;
                 continue while not obj.valid;
                 continue while owners[id.index()].* == index;
-                if rid != root or k != 0usize or hot.op != .simd_mem or hot.flags.is_volatile
+                if rid != obj.region or k != 0usize or hot.op != .simd_mem or hot.flags.is_volatile
                     or not graph.env_of(id).unwrap().is_empty() {
                     objects[index].valid.* = false;
                     continue;
