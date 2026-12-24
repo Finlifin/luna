@@ -1534,3 +1534,59 @@ test a_whole_stack_slot_cannot_be_an_interior_field_of_a_buffer_element {
         );
     }
 }
+
+test connected_pointer_fields_preserve_the_loaded_source_and_local_lifetime {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    let item = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(item, [ptr, TermId.ty_usize].as_slice()));
+    let record = fc.pool.alloc_term(RawTermTag.nominal_nullary, item.raw_u32());
+    var b = BodyIrBuilder.new(fc.decls.add());
+    let x = b.push_local(param(TypeRef.pure_core(ptr))).unwrap();
+    var meta = param(TypeRef.pure_core(record));
+    meta.is_param = false;
+    let slot = b.push_local(meta).unwrap();
+    meta.ty = TypeRef.pure_core(TermId.ty_u8);
+    let byte = b.push_local(meta).unwrap();
+    let id = b.local_read(x).unwrap();
+    let body = b.finish(id).unwrap();
+    let base = Place.local(body.ref, slot).unwrap();
+    let borrowed = base.project(0u32, id).unwrap().pointee(id).unwrap();
+    let owned = base.project(1u32, id).unwrap().pointee(id).unwrap();
+    let local = Place.local(body.ref, byte).unwrap();
+    let arg = Place.local(body.ref, x).unwrap();
+    var lookup = oracle.Oracle {}
+    var transfer = memory_effects.Analysis {
+        fc: fc,
+        body: body.ref,
+        oracle: lookup.ref,
+        root: id,
+        output: memory_effects.MemoryEffects {
+            resources: graphs.ResourceGraph {},
+            calls: oracle.Behavior.identity(),
+            callsite_behaviors: Vec<u32>.new(),
+        },
+    }
+    var graph = graphs.DependencyGraph {}
+    for source in [arg, local] {
+        graph.reset(.local(slot));
+        graph.depend(.local(slot), source);
+        var paths = Vec<Place>.new();
+        paths.push(borrowed);
+        paths.push(owned);
+        paths.push(base);
+        let resolved = transfer.connected_origins(graph.ref, id, paths).unwrap();
+        std.panic.assert(resolved.len() == 3usize);
+        std.panic.assert(resolved.get(0usize).unwrap() == source);
+        std.panic.assert(resolved.get(1usize).unwrap() == owned);
+        std.panic.assert(resolved.get(2usize).unwrap() == base);
+        let escaped = Fact { action: .connect, place: resolved.get(0usize).unwrap(), target: Place.EXTERNAL }
+        let check = transfer.output.resources.record(escaped, id);
+        if source == local {
+            std.panic.assert(check matches error VerifyErr.StackEscape(_));
+        } else {
+            std.panic.assert(check.is_ok());
+        }
+    }
+}

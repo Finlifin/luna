@@ -1284,6 +1284,53 @@ impl Analysis {
         element_origins.dependency_free(self.fc.*, ty)
     }
 
+    -- A connection of a loaded pointer retains the value held by the
+    -- field. It does not take the address of its enclosing local. Only
+    -- actual pointer fields qualify: an integer-backed allocation still
+    -- belongs to the local descriptor and expires on its destruction.
+    fn connected_origins(*self, graph: *DependencyGraph, id: ExprId, paths: Vec<Place>) -> !VerifyErr Vec<Place> {
+        var expanded = Vec<Place>.new();
+        for i in 0usize..paths.len() {
+            let p = paths.get(i).unwrap();
+            if p.root == .stack and p.depth == 1u32 and p.indirect == 1u32
+                and p.field_from_end(0u32) == 0u32 and p.projection.is_none()
+            {
+                let slot = LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!;
+                let meta = self.body.*.locals_slice().get(slot.index()).ok_or(VerifyErr.CfgMalformed)!;
+                if meta.is_param or meta.is_env_param {
+                    let origins = graph.origins(.local(slot), id)!;
+                    if origins.is_empty() {
+                        expanded.push(Place.local(self.body.*, slot)!);
+                    } else {
+                        expanded.extend_from_slice(origins.as_slice());
+                    }
+                    continue;
+                }
+            }
+            if p.root == .stack and p.depth > 1u32 and p.indirect == 1u32
+                and p.field_from_end(0u32) == 0u32 and p.projection.is_none()
+            {
+                let slot = LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!;
+                let field = p.prefix(p.depth - 1u32, id)!;
+                var storage = alias_domain.PlaceStorage {}
+                if alias_domain.resolve_place_storage(self.fc.*, self.body.*, field, storage.ref, .allow_stack = true) {
+                    if storage.region is .direct_slot { ty, ... } do {
+                        let value = alias_domain.resolve_in_env(self.fc.*.pool, ty, storage.env.as_slice());
+                        if value.tag == .pointer {
+                            let origins = graph.origins(.local(slot), id, .component = p)!;
+                            if not origins.is_empty() {
+                                expanded.extend_from_slice(origins.as_slice());
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            expanded.push(p);
+        }
+        expanded
+    }
+
     fn relocate(
         *self,
         graph: *DependencyGraph,
@@ -1310,6 +1357,8 @@ impl Analysis {
         {
             let input = site.argument(self.body.*, f.place.ordinal.as(usize))!;
             graph.origins(.register(input), id, .component = f.place)!
+        } else if f.action == .connect and f.place.indirect != 0u32 {
+            self.connected_origins(graph, id, self.origins(graph, site, id, f.place)!)!
         } else {
             self.origins(graph, site, id, f.place)!
         }
