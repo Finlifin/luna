@@ -628,7 +628,7 @@ where
                 pipeline_session
                     .hydrate_single_file(
                         hydration.ref, u_range, scope.ref,
-                        fc.strings,
+                        fc,
                         u_file,
                         u_pkg,
                         u_mod,
@@ -636,7 +636,7 @@ where
                         sources,
                         project.original_files.*,
                     )!;
-            pipeline_session.insert_sorted_hir(fc, all_files.ref, all_ranges.ref, u_hir, u_range);
+            pipeline_session.insert_sorted_hir(all_files.ref, all_ranges.ref, u_hir, u_range);
             upstream_files[ui].hydrated.* = true;
         }
     }

@@ -234,7 +234,6 @@ fn find_range_index(ranges: Slice<ExtraSlice>, id: DeclId) -> ?usize {
 }
 
 fn insert_sorted_hir(
-    fc: *Fcu,
     files: *Vec<luna_hir.FileHir>,
     ranges: *Vec<ExtraSlice>,
     hir: luna_hir.FileHir,
@@ -254,9 +253,6 @@ fn insert_sorted_hir(
         return while ranges[pos].len.* == range.len;
         pos += 1usize;
     }
-    -- Hydrated syntax can supply default arguments and operator names
-    -- to another unit. Intern decoded tokens before publishing the HIR.
-    luna_elab.prepare_literals(fc, luna_elab.UnitInput.new(hir.ref, range).unwrap());
     let _ = files.insert(pos, hir);
     let _ = ranges.insert(pos, range);
 }
@@ -296,7 +292,7 @@ fn cached_template(
 fn hydrate_single_file(
     index: *HydrationIndex, range: ExtraSlice,
     scope: *luna_resolve.ResolvedPackageSet,
-    pool: *luna_base.StringPool,
+    fc: *Fcu,
     file: source_map.FileId,
     pkg: luna_base.PackageId,
     module: luna_base.ModuleId,
@@ -304,7 +300,11 @@ fn hydrate_single_file(
     sources: ?*source_map.SourceMap,
     original_files: usize,
 ) -> !DriverErr luna_hir.FileHir {
+    -- The publisher prepares every template before sealing the complete
+    -- symbol remap. A hit has already interned decoded strings and operator
+    -- suffixes. Only regenerated syntax needs a second preparation pass.
     if cached_template(index, range, file, pkg, module) is recovered? do { return recovered; }
+    let pool = fc.strings;
     let text = read_upstream_text(sources, path, original_files)!;
     var scratch = source_map.SourceMap.new(.first_file = file);
     let placed = scratch.add(path, text.as_str());
@@ -313,7 +313,9 @@ fn hydrate_single_file(
         _ => return error DriverErr.CompilationFailed,
     }
     var tree = frontend.parse(tokens.ref, pool, diags.ref);
-    lowering.lower(tree.ref, scope, pool, pkg, module, diags.ref)
+    let hir = lowering.lower(tree.ref, scope, pool, pkg, module, diags.ref);
+    luna_elab.prepare_literals(fc, luna_elab.UnitInput.new(hir.ref, range).unwrap());
+    hir
 }
 
 fn collect_term_decls(
@@ -636,7 +638,7 @@ fn hydrate_closure(
                 let hir =
                     hydrate_single_file(
                         index, entry_range, scope,
-                        fc.strings,
+                        fc,
                         entry_file,
                         entry_pkg,
                         entry_mod,
@@ -652,7 +654,7 @@ fn hydrate_closure(
                     queue.ref,
                     null,
                 );
-                insert_sorted_hir(fc, files, ranges, hir, entry_range);
+                insert_sorted_hir(files, ranges, hir, entry_range);
                 upstream_files[fidx].hydrated.* = true;
                 upstream_files[fidx].body_scanned.* = include_runtime_bodies;
                 added = true;
@@ -700,7 +702,7 @@ fn hydrate_closure(
                     let u_hir =
                         hydrate_single_file(
                             index, u_range, scope,
-                            fc.strings,
+                            fc,
                             u_file,
                             u_pkg,
                             u_mod,
@@ -716,7 +718,7 @@ fn hydrate_closure(
                         queue.ref,
                         null,
                     );
-                    insert_sorted_hir(fc, files, ranges, u_hir, u_range);
+                    insert_sorted_hir(files, ranges, u_hir, u_range);
                     upstream_files[ui].hydrated.* = true;
                     upstream_files[ui].body_scanned.* = include_runtime_bodies;
                     added = true;
@@ -734,7 +736,7 @@ fn hydrate_closure(
                 let u_hir =
                     hydrate_single_file(
                         index, u_range, scope,
-                        fc.strings,
+                        fc,
                         u_file,
                         u_pkg,
                         u_mod,
@@ -750,7 +752,7 @@ fn hydrate_closure(
                     queue.ref,
                     null,
                 );
-                insert_sorted_hir(fc, files, ranges, u_hir, u_range);
+                insert_sorted_hir(files, ranges, u_hir, u_range);
                 upstream_files[ui].hydrated.* = true;
                 upstream_files[ui].body_scanned.* = include_runtime_bodies;
                 added = true;
@@ -770,7 +772,7 @@ fn hydrate_closure(
                 }
                 register_derived_links(candidate.ref, range, links);
                 scan_hir_refs(candidate.ref, links.as_slice(), upstream_decl_end, include_runtime_bodies, queue.ref, null);
-                insert_sorted_hir(fc, files, ranges, candidate, range);
+                insert_sorted_hir(files, ranges, candidate, range);
                 upstream_derived[di].hydrated.* = true;
                 upstream_derived[di].body_scanned.* = include_runtime_bodies;
                 added = true;
@@ -794,7 +796,8 @@ fn hydrate_closure(
                         queue.ref,
                         null,
                     );
-                    insert_sorted_hir(fc, files, ranges, candidate, derived_range);
+                    luna_elab.prepare_literals(fc, luna_elab.UnitInput.new(candidate.ref, derived_range).unwrap());
+                    insert_sorted_hir(files, ranges, candidate, derived_range);
                     upstream_derived[di].hydrated.* = true;
                     upstream_derived[di].body_scanned.* = include_runtime_bodies;
                     added = true;
