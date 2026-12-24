@@ -1454,7 +1454,7 @@ impl Analysis {
                     self.check_mutation(id, p)!;
                 }
 
-                self.output.resources.record(relocated, id, .receiver_read = direct, .fc = self.fc.*)!;
+                self.output.resources.record(relocated, id, .receiver_read = direct, .fc = self.fc.*, .body = self.body.*)!;
                 if relocated.action matches .write or .move or .kill or .connect {
                     pending.push(relocated);
                 }
@@ -1750,11 +1750,28 @@ impl Analysis {
             }
 
             for i in 0usize..site.count() {
+                let actual = site.argument(self.body.*, i)!;
+                -- Stage a substituted allocation kill alongside the other
+                -- formal facts. All arguments must observe the entry state.
+                -- An erased callable can hide a specialized generic body.
+                -- Without a declaration, retain the same invalidation.
+                if (site.callee.is_none() and not observe and not projected)
+                    or alias_domain.abstract_pointer_input(fc.pool, d.default_signature, i)
+                {
+                    let ty = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+                    let carrier = memory_flow.argument_carrier(fc.pool, ty.core)!;
+                    let slots = alias_domain.default_allocations(fc, resources.drop_trait.*, carrier)!;
+                    for j in 0usize..slots.len() {
+                        var path = slots.get(j).unwrap();
+                        path.ordinal = i.as(u32);
+                        d.facts.push(Fact { action: .kill, place: path, target: Place.ALLOC_ONLY_KILL });
+                    }
+                }
                 self
                     .opaque_operand(
                         graph,
                         id,
-                        site.argument(self.body.*, i)!,
+                        actual,
                         unknown_contract and not confined and not through_result and not unsafe_ffi,
                         infer_result and not confined,
                         .projected = projected,
@@ -2383,6 +2400,7 @@ fn analyze(
     }
 
     var resources = ResourceGraph {
+        default_signature: sig.function.*,
         obligations: bounds,
         explicit: not body.contracts.outcomes_exprs.*.is_empty(),
         interface: is_interface,
@@ -2519,6 +2537,7 @@ fn analyze(
     -- but never charge a latent write to the factory's footprint.
     for i in 1usize..cfg.regions.len() {
         ctx.escaping_exit = false;
+        ctx.output.resources.drop_trait = drop_trait;
         let region = cfg.regions[i].*;
         run_region(ctx.ref, cfg, sites, paths, region, table.ref, work.ref)!;
         let literal = region.closure.ok_or(VerifyErr.CfgMalformed)!;

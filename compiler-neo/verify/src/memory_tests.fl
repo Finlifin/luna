@@ -1603,3 +1603,100 @@ test effect_rows_preserve_payload_dependencies_only {
         std.panic.assert(element_origins.dependency_free(fc, ty) == (payload == TermId.ty_u32));
     }
 }
+
+test abstract_mutation_invalidates_a_published_buffer_but_not_its_descriptor {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let item = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(item, [TermId.ty_usize, TermId.ty_usize].as_slice()));
+    let subject = pool.alloc_term(RawTermTag.nominal_nullary, item.raw_u32());
+    let ptr = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, subject.raw_u32()));
+    let byte_ptr = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32()));
+    let owner = Place { root: .param, ordinal: 0u32 }
+    var b = BodyIrBuilder.new(fc.decls.add());
+    let input = b.push_local(param(ptr)).unwrap();
+    var meta = param(byte_ptr);
+    meta.is_param = false;
+    let saved = b.push_local(meta).unwrap();
+    let source = b.local_read(input).unwrap();
+    let id = b.push_expr(RawOp.lit_u64, 0u64, TypeRef.pure_core(TermId.ty_usize));
+    let body = b.finish(id).unwrap();
+    let allocation = owner.project(0u32, id).unwrap().pointee(id).unwrap();
+    let other = owner.project(1u32, id).unwrap().pointee(id).unwrap();
+    let method = fc.decls.add();
+    let words = [TermId.ty_memory_view.raw_u32(), 1u32, ptr.core.raw_u32(), 2u32];
+    let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    std.panic.assert(fc.decls.set_signature(method, luna_pool.TypeId.from_term(pool, sig).unwrap()));
+    std.panic.assert(fc.decls.mark_spec(method));
+    var encoded = Vec<u32>.new();
+    let view = Fact { action: .returned, place: allocation, target: Place.ALLOC_ONLY_KILL }
+    view.encode(encoded.ref);
+    std.panic.assert(fc.decls.set_contract(method, encoded.as_slice()));
+    let implementation = fc.decls.add();
+    std.panic.assert(fc.decls.set_associated(implementation, [method].as_slice()));
+    let destructor = fc.decls.add();
+    var table = luna_fcu.ImplIndexBuilder.new();
+    std.panic.assert(table.add_for(pool, luna_fcu.ImplEntry {
+        impl_decl: implementation, trait_decl: fc.decls.add(), subject: subject, phase: .runtime, inherent: true,
+    }));
+    std.panic.assert(table.add_for(pool, luna_fcu.ImplEntry {
+        impl_decl: fc.decls.add(), trait_decl: destructor, subject: subject, phase: .runtime,
+    }));
+    fc.impl_index.* = table.freeze();
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let generic_ptr = pool.alloc_term(RawTermTag.pointer, t.raw_u32());
+    let proto = [TermId.ty_unit.raw_u32(), 1u32, generic_ptr.raw_u32(), 2u32];
+    let callable = pool.intern(RawTermTag.function, 0u32, proto.as_slice());
+    let exposed = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(exposed, luna_pool.TypeId.from_term(pool, callable).unwrap()));
+    let draft = oracle.Draft.from_declaration(fc, exposed).unwrap();
+    let cfg = build_cfg(body.ref).unwrap();
+    var slots = Vec<u32>.new();
+    for _ in 0usize..body.expr_count() { slots.push(0u32); }
+    var lookup = oracle.Oracle {}
+    var transfer = memory_effects.Analysis {
+        fc: fc,
+        body: body.ref,
+        oracle: lookup.ref,
+        root: id,
+        output: memory_effects.MemoryEffects {
+            resources: graphs.ResourceGraph { interface: true, drop_trait: destructor, default_signature: callable },
+            calls: oracle.Behavior.identity(),
+            callsite_behaviors: slots,
+        },
+    }
+    var graph = graphs.DependencyGraph {}
+    graph.depend(.register(source), owner, .structural = true);
+    graph.depend(.local(saved), allocation);
+    let site = calls.Call { callee: exposed, receiver: source, arguments: luna_base.ExtraSlice.EMPTY }
+    transfer.apply_call(graph.ref, id, site, cfg.ref, draft).unwrap();
+    std.panic.assert(graph.origins(.local(saved), id) matches error VerifyErr.UseAfterKill(_));
+    std.panic.assert(graph.origins(.register(source), id).is_ok());
+    graph.reset(.local(saved));
+    graph.depend(.local(saved), allocation);
+    std.panic.assert(graph.origins(.local(saved), id).is_ok());
+
+    -- An unrelated integer or a direct slot kill still needs an explicit contract.
+    let unchecked = Fact { action: .kill, place: other, target: Place.ALLOC_ONLY_KILL }
+    let direct = Fact { action: .kill, place: owner }
+    for f in [unchecked, direct] {
+        let check = transfer.output.resources.record(f, id, .fc = fc, .body = body.ref);
+        std.panic.assert(check matches error VerifyErr.FootprintExceeded(_));
+    }
+
+    -- Calling through an erased function pointer cannot hide a specialized
+    -- body's mutation. Unknown retention is also visible to a private caller.
+    transfer.output.resources.interface = false;
+    let indirect = calls.Call { receiver: source, arguments: luna_base.ExtraSlice.EMPTY }
+    let erased = oracle.Draft { behavior: oracle.Behavior.identity(), default_bound: true }
+    transfer.apply_call(graph.ref, id, indirect, cfg.ref, erased).unwrap();
+    std.panic.assert(graph.origins(.local(saved), id) matches error VerifyErr.UseAfterKill(_));
+    transfer.output.resources.interface = true;
+
+    -- A concrete formal cannot silently acquire the same permission.
+    transfer.output.resources.default_signature = sig;
+    let actual = Fact { action: .kill, place: allocation, target: Place.ALLOC_ONLY_KILL }
+    let check = transfer.output.resources.record(actual, id, .fc = fc, .body = body.ref);
+    std.panic.assert(check matches error VerifyErr.FootprintExceeded(_));
+}

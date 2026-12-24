@@ -71,6 +71,7 @@ struct Draft {
     -- paths remain symbolic until the caller supplies a concrete target.
     callback_views: Vec<luna_pool.TermId> = Vec<luna_pool.TermId>.new(),
     default_bound: bool = false,
+    default_signature: ?luna_pool.TermId = null,
     declared_bound: bool = false,
     parametric_returns: bool = false,
     empty_result: bool = false,
@@ -361,6 +362,10 @@ impl Draft {
         -- A declaration handle alone does not establish a signature.
         -- Private callees need their inferred draft or certificate.
         d.declared_bound = boundary(fc, id) and (sig.function.is_some() or published);
+
+        if d.default_bound and d.declared_bound and not d.behavior.flags.is_spec {
+            d.default_signature = sig.function;
+        }
 
         -- Reading the implicit receiver describes one input and does
         -- not narrow an otherwise opaque method's effect bound.

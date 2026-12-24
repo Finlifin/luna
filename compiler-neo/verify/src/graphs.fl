@@ -18,6 +18,7 @@ struct ClosureScope {
 derive Clone, Copy for ClosureScope;
 
 struct ResourceGraph {
+    default_signature: ?luna_pool.TermId = null,
     aliases: alias_domain.AliasMemo = alias_domain.AliasMemo {},
     scope: ?ClosureScope = null,
     capture_origins: Vec<?Place> = Vec<?Place>.new(),
@@ -271,6 +272,26 @@ impl ResourceGraph {
         }
     }
 
+    fn permits_default_allocation_kill(
+        *self,
+        f: Fact,
+        fc: ?*luna_fcu.Fcu,
+        body: ?*luna_body_ir.BodyIr,
+    ) -> !VerifyErr bool {
+        let p = f.place;
+        return false while p.root != .param or f.target != Place.ALLOC_ONLY_KILL;
+        let unit? = fc else { return false; }
+        return false while self.scope.*.is_some()
+            or not alias_domain.abstract_pointer_input(unit.pool, self.default_signature.*, p.ordinal.as(usize));
+        let ir? = body else { return false; }
+        let typed? = alias_domain.scoped_formal(ir, p.root, p.ordinal, self.scope.*) else { return false; }
+        let carrier = memory_flow.argument_carrier(unit.pool, typed.core)!;
+        let paths = alias_domain.default_allocations(unit, self.drop_trait.*, carrier)!;
+        var relative = p;
+        relative.ordinal = 0u32;
+        paths.as_slice().contains(relative.ref)
+    }
+
     fn record(
         *self,
         fact: Fact,
@@ -383,7 +404,8 @@ impl ResourceGraph {
             return error VerifyErr
                 .FootprintExceeded(
                     issue,
-                ) while fact.action == .kill and (p.root matches .param or .env_param);
+                ) while fact.action == .kill and (p.root matches .param or .env_param)
+                    and not (self.permits_default_allocation_kill(fact, fc, body)!);
             if p.root == .global or p.root == .tls {
                 return error VerifyErr.FootprintExceeded(issue) while fact.action != .returned;
             }
