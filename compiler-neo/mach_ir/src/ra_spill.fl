@@ -203,6 +203,28 @@ where
     }
 }
 
+-- A plain full-width copy reads one value and defines a new one.
+-- Its output can therefore carry the input reload right at the read,
+-- after any other pre-instruction edits. Keep both VRegs so the verifier
+-- still checks the incoming value and the resulting definition.
+fn reload_copy_destination(
+    func: *MachFunc<.A = A, .allocator = alloc>, target: RegTargetConfig,
+    first: usize, src: MachOperand,
+) -> ?PReg
+where A :- Allocator, quote alloc: lift *A
+{
+    let dst = func.operands.get(first)?;
+    return null while dst.role != .def_vreg or src.role != .use_vreg
+        or dst.reg_class != .gpr64 or src.reg_class != .gpr64;
+    let v = dst.as_vreg()?;
+    return null while func.vreg_class(v) != RegClass.gpr64 or func.vreg_class(src.as_vreg()?) != RegClass.gpr64;
+    let reg = func.assigned_loc(v)?.as_reg()?;
+    return null while reg.bank_bits() != 0u8 or builtin.math.bit_and(
+        target.gpr_allocable_mask, 1u32.wrapping_shl(reg.hw_index().as(u32)),
+    ) == 0u32;
+    reg
+}
+
 -- Rewrites every `.stack` and `.remat` `MachOperand` into physical scratch registers
 -- so every `MachInst` reaching `emit_mach.fl` is GUARANTEED `PhysLoc.reg`. Idempotent.
 pub fn materialize_spills_and_remats(
@@ -469,7 +491,16 @@ where
                 }
 
                 let forbid = builtin.math.bit_or(inst_occupied[bk].*, use_scratch_used[bk].*);
-                var chosen = pick_bank_scratch(bk, target, forbid);
+                let flags = row.flags;
+                var chosen: ?PReg = null;
+                if flags.is_copy and ops_len == 2usize and oi == 1usize
+                    and not flags.is_call and not flags.is_terminator and not flags.has_side_effect
+                    and not flags.defs_flags and not flags.uses_flags and not flags.is_two_addr
+                    and not flags.has_mem_read and not flags.has_mem_write and row.mem_chain == 0u16
+                {
+                    chosen = reload_copy_destination(func, target, op_start, op);
+                }
+                if chosen.is_none() { chosen = pick_bank_scratch(bk, target, forbid); }
                 -- Uses precede explicit clobbers. A reserved scratch killed
                 -- by this instruction can carry a plain input through the
                 -- read, even on a terminator with no place for a restore.

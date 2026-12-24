@@ -1,0 +1,81 @@
+use ids.{MachBlockId, PReg, PhysLoc, VReg}
+use ir.{MachFunc, MachInstFlags, MachOperand, RegClass, RegTargetConfig, SpillSlotDesc}
+use luna_base.SymId;
+use ra_spill.materialize_spills_and_remats;
+use ra_verify.verify_allocation;
+use std.prelude.*;
+
+enum ReloadCase {
+    plain,
+    immediate,
+    fixed_input,
+    fixed_output,
+    early,
+    narrow,
+    additional,
+    effects,
+    arithmetic,
+}
+
+derive Clone, Copy, Eq for ReloadCase;
+
+test materialize_copy_sources_directly_in_their_fresh_full_width_destinations {
+    let cases = [
+        ReloadCase.plain, ReloadCase.immediate, ReloadCase.fixed_input,
+        ReloadCase.fixed_output, ReloadCase.early, ReloadCase.narrow,
+        ReloadCase.additional, ReloadCase.effects, ReloadCase.arithmetic,
+    ];
+    for i in 0usize..cases.len() {
+        let mode = cases[i].*;
+        let cls = if mode == .narrow { RegClass.gpr32 } else { RegClass.gpr64 }
+        var f = MachFunc.new(SymId.empty);
+        let block = f.add_block().unwrap();
+        let target = RegTargetConfig.x86_64_sysv();
+        let result = PReg.gp(7u8).unwrap();
+        let fixed = PReg.gp(6u8).unwrap();
+        let token: ?u32 = if mode == .immediate { 33u32 } else { null }
+        let x = f.new_vreg(cls, .remat_const = token).unwrap();
+        let y = f.new_vreg(cls).unwrap();
+        let home = if token is key? do {
+            PhysLoc.from_remat(key).unwrap()
+        } else {
+            let slot = f.add_spill_slot(SpillSlotDesc {
+                size_bytes: cls.byte_size(), align_bytes: cls.byte_size(), kind: .spill,
+            }).unwrap();
+            PhysLoc.from_stack(slot.raw_u32()).unwrap()
+        }
+        f.assign_vreg(x, home).unwrap();
+        f.assign_vreg(y, PhysLoc.from_reg(result)).unwrap();
+        let dst = mode match {
+            .early => MachOperand.early_def(y, cls),
+            .fixed_output => MachOperand.fixed_def_reg(y, cls, result),
+            _ => MachOperand.def_reg(y, cls),
+        }
+        let src = if mode == .fixed_input {
+            MachOperand.fixed_use_reg(x, cls, fixed)
+        } else { MachOperand.use_reg(x, cls) }
+        var flags = MachInstFlags.empty();
+        flags.is_copy = mode != .arithmetic;
+        flags.has_side_effect = mode == .effects;
+        let ops = [dst, src, MachOperand.clobber(fixed, cls)];
+        let count = if mode == .additional { 3usize } else { 2usize }
+        let mov = f.push_inst(1u16, ops.as_slice().slice(0usize, count).unwrap(), .flags = flags).unwrap();
+        let consume = f.push_inst(2u16, [MachOperand.use_reg(y, cls)].as_slice()).unwrap();
+        let empty = Slice<MachBlockId>.empty();
+        f.set_block_contents(block, [mov, consume].as_slice(), [x].as_slice(), empty, empty,
+            Slice<VReg>.empty()).unwrap();
+        std.panic.assert_eq(materialize_spills_and_remats(f.ref, target).unwrap(), 1u32);
+        verify_allocation(f.ref, target).unwrap();
+        let expected = mode match {
+            .plain or .immediate => result,
+            .fixed_input => fixed,
+            _ => target.gpr_scratch.unwrap(),
+        }
+        std.panic.assert_eq(f.edits.len(), 1usize);
+        let edit = f.edits[0usize].*;
+        std.panic.assert(edit.before_inst and edit.src == home and edit.dst == PhysLoc.from_reg(expected));
+        let temp = f.inst_operands(mov)[1usize].*.as_vreg().unwrap();
+        std.panic.assert(f.canonical_vreg(temp) == x and f.assigned_loc(temp) == edit.dst);
+        std.panic.assert_eq(materialize_spills_and_remats(f.ref, target).unwrap(), 0u32);
+    }
+}
