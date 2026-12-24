@@ -2787,6 +2787,102 @@ test wave4_pre_ra_dce_collapses_dead_cmp_setcc_movzx_and_xor_while_preserving_li
     verify_allocation(f.ref, target).unwrap();
 }
 
+test pre_ra_dce_traces_live_loop_values_and_drops_unobserved_recurrences {
+    var strings = StringPool.new();
+    var f = MachFunc.new(strings.intern("demo.dead_recurrence").unwrap());
+    let entry = f.add_block().unwrap();
+    let header = f.add_block().unwrap();
+    let exit = f.add_block().unwrap();
+    let seed = f.new_vreg(.gpr64).unwrap();
+    let unused = f.new_vreg(.gpr64).unwrap();
+    let first = f.new_vreg(.gpr64).unwrap();
+    let last = f.new_vreg(.gpr64).unwrap();
+    let dead = f.new_vreg(.gpr64).unwrap();
+    let next = f.new_vreg(.gpr64).unwrap();
+    let ignored = f.new_vreg(.gpr64).unwrap();
+    let result = f.new_vreg(.gpr64).unwrap();
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    var load = MachInstFlags.empty();
+    load.has_mem_read = true;
+    let read = f.push_inst(1u16, [MachOperand.def_reg(unused, .gpr64)].as_slice(), .flags = load).unwrap();
+    let jump = f.push_inst(2u16, Slice<MachOperand>.empty(), .flags = term).unwrap();
+    let inc = f.push_inst(3u16, [
+        MachOperand.def_reg(next, .gpr64), MachOperand.use_reg(dead, .gpr64),
+    ].as_slice()).unwrap();
+    let branch = f.push_inst(4u16, Slice<MachOperand>.empty(), .flags = term).unwrap();
+    let ret = f.push_inst(5u16, [
+        MachOperand.fixed_use_reg(result, .gpr64, PReg.gp(0u8).unwrap()),
+    ].as_slice(), .flags = term).unwrap();
+
+    f.set_block_contents(
+        entry, [read, jump].as_slice(), [seed].as_slice(), [header].as_slice(),
+        Slice<MachBlockId>.empty(), [seed, unused, seed].as_slice(),
+    ).unwrap();
+    -- Only first reaches the return. The backedge swaps first and last,
+    -- so both must survive, including the slot after the dead recurrence.
+    f.set_block_contents(
+        header, [inc, branch].as_slice(), [first, dead, last].as_slice(),
+        [header, exit].as_slice(), [entry, header].as_slice(),
+        [last, next, first, next, first].as_slice(),
+    ).unwrap();
+    f.set_block_contents(
+        exit, [ret].as_slice(), [ignored, result].as_slice(),
+        Slice<MachBlockId>.empty(), [header].as_slice(), Slice<VReg>.empty(),
+    ).unwrap();
+
+    std.panic.assert_eq(eliminate_dead_mach_insts(f.ref), 1u32);
+    std.panic.assert_eq(f.block_inst_slice(entry)[0usize].*, read);
+    std.panic.assert(f.vreg_def_inst.get(next.index()).unwrap().is_none());
+    std.panic.assert_eq(f.block_param_slice(header).len(), 2usize);
+    std.panic.assert_eq(f.block_param_slice(header)[1usize].*, last);
+    std.panic.assert_eq(f.block_edge_args_for_succ(entry, 0usize).len(), 2usize);
+    std.panic.assert_eq(f.block_edge_args_for_succ(header, 0usize)[0usize].*, last);
+    std.panic.assert_eq(f.block_edge_args_for_succ(header, 0usize)[1usize].*, first);
+    std.panic.assert_eq(f.block_param_slice(exit).len(), 1usize);
+    std.panic.assert_eq(f.block_param_slice(exit)[0usize].*, result);
+    std.panic.assert_eq(f.block_edge_args_for_succ(header, 1usize)[0usize].*, first);
+    std.panic.assert_eq(eliminate_dead_mach_insts(f.ref), 0u32);
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_hybrid_3tier(f.ref, target, .zen4_5, test_sched_desc).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+}
+
+test pre_ra_dce_keeps_parallel_edges_distinct_and_rejects_wrong_arity {
+    var strings = StringPool.new();
+    var f = MachFunc.new(strings.intern("demo.parallel_edges").unwrap());
+    let entry = f.add_block().unwrap();
+    let exit = f.add_block().unwrap();
+    let a = f.new_vreg(.gpr64).unwrap();
+    let b = f.new_vreg(.gpr64).unwrap();
+    let x = f.new_vreg(.gpr64).unwrap();
+    let y = f.new_vreg(.gpr64).unwrap();
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    let branch = f.push_inst(4u16, Slice<MachOperand>.empty(), .flags = term).unwrap();
+    let ret = f.push_inst(5u16, [MachOperand.use_reg(y, .gpr64)].as_slice(), .flags = term).unwrap();
+    f.set_block_contents(
+        entry, [branch].as_slice(), [a, b].as_slice(), [exit, exit].as_slice(),
+        Slice<MachBlockId>.empty(), [a, b, b, a].as_slice(),
+    ).unwrap();
+    f.set_block_contents(
+        exit, [ret].as_slice(), [x, y].as_slice(),
+        Slice<MachBlockId>.empty(), [entry, entry].as_slice(), Slice<VReg>.empty(),
+    ).unwrap();
+    var block = f.blocks.get(entry.index()).unwrap();
+    let args = block.edge_args;
+    block.edge_args.len = 3u32;
+    f.blocks.set(entry.index(), block);
+    std.panic.assert_eq(eliminate_dead_mach_insts(f.ref), 0u32);
+    std.panic.assert_eq(f.block_param_slice(exit).len(), 2usize);
+    block.edge_args = args;
+    f.blocks.set(entry.index(), block);
+    std.panic.assert_eq(eliminate_dead_mach_insts(f.ref), 0u32);
+    std.panic.assert_eq(f.block_param_slice(exit).len(), 1usize);
+    std.panic.assert_eq(f.block_edge_args_for_succ(entry, 0usize)[0usize].*, b);
+    std.panic.assert_eq(f.block_edge_args_for_succ(entry, 1usize)[0usize].*, a);
+}
+
 test edit_ranges_preserve_input_order_across_empty_blocks_and_gaps {
     var f = MachFunc.new(luna_base.SymId.empty);
     let a = f.add_block().unwrap();

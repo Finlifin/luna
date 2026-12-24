@@ -10,7 +10,7 @@
 use edit_index.{edit_range, index_edits}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, VReg}
 use ir.{MachFunc, MachInstHotRow, MachOperand, OperandRole, RegTargetConfig}
-use luna_base.ExtraSlice;
+use copy_prop.{compact_block_insts_in_place, compact_ssa_params}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -169,50 +169,110 @@ fn count_vreg_uses(
     uses
 }
 
--- Compact a single block's instruction slice in-place using a `keep` bitmap (zero allocation).
-fn compact_block_insts_in_place(
-    func: *MachFunc<.A = A, .allocator = alloc>,
-    block: MachBlockId,
-    keep: Slice<bool>,
-)
-where
-    A :- Allocator,
-    quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and read(keep)
-            and kill(func.state_view(), .heap)
-            and system(),
-{
-    let blk? = func.blocks.get(block.index()) else { return; }
-    let start = blk.insts.start_usize();
-    let n = blk.insts.len_usize();
-    return while keep.len() != n;
+-- Walk real instruction uses and incoming SSA edges backwards. A loop
+-- parameter can feed its own next value without ever being observed.
+struct LiveValues {
+    live: Vec<bool>,
+    pending: Vec<VReg>,
+    defs: Vec<?MachInstId>,
+    heads: Vec<u32>,
+    incoming: Vec<Tuple<VReg, u32>>,
+    keep: Vec<bool>,
+}
 
-    var write_pos = 0usize;
-    for i in 0usize..n {
-        if keep[i].* {
-            if write_pos != i {
-                let iid = func.block_insts.get(start + i).unwrap();
-                func.block_insts.set(start + write_pos, iid);
+impl LiveValues {
+    fn new(vc: usize, ic: usize) -> Self {
+        var state = Self {
+            live: Vec<bool>.with_capacity(vc),
+            pending: Vec<VReg>.new(),
+            defs: Vec<?MachInstId>.with_capacity(vc),
+            heads: Vec<u32>.with_capacity(vc),
+            incoming: Vec<Tuple<VReg, u32>>.new(),
+            keep: Vec<bool>.with_capacity(ic),
+        }
+        for _ in 0usize..vc {
+            state.live.push(false);
+            state.defs.push(null);
+            state.heads.push(0u32);
+        }
+        for _ in 0usize..ic { state.keep.push(false); }
+        state
+    }
+
+    fn mark(*self, v: VReg) {
+        return while self.live.get(v.index()).unwrap();
+        self.live.set(v.index(), true);
+        self.pending.push(v);
+    }
+
+    fn retain(*self, id: MachInstId, ops: Slice<MachOperand>) {
+        return while self.keep.get(id.index()).unwrap();
+        self.keep.set(id.index(), true);
+        for i in 0usize..ops.len() {
+            let op = ops[i].*;
+            if op.is_use() {
+                if op.as_vreg() is v? do { self.mark(v); }
             }
-            write_pos += 1usize;
         }
     }
-    if write_pos < n {
-        if ExtraSlice.new(start.as(u32), write_pos.as(u32)) is new_slice? do {
-            if func.blocks.get_ref(block.index()) is b_ref? do {
-                b_ref.insts.* = new_slice;
+
+    -- Derive incoming lists from actual successor positions, including
+    -- parallel edges. Reject invalid arities before mutating any slices.
+    fn index_edges(*self, func: *MachFunc<.A = A, .allocator = alloc>) -> bool
+    where A :- Allocator, quote alloc: lift *A
+    {
+        for bi in 0usize..func.block_count() {
+            let b = func.blocks.get(bi).unwrap();
+            let bid = MachBlockId.from_index(bi).unwrap();
+            let params = func.block_param_slice(bid);
+            return false while params.len() != b.params.len_usize();
+            for pi in 0usize..params.len() {
+                let p = params[pi].*;
+                return false while p.index() >= self.live.len();
+                if bi == 0usize or b.preds.is_empty() { self.mark(p); }
+            }
+            let succs = func.block_succ_slice(bid);
+            return false while succs.len() != b.succs.len_usize();
+            var cursor = b.edge_args.start_usize();
+            for si in 0usize..succs.len() {
+                let target = succs[si].*;
+                return false while target.index() >= func.block_count();
+                let dst = func.block_param_slice(target);
+                for pi in 0usize..dst.len() {
+                    let vi = dst[pi].*.index();
+                    let arg? = func.edge_args.get(cursor) else { return false; }
+                    return false while vi >= self.live.len() or arg.index() >= self.live.len();
+                    self.incoming.push((arg, self.heads.get(vi).unwrap()));
+                    self.heads.set(vi, self.incoming.len().as(u32));
+                    cursor += 1usize;
+                }
+            }
+            return false while cursor != b.edge_args.end_usize();
+        }
+        true
+    }
+
+    fn trace(*self, func: *MachFunc<.A = A, .allocator = alloc>)
+    where A :- Allocator, quote alloc: lift *A
+    {
+        while self.pending.len() > 0usize {
+            let vi = self.pending.pop().unwrap().index();
+            if self.defs.get(vi).unwrap() is id? do {
+                self.retain(id, func.inst_operands(id));
+            }
+            var link = self.heads.get(vi).unwrap();
+            while link != 0u32 {
+                let (arg, prev) = self.incoming.get(link.as(usize) - 1usize).unwrap();
+                self.mark(arg);
+                link = prev;
             }
         }
     }
 }
 
--- Pre-RA cross-block SSA dead code elimination (iterates to fixpoint).
--- Eliminates side-effect-free instructions whose defined VRegs have 0 uses (including
--- cascading dead chains like `cmp; setcc; movzx` and dead `xor` zero-inits) and pure
--- dead flag-setting instructions (like duplicate `cmp` overwritten before any flag read).
--- Returns total number of instructions removed.
+-- Implicit flags are outside SSA. Conservatively retain their reaching
+-- writers, then repeat only when a removed reader can release a writer.
+-- The return count excludes removed parameters.
 pub fn eliminate_dead_mach_insts(func: *MachFunc<.A = A, .allocator = alloc>) -> u32
 where
     A :- Allocator,
@@ -222,115 +282,75 @@ where
             and kill(func.state_view(), .heap)
             and system(),
 {
-    -- Only safe before Post-RA edits are attached (for Post-RA, use `elide_redundant_post_ra_moves`).
-    return 0u32 while func.edits.len() > 0usize;
+    return 0u32 while not func.ssa_valid.* or func.edits.len() > 0usize
+        or func.edge_copies.len() > 0usize or func.vreg_assigned.len() > 0usize;
     let n_blocks = func.block_count();
     return 0u32 while n_blocks == 0usize;
-
-    var total_removed = 0u32;
-    var progress = true;
-    var insts = Vec<MachInstId>.new();
+    var removed = 0u32;
     var keep = Vec<bool>.new();
-    var dead_defs = Vec<VReg>.new();
-    let max_rounds = func.inst_count() + 1usize;
-
-    for _ in 0usize..max_rounds {
-        break while not progress;
-        progress = false;
-
-        let vreg_uses = count_vreg_uses(func);
-        let rflags_live_out = compute_rflags_live_out(func);
-
+    var repeat = true;
+    while repeat {
+        repeat = false;
+        var state = LiveValues.new(func.vreg_count(), func.inst_count());
+        return removed while not state.index_edges(func);
+        let flags_out = compute_rflags_live_out(func);
         for bi in 0usize..n_blocks {
             let bid = MachBlockId.from_index(bi).unwrap();
-            let raw_insts = func.block_inst_slice(bid);
-            let n = raw_insts.len();
-            continue while n == 0usize;
-
-            insts.clear();
-            keep.clear();
-            for i in 0usize..n {
-                insts.push(raw_insts[i].*);
-                keep.push(true);
-            }
-
-            var rflags_live = rflags_live_out.get(bi).unwrap();
-            var removed_in_block = 0u32;
-            for rev_ii in 0usize..n {
-                let ii = n - 1usize - rev_ii;
-                let iid = insts.get(ii).unwrap();
-                let row = func.inst_row(iid).unwrap();
-                let ops = func.inst_operands(iid);
-                let writes_f = inst_writes_flags(row, ops);
-                let uses_f = inst_uses_flags(row, ops);
-
-                var can_remove = is_side_effect_free_row(row) and not (writes_f and rflags_live);
-                var has_vreg_def = false;
-                if can_remove {
-                    for oi in 0usize..ops.len() {
-                        let op = ops[oi].*;
-                        if op.role == .fixed_def or op.role == .clobber_preg {
-                            can_remove = false;
-                            break;
-                        }
+            let insts = func.block_inst_slice(bid);
+            var flags_live = flags_out.get(bi).unwrap();
+            for ri in 0usize..insts.len() {
+                let id = insts[insts.len() - 1usize - ri].*;
+                let row = func.inst_row(id).unwrap();
+                let ops = func.inst_operands(id);
+                let writes = inst_writes_flags(row, ops);
+                var root = not is_side_effect_free_row(row) or (writes and flags_live);
+                var has_def = false;
+                for oi in 0usize..ops.len() {
+                    let op = ops[oi].*;
+                    if op.role == .fixed_def or op.role == .clobber_preg { root = true; }
+                    if op.as_vreg() is v? do {
+                        return removed while v.index() >= state.live.len();
                         if op.is_def() {
-                            has_vreg_def = true;
-                            if op.as_vreg() is dv? do {
-                                if
-                                    dv.index() < vreg_uses.len()
-                                        and vreg_uses.get(dv.index()).unwrap() > 0u32
-                                {
-                                    can_remove = false;
-                                    break;
-                                }
-                            } else {
-                                can_remove = false;
-                                break;
-                            }
+                            has_def = true;
+                            -- Only current block contents define values. Old instruction
+                            -- rows may remain in the append-only arena after rewriting.
+                            return removed while state.defs.get(v.index()).unwrap().is_some();
+                            state.defs.set(v.index(), id);
                         }
-                    }
-                    if not has_vreg_def and not writes_f {
-                        can_remove = false;
-                    }
+                    } else if op.is_def() { root = true; }
                 }
-
-                if can_remove {
-                    keep.set(ii, false);
-                    removed_in_block += 1u32;
-                    dead_defs.clear();
-                    for oi in 0usize..ops.len() {
-                        let op = ops[oi].*;
-                        if op.is_def() {
-                            if op.as_vreg() is dv? do {
-                                dead_defs.push(dv);
-                            }
-                        }
-                    }
-                    for di in 0usize..dead_defs.len() {
-                        let dv = dead_defs.get(di).unwrap();
-                        if dv.index() < func.vreg_def_inst.len() {
-                            func.vreg_def_inst.set(dv.index(), null);
-                        }
-                    }
-                } else {
-                    if writes_f {
-                        rflags_live = false;
-                    }
-                    if uses_f {
-                        rflags_live = true;
-                    }
-                }
-            }
-
-            if removed_in_block > 0u32 {
-                compact_block_insts_in_place(func, bid, keep.as_slice());
-                total_removed += removed_in_block;
-                progress = true;
+                if root or (not has_def and not writes) { state.retain(id, ops); }
+                flags_live = inst_uses_flags(row, ops) or (flags_live and not writes);
             }
         }
+        state.trace(func);
+        for vi in 0usize..state.defs.len() {
+            if state.defs.get(vi).unwrap() is id? do {
+                if not state.keep.get(id.index()).unwrap() { func.vreg_def_inst.set(vi, null); }
+            }
+        }
+        if state.incoming.len() > 0usize {
+            let _ = compact_ssa_params(func, state.live.as_slice(), Slice<u32>.empty());
+        }
+        for bi in 0usize..n_blocks {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            let insts = func.block_inst_slice(bid);
+            keep.clear();
+            var changed = false;
+            for ii in 0usize..insts.len() {
+                let id = insts[ii].*;
+                let retained = state.keep.get(id.index()).unwrap();
+                keep.push(retained);
+                continue while retained;
+                removed += 1u32;
+                changed = true;
+                let ops = func.inst_operands(id);
+                if inst_uses_flags(func.inst_row(id).unwrap(), ops) { repeat = true; }
+            }
+            if changed { compact_block_insts_in_place(func, bid, keep.as_slice()); }
+        }
     }
-
-    total_removed
+    removed
 }
 
 -- Zero-allocation in-place filter removing identity `EditMove`s (`src == dst`).

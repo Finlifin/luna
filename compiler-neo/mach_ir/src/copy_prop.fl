@@ -303,7 +303,7 @@ fn resolve_subst(subst: Slice<u32>, v: VReg) -> VReg {
     cur
 }
 
-fn compact_block_insts_in_place(
+pub fn compact_block_insts_in_place(
     func: *MachFunc<.A = A, .allocator = alloc>,
     block: MachBlockId,
     keep: Slice<bool>,
@@ -338,6 +338,90 @@ where
             }
         }
     }
+}
+
+-- Shared by copy forwarding and dead-code elimination. The keep mask is
+-- indexed by VReg. An empty substitution slice leaves retained values intact.
+pub fn compact_ssa_params(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    param_keep: Slice<bool>,
+    param_subst: Slice<u32>,
+) -> u32
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and read(param_keep, param_subst)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    let n_blocks = func.block_count();
+    var rewritten = 0u32;
+    -- Keep all successor arities intact until every edge is compacted.
+    -- (Crucial because `block_edge_args_for_succ` sums `block_param_slice(succ).len()`!)
+    for from_i in 0usize..n_blocks {
+        let from_id = MachBlockId.from_index(from_i).unwrap();
+        let blk = func.blocks.get(from_i).unwrap();
+        let succs = func.block_succ_slice(from_id);
+        let ea_start = blk.edge_args.start_usize();
+        var read_off: usize = ea_start;
+        var write_off: usize = ea_start;
+
+        for si in 0usize..succs.len() {
+            let target = succs[si].*;
+            let params = func.block_param_slice(target);
+            let n_p = params.len();
+            for pi in 0usize..n_p {
+                let raw_arg = func.edge_args.get(read_off + pi).unwrap();
+                if param_keep[params[pi].*.index()].* {
+                    let new_arg = resolve_subst(param_subst, raw_arg);
+                    if new_arg != raw_arg {
+                        rewritten += 1u32;
+                    }
+                    if write_off != read_off + pi or new_arg != raw_arg {
+                        func.edge_args.set(write_off, new_arg);
+                    }
+                    write_off += 1usize;
+                }
+            }
+            read_off += n_p;
+        }
+        let new_len = write_off - ea_start;
+        if new_len < blk.edge_args.len_usize() {
+            if ExtraSlice.new(ea_start.as(u32), new_len.as(u32)) is new_es? do {
+                if func.blocks.get_ref(from_i) is b_ref? do {
+                    b_ref.edge_args.* = new_es;
+                }
+            }
+        }
+    }
+
+    -- The entry signature is fixed by the ABI.
+    for bi in 1usize..n_blocks {
+        let blk = func.blocks.get(bi).unwrap();
+        let p_start = blk.params.start_usize();
+        let p_len = blk.params.len_usize();
+        var write_pos: usize = 0usize;
+        for pi in 0usize..p_len {
+            let pv = func.block_params.get(p_start + pi).unwrap();
+            if param_keep[pv.index()].* {
+                if write_pos != pi {
+                    func.block_params.set(p_start + write_pos, pv);
+                }
+                write_pos += 1usize;
+            }
+        }
+        if write_pos < p_len {
+            if ExtraSlice.new(p_start.as(u32), write_pos.as(u32)) is new_ps? do {
+                if func.blocks.get_ref(bi) is b_ref? do {
+                    b_ref.params.* = new_ps;
+                }
+            }
+        }
+    }
+
+    rewritten
 }
 
 -- Verify basic MachIR SSA and CFG edge-arg invariants.
@@ -672,16 +756,16 @@ where
     --   `param_unique[k]`: `u32.MAX` = none seen yet, `u32.MAX - 1` = conflict (non-trivial), else unique `VReg.raw_u32()`
     let param_conflict: u32 = u32.MAX - 1u32;
     var param_unique = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(total_params)!;
-    var param_keep = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(total_params)!;
+    var param_keep = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
     for _ in 0usize..total_params {
         param_unique.try_push(u32.MAX)!;
+    }
+    for _ in 0usize..vc {
         param_keep.try_push(true)!;
     }
     var block_in_edges = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
-    var block_has_elim_param = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     for _ in 0usize..n_blocks {
         block_in_edges.try_push(0u32)!;
-        block_has_elim_param.try_push(false)!;
     }
 
     -- Scan ALL outgoing CFG edges from ALL blocks (handles multi-edges and stale `preds` safely).
@@ -758,9 +842,8 @@ where
                 bi,
             );
 
-            param_keep.set(slot, false);
+            param_keep.set(p_idx, false);
             param_subst.set(p_idx, x.raw_u32());
-            block_has_elim_param.set(bi, true);
             elim_params_count += 1u32;
         }
     }
@@ -817,72 +900,9 @@ where
         }
     }
 
-    -- Step 3B: Compact & rewrite EVERY block's outgoing `edge_args` IN-PLACE BEFORE shortening ANY `block.params`!
-    -- (Crucial because `block_edge_args_for_succ` sums `block_param_slice(succ).len()`!)
-    for from_i in 0usize..n_blocks {
-        let from_id = MachBlockId.from_index(from_i).unwrap();
-        let blk = func.blocks.get(from_i).unwrap();
-        let succs = func.block_succ_slice(from_id);
-        let ea_start = blk.edge_args.start_usize();
-        var read_off: usize = ea_start;
-        var write_off: usize = ea_start;
-
-        for si in 0usize..succs.len() {
-            let target = succs[si].*;
-            let ti = target.index();
-            let n_p = func.block_param_slice(target).len();
-            let base = block_param_base[ti].*;
-            for pi in 0usize..n_p {
-                let raw_arg = func.edge_args.get(read_off + pi).unwrap();
-                if param_keep[base + pi].* {
-                    let new_arg = resolve_subst(param_subst.as_slice(), raw_arg);
-                    if new_arg != raw_arg {
-                        report.edge_args_rewritten.* += 1u32;
-                    }
-                    if write_off != read_off + pi or new_arg != raw_arg {
-                        func.edge_args.set(write_off, new_arg);
-                    }
-                    write_off += 1usize;
-                }
-            }
-            read_off += n_p;
-        }
-        let new_len = write_off - ea_start;
-        if new_len < blk.edge_args.len_usize() {
-            if ExtraSlice.new(ea_start.as(u32), new_len.as(u32)) is new_es? do {
-                if func.blocks.get_ref(from_i) is b_ref? do {
-                    b_ref.edge_args.* = new_es;
-                }
-            }
-        }
-    }
-
-    -- Step 3C: Now compact `block.params` in-place for every block with eliminated params.
-    for bi in 1usize..n_blocks {
-        continue while not block_has_elim_param[bi].*;
-        let blk = func.blocks.get(bi).unwrap();
-        let p_start = blk.params.start_usize();
-        let p_len = blk.params.len_usize();
-        let base = block_param_base[bi].*;
-        var write_pos: usize = 0usize;
-        for pi in 0usize..p_len {
-            if param_keep[base + pi].* {
-                if write_pos != pi {
-                    let pv = func.block_params.get(p_start + pi).unwrap();
-                    func.block_params.set(p_start + write_pos, pv);
-                }
-                write_pos += 1usize;
-            }
-        }
-        if write_pos < p_len {
-            if ExtraSlice.new(p_start.as(u32), write_pos.as(u32)) is new_ps? do {
-                if func.blocks.get_ref(bi) is b_ref? do {
-                    b_ref.params.* = new_ps;
-                }
-            }
-        }
-    }
-
+    report.edge_args_rewritten.* += compact_ssa_params(
+        func, param_keep.as_slice(), param_subst.as_slice(),
+    );
     report.trivial_block_params_eliminated.* += elim_params_count;
     true
 }
