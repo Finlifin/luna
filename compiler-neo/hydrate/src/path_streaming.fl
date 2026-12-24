@@ -37,6 +37,7 @@ use path_parallel.{
     LinkConfig,
     LinkedElfOutput,
     compute_global_link_plan,
+    plan_direct_products,
     emit_cgu_sections_and_relocs,
     relocate_section_slice_in_place,
     sort_indices_by_cgu_key,
@@ -545,6 +546,7 @@ pub fn link_path_streaming_to_file(
     out_path: str,
     cfg: StreamingLinkConfig,
     .products: Slice<*CguProduct> = Slice<*CguProduct>.empty(),
+    .native_icf: bool = false,
 ) -> ![AllocErr, HydrateErr] StreamingLinkFileOutput
 where
     outcomes
@@ -608,11 +610,7 @@ where
         allow_dynamic_extern_c: link_allow_dyn,
     }
     let plan = if direct {
-        var headers = Vec<*CguProductHeader>.try_with_capacity(n)!;
-        for i in 0usize..n {
-            headers.try_push(products[order[i].*].*.header)!;
-        }
-        compute_global_link_plan(headers.as_slice(), strings, owned_link)!
+        plan_direct_products(products, order.as_slice(), strings, owned_link, native_icf)!
     } else {
         var headers = Vec<*CguProductHeader>.try_with_capacity(n)!;
         for i in 0usize..n {

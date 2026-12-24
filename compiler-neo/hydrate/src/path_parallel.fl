@@ -18,6 +18,7 @@ use link_plan_collect.{collect_link_graph, find_unresolved_symbols_in_headers}
 use link_plan_layout.layout_collected_link_graph;
 use luna_base.{Digest256, StringPool, SymId}
 use luna_pipeline.{CompactReloc, CguAtomKey, CguProduct, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI}
+use native_icf.fold_native_functions;
 use product_format.decode_flprod_full;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use std.sync.Send;
@@ -70,6 +71,32 @@ pub fn compute_global_link_plan(
     layout_collected_link_graph(headers, strings, config, collected)!
 }
 
+-- Direct products can use the actual relocation stream in addition
+-- to the shared header-only plan. Encoded and sharded products retain
+-- the zero-payload planner.
+fn plan_direct_products(
+    products: Slice<*CguProduct>,
+    order: Slice<usize>,
+    strings: *StringPool,
+    config: LinkConfig,
+    native_icf: bool,
+) -> ![AllocErr, HydrateErr] GlobalLinkPlan {
+    var headers = Vec<*CguProductHeader>.try_with_capacity(order.len())!;
+    for i in 0usize..order.len() {
+        headers.try_push(products[order[i].*].*.header)!;
+    }
+    if not native_icf or not config.enable_icf or config.fast_debug_link {
+        return compute_global_link_plan(headers.as_slice(), strings, config)!;
+    }
+    var no_fold = config;
+    no_fold.enable_icf = false;
+    var graph = collect_link_graph(headers.as_slice(), strings, no_fold)!;
+    if not config.is_pie and not config.emit_got_for_globals {
+        fold_native_functions(graph.ref, products, order)!;
+    }
+    layout_collected_link_graph(headers.as_slice(), strings, config, graph)!
+}
+
 pub fn find_unresolved_symbols_in_products(
     products: Slice<*CguProduct>,
     strings: *StringPool,
@@ -110,6 +137,7 @@ pub fn link_path_parallel_products(
     strings: *StringPool,
     config: LinkConfig,
     .jobs: usize = 1usize,
+    .native_icf: bool = false,
 ) -> ![AllocErr, HydrateErr] LinkedElfOutput
 where
     outcomes
@@ -140,13 +168,7 @@ where
     }
 
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
-    var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
-    for i in 0usize..n {
-        let idx = order.get(i).unwrap();
-        hdr_ptrs.try_push(products[idx].*.header)!;
-    }
-
-    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_cfg)!;
+    let plan = plan_direct_products(products, order.as_slice(), strings, owned_cfg, native_icf)!;
     let total_bytes = plan.elf_layout.total_file_bytes.as(usize);
     var image = alloc_zeroed_bytes(total_bytes)!;
 

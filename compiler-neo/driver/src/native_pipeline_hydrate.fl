@@ -369,7 +369,7 @@ where
         HydrateErr,
         link_path_streaming_to_file(
             Slice<Slice<u8>>.empty(), fc.strings, output_path, scfg,
-            .products = pointers.as_slice(),
+            .products = pointers.as_slice(), .native_icf = true,
         ),
     )! {
         e => {
@@ -451,7 +451,7 @@ where
     let out = deliver_domain_alloc<
         DefaultAllocator.default>(
         HydrateErr,
-        link_path_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg, .jobs = workers),
+        link_path_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg, .jobs = workers, .native_icf = true),
     )! {
         e => {
             if e == HydrateErr.UnresolvedSymbol {

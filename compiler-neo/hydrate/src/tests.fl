@@ -52,7 +52,7 @@ use elf64_emit.{
 }
 use errors.HydrateErr;
 use flpack.{SlidingMmapPool, decode_flpack_index, write_sharded_flpacks}
-use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
+use gc_icf.{GcSecNode, ICF_MAX_ROUNDS, IcfSectionInput, run_gc_sections, run_safe_icf}
 use graph.{
     BridgeKind,
     EmitSlot,
@@ -3668,4 +3668,123 @@ test section_layout_keeps_fixed_payload_with_many_block_summaries {
     for i in 0usize..expected.bytes.len() {
         std.panic.assert_eq(actual.bytes.get(i).unwrap(), expected.bytes.get(i).unwrap());
     }
+}
+
+test bounded_icf_refuses_unresolved_call_chains {
+    -- Only the last leaf differs. At the round limit, the heads of
+    -- the chains still have equal hashes but their callees disagree.
+    let depth = ICF_MAX_ROUNDS + 2usize;
+    let same = Digest256.sha256_str("same");
+    let distinct = Digest256.sha256_str("distinct");
+    var inputs = Vec<IcfSectionInput>.new();
+    var targets = Vec<GlobalSecId>.new();
+    for i in 0usize..depth * 2usize {
+        let leaf = (i + 1usize) % depth == 0usize;
+        inputs.push(IcfSectionInput {
+            sec_id: GlobalSecId.from_index(i).unwrap(),
+            alive: true,
+            icf_flags: SECTION_FLAG_ICF_ELIGIBLE,
+            canonical_content_hash: if i + 1usize == depth { distinct } else { same },
+            reloc_target_start: targets.len().as(u32),
+            reloc_target_count: if leaf { 0u32 } else { 1u32 },
+        });
+        if not leaf { targets.push(GlobalSecId.from_index(i + 1usize).unwrap()); }
+    }
+    let result = run_safe_icf(inputs.as_slice(), targets.as_slice()).unwrap();
+    std.panic.assert_eq(result.rounds_run, ICF_MAX_ROUNDS);
+    std.panic.assert_eq(result.folded_count, 0usize);
+    for i in 0usize..inputs.len() {
+        std.panic.assert_eq(result.leader.get(i).unwrap().index(), i);
+    }
+}
+
+fn direct_product(
+    strings: *StringPool,
+    id: u32,
+    name: str,
+    body: Slice<u8>,
+    imports: Slice<str>,
+    relocs: Slice<CompactReloc>,
+) -> CguProduct {
+    var ipra = IpraFnSummary.empty();
+    ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    let buf = make_native_cgu(
+        strings, id, name, body, .text_hot,
+        builtin.math.bit_or(SECTION_FLAG_EXECUTABLE, SECTION_FLAG_ICF_ELIGIBLE),
+        imports, relocs, ipra, Slice<u8>.empty(),
+    );
+    decode_flprod_full(buf.as_slice(), strings)! { _ => std.panic.panic("invalid test product"), }
+}
+
+fn direct_reloc(offset: u32, target: u32, .kind: u8 = R_X86_64_PLT32) -> CompactReloc {
+    CompactReloc {
+        section_idx: 0u16, kind: kind, _pad0: 0u8, offset: offset,
+        target: DiskHandle.imported_at(target).unwrap(), addend: -4i32,
+    }
+}
+
+test direct_icf_preserves_function_addresses_and_uses_relocation_order {
+    var strings = StringPool.new();
+    -- Two calls, then LEA of a third identical function. All three
+    -- inputs deliberately lack the address-taken hint.
+    let entry = [
+        0xE8u8, 0u8, 0u8, 0u8, 0u8, 0xE8u8, 0u8, 0u8, 0u8, 0u8,
+        0x48u8, 0x8Du8, 0x05u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8,
+    ];
+    let entry_refs = [
+        direct_reloc(1u32, 0u32), direct_reloc(6u32, 1u32),
+        direct_reloc(13u32, 2u32, .kind = R_X86_64_PC32),
+    ];
+    let start = direct_product(strings.ref, 1u32, "_start", entry.as_slice(),
+        ["f", "g", "h"].as_slice(), entry_refs.as_slice());
+    let calls = [0xE8u8, 0u8, 0u8, 0u8, 0u8, 0xE9u8, 0u8, 0u8, 0u8, 0u8];
+    let ab = [direct_reloc(1u32, 0u32), direct_reloc(6u32, 1u32)];
+    let ba = [direct_reloc(1u32, 1u32), direct_reloc(6u32, 0u32)];
+    let f = direct_product(strings.ref, 2u32, "f", calls.as_slice(), ["a", "b"].as_slice(), ab.as_slice());
+    let g = direct_product(strings.ref, 3u32, "g", calls.as_slice(), ["b", "a"].as_slice(), ba.as_slice());
+    let h = direct_product(strings.ref, 4u32, "h", calls.as_slice(), ["a", "b"].as_slice(), ab.as_slice());
+    let a = direct_product(strings.ref, 5u32, "a", [0xC3u8].as_slice(),
+        Slice<str>.empty(), Slice<CompactReloc>.empty());
+    let b = direct_product(strings.ref, 6u32, "b", [0x90u8, 0xC3u8].as_slice(),
+        Slice<str>.empty(), Slice<CompactReloc>.empty());
+    let ptrs = [a.ref, h.ref, start.ref, f.ref, b.ref, g.ref];
+    let cfg = LinkConfig.default_exec();
+    let out = unwrap_ok(link_path_parallel_products(ptrs.as_slice(), strings.ref, cfg, .native_icf = true));
+    std.panic.assert_eq(out.icf_folded_count, 1usize);
+    let bytes = out.bytes.as_slice();
+    let off = out.layout.text_file_off.as(usize);
+    let f_off = read_u32(bytes, off + 1usize) + 5u32;
+    let g_off = read_u32(bytes, off + 6usize) + 10u32;
+    let h_off = read_u32(bytes, off + 13usize) + 17u32;
+    std.panic.assert_eq(f_off, g_off);
+    std.panic.assert(f_off != h_off);
+    -- Identical import tables with swapped uses must stay distinct.
+    let reverse = direct_product(strings.ref, 3u32, "g", calls.as_slice(), ["a", "b"].as_slice(), ba.as_slice());
+    let swapped = [a.ref, h.ref, start.ref, f.ref, b.ref, reverse.ref];
+    let distinct = unwrap_ok(link_path_parallel_products(swapped.as_slice(), strings.ref, cfg, .native_icf = true));
+    std.panic.assert_eq(distinct.icf_folded_count, 0usize);
+    let debug = unwrap_ok(link_path_parallel_products(
+        ptrs.as_slice(), strings.ref, cfg.with_fast_debug_link(), .native_icf = true,
+    ));
+    std.panic.assert_eq(debug.icf_folded_count, 0usize);
+    let ext = direct_product(strings.ref, 3u32, "g", calls.as_slice(), ["b", "a"].as_slice(), ba.as_slice());
+    ext.header.exports[0usize].visibility.* = .extern_dynamic;
+    let dynamic = [a.ref, h.ref, start.ref, f.ref, b.ref, ext.ref];
+    let external = unwrap_ok(link_path_parallel_products(dynamic.as_slice(), strings.ref, cfg, .native_icf = true));
+    std.panic.assert_eq(external.icf_folded_count, 0usize);
+    -- A C import that resolves locally pins the callee but does not
+    -- disable unrelated folds. A weak reference blocks the proof.
+    let flagged = direct_product(strings.ref, 1u32, "_start", entry.as_slice(),
+        ["f", "g", "h"].as_slice(), entry_refs.as_slice());
+    flagged.header.imports[2usize].is_extern_c.* = true;
+    let marked = [a.ref, h.ref, flagged.ref, f.ref, b.ref, g.ref];
+    let local = unwrap_ok(link_path_parallel_products(marked.as_slice(), strings.ref, cfg, .native_icf = true));
+    std.panic.assert_eq(local.icf_folded_count, 1usize);
+    flagged.header.imports[1usize].is_extern_c.* = true;
+    let pinned = unwrap_ok(link_path_parallel_products(marked.as_slice(), strings.ref, cfg, .native_icf = true));
+    std.panic.assert_eq(pinned.icf_folded_count, 0usize);
+    flagged.header.imports[1usize].is_extern_c.* = false;
+    flagged.header.imports[2usize].is_weak_extern.* = true;
+    let weak = unwrap_ok(link_path_parallel_products(marked.as_slice(), strings.ref, cfg, .native_icf = true));
+    std.panic.assert_eq(weak.icf_folded_count, 0usize);
 }

@@ -134,7 +134,7 @@ fn count_distinct_digests(digests: Slice<Digest256>) -> !AllocErr usize {
     Deterministic across Path 2 and Path 3:
       - Round 0 uses `canonical_content_hash` for eligible non-address-taken sections,
         or a unique salted hash for non-eligible / `address_taken` / dead sections.
-      - Rounds `1..ICF_MAX_ROUNDS` refine hashes with sorted relocation target hashes
+      - Rounds `1..ICF_MAX_ROUNDS` refine hashes with ordered relocation target hashes
         until the number of distinct equivalence classes reaches a fixed point.
       - Every equivalence class elects its smallest `GlobalSecId` as Canonical Leader.
 -}
@@ -162,6 +162,7 @@ pub fn run_safe_icf(
 
     var prev_classes = count_distinct_digests(cur_hash.as_slice())!;
     var rounds: usize = 0usize;
+    var stable = false;
 
     for round in 0usize..ICF_MAX_ROUNDS {
         rounds = round + 1usize;
@@ -195,9 +196,20 @@ pub fn run_safe_icf(
             cur_hash.set(i, next_hash.get(i).unwrap());
         }
         let cur_classes = count_distinct_digests(cur_hash.as_slice())!;
-        break while cur_classes == prev_classes;
+        if cur_classes == prev_classes {
+            stable = true;
+            break;
+        }
         prev_classes = cur_classes;
     }
+
+    var leader = Vec<GlobalSecId>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        leader.try_push(GlobalSecId.from_index(i).unwrap())!;
+    }
+    -- An unresolved difference can still propagate through a long
+    -- call chain. Do not treat a refinement budget as a proof.
+    return IcfResult { leader: leader, folded_count: 0usize, rounds_run: rounds } while not stable;
 
     -- Deterministic leader selection: group by final digest, pick smallest GlobalSecId
     var order = Vec<usize>.try_with_capacity(n)!;
@@ -217,11 +229,6 @@ pub fn run_safe_icf(
                 if c matches .equal { a.*.cmp(b) } else { c }
             },
         );
-
-    var leader = Vec<GlobalSecId>.try_with_capacity(n)!;
-    for i in 0usize..n {
-        leader.try_push(GlobalSecId.from_index(i).unwrap())!;
-    }
 
     var folded_count: usize = 0usize;
     var group_start: usize = 0usize;

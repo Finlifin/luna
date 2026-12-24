@@ -313,6 +313,12 @@ fn emit_user(
     x86_feats: luna_target_x86_64.IsaFeatureMask,
 ) -> !DriverErr Emission {
     let decl = u.key.decl.*;
+    -- Preserve explicit linkage and nonordinary entry points before
+    -- lowering them to the same ELF symbol class as internal functions.
+    let link = u.link_attrs.*;
+    let pinned = link.no_mangle or link.export_c or link.is_weak or link.is_test
+        or link.is_variadic or link.call_conv != .flurry_fast
+        or item.plan.is_naked.* or not item.plan.multiversion.is_empty();
     if backend == .tpde or needs_baseline_vector_emitter(item.flow, x86_feats) {
         let tcfg = TpdeConfig {
             key: item.atom_key.*,
@@ -320,7 +326,7 @@ fn emit_user(
             call_conv: calling_conv_for(u),
             certified_max_frame: item.plan.max_frame_bytes.*,
             interface_hash: u.abi_sig_hash.*,
-            is_address_taken: false,
+            is_address_taken: pinned,
             features: x86_feats,
         }
         let out = compile_flow_tpde(item.flow, tcfg)! {
@@ -348,7 +354,7 @@ fn emit_user(
         target: reg_target,
         features: x86_feats,
         interface_hash: u.abi_sig_hash.*,
-        is_address_taken: false,
+        is_address_taken: pinned,
     }
     let out = emit_mach_func_x86(mfunc.ref, ecfg)! {
         e => {

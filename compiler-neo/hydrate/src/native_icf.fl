@@ -1,0 +1,180 @@
+{-
+    The native driver owns the final products for a closed executable.
+    Only here can we see both the use of each symbol and the exact order
+    of relocation sites. Import tables alone record neither fact.
+-}
+use elf64_emit.{R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32}
+use gc_icf.{IcfSectionInput, run_safe_icf}
+use ids.GlobalSecId;
+use link_plan_collect.CollectedLinkGraph;
+use luna_pipeline.{
+    CguProduct,
+    FLPROD_FLAG_HAS_DEBUG,
+    FLPROD_FLAG_HAS_TLS_CFFI,
+    IPRA_FLAG_EXTERN_C,
+    IPRA_FLAG_FLURRY_FAST,
+    SECTION_FLAG_ADDRESS_TAKEN,
+    SECTION_FLAG_EXECUTABLE,
+    SECTION_FLAG_ICF_ELIGIBLE,
+    SECTION_FLAG_WRITABLE,
+}
+use product_format.compute_canonical_section_hash;
+use std.mem.AllocErr;
+use std.prelude.*;
+use symtab.RANK_STRONG;
+
+-- Hash equality only proposes a fold. Check the bytes, the relocation
+-- sites and every resolved target class against the final partition.
+fn same_body(
+    a: *CguProduct,
+    b: *CguProduct,
+    a_start: usize,
+    b_start: usize,
+    targets: Slice<GlobalSecId>,
+    leaders: Slice<GlobalSecId>,
+) -> bool {
+    let at = a.header.section_tocs.get(0usize).unwrap();
+    let bt = b.header.section_tocs.get(0usize).unwrap();
+    return false while at.kind != bt.kind or at.align_log2 != bt.align_log2
+        or at.icf_flags != bt.icf_flags or at.byte_len != bt.byte_len
+        or a.header.wire.target_feature_mask.* != b.header.wire.target_feature_mask.*
+        or a.header.section_names.get(0usize) != b.header.section_names.get(0usize)
+        or a.header.exports.get(0usize).unwrap().align != b.header.exports.get(0usize).unwrap().align;
+    let .native_sections { sections: sa, relocs: ra, ... } = a.payload else { return false; }
+    let .native_sections { sections: sb, relocs: rb, ... } = b.payload else { return false; }
+    return false while ra.len() != rb.len();
+    let left = sa[0usize].bytes.as_slice();
+    let right = sb[0usize].bytes.as_slice();
+    for i in 0usize..left.len() {
+        return false while left[i].* != right[i].*;
+    }
+    for i in 0usize..ra.len() {
+        let x = ra.get(i).unwrap();
+        let y = rb.get(i).unwrap();
+        return false while x.kind != y.kind or x.offset != y.offset or x.addend != y.addend;
+        let dst_a = targets[a_start + i].*.index();
+        let dst_b = targets[b_start + i].*.index();
+        return false while leaders[dst_a].* != leaders[dst_b].*;
+    }
+    true
+}
+
+-- Start from the identity map. Unsupported inputs and incomplete proofs
+-- leave that map intact, including on the bounded streaming path.
+fn fold_native_functions(
+    graph: *CollectedLinkGraph,
+    products: Slice<*CguProduct>,
+    order: Slice<usize>,
+) -> !AllocErr void {
+    let n = order.len();
+    let entry? = graph.entry_gid.* else { return; }
+    let root_slot = graph.symtab.slot_ref(entry).unwrap();
+    return while root_slot.winner_rank() != RANK_STRONG or not root_slot.is_flurry_cgu.*;
+    let root? = root_slot.winner_cgu() else { return; }
+    -- A later IPRA rewrite may change a checked byte or branch opcode.
+    return while n != graph.total_secs.* or not graph.applied_ipra_patches.is_empty();
+    var pinned = Vec<bool>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let h = products[order[i].*].*.header;
+        let wire = h.wire.*;
+        return while h.section_tocs.len() != 1usize or h.exports.len() != 1usize
+            or wire.payload_kind != .native_sections or wire.region2_bytes != 0u64
+            or builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_DEBUG) != 0u32
+            or builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) != 0u32;
+        let ex = h.exports.get(0usize).unwrap();
+        return while ex.visibility == .extern_dynamic or ex.offset != 0u32 or ex.section_idx != 0u16;
+        pinned.try_push(i == root.index())!;
+    }
+
+    var inputs = Vec<IcfSectionInput>.try_with_capacity(n)!;
+    var targets = Vec<GlobalSecId>.new();
+    for i in 0usize..n {
+        let p = products[order[i].*].*;
+        let h = p.header;
+        let toc = h.section_tocs.get(0usize).unwrap();
+        let text = (toc.kind matches .text_hot or .text_normal or .text_cold)
+            and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_EXECUTABLE) != 0u8;
+        let live = graph.sec_alive.get(i).unwrap();
+        let abi = h.ipra.abi_flags.*;
+        let candidate = live and text and h.key.role.* == .normal_fn and h.key.kind.* == .fn_unit
+            and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_ICF_ELIGIBLE) != 0u8
+            and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_ADDRESS_TAKEN) == 0u8
+            and builtin.math.bit_and(toc.icf_flags, SECTION_FLAG_WRITABLE) == 0u8
+            and builtin.math.bit_and(abi, IPRA_FLAG_FLURRY_FAST) != 0u8
+            and builtin.math.bit_and(abi, IPRA_FLAG_EXTERN_C) == 0u8;
+        let .native_sections { sections, relocs, debug_bytes } = p.payload else { return; }
+        return while sections.len() != 1usize or not debug_bytes.is_empty()
+            or relocs.len() != toc.reloc_count.as(usize) or toc.reloc_start != 0u32;
+        let bytes = sections[0usize].bytes.as_slice();
+        return while toc.kind != .bss_zero and bytes.len() != toc.byte_len.as(usize);
+        let start = targets.len();
+        return while relocs.len() > u32.MAX.as(usize) - start;
+        if live {
+            let imports = graph.cgu_import_sym_ids.get_ref(i).unwrap();
+            -- Include retained references with no relocation. An import
+            -- marked extern C may still resolve to a strong local
+            -- definition. Pin both ends of that boundary.
+            for j in 0usize..h.imports.len() {
+                let imp = h.imports.get(j).unwrap();
+                let slot = graph.symtab.slot_ref(imports.get(j).unwrap()).unwrap();
+                return while imp.is_weak_extern or slot.winner_rank() != RANK_STRONG
+                    or not slot.is_flurry_cgu.*;
+                if imp.is_extern_c {
+                    let dst? = slot.winner_cgu() else { return; }
+                    pinned.set(i, true);
+                    pinned.set(dst.index(), true);
+                }
+            }
+            var end = 0usize;
+            for j in 0usize..relocs.len() {
+                let rel = relocs.get(j).unwrap();
+                let .imported { index } = rel.target else { return; }
+                let gid? = imports.get(index.as(usize)) else { return; }
+                let slot = graph.symtab.slot_ref(gid).unwrap();
+                let dst? = slot.winner_cgu() else { return; }
+                let off = rel.offset.as(usize);
+                return while rel.section_idx != 0u16 or off < end
+                    or (rel.kind != R_X86_64_PLT32 and rel.kind != R_X86_64_PC32 and rel.kind != R_X86_64_64);
+                let after_previous = off > end;
+                end = off + if rel.kind == R_X86_64_64 { 8usize } else { 4usize }
+                return while end > bytes.len();
+                -- The x86 emitter uses PLT32/-4 exclusively for E8 and
+                -- E9 branches. LEA, data pointers and other uses pin the
+                -- referenced section even if its input flags omit that.
+                let direct = text and rel.kind == R_X86_64_PLT32 and rel.addend == -4i32
+                    and after_previous
+                    and (bytes[off - 1usize].* == 0xE8u8 or bytes[off - 1usize].* == 0xE9u8);
+                if not direct { pinned.set(dst.index(), true); }
+                targets.try_push(GlobalSecId.from_index(dst.index()).unwrap())!;
+            }
+        }
+        let digest = if candidate {
+            compute_canonical_section_hash(toc.kind, toc.align_log2, toc.icf_flags, bytes, relocs.as_slice())
+        } else {
+            toc.canonical_content_hash
+        }
+        inputs.try_push(IcfSectionInput {
+            sec_id: GlobalSecId.from_index(i).unwrap(),
+            alive: live,
+            icf_flags: if candidate { toc.icf_flags } else { 0u8 },
+            canonical_content_hash: digest,
+            reloc_target_start: start.as(u32),
+            reloc_target_count: (targets.len() - start).as(u32),
+        })!;
+    }
+    for i in 0usize..n {
+        if pinned.get(i).unwrap() { inputs[i].icf_flags.* = 0u8; }
+    }
+    let result = run_safe_icf(inputs.as_slice(), targets.as_slice())!;
+    for i in 0usize..n {
+        let leader = result.leader.get(i).unwrap().index();
+        continue while i == leader;
+        return while not same_body(
+            products[order[i].*].*, products[order[leader].*].*,
+            inputs[i].reloc_target_start.*.as(usize), inputs[leader].reloc_target_start.*.as(usize),
+            targets.as_slice(), result.leader.as_slice(),
+        );
+    }
+    graph.icf_leaders.* = result.leader;
+    graph.icf_folded_count.* = result.folded_count;
+}
