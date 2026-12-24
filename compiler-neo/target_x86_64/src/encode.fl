@@ -43,6 +43,7 @@ where
     impl use encode_mov.mov;
     impl use encode_alu.alu;
     impl use encode_branch.branch;
+    impl use relax.relaxation;
     impl use encode_bmi.bmi;
     impl use encode_avx2.avx2;
     impl use encode_float.float;

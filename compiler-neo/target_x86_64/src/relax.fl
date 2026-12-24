@@ -1,0 +1,177 @@
+{-
+    Track 2 final layout. Keep an ordered, sparse list of replaceable spans.
+    Begin with every local branch short, then widen until all displacements
+    fit. Recompute padding even for originally aligned (empty) spans.
+-}
+use encode.CodeBuffer;
+use fixup.{FixupKind, LabelEntry, LabelFixup}
+use luna_pipeline.BbLayoutEntry;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+pub struct LayoutEdit {
+    start: u32,
+    end: u32,
+    saved: u32,
+    fixup: usize,
+    align: u8,
+    opcode: u8,
+}
+
+derive Clone, Copy for LayoutEdit;
+
+impl LayoutEdit {
+    pub fn padding(start: u32, end: u32, align: u8) -> Self {
+        Self { start: start, end: end, saved: 0u32, fixup: 0usize, align: align, opcode: 0u8 }
+    }
+}
+
+pub fn try_record_branches(
+    edits: *Vec<LayoutEdit, .A = A, .allocator = alloc>,
+    sites: Slice<LabelFixup>,
+    first: usize,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(edits, A.as(Allocator).alloc_state_view(alloc))
+            and read(sites, .heap)
+            and write(.heap)
+            and kill(edits.buffer(), .heap)
+            and system(),
+{
+    for i in first..sites.len() {
+        let fx = sites[i].*;
+        continue while fx.short_opcode == 0u8;
+        let prefix = if fx.short_opcode == 0xEBu8 { 1u32 } else { 2u32 }
+        edits.try_push(LayoutEdit {
+            start: fx.patch_off - prefix,
+            end: fx.next_ip_off,
+            saved: 0u32,
+            fixup: i,
+            align: 0u8,
+            opcode: fx.short_opcode,
+        })!;
+    }
+}
+
+-- An instruction ends before padding at that offset, a label starts after it.
+fn mapped(edits: Slice<LayoutEdit>, off: u32, before_pad: bool) -> u32 {
+    var lo = 0usize;
+    var hi = edits.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        let e = edits[mid].*;
+        if e.end > off or (before_pad and e.end == off and e.start == off) {
+            hi = mid;
+        } else {
+            lo = mid + 1usize;
+        }
+    }
+    if lo == 0usize { off } else { off - edits[lo - 1usize].saved.* }
+}
+
+fn plan_layout(edits: Slice<LayoutEdit>, sites: Slice<LabelFixup>, labels: Slice<LabelEntry>) -> bool {
+    -- Bound the cost of cascading overflows. The input bytes and fixups
+    -- are untouched until a complete layout has passed the range check.
+    for _ in 0usize..8usize {
+        var saved = 0u32;
+        var any_short = false;
+        for i in 0usize..edits.len() {
+            let e = edits[i].*;
+            if e.align != 0u8 {
+                let a = e.align.as(u32);
+                let pos = e.start - saved;
+                saved = e.end - (pos + (a - pos % a) % a);
+            } else if e.opcode != 0u8 {
+                saved += e.end - e.start - 2u32;
+                any_short = true;
+            }
+            edits[i].saved.* = saved;
+        }
+        if not any_short { return false; }
+        var changed = false;
+        for i in 0usize..edits.len() {
+            let e = edits[i].*;
+            continue while e.opcode == 0u8;
+            let fx = sites[e.fixup].*;
+            let target? = labels[fx.label.index()].bound_offset.* else { return false; }
+            let delta = mapped(edits, target, false).as(i64) - (e.end - e.saved).as(i64);
+            if delta < -128i64 or delta > 127i64 {
+                edits[i].opcode.* = 0u8;
+                changed = true;
+            }
+        }
+        if not changed { return true; }
+    }
+    false
+}
+
+impl:relaxation CodeBuffer<.A = A, .allocator = alloc>
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    -- Only used on the instruction stream, before any base-relative table
+    -- entries. Every existing PC-relative fixup ends at the next instruction.
+    pub fn try_relax_mach_branches(*self, edits: Slice<LayoutEdit>, blocks: Slice<BbLayoutEntry>) -> !AllocErr void
+    where
+        outcomes
+            modify(self, blocks, edits, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        return while edits.len() == 0usize;
+        return while not plan_layout(edits, self.fixups.fixups_slice(), self.fixups.labels_slice());
+
+        var original = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(self.len())!;
+        original.try_extend_from_slice(self.as_bytes())!;
+        self.bytes.clear();
+        var cursor = 0usize;
+        for i in 0usize..edits.len() {
+            let e = edits[i].*;
+            continue while e.opcode == 0u8 and e.align == 0u8;
+            self.bytes.try_extend_from_slice(original.as_slice().slice(cursor, e.start.as(usize)).unwrap())!;
+            if e.align != 0u8 {
+                self.try_align_to(e.align.as(usize))!;
+            } else {
+                self.try_emit_2(e.opcode, 0u8)!;
+            }
+            cursor = e.end.as(usize);
+        }
+        self.bytes.try_extend_from_slice(original.as_slice().slice(cursor, original.len()).unwrap())!;
+
+        let sites = self.fixups.fixups_slice();
+        let labels = self.fixups.labels_slice();
+        for i in 0usize..edits.len() {
+            let e = edits[i].*;
+            continue while e.opcode == 0u8;
+            sites[e.fixup].kind.* = FixupKind.rel8;
+            sites[e.fixup].short_opcode.* = 0u8;
+        }
+        for i in 0usize..labels.len() {
+            if labels[i].bound_offset.* is off? do {
+                labels[i].bound_offset.* = mapped(edits, off, false);
+            }
+        }
+        for i in 0usize..sites.len() {
+            let end = mapped(edits, sites[i].next_ip_off.*, true);
+            sites[i].next_ip_off.* = end;
+            sites[i].patch_off.* = end - sites[i].kind.*.width_bytes().as(u32);
+        }
+        let relocs = self.fixups.relocs_slice();
+        for i in 0usize..relocs.len() {
+            relocs[i].offset.* = mapped(edits, relocs[i].offset.*, false);
+        }
+        for i in 0usize..blocks.len() {
+            let row = blocks[i].*;
+            let start = mapped(edits, row.rel_offset, false);
+            blocks[i].rel_offset.* = start;
+            if row.byte_len > 0u32 {
+                blocks[i].byte_len.* = mapped(edits, row.rel_offset + row.byte_len, true) - start;
+            }
+        }
+    }
+}

@@ -71,6 +71,7 @@ use luna_pipeline.{
     SymbolVisibility,
 }
 use regs.{CondCode, Gpr64}
+use relax.{LayoutEdit, try_record_branches}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use tpde.compute_canonical_section_digest;
@@ -1153,6 +1154,7 @@ where
     var bb_edges = Vec<BbEdgeSummary, .A = A, .allocator = alloc>.new();
     var pending_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();
     var traps = Vec<usize, .A = A, .allocator = alloc>.new();
+    var edits = Vec<LayoutEdit, .A = A, .allocator = alloc>.new();
     var sec_align_log2: u8 = 4u8;
     var sec_align_bytes: u32 = 16u32;
 
@@ -1199,12 +1201,14 @@ where
             b_meta.align_bytes >= 16u8 => 16usize,
             else => 1usize,
         }
+        if req_align > 1usize {
+            let start = code.len().as(u32);
+            code.try_align_to(req_align)!;
+            edits.try_push(LayoutEdit.padding(start, code.len().as(u32), req_align.as(u8)))!;
+        }
         if req_align >= 32usize {
-            code.try_align_to(32usize)!;
             sec_align_log2 = 5u8;
             sec_align_bytes = 32u32;
-        } else if req_align >= 16usize {
-            code.try_align_to(16usize)!;
         }
         code.bind_label(bb_labels.get(bi).unwrap())! {
             e => return error X86CodegenErr.EncodeFailure(e),
@@ -1212,6 +1216,7 @@ where
         let bb_start = code.cur_offset_u32()! {
             e => return error X86CodegenErr.EncodeFailure(e),
         }
+        let first_fixup = code.fixup_table().fixup_count();
         try_emit_block_body(
             func,
             index.as_slice(),
@@ -1228,6 +1233,7 @@ where
             pending_tables.ref,
             code.ref,
         )!;
+        try_record_branches(edits.ref, code.fixup_table().fixups_slice(), first_fixup)!;
         let bb_end = code.cur_offset_u32()! {
             e => return error X86CodegenErr.EncodeFailure(e),
         }
@@ -1244,6 +1250,10 @@ where
         row.byte_len = bb_end - bb_start;
         bb_layout.set(bi, row);
     }
+
+    -- Prologue save sites precede the first edit. Emit tables only after
+    -- branches, block boundaries, call relocations and RIP bases are final.
+    code.try_relax_mach_branches(edits.as_slice(), bb_layout.as_slice())!;
 
     -- Retain the original block identifiers and edge summaries, with
     -- zero-sized forwarding rows at their resolved label offsets.

@@ -33,7 +33,12 @@ where
         let patch_off = self.cur_offset_u32()!;
         self.try_emit_i32(0i32)!;
         let next_ip = self.cur_offset_u32()!;
-        self.fixups.try_add_fixup(label, patch_off, next_ip, FixupKind.rel32)!;
+        let short = when {
+            prefix0f => opcode - 0x10u8,
+            opcode == 0xE9u8 => 0xEBu8,
+            else => 0u8,
+        }
+        self.fixups.try_add_fixup(label, patch_off, next_ip, FixupKind.rel32, .short_opcode = short)!;
     }
 
     fn try_branch_rel8(*self, opcode: u8, label: LabelId) -> ![AllocErr, X86EncodeErr] void {

@@ -114,7 +114,8 @@ pub struct LabelFixup {
     pub patch_off: u32,
     pub next_ip_off: u32,
     pub kind: FixupKind,
-    pub _pad0: u8,
+    -- Zero unless the encoder supplies a rel8 alternative for a local branch.
+    pub short_opcode: u8,
     pub _pad1: u16,
 }
 
@@ -269,6 +270,7 @@ where
         patch_off: u32,
         next_ip_off: u32,
         kind: FixupKind,
+        .short_opcode: u8 = 0u8,
     ) -> ![AllocErr, X86EncodeErr] void
     where
         outcomes
@@ -289,7 +291,7 @@ where
                     patch_off: patch_off,
                     next_ip_off: next_ip_off,
                     kind: kind,
-                    _pad0: 0u8,
+                    short_opcode: short_opcode,
                     _pad1: 0u16,
                 },
             )!;

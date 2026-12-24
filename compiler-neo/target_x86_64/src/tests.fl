@@ -87,6 +87,7 @@ use luna_mach_ir.{
 use luna_pipeline.{
     AtomKind,
     BB_FLAG_LOOP_HEADER,
+    BbLayoutEntry,
     CguAtomKey,
     DomainId,
     EntryRole,
@@ -95,6 +96,7 @@ use luna_pipeline.{
 }
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use regs.{CondCode, Gpr64, KMaskReg, MemAddr, Scale, XmmReg, YmmReg, ZmmReg}
+use relax.{LayoutEdit, try_record_branches}
 use std.mem.ArenaAllocator;
 use std.prelude.*;
 use switch_phf.{SwitchDispatchKind, try_plan_gamma_switch, try_solve_switch_phf}
@@ -614,6 +616,94 @@ test unsigned_float_conversion_preserves_the_low_bit_in_spill_registers {
         }
         std.panic.assert_eq(bytes[start + high.len()].*, if i == 0usize { 0xF3u8 } else { 0xF2u8 });
     }
+}
+
+test mach_relax_checks_both_signed_limits_and_cascading_overflows {
+    for n in 0usize..2usize {
+        var code = CodeBuffer.new();
+        let start = code.alloc_label().unwrap();
+        let done = code.alloc_label().unwrap();
+        code.bind_label(start).unwrap();
+        code.emit_nop_pad(126usize + n);
+        code.jmp_label(start).unwrap();
+        code.jcc_label(CondCode.ne, done).unwrap();
+        code.emit_nop_pad(127usize + n);
+        code.bind_label(done).unwrap();
+        var edits = Vec<LayoutEdit>.new();
+        try_record_branches(edits.ref, code.fixup_table().fixups_slice(), 0usize).unwrap();
+        code.try_relax_mach_branches(edits.as_slice(), Vec<BbLayoutEntry>.new().as_slice()).unwrap();
+        code.resolve_fixups().unwrap();
+        let bytes = code.as_bytes();
+        if n == 0usize {
+            assert_bytes_eq(bytes.slice(126usize, 130usize).unwrap(), [0xEBu8, 0x80u8, 0x75u8, 0x7Fu8].as_slice());
+        } else {
+            std.panic.assert_eq(bytes[127usize].*, 0xE9u8);
+            std.panic.assert_eq(bytes[132usize].*, 0x0Fu8);
+            std.panic.assert_eq(bytes[133usize].*, 0x85u8);
+        }
+    }
+
+    -- Widening the second branch moves the first target from +127 to +130.
+    var code = CodeBuffer.new();
+    let near = code.alloc_label().unwrap();
+    let far = code.alloc_label().unwrap();
+    code.jmp_label(near).unwrap();
+    code.jmp_label(far).unwrap();
+    code.emit_nop_pad(125usize);
+    code.bind_label(near).unwrap();
+    code.emit_nop_pad(4usize);
+    code.bind_label(far).unwrap();
+    code.jmp_label(near).unwrap();
+    var edits = Vec<LayoutEdit>.new();
+    try_record_branches(edits.ref, code.fixup_table().fixups_slice(), 0usize).unwrap();
+    code.try_relax_mach_branches(edits.as_slice(), Vec<BbLayoutEntry>.new().as_slice()).unwrap();
+    code.resolve_fixups().unwrap();
+    let bytes = code.as_bytes();
+    std.panic.assert_eq(bytes[0usize].*, 0xE9u8);
+    std.panic.assert_eq(bytes[1usize].*, 130u8);
+    std.panic.assert_eq(bytes[5usize].*, 0xE9u8);
+    std.panic.assert_eq(bytes[139usize].*, 0xEBu8);
+    std.panic.assert_eq(bytes[140usize].*, 0xFAu8);
+}
+
+test mach_relax_preserves_empty_alignment_and_distinct_pc_bases {
+    var code = CodeBuffer.new();
+    let head = code.alloc_label().unwrap();
+    let table = code.alloc_label().unwrap();
+    code.emit_nop_pad(11usize);
+    code.jmp_label(head).unwrap();
+    var edits = Vec<LayoutEdit>.new();
+    try_record_branches(edits.ref, code.fixup_table().fixups_slice(), 0usize).unwrap();
+    edits.push(LayoutEdit.padding(16u32, 16u32, 16u8));
+    code.bind_label(head).unwrap();
+    code.jcc_label(CondCode.e, head).unwrap();
+    code.call_label(head).unwrap();
+    code.call_sym(7u32).unwrap();
+    code.lea_rip_label(Gpr64.rax, table).unwrap();
+    try_record_branches(edits.ref, code.fixup_table().fixups_slice(), 1usize).unwrap();
+    var blocks = [
+        BbLayoutEntry { section_idx: 0u16, flags: 0u16, rel_offset: 0u32, byte_len: 16u32, exec_weight: 1 },
+        BbLayoutEntry { section_idx: 0u16, flags: 0u16, rel_offset: 16u32, byte_len: 23u32, exec_weight: 1 },
+    ];
+    code.try_relax_mach_branches(edits.as_slice(), blocks.as_slice()).unwrap();
+    code.align_to(4usize);
+    code.bind_label(table).unwrap();
+    code.try_emit_label_rel32_from(head, code.cur_offset_u32().unwrap())! {
+        _ => std.panic.panic("table entry emission failed"),
+    }
+    code.resolve_fixups().unwrap();
+    std.panic.assert_eq(blocks[0usize].byte_len.*, 13u32);
+    std.panic.assert_eq(blocks[1usize].rel_offset.*, 16u32);
+    std.panic.assert_eq(blocks[1usize].byte_len.*, 19u32);
+    std.panic.assert_eq(code.relocs()[0usize].offset.*, 24u32);
+    let bytes = code.as_bytes();
+    std.panic.assert_eq(bytes[11usize].*, 0xEBu8);
+    std.panic.assert_eq(bytes[12usize].*, 3u8);
+    assert_bytes_eq(bytes.slice(16usize, 24usize).unwrap(), [
+        0x74u8, 0xFEu8, 0xE8u8, 0xF9u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xE8u8,
+    ].as_slice());
+    std.panic.assert_eq(bytes[31usize].*, 1u8);
+    assert_bytes_eq(bytes.slice(36usize, 40usize).unwrap(), [0xECu8, 0xFFu8, 0xFFu8, 0xFFu8].as_slice());
 }
 
 test forward_and_backward_branch_fixups_and_errors {
@@ -7367,10 +7457,10 @@ test branch_flag_reuse_requires_matching_conditions_and_machine_width {
             target: RegTargetConfig.x86_64_flurry_fast(),
             features: IsaFeatureMask.x86_64_v3(),
         }).unwrap();
-        -- Only a 3-byte ALU instruction followed directly by a 6-byte Jcc
-        -- can fit in nine bytes. Negative cases must keep CMP/TEST.
+        -- Only a 3-byte ALU instruction followed directly by a 2-byte Jcc
+        -- can fit in five bytes. Negative cases must keep CMP/TEST.
         let len = out.product.header.bb_layout.get(0usize).unwrap().byte_len;
-        std.panic.assert_eq(len == 9u32, mode == 0usize or mode == 3usize);
+        std.panic.assert_eq(len == 5u32, mode == 0usize or mode == 3usize);
     }
 }
 
@@ -7564,9 +7654,8 @@ test forward_labels_share_offsets_without_skipping_edge_copies {
         if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
             let sec = sections.get_ref(0usize).unwrap().bytes.as_slice();
             let root = out.product.header.bb_layout.get(entry.index()).unwrap();
-            let jcc = (root.rel_offset + root.byte_len).as(usize) - 6usize;
-            std.panic.assert_eq(sec[jcc].*, 0x0Fu8);
-            std.panic.assert_eq(sec[jcc + 1usize].*, if copy { 0x84u8 } else { 0x85u8 });
+            let jcc = (root.rel_offset + root.byte_len).as(usize) - 2usize;
+            std.panic.assert_eq(sec[jcc].*, if copy { 0x74u8 } else { 0x75u8 });
         } else {
             std.panic.panic("expected native_sections");
         }
@@ -7716,24 +7805,24 @@ test perf_single_branch_macro_fused_loop_latch_hoist {
             var saw_jmp = false;
             var saw_hoisted_macro_fused = false;
             for bi in 0usize..sec.len() {
-                if bi + 1usize < sec.len() and sec[bi].* == 0x0Fu8 and sec[bi + 1usize].* == 0x8Du8 {
+                if bi + 1usize < sec.len() and sec[bi].* == 0x7Du8 {
                     saw_jge = true;
                     if case_idx == 2usize {
-                        -- JGE rel32 is followed by MOV rax, rdx on exit.
-                        std.panic.assert(bi + 8usize < sec.len());
-                        std.panic.assert(sec[bi + 6usize].* == 0x48u8
-                            and sec[bi + 7usize].* == 0x89u8
-                            and sec[bi + 8usize].* == 0xD0u8);
+                        -- JGE rel8 is followed by MOV rax, rdx on exit.
+                        std.panic.assert(bi + 4usize < sec.len());
+                        std.panic.assert(sec[bi + 2usize].* == 0x48u8
+                            and sec[bi + 3usize].* == 0x89u8
+                            and sec[bi + 4usize].* == 0xD0u8);
                     }
                 }
-                if bi + 1usize < sec.len() and sec[bi].* == 0x0Fu8 and sec[bi + 1usize].* == 0x8Cu8 {
+                if bi + 1usize < sec.len() and sec[bi].* == 0x7Cu8 {
                     saw_jl = true;
                 }
-                if sec[bi].* == 0xE9u8 {
+                if sec[bi].* == 0xEBu8 or sec[bi].* == 0xE9u8 {
                     saw_jmp = true;
                 }
 
-                -- Exact hoisted macro-fused sequence: `48 89 D0` (`mov %rdx,%rax`) + `83 F9 64` (`cmp $100,%ecx`) + `0F 8C` (`jl`)!
+                -- Exact hoisted macro-fused sequence: `48 89 D0` (`mov %rdx,%rax`) + `83 F9 64` (`cmp $100,%ecx`) + `7C` (`jl`)!
                 if
                     bi + 7usize < sec.len()
                         and sec[bi].* == 0x48u8
@@ -7742,8 +7831,7 @@ test perf_single_branch_macro_fused_loop_latch_hoist {
                         and sec[bi + 3usize].* == 0x83u8
                         and sec[bi + 4usize].* == 0xF9u8
                         and sec[bi + 5usize].* == 0x64u8
-                        and sec[bi + 6usize].* == 0x0Fu8
-                        and sec[bi + 7usize].* == 0x8Cu8
+                        and sec[bi + 6usize].* == 0x7Cu8
                 {
                     saw_hoisted_macro_fused = true;
                 }
