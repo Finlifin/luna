@@ -1690,3 +1690,31 @@ test inline_type_aliases_keep_the_selected_origin {
     }
     std.panic.assert(not contains(body.ref, RawOp.residual_comptime));
 }
+
+test member_attributes_on_open_types_keep_instance_dependencies {
+    let defs =
+        "pub const Seq: pure comptime fn<T:Type> -> Type = .List'builtin; "
+        "pub const attrs: pure comptime fn(Type) -> Seq<Object> = .struct_field_attributes'builtin; "
+        "pure comptime fn labels(t:Type) -> Seq<Object> { attrs(t) } "
+        "pure comptime fn mark(key:str) -> Object { { name:key } } "
+        "struct Tagged where quote owner:lift *u32 { ^mark(\"number\") count:u32, } "
+        "struct Generic where T, quote owner:lift *u32 { ^{element:T} value:T, } ";
+    var code = 0u16;
+    let fixed = std.fmt.format(
+        "{}fn run() where quote q:lift *u32 {{ const tags = labels(Tagged<q>); }}",
+        defs,
+    );
+    let body = program(fixed.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("closed attributes failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(not contains(body.ref, RawOp.residual_comptime));
+
+    let dependent = std.fmt.format(
+        "{}fn run() where T, quote q:lift *u32 {{ const tags = labels(Generic<T,q>); }}",
+        defs,
+    );
+    let open = program(dependent.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("open attributes failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(contains(open.ref, RawOp.residual_comptime));
+}

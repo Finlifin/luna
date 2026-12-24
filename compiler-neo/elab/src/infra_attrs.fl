@@ -179,6 +179,44 @@ fn merged(
     result.ref.freeze(fc)
 }
 
+-- Direct calls to module declarations with closed arguments do not
+-- depend on the enclosing instance. Reject local names, the enclosing
+-- Self type and staged fragments, even if their current value is known.
+fn independent_prefixes(
+    fc: *Fcu,
+    file: UnitInput,
+    owner: DeclId,
+    attrs: luna_base.ExtraSlice,
+) -> bool {
+    var scope = Binder.open(fc, file, owner)! { _ => return false, }
+    var pending = Vec<HirNodeId>.new();
+    for i in 0usize..attrs.len_usize() {
+        let row? = file.hir.edge(attrs, i) else { return false; }
+        let expr? = file.hir.child(row, 0usize) else { return false; }
+        pending.push(expr);
+    }
+    while pending.pop() is id? do {
+        let node? = file.hir.node(id) else { return false; }
+        if node.element is .expr(e) do {
+            let kind? = file.hir.expr_tag(e) else { return false; }
+            if kind == .path {
+                let name? = node.name else { return false; }
+                let binding = scope.ref.binding(name)! { _ => return false, }
+                return false while binding.is_some();
+            } else {
+                return false while not (kind matches .resolved_def or .resolved_module
+                    or .lit or .lit_conv or .symbol or .null_val or .unit_val or .str_concat
+                    or .object_expr or .list_expr or .tuple_expr or .projection or .call);
+            }
+        }
+        for i in 0usize..node.children.len_usize() {
+            let child? = file.hir.child(id, i) else { return false; }
+            pending.push(child);
+        }
+    }
+    true
+}
+
 -- Query only the declarations reachable from a prefix. This does not
 -- select callbacks: a referenced constructor may return a different
 -- Object, and outer prefixes may override any of its fields.

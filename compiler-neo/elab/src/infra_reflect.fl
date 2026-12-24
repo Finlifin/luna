@@ -130,13 +130,16 @@ fn member_nodes(input: UnitInput, owner: DeclId, variants: bool) -> ?Vec<luna_hi
 }
 
 -- A member attribute may read an instance argument, including a type
--- carrying quotes. Only the all-empty list follows from the shape alone.
-fn unannotated_members(fc: *Fcu, input: UnitInput, subject: TermId, variants: bool) -> bool {
+-- carrying quotes. Verify independence of each member prefix before
+-- projecting a list on an open instance.
+fn fixed_member_attributes(fc: *Fcu, input: UnitInput, subject: TermId, variants: bool) -> bool {
     let owner? = head(fc, subject) else { return false; }
     let file? = input.for_decl(owner) else { return false; }
     let nodes? = member_nodes(input, owner, variants) else { return false; }
     for i in 0usize..nodes.len() {
-        return false while not file.hir.member_attrs_of(nodes.get(i).unwrap()).is_empty();
+        let attrs = file.hir.member_attrs_of(nodes.get(i).unwrap());
+        continue while attrs.is_empty();
+        return false while not infra_attrs.independent_prefixes(fc, file, owner, attrs);
     }
     true
 }

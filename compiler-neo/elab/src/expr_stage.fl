@@ -295,7 +295,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 sel == expr_intrinsics.STRUCT_NAMES => tag == .nominal,
                 sel == expr_intrinsics.RECORD_NAMES => tag == .record,
                 sel == RawOp.STRUCT_FIELD_ATTRIBUTES or sel == RawOp.ENUM_VARIANT_ATTRIBUTES =>
-                    tag == .nominal and infra_reflect.unannotated_members(
+                    tag == .nominal and infra_reflect.fixed_member_attributes(
                         fc, self.input.*, t.core, sel == RawOp.ENUM_VARIANT_ATTRIBUTES,
                     ),
                 else => false,
