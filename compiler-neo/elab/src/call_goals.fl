@@ -176,7 +176,10 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             },
             err => return error err,
         }
-        target
+        -- The receiver and its witness are now known. The closure context
+        -- can still be unsolved, but associated inputs must be normalized
+        -- before comparing explicit annotations or typing the lambda body.
+        self.reduce_type_call(target)!
     }
 
     fn closure_argument(
@@ -727,6 +730,27 @@ test delayed_result_hints_do_not_unify_a_value_with_a_reach_path {
             expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test closure_inputs_normalize_associated_types_from_default_methods {
+    let defs =
+        "pure comptime trait Source { assoc Item: Type; comptime fn read(self) -> Item; "
+        "comptime fn accepts(self, pred:%c comptime fn(Item)->bool) -> bool "
+        "where c:Type.vars.Closure { pred(self.read()) } } "
+        "struct Cell where T { value:T, } comptime impl Source for Cell<T> where T { "
+        "assoc Item: Type = T; comptime fn read(self) -> T { self.value } } ";
+    var code = 0u16;
+    let good =
+        "comptime fn run(x:Cell<u32>, n:u32) -> bool { x.accepts(|v:u32| v < n) }";
+    let body = expr_tests.program(std.fmt.format("{}{}", defs, good).as_str(), code.ref)! {
+        err => std.panic.panic("associated closure input {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.closure));
+    let bad = "comptime fn run(x:Cell<u32>) -> bool { x.accepts(|v:bool| v) }";
+    std.panic.assert(
+        expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
+            matches error ElabErr.TypeMismatch,
+    );
 }
 
 test unbound_closure_results_are_produced_by_the_checked_body {
