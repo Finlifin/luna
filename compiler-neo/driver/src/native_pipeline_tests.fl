@@ -3409,6 +3409,52 @@ test native_projected_places_and_values {
     assert_native_tpde_and_max_opt_exit("projected-places", source, 42i32, .sysroot = "library");
 }
 
+test native_string_ascii_whitespace_iteration {
+    let source =
+        "use builtin.StepIterator;\n"
+        "use std.prelude.*;\n"
+        "\n"
+        "^attrs.compilation.inline_never\n"
+        "fn check(text: str) -> i32 {\n"
+        "    var it = text.split_ascii_whitespace();\n"
+        "    return 1i32 while it.next().unwrap() != \"a\";\n"
+        "    var other = it.clone();\n"
+        "    return 2i32 while it.next().unwrap() != \"é\";\n"
+        "    return 3i32 while it.next().unwrap() != \"b\";\n"
+        "    return 4i32 while it.next().unwrap() != \"中文\";\n"
+        "    return 5i32 while it.next().unwrap() != \"c\";\n"
+        "    return 6i32 while it.next().is_some() or it.next().is_some();\n"
+        "    return 7i32 while other.next().unwrap() != \"é\";\n"
+        "    var count = 0usize;\n"
+        "    for word in text.split_ascii_whitespace() {\n"
+        "        return 8i32 while word.is_empty();\n"
+        "        count += 1usize;\n"
+        "    }\n"
+        "    return 9i32 while count != 5usize;\n"
+        "    42i32\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    var i = 0usize;\n"
+        "    while i < 256usize {\n"
+        "        let expected = i == 32usize or (i >= 9usize and i <= 13usize and i != 11usize);\n"
+        "        return 12i32 while builtin.text.is_ascii_whitespace_byte(i.as(u8)) != expected;\n"
+        "        i += 1usize;\n"
+        "    }\n"
+        "    var empty = \"\".split_ascii_whitespace();\n"
+        "    var spaces = \" \\t\\r\\n \".split_ascii_whitespace();\n"
+        "    var single = \"x\".split_ascii_whitespace();\n"
+        "    return 10i32 while empty.next().is_some() or spaces.next().is_some() or spaces.next().is_some();\n"
+        "    return 11i32 while single.next().unwrap() != \"x\" or single.next().is_some();\n"
+        "    var unicode = \"a b\".split_ascii_whitespace();\n"
+        "    return 13i32 while unicode.next().unwrap() != \"a b\" or unicode.next().is_some();\n"
+        "    let status = check(\"  a é\\t  b\\r\\n中文  c \");\n"
+        "    return status while status != 42i32;\n"
+        "    check(\"a\\té b 中文 c\")\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("ascii-words", source, 42i32, .sysroot = "library");
+}
+
 test native_string_search_candidate_bounds {
     let source =
         "^attrs.compilation.inline_never\n"

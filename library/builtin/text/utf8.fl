@@ -108,6 +108,7 @@ pure fn is_cont_byte(byte: u8) -> bool {
 }
 
 pub pure fn is_ascii_whitespace_byte(b: u8) -> bool {
+    return false while b > 32;
     b == 32 or b == 9 or b == 10 or b == 12 or b == 13
 }
 

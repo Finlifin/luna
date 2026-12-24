@@ -549,7 +549,6 @@ impl FusedIterator for SplitWhitespaceIter {}
 pub struct SplitAsciiWhitespaceIter {
     text: str,
     pos: u64,
-    len: u64,
 }
 
 impl Clone for SplitAsciiWhitespaceIter {
@@ -558,7 +557,7 @@ impl Clone for SplitAsciiWhitespaceIter {
     }
 
     fn clone(*self) -> Self {
-        SplitAsciiWhitespaceIter { text: self.text.*, pos: self.pos.*, len: self.len.* }
+        SplitAsciiWhitespaceIter { text: self.text.*, pos: self.pos.* }
     }
 }
 
@@ -566,40 +565,25 @@ impl Copy for SplitAsciiWhitespaceIter {}
 
 impl SplitAsciiWhitespaceIter {
     pub pure fn new(text: str) -> &text Self {
-        SplitAsciiWhitespaceIter { text: text, pos: 0, len: str_byte_length(text) }
+        SplitAsciiWhitespaceIter { text: text, pos: 0 }
     }
 
     fn step(*self) -> &self.text.* ?str {
         let text = self.text.*;
-        let len = self.len.*;
         var cur = self.pos.*;
-        while cur < len {
-            let b = str_byte(text, cur) match {
-                v? => v,
-                null => break,
-            }
-            if not is_ascii_whitespace_byte(b) {
-                break;
-            }
-            cur = cur + 1;
-        }
-        if cur >= len {
-            self.pos.* = len;
-            return null;
-        }
-        let word_start = cur;
-        while cur < len {
-            let b = str_byte(text, cur) match {
-                v? => v,
-                null => break,
-            }
+        var start = cur;
+        -- Before a word, start follows cur over each separator. Once they
+        -- differ the next separator ends the word and is consumed too.
+        while str_byte(text, cur) is b? do {
             if is_ascii_whitespace_byte(b) {
-                break;
+                break while start != cur;
+                start = cur + 1u64;
             }
-            cur = cur + 1;
+            cur += 1u64;
         }
-        self.pos.* = cur;
-        slice_or_empty(text, word_start, cur)
+        self.pos.* = if cur < str_byte_length(text) { cur + 1u64 } else { cur }
+        return null while start == cur;
+        slice_or_empty(text, start, cur)
     }
 }
 
