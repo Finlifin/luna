@@ -13121,6 +13121,79 @@ test rematerialized_immediates_preserve_flags_and_do_not_borrow_a_register {
     }
 }
 
+test spill_reload_tracking_respects_defs_calls_and_frame_reuse {
+    for mode in 0usize..5usize {
+        var f = MachFunc.new(SymId.empty);
+        let block = f.add_block().unwrap();
+        let slot = f.add_spill_slot(SpillSlotDesc {
+            size_bytes: 8u32, align_bytes: 8u32, kind: .spill, live_start: 0u32, live_end: 1u32,
+        }).unwrap();
+        let stack = PhysLoc.from_stack(slot.raw_u32()).unwrap();
+        let rax = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
+        let rcx = PhysLoc.from_reg(PReg.gp(1u8).unwrap());
+        let base = f.new_vreg(.gpr64).unwrap();
+        let result = f.new_vreg(.gpr64).unwrap();
+        f.assign_vreg(base, rax).unwrap();
+        f.assign_vreg(result, if mode == 1usize or mode == 2usize { rax } else { rcx }).unwrap();
+        var call_flags = MachInstFlags.empty();
+        call_flags.is_call = true;
+        let middle = when {
+            mode == 1usize => f.push_inst(X86MachOp.mov_ri32.code(), [
+                MachOperand.def_reg(result, .gpr64), MachOperand.imm_i32(17i32),
+            ].as_slice()).unwrap(),
+            mode == 2usize => f.push_inst(X86MachOp.call_sym.code(), [
+                MachOperand.fixed_def_reg(result, .gpr64, PReg.gp(0u8).unwrap()),
+                MachOperand.symbol_ref(MachSymId.new(0u32).unwrap()),
+            ].as_slice(), .flags = call_flags).unwrap(),
+            else => f.push_inst(X86MachOp.mov_rm64.code(), [
+                MachOperand.def_reg(result, .gpr64), MachOperand.use_reg(base, .gpr64),
+            ].as_slice()).unwrap(),
+        }
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        f.set_block_contents(block, [middle, ret].as_slice(), Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(), Slice<MachBlockId>.empty(), Slice<VReg>.empty()).unwrap();
+        f.try_record_edit(EditMove {
+            block: block, pos_in_block: 0u32, before_inst: true,
+            src: stack, dst: rax, reg_class: .gpr64,
+        }).unwrap();
+        var final_slot = stack;
+        if mode >= 3usize {
+            if mode == 4usize {
+                let other = f.add_spill_slot(SpillSlotDesc {
+                    size_bytes: 8u32, align_bytes: 8u32, kind: .spill, live_start: 1u32, live_end: 2u32,
+                }).unwrap();
+                final_slot = PhysLoc.from_stack(other.raw_u32()).unwrap();
+            }
+            f.try_record_edit(EditMove {
+                block: block, pos_in_block: 0u32, before_inst: false,
+                src: PhysLoc.from_remat(23u32).unwrap(), dst: final_slot, reg_class: .gpr64,
+            }).unwrap();
+        }
+        f.try_record_edit(EditMove {
+            block: block, pos_in_block: 1u32, before_inst: true,
+            src: final_slot, dst: rax, reg_class: .gpr64,
+        }).unwrap();
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary,
+        }).unwrap();
+        if mode == 4usize { std.panic.assert_eq(out.layout.reused_spill_slots, 1u32); }
+        if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+            let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            var loads = 0usize;
+            for i in 0usize..bytes.len() {
+                continue while i + 3usize > bytes.len() or bytes[i].* != 0x48u8 or bytes[i + 1usize].* != 0x8Bu8;
+                let modrm = bytes[i + 2usize].*;
+                if modrm == 0x45u8 or modrm == 0x85u8 { loads += 1usize; }
+            }
+            std.panic.assert_eq(loads, if mode == 0usize { 1usize } else { 2usize });
+        } else {
+            std.panic.panic("expected emitted spill reloads");
+        }
+    }
+}
+
 test adjacent_spill_reload_requires_an_unchanged_register {
     let key = make_test_cgu_key();
     let target = RegTargetConfig.x86_64_flurry_fast();

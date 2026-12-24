@@ -716,6 +716,104 @@ where
     false
 }
 
+-- Register contents proven equal to spill slots or rematerialized constants
+-- in this block. Keep the allocator's edits intact for verification. A slot
+-- write clears every old equality because frame coloring may alias slots.
+struct ReloadState {
+    known: u32 = 0u32,
+    values: Array<u32, 16usize> = Array<u32, 16usize>.from_repeat(0u32),
+}
+
+impl ReloadState {
+    fn forget(*self, hw: u8) {
+        if hw == 5u8 {
+            self.known.* = 0u32;
+        } else {
+            self.known.* = builtin.math.bit_and(self.known.*, builtin.math.bit_xor(
+                u32.MAX, 1u32.wrapping_shl(hw.as(u32))));
+        }
+    }
+
+    fn remember(*self, hw: u8, value: PhysLoc) {
+        return while hw >= 16u8 or hw == 5u8 or hw == 4u8;
+        self.values[hw.as(usize)].* = value.raw_u32();
+        self.known.* = builtin.math.bit_or(self.known.*, 1u32.wrapping_shl(hw.as(u32)));
+    }
+
+    fn edit_source(*self, edit: EditMove) -> PhysLoc {
+        if edit.dst.as_stack_slot().is_some() {
+            self.known.* = 0u32;
+            if edit.src.as_reg() is src? do {
+                if edit.reg_class == .gpr64 and src.bank_bits() == 0u8 {
+                    self.remember(src.hw_index(), edit.dst);
+                }
+            }
+            return edit.src;
+        }
+        let dst? = edit.dst.as_reg() else { return edit.src; }
+        return edit.src while dst.bank_bits() != 0u8;
+        let hw = dst.hw_index();
+        if edit.reg_class != .gpr64 or edit.src.as_reg().is_some() {
+            self.forget(hw);
+            return edit.src;
+        }
+        let bit = 1u32.wrapping_shl(hw.as(u32));
+        var mask = self.known.*;
+        if builtin.math.bit_and(mask, bit) != 0u32 and self.values[hw.as(usize)].* == edit.src.raw_u32() {
+            return edit.dst;
+        }
+        self.forget(hw);
+        mask = self.known.*;
+        self.remember(hw, edit.src);
+        -- Immediates are cheap and need no dependency on a different GPR.
+        return edit.src while edit.src.as_remat().is_some();
+        while mask != 0u32 {
+            let reg = mask.trailing_zeros().as(u8);
+            if self.values[reg.as(usize)].* == edit.src.raw_u32() {
+                return PhysLoc.from_reg(PReg.gp(reg).unwrap());
+            }
+            mask = builtin.math.bit_and(mask, mask - 1u32);
+        }
+        edit.src
+    }
+
+    -- Only retain facts across instructions whose GPR writes are fully
+    -- described by operands. Unknown expansions can clobber scratch GPRs.
+    fn after_inst(*self, func: *MachFunc<.A = FA, .allocator = fa>, id: MachInstId)
+    where FA: Type, requires FA :- Allocator, quote fa: lift *FA
+    {
+        return while self.known.* == 0u32;
+        let row = func.inst_row(id).unwrap();
+        if row.flags.is_call or row.flags.is_terminator or row.flags.has_mem_write or row.flags.has_side_effect {
+            self.known.* = 0u32;
+            return;
+        }
+        let op = X86MachOp.from_code(row.opcode).unwrap();
+        op match {
+            .nop or .mov_rr64 or .mov_rr32 or .mov_ri32 or .mov_ri64 or .movsxd_rr
+            or .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16
+            or .mov_rm64_sib or .mov_rm32_sib or .movzx_r64_m8_sib or .movzx_r64_m16_sib
+            or .lea_disp or .lea_disp32 or .lea_sib or .lea_sib32 or .lea_rip_sym
+            or .add_rr64 or .sub_rr64 or .imul_rr64 or .and_rr64 or .or_rr64 or .xor_rr64
+            or .add_ri32 or .sub_ri32 or .and_ri32 or .or_ri32 or .xor_ri32
+            or .add_rr32 or .sub_rr32 or .imul_rr32 or .and_rr32 or .or_rr32 or .xor_rr32
+            or .cmp_rr64 or .cmp_rr32 or .cmp_ri32 or .cmp_ri32_w32 or .test_rr64 or .test_rr32 => {},
+            _ => {
+                self.known.* = 0u32;
+                return;
+            },
+        }
+        let ops = func.inst_operands(id);
+        for oi in 0usize..ops.len() {
+            let operand = ops[oi].*;
+            continue while not operand.is_def() and operand.role != .clobber_preg;
+            if operand_phys_reg(func, operand) is reg? do {
+                if reg.bank_bits() == 0u8 { self.forget(reg.hw_index()); }
+            }
+        }
+    }
+}
+
 fn try_emit_block_body(
     func: *MachFunc<.A = FA, .allocator = fa>,
     index: Slice<usize>,
@@ -765,27 +863,18 @@ where
     let reuse_flags = not (plan matches .hoist { pos: _, target: _ })
         and redundant_branch_compare(func, index, b_id, placement, inst_slice);
     var scratch = ScalarScratch {}
-    var stored: ?EditMove = null;
+    var reloads = ReloadState {}
     for pos in 0usize..n_inst {
         continue while reuse_flags and pos + 3usize == n_inst;
         let (start, end) = edit_range(index, bi, pos);
         for i in start..end {
             let ed = func.edits.get(index[i].*).unwrap();
             continue while not ed.before_inst or ed.src == ed.dst;
+            let src = reloads.edit_source(ed);
+            continue while src == ed.dst;
             scratch = ScalarScratch {}
-            -- The preceding post-def spill is still in its source GPR
-            -- until the first real edit or instruction. Keep the store
-            -- for later users, but forward this read without a reload.
-            var src = ed.src;
-            if stored is prev? do {
-                if ed.reg_class == .gpr64 and ed.src == prev.dst and ed.dst.as_reg().is_some() {
-                    src = prev.src;
-                }
-                stored = null;
-            }
             try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
         }
-        stored = null;
         var skip_split_for_hoisted_jcc = false;
         if pos + 2usize == n_inst {
             if plan is .invert { cc, next, target } do {
@@ -796,6 +885,7 @@ where
         }
         if plan is .hoist { pos: hoist_pos, target: hoisted_taken_bb } do {
             if pos == hoist_pos {
+                reloads.known = 0u32;
                 scratch = ScalarScratch {}
                 try_emit_edge_copies_for(func, b_id, hoisted_taken_bb, code)!;
             }
@@ -824,18 +914,18 @@ where
                 pending_tables,
                 code,
             )!;
+            reloads.after_inst(func, inst_id);
         } else {
             scratch = ScalarScratch {}
+            reloads.known = 0u32;
         }
         for i in start..end {
             let ed = func.edits.get(index[i].*).unwrap();
             continue while ed.before_inst or ed.src == ed.dst;
+            let src = reloads.edit_source(ed);
+            continue while src == ed.dst;
             scratch = ScalarScratch {}
-            try_emit_phys_move(func, code, ed.src, ed.dst, ed.reg_class)!;
-            stored = null;
-            if ed.reg_class == .gpr64 and ed.src.as_reg().is_some() and ed.dst.as_stack_slot().is_some() {
-                stored = ed;
-            }
+            try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
         }
     }
 }
