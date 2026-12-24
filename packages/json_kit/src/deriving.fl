@@ -44,6 +44,9 @@ use writer.{
     str_needs_json_escape,
 }
 
+
+-- Keep the uniform-key bound and its word vector on the same target width.
+const WORD_LANES: usize = native_lanes(u64);
 {-
     JSON derives precompute field names, masks and framing at compile time.
     Compact values with matching field order can be written directly to
@@ -110,32 +113,36 @@ pub pure comptime fn field_fixed_scalar_budget(FieldType: Type) -> usize {
     }
 }
 
-pub pure comptime fn struct_all_plain_keys(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> bool {
-    field_names
-        .iter()
-        .enumerate()
-        .all(
-            |e: Tuple<Integer, Symbol>| {
-                let (idx, sym) = e;
-                let fa = member_attr_obj(field_attrs, idx);
-                attr_is_skipped(fa) or not str_needs_json_escape(attr_wire_name(fa, sym))
-            },
-        )
+-- The suffix after a fallback starts with the next key. Scan fields
+-- backwards so each key is measured once, including renamed fields.
+pub struct EncodingPlan {
+    first: Integer,
+    dynamic: bool,
+    plain: bool,
+    budget: usize,
+    suffixes: meta.List<usize>,
 }
 
-pub pure comptime fn struct_max_fixed_budget_from(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>, start_idx: Integer) -> usize {
-    field_names
-        .iter()
-        .enumerate()
-        .skip(start_idx)
-        .fold(
-            16usize,
-            |b: usize, e: Tuple<Integer, Symbol>| {
-                let (idx, sym) = e;
-                let fa = member_attr_obj(field_attrs, idx);
-                if attr_is_skipped(fa) { b } else { b + baked_key_len(attr_wire_name(fa, sym), 123).as(usize) + 40 }
-            },
-        )
+pub pure comptime fn encoding_plan(names: meta.List<Symbol>, attrs: meta.List<meta.Object>) -> EncodingPlan {
+    var first: Integer = -1;
+    var dynamic = false;
+    var plain = true;
+    var budget = 16usize;
+    var suffixes: meta.List<usize> = [];
+    var index = names.len();
+    while index > 0 {
+        index = index - 1;
+        suffixes.append(budget);
+        let attr = member_attr_obj(attrs, index);
+        if not attr_is_skipped(attr) {
+            first = index;
+            dynamic = dynamic or attr_skip_if_null(attr);
+            let key = attr_wire_name(attr, names[index]);
+            plain = plain and not str_needs_json_escape(key);
+            budget = budget + baked_key_len(key, 123).as(usize) + 40usize;
+        }
+    }
+    EncodingPlan { first: first, dynamic: dynamic, plain: plain, budget: budget, suffixes: suffixes }
 }
 
 pub pure comptime fn prefix_char_for(i: Integer, first: Integer) -> u8 {
@@ -173,18 +180,12 @@ pub pure comptime fn struct_has_dynamic_skip(field_attrs: meta.List<meta.Object>
 }
 
 pub pure comptime fn struct_first_active_idx(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> Integer {
-    field_names
-        .iter()
-        .enumerate()
-        .position(
-            |e: Tuple<Integer, Symbol>| {
-                let (idx, _) = e;
-                not attr_is_skipped(member_attr_obj(field_attrs, idx))
-            },
-        ) match {
-        idx? => idx,
-        null => -1,
+    var i: Integer = 0;
+    while i < field_names.len() {
+        return i while not attr_is_skipped(member_attr_obj(field_attrs, i));
+        i = i + 1;
     }
+    -1
 }
 
 pub pure comptime fn struct_estimated_budget(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> usize {
@@ -242,19 +243,15 @@ pub pure comptime fn struct_fixed_total_budget(
 }
 
 pub pure comptime fn struct_can_swar_fast(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> bool {
-    not field_names.is_empty()
-        and field_names
-            .iter()
-            .enumerate()
-            .all(
-                |e: Tuple<Integer, Symbol>| {
-                    let (idx, sym) = e;
-                    let fa = member_attr_obj(field_attrs, idx);
-                    return false while attr_is_skipped(fa) or attr_skip_if_null(fa);
-                    let wk = attr_wire_name(fa, sym);
-                    not str_needs_json_escape(wk) and baked_key_word_count(baked_key_len(wk, 123)) <= 3
-                },
-            )
+    var i: Integer = 0;
+    while i < field_names.len() {
+        let attr = member_attr_obj(field_attrs, i);
+        return false while attr_is_skipped(attr) or attr_skip_if_null(attr);
+        let key = attr_wire_name(attr, field_names[i]);
+        return false while str_needs_json_escape(key) or baked_key_word_count(baked_key_len(key, 123)) > 3;
+        i = i + 1;
+    }
+    i > 0
 }
 
 -- ============================================================================
@@ -273,47 +270,6 @@ pub fn write_tagged_obj_prefix(writer: *W, tag_key: str, variant_wire: str) -> !
     write_escaped_json_str(tag_key, writer)!;
     sink_write_byte(writer, 58u8)!;
     write_escaped_json_str(variant_wire, writer)
-}
-
-pub fn ok_serialize(comptime W: Type) -> ![SerializeErr, W.Err] void
-where
-    requires W :- ByteWriter,
-{}
-
-pub fn encode_variant_tuple_step(prev: ![SerializeErr, W.Err] void, fp: ?*FieldType, writer: *W, need_comma: bool) -> ![SerializeErr, W.Err] void
-where
-    FieldType: Type,
-    requires FieldType :- JsonEncode,
-    W :- ByteWriter,
-{
-    prev!;
-    if need_comma {
-        sink_write_byte(writer, 44u8)!;
-    }
-    fp match {
-        p? => p.encode_json(writer),
-        null => error SerializeErr.InvalidValue,
-    }
-}
-
-pub fn encode_variant_named_step(
-    prev: ![SerializeErr, W.Err] void,
-    fp: ?*FieldType,
-    writer: *W,
-    field_key: str,
-    need_comma: bool,
-) -> ![SerializeErr, W.Err] void
-where
-    FieldType: Type,
-    requires FieldType :- JsonEncode,
-    W :- ByteWriter,
-{
-    prev!;
-    write_json_field_key(writer, field_key, need_comma)!;
-    fp match {
-        p? => p.encode_json(writer),
-        null => error SerializeErr.InvalidValue,
-    }
 }
 
 -- ============================================================================
@@ -404,7 +360,7 @@ pub fn fast_field_step(
     total_len: usize,
     depth: usize,
     max_depth: usize,
-) -> ![FastMissErr, DeserializeErr] FastAcc<meta.structs.TupleAppend(PrevTuple, FieldType)>
+) -> &prev &reader.pos.* ![FastMissErr, DeserializeErr] FastAcc<meta.structs.TupleAppend(PrevTuple, FieldType)>
 where
     FieldType: Type,
     requires FieldType :- JsonDecode,
@@ -481,8 +437,12 @@ pub struct DecodePair where Head, Tail {
     tail: Tail,
 }
 
-pub fn make_decode_pair(head: H, tail: T) -> DecodePair<H, T> where H, T {
-    DecodePair<H, T> { head: head, tail: tail }
+pub pure comptime fn VariantSlots(subject: Type, variant: usize, count: usize) -> Type {
+    return DecodeNil while count == 0usize;
+    const index = count - 1usize;
+    const FieldType = meta.enums.VariantFieldType(subject, variant, index);
+    const Tail = VariantSlots(subject, variant, index);
+    DecodePair<DecodeSlot<FieldType>, Tail>
 }
 
 pub struct Here {}
@@ -503,7 +463,7 @@ pub fn ok_empty_tuple() -> !DeserializeErr Tuple<> {
     empty
 }
 
-pub fn decode_single_tuple_val(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr meta.structs.TupleAppend(Tuple<>, T)
+pub fn decode_single_tuple_val(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.pos.* !DeserializeErr meta.structs.TupleAppend(Tuple<>, T)
 where
     T: Type,
     requires T :- JsonDecode,
@@ -518,7 +478,7 @@ pub fn ok_false() -> !DeserializeErr bool {
     false
 }
 
-pub fn decode_tuple_elem(reader: *JsonRawReader, depth: usize, max_depth: usize, need_comma: bool) -> !DeserializeErr T
+pub fn decode_tuple_elem(reader: *JsonRawReader, depth: usize, max_depth: usize, need_comma: bool) -> &reader.pos.* !DeserializeErr T
 where
     T: Type,
     requires T :- JsonDecode,
@@ -531,20 +491,31 @@ where
 
 -- The slot chain is built in reverse field order. Decode in wire order,
 -- passing the live reader and depth explicitly across the staging boundary.
-pub fn fill_tuple_slots(reader: *JsonRawReader, depth: usize, max_depth: usize, slots: *S) -> !DeserializeErr void
+pub fn fill_tuple_slots(reader: *JsonRawReader, depth: usize, max_depth: usize, slots: *S) -> &reader.pos.* !DeserializeErr void
 where
     E: Type,
     variant: usize,
     S: Type,
     requires Type.predicates.is_enum(E),
+    outcomes
+        modify(reader, slots)
+            and verification.read(.heap)
+            and verification.write(.heap)
+            and connect(reader.pos.*, slots)
+            and kill(.heap)
+            and system(),
 {
     const types = meta.reflection.enum_variant_field_types(E);
     const count = types[variant.as(Integer)].len();
     inline for f in 0..count {
         const FieldType: Type = meta.enums.VariantFieldType(E, variant, f.as(usize));
         const Path: Type = SlotPath(count - 1 - f);
-        let value = decode_tuple_elem<FieldType>(reader, depth, max_depth, f > 0)!;
-        set_slot_at<Path, FieldType>(slots, value)!;
+        inline if FieldType :- JsonDecode and S :- SlotAt<Path, FieldType> {
+            let value = decode_tuple_elem<FieldType>(reader, depth, max_depth, f > 0)!;
+            set_slot_at<Path, FieldType>(slots, value)!;
+        } else {
+            meta.compilation.err("JSON field needs JsonDecode")
+        }
     }
 }
 
@@ -556,13 +527,20 @@ pub fn decode_named_slot_step(
     depth: usize,
     max_depth: usize,
     slots: *Slots,
-) -> &prev !DeserializeErr bool
+) -> &reader.pos.* &prev !DeserializeErr bool
 where
     Path: Type,
     FieldType: Type,
     requires FieldType :- JsonDecode,
     Slots: Type,
     requires Slots :- SlotAt<Path, FieldType>,
+    outcomes
+        modify(reader, slots)
+            and verification.read(.heap, raw_k'cell, field_key)
+            and verification.write(.heap)
+            and connect(reader.pos.*, slots)
+            and kill(.heap)
+            and system(),
 {
     return true while prev!;
     return false while not reader.key_equals(raw_k, field_key)!;
@@ -572,18 +550,35 @@ where
 }
 
 pub trait SlotAt where Path: Type, FieldType: Type {
-    fn set_slot(*self, value: FieldType) -> !DeserializeErr void;
-    fn set_slot_fast(*self, value: FieldType);
+    fn set_slot(*self, value: FieldType) -> !DeserializeErr void
+    where
+        outcomes
+            modify(self, value'reach)
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and connect(value'cell, self)
+                and kill(.heap)
+                and system();
+    fn set_slot_fast(*self, value: FieldType)
+    where
+        outcomes
+            modify(self, value'reach)
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and connect(value'cell, self)
+                and kill(.heap)
+                and system();
 }
 
 impl SlotAt<Here, H> for DecodePair<DecodeSlot<H>, T> where H, T {
     fn set_slot(*self, value: H) -> !DeserializeErr void {
-        set_decode_slot(self.head, value)
+        return error DeserializeErr.DuplicateField while self.head.present.*;
+        Self.as(SlotAt<Here, H>).set_slot_fast(self, value)
     }
 
     fn set_slot_fast(*self, value: H) {
         self.head.present.* = true;
-        let _ = self.head.value.replace(value);
+        self.head.value.* = value;
     }
 }
 
@@ -618,6 +613,13 @@ where
     FieldType: Type,
     S: Type,
     requires S :- SlotAt<Path, FieldType>,
+    outcomes
+        modify(slots, value'reach)
+            and verification.read(.heap)
+            and verification.write(.heap)
+            and connect(value'cell, slots)
+            and kill(.heap)
+            and system(),
 {
     S.as(SlotAt<Path, FieldType>).set_slot(slots, value)
 }
@@ -628,6 +630,13 @@ where
     FieldType: Type,
     S: Type,
     requires S :- SlotAt<Path, FieldType>,
+    outcomes
+        modify(slots, value'reach)
+            and verification.read(.heap)
+            and verification.write(.heap)
+            and connect(value'cell, slots)
+            and kill(.heap)
+            and system(),
 {
     S.as(SlotAt<Path, FieldType>).set_slot_fast(slots, value)
 }
@@ -635,13 +644,16 @@ where
 pub trait UnpackSlots {
     assoc TupleOut: Type;
 
-    fn unpack_slots(*self) -> !DeserializeErr TupleOut;
+    fn empty_slots() -> Self;
+    fn unpack_slots(self) -> !DeserializeErr TupleOut;
 }
 
 impl UnpackSlots for DecodeNil {
     assoc TupleOut: Type = Tuple<>;
 
-    fn unpack_slots(*self) -> !DeserializeErr Tuple<> {
+    fn empty_slots() -> Self { DecodeNil {} }
+
+    fn unpack_slots(self) -> !DeserializeErr Tuple<> {
         let empty: Tuple<> = ();
         empty
     }
@@ -656,9 +668,14 @@ where
 {
     assoc TupleOut: Type = meta.structs.TupleAppend(T.TupleOut, H);
 
-    fn unpack_slots(*self) -> !DeserializeErr meta.structs.TupleAppend(T.TupleOut, H) {
-        let prev = self.tail.unpack_slots()!;
-        let head_val = take_decode_slot(self.head)!;
+    fn empty_slots() -> Self {
+        DecodePair<DecodeSlot<H>, T> { head: DecodeSlot<H>.empty(), tail: T.as(UnpackSlots).empty_slots() }
+    }
+
+    fn unpack_slots(self) -> !DeserializeErr meta.structs.TupleAppend(T.TupleOut, H) {
+        let DecodePair { head, tail } = self;
+        let prev = tail.unpack_slots()!;
+        let head_val = take_decode_slot(head)!;
         meta.structs.tuple_append(prev, head_val)
     }
 }
@@ -672,14 +689,18 @@ where
 {
     assoc TupleOut: Type = meta.structs.TupleAppend(T.TupleOut, H);
 
-    fn unpack_slots(*self) -> !DeserializeErr meta.structs.TupleAppend(T.TupleOut, H) {
+    fn empty_slots() -> Self {
+        DecodePair<DecodeSkipSlot<H>, T> { head: DecodeSkipSlot<H>.empty(), tail: T.as(UnpackSlots).empty_slots() }
+    }
+
+    fn unpack_slots(self) -> !DeserializeErr meta.structs.TupleAppend(T.TupleOut, H) {
         let prev = self.tail.unpack_slots()!;
         let head_val = H.default();
         meta.structs.tuple_append(prev, head_val)
     }
 }
 
-pub fn unpack_all_slots(slots: *S) -> !DeserializeErr S.TupleOut
+pub fn unpack_all_slots(slots: S) -> !DeserializeErr S.TupleOut
 where
     S: Type,
     requires S :- UnpackSlots,
@@ -691,7 +712,7 @@ pub fn set_decode_slot(slot: *DecodeSlot<T>, value: T) -> !DeserializeErr void
 where
     T,
     outcomes
-        modify(slot, value'cell)
+        modify(slot, value'reach)
             and verification.read(.heap)
             and verification.write(.heap)
             and connect(value'cell, slot)
@@ -701,18 +722,17 @@ where
 {
     return error DeserializeErr.DuplicateField while slot.present.*;
     slot.present.* = true;
-    let _ = slot.value.replace(value);
+    slot.value.* = value;
 }
 
-pub fn take_decode_slot(slot: *DecodeSlot<T>) -> !DeserializeErr T
+pub fn take_decode_slot(slot: DecodeSlot<T>) -> !DeserializeErr T
 where
     T: Type,
     requires T :- JsonDecode,
-    outcomes modify(slot) and verification.read(.heap) and verification.write(.heap) and kill(slot.value.*'cell) and kill(.heap) and system(),
 {
-    return T.default_when_missing() while not slot.present.*;
-    slot.present.* = false;
-    slot.value.take() match {
+    let DecodeSlot { present, value } = slot;
+    return T.default_when_missing() while not present;
+    value match {
         v? => v,
         null => T.default_when_missing(),
     }
@@ -779,10 +799,17 @@ pub fn field_match_and_decode_mask(
     fptr: *T,
     next_depth: usize,
     max_depth: usize,
-) -> !DeserializeErr void
+) -> &reader.pos.* !DeserializeErr void
 where
     T: Type,
     requires T :- JsonDecode,
+    outcomes
+        modify(reader, fptr, seen_mask)
+            and verification.read(.heap)
+            and verification.write(.heap)
+            and connect(reader.pos.*, fptr)
+            and kill(.heap)
+            and system(),
 {
     return error DeserializeErr.DuplicateField while builtin.math.bit_and(seen_mask.*, bit) != 0u64;
     if next_depth < max_depth {
@@ -1086,7 +1113,7 @@ where requires Type.predicates.is_struct(T)
 -}
 pub pure comptime fn uniform_key_width(subject: Type) -> u64 {
     let names = meta.reflection.struct_field_names(subject);
-    return 0u64 while names.len() < 3 or names.len().as(usize) > native_lanes(u64);
+    return 0u64 while names.len() < 3 or names.len().as(usize) > WORD_LANES;
     let attrs = meta.reflection.struct_field_attributes(subject);
     let types = meta.reflection.struct_field_types(subject);
     let stride = Type.size_of(types[0]);
@@ -1140,15 +1167,14 @@ where requires Type.predicates.is_struct(T)
             const names = meta.reflection.struct_field_names(T);
             const attrs = meta.reflection.struct_field_attributes(T);
             const mask = pack_baked_key_mask(width, 0);
-            const lanes = native_lanes(u64);
-            var words = Simd<u64, lanes>.splat(0u64);
+            var words = Simd<u64, WORD_LANES>.splat(0u64);
             inline for i in 0..names.len() {
                 const wire = attr_wire_name(member_attr_obj(attrs, i), names[i]);
                 const word = pack_baked_key_word(wire, 0u8, 0);
                 words = words.with(i.as(usize), word).unwrap();
             }
             const active = comptime_low_bits_u64(names.len());
-            let hits = Simd<u64, lanes>.splat(builtin.math.bit_and(raw, mask)).eq(words).to_bitmask();
+            let hits = Simd<u64, WORD_LANES>.splat(builtin.math.bit_and(raw, mask)).eq(words).to_bitmask();
             let matched = builtin.math.bit_and(hits, active);
             if matched != 0u64 {
                 reader.set_position(unsafe { key.padding_add(width.as(usize)) });
@@ -1194,7 +1220,7 @@ pure comptime fn field_type_mask(subject: Type, target: Type) -> u64 {
 
 pure comptime fn grouped_record(subject: Type) -> bool {
     let names = meta.reflection.struct_field_names(subject);
-    return false while names.len() < 8 or names.len() > 16 or native_lanes(u64) < 8usize;
+    return false while names.len() < 8 or names.len() > 16 or WORD_LANES < 8usize;
     -- Keep the offsets in two immediates. Check alignment before using
     -- an offset to form a typed pointer in the general decoder.
     return false while Type.size_of(subject) > 255usize;
@@ -1253,8 +1279,19 @@ fn compact_field_bit(comptime T: Type, comptime colon: bool, lo: u64, hi: u64) -
 where requires Type.predicates.is_struct(T)
 {
     const names = meta.reflection.struct_field_names(T);
+    inline if names.len() <= 8 {
+        compact_field_bit_at(T, colon, 8usize, lo, hi)
+    } else {
+        compact_field_bit_at(T, colon, 16usize, lo, hi)
+    }
+}
+
+^inline_always
+fn compact_field_bit_at(comptime T: Type, comptime colon: bool, comptime lanes: usize, lo: u64, hi: u64) -> u64
+where requires Type.predicates.is_struct(T), requires std.simd.backend.is_valid_lane_count(lanes)
+{
+    const names = meta.reflection.struct_field_names(T);
     const attrs = meta.reflection.struct_field_attributes(T);
-    const lanes: usize = if names.len() <= 8 { 8usize } else { 16usize }
     var lows = Simd<u64, lanes>.splat(0u64);
     var highs = Simd<u64, lanes>.splat(0u64);
     var low_masks = Simd<u64, lanes>.splat(0u64);
@@ -1334,7 +1371,11 @@ where requires Type.predicates.is_struct(T)
             inline if lowest_bit(group) == comptime_bit_u64(i) {
                 if builtin.math.bit_and(bit, group) != 0u64 {
                     let ptr = unsafe { target.cast_ptr(F) }
-                    return field_match_and_decode_mask(reader, seen, bit, ptr, depth, max_depth);
+                    inline if F :- JsonDecode {
+                        return field_match_and_decode_mask(reader, seen, bit, ptr, depth, max_depth);
+                    } else {
+                        meta.compilation.err("JSON field needs JsonDecode")
+                    }
                 }
             }
         }
@@ -1447,7 +1488,12 @@ where T: Type, requires Type.predicates.is_struct(T)
                     reader.set_position(unsafe { key.padding_add(size.as(usize)) });
                     const bit = comptime_bit_u64(i);
                     let fptr = meta.structs.field_ptr(dst, sym);
-                    field_match_and_decode_mask(reader, seen, bit, fptr, depth, max_depth)!;
+                    const F = meta.structs.FieldType(T, sym);
+                    inline if F :- JsonDecode {
+                        field_match_and_decode_mask(reader, seen, bit, fptr, depth, max_depth)!;
+                    } else {
+                        meta.compilation.err("JSON field needs JsonDecode")
+                    }
                     return true;
                 }
             }
@@ -1467,7 +1513,12 @@ where T: Type, requires Type.predicates.is_struct(T)
                 reader.set_position(unsafe { key.padding_add(size.as(usize)) });
                 const bit = comptime_bit_u64(i);
                 let fptr = meta.structs.field_ptr(dst, sym);
-                field_match_and_decode_mask(reader, seen, bit, fptr, depth, max_depth)!;
+                const F = meta.structs.FieldType(T, sym);
+                inline if F :- JsonDecode {
+                    field_match_and_decode_mask(reader, seen, bit, fptr, depth, max_depth)!;
+                } else {
+                    meta.compilation.err("JSON field needs JsonDecode")
+                }
                 return true;
             }
         }
@@ -1666,8 +1717,13 @@ where T: Type, requires Type.predicates.is_struct(T)
         const wire = attr_wire_name(member_attr_obj(attrs, i), sym);
         let val? = ordered_value(wire, reader.position(), end, first and i == 0) else { return; }
         let fptr = meta.structs.field_ptr(dst, sym);
-        let next? = batch_decode_val(val, end, fptr, depth, max_depth) else { return; }
-        reader.set_position(next);
+        const F = meta.structs.FieldType(T, sym);
+        inline if F :- JsonDecode {
+            let next? = batch_decode_val(val, end, fptr, depth, max_depth) else { return; }
+            reader.set_position(next);
+        } else {
+            meta.compilation.err("JSON field needs JsonDecode")
+        }
         const initialized = comptime_low_bits_u64(i + 1);
         seen.* = initialized;
     }
@@ -1682,7 +1738,15 @@ pub fn decode_fields(
     next_depth: usize,
     max_depth: usize,
 ) -> &(reader.pos.*, reader.end.*) !DeserializeErr void
-where T: Type, requires Type.predicates.is_struct(T)
+where
+    T: Type, requires Type.predicates.is_struct(T),
+    outcomes
+        modify(reader, dst, seen_mask)
+            and verification.read(.heap)
+            and verification.write(.heap)
+            and connect(reader.pos.*, dst)
+            and kill(.heap)
+            and system(),
 {
     inline if grouped_record(T) {
         return grouped_fields<T>(reader, at_start, dst, seen_mask, next_depth, max_depth);
@@ -1770,7 +1834,11 @@ where T: Type, requires Type.predicates.is_struct(T)
                     -- and starts exactly i strides from the base.
                     let offset = index.wrapping_mul(Type.size_of(F));
                     let slot = unsafe { dst.cast_ptr(F).padding_add(offset) }
-                    field_match_and_decode_mask(reader, seen_mask, bit, slot, next_depth, max_depth)!;
+                    inline if F :- JsonDecode {
+                        field_match_and_decode_mask(reader, seen_mask, bit, slot, next_depth, max_depth)!;
+                    } else {
+                        meta.compilation.err("JSON field needs JsonDecode")
+                    }
                 }
             }
         } else {
@@ -1781,7 +1849,12 @@ where T: Type, requires Type.predicates.is_struct(T)
                     if index == i.as(usize) {
                         const bit = comptime_bit_u64(i);
                         let fptr = meta.structs.field_ptr(dst, sym);
-                        field_match_and_decode_mask(reader, seen_mask, bit, fptr, next_depth, max_depth)!;
+                        const F = meta.structs.FieldType(T, sym);
+                        inline if F :- JsonDecode {
+                            field_match_and_decode_mask(reader, seen_mask, bit, fptr, next_depth, max_depth)!;
+                        } else {
+                            meta.compilation.err("JSON field needs JsonDecode")
+                        }
                     }
                 }
             }
@@ -1802,10 +1875,17 @@ pub fn slow_field_try_match(
     fptr: *T,
     next_depth: usize,
     max_depth: usize,
-) -> !DeserializeErr bool
+) -> &reader.pos.* !DeserializeErr bool
 where
     T: Type,
     requires T :- JsonDecode,
+    outcomes
+        modify(reader, fptr, present)
+            and verification.read(.heap, raw_key'cell, wire_key)
+            and verification.write(.heap)
+            and connect(reader.pos.*, fptr)
+            and kill(.heap)
+            and system(),
 {
     return false while not raw_key.has_escape and raw_key.len != wire_len;
     return false while not reader.key_equals(raw_key, wire_key)!;
@@ -2102,11 +2182,11 @@ pub derive fn without_allocation for Serialize<.json> {
             Type.predicates.is_struct(Self) => {
                 const field_names = meta.reflection.struct_field_names(Self);
                 const field_attrs = meta.reflection.struct_field_attributes(Self);
-                const has_dynamic_skip: bool = struct_has_dynamic_skip(field_attrs);
-                const first_active: Integer = struct_first_active_idx(field_names, field_attrs);
-                const all_plain_keys: bool = struct_all_plain_keys(field_names, field_attrs);
-                const use_direct: bool = not has_dynamic_skip and first_active >= 0 and all_plain_keys;
-                const upfront_budget: usize = struct_max_fixed_budget_from(field_names, field_attrs, 0);
+                const plan = encoding_plan(field_names, field_attrs);
+                const has_dynamic_skip = plan.dynamic;
+                const first_active = plan.first;
+                const use_direct = not has_dynamic_skip and first_active >= 0 and plan.plain;
+                const upfront_budget = plan.budget;
 
                 let _ = sink_reserve_spare(writer, upfront_budget)!;
                 var p = sink_spare_ptr(writer);
@@ -2171,7 +2251,7 @@ pub derive fn without_allocation for Serialize<.json> {
                                             sink_set_cur(writer, p);
                                         }
                                         fp.encode_json(writer)!;
-                                        const rem_budget: usize = struct_max_fixed_budget_from(field_names, field_attrs, i + 1);
+                                        const rem_budget: usize = plan.suffixes[field_names.len() - 1 - i];
                                         let _ = sink_reserve_spare(writer, rem_budget)!;
                                         p = sink_spare_ptr(writer);
                                     }
@@ -2224,53 +2304,6 @@ pub derive fn without_allocation for Serialize<.json> {
                         const field_count = variant_field_types[v].len();
                         const variant_shape: Symbol = variant_shapes[v];
                         const variant_fields = variant_field_names[v];
-                        const encode_payload: Any = comptime {
-                            const v_field_count = variant_field_types[v].len();
-                            var chain: Any = '(ok_serialize(W));
-                            if variant_shape == .tuple {
-                                for f in 0..v_field_count {
-                                    const field_index: usize = f.as(usize);
-                                    const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
-                                    const need_comma: bool = f > 0;
-                                    let prev_chain = chain;
-                                    chain =
-                                        '(
-                                            encode_variant_tuple_step<
-                                                FieldType,
-                                                W>(
-                                                ~<prev_chain>,
-                                                meta.enums.enum_variant_field_ptr(Self, self, variant_index, field_index),
-                                                writer,
-                                                need_comma,
-                                            )
-                                        );
-                                }
-                            } else {
-                                const leading_comma: bool = repr == .internal;
-                                for f in 0..v_field_count {
-                                    const field_index: usize = f.as(usize);
-                                    const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
-                                    const field_symbol: Symbol = variant_fields[f];
-                                    const field_key: str = field_symbol'tag_name;
-                                    const need_comma: bool = leading_comma or f > 0;
-                                    let prev_chain = chain;
-                                    chain =
-                                        '(
-                                            encode_variant_named_step<
-                                                FieldType,
-                                                W>(
-                                                ~<prev_chain>,
-                                                meta.enums.enum_variant_field_ptr(Self, self, variant_index, field_index),
-                                                writer,
-                                                field_key,
-                                                need_comma,
-                                            )
-                                        );
-                                }
-                            }
-                            chain
-                        }
-
                         inline when {
                             field_count == 0 => {
                                 return inline if repr is do {
@@ -2416,7 +2449,21 @@ pub derive fn without_allocation for Serialize<.json> {
                                 inline if field_count > 1 {
                                     sink_write_byte(writer, 91u8)!;
                                 }
-                                ~<encode_payload>!;
+                                inline for f in 0..field_count {
+                                    const field_index: usize = f.as(usize);
+                                    const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
+                                    inline if FieldType :- JsonEncode {
+                                        inline if f > 0 {
+                                            sink_write_byte(writer, 44u8)!;
+                                        }
+                                        meta.enums.enum_variant_field_ptr(Self, self, variant_index, field_index) match {
+                                            fp? => fp.encode_json(writer)!,
+                                            null => return error SerializeErr.InvalidValue,
+                                        }
+                                    } else {
+                                        meta.compilation.err("JSON field needs JsonEncode")
+                                    }
+                                }
                                 inline if field_count > 1 {
                                     sink_write_byte(writer, 93u8)!;
                                 }
@@ -2441,7 +2488,21 @@ pub derive fn without_allocation for Serialize<.json> {
                                         sink_write_byte(writer, 123u8)!;
                                     },
                                 }
-                                ~<encode_payload>!;
+                                inline for f in 0..field_count {
+                                    const field_index: usize = f.as(usize);
+                                    const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
+                                    inline if FieldType :- JsonEncode {
+                                        const field_symbol: Symbol = variant_fields[f];
+                                        const field_key: str = field_symbol'tag_name;
+                                        write_json_field_key(writer, field_key, repr == .internal or f > 0)!;
+                                        meta.enums.enum_variant_field_ptr(Self, self, variant_index, field_index) match {
+                                            fp? => fp.encode_json(writer)!,
+                                            null => return error SerializeErr.InvalidValue,
+                                        }
+                                    } else {
+                                        meta.compilation.err("JSON field needs JsonEncode")
+                                    }
+                                }
                                 inline if repr is do {
                                     .untagged => sink_write_byte(writer, 125u8)!,
                                     .internal => sink_write_byte(writer, 125u8)!,
@@ -2615,18 +2676,23 @@ pub derive fn from_json for Deserialize<.json> {
                                                 batch_key_p3(p, e, w0, w1, w2, m2, total_sz)
                                             },
                                         }
-                                        let np = kp match {
-                                            kp_p? => batch_decode_val(kp_p, e, fptr, next_depth, max_depth),
-                                            null => null,
-                                        }
-                                        np match {
-                                            next_p? => {
-                                                p = next_p;
-                                                cur_init = cur_init.wrapping_add(1usize);
-                                            },
-                                            null => {
-                                                step_ok = false;
-                                            },
+                                        const F = meta.structs.FieldType(Self, sym);
+                                        inline if F :- JsonDecode {
+                                            let np = kp match {
+                                                kp_p? => batch_decode_val(kp_p, e, fptr, next_depth, max_depth),
+                                                null => null,
+                                            }
+                                            np match {
+                                                next_p? => {
+                                                    p = next_p;
+                                                    cur_init = cur_init.wrapping_add(1usize);
+                                                },
+                                                null => {
+                                                    step_ok = false;
+                                                },
+                                            }
+                                        } else {
+                                            meta.compilation.err("JSON field needs JsonDecode")
                                         }
                                     }
                                 }
@@ -2685,19 +2751,29 @@ pub derive fn from_json for Deserialize<.json> {
                                     inline if Type.predicates.has_field(Self, sym) {
                                         let fptr = meta.structs.field_ptr(dst, sym);
                                         if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
-                                            field_write_default(fptr);
+                                            const F = meta.structs.FieldType(Self, sym);
+                                            inline if F :- Default {
+                                                field_write_default(fptr);
+                                            } else {
+                                                meta.compilation.err("skipped JSON field needs Default")
+                                            }
                                             seen_mask = builtin.math.bit_or(seen_mask, bit_i);
                                         }
                                     }
                                 } else {
                                     inline if Type.predicates.has_field(Self, sym) {
                                         let fptr = meta.structs.field_ptr(dst, sym);
-                                        field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
-                                            err => {
-                                                abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
-                                                return error err;
-                                            },
-                                        };
+                                        const F = meta.structs.FieldType(Self, sym);
+                                        inline if F :- JsonDecode {
+                                            field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
+                                                err => {
+                                                    abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
+                                                    return error err;
+                                                },
+                                            };
+                                        } else {
+                                            meta.compilation.err("JSON field needs JsonDecode")
+                                        }
                                     }
                                 }
                             }
@@ -2755,21 +2831,26 @@ pub derive fn from_json for Deserialize<.json> {
                                     const idx_sz: usize = i.as(usize);
                                     let fptr = meta.structs.field_ptr(slow_ptr, sym);
                                     if not matched {
-                                        matched = slow_field_try_match(
-                                            reader.ref,
-                                            raw_key,
-                                            wire_key,
-                                            wire_len,
-                                            present_ptr,
-                                            idx_sz,
-                                            fptr,
-                                            next_depth,
-                                            max_depth,
-                                        )! {
-                                            err => {
-                                                abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
-                                                return error err;
-                                            },
+                                        const F = meta.structs.FieldType(Self, sym);
+                                        inline if F :- JsonDecode {
+                                            matched = slow_field_try_match(
+                                                reader.ref,
+                                                raw_key,
+                                                wire_key,
+                                                wire_len,
+                                                present_ptr,
+                                                idx_sz,
+                                                fptr,
+                                                next_depth,
+                                                max_depth,
+                                            )! {
+                                                err => {
+                                                    abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
+                                                    return error err;
+                                                },
+                                            }
+                                        } else {
+                                            meta.compilation.err("JSON field needs JsonDecode")
                                         }
                                     }
                                 }
@@ -2799,7 +2880,12 @@ pub derive fn from_json for Deserialize<.json> {
                                 let fptr = meta.structs.field_ptr(slow_ptr, sym);
                                 let slot_p = unsafe { present_ptr.padding_add(idx_sz) }
                                 if not slot_p.* {
-                                    field_write_default(fptr);
+                                    const F = meta.structs.FieldType(Self, sym);
+                                    inline if F :- Default {
+                                        field_write_default(fptr);
+                                    } else {
+                                        meta.compilation.err("skipped JSON field needs Default")
+                                    }
                                     slot_p.* = true;
                                 }
                             }
@@ -2807,12 +2893,17 @@ pub derive fn from_json for Deserialize<.json> {
                             inline if Type.predicates.has_field(Self, sym) {
                                 const idx_sz: usize = i.as(usize);
                                 let fptr = meta.structs.field_ptr(slow_ptr, sym);
-                                slow_field_fill_missing(present_ptr, idx_sz, fptr)! {
-                                    err => {
-                                        abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
-                                        return error err;
-                                    },
-                                };
+                                const F = meta.structs.FieldType(Self, sym);
+                                inline if F :- JsonDecode {
+                                    slow_field_fill_missing(present_ptr, idx_sz, fptr)! {
+                                        err => {
+                                            abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
+                                            return error err;
+                                        },
+                                    };
+                                } else {
+                                    meta.compilation.err("JSON field needs JsonDecode")
+                                }
                             }
                         }
                     }
@@ -2893,18 +2984,22 @@ pub derive fn from_json for Deserialize<.json> {
                                             kp_p? => {
                                                 const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, 0usize);
                                                 var slot = unsafe { builtin.mem.MaybeUninit<FieldType>.uninit() }
-                                                batch_decode_val(kp_p, ee, unsafe { slot.as_mut_ptr() }, depth + 1usize, max_depth) match {
-                                                    np? => {
-                                                        if unsafe { ee.byte_diff(np) } > 0usize and unsafe { np.* } == 125u8 {
-                                                            reader.set_position(unsafe { np.padding_add(1usize) });
-                                                            deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
-                                                            return meta.enums.construct_enum(Self, variant_index, (unsafe { slot.assume_init() },));
-                                                        }
-                                                        unsafe {
-                                                            builtin.mem.drop_in_place(slot.as_mut_ptr());
-                                                        }
-                                                    },
-                                                    null => {},
+                                                inline if FieldType :- JsonDecode {
+                                                    batch_decode_val(kp_p, ee, unsafe { slot.as_mut_ptr() }, depth + 1usize, max_depth) match {
+                                                        np? => {
+                                                            if unsafe { ee.byte_diff(np) } > 0usize and unsafe { np.* } == 125u8 {
+                                                                reader.set_position(unsafe { np.padding_add(1usize) });
+                                                                deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
+                                                                return meta.enums.construct_enum(Self, variant_index, (unsafe { slot.assume_init() },));
+                                                            }
+                                                            unsafe {
+                                                                builtin.mem.drop_in_place(slot.as_mut_ptr());
+                                                            }
+                                                        },
+                                                        null => {},
+                                                    }
+                                                } else {
+                                                    meta.compilation.err("JSON field needs JsonDecode")
                                                 }
                                             },
                                             null => {},
@@ -2943,17 +3038,7 @@ pub derive fn from_json for Deserialize<.json> {
                     const variant_wire: str = variant_wire_name(variant_paths, variant_attrs, v);
                     const field_count = variant_field_types[v].len();
                     const variant_shape: Symbol = variant_shapes[v];
-                    const init_slots: Any = comptime {
-                        const v_field_count = variant_field_types[v].len();
-                        var acc: Any = '(DecodeNil {});
-                        for f in 0..v_field_count {
-                            const field_index: usize = f.as(usize);
-                            const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
-                            let tail_code = acc;
-                            acc = '(make_decode_pair(DecodeSlot<FieldType>.empty(), ~<tail_code>));
-                        }
-                        acc
-                    }
+                    const Slots: Type = VariantSlots(Self, variant_index, field_count.as(usize));
                     const variant_fields = variant_field_names[v];
                     const v_raw_len_u64: u64 = pack_raw_str_len(variant_wire);
                     const v_raw_len_sz: usize = v_raw_len_u64.as(usize);
@@ -3017,30 +3102,34 @@ pub derive fn from_json for Deserialize<.json> {
                                 inline if field_count == 1 {
                                     let single_depth = inline if repr == .untagged { depth } else { next_depth }
                                     const SingleFT: Type = meta.enums.VariantFieldType(Self, variant_index, 0usize);
-                                    inline if repr == .untagged {
-                                        let tr = decode_single_tuple_val<SingleFT>(reader.ref, single_depth, max_depth);
-                                        tr match {
-                                            tuple_val! => {
-                                                let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
-                                                fin match {
-                                                    _! => return meta.enums.construct_enum(Self, variant_index, tuple_val),
-                                                    error _ => {},
-                                                }
-                                            },
-                                            error e => {
-                                                return error e while e matches DeserializeErr.AllocFailed;
-                                            },
+                                    inline if SingleFT :- JsonDecode {
+                                        inline if repr == .untagged {
+                                            let tr = decode_single_tuple_val<SingleFT>(reader.ref, single_depth, max_depth);
+                                            tr match {
+                                                tuple_val! => {
+                                                    let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
+                                                    fin match {
+                                                        _! => return meta.enums.construct_enum(Self, variant_index, tuple_val),
+                                                        error _ => {},
+                                                    }
+                                                },
+                                                error e => {
+                                                    return error e while e matches DeserializeErr.AllocFailed;
+                                                },
+                                            }
+                                        } else {
+                                            let tuple_val = decode_single_tuple_val<SingleFT>(reader.ref, single_depth, max_depth)!;
+                                            let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
+                                            inline if repr is do {
+                                                .adjacent => reader_restore_pos(reader.ref, header.after_obj_pos),
+                                                .internal => {},
+                                                _ => reader.expect_rbrace()!,
+                                            }
+                                            deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
+                                            return val;
                                         }
                                     } else {
-                                        let tuple_val = decode_single_tuple_val<SingleFT>(reader.ref, single_depth, max_depth)!;
-                                        let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
-                                        inline if repr is do {
-                                            .adjacent => reader_restore_pos(reader.ref, header.after_obj_pos),
-                                            .internal => {},
-                                            _ => reader.expect_rbrace()!,
-                                        }
-                                        deserialize_finish_reader<A, allocator, Self>(reader.ref)!;
-                                        return val;
+                                        meta.compilation.err("JSON field needs JsonDecode")
                                     }
                                 } else {
                                     let e_depth = inline when {
@@ -3048,7 +3137,11 @@ pub derive fn from_json for Deserialize<.json> {
                                         field_count > 1 => next_depth.wrapping_add(1usize),
                                         else => next_depth,
                                     }
-                                    var vslots = ~<init_slots>;
+                                    var vslots = inline if Slots :- UnpackSlots {
+                                        Slots.as(UnpackSlots).empty_slots()
+                                    } else {
+                                        meta.compilation.err("unsupported JSON variant fields")
+                                    }
                                     inline if repr == .untagged {
                                         if depth < max_depth {
                                             let lb = reader.expect_lbracket();
@@ -3060,7 +3153,11 @@ pub derive fn from_json for Deserialize<.json> {
                                                             let rb = reader.expect_rbracket();
                                                             rb match {
                                                                 _! => {
-                                                                    let up = unpack_all_slots(vslots.ref);
+                                                                    let up = (inline if Slots :- UnpackSlots {
+                                                                        unpack_all_slots(vslots)
+                                                                    } else {
+                                                                        meta.compilation.err("invalid JSON variant slots")
+                                                                    });
                                                                     up match {
                                                                         tuple_val! => {
                                                                             let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
@@ -3093,7 +3190,11 @@ pub derive fn from_json for Deserialize<.json> {
                                         inline if field_count > 1 {
                                             reader.expect_rbracket()!;
                                         }
-                                        let tuple_val = unpack_all_slots(vslots.ref)!;
+                                        let tuple_val = (inline if Slots :- UnpackSlots {
+                                            unpack_all_slots(vslots)
+                                        } else {
+                                            meta.compilation.err("invalid JSON variant slots")
+                                        })!;
                                         let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
                                         inline if repr is do {
                                             .adjacent => reader_restore_pos(reader.ref, header.after_obj_pos),
@@ -3125,7 +3226,11 @@ pub derive fn from_json for Deserialize<.json> {
                                         next_depth.wrapping_add(1usize)
                                     },
                                 }
-                                var vslots = ~<init_slots>;
+                                var vslots = inline if Slots :- UnpackSlots {
+                                    Slots.as(UnpackSlots).empty_slots()
+                                } else {
+                                    meta.compilation.err("unsupported JSON variant fields")
+                                }
                                 inline if repr == .untagged {
                                     if depth < max_depth {
                                         let bo = reader.begin_object();
@@ -3150,7 +3255,11 @@ pub derive fn from_json for Deserialize<.json> {
                                                                     if eq_v {
                                                                         FieldType.decode_json_raw(reader.ref, body_depth, max_depth) match {
                                                                             dv! => {
-                                                                                set_slot_at<SlotIndexPath, FieldType>(vslots.ref, dv) match {
+                                                                                (inline if Slots :- SlotAt<SlotIndexPath, FieldType> {
+                                                                                    set_slot_at<SlotIndexPath, FieldType>(vslots.ref, dv)
+                                                                                } else {
+                                                                                    meta.compilation.err("invalid JSON variant slots")
+                                                                                }) match {
                                                                                     _! => {
                                                                                         f_matched = true;
                                                                                     },
@@ -3201,7 +3310,11 @@ pub derive fn from_json for Deserialize<.json> {
                                                     }
                                                 }
                                                 if obj_ok {
-                                                    let up = unpack_all_slots(vslots.ref);
+                                                    let up = (inline if Slots :- UnpackSlots {
+                                                        unpack_all_slots(vslots)
+                                                    } else {
+                                                        meta.compilation.err("invalid JSON variant slots")
+                                                    });
                                                     up match {
                                                         tuple_val! => {
                                                             let fin = deserialize_finish_reader<A, allocator, Self>(reader.ref);
@@ -3237,14 +3350,22 @@ pub derive fn from_json for Deserialize<.json> {
                                                 const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, f.as(usize));
                                                 const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
                                                 let dv = FieldType.decode_json_raw(reader.ref, body_depth, max_depth)!;
-                                                set_slot_at<SlotIndexPath, FieldType>(vslots.ref, dv)!;
+                                                (inline if Slots :- SlotAt<SlotIndexPath, FieldType> {
+                                                    set_slot_at<SlotIndexPath, FieldType>(vslots.ref, dv)
+                                                } else {
+                                                    meta.compilation.err("invalid JSON variant slots")
+                                                })!;
                                             }
                                         }
                                         if selected == v_field_count.as(usize) {
                                             reader.skip_value(body_depth, max_depth)!;
                                         }
                                     }
-                                    let tuple_val = unpack_all_slots(vslots.ref)!;
+                                    let tuple_val = (inline if Slots :- UnpackSlots {
+                                        unpack_all_slots(vslots)
+                                    } else {
+                                        meta.compilation.err("invalid JSON variant slots")
+                                    })!;
                                     let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
                                     inline if repr is do {
                                         .adjacent => reader_restore_pos(reader.ref, header.after_obj_pos),
@@ -3324,11 +3445,16 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                                     }
                                     if is_key {
                                         let fptr = meta.structs.field_ptr(dst, sym);
-                                        field_match_and_decode_mask(reader.ref, seen_mask.ref, bit_i, fptr, next_depth, eff_max)! {
-                                            err => {
-                                                abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
-                                                return error err;
-                                            },
+                                        const F = meta.structs.FieldType(Self, sym);
+                                        inline if F :- JsonDecode {
+                                            field_match_and_decode_mask(reader.ref, seen_mask.ref, bit_i, fptr, next_depth, eff_max)! {
+                                                err => {
+                                                    abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
+                                                    return error err;
+                                                },
+                                            }
+                                        } else {
+                                            meta.compilation.err("JSON field needs JsonDecode")
                                         }
                                         matched = true;
                                     }
@@ -3365,19 +3491,29 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                             inline if Type.predicates.has_field(Self, sym) {
                                 let fptr = meta.structs.field_ptr(dst, sym);
                                 if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
-                                    field_write_default(fptr);
+                                    const F = meta.structs.FieldType(Self, sym);
+                                    inline if F :- Default {
+                                        field_write_default(fptr);
+                                    } else {
+                                        meta.compilation.err("skipped JSON field needs Default")
+                                    }
                                     seen_mask = builtin.math.bit_or(seen_mask, bit_i);
                                 }
                             }
                         } else {
                             inline if Type.predicates.has_field(Self, sym) {
                                 let fptr = meta.structs.field_ptr(dst, sym);
-                                field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
-                                    err => {
-                                        abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
-                                        return error err;
-                                    },
-                                };
+                                const F = meta.structs.FieldType(Self, sym);
+                                inline if F :- JsonDecode {
+                                    field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
+                                        err => {
+                                            abort_fields_mask<Self, A, allocator>(reader.ref, dst, seen_mask);
+                                            return error err;
+                                        },
+                                    };
+                                } else {
+                                    meta.compilation.err("JSON field needs JsonDecode")
+                                }
                             }
                         }
                     }
@@ -3408,21 +3544,26 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                                     const wire_key: str = attr_wire_name(field_attr, sym);
                                     const wire_len: usize = pack_raw_str_len(wire_key).as(usize);
                                     let fptr = meta.structs.field_ptr(dst, sym);
-                                    matched = slow_field_try_match(
-                                        reader.ref,
-                                        raw_key,
-                                        wire_key,
-                                        wire_len,
-                                        present_ptr,
-                                        idx_sz,
-                                        fptr,
-                                        next_depth,
-                                        eff_max,
-                                    )! {
-                                        err => {
-                                            abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
-                                            return error err;
-                                        },
+                                    const F = meta.structs.FieldType(Self, sym);
+                                    inline if F :- JsonDecode {
+                                        matched = slow_field_try_match(
+                                            reader.ref,
+                                            raw_key,
+                                            wire_key,
+                                            wire_len,
+                                            present_ptr,
+                                            idx_sz,
+                                            fptr,
+                                            next_depth,
+                                            eff_max,
+                                        )! {
+                                            err => {
+                                                abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
+                                                return error err;
+                                            },
+                                        }
+                                    } else {
+                                        meta.compilation.err("JSON field needs JsonDecode")
                                     }
                                 }
                             }
@@ -3457,7 +3598,12 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                             let fptr = meta.structs.field_ptr(dst, sym);
                             let slot_p = unsafe { present_ptr.padding_add(idx_sz) }
                             if not slot_p.* {
-                                field_write_default(fptr);
+                                const F = meta.structs.FieldType(Self, sym);
+                                inline if F :- Default {
+                                    field_write_default(fptr);
+                                } else {
+                                    meta.compilation.err("skipped JSON field needs Default")
+                                }
                                 slot_p.* = true;
                             }
                         }
@@ -3465,12 +3611,17 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                         inline if Type.predicates.has_field(Self, sym) {
                             const idx_sz: usize = i.as(usize);
                             let fptr = meta.structs.field_ptr(dst, sym);
-                            slow_field_fill_missing(present_ptr, idx_sz, fptr)! {
-                                err => {
-                                    abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
-                                    return error err;
-                                },
-                            };
+                            const F = meta.structs.FieldType(Self, sym);
+                            inline if F :- JsonDecode {
+                                slow_field_fill_missing(present_ptr, idx_sz, fptr)! {
+                                    err => {
+                                        abort_fields_present<Self, A, allocator>(reader.ref, dst, present_ptr);
+                                        return error err;
+                                    },
+                                };
+                            } else {
+                                meta.compilation.err("JSON field needs JsonDecode")
+                            }
                         }
                     }
                 }

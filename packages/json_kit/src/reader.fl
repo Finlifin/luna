@@ -809,7 +809,7 @@ impl JsonRawReader {
     ^inline_always
     pub fn set_batch(*self, dst: ?NonNull<u8>, limit: usize)
     where
-        outcomes modify(self) and verification.read(dst'cell, .heap) and verification.write(.heap) and connect(dst'cell, self) and system(),
+        outcomes modify(self) and verification.read(dst'cell, .heap) and verification.write(.heap) and connect(dst'cell, self.batch_dst) and system(),
     {
         self.batch_dst.* = dst;
         self.batch_limit.* = limit;

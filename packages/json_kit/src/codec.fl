@@ -57,7 +57,7 @@ pub trait JsonEncode {
 }
 
 pub trait JsonDecode {
-    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self;
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.pos.* !DeserializeErr Self;
 
     {-
         Zero-`sret` inlineable fast-path decoder directly into uninitialized
@@ -71,6 +71,22 @@ pub trait JsonDecode {
     ^inline_always
     fn accepts_batch() -> bool = false;
 
+    -- Only the streaming bridge writes into uninitialized spare slots.
+    -- Returned views may borrow the input bytes, never the destination.
+    -- A non-null destination has room for limit + 1 values of Self.
+    -- The final slot may be used to construct the returned value.
+    -- On either exit the decoder must report exactly the initialized
+    -- prefix (at most limit values, excluding the returned value).
+    unsafe fn decode_batch(
+        reader: *JsonRawReader,
+        depth: usize,
+        max_depth: usize,
+        _dst: ?NonNull<u8>,
+        _limit: usize,
+    ) -> &reader.pos.* !DeserializeErr Self {
+        decode_single<Self>(reader, depth, max_depth)
+    }
+
     -- Scalars do not consume depth. Composite decoders must propagate the
     -- caller's current depth even when speculating on the next field.
     ^inline_always
@@ -79,7 +95,7 @@ pub trait JsonDecode {
         decode_leaf(p, e, out)
     }
 
-    fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+    fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> &scanner.base.* !DeserializeErr Self {
         let base = scanner.base_ptr();
         let total = scanner.total_len();
         let start_off = scanner.position().as(usize);
@@ -93,6 +109,16 @@ pub trait JsonDecode {
     fn default_when_missing() -> !DeserializeErr Self {
         error DeserializeErr.MissingField
     }
+}
+
+^inline_always
+fn decode_single(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.pos.* !DeserializeErr T
+where T :- JsonDecode
+{
+    let result = T.decode_json_raw(reader, depth, max_depth);
+    -- This fallback has no access to the caller's spare slots.
+    reader.clear_batch();
+    result
 }
 
 ^inline_always
@@ -169,6 +195,16 @@ where
         if b_dst.is_some() {
             reader.clear_batch();
         }
+        unsafe { Self.decode_batch(reader, depth, max_depth, b_dst, b_lim) }
+    }
+
+    unsafe fn decode_batch(
+        reader: *JsonRawReader,
+        depth: usize,
+        max_depth: usize,
+        b_dst: ?NonNull<u8>,
+        b_lim: usize,
+    ) -> !DeserializeErr Self {
         let end_p = reader.end_ptr();
         let saved_pos = unsafe { skip_ws_ptr(reader.position(), end_p) }
         let rem_slice = unsafe { Slice<u8>.from_raw_parts(saved_pos.addr(), end_p.byte_diff(saved_pos)) }
@@ -393,27 +429,14 @@ where
     requires T :- JsonEncode,
 {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
-        let taken = self.take();
-        taken match {
-            inner? => {
-                var val = inner;
-                let res = val.encode_json(out);
-                let _ = self.replace(val);
-                res
-            },
+        self match {
+            inner? => inner.encode_json(out),
             null => sink_write_word_u64(out, 0x6C6C756Eu64, 4usize),
         }
     }
 
     fn is_json_null(*self) -> bool {
-        let taken = self.take();
-        taken match {
-            inner? => {
-                let _ = self.replace(inner);
-                false
-            },
-            null => true,
-        }
+        self matches null
     }
 }
 
@@ -546,7 +569,7 @@ where
     quote alloc: lift *A,
 {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
-        self.with_ref(|inner| inner.encode_json(out))
+        self.as_ptr().encode_json(out)
     }
 }
 
@@ -1393,9 +1416,7 @@ where
     quote alloc: lift *A,
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        if reader.batch_dst().is_some() {
-            reader.clear_batch();
-        }
+        reader.clear_batch();
         return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
         reader.expect_lbracket()!;
 
@@ -1564,36 +1585,34 @@ where
                 }
                 reader.set_position(elem_p);
 
-                -- The output span belongs only to this decode call. Propagate
-                -- its input position on both exits, never its batch pointer.
+                -- Keep the output span separate from the input cursor.
                 let avail = cap.wrapping_sub(cur_len);
-                var batch = JsonRawReader {
-                    base: reader.base_ptr(),
-                    pos: elem_p,
-                    end: e,
-                    batch_dst: if batchable and avail >= 2usize {
-                        unsafe { NonNull<u8>.new(dst_ptr.cast_ptr(u8, .align = 1)) }
-                    } else {
-                        null
-                    },
-                    batch_limit: avail.wrapping_sub(1usize),
-                    batch_written: 0usize,
+                let many = batchable and avail >= 2usize;
+                let decoded = if many {
+                    -- The last slot is reserved for the returned value.
+                    unsafe {
+                        let dst = NonNull<u8>.new(dst_ptr.cast_ptr(u8, .align = 1));
+                        T.decode_batch(reader, next_depth, max_depth, dst, avail.wrapping_sub(1usize))
+                    }
+                } else {
+                    T.decode_json_raw(reader, next_depth, max_depth)
                 }
-                let decoded = T.decode_json_raw(batch.ref, next_depth, max_depth);
-                let offset = unsafe { batch.position().byte_diff(batch.base_ptr()) }
-                reader.set_position(unsafe { reader.base_ptr().padding_add(offset) });
+                let written = reader.take_batch_written();
+                if many {
+                    -- Never publish a prefix beyond the reserved region.
+                    if written >= avail {
+                        unsafe { items.set_len(cur_len) }
+                        return error DeserializeErr.SyntaxError;
+                    }
+                    cur_len = cur_len.wrapping_add(written);
+                }
                 let elem = decoded match {
                     v! => v,
                     error err => {
-                        let bw = batch.take_batch_written();
-                        unsafe {
-                            items.set_len(cur_len.wrapping_add(bw));
-                        }
+                        unsafe { items.set_len(cur_len) }
                         return error err;
                     },
                 }
-                let bw = batch.take_batch_written();
-                cur_len = cur_len.wrapping_add(bw);
                 unsafe {
                     base_ptr.padding_add(cur_len.wrapping_mul(stride)).write_ptr(elem);
                 }
@@ -1647,12 +1666,9 @@ where
                 error e => error e.to_deserialize_err(),
             }
         } else {
-            parse_json<.A = A, .allocator = alloc>(text, .max_depth = max_depth)! {
+            parse_json<.A = A, .allocator = alloc>(text, .max_depth = max_depth).use(json_err_to_deserialize_err)! {
                 AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
                 AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
-            } match {
-                doc! => doc,
-                error e => error e.to_deserialize_err(),
             }
         }
     }
