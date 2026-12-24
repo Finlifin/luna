@@ -1,0 +1,88 @@
+use graph.{FlowGraph, FlowNodeHotRow, FlowRegionRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use luna_base.{ExtraSlice, SymId}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use ops.{FlowCmpKind, FlowNodeFlags, FlowOpKind, RegionKind}
+use std.prelude.*;
+
+fn region(g: *FlowGraph, kind: RegionKind, parent: ?FlowRegionId, args: Slice<u32>) -> FlowRegionId {
+    let fields = g.push_extra_words(args);
+    g.append_region(FlowRegionRow {
+        kind: kind, purity_bound: .p5, parent: parent, owner_node: null, args: fields,
+        state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY,
+    })
+}
+
+fn node(
+    g: *FlowGraph, r: FlowRegionId, op: FlowOpKind, ty: TypeId, inputs: Slice<FlowValId>, aux: Slice<u32>,
+) -> FlowNodeId {
+    let empty = Slice<StateChainId>.empty();
+    let data = g.encode_packet(inputs, empty, [ty].as_slice(), empty, aux);
+    g.append_node(FlowNodeHotRow {
+        op: op, flags: FlowNodeFlags.PURE_PACKET, region: r, result_ty: ty, data: data,
+    }, tests.w8_cold(), RuntimeEnvId.empty)
+}
+
+fn set_region(
+    g: *FlowGraph, rid: FlowRegionId, owner: ?FlowNodeId, nodes: Slice<u32>, results: Slice<u32>,
+) {
+    var row = g.region_row(rid).unwrap();
+    row.owner_node = owner;
+    row.nodes = g.push_extra_words(nodes);
+    row.results = g.push_extra_words(results);
+    tests.expect_flow_void(g.try_update_region_row(rid, row));
+}
+
+fn value(id: FlowNodeId) -> FlowValId = FlowValId.out_at(id.raw_u32()).unwrap();
+
+test loop_upper_bound_must_hold_at_entry_and_on_the_backedge {
+    var pool = SemanticPool.new();
+    let ty = tests.test_type_bool(pool.ref);
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let none = Slice<u32>.empty();
+    for mode in 0usize..6usize {
+        var g = FlowGraph.new(tests.test_phys_key(922u32), SymId.empty);
+        let start = g.alloc_region_arg_val().unwrap();
+        let stop = g.alloc_region_arg_val().unwrap();
+        let len = g.alloc_region_arg_val().unwrap();
+        let next = g.alloc_region_arg_val().unwrap();
+        let other = g.alloc_region_arg_val().unwrap();
+        let iv = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null,
+            [start.raw_u32(), stop.raw_u32(), len.raw_u32(), next.raw_u32(), other.raw_u32()].as_slice());
+        g.root_region = root;
+        let inside = region(g.ref, .gamma, root, none);
+        let outside = region(g.ref, .gamma, root, none);
+        let run = region(g.ref, .gamma, inside, none);
+        let skip = region(g.ref, .gamma, inside, none);
+        let body = region(g.ref, .theta, run, [iv.raw_u32()].as_slice());
+        let relation = if mode == 2usize { FlowCmpKind.sle } else { FlowCmpKind.ule }
+        let outer = node(g.ref, root, .scalar_cmp, ty, [stop, len].as_slice(), [relation.code()].as_slice());
+        let branches = if mode == 3usize { [outside.raw_u32(), inside.raw_u32()] }
+            else { [inside.raw_u32(), outside.raw_u32()] }
+        let guard = node(g.ref, root, .gamma_branch, word, [value(outer)].as_slice(), branches.as_slice());
+        let first = node(g.ref, inside, .scalar_cmp, ty,
+            [start, if mode == 4usize { other } else { stop }].as_slice(), [FlowCmpKind.ult.code()].as_slice());
+        let entry = node(g.ref, inside, .gamma_branch, word, [value(first)].as_slice(),
+            [run.raw_u32(), skip.raw_u32()].as_slice());
+        let theta = node(g.ref, run, .theta_loop, word, [start].as_slice(), [body.raw_u32()].as_slice());
+        let cmp = if mode == 1usize { FlowCmpKind.uge } else { FlowCmpKind.ult }
+        let index = node(g.ref, body, .scalar_cmp, ty, [iv, len].as_slice(), [cmp.code()].as_slice());
+        let latch = node(g.ref, body, .scalar_cmp, ty,
+            [if mode == 5usize { other } else { stop }, next].as_slice(), [FlowCmpKind.ugt.code()].as_slice());
+        set_region(g.ref, root, null, [outer.raw_u32(), guard.raw_u32()].as_slice(), [value(guard).raw_u32()].as_slice());
+        set_region(g.ref, inside, guard, [first.raw_u32(), entry.raw_u32()].as_slice(), [value(entry).raw_u32()].as_slice());
+        set_region(g.ref, outside, guard, none, [start.raw_u32()].as_slice());
+        set_region(g.ref, run, entry, [theta.raw_u32()].as_slice(), [value(theta).raw_u32()].as_slice());
+        set_region(g.ref, skip, entry, none, [start.raw_u32()].as_slice());
+        set_region(g.ref, body, theta, [index.raw_u32(), latch.raw_u32()].as_slice(),
+            [value(latch).raw_u32(), next.raw_u32()].as_slice());
+        lower_iir.verify_flow_graph(g.ref).unwrap();
+        let proof = dce.loop_guard_constant(g.ref, body, value(index));
+        if mode <= 1usize {
+            std.panic.assert_eq(proof.unwrap(), 1u64 - mode.as(u64));
+        } else {
+            std.panic.assert(proof.is_none());
+        }
+    }
+}

@@ -58,6 +58,7 @@ pub struct DceReport {
     pub rounds_run: u32,
     pub nodes_eliminated: u32,
     pub const_gammas_folded: u32,
+    pub loop_guards_eliminated: u32,
     pub dead_region_outs_eliminated: u32,
     pub dead_loop_carried_pruned: u32,
     pub dead_stores_eliminated: u32,
@@ -75,6 +76,7 @@ impl DceReport {
         rounds_run: 0u32,
         nodes_eliminated: 0u32,
         const_gammas_folded: 0u32,
+        loop_guards_eliminated: 0u32,
         dead_region_outs_eliminated: 0u32,
         dead_loop_carried_pruned: 0u32,
         dead_stores_eliminated: 0u32,
@@ -438,6 +440,50 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     same_expression(graph, a, b, row, Slice<?FlowValId>.empty(), .cross_region = true)
 }
 
+-- The loop may stop at a smaller limit than the slice length. A bound
+-- proven on an enclosing branch remains valid on both theta edges if
+-- both compare their induction value to the same immutable upper bound.
+-- Do not use a proof about a loaded length for a later reload.
+fn upper_bound_proven(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    limit: FlowValId,
+    length: FlowValId,
+) -> bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    return true while same_guard_value(graph, limit, length);
+    var current = region;
+    for _ in 0usize..graph.region_count() {
+        let row? = graph.region_row(current) else { break; }
+        let parent? = row.parent else { break; }
+        let owner? = row.owner_node else { break; }
+        let hot? = graph.hot_row(owner) else { break; }
+        break while hot.flags.is_dead or hot.region != parent;
+        if hot.op == .gamma_branch {
+            let pkt? = graph.decode_packet(owner) else { break; }
+            let branch? = graph.packet_val_in(pkt, 0usize) else { break; }
+            let yes = graph.packet_aux(pkt, 0usize) == current.raw_u32();
+            let no = graph.packet_aux(pkt, 1usize) == current.raw_u32();
+            break while yes == no;
+            if integer_test(graph, branch) is observed? do {
+                var fact = observed;
+                if no { fact.kind = fact.kind.invert(); }
+                return true while fact.proves(limit, length, .ule)
+                    or fact.proves(limit, length, .ult) or fact.proves(limit, length, .eq);
+            }
+        }
+        current = parent;
+    }
+    false
+}
+
+fn strict_limit(observed: IntegerTest, index: FlowValId) -> ?FlowValId {
+    return observed.rhs while observed.kind == .ult and observed.lhs == index;
+    return observed.lhs while observed.kind == .ugt and observed.rhs == index;
+    null
+}
+
 -- Prove a predicate on both incoming edges of a guarded theta. Substitute
 -- the exact initial and feedback values for the body's parameters. This
 -- needs no assumptions about trip counts, strides or arithmetic overflow.
@@ -479,6 +525,21 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     for k in 0usize..2usize {
         let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
         if first.proves(initial.lhs, initial.rhs, kind) and latch.proves(feedback.lhs, feedback.rhs, kind) {
+            return if k == 0usize { 1u64 } else { 0u64 }
+        }
+    }
+    -- Do not compare a loop-carried length against only its entry value.
+    for k in 0usize..2usize {
+        let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
+        continue while kind != .ult and kind != .ugt;
+        let left = kind == .ult;
+        let length = if left { initial.rhs } else { initial.lhs }
+        let back = if left { feedback.rhs } else { feedback.lhs }
+        continue while length != back;
+        let start? = strict_limit(first, if left { initial.lhs } else { initial.rhs }) else { continue; }
+        let end? = strict_limit(latch, if left { feedback.lhs } else { feedback.rhs }) else { continue; }
+        continue while not same_guard_value(graph, start, end);
+        if upper_bound_proven(graph, owner.region, start, length) {
             return if k == 0usize { 1u64 } else { 0u64 }
         }
     }
@@ -528,7 +589,8 @@ where
             continue while pkt.val_in.len_usize() < 1usize or pkt.aux.len_usize() < 2usize;
 
             let cond_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
-            let cond_const = if flow_const_int_of(graph, cond_v) is known? do {
+            let literal = flow_const_int_of(graph, cond_v);
+            let cond_const = if literal is known? do {
                 known
             } else {
                 let proven? = loop_guard_constant(graph, rid, cond_v) else { continue; }
@@ -683,6 +745,7 @@ where
             try_apply_val_remaps(graph, remaps.as_slice())!;
 
             report.const_gammas_folded.* += 1u32;
+            if literal.is_none() { report.loop_guards_eliminated.* += 1u32; }
             any_changed = true;
         }
     }
