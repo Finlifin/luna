@@ -350,18 +350,24 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             self.type_at(source)!
         }
 
-        -- An impl argument is not an extra parameter of this method.
-        -- Carry the checked bound value in the call's expression packet
-        -- and leave the physical source for instance substitution.
-        if not defaulted and (fc.pool.tag_of(core) matches .bound or .bound_large) {
-            let (level, index, sort) = fc.pool.bound_parts(core);
-            return error ElabErr.InvalidType while sort != 2u32
-                or self.kind(source) != .resolved_clause_param;
+        -- A quoted impl parameter keeps its declared carrier across
+        -- specialization. When its identity becomes a singleton, the
+        -- storage has the pointee type, not the type of the parameter.
+        if not defaulted and self.kind(source) == .resolved_clause_param {
+            let global = fc.pool.tag_of(core) == .runtime_global;
+            return error ElabErr.InvalidType while not global
+                and not (fc.pool.tag_of(core) matches .bound or .bound_large);
             let value = self.check(source, null)!;
-            let actual = self.value_type(value);
             if not any_carrier {
-                self.check_carrier(inner, actual, clauses, domain.env)!;
+                self.check_carrier(inner, self.value_type(value), clauses, domain.env)!;
             }
+            if global {
+                let id = GlobalRuntimeId.new(fc.pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
+                return RuntimeAtom.global(id);
+            }
+            -- Only a bound identity needs a physical delivery at the call.
+            let (level, index, sort) = fc.pool.bound_parts(core);
+            return error ElabErr.InvalidType while sort != 2u32;
             clauses.values.push(value);
             return RuntimeAtom.inherited(level, index);
         }
@@ -995,6 +1001,55 @@ test explicit_type_arguments_preserve_caller_runtime_environment {
     let body = expr_tests.program(source, code.ref).unwrap();
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(expr_tests.contains(body.ref, RawOp.function_instance));
+}
+
+test specialized_impl_forwards_global_quote_with_its_pointer_carrier {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "static origin: u32 = 42u32; "
+        "struct Cell where T, quote p: lift *T {} "
+        "fn consume() where V, quote ptr: lift *V {} "
+        "impl Cell<T, p> where T, quote p: lift *T { "
+        "    fn forward(*self) { consume<T, p>(); } "
+        "}";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, pt.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        luna_base.emit_diag(d) => std.panic.panic("impl diag {}", d.code.number),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var method: ?DeclId = null;
+    for i in 0usize..input.range.len_usize() {
+        let id = input.decl(i).unwrap();
+        let owner = input.owner(id).unwrap();
+        continue while owner.item_tag != .fn_def;
+        if fc.ref.strings.get(owner.name) == "forward" { method = id; }
+        let published = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+            luna_base.emit_diag(d) => std.panic.panic("body diag {}", d.code.number),
+        }
+        published.unwrap();
+    }
+    let target = method.unwrap();
+    let summary = luna_fcu.FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
+    std.panic.assert(fc.ref.decls.set_summary(target, sealed));
+    let origin = infra_tests.find(fc.ref, input, "origin");
+    let global = fc.ref.pool.alloc_term(RawTermTag.runtime_global, origin.raw_u32());
+    let actuals = [ty(TermId.ty_u32), ty(global)];
+    let instance = freeze.elaborate_verified_instance(pt.ref, input, target, actuals.as_slice())# {
+        luna_base.emit_diag(d) => std.panic.panic("instance diag {} {}", d.code.number, d.message.as_str()),
+    }
+    let body = instance.unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.function_instance));
+    std.panic.assert(body.deliveries_slice().is_empty());
 }
 
 test quote_param_specialization_instantiates_carrier_and_resolves_inline_identity {
