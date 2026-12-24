@@ -10779,6 +10779,79 @@ test wave10_switch_dense_jt_sparse_phf_and_branchless_lut_e2e {
     std.panic.assert(out_dlut.code_bytes >= 64usize);
 }
 
+test aggregate_snapshot_reads_before_writing_exact_tail {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let st = [StateChainId.root_io];
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    for mode in 0usize..2usize {
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let out = g.alloc_region_arg_val().unwrap();
+        let src = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([out.raw_u32(), src.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let load = g.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([src].as_slice(), st.as_slice(), [ty].as_slice(),
+                st.as_slice(), [3u32, 47u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let value = FlowValId.out_at(load.raw_u32()).unwrap();
+        let exit = g.append_node(FlowNodeHotRow {
+            op: .early_exit, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([value, out].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                st.as_slice(), [FLOW_RET_ABI_SRET, 47u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        row.nodes = g.push_extra_words([load.raw_u32(), exit.raw_u32()].as_slice());
+        row.results = g.push_extra_words([value.raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        let avx = mode == 1usize;
+        let isa = if avx { IsaFeatureMask.x86_64_v3() } else { IsaFeatureMask.baseline_x86_64() }
+        var mf = lower_flow_to_mach_x86(g.ref, IselConfig { features: isa }).unwrap();
+        let block = mf.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+        var read = 0u32;
+        var written = 0u32;
+        var vectors = 0usize;
+        for i in 0usize..block.len() {
+            let id = block[i].*;
+            let inst = mf.inst_row(id).unwrap();
+            continue while not inst.flags.has_mem_read and not inst.flags.has_mem_write;
+            let op = X86MachOp.from_code(inst.opcode).unwrap();
+            let width = op match {
+                .vmovdqu_xm or .vmovdqu_mx => 16u32,
+                .mov_rm64 or .mov_mr64 => 8u32,
+                .mov_rm32 or .mov_mr32 => 4u32,
+                .movzx_r64_m16 or .mov_mr16 => 2u32,
+                .movzx_r64_m8 or .mov_mr8 => 1u32,
+                _ => std.panic.panic("unexpected copy width"),
+            }
+            if width == 16u32 { vectors += 1usize; }
+            let disp = mf.inst_operands(id)[2usize].*.payload;
+            if inst.flags.has_mem_read {
+                std.panic.assert_eq(written, 0u32);
+                std.panic.assert_eq(disp, 3u32 + read);
+                read += width;
+            } else {
+                std.panic.assert_eq(read, 47u32);
+                std.panic.assert_eq(disp, written);
+                written += width;
+            }
+        }
+        std.panic.assert_eq(written, 47u32);
+        std.panic.assert_eq(vectors, if avx { 4usize } else { 0usize });
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(mf.ref, target).unwrap();
+        verify_allocation(mf.ref, target).unwrap();
+    }
+}
+
 test direct_result_requires_disjoint_private_field_initialization {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();

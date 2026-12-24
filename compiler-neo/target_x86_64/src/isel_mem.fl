@@ -59,16 +59,23 @@ where
     ) -> ![AllocErr, X86CodegenErr] void {
         -- Capture every source word before writing a possibly overlapping result.
         var pending = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+        -- Only the nonvolatile direct-return plan buffers every load.
+        -- Use unaligned XMM chunks to bound its register pressure. Keep
+        -- scalar granularity on ordinary copies of freshly stored words
+        -- so store forwarding does not have to merge adjacent writes.
+        let use_xmm = self.features.avx2.* and snapshot;
         var off: u32 = 0u32;
         while off < byte_len {
             let rem = byte_len - off;
             let (step, ld_op, st_op) = when {
+                use_xmm and rem >= 16u32 => (16u32, X86MachOp.vmovdqu_xm, X86MachOp.vmovdqu_mx),
                 rem >= 8u32 => (8u32, X86MachOp.mov_rm64, X86MachOp.mov_mr64),
                 rem >= 4u32 => (4u32, X86MachOp.mov_rm32, X86MachOp.mov_mr32),
                 rem >= 2u32 => (2u32, X86MachOp.movzx_r64_m16, X86MachOp.mov_mr16),
                 else => (1u32, X86MachOp.movzx_r64_m8, X86MachOp.mov_mr8),
             }
-            let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+            let cls = if step == 16u32 { RegClass.vec128 } else { RegClass.gpr64 }
+            let tmp = self.func.try_new_vreg(cls)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             var rf = MachInstFlags.empty();
@@ -78,7 +85,7 @@ where
                 .try_push_inst(
                     ld_op.code(),
                     [
-                        MachOperand.def_reg(tmp, RegClass.gpr64),
+                        MachOperand.def_reg(tmp, cls),
                         MachOperand.use_reg(src_ptr, RegClass.gpr64),
                         MachOperand.imm_i32(src_disp + off.as(i32)),
                     ]
@@ -96,7 +103,7 @@ where
                     st_op.code(),
                     [
                         MachOperand.use_reg(dst_ptr, RegClass.gpr64),
-                        MachOperand.use_reg(tmp, RegClass.gpr64),
+                        MachOperand.use_reg(tmp, cls),
                         MachOperand.imm_i32(dst_disp + off.as(i32)),
                     ]
                         .as_slice(),
