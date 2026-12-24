@@ -6,7 +6,7 @@ use serialization.{DeserializeErr, SerializeErr}
 use simd;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, RawBlock, deliver_alloc, is_default_allocator}
 use std.prelude.*;
-use std.simd.{native_lanes, u8x32}
+use std.simd.{Mask, native_lanes, u8x32}
 use writer.JsonRawSink;
 
 {-
@@ -146,12 +146,8 @@ where
             if len <= CAPACITY and unsafe { e.byte_diff(start) } >= 32usize {
                 -- Mask out bytes past the string before moving the value
                 -- into a record. The last byte belongs to the length.
-                var lanes = u8x32.splat(0u8);
-                inline for i in 0..32 {
-                    lanes = lanes.with(i.as(usize), i.as(u8)).unwrap();
-                }
                 let raw = unsafe { u8x32.load_unaligned_addr(start.addr()) }
-                let bytes = lanes.lt(u8x32.splat(len.as(u8))).select(raw, u8x32.splat(0u8));
+                let bytes = Mask<32usize>.first_n(len).select(raw, u8x32.splat(0u8));
                 let words = bytes.with(CAPACITY, len.as(u8) + CLEAN).unwrap().bitcast(u64, 4usize);
                 let value = JsonString<.A = A, .allocator = alloc> {
                     words: [

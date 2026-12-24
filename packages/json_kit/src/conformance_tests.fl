@@ -2461,6 +2461,26 @@ test owned_json_string_arrays_share_their_runtime_allocator {
     std.panic.assert(long.as_str() == "12345678901234567890123A");
 }
 
+test short_json_strings_stop_before_the_next_field {
+    var prefix = String.new();
+    for n in 0usize..(JsonString.inline_capacity() + 2usize) {
+        var wire = String.from_str("\"");
+        wire.push_str(prefix.as_str());
+        wire.push_str("\",\"abcdefghijklmnopqrstuvwxyz0123456789\"");
+        let input = wire.as_str();
+        let p = unsafe { input.ptr() }
+        let end = unsafe { p.padding_add(input.len()) }
+        var slot = unsafe { builtin.mem.MaybeUninit<JsonString>.uninit() }
+        let dst = unsafe { slot.as_mut_ptr() }
+        let next? = JsonString.try_decode_inline(p, end, dst) else { fail() }
+        let value = unsafe { slot.assume_init_read() }
+        std.panic.assert_eq(unsafe { next.byte_diff(p) }, n + 2usize);
+        std.panic.assert(value.as_str() == prefix.as_str());
+        std.panic.assert(value.is_inline() == (n <= JsonString.inline_capacity()));
+        prefix.push_str("x");
+    }
+}
+
 test owned_json_strings_survive_moves_and_relocation {
     let wire = "[\"\", \"short\", \"🚲\", \"a\\tb\\u0000\", \"\\uD83D\\uDEB2\", \"12345678901234567890123\", \"123456789012345678901234\", \"a long string with an escaped \\\"quote\\\" in it\", \"tail\"]";
     let values = from_json_str(Vec<JsonString>, wire).unwrap();
