@@ -517,7 +517,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 }
 
-pub const FLRES_FORMAT_VERSION: u32 = 1u32;
+pub const FLRES_FORMAT_VERSION: u32 = 2u32;
 
 pub enum FlresErr {
     InvalidMagic,
@@ -573,6 +573,10 @@ pub struct FlresMeta {
     pub protocols: Vec<FlresProtocolEntry>,
     pub deferred_sources: Vec<FlresDeferredSource>,
     pub package_names: Vec<SymId>,
+    -- Opaque, individually addressable file templates. Only the HIR
+    -- layer interprets the words. Symbol identities follow this remap.
+    pub template_symbols: Vec<SymId> = Vec<SymId>.new(),
+    pub template_words: Vec<u32> = Vec<u32>.new(),
     pub module_paths: Vec<SymId>,
 }
 
@@ -937,7 +941,7 @@ fn remap_file(file_remap: Slice<FileId>, idx: u32) -> !FlresErr FileId {
 
 fn flres_seal(payload: Slice<u8>) -> Digest256 {
     var h = Blake3Hasher.new();
-    h.write_str("luna.flres.v1");
+    h.write_str("luna.flres.v2");
     h.write_bytes(payload);
     h.finish_256()
 }
@@ -1140,6 +1144,12 @@ pub fn encode_flres(
         body.put_bool(val);
     }
 
+    body.put_u32(meta.template_symbols.len().as(u32));
+    for i in 0usize..meta.template_symbols.len() {
+        body.put_u32(strs.ref.intern_sym(meta.template_symbols.get(i).unwrap(), strings)!);
+    }
+    body.put_u32(meta.template_words.len().as(u32));
+
     -- Assemble header + string table + file table + payload + 32B BLAKE3 seal
     var out = FlresWriter.new();
     out.put_u8(70u8); -- 'F'
@@ -1167,7 +1177,22 @@ pub fn encode_flres(
         out.put_u32(files.path_syms.get(i).unwrap());
     }
 
+    out.bytes.reserve(body.bytes.len() + meta.template_words.len() * 4usize + 32usize);
     out.put_slice(body.bytes.as_slice());
+    if not meta.template_words.is_empty() {
+        inline if build.target.is_little_endian() {
+            -- A plain u32 array has no padding. Its native bytes already
+            -- match the little-endian wire format on this target.
+            let count = meta.template_words.len() * 4usize;
+            let bytes = unsafe { Slice<u8>.from_raw_parts(meta.template_words.as_ptr().addr(), count) }
+            out.put_slice(bytes);
+        } else {
+            for i in 0usize..meta.template_words.len() {
+                out.put_u32(meta.template_words[i].*);
+            }
+        }
+    }
+
     var seal = flres_seal(out.bytes.as_slice()).bytes;
     out.put_slice(seal.as_slice());
     out.bytes
@@ -1501,6 +1526,32 @@ where
                 );
     }
 
+    let nsyms = r.read_u32()!.as(usize);
+    return error FlresErr.Truncated while nsyms > r.remaining() / 4usize;
+    var template_symbols = Vec<SymId>.with_capacity(nsyms);
+    for _ in 0usize..nsyms {
+        template_symbols.push(remap_sym(sym_slice, r.read_u32()!)!);
+    }
+    let nwords = r.read_u32()!.as(usize);
+    return error FlresErr.Truncated while nwords > r.remaining() / 4usize;
+    var template_words = Vec<u32>.with_capacity(nwords);
+    if nwords != 0usize {
+        inline if build.target.is_little_endian() {
+            -- The section need not be naturally aligned. Copy into the
+            -- checked, fresh allocation before constructing a word view.
+            let span_bytes = nwords * 4usize;
+            unsafe {
+                builtin.mem.copy_bytes_nonoverlapping(
+                    template_words.as_ptr().addr(), bytes.ptr().addr() + r.pos, span_bytes,
+                );
+                template_words.set_len(nwords);
+            }
+            r.pos += span_bytes;
+        } else {
+            for _ in 0usize..nwords { template_words.push(r.read_u32()!); }
+        }
+    }
+
     return error FlresErr.InvalidRecord while r.pos != payload_end;
 
     FlresBundle {
@@ -1519,6 +1570,8 @@ where
             protocols: protocols,
             deferred_sources: deferred_sources,
             package_names: package_names,
+            template_symbols: template_symbols,
+            template_words: template_words,
             module_paths: module_paths,
         },
     }
@@ -1680,7 +1733,16 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     let abi = Digest128.hash_str("flres-test-abi");
     let ukey = Digest256.blake3_str("flres-test-upstream");
     let merkle = Digest256.blake3_str("flres-test-merkle");
+    var template_symbols = Vec<SymId>.new();
+    template_symbols.push(s_proto);
+    template_symbols.push(s_answer);
+    var template_words = Vec<u32>.new();
+    template_words.push(2u32);
+    template_words.push(0x12345678u32);
+    template_words.push(u32.MAX);
     let meta = FlresMeta {
+        template_words: template_words,
+        template_symbols: template_symbols,
         abi_hash: abi,
         upstream_key: ukey,
         flimg_merkle: merkle,
@@ -1714,6 +1776,11 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     var loaded =
         read_flres_file(path.as_str(), dst_map.ref, dst_pool.ref, .expected_abi = abi, .expected_key = ukey)
             .unwrap();
+    std.panic.assert_eq(loaded.ref.meta.template_symbols.get(0usize), dst_pool.lookup("Copy"));
+    std.panic.assert_eq(loaded.ref.meta.template_symbols.get(1usize), dst_pool.lookup(src_pool.get(s_answer).unwrap()));
+    std.panic.assert_eq(loaded.ref.meta.template_words.len(), 3usize);
+    std.panic.assert_eq(loaded.ref.meta.template_words[1usize].*, 0x12345678u32);
+    std.panic.assert_eq(loaded.ref.meta.template_words[2usize].*, u32.MAX);
     std.panic.assert_eq(loaded.base.next_decl_raw, 4u32);
     std.panic.assert_eq(loaded.base.next_scope_raw, 3u32);
     std.panic.assert(loaded.meta.standalone);

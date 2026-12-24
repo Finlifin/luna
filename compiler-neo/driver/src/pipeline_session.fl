@@ -281,7 +281,20 @@ fn read_upstream_text(
     }
 }
 
+fn cached_template(
+    index: *HydrationIndex, range: ExtraSlice, file: source_map.FileId,
+    pkg: luna_base.PackageId, module: luna_base.ModuleId,
+) -> ?luna_hir.FileHir {
+    let slice = index.templates.get(range.start_usize())?;
+    let all = index.template_words.as_slice();
+    let words = all.slice(slice.start_usize(), slice.start_usize() + slice.len_usize())?;
+    let hir = luna_hir.read_hir_words(pkg, file, module, words, index.template_symbols.as_slice())?;
+    return null while hir.owner_count() != range.len_usize();
+    hir
+}
+
 fn hydrate_single_file(
+    index: *HydrationIndex, range: ExtraSlice,
     scope: *luna_resolve.ResolvedPackageSet,
     pool: *luna_base.StringPool,
     file: source_map.FileId,
@@ -291,6 +304,7 @@ fn hydrate_single_file(
     sources: ?*source_map.SourceMap,
     original_files: usize,
 ) -> !DriverErr luna_hir.FileHir {
+    if cached_template(index, range, file, pkg, module) is recovered? do { return recovered; }
     let text = read_upstream_text(sources, path, original_files)!;
     var scratch = source_map.SourceMap.new(.first_file = file);
     let placed = scratch.add(path, text.as_str());
@@ -486,6 +500,9 @@ fn register_derived_links(hir: *luna_hir.FileHir, range: ExtraSlice, links: *Vec
 -- declarations seen by the signature-only pass, but later runtime requests
 -- can use the transitive closure already scanned.
 struct HydrationIndex {
+    template_symbols: Vec<SymId> = Vec<SymId>.new(),
+    template_words: Vec<u32> = Vec<u32>.new(),
+    templates: std.collections.HashMap<usize, ExtraSlice> = std.collections.HashMap<usize, ExtraSlice>.new(),
     initialized: bool = false,
     runtime: bool = false,
     derivers_loaded: bool = false,
@@ -625,7 +642,7 @@ fn hydrate_closure(
                 let entry_path = String.from_str(upstream_files[fidx].path.as_str());
                 let hir =
                     hydrate_single_file(
-                        scope,
+                        index, entry_range, scope,
                         fc.strings,
                         entry_file,
                         entry_pkg,
@@ -689,7 +706,7 @@ fn hydrate_closure(
                     let u_path = String.from_str(upstream_files[ui].path.as_str());
                     let u_hir =
                         hydrate_single_file(
-                            scope,
+                            index, u_range, scope,
                             fc.strings,
                             u_file,
                             u_pkg,
@@ -723,7 +740,7 @@ fn hydrate_closure(
                 let u_path = String.from_str(upstream_files[ui].path.as_str());
                 let u_hir =
                     hydrate_single_file(
-                        scope,
+                        index, u_range, scope,
                         fc.strings,
                         u_file,
                         u_pkg,
@@ -745,6 +762,27 @@ fn hydrate_closure(
                 upstream_files[ui].body_scanned.* = include_runtime_bodies;
                 added = true;
             }
+            -- Restore all siblings together, just like a fresh expansion.
+            -- Keep the source and deriver files above in the dependency closure.
+            var complete = true;
+            for k in 0usize..index.generated[ui].len() {
+                let di = index.generated[ui].get(k).unwrap();
+                continue while upstream_derived[di].hydrated.*;
+                let range = upstream_derived[di].range.*;
+                let candidate? = cached_template(
+                    index, range, target_file, upstream_derived[di].pkg.*, upstream_derived[di].module.*,
+                ) else {
+                    complete = false;
+                    break;
+                }
+                register_derived_links(candidate.ref, range, links);
+                scan_hir_refs(candidate.ref, links.as_slice(), upstream_decl_end, include_runtime_bodies, queue.ref, null);
+                insert_sorted_hir(fc, files, ranges, candidate, range);
+                upstream_derived[di].hydrated.* = true;
+                upstream_derived[di].body_scanned.* = include_runtime_bodies;
+                added = true;
+            }
+            continue while complete and upstream_derived[didx].hydrated.*;
             var problems = Vec<luna_base.CompilerDiag>.new();
             var expanded = derivations.expand(fc, files.as_slice(), problems.ref, .only_file = target_file)!;
             expanded.reverse();

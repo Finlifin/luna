@@ -369,6 +369,21 @@ fn publish_upstream_cache(
         next_decl_raw: next_decl_raw,
         next_scope_raw: next_scope_raw,
     }
+    -- Keep the original and generated file templates in declaration
+    -- order. Every nonempty range has a single deferred source record.
+    var template_words = Vec<u32>.new();
+    for i in 0usize..up_files.len() {
+        let range = ranges.get(i).unwrap();
+        continue while range.len == 0u32;
+        let at = template_words.len();
+        template_words.push(0u32);
+        luna_hir.append_hir_words(up_files[i], template_words.ref);
+        template_words.set(at, (template_words.len() - at - 1usize).as(u32));
+    }
+    var template_symbols = Vec<SymId>.with_capacity(up_fc.ref.strings.len());
+    for i in 0usize..up_fc.ref.strings.len() {
+        template_symbols.push(SymId.new(i.as(u32)).unwrap());
+    }
     var meta = luna_resolve.FlresMeta {
         abi_hash: compiler_abi_hash(opts.target),
         upstream_key: tier.key,
@@ -384,6 +399,8 @@ fn publish_upstream_cache(
         deferred_sources: deferred_sources,
         package_names: names,
         module_paths: paths,
+        template_symbols: template_symbols,
+        template_words: template_words,
     }
     let flres_path = upstream_flres_path(cache_dir, tier.key);
     luna_resolve.write_flres_file(flres_path.as_str(), up_base.ref, meta.ref, sources, up_fc.ref.strings)! {
@@ -519,13 +536,30 @@ where
 
     var upstream_files = Vec<pipeline_session.UpstreamFileEntry>.new();
     var upstream_derived = Vec<pipeline_session.UpstreamDerivedEntry>.new();
-    var hydration = pipeline_session.HydrationIndex {}
+    let metadata = bundle.meta;
+    var hydration = pipeline_session.HydrationIndex {
+        template_symbols: metadata.template_symbols,
+        template_words: metadata.template_words,
+    }
+    var cursor = 0usize;
+    if not hydration.template_words.is_empty() {
+        for i in 0usize..metadata.deferred_sources.len() {
+            let d = metadata.deferred_sources[i].decl.*;
+            let size = hydration.template_words.get(cursor).ok_or(DriverErr.CacheCorrupted)!;
+            cursor += 1usize;
+            return error DriverErr.CacheCorrupted while size.as(usize) > hydration.template_words.len() - cursor;
+            let slice = ExtraSlice.new(cursor.as(u32), size).ok_or(DriverErr.CacheCorrupted)!;
+            let _ = hydration.templates.insert(d.index(), slice);
+            cursor += size.as(usize);
+        }
+        return error DriverErr.CacheCorrupted while cursor != hydration.template_words.len();
+    }
     var def_cursor = 0usize;
-    for i in 0usize..bundle.meta.protocols.len() {
-        let p = bundle.meta.protocols.get(i).unwrap();
+    for i in 0usize..metadata.protocols.len() {
+        let p = metadata.protocols.get(i).unwrap();
         if p.kind == UP_PROTO_FILE_RANGE {
-            continue while def_cursor >= bundle.meta.deferred_sources.len();
-            let def = bundle.meta.deferred_sources.get(def_cursor).unwrap();
+            continue while def_cursor >= metadata.deferred_sources.len();
+            let def = metadata.deferred_sources.get(def_cursor).unwrap();
             def_cursor += 1usize;
             let range? = ExtraSlice.new(p.decl.raw_u32(), p.aux) else { continue; }
             let path = String.from_str(sources.name(def.file).unwrap_or(""));
@@ -543,8 +577,8 @@ where
                     },
                 );
         } else if p.kind == UP_PROTO_DERIVED_RANGE {
-            continue while def_cursor >= bundle.meta.deferred_sources.len();
-            let def = bundle.meta.deferred_sources.get(def_cursor).unwrap();
+            continue while def_cursor >= metadata.deferred_sources.len();
+            let def = metadata.deferred_sources.get(def_cursor).unwrap();
             def_cursor += 1usize;
             let range? = ExtraSlice.new(p.decl.raw_u32(), p.aux) else { continue; }
             let ui? = hydration.source_rows.get(def.file.index()) else {
@@ -592,7 +626,7 @@ where
             let u_hir =
                 pipeline_session
                     .hydrate_single_file(
-                        scope.ref,
+                        hydration.ref, u_range, scope.ref,
                         fc.strings,
                         u_file,
                         u_pkg,
@@ -709,7 +743,7 @@ where
             }
         }
     }
-    if bundle.meta.allocation is ameta? do {
+    if metadata.allocation is ameta? do {
         seeds.push(ameta.decider);
         seeds.push(ameta.default_allocator);
         seeds.push(ameta.alloc_err_decl);
@@ -738,8 +772,8 @@ where
                 false,
             )!;
 
-    let items = luna_elab.LanguageItems.from_records(bundle.meta.standalone, item_records.as_slice());
-    let alloc_contract = if bundle.meta.allocation is ameta? do {
+    let items = luna_elab.LanguageItems.from_records(metadata.standalone, item_records.as_slice());
+    let alloc_contract = if metadata.allocation is ameta? do {
         allocation.from_meta(fc, ameta)
     } else {
         null
@@ -766,9 +800,9 @@ where
     let user_files_slice = files_all.slice(user_start, files_all.len()).unwrap();
     let user_ranges_slice = ranges_all.slice(user_start, ranges_all.len()).unwrap();
     let source_names = luna_elab.SourceNames.collect(user_files_slice, user_ranges_slice);
-    let sysroot_count = bundle.meta.sysroot_count.as(usize);
-    let builtin_root = bundle.meta.builtin_root;
-    let attrs_root = bundle.meta.attrs_root;
+    let sysroot_count = metadata.sysroot_count.as(usize);
+    let builtin_root = metadata.builtin_root;
+    let attrs_root = metadata.attrs_root;
     var memo = luna_comptime.ComptimeMemo.new();
 
     let projections = do {
@@ -1437,7 +1471,13 @@ fn process(
                 let prepared = if use_p13_stack {
                     non_empty_env_var("LUNA_PREBUILT_DIR")
                 } else { null }
-                let shared_dir = if prepared is dir? do { dir } else { String.new() }
+                -- A project-local cache can still consume the toolchain's
+                -- default immutable upstream tier. Never publish back to it.
+                let shared_dir = if prepared is dir? do {
+                    dir
+                } else if use_p13_stack and not req.cache_dir.is_empty() and project.sysroot_count != 0usize {
+                    default_flimg_cache_dir()
+                } else { String.new() }
                 let shared = prepared_tier(project.ref, tier, udir.as_str(), shared_dir.as_str());
                 let first_try = compile_mounted(
                     fc.ref,
