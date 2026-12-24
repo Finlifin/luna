@@ -11313,7 +11313,9 @@ test wide_snapshot_defers_distinct_reads_only_in_a_read_only_prefix {
     }
     -- Exercise disjoint scalar fields with a bit slice between them.
     -- A write to the second field must preserve the earlier snapshot.
-    for mode in 0usize..3usize {
+    -- A wide projection is an address. The last read through it can
+    -- occur after the last direct use of the outer snapshot.
+    for mode in 0usize..6usize {
         var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
         let ptr = g.alloc_region_arg_val().unwrap();
         let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
@@ -11333,13 +11335,25 @@ test wide_snapshot_defers_distinct_reads_only_in_a_read_only_prefix {
         }, cold, RuntimeEnvId.empty);
         nodes.push(load.raw_u32());
         let snapshot = FlowValId.out_at(load.raw_u32()).unwrap();
-        let mutates = mode == 2usize;
+        let mutates = mode == 2usize or mode == 4usize;
+        let escapes = mode == 5usize;
+        var tail = snapshot;
+        if mode >= 3usize {
+            let view = g.append_node(FlowNodeHotRow {
+                op: .field_get, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: word,
+                data: g.encode_packet([snapshot].as_slice(), Slice<StateChainId>.empty(),
+                    [word].as_slice(), Slice<StateChainId>.empty(), [1u32, width - 16u32, 16u32, 1u32].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(view.raw_u32());
+            tail = FlowValId.out_at(view.raw_u32()).unwrap();
+        }
         var values = [snapshot, snapshot];
         for k in 0usize..2usize {
-            let offset = if k == 0usize { 0u32 } else { width - 8u32 }
+            let base = if k == 0usize { snapshot } else { tail }
+            let offset = if k == 0usize { 0u32 } else if base == snapshot { width - 8u32 } else { 8u32 }
             let field = g.append_node(FlowNodeHotRow {
                 op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: word,
-                data: g.encode_packet([snapshot].as_slice(), st.as_slice(), [word].as_slice(),
+                data: g.encode_packet([base].as_slice(), st.as_slice(), [word].as_slice(),
                     st.as_slice(), [k.as(u32), offset, 8u32, 1u32].as_slice()),
             }, cold, RuntimeEnvId.empty);
             nodes.push(field.raw_u32());
@@ -11369,6 +11383,7 @@ test wide_snapshot_defers_distinct_reads_only_in_a_read_only_prefix {
         nodes.push(sum.raw_u32());
         row.nodes = g.push_extra_words(nodes.as_slice());
         row.results = g.push_extra_words([FlowValId.out_at(sum.raw_u32()).unwrap().raw_u32()].as_slice());
+        if escapes { row.results = g.push_extra_words([tail.raw_u32()].as_slice()); }
         g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
         var mf = lower_flow_to_mach_x86(g.ref, IselConfig { certified_max_frame: 128u32 }).unwrap();
         var reads = 0usize;
@@ -11377,7 +11392,7 @@ test wide_snapshot_defers_distinct_reads_only_in_a_read_only_prefix {
                 reads += 1usize;
             }
         }
-        if mutates {
+        if mutates or escapes {
             std.panic.assert_eq(mf.spill_slots.get(0usize).unwrap().size_bytes, width);
         } else {
             std.panic.assert_eq(reads, 2usize);

@@ -95,6 +95,27 @@ pure fn checked_add_disp(a: i32, b: i32) -> ?i32 {
     sum.as(i32)
 }
 
+-- Validate each step against its immediate parent. Wide projections
+-- are address views, whereas scalar ones consume the underlying bytes.
+fn projection_range(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    hot: FlowNodeHotRow, field: FlowPacket, size: u32,
+) -> ?Tuple<u32, u32>
+where FA: Type, requires FA :- Allocator, quote fa: lift *FA,
+{
+    let index = if hot.op == .field_get { 1usize } else { 0usize }
+    let off = graph.packet_aux(field, index)?;
+    let width = graph.packet_aux(field, index + 1usize)?;
+    return null while graph.packet_aux(field, index + 2usize) != 1u32
+        or off > i32.MAX.as(u32) or off >= size or width > size - off;
+    if width > 8u32 {
+        return null while hot.op != .field_get;
+    } else {
+        return null while not (width == 1u32 or width == 2u32 or width == 4u32 or width == 8u32);
+    }
+    (off, width)
+}
+
 fn try_add_block_pred(
     func: *MachFunc<.A = A, .allocator = alloc>,
     bid: MachBlockId,
@@ -1026,16 +1047,23 @@ where
         ni: usize,
         value: FlowValId,
         count: u32,
+        bytes: u32,
     ) -> bool
     where
         FA: Type,
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
-        var remaining = count;
+        -- A wide field_get produces a view into its parent. Account for
+        -- every use of that view before ending the read-only interval.
+        -- A non-projection use or a region result stays outstanding.
+        var bases = [value, value, value, value, value, value, value, value];
+        var sizes = [bytes, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        var views = 1usize;
+        var remaining = count.as(u64);
         -- Walk the read-only prefix in live operations. A bit projection
         -- between two fields does not invalidate the source snapshot.
-        var budget = 32usize;
+        var budget = 64usize;
         for i in (ni + 1usize)..row.nodes.len_usize() {
             let raw? = graph.extra_word(row.nodes.start_usize() + i) else { return false; }
             let id? = FlowNodeId.new(raw) else { return false; }
@@ -1045,9 +1073,21 @@ where
             budget -= 1usize;
             if hot.op == .field_get or hot.op == .enum_tag_get {
                 let field? = graph.decode_packet(id) else { return false; }
-                continue while graph.packet_val_in(field, 0usize) != value;
-                remaining -= 1u32;
-                return true while remaining == 0u32;
+                let base? = graph.packet_val_in(field, 0usize) else { return false; }
+                var parent = 0usize;
+                while parent < views and bases[parent].* != base { parent += 1usize; }
+                continue while parent == views;
+                let (_, width)? = projection_range(graph, hot, field, sizes[parent].*) else { return false; }
+                remaining -= 1u64;
+                if width > 8u32 {
+                    let uses = self.node_use_count.get(id.index()).unwrap();
+                    return false while uses == 0u32 or views == bases.len();
+                    bases[views].* = FlowValId.out_at(id.raw_u32()).unwrap();
+                    sizes[views].* = width;
+                    views += 1usize;
+                    remaining += uses.as(u64);
+                }
+                return true while remaining == 0u64;
             } else if hot.op != .mem_load {
                 return false while hot.flags.has_state_edge or not hot.flags.no_trap
                     or not (hot.op matches .float_binary or .float_unary or .int_binary
@@ -1088,6 +1128,7 @@ where
         -- stack implementation for larger snapshots or mixed uses.
         var distinct = true;
         var scalar_words = true;
+        var nested = false;
         var next = self.projection_links.get(nid.index()).unwrap();
         var offsets = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
         var widths = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -1100,12 +1141,8 @@ where
             -- Emit it at the original load with conservative chain zero.
             return false while hot.flags.is_volatile;
             let field? = graph.decode_packet(id) else { return false; }
-            let base = if hot.op == .field_get { 1usize } else { 0usize }
-            let offset? = graph.packet_aux(field, base) else { return false; }
-            let width? = graph.packet_aux(field, base + 1usize) else { return false; }
-            return false while graph.packet_aux(field, base + 2usize) != 1u32
-                or not (width == 1u32 or width == 2u32 or width == 4u32 or width == 8u32)
-                or offset > bytes - width or offset > i32.MAX.as(u32);
+            let (offset, width)? = projection_range(graph, hot, field, bytes) else { return false; }
+            if width > 8u32 { nested = true; }
             if self.scalar_load_class(id.index(), hot, width) != .gpr64 { scalar_words = false; }
             let index = count.as(usize) - 1usize - i;
             for k in (index + 1usize)..count.as(usize) {
@@ -1122,13 +1159,14 @@ where
         -- bound on eager integer snapshots.
         -- Distinct local projections stay at their original uses, so the
         -- aggregate size imposes no extra live-register pressure.
-        let local = (distinct or bytes <= 64u32) and self.can_defer_fields(graph, row, ni, value, count);
-        return false while not local and (not scalar_words or bytes > 32u32);
+        let local = (nested or distinct or bytes <= 64u32)
+            and self.can_defer_fields(graph, row, ni, value, count, bytes);
+        return false while not local and (nested or not scalar_words or bytes > 32u32);
         let src = self.try_get_val_vreg(ptr, RegClass.gpr64)!;
         return false while self.func.vreg_class(src) != RegClass.gpr64;
         self.try_ensure_node(nid.index())!;
         self.node_to_vreg.set(nid.index(), src);
-        return true while local and distinct;
+        return true while local and (nested or distinct);
         for i in 0usize..count.as(usize) {
             let id = FlowNodeId.new(fields[i].*).unwrap();
             let slot = id.index();
