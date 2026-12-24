@@ -147,14 +147,26 @@ impl Hasher for XxHash64 {
 }
 
 pub fn xxh64(data: Slice<u8>, .seed: u64 = 0) -> u64 {
-    var hasher = XxHash64.new(.seed = seed);
     let n = data.len();
+    if n < 32usize {
+        return finalize_tail(seed.wrapping_add(XXH_PRIME64_5).wrapping_add(n.as(u64)), data);
+    }
+
+    -- A complete input borrows its tail directly. Only streaming updates
+    -- need a buffer to carry an incomplete block between calls.
+    var v1 = seed.wrapping_add(XXH_PRIME64_1).wrapping_add(XXH_PRIME64_2);
+    var v2 = seed.wrapping_add(XXH_PRIME64_2);
+    var v3 = seed;
+    var v4 = seed.wrapping_sub(XXH_PRIME64_1);
     var pos = 0usize;
     while n - pos >= 32usize {
-        hasher.absorb(data, pos);
+        v1 = xxh64_round(v1, read_u64_le(data, pos));
+        v2 = xxh64_round(v2, read_u64_le(data, pos + 8usize));
+        v3 = xxh64_round(v3, read_u64_le(data, pos + 16usize));
+        v4 = xxh64_round(v4, read_u64_le(data, pos + 24usize));
         pos += 32usize;
     }
-    let initial = hasher.initial_hash();
+    let initial = xxh64_merge_lanes(v1, v2, v3, v4);
     finalize_tail(initial.wrapping_add(n.as(u64)), data.subslice_from(pos).unwrap())
 }
 
