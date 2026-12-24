@@ -88,11 +88,12 @@ where
         }
         -- Capture every source word before writing a possibly overlapping result.
         var pending = Vec<MachInstId, .A = A, .allocator = alloc>.new();
-        -- Fresh load homes cannot overlap their source. Keep scalar
-        -- copies for multiple field consumers and for transfers relying
-        -- on store forwarding. Snapshots buffer all reads before writing.
+        -- A fresh destination cannot overlap its source, but the source
+        -- may still be a series of recently stored words. Keep small
+        -- transfers scalar for store forwarding. Wider transfers amortize
+        -- the cost over at least two YMM chunks. Snapshots buffer reads.
         let use_xmm = self.features.avx2.* and not is_volatile
-            and (single_use_home or (snapshot and not scalar_words));
+            and ((single_use_home and byte_len >= 64u32) or (snapshot and not scalar_words));
         -- Amortize the cost of clearing upper lanes across multiple chunks.
         let use_ymm = use_xmm and byte_len >= 64u32;
         var off: u32 = 0u32;

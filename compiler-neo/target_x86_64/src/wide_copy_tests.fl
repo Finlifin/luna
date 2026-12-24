@@ -19,11 +19,17 @@ test wide_copies_respect_snapshot_order_volatile_width_and_unaligned_tails {
     let cold = FlowNodeColdRow {
         span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
     }
-    for mode in 0usize..5usize {
+    for mode in 0usize..8usize {
         let snapshot = mode == 0usize;
         let volatile = mode == 1usize;
         let avx = mode != 2usize;
-        let bytes = if mode == 3usize { 16u32 } else { 95u32 }
+        let bytes = mode match {
+            3usize => 16u32,
+            5usize => 32u32,
+            6usize => 63u32,
+            7usize => 64u32,
+            _ => 95u32,
+        }
         var graph = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
         let out = graph.alloc_region_arg_val().unwrap();
         let src = graph.alloc_region_arg_val().unwrap();
@@ -60,6 +66,7 @@ test wide_copies_respect_snapshot_order_volatile_width_and_unaligned_tails {
         let isa = if avx { IsaFeatureMask.x86_64_v3() } else { IsaFeatureMask.baseline_x86_64() }
         var f = lower_flow_to_mach_x86(graph.ref, IselConfig { features: isa }).unwrap();
         let block = f.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+        var direct = false;
         var reads = 0u32;
         var writes = 0u32;
         var xmm = 0u32;
@@ -87,15 +94,22 @@ test wide_copies_respect_snapshot_order_volatile_width_and_unaligned_tails {
                 if snapshot { std.panic.assert_eq(writes, 0u32); }
                 reads += width;
             } else {
-                std.panic.assert_eq(disp, writes);
-                if snapshot { std.panic.assert_eq(reads, bytes); }
+                -- Scalar forwarding can eliminate the intermediate home.
+                -- In that case writes go straight to the displaced result
+                -- and must follow every load even when the ranges overlap.
+                let to_output = not snapshot and f.inst_operands(id)[0usize].role.* != .mem_slot;
+                if writes == 0u32 { direct = to_output; }
+                std.panic.assert_eq(to_output, direct);
+                std.panic.assert_eq(disp, writes + direct.select(5u32, 0u32));
+                if snapshot or direct { std.panic.assert_eq(reads, bytes); }
                 writes += width;
             }
         }
         std.panic.assert_eq(reads, bytes);
         std.panic.assert_eq(writes, bytes);
         std.panic.assert_eq(ymm, if avx and not volatile and bytes >= 64u32 { 4u32 } else { 0u32 });
-        std.panic.assert_eq(xmm, if avx and not volatile { 2u32 } else { 0u32 });
+        let wide_tail = avx and not volatile and bytes >= 64u32 and bytes % 32u32 >= 16u32;
+        std.panic.assert_eq(xmm, if wide_tail { 2u32 } else { 0u32 });
         let target = RegTargetConfig.x86_64_flurry_fast();
         let _ = allocate_chordal(f.ref, target).unwrap();
         verify_allocation(f.ref, target).unwrap();
