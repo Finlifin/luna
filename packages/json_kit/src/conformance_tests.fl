@@ -2486,6 +2486,29 @@ test owned_json_strings_allocate_only_the_decoded_spill {
     std.panic.assert(fixed.live_allocations() == 0usize);
 }
 
+test owned_json_strings_keep_escape_boundaries_across_scan_blocks {
+    var prefix = String.new();
+    for _ in 0usize..130usize {
+        var input = String.from_str("\"\\n");
+        input.push_str(prefix.as_str());
+        input.push_str("\\\"\\\\\\uD83D\\uDEB2\\t\\u0041\\n");
+        input.push_str("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd\"");
+        var expected = String.from_str("\n");
+        expected.push_str(prefix.as_str());
+        expected.push_str("\"\\🚲\t");
+        expected.push_str("A");
+        expected.push_str("\nabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd");
+        let decoded = from_json_str(JsonString, input.as_str()).unwrap();
+        std.panic.assert(decoded.as_str() == expected.as_str());
+
+        var invalid = String.from_str("\"\\n");
+        invalid.push_str(prefix.as_str());
+        invalid.push_str("\\\"\\\\\\qabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd\"");
+        std.panic.assert(from_json_str(JsonString, invalid.as_str()) matches error .SyntaxError);
+        prefix.push_str("x");
+    }
+}
+
 test owned_json_strings_reject_invalid_input {
     std.panic.assert(from_json_str(JsonString, "null") matches error .TypeMismatch);
     std.panic.assert(from_json_str(JsonString, "\"bad\\q\"") matches error .SyntaxError);

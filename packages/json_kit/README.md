@@ -56,7 +56,9 @@ let text = label.as_str();
 ```
 
 `as_str()` borrows the value. Use `JsonString.from_str(text)` to make an
-independent copy. Use `String` for mutable fields or `JsonStr` to borrow
+independent copy. Short identifiers and labels fit inline. For long, heavily
+escaped fields the decoder measures the decoded length before filling the
+owned buffer. Use `String` for mutable fields or `JsonStr` to borrow
 unescaped text from the input.
 
 ## Diagnostics

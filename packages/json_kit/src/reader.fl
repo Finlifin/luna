@@ -419,6 +419,8 @@ where
     var p = start;
     var stop = hit;
     var len = 0usize;
+    var block = start;
+    var mask = 0u64;
     while stop != end {
         let count = stop.byte_diff(p);
         if count != 0usize and len + count <= capacity {
@@ -430,17 +432,55 @@ where
             return len;
         }
         return error DeserializeErr.SyntaxError while stop.* != 92u8;
-        var bytes = Array<u8, 4>.from_repeat(0u8);
-        var written = 0usize;
-        p = decode_escape_at(stop.padding_add(1usize), end, bytes.as_mut_ptr(), written.ref) match {
-            next! => next,
-            error err => return error detach_deserialize_err(err),
+        let esc = stop.padding_add(1usize);
+        return error DeserializeErr.UnexpectedEof while esc == end;
+        if esc.* == 117u8 {
+            var bytes = Array<u8, 4>.from_repeat(0u8);
+            var written = 0usize;
+            p = decode_unicode_escape_at(esc, end, bytes.as_mut_ptr(), written.ref) match {
+                next! => next,
+                error err => return error detach_deserialize_err(err),
+            }
+            if len + written <= capacity {
+                builtin.mem.copy_nonoverlapping(bytes.as_mut_ptr(), dst.padding_add(len), written);
+            }
+            len += written;
+        } else {
+            return error DeserializeErr.SyntaxError while esc.* >= 128u8;
+            let mapped = UNESC_CHAR_LUT.as_ptr().cast_ptr(u8).padding_add(esc.*.as(usize)).*;
+            return error DeserializeErr.SyntaxError while mapped == 0u8;
+            if len < capacity { dst.padding_add(len).* = mapped; }
+            len += 1usize;
+            p = esc.padding_add(1usize);
         }
-        if len + written <= capacity {
-            builtin.mem.copy_nonoverlapping(bytes.as_mut_ptr(), dst.padding_add(len), written);
+
+        -- Reuse the remaining special-byte positions in this block.
+        -- A quoted escape or a surrogate pair can consume several hits
+        -- and can also cross the block boundary.
+        if mask != 0u64 {
+            let consumed = p.byte_diff(block);
+            if consumed < 64usize {
+                mask = (mask'bitvec and u64.MAX.wrapping_shl(consumed.as(u32))'bitvec).as(u64);
+                if mask != 0u64 {
+                    stop = block.padding_add(cttz_usize(mask));
+                    continue;
+                }
+                block = block.padding_add(64usize);
+            } else {
+                block = p;
+            }
+        } else {
+            block = p;
         }
-        len += written;
-        stop = JsonRawReader.scan_string_clean_end(p, end);
+        mask = 0u64;
+        while end.byte_diff(block) >= 64usize {
+            mask = simd_json.find_json_escape_mask_64(block.addr());
+            break while mask != 0u64;
+            block = block.padding_add(64usize);
+        }
+        stop = if mask == 0u64 { scan_string_clean_end_short(block, end) } else {
+            block.padding_add(cttz_usize(mask))
+        }
     }
     error DeserializeErr.UnexpectedEof
 }
