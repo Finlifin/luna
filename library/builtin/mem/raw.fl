@@ -413,7 +413,11 @@ pub unsafe fn read_ptr(ptr: *T, comptime .aligned: bool = true) -> T where T {
 }
 
 ^attrs.compilation.inline_always
-pub unsafe fn write_ptr(ptr: *T, value: T, comptime .aligned: bool = true) where T {
+pub unsafe fn write_ptr(ptr: *T, value: T, comptime .aligned: bool = true)
+where
+    T,
+    outcomes mem_write_eff(ptr),
+{
     inline if aligned {
         write(ptr, value);
     } else {
@@ -505,7 +509,10 @@ impl *T where T: Type {
     }
 
     ^attrs.compilation.inline_always
-    pub unsafe fn write_ptr(self, value: T, comptime .aligned: bool = true) {
+    pub unsafe fn write_ptr(self, value: T, comptime .aligned: bool = true)
+    where
+        outcomes mem_write_eff(self),
+    {
         inline if aligned {
             target.Memory.ptr_write'intrinsic(self, value);
         } else {
