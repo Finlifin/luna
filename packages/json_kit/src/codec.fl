@@ -67,24 +67,24 @@ pub trait JsonDecode {
     -}
     fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8;
 
-    -- Only the streaming bridge accepts an array's spare slots.
+    -- A decoder that opts in must also implement decode_batch. Scalar
+    -- decoders always use decode_json_raw and never receive spare storage.
     ^inline_always
     fn accepts_batch() -> bool = false;
 
-    -- Only the streaming bridge writes into uninitialized spare slots.
-    -- Returned views may borrow the input bytes, never the destination.
-    -- A non-null destination has room for limit + 1 values of Self.
-    -- The final slot may be used to construct the returned value.
-    -- On either exit the decoder must report exactly the initialized
-    -- prefix (at most limit values, excluding the returned value).
+    -- Requires accepts_batch(). Returned views may borrow the input
+    -- bytes, never the destination. A non-null destination has room for
+    -- limit + 1 values of Self, including the returned value. On either
+    -- exit report the initialized prefix, excluding the returned value.
     unsafe fn decode_batch(
         reader: *JsonRawReader,
-        depth: usize,
-        max_depth: usize,
+        _depth: usize,
+        _max_depth: usize,
         _dst: ?NonNull<u8>,
         _limit: usize,
     ) -> &reader.pos.* !DeserializeErr Self {
-        decode_single<Self>(reader, depth, max_depth)
+        reader.clear_batch();
+        error DeserializeErr.Custom("decoder does not support batch input")
     }
 
     -- Scalars do not consume depth. Composite decoders must propagate the
@@ -109,16 +109,6 @@ pub trait JsonDecode {
     fn default_when_missing() -> !DeserializeErr Self {
         error DeserializeErr.MissingField
     }
-}
-
-^inline_always
-fn decode_single(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.pos.* !DeserializeErr T
-where T :- JsonDecode
-{
-    let result = T.decode_json_raw(reader, depth, max_depth);
-    -- This fallback has no access to the caller's spare slots.
-    reader.clear_batch();
-    result
 }
 
 ^inline_always
