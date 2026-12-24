@@ -1,0 +1,190 @@
+use database;
+use database.{Connection, RowAccessor, Transaction}
+use database.{Executor, RowCursor, SqlErr, SqlParamSink, ToSql}
+use decoding.CardinalityErr;
+use sqlite;
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub struct Session where E {
+    executor: E,
+}
+
+pub fn open(path: str) -> !SqlErr Session<sqlite.Db> {
+    Session<sqlite.Db> { executor: sqlite.open(path)! }
+}
+
+fn bind_dynamic(cursor: *sqlite.Cursor, props: *P) -> !SqlErr void where P {
+    const names = plan.keys(P);
+    return error SqlErr.InvalidParameter while cursor.parameter_count() != names.len().as(usize);
+    for slot in 0usize..cursor.parameter_count() {
+        let name? = cursor.parameter_name(slot) else { return error SqlErr.InvalidParameter; }
+        let key = name.to_str()! {
+            _ => return error SqlErr.InvalidText,
+        }
+        var matched = false;
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
+            const param = meta.str_concat(":", sym'tag_name);
+            inline if Type.predicates.has_field(P, sym) {
+                if key == param {
+                    let ptr = meta.structs.field_ptr(props, sym);
+                    put(cursor, slot, ptr)!;
+                    matched = true;
+                }
+            }
+        }
+        return error SqlErr.InvalidParameter while not matched;
+    }
+}
+
+fn put(cursor: *sqlite.Cursor, slot: usize, value: *T) -> !SqlErr void where T :- ToSql<.sqlite> {
+    value.as(ToSql<.sqlite>).to_sql(cursor, slot)
+}
+
+pub trait Prepare {
+    fn statement(*self, sql: str) -> &self !SqlErr sqlite.Cursor;
+}
+
+impl Prepare for sqlite.Db {
+    fn statement(*self, sql: str) -> &self !SqlErr sqlite.Cursor = self.prepare(sql);
+}
+
+impl Prepare for sqlite.Tx {
+    fn statement(*self, sql: str) -> &self !SqlErr sqlite.Cursor = self.prepare(sql);
+}
+
+impl Session<E> where E :- Prepare {
+    pub fn cursor(*self, comptime sql: str, ...params: P) -> &self !SqlErr sqlite.Cursor where P {
+        var c = self.executor.statement(sql)!;
+        const slots = plan.checked(sql, P);
+        return error SqlErr.InvalidParameter while c.parameter_count() != slots.len().as(usize);
+        inline for i in 0..slots.len() {
+            const key: Symbol = slots[i];
+            inline if Type.predicates.has_field(P, key) {
+                let ptr = meta.structs.field_ptr(params.ref, key);
+                put(c.ref, i.as(usize), ptr)!;
+            }
+        }
+        c
+    }
+
+    pub fn execute(*self, comptime sql: str, ...params: P) -> !SqlErr u64 where P {
+        var c = self.cursor(sql, .params = params)!;
+        return error SqlErr.InvalidState while c.column_count() != 0usize;
+        return error SqlErr.InvalidState while c.advance()!;
+        c.affected()
+    }
+
+    pub fn one(*self, comptime T: Type, comptime sql: str, ...params: P) -> ![SqlErr, CardinalityErr] T where P {
+        decoding.exactly_one(T, self.cursor(sql, .params = params)!)
+    }
+
+    pub fn dynamic(*self, sql: str, ...params: P) -> &self !SqlErr sqlite.Cursor where P {
+        var c = self.executor.statement(sql)!;
+        bind_dynamic(c.ref, params.ref)!;
+        c
+    }
+
+    pub fn scalar(*self, comptime T: Type, comptime sql: str, ...params: P) -> ![SqlErr, CardinalityErr] T
+    where
+        P,
+        requires T :- decoding.Decode,
+    {
+        var c = self.cursor(sql, .params = params)!;
+        return error CardinalityErr.ExpectedSingleColumn while c.column_count() != 1usize;
+        decoding.exactly_one(T, c)
+    }
+
+    pub fn optional(*self, comptime T: Type, comptime sql: str, ...params: P) -> ![SqlErr, CardinalityErr] ?T where P {
+        decoding.at_most_one(T, self.cursor(sql, .params = params)!)
+    }
+
+    pub fn first(*self, comptime T: Type, comptime sql: str, ...params: P) -> !SqlErr ?T where P {
+        var c = self.cursor(sql, .params = params)!;
+        return null while not c.advance()!;
+        decoding.read(T, c.ref)!
+    }
+
+    pub fn all(*self, comptime T: Type, comptime sql: str, ...params: P) -> !DecideAllocErr(allocator) !SqlErr Vec<T, .A = A, .allocator = allocator>
+    where
+        P,
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        var result = Vec<T, .A = A, .allocator = allocator>.new();
+        self.all_into(result.ref, sql, .params = params)!;
+        result
+    }
+
+    pub fn all_into(*self, out: *Vec<T, .A = A, .allocator = allocator>, comptime sql: str, ...params: P) -> !DecideAllocErr(allocator) !SqlErr void
+    where
+        T,
+        P,
+        A :- Allocator,
+        quote allocator: lift *A,
+        outcomes
+            modify(self, out, A.as(Allocator).alloc_state_view(allocator))
+                and kill(out.buffer())
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system(),
+    {
+        collect_into(self.cursor(sql, .params = params)!, out)
+    }
+}
+
+fn collect_into(
+    c: sqlite.Cursor,
+    out: *Vec<T, .A = A, .allocator = allocator>,
+) -> !DecideAllocErr(allocator) !SqlErr void where T, A :- Allocator, quote allocator: lift *A {
+    while (c.advance()!) {
+        out.push(decoding.read(T, c.ref)!)!;
+    }
+}
+
+impl Session<sqlite.Db> {
+    pub fn begin(*self) -> &self !SqlErr Session<sqlite.Tx> {
+        Session<sqlite.Tx> { executor: self.executor.begin_tx(.serializable)! }
+    }
+
+    pub fn transaction(*self, lambda action: %c fn(*Session<sqlite.Tx>) -> !Err T) -> ![Err, SqlErr] T where T, Err, c: Type.vars.Closure {
+        scope(self.begin()!, action)
+    }
+}
+
+fn scope(tx: Session<sqlite.Tx>, action: %c fn(*Session<sqlite.Tx>) -> !Err T) -> ![Err, SqlErr] T where T, Err, c: Type.vars.Closure {
+    let result = action(tx.ref)!;
+    tx.commit()!;
+    result
+}
+
+impl Session<sqlite.Tx> {
+    pub fn commit(self) -> !SqlErr void = self.executor.commit();
+    pub fn rollback(self) -> !SqlErr void = self.executor.rollback();
+}
+
+pub struct Query where T, text: str {}
+
+impl Query<T, text> where T, text: str {
+    pub fn one(session: *Session<E>, ...params: P) -> ![SqlErr, CardinalityErr] T where E :- Prepare, P {
+        decoding.exactly_one(T, session.cursor(text, .params = params)!)
+    }
+
+    pub fn optional(session: *Session<E>, ...params: P) -> ![SqlErr, CardinalityErr] ?T where E :- Prepare, P {
+        decoding.at_most_one(T, session.cursor(text, .params = params)!)
+    }
+
+    pub fn all(session: *Session<E>, ...params: P) -> !DecideAllocErr(allocator) !SqlErr Vec<T, .A = A, .allocator = allocator>
+    where
+        E :- Prepare,
+        P,
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        session.all<.A = A, .allocator = allocator>(T, text, .params = params)
+    }
+}

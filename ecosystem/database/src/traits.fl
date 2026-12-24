@@ -123,3 +123,25 @@ impl ToSql<dialect> for Slice<u8> where dialect: Symbol {
         sink.bind(index, SqlValueRef.bytes_val(self.*))
     }
 }
+
+use std.mem.Allocator;
+use std.string.String;
+
+impl ToSql<dialect> for String<.A = A, .allocator = a> where dialect: Symbol, A :- Allocator, quote a: lift *A {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        sink.bind(index, SqlValueRef.text_val(self.as_str()))
+    }
+}
+
+impl ToSql<dialect> for SqlValueRef where dialect: Symbol {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        sink.bind(index, self.*)
+    }
+}
+
+impl ToSql<dialect> for ?T where dialect: Symbol, T :- ToSql<dialect> + Copy {
+    fn to_sql(*self, sink: *S, index: usize) -> !SqlErr void where S :- SqlParamSink {
+        let v? = self.* else { return sink.bind(index, .null_val); }
+        v.as(ToSql<dialect>).to_sql(sink, index)
+    }
+}

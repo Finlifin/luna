@@ -72,6 +72,7 @@ pub const UMBRELLA = {
         "json_kit",
         "json_kit_neo",
         "sqlite",
+        "sql_kit",
         "toml_cfg",
         "yaml_kit",
         "csv_kit",

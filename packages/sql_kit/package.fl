@@ -1,0 +1,12 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "sql_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: {
+        sqlite: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../sqlite" },
+        std: { namespace: "lang.flurry" },
+        database: { namespace: "lang.flurry", version: "^0.2.0", path: "../../ecosystem/database" },
+    },
+}

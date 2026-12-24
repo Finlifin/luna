@@ -1,0 +1,119 @@
+use database;
+use std.prelude.*;
+
+struct Person {
+    id: i64,
+    name: String,
+    email: ?String,
+}
+
+test {
+    check_people() match {
+        _! => (),
+        error _ => assert(false),
+    }
+}
+
+fn check_people() -> ![database.SqlErr, decoding.CardinalityErr] void {
+    var db = session.open(":memory:").unwrap();
+    assert(db.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap() == 0u64);
+    assert(db.execute { "INSERT INTO people(id, name) VALUES(:id, :name)", name: "Ada", id: 42i64 }.unwrap() == 1u64);
+    let n = db.one { i64, "SELECT count(*) FROM people" }!;
+    assert(n == 1i64);
+    let person = db.one { Person, "SELECT name, id, email FROM people WHERE id = :id", id: 42i64 }!;
+    assert(person.name.as_str() == "Ada" and person.id == 42i64 and person.email.is_none());
+}
+
+use database.{RowAccessor, RowCursor, SqlErr}
+use decoding.CardinalityErr;
+
+test {
+    check_queries() match {
+        _! => (),
+        error _ => assert(false),
+    }
+}
+
+fn check_queries() -> ![SqlErr, CardinalityErr] void {
+    var db = session.open(":memory:")!;
+    let changes = db.execute { "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }!;
+    let missing: ?str = null;
+    let inserted = db.execute { "INSERT INTO t VALUES(:id, :name, :email)", id: 1, name: String.from_str("O'Neil"), email: missing }!;
+    let rows = db.all { Person, "SELECT * FROM t" }!;
+    assert(rows.len() == 1usize);
+    var more = Vec<Person>.new();
+    db.all_into { more.ref, "SELECT * FROM t WHERE id = :id", id: 1 }!;
+    assert(more.len() == 1usize);
+    let first = db.first { i32, "SELECT 1 UNION ALL SELECT 2" }!;
+    assert(first.unwrap() == 1);
+    let q = db.scalar { i64, "SELECT :x + :x /* :ignored */ -- :y", x: 4i64 }!;
+    assert(q == 8i64);
+    let empty = db.optional { i64, "SELECT 1 WHERE 0" }!;
+    assert(empty.is_none());
+    let nothing = db.optional { ?String, "SELECT NULL" }!;
+    assert(nothing.unwrap().is_none());
+    assert(db.one { i64, "SELECT 1 WHERE 0" } matches error CardinalityErr.NoRows);
+    assert(db.optional { i64, "SELECT 1 UNION ALL SELECT 2" } matches error CardinalityErr.TooManyRows);
+    assert(db.scalar { i64, "SELECT 1, 2" } matches error CardinalityErr.ExpectedSingleColumn);
+    assert(db.one { Person, "SELECT 1 AS id, 'x' AS name" } matches error SqlErr.ColumnNotFound);
+    assert(db.one { String, "SELECT NULL" } matches error SqlErr.NullUnexpected);
+    assert(db.one { i32, "SELECT 2147483648" } matches error SqlErr.TypeMismatch);
+    assert(db.dynamic { "SELECT :bad", id: 3 } matches error SqlErr.InvalidParameter);
+    var cur = db.dynamic { "SELECT :v, ':p'", v: 2 }!;
+    assert(cur.advance()!);
+    assert(cur.column_value(0usize)!.as_i64().unwrap() == 2i64);
+    cur.close()!;
+}
+
+fn save(tx: *session.Session<sqlite.Tx>) -> !SqlErr u64 {
+    tx.execute { "INSERT INTO t VALUES(1)" }
+}
+
+fn abort_tx(tx: *session.Session<sqlite.Tx>) -> !SqlErr void {
+    let touched = tx.execute { "DELETE FROM t" }!;
+    return error SqlErr.TransactionAborted;
+}
+
+use sqlite;
+
+test {
+    var db = session.open(":memory:").unwrap();
+    let changed = db.execute { "CREATE TABLE t(id INTEGER PRIMARY KEY)" }.unwrap();
+    let ok = db.transaction(save);
+    assert(ok matches 1u64!);
+    assert(db.transaction(abort_tx) matches error SqlErr.TransactionAborted);
+    assert(db.scalar { i64, "SELECT count(*) FROM t" } matches 1i64!);
+}
+
+struct Named {
+    ^database.attrs.column("label")
+    name: String,
+}
+
+derive database.FromRow<.sqlite>.use(decoding.by_column_name) for Named;
+
+typealias ByNumber = session.Query<i64, "SELECT :id">;
+
+test {
+    var db = session.open(":memory:").unwrap();
+    assert(ByNumber.one { db.ref, id: 7 } matches 7i64!);
+    var c = db.cursor { "SELECT 'a' AS label" }.unwrap();
+    assert(c.advance().unwrap());
+    let row = Named.as(database.FromRow<.sqlite>).from_row(c.ref).unwrap();
+    assert(row.name.as_str() == "a");
+    c.close().unwrap();
+    let blobs = db.all { Vec<u8>, "SELECT x'0042'" }.unwrap();
+    assert(blobs.len() == 1usize);
+}
+
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+
+test {
+    var bytes = Array<u8, 1>.from_repeat(0u8);
+    let layout = Layout.array(u8, 1u64).unwrap();
+
+    -- Exclusive stack storage stays live through the allocator and every result.
+    var tiny = unsafe { FixedBufferAllocator.from_raw_block(RawBlock.from_ptr(bytes.as_mut_ptr(), layout)) }
+    var db = session.open(":memory:").unwrap();
+    assert(db.all<.A = FixedBufferAllocator, .allocator = tiny.ref> { i64, "SELECT 1" } matches error AllocErr.OutOfMemory);
+}
