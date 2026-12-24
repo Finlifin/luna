@@ -126,6 +126,10 @@ where
                     != FlowOpKind.gamma_branch.code()
                     and own_hot.op.code() != FlowOpKind.gamma_switch.code()
                     and own_hot.op.code() != FlowOpKind.theta_loop.code();
+                -- A theta may carry additional private values, but only
+                -- its declared result prefix is available for projection.
+                let owner = graph.decode_packet(own_nid).ok_or(FlowErr.MalformedPacket)!;
+                return error FlowErr.MalformedPacket while out_idx >= owner.val_out_tys.len;
             }
 
             -- 6. Wave-8 规范 `atomic_op` (69u8) 与 `cpu_hint` (70u8) 契约校验

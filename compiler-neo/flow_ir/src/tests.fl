@@ -5376,6 +5376,9 @@ test wave3_mem2reg_multi_loop_carried_zero_seq_proj_and_dual_post_live_guard {
     std.panic.assert_eq(rep.loop_carried_promoted, 2u32);
     std.panic.assert_eq(rep.phi_merges_created, 2u32);
 
+    -- The induction is local today. Its typed position must still
+    -- precede any live output appended after a later inlining round.
+    std.panic.assert_eq(g.decode_packet(theta_nid).unwrap().val_out_tys.len_usize(), 2usize);
     -- slot_i & slot_acc 均已提升为 theta 循环携带 SSA，且 slot_acc 排在首位 (results[1])！
     let post_brow = g.region_row(body_r).unwrap();
     std.panic.assert_eq(post_brow.args.len_usize(), 2usize);
@@ -5419,6 +5422,14 @@ test wave3_mem2reg_multi_loop_carried_zero_seq_proj_and_dual_post_live_guard {
 }
 
 test wave4_mem2reg_region_out_multi_post_live_theta_and_dead_writeonly_slot {
+    check_promoted_loop_outputs(false);
+}
+
+test promotion_preserves_private_theta_tail_and_rejects_out_of_range_projections {
+    check_promoted_loop_outputs(true);
+}
+
+fn check_promoted_loop_outputs(with_private_tail: bool) {
     var pool = SemanticPool.new();
     let ty_i32 = test_type_i32(pool.ref);
     var g = FlowGraph.new(test_phys_key(92u32), SymId.empty);
@@ -5784,6 +5795,9 @@ test wave4_mem2reg_region_out_multi_post_live_theta_and_dead_writeonly_slot {
                 },
                 RuntimeEnvId.empty,
             );
+    let private_arg = g.alloc_region_arg_val().unwrap();
+    let private_count = if with_private_tail { 1usize } else { 0usize }
+    let init = [fv_c1];
     let theta_nid =
         g
             .append_node(
@@ -5794,7 +5808,7 @@ test wave4_mem2reg_region_out_multi_post_live_theta_and_dead_writeonly_slot {
                     result_ty: ty_i32,
                     data: g
                         .encode_packet(
-                            Slice<FlowValId>.empty(),
+                            init.as_slice().slice(0usize, private_count).unwrap(),
                             [StateChainId.root_io].as_slice(),
                             Slice<TypeId>.empty(),
                             [StateChainId.root_io].as_slice(),
@@ -5811,6 +5825,10 @@ test wave4_mem2reg_region_out_multi_post_live_theta_and_dead_writeonly_slot {
             );
     var brow = g.region_row(body_r).unwrap();
     brow.owner_node = theta_nid;
+    if with_private_tail {
+        brow.args = g.push_extra_words([private_arg.raw_u32()].as_slice());
+        brow.results = g.push_extra_words([cond_arg.raw_u32(), private_arg.raw_u32()].as_slice());
+    }
     brow.nodes =
         g
             .push_extra_words(
@@ -5947,10 +5965,18 @@ test wave4_mem2reg_region_out_multi_post_live_theta_and_dead_writeonly_slot {
     std.panic.assert(g.flags_of(st_dead_in_loop).unwrap().is_dead);
     std.panic.assert(not g.flags_of(theta_nid).unwrap().has_state_edge);
 
-    -- theta body 仅携带 2 个循环变量（只写死槽不污染循环端口！）
+    -- Preserve the old lane's initializer, argument and backedge in
+    -- lockstep. The two live outputs must occupy the visible prefix.
     let post_brow = g.region_row(body_r).unwrap();
-    std.panic.assert_eq(post_brow.args.len_usize(), 2usize);
-    std.panic.assert_eq(post_brow.results.len_usize(), 3usize);
+    std.panic.assert_eq(post_brow.args.len_usize(), 2usize + private_count);
+    std.panic.assert_eq(post_brow.results.len_usize(), 3usize + private_count);
+    let packet = g.decode_packet(theta_nid).unwrap();
+    std.panic.assert_eq(packet.val_out_tys.len_usize(), 2usize);
+    if with_private_tail {
+        std.panic.assert(g.packet_val_in(packet, 2usize) == fv_c1);
+        std.panic.assert(g.extra_word(post_brow.args.start_usize() + 2usize) == private_arg.raw_u32());
+        std.panic.assert(g.extra_word(post_brow.results.start_usize() + 3usize) == private_arg.raw_u32());
+    }
 
     let proj_nid = FlowNodeId.from_index(nodes_before).unwrap();
     std.panic.assert_eq(g.op_of(proj_nid).unwrap().code(), FlowOpKind.region_out.code());
@@ -6008,8 +6034,18 @@ test wave4_mem2reg_region_out_multi_post_live_theta_and_dead_writeonly_slot {
         error e => std.panic.assert_eq(e, FlowErr.MalformedPacket),
     }
 
-    -- 将 bad_zero 指向非结构 const_int 且 aux[0]=1 -> 同样拒绝！
     var bad_hot = g.hot_row(bad_zero).unwrap();
+    bad_hot.data = g.encode_packet(
+        [FlowValId.out_at(theta_nid.raw_u32()).unwrap()].as_slice(),
+        Slice<StateChainId>.empty(), [ty_i32].as_slice(), Slice<StateChainId>.empty(), [2u32].as_slice(),
+    );
+    expect_flow_void(g.try_update_hot_row(bad_zero, bad_hot));
+    verify_flow_graph(g.ref) match {
+        _! => std.panic.panic("a private carry is not a declared output"),
+        error e => std.panic.assert_eq(e, FlowErr.MalformedPacket),
+    }
+
+    -- 将 bad_zero 指向非结构 const_int 且 aux[0]=1 -> 同样拒绝！
     bad_hot.data =
         g
             .encode_packet(

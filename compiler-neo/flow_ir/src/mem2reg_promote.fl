@@ -744,6 +744,10 @@ where
                 }
                 let brow = graph.region_row(br).unwrap();
                 let k0 = brow.args.len_usize();
+                -- Output positions are a prefix of the carried tuple. Keep
+                -- existing visible positions stable and insert new lanes
+                -- before any private tail (e.g. a byte-offset induction).
+                let visible = k0.min(pkt.val_out_tys.len_usize());
 
                 var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
                 collect_read_slots_in_region_from(
@@ -809,7 +813,7 @@ where
                 var b_env = clone_val_env<.A = A, .alloc = alloc>(slot_env.as_slice())!;
                 var b_tys = clone_ty_env<.A = A, .alloc = alloc>(slot_tys.as_slice())!;
                 var next_args = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(k0 + carried.len())!;
-                for i in 0usize..k0 {
+                for i in 0usize..visible {
                     next_args.try_push(graph.extra_word(brow.args.start_usize() + i).unwrap())!;
                 }
                 for ci in 0usize..carried.len() {
@@ -819,6 +823,9 @@ where
                     b_env.set(s, larg);
                 }
                 if not carried.is_empty() {
+                    for i in visible..k0 {
+                        next_args.try_push(graph.extra_word(brow.args.start_usize() + i).unwrap())!;
+                    }
                     var pre_brow = brow;
                     pre_brow.args = graph.try_push_extra_words(next_args.as_slice())!;
                     graph.try_update_region_row(br, pre_brow)!;
@@ -840,7 +847,9 @@ where
                     var next_res =
                         Vec<u32, .A = A, .allocator = alloc>
                             .try_with_capacity(old_res_len + carried.len())!;
-                    for i in 0usize..old_res_len {
+                    return error FlowErr.MalformedPacket while old_res_len != k0 + 1usize
+                        or pkt.val_in.len_usize() != k0;
+                    for i in 0usize..visible + 1usize {
                         let rw = graph.extra_word(post_brow.results.start_usize() + i).unwrap();
                         if FlowValId.new(rw) is rfv? do {
                             next_res.try_push(resolve_val(ctx.node_remap.as_slice(), rfv).raw_u32())!;
@@ -850,9 +859,8 @@ where
                     }
 
                     let cur_pkt = graph.decode_packet(nid).unwrap();
-                    let old_out_tys_len = cur_pkt.val_out_tys.len_usize();
                     var t_vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
-                    for i in 0usize..cur_pkt.val_in.len_usize() {
+                    for i in 0usize..visible {
                         t_vin.try_push(graph.packet_val_in(cur_pkt, i).unwrap())!;
                     }
                     var t_sin = Vec<StateChainId, .A = A, .allocator = alloc>.new();
@@ -860,11 +868,8 @@ where
                         t_sin.try_push(graph.packet_state_in(cur_pkt, i).unwrap())!;
                     }
                     var t_vout = Vec<u32, .A = A, .allocator = alloc>.new();
-                    if k0 > 0usize {
-                        for i in 0usize..old_out_tys_len {
-                            let raw_t = graph.extra_word(cur_pkt.val_out_tys.start_usize() + i).unwrap();
-                            t_vout.try_push(raw_t)!;
-                        }
+                    for i in 0usize..visible {
+                        t_vout.try_push(graph.extra_word(cur_pkt.val_out_tys.start_usize() + i).unwrap())!;
                     }
                     var t_sout = Vec<StateChainId, .A = A, .allocator = alloc>.new();
                     for i in 0usize..cur_pkt.state_out.len_usize() {
@@ -875,30 +880,37 @@ where
                         t_aux.try_push(graph.packet_aux(cur_pkt, i).unwrap())!;
                     }
 
-                    var first_post_live_ty: ?TypeId = null;
+                    var first_type: ?TypeId = null;
                     for ci in 0usize..carried.len() {
                         let s = carried[ci].*;
                         let init_v = resolve_val(ctx.node_remap.as_slice(), slot_env[s].*.unwrap());
                         let next_v = resolve_val(ctx.node_remap.as_slice(), b_env[s].*.unwrap());
                         let mty = b_tys[s].*;
-                        let out_idx = k0 + ci;
+                        let out_idx = visible + ci;
                         t_vin.try_push(init_v)!;
                         next_res.try_push(next_v.raw_u32())!;
+                        -- Record every promoted type now. A later promotion
+                        -- can append a live output after a local induction
+                        -- without losing the induction's position or type.
+                        t_vout.try_push(mty.term().raw_u32())!;
+                        if out_idx == 0usize { first_type = mty; }
                         if carried_post_live[ci].* {
-                            t_vout.try_push(mty.term().raw_u32())!;
                             let exit_v =
                                 try_bind_region_output(graph, rid, nid, out_idx, mty, next_nodes.ref)!;
                             slot_env.set(s, exit_v);
                             slot_tys.set(s, mty);
-                            if out_idx == 0usize {
-                                first_post_live_ty = mty;
-                            } else {
-                                region_changed = true;
-                            }
+                            if out_idx != 0usize { region_changed = true; }
                         } else {
                             slot_env.set(s, null);
                         }
                         ctx.report.loop_carried_promoted.* += 1u32;
+                    }
+
+                    for i in visible..k0 {
+                        t_vin.try_push(graph.packet_val_in(cur_pkt, i).unwrap())!;
+                        let raw = graph.extra_word(post_brow.results.start_usize() + 1usize + i).unwrap();
+                        let value = FlowValId.new(raw).ok_or(FlowErr.InvalidValId)!;
+                        next_res.try_push(resolve_val(ctx.node_remap.as_slice(), value).raw_u32())!;
                     }
 
                     let body_now_pure = not region_has_live_stateful_or_trap(graph, br, 0usize);
@@ -925,7 +937,7 @@ where
                         )!;
                     var next_hot = graph.hot_row(nid).unwrap();
                     next_hot.data = next_data;
-                    if first_post_live_ty is fty? do {
+                    if first_type is fty? do {
                         next_hot.result_ty = fty;
                     }
                     if body_now_pure {
