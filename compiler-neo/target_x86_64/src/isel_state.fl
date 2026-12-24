@@ -204,6 +204,13 @@ where
     }
 }
 
+-- Record a candidate jump during recursive lowering. Its loop header
+-- may still be open until all ancestor branches have been emitted.
+struct LoopLatch {
+    guard: FlowNodeId,
+    source: ?MachBlockId = null,
+}
+
 -- A propagating elimination can accept the success word alone when
 -- every error leaf has already returned through the enclosing pair ABI.
 struct Propagation {
@@ -1767,49 +1774,73 @@ where
         FLOW_RET_ABI_SCALAR
     }
 
-    {- Flat region dispatcher: binds entry args and delegates each FlowOpKind to its submodule. -}
-    -- A tail gamma using the theta predicate has already selected the
-    -- continuation. Only bypass its merge when every loop-carried value
-    -- is the corresponding gamma output and nothing else runs after it.
-    fn is_latch_guard(
+    -- At a theta boundary results are [continue, next...]. A tail gamma
+    -- may instead forward [next..., continue] from its arms. Follow the
+    -- only arm capable of continuing if every sibling returns false.
+    -- Projections must preserve the complete tuple, in order, with no
+    -- intervening work. A different predicate or permutation needs the
+    -- ordinary latch.
+    fn latch_guard(
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         row: FlowRegionRow,
-        index: usize,
-        nid: FlowNodeId,
-    ) -> bool
+        carried: usize,
+        depth: usize,
+    ) -> ?FlowNodeId
     where
         FA: Type,
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
-        return false while row.kind != .theta or row.results.len_usize() != 1usize + row.args.len_usize();
-        let pkt? = graph.decode_packet(nid) else { return false; }
-        let pred? = graph.packet_val_in(pkt, 0usize) else { return false; }
+        return null while depth >= 16usize or row.results.len_usize() != carried + 1usize;
+        var cursor = row.nodes.end_usize();
+        var candidate: ?FlowNodeId = null;
+        while cursor > row.nodes.start_usize() {
+            cursor -= 1usize;
+            let id = FlowNodeId.new(graph.extra_word(cursor)?)?;
+            let hot = graph.hot_row(id)?;
+            continue while hot.flags.is_dead;
+            return null while hot.flags.is_volatile;
+            continue while hot.op == .region_out;
+            return null while hot.op != .gamma_branch;
+            candidate = id;
+            break;
+        }
+        let nid = candidate?;
+        let pkt = graph.decode_packet(nid)?;
+        let output = FlowValId.out_at(nid.raw_u32())?;
         let start = row.results.start_usize();
-        return false while graph.extra_word(start) != pred.raw_u32();
-        let output? = FlowValId.out_at(nid.raw_u32()) else { return false; }
-        for i in 0usize..row.args.len_usize() {
-            let raw? = graph.extra_word(start + 1usize + i) else { return false; }
+        let values = if depth == 0usize { start + 1usize } else { start }
+        let cond = FlowValId.new(graph.extra_word(if depth == 0usize { start } else { start + carried })?)?;
+        let direct = graph.packet_val_in(pkt, 0usize)? == cond;
+        return null while not direct and carried == 0usize;
+        let count = if direct { carried } else { carried + 1usize }
+        for i in 0usize..count {
+            let v = if i == carried { cond } else { FlowValId.new(graph.extra_word(values + i)?)? }
             if i == 0usize {
-                return false while raw != output.raw_u32();
+                return null while v != output;
                 continue;
             }
-            let v? = FlowValId.new(raw) else { return false; }
-            return false while not v.is_node_out();
-            let id? = FlowNodeId.from_index(v.slot_index()) else { return false; }
-            let hot? = graph.hot_row(id) else { return false; }
-            return false while hot.flags.is_dead or hot.op != .region_out;
-            let proj? = graph.decode_packet(id) else { return false; }
-            return false while graph.packet_val_in(proj, 0usize) != output
+            return null while not v.is_node_out();
+            let id = FlowNodeId.from_index(v.slot_index())?;
+            let hot = graph.hot_row(id)?;
+            return null while hot.flags.is_dead or hot.op != .region_out;
+            let proj = graph.decode_packet(id)?;
+            return null while graph.packet_val_in(proj, 0usize) != output
                 or graph.packet_aux(proj, 0usize) != i.as(u32);
         }
-        for i in (index + 1usize)..row.nodes.len_usize() {
-            let raw? = graph.extra_word(row.nodes.start_usize() + i) else { return false; }
-            let id? = FlowNodeId.new(raw) else { return false; }
-            let hot? = graph.hot_row(id) else { return false; }
-            return false while not hot.flags.is_dead and hot.op != .region_out;
+        return nid while direct;
+        for side in 0usize..2usize {
+            let sibling = graph.region_row(FlowRegionId.new(graph.packet_aux(pkt, side)?)?)?;
+            return null while sibling.results.len_usize() != carried + 1usize;
+            let v = FlowValId.new(graph.extra_word(sibling.results.start_usize() + carried)?)?;
+            continue while not v.is_node_out();
+            let lit = graph.hot_row(FlowNodeId.from_index(v.slot_index())?)?;
+            continue while lit.flags.is_dead or lit.op != .const_int or lit.data != 0u64
+                or lit.result_ty.term() != TermId.ty_bool;
+            let arm = graph.region_row(FlowRegionId.new(graph.packet_aux(pkt, 1usize - side)?)?)?;
+            return Self.latch_guard(graph, arm, carried, depth + 1usize);
         }
-        true
+        null
     }
 
     fn try_lower_region_to_mach(
@@ -1818,7 +1849,7 @@ where
         region_id: FlowRegionId,
         loop_depth: u16,
         is_cold: bool,
-        .threaded_backedge: ?*bool = null,
+        .loop_latch: ?*LoopLatch = null,
         .pair_out: ?*?Tuple<VReg, VReg> = null,
         .propagate: ?*Propagation = null,
         .in_tail_pos: bool = false,
@@ -2166,21 +2197,16 @@ where
                 .gamma_branch => {
                     let arm_tail =
                         Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos) == FLOW_RET_ABI_SCALAR;
-                    var latch: ?Tuple<MachBlockId, *bool> = null;
-                    if threaded_backedge is flag? do {
-                        if Self.is_latch_guard(graph, row, ni, nid) {
-                            latch = (entry_bb, flag);
-                        }
-                    }
+                    let guard = loop_latch.is_some() and loop_latch.unwrap().guard.* == nid;
                     var capture: ?*?Tuple<VReg, VReg> = null;
                     let last = ni + 1usize == row.nodes.len_usize();
                     var route: ?*Propagation = if last { propagate } else { null }
                     let arm_result = pair_out.is_some() and last;
-                    let projected = not arm_result and route.is_none() and latch.is_none()
+                    let projected = not arm_result and route.is_none() and not guard
                         and self.projected_pair(graph, nid);
                     if projected or arm_result {
                         capture = pair.ref;
-                    } else if route.is_none() and latch.is_none() {
+                    } else if route.is_none() and not guard {
                         if self.pair_consumer(graph, row, ni, nid) is next? do {
                             if self.pair_branch(graph, nid, 0u32) {
                                 if graph.op_of(next) == .err_elim {
@@ -2195,7 +2221,7 @@ where
                         }
                     }
                     self.try_lower_gamma_branch(
-                        graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail, .latch = latch,
+                        graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail, .loop_latch = loop_latch,
                         .pair_out = capture, .propagate = route,
                     )!;
                     if projected {

@@ -1993,6 +1993,65 @@ test native_opt_guards {
     assert_native_tpde_and_max_opt_exit("opt-guards", source, 42i32);
 }
 
+test native_opt_latch_through_nested_exit_guards {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn scan(n: usize, stop: usize, seen: *usize) -> usize {\n"
+        "    var i = 0usize;\n"
+        "    while i < n {\n"
+        "        seen.* += 1usize;\n"
+        "        break while i == stop;\n"
+        "        i += 1usize;\n"
+        "    }\n"
+        "    i\n"
+        "}\n"
+        "\n"
+        "^attrs.compilation.inline_never\n"
+        "fn accumulate(n: usize, skip: usize, stop: usize, seen: *usize) -> usize {\n"
+        "    var i = 0usize;\n"
+        "    var sum = 0usize;\n"
+        "    while i < n {\n"
+        "        i += 1usize;\n"
+        "        continue while i == skip;\n"
+        "        break while i == stop;\n"
+        "        sum += i;\n"
+        "        seen.* += 1usize;\n"
+        "    }\n"
+        "    sum\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    var seen = 0usize;\n"
+        "    return 1i32 while scan(0usize, 0usize, seen.ref) != 0usize or seen != 0usize;\n"
+        "    return 2i32 while scan(5usize, 0usize, seen.ref) != 0usize or seen != 1usize;\n"
+        "    return 3i32 while scan(5usize, 3usize, seen.ref) != 3usize or seen != 5usize;\n"
+        "    return 4i32 while scan(5usize, 9usize, seen.ref) != 5usize or seen != 10usize;\n"
+        "    return 5i32 while accumulate(8usize, 2usize, 6usize, seen.ref) != 13usize or seen != 14usize;\n"
+        "    return 6i32 while accumulate(5usize, 3usize, 3usize, seen.ref) != 12usize or seen != 18usize;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("nested-latch", source, 42i32, .sysroot = "library");
+    let path = std.fmt.format("/tmp/luna-nested-latch-{}.fl", std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    let mach = engine.execute_semantic(.dump_cmd(.mach_ir), req).unwrap();
+    std.panic.assert_eq(mach.exit_code, 0i32);
+    let (_, tail) = mach.payload.as_str().split_once("(mach-func (name \"scan\")").unwrap();
+    let body = if tail.split_once("(mach-func ") is split? do {
+        let (head, _) = split;
+        head
+    } else {
+        tail
+    }
+    -- Bounds and stop are the only decisions. No repeated continuation check.
+    std.panic.assert_eq(count_substr(body, "x86.jcc_"), 2usize);
+}
+
 test native_opt_latch {
     let source =
         "fn advance(n: usize, out: *usize) -> usize {\n"

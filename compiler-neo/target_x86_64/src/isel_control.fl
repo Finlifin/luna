@@ -11,7 +11,7 @@
 -}
 use errors.X86CodegenErr;
 use isel.X86MachOp;
-use isel_state.{IselBlockBuilder, IselState, Propagation, block_has_terminator, try_add_block_pred, try_patch_block_tail}
+use isel_state.{IselBlockBuilder, IselState, LoopLatch, Propagation, block_has_terminator, try_add_block_pred, try_patch_block_tail}
 use luna_flow_ir.{
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
@@ -1654,7 +1654,7 @@ where
         bb: *IselBlockBuilder<A, alloc>,
         nid: FlowNodeId,
         out_slot: usize,
-        .latch: ?Tuple<MachBlockId, *bool> = null,
+        .loop_latch: ?*LoopLatch = null,
         .in_tail_pos: bool = false,
         .switch_case: ?bool = null,
         .pair_out: ?*?Tuple<VReg, VReg> = null,
@@ -1771,6 +1771,7 @@ where
                         loop_depth,
                         is_cold,
                         .pair_out = if pair_out.is_some() { then_pair.ref } else { null },
+                        .loop_latch = loop_latch,
                         .propagate = if propagate.is_some() { then_path.ref } else { null },
                         .in_tail_pos = in_tail_pos,
                     )!;
@@ -1782,6 +1783,7 @@ where
                         loop_depth,
                         is_cold,
                         .pair_out = if pair_out.is_some() { else_pair.ref } else { null },
+                        .loop_latch = loop_latch,
                         .propagate = if propagate.is_some() { else_path.ref } else { null },
                         .in_tail_pos = in_tail_pos,
                     )!;
@@ -1932,25 +1934,14 @@ where
 
             var join_preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
             if not block_has_terminator(self.func, t_exit) {
-                var target = join_bb;
-                if latch is (header, threaded)? do {
-                    let params = self.func.block_param_slice(header);
-                    var compatible = params.len() == t_edge.len();
-                    for k in 0usize..params.len() {
-                        break while not compatible;
-                        compatible = self.func.vreg_class(params[k].*)
-                            == self.func.vreg_class(t_edge.get(k).unwrap());
-                    }
-                    if compatible {
-                        target = header;
-                        threaded.* = true;
-                    }
+                if loop_latch is latch? do {
+                    if latch.guard.* == nid { latch.source.* = t_exit; }
                 }
                 let tj = self
                     .func
                     .try_push_inst(
                         X86MachOp.jmp.code(),
-                        [MachOperand.branch_target(target)].as_slice(),
+                        [MachOperand.branch_target(join_bb)].as_slice(),
                         .flags = br_flags,
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -1960,14 +1951,10 @@ where
                     self.func,
                     t_exit,
                     t_tail_insts.as_slice(),
-                    [target].as_slice(),
+                    [join_bb].as_slice(),
                     t_edge.as_slice(),
                 )!;
-                if target == join_bb {
-                    join_preds.try_push(t_exit)!;
-                } else {
-                    try_add_block_pred(self.func, target, t_exit)!;
-                }
+                join_preds.try_push(t_exit)!;
             }
             if not block_has_terminator(self.func, e_exit) {
                 let ej = self
@@ -3512,6 +3499,42 @@ where
         bb.has_terminator.* = false;
     }
 
+    -- Resolve the edge after the full body is available. Redirect only
+    -- a private unconditional jump with exactly the header's SSA shape.
+    fn try_thread_latch(
+        *self, header: MachBlockId, source: MachBlockId,
+    ) -> ![AllocErr, X86CodegenErr] bool {
+        let src = self.func.blocks.get(source.index()).unwrap();
+        return false while src.succs.len != 1u32 or src.insts.is_empty() or source == header;
+        let join = self.func.block_succ_slice(source)[0usize].*;
+        var dst = self.func.blocks.get(join.index()).unwrap();
+        return false while join == header or dst.preds.len != 2u32 or dst.is_loop_header;
+        let pred = self.func.block_pred_slice(join);
+        return false while pred[0usize].* != source or pred[1usize].* == source;
+        let other = pred[1usize].*;
+        let args = self.func.block_edge_args_for_succ(source, 0usize);
+        let params = self.func.block_param_slice(header);
+        return false while params.len() != args.len() or args.len() != src.edge_args.len_usize();
+        for k in 0usize..params.len() {
+            return false while self.func.vreg_class(params[k].*) != self.func.vreg_class(args[k].*);
+        }
+        let end = src.insts.end_usize() - 1usize;
+        let old = self.func.block_insts.get(end).unwrap();
+        let row = self.func.inst_row(old).unwrap();
+        return false while row.opcode != X86MachOp.jmp.code()
+            or self.func.inst_operands(old)[0usize].*.as_block() != join;
+        let jump = self.func.try_push_inst(
+            X86MachOp.jmp.code(), [MachOperand.branch_target(header)].as_slice(), .flags = row.flags,
+        )! { _ => return error X86CodegenErr.MachIrFailure, }
+        try_add_block_pred(self.func, header, source)!;
+        self.func.block_insts.set(end, jump);
+        self.func.block_succs.set(src.succs.start_usize(), header);
+        self.func.block_preds.set(dst.preds.start_usize(), other);
+        dst.preds.len = 1u32;
+        self.func.blocks.set(join.index(), dst);
+        true
+    }
+
     fn try_lower_theta_loop(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -3554,10 +3577,15 @@ where
             loop_param_is_vec.try_push(is_vec)!;
         }
 
-        var threaded = false;
+        let guard = Self.latch_guard(graph, body_row, body_row.args.len_usize(), 0usize);
+        var plan = LoopLatch { guard: guard.unwrap_or(nid) }
         let (b_entry, b_exit, b_spl) = self.try_lower_region_to_mach(
-            graph, body_rid, loop_depth + 1u16, is_cold, .threaded_backedge = threaded.ref,
+            graph, body_rid, loop_depth + 1u16, is_cold,
+            .loop_latch = if guard.is_some() { plan.ref } else { null },
         )!;
+        let threaded = if plan.source is source? do {
+            self.try_thread_latch(b_entry, source)!
+        } else { false }
         let exit_bb = self
             .func
             .try_add_block(.exec_weight = exec_w, .loop_depth = loop_depth, .is_cold = is_cold)! {
