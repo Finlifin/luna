@@ -61,7 +61,7 @@ pure fn is_side_effect_free_row(row: MachInstHotRow) -> bool {
 }
 
 -- Compute whole-function exact RFLAGS live-out bit per basic block via backward CFG fixpoint.
-fn compute_rflags_live_out(
+pub fn compute_rflags_live_out(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> Vec<bool> where A :- Allocator, quote alloc: lift *A {
     let n_blocks = func.block_count();
