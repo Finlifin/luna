@@ -317,6 +317,12 @@ impl:calls FlowLowerer {
                 source: item, arm: binding.arm, symbol: entry, context_free: binding.context_free,
                 dispatch: luna_base.Digest128.hash_str(name.as_str()),
             });
+            -- A private producer bound without an evidence head can
+            -- itself occur inside another arm. Publish that fact only
+            -- after proving both the callback and the producer closed.
+            if binding.context_free and item.local_requests_only {
+                synth.closed.insert(entry);
+            }
             return entry;
         }
         symbol

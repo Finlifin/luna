@@ -5391,3 +5391,41 @@ test native_opt_void_nested_tail {
     assert_native_tpde_and_max_opt_exit("nested-tail", source, 42i32, .sysroot = "library");
     assert_return_graph(source, [("visit", "(op apply_direct)", 0usize)].as_slice());
 }
+
+test native_opt_bound_nested {
+    let source =
+        "effect visit(v: i32) -> i32;\n"
+        "fn pair(v: i32) -> #visit i32 { visit(v)# + visit(v + 1i32)# }\n"
+        "fn run(delta: i32) -> i32 {\n"
+        "    var calls = 0i32;\n"
+        "    let total = pair(1i32)# {\n"
+        "        visit(v) => {\n"
+        "            calls += 1i32;\n"
+        "            pair(v)# { visit(w) => { calls += 1i32; w + delta }, }\n"
+        "        },\n"
+        "    };\n"
+        "    total + calls\n"
+        "}\n"
+        "pub fn main() -> i32 { run(7i32) }\n";
+    assert_native_tpde_and_max_opt_exit("opt-bound-nested", source, 42i32);
+
+    let path = std.fmt.format("/tmp/luna-bound-nested-{}.fl", std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    var engine = DriverEngine.new(opts);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: path.as_str() }
+    let dump = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    var text = dump.payload.as_str();
+    let marker = "(flow-graph (symbol \"flurry_bound_";
+    std.panic.assert_eq(count_substr(text, marker), 2usize);
+    while text.split_once(marker) is parts? do {
+        let (_, tail) = parts;
+        let (body, _) = tail.split_once("(flow-graph ").unwrap_or((tail, ""));
+        std.panic.assert(not body.contains("(op atomic_op)"));
+        text = tail;
+    }
+}
