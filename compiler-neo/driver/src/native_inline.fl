@@ -277,6 +277,12 @@ fn pre_inline_clean_flow(graph: *FlowGraph, profile: OptProfile, .fc: ?*Fcu = nu
             return error fail_midend(fc, decl, "max-opt pre-inline", dmsg.as_str());
         },
     }
+    if timings.opt_enabled() {
+        let counters = timings.OptStats {
+            slots: _m2r.slots_promoted, loop_guards: _dce.loop_guards_eliminated,
+        }
+        counters.report("pre-inline", graph.symbol.*, decl);
+    }
 }
 
 -- Ops that carry callee-local `import_syms` indices (unremapped during cross-CGU splicing)
@@ -2454,6 +2460,12 @@ fn optimize_flow_midend(
                 return error fail_midend(fc, decl, "max-opt pre", dmsg.as_str());
             },
         }
+        var counters = timings.OptStats {
+            slots: _m2r.slots_promoted,
+            loop_guards: _dce_pre.loop_guards_eliminated + _dce_post.loop_guards_eliminated,
+            bounds_hoisted: _hoist.bounds_guards_hoisted,
+            invariants: _hoist.total_hoisted(),
+        }
         if active_features.avx2 {
             let _scan = auto_vectorize_scan_loops(graph)! {
                 e => {
@@ -2473,6 +2485,11 @@ fn optimize_flow_midend(
                     return error fail_midend(fc, decl, "max-opt slp_vec", dmsg.as_str());
                 },
             }
+            counters.slp = _slp.bundles_emitted;
+            counters.loops = _vloop.loops_vectorized;
+            counters.scans = _scan.scan_loops_lifted;
+            counters.blocked_by_alias = _vloop.skipped_aliasing;
+            counters.blocked_by_trap_or_purity = _vloop.skipped_purity_or_trap;
         }
         var unroll_cfg = UnrollConfig.DEFAULT;
         unroll_cfg.budget = FrameBudget {
@@ -2490,6 +2507,11 @@ fn optimize_flow_midend(
                 let dmsg = std.fmt.format("eliminate_dead_flow_nodes final failed: {}", e'tag_name);
                 return error fail_midend(fc, decl, "max-opt dce_final", dmsg.as_str());
             },
+        }
+        if timings.opt_enabled() {
+            counters.unrolled = _unroll.loops_unrolled;
+            counters.loop_guards += _dce_final.loop_guards_eliminated;
+            counters.report("mid-end", graph.symbol.*, decl);
         }
     }
 

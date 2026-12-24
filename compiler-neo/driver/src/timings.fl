@@ -35,6 +35,43 @@ fn is_enabled() -> bool = enabled_flag(TIMINGS_ENV_CACHE.ref, "LUNA_TIMINGS");
 -- Opt in separately: a clock read per member affects small functions.
 fn verify_enabled() -> bool = enabled_flag(VERIFY_ENV_CACHE.ref, "LUNA_VERIFY_TIMINGS");
 
+static OPT_ENV_CACHE: AtomicU32 = static_atomic_u32(0u32);
+
+fn opt_enabled() -> bool = enabled_flag(OPT_ENV_CACHE.ref, "LUNA_OPT_STATS");
+
+-- Per-graph events remain local to the current compilation. The same
+-- declaration may have distinct instances and specialized producers.
+struct OptStats {
+    slots: u32 = 0u32,
+    loop_guards: u32 = 0u32,
+    bounds_hoisted: u32 = 0u32,
+    invariants: u32 = 0u32,
+    slp: u32 = 0u32,
+    loops: u32 = 0u32,
+    scans: u32 = 0u32,
+    unrolled: u32 = 0u32,
+    blocked_by_alias: u32 = 0u32,
+    blocked_by_trap_or_purity: u32 = 0u32,
+}
+
+impl OptStats {
+    fn report(self, phase: str, sym: luna_base.SymId, decl: luna_base.DeclId) {
+        return while self == OptStats {};
+        eprintln(
+            "opt-stats phase={} sym={} decl={} slots_promoted={} loop_guards_eliminated={} bce_hoisted={} "
+            "licm_hoisted={} slp_packed={} loop_vectorized={} scan_vectorized={} loop_unrolled={} "
+            "loop_blocked_alias={} loop_blocked_trap_or_purity={}",
+            phase, sym.raw_u32(), decl.raw_u32(), self.slots, self.loop_guards, self.bounds_hoisted,
+            self.invariants, self.slp, self.loops, self.scans, self.unrolled, self.blocked_by_alias,
+            self.blocked_by_trap_or_purity,
+        )! {
+            _ => {},
+        }
+    }
+}
+
+derive Clone, Copy, Eq for OptStats;
+
 struct PhaseTimings {
     enabled: bool,
     started: ?Instant,
