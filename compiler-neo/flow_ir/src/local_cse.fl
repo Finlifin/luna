@@ -23,7 +23,7 @@ derive Clone, Copy for Entry;
 
 -- Decode the input prefix through the current value numbers. All other
 -- words (including state chains, result types and arithmetic modes) must
--- match verbatim. Never treat an address-valued aggregate as a scalar.
+-- match verbatim. Snapshot identity requires a separate use check.
 fn same_expression(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     left: FlowNodeId,
@@ -138,6 +138,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             }
             let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
             continue while pkt.val_in.len != 1u32;
+            -- Never extend a snapshot lifetime into a child region.
+            continue while hot.op == .mem_load and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) > 8u32;
             let ptr = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
             let address = resolve_val(values.as_slice(), ptr);
             continue while not address.is_node_out();
@@ -156,6 +158,55 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     (clean, removed)
 }
 
+-- A wide load owns a distinct snapshot. Share snapshots only if every
+-- use observes a scalar field or tag. Returning the object, passing its
+-- address, writing through it or projecting a subobject exposes identity.
+fn index_snapshot_uses(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    uses: *Vec<u8, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] void
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    for _ in 0usize..graph.node_count() { uses.try_push(0u8)!; }
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).ok_or(FlowErr.InvalidNodeId)!;
+        let row = graph.region_row(rid).ok_or(FlowErr.MalformedPacket)!;
+        for pos in row.results.start_usize()..row.results.end_usize() {
+            let value = FlowValId.new(graph.extra_word(pos).unwrap()).ok_or(FlowErr.MalformedPacket)!;
+            if value.is_node_out() { uses.set(value.slot_index(), u8.MAX); }
+        }
+        for pos in row.nodes.start_usize()..row.nodes.end_usize() {
+            let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).ok_or(FlowErr.InvalidNodeId)!;
+            let hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
+            continue while hot.flags.is_dead or not hot.flags.is_packet;
+            let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+            let scalar = (hot.op matches .field_get or .enum_tag_get)
+                and not hot.flags.is_volatile and not hot.flags.has_dialect_ext
+                and pkt.val_in.len == 1u32 and scalar_projection(graph, hot.op, pkt);
+            for k in 0usize..pkt.val_in.len_usize() {
+                let value = graph.packet_val_in(pkt, k).ok_or(FlowErr.MalformedPacket)!;
+                continue while not value.is_node_out();
+                let slot = value.slot_index();
+                let count = uses.get(slot).ok_or(FlowErr.InvalidNodeId)!;
+                uses.set(slot, if scalar and count < 8u8 { count + 1u8 } else { u8.MAX });
+            }
+        }
+    }
+}
+
+fn scalar_projection(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    op: FlowOpKind,
+    pkt: FlowPacket,
+) -> bool
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let index = if op == .field_get { 2usize } else { 1usize }
+    let width? = graph.packet_aux(pkt, index) else { return false; }
+    graph.packet_aux(pkt, index + 1usize) == 1u32
+        and (width == 1u32 or width == 2u32 or width == 4u32 or width == 8u32)
+}
+
 fn try_number_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, FlowErr] usize
@@ -168,20 +219,28 @@ where
     return 0usize while n < 3usize;
     var values = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     for _ in 0usize..n { values.try_push(null)!; }
-    var table = Vec<?Entry, .A = A, .allocator = alloc>.try_with_capacity(128usize)!;
-    for _ in 0usize..128usize { table.try_push(null)!; }
+    var uses = Vec<u8, .A = A, .allocator = alloc>.new();
+    let slots = if n > 128usize { 256usize } else { 128usize }
+    var table = Vec<?Entry, .A = A, .allocator = alloc>.try_with_capacity(slots)!;
+    for _ in 0usize..slots { table.try_push(null)!; }
     var removed = 0usize;
     for r in 0usize..graph.region_count() {
         let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
         let row? = graph.region_row(rid) else { continue; }
         var first = 0usize;
         var first_load = 0usize;
-        for pos in 0usize..row.nodes.len_usize() {
-            let raw = graph.extra_word(row.nodes.start_usize() + pos).ok_or(FlowErr.MalformedPacket)!;
+        -- Measure live ranges in surviving operations. Inlining and slot
+        -- promotion can leave many dead nodes between adjacent reads.
+        var pos = 0usize;
+        for index_in_region in 0usize..row.nodes.len_usize() {
+            let raw = graph.extra_word(row.nodes.start_usize() + index_in_region).ok_or(FlowErr.MalformedPacket)!;
             let id = FlowNodeId.new(raw).ok_or(FlowErr.InvalidNodeId)!;
             let hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
             continue while hot.flags.is_dead;
-            let load = hot.op == .mem_load;
+            pos += 1usize;
+            let projection = hot.op matches .field_get or .enum_tag_get;
+            let load = hot.op == .mem_load or projection;
+            var snapshot = false;
             if hot.op == .gamma_branch and hot.flags.is_packet
                 and not hot.flags.is_volatile and not hot.flags.has_dialect_ext and pos > first
             {
@@ -222,8 +281,13 @@ where
             if hot.flags.is_packet {
                 let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
                 if load {
-                    let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
-                    continue while width == 0u32 or width > 8u32;
+                    if projection {
+                        continue while not scalar_projection(graph, hot.op, pkt);
+                    } else {
+                        let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                        continue while width == 0u32 or width > 64u32;
+                        snapshot = width > 8u32;
+                    }
                     let ptr = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
                     if not ptr.is_region_arg() and start < first_load { start = first_load; }
                 }
@@ -231,16 +295,32 @@ where
             } else {
                 key = key.wrapping_add(hot.data'bitvec[0..32].as(u32));
             }
-            let index = (key % 128u32).as(usize);
+            let index = key.as(usize) % table.len();
             if table.get(index).unwrap() is prior? do {
-                if prior.position >= start and prior.position < pos and pos - prior.position <= 32usize
+                let limit = if load { 48usize } else { 32usize }
+                if prior.position >= start and prior.position < pos and pos - prior.position <= limit
                     and same_expression(graph, prior.node, id, hot, values.as_slice())
                 {
+                    if snapshot {
+                        -- Pay for the all-region proof only on the first
+                        -- matching pair. Bound the combined fanout for
+                        -- eager register projections.
+                        if uses.is_empty() { index_snapshot_uses(graph, uses.ref)!; }
+                        let a = uses.get(prior.node.index()).unwrap();
+                        let b = uses.get(id.index()).unwrap();
+                        let total = a.as(u32) + b.as(u32);
+                        if a == 0u8 or b == 0u8 or total > 8u32 {
+                            table.set(index, Entry { node: id, position: pos });
+                            continue;
+                        }
+                        uses.set(prior.node.index(), total.as(u8));
+                    }
                     let leader = FlowValId.out_at(prior.node.raw_u32()).ok_or(FlowErr.InvalidNodeId)!;
                     values.set(id.index(), leader);
                     var dead = hot;
                     dead.flags.is_dead = true;
                     graph.try_update_hot_row(id, dead)!;
+                    pos -= 1usize;
                     removed += 1usize;
                     continue;
                 }
