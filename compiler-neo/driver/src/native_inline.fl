@@ -6,7 +6,7 @@
     Invariants:
     - Every cross-CGU inline site is strictly gated by `luna_flow_ir.check_inline_gates`
       (DR-0017 ISA superset, monotonic `CertifiedBound` headroom, `never`/`cold`/recursion
-      depth, cost budget, and frozen slice presence).
+      depth and cost budget).
     - Every E-Graph writeback and RVSDG splice executes inside a `Linear FlowTx` and is
       validated by `verify_flow_graph` prior to `tx.commit` (rolling back cleanly on failure).
     - All `try_*` calls handle their error rows explicitly (zero discarded errors).
@@ -1938,22 +1938,85 @@ fn snapshot_wrapper(graph: *FlowGraph, summary: *InlineSummary) -> ?FlowGraph {
         return null while calls > 3usize;
     }
     return null while calls == 0usize;
-    var body = FlowGraph.new(graph.physical_key.*, graph.symbol.*);
-    body.root_region = graph.root_region.*;
-    let _ = body.push_extra_words(graph.extra_slice());
-    for i in 1usize..graph.state_chain_count() {
-        let id = StateChainId.from_index(i).unwrap();
-        let _ = body.push_state_chain(graph.state_chain_kind(id).unwrap());
+    graph.try_snapshot()! { _ => std.panic.panic("inline snapshot allocation failed"), }
+}
+
+-- Only trial a previously rejected call. The original graph and external
+-- ABI remain available to callers with different arguments. A trial may
+-- commit its own SCCP and DCE transactions without mutating shared input.
+fn try_specialized_call(
+    pool: *SemanticPool,
+    caller: *FlowGraph,
+    site: FlowNodeId,
+    source: *FlowGraph,
+    summary: *InlineSummary,
+    cfg: InlineGateConfig,
+    in_loop: bool,
+    imports: Slice<SymId>,
+    caller_imports: Slice<SymId>,
+    pending: *Vec<SymId>,
+) -> !DriverErr bool
+where
+    requires separated(caller, source),
+    requires separated(pool, caller),
+    requires separated(pool, source),
+{
+    return false while source.region_count() <= 1usize or summary.is_recursive.*
+        or source.node_count() > 2usize * DEFAULT_INLINE_COST_BUDGET.as(usize);
+    var preflight = cfg;
+    preflight.cost_budget = u32.MAX;
+    return false while not is_hot_inline_profitable(summary, preflight, in_loop);
+
+    let root? = source.root_region.* else { return false; }
+    let row = source.region_row(root).unwrap();
+    let call = caller.decode_packet(site).unwrap();
+    return false while call.val_in.len_usize() != row.args.len_usize();
+    var inputs = Vec<usize>.new();
+    for i in 0usize..call.val_in.len_usize() {
+        let arg = caller.packet_val_in(call, i).unwrap();
+        continue while not arg.is_node_out();
+        let id = FlowNodeId.from_index(arg.slot_index()).unwrap();
+        let hot = caller.hot_row(id).unwrap();
+        continue while hot.op != .const_int or hot.flags.is_packet or hot.flags.is_dead
+            or hot.flags.has_state_edge or not caller.env_of(id).unwrap().is_empty();
+        continue while not (hot.result_ty.term() matches .ty_bool or .ty_char
+            or .ty_i8 or .ty_u8 or .ty_i16 or .ty_u16 or .ty_i32 or .ty_u32
+            or .ty_i64 or .ty_u64 or .ty_isize or .ty_usize);
+        inputs.push(i);
+        break while inputs.len() == 4usize;
     }
-    for i in 0usize..graph.region_count() {
-        let id = FlowRegionId.from_index(i).unwrap();
-        let _ = body.append_region(graph.region_row(id).unwrap());
+    return false while inputs.is_empty();
+    var body = source.try_snapshot()! { _ => return error DriverErr.CompilationFailed, }
+    var nodes = Vec<u32>.new();
+    for k in 0usize..inputs.len() {
+        let index = inputs[k].*;
+        let arg = caller.packet_val_in(call, index).unwrap();
+        let id = FlowNodeId.from_index(arg.slot_index()).unwrap();
+        var hot = caller.hot_row(id).unwrap();
+        hot.region = root;
+        let constant = body.append_node(hot, FlowNodeColdRow {
+            span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+        }, RuntimeEnvId.empty);
+        let formal = FlowValId.new(source.extra_word(row.args.start_usize() + index).unwrap()).unwrap();
+        rewrite_val_uses(pool, body.ref, formal, FlowValId.out_at(constant.raw_u32()).unwrap())!;
+        nodes.push(constant.raw_u32());
     }
-    for i in 0usize..graph.node_count() {
-        let id = FlowNodeId.from_index(i).unwrap();
-        let _ = body.append_node(graph.hot_row(id).unwrap(), graph.cold_row(id).unwrap(), graph.env_of(id).unwrap());
+    for i in row.nodes.start_usize()..row.nodes.end_usize() { nodes.push(source.extra_word(i).unwrap()); }
+    var entry = body.region_row(root).unwrap();
+    entry.nodes = body.push_extra_words(nodes.as_slice());
+    body.try_update_region_row(root, entry)! { _ => return error DriverErr.CompilationFailed, }
+    let changes = run_flow_sccp_and_copy_prop(body.ref, SccpConfig.DEFAULT)! {
+        _ => return false,
     }
-    body
+    return false while changes.gammas_folded == 0u32 and changes.switches_folded == 0u32;
+    let _ = eliminate_dead_flow_nodes(body.ref, DceConfig.DEFAULT)! { _ => return false, }
+    var reduced = build_inline_summary(
+        body.ref, summary.hint.*, summary.required_features.*, summary.est_frame_delta_bytes.*, false, 0u32,
+    );
+    return false while reduced.inst_cost >= summary.inst_cost.*;
+    try_splice_callee_graph(
+        pool, caller, site, body.ref, reduced.ref, cfg, in_loop, imports, caller_imports, pending,
+    )
 }
 
 struct InlineRoundResult {
@@ -2028,7 +2091,7 @@ where
             if callee_graphs.pop() is cg_slot? do {
                 if cg_slot is cg_val? do {
                     var callee_flow = cg_val;
-                    let splice_res =
+                    var splice_res =
                         try_splice_callee_graph(
                             pool,
                             caller,
@@ -2042,6 +2105,19 @@ where
                             pending,
                             .allow_wrapper = allow_wrapper,
                         );
+                    if allow_wrapper and profile == .max_opt {
+                        splice_res match {
+                            ok! => {
+                                if not ok {
+                                    splice_res = try_specialized_call(
+                                        pool, caller, nid, callee_flow.ref, callee_sum, cfg, in_loop,
+                                        metas[si].import_syms.as_slice(), caller_imports, pending,
+                                    );
+                                }
+                            },
+                            error _ => {},
+                        }
+                    }
                     callee_graphs.push(callee_flow);
                     let _ = callee_graphs.swap(si, callee_graphs.len() - 1usize);
                     let _ = callee_graphs.pop();

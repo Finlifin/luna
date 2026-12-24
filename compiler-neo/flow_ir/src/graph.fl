@@ -145,6 +145,31 @@ where
         deliver_alloc<alloc>(Self.try_new(physical_key, symbol))
     }
 
+    -- Keep node IDs, local value numbering and import indices stable.
+    -- The copy has its own transaction history, including when the
+    -- source is itself being optimized.
+    pub fn try_snapshot(*self) -> !AllocErr Self {
+        var body = Self.try_new(self.physical_key.*, self.symbol.*)!;
+        body.root_region = self.root_region.*;
+        body.next_val_slot = self.next_val_slot.*;
+        let _ = body.try_push_extra_words(self.extra_slice())!;
+        for i in 1usize..self.state_chain_count() {
+            let id = StateChainId.from_index(i).unwrap();
+            let _ = body.try_push_state_chain(self.state_chain_kind(id).unwrap())!;
+        }
+        for i in 0usize..self.region_count() {
+            let id = FlowRegionId.from_index(i).unwrap();
+            let _ = body.try_append_region(self.region_row(id).unwrap())!;
+        }
+        for i in 0usize..self.node_count() {
+            let id = FlowNodeId.from_index(i).unwrap();
+            let _ = body.try_append_node(
+                self.hot_row(id).unwrap(), self.cold_row(id).unwrap(), self.env_of(id).unwrap(),
+            )!;
+        }
+        body
+    }
+
     pub fn node_count(*self) -> usize = self.hot.len();
 
     pub fn region_count(*self) -> usize = self.regions.len();
