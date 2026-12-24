@@ -261,6 +261,77 @@ where
             .prove(self.assumptions.as_slice(), self.args.as_slice(), self.scope_depth.*, prop, pool, fuel)
     }
 
+    -- A disjunction cannot contribute a positive assumption until every
+    -- other alternative is refuted. Accept only pure disjunctions of
+    -- type equalities/disequalities, never a conjunction encoded as a run
+    -- of sibling requirements. The caller owns the enclosing checkpoint.
+    fn single_alternative(*self, pool: *SemanticPool, start: usize, end: usize) -> ?PtcProp
+    where
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.proof_view(), .heap)
+                and system(),
+    {
+        return null while end - start > 127usize;
+        var pending: ?PtcProp = null;
+        for i in start..end {
+            let leaf = self.guards.get(i)?;
+            if leaf is .either(a, b) do {
+                let left = i + 1usize;
+                let right = left + a.as(usize);
+                return null while a == 0u32 or b == 0u32 or right + b.as(usize) > end;
+                -- Both subtrees must occupy exactly one prefix expression.
+                let left_width = self.guards.get(left)? match {
+                    .either(l, r) => 1u64 + l.as(u64) + r.as(u64),
+                    _ => 1u64,
+                }
+                let right_width = self.guards.get(right)? match {
+                    .either(l, r) => 1u64 + l.as(u64) + r.as(u64),
+                    _ => 1u64,
+                }
+                return null while left_width != a.as(u64) or right_width != b.as(u64);
+                continue;
+            }
+            let prop = leaf match {
+                .equal(a, b) if pool.sort(a) == .ty => PtcProp.ty_eq(a, b),
+                .unequal(a, b) if pool.sort(a) == .ty => PtcProp.ty_neq(a, b),
+                _ => return null,
+            }
+            self.prove_in(prop, pool, 4096u32).outcome match {
+                .refuted(_) => {},
+                .unknown(.unprovable) if pending.is_none() => pending = prop,
+                _ => return null,
+            }
+        }
+        pending
+    }
+
+    -- Scan each guard at most once. Do not persist a branch refinement
+    -- in the guard store or reuse it after the supporting facts expire.
+    pub fn next_guard_implication(*self, pool: *SemanticPool, start: usize) -> ?Tuple<usize, PtcProp>
+    where
+        outcomes
+            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.proof_view(), .heap)
+                and system(),
+    {
+        var at = 0usize;
+        while at < self.guards.len() {
+            let root = at;
+            let item = self.guards.get(at)?;
+            at += 1usize;
+            let .either(a, b) = item else { continue; }
+            at += a.as(usize) + b.as(usize);
+            continue while root < start;
+            if self.single_alternative(pool, root, at) is prop? do { return (at, prop); }
+        }
+        null
+    }
+
     -- A projection may equal an abstract parameter without having any
     -- known constructor. Return only a checked right-hand side from the
     -- current scope. Never inspect a normal-form definition.

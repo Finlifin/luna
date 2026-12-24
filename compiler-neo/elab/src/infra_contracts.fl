@@ -2004,6 +2004,24 @@ fn check_branch_inner(
         }
     }
 
+    -- Install only the remaining alternative of a closed type guard.
+    -- Both the proof and the concrete type lookup expire at this arm.
+    if not branch_facts.is_empty() {
+        var cursor = 0usize;
+        while state.unit.*.ptc.next_guard_implication(fc.pool, cursor) is (next, prop)? do {
+            cursor = next;
+            let (x, y, same) = prop match {
+                .ty_eq(lhs, rhs) => (lhs, rhs, true),
+                .ty_neq(lhs, rhs) => (lhs, rhs, false),
+                _ => continue,
+            }
+            state.unit.*.ptc.assume(prop);
+            state.unit.*.type_tests.push(unit_elab.TypeTest {
+                lhs: TypeRef.pure_core(x), rhs: TypeRef.pure_core(y), equal: same,
+            });
+        }
+    }
+
     var setup_err: ?ElabErr = null;
     for i in 0usize..trait_tests.len() {
         assume_trait_test(state, trait_tests.get(i).unwrap())! {
@@ -2309,6 +2327,24 @@ test destructor_projection_retains_its_operand_without_a_runtime_drop {
     let invalid =
         expr_tests.program("fn project(value:u32) -> MemoryEffect { value'drop_outcomes }", code.ref);
     std.panic.assert(invalid matches error ElabErr.InvalidExpression);
+}
+
+test inline_type_guards_require_all_other_choices_to_be_excluded {
+    var code = 0u16;
+    let ok =
+        "fn pick(comptime T: Type) -> T where requires T == u8 or T == u16 or T == u32 { "
+        "inline if T == u8 { 1u8 } else { inline if T == u16 { 2u16 } else { 3u32 } } }";
+    let _ = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("remaining type guard {} {}", code, err'tag_name),
+    }
+    let ambiguous =
+        "fn pick(comptime T: Type) -> T where requires T == u8 or T == u16 or T == u32 { "
+        "inline if T == u8 { 1u8 } else { 2u16 } }";
+    std.panic.assert(expr_tests.program(ambiguous, code.ref) matches error ElabErr.TypeMismatch);
+    let leaked =
+        "fn pick(comptime T: Type) -> T where requires T == u8 or T == u16 { "
+        "inline if T == u8 {} else { let y: T = 2u16; } 3u16 }";
+    std.panic.assert(expr_tests.program(leaked, code.ref) matches error ElabErr.TypeMismatch);
 }
 
 test compound_inline_type_equalities_refine_conjunctions_and_disjunctions {
