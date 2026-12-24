@@ -2043,6 +2043,28 @@ struct InlineRoundResult {
 
 derive Clone, Copy for InlineRoundResult;
 
+-- Per-site profitability alone allows a sequence of cheap calls to
+-- expand one caller without bound. Charge the actual new nodes within
+-- the round, then reclaim dead nodes after normalization. Reserve a
+-- final budget for sites inside loops. Explicit always hints still
+-- pass through the regular feature, frame and recursion gates.
+const CALLER_GROWTH_LIMIT: usize = 8usize * DEFAULT_INLINE_COST_BUDGET.as(usize);
+
+pure fn site_budget(live: usize, in_loop: bool) -> u32 {
+    let reserve = if in_loop { 0usize } else { DEFAULT_INLINE_COST_BUDGET.as(usize) }
+    let left = (CALLER_GROWTH_LIMIT - reserve).saturating_sub(live);
+    let unit = if in_loop { left / 4usize } else { left }
+    unit.min(DEFAULT_INLINE_COST_BUDGET.as(usize)).as(u32)
+}
+
+test cumulative_inline_budget_reserves_loop_capacity {
+    std.panic.assert_eq(site_budget(0usize, false), DEFAULT_INLINE_COST_BUDGET);
+    let busy = CALLER_GROWTH_LIMIT - 32usize;
+    std.panic.assert_eq(site_budget(busy, false), 0u32);
+    std.panic.assert_eq(site_budget(busy, true), 8u32);
+    std.panic.assert_eq(site_budget(CALLER_GROWTH_LIMIT + 1usize, true), 0u32);
+}
+
 fn run_cross_cgu_inlining_round(
     pool: *SemanticPool,
     caller: *FlowGraph,
@@ -2076,6 +2098,13 @@ where
     var round_inlined: u32 = 0u32;
     var frame_est = caller_frame_est;
     let scan_nodes = caller.node_count();
+    var live = 0usize;
+    if profile == .max_opt {
+        for n in 0usize..scan_nodes {
+            let id = FlowNodeId.from_index(n).unwrap();
+            if not caller.flags_of(id).unwrap().is_dead { live += 1usize; }
+        }
+    }
     for i in 0usize..scan_nodes {
         let nid = FlowNodeId.from_index(i).unwrap();
         let hot? = caller.hot_row(nid) else { continue; }
@@ -2091,6 +2120,13 @@ where
         let callee_sum = summaries.get_ref(si).unwrap();
         dep_hashes.push(callee_sum.summary_hash.*);
         continue while callee_sum.callee_key.* == caller.physical_key.*;
+        let before = caller.node_count();
+        let available = if profile == .max_opt {
+            site_budget(live, in_loop)
+        } else {
+            DEFAULT_INLINE_COST_BUDGET
+        }
+        continue while available == 0u32 and callee_sum.hint.* != .always;
         let cfg = InlineGateConfig {
             caller_features: caller_features,
             caller_budget: FrameBudget {
@@ -2099,7 +2135,7 @@ where
             },
             caller_is_cold: caller_is_cold,
             current_depth: round,
-            cost_budget: DEFAULT_INLINE_COST_BUDGET,
+            cost_budget: available,
         }
         var did_splice = false;
         if si < callee_graphs.len() {
@@ -2166,6 +2202,7 @@ where
             }
         }
         if did_splice {
+            live = live.saturating_add(caller.node_count() - before).saturating_sub(1usize);
             round_inlined += 1u32;
             frame_est = frame_est.saturating_add(delta);
         }
