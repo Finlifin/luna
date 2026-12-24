@@ -1,0 +1,14 @@
+pub const PACKAGE = {
+    name: "json_roundtrip",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        json_kit: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../../../packages/json_kit",
+        },
+    },
+}

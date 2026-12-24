@@ -1,0 +1,38 @@
+use std.prelude.*;
+use std.mem.ArenaAllocator;
+use json_kit.{
+    Deserialize, JsonString, Serialize, from_json, from_json_str, parse_json,
+    parse_json_borrowed, to_json_string, without_allocation,
+}
+
+pub struct Record
+where
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- std.mem.Allocator,
+    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+{
+    pub id: u32,
+    pub label: JsonString<.A = A, .allocator = allocator>,
+    pub text: JsonString<.A = A, .allocator = allocator>,
+}
+
+derive Serialize<.json>.use(without_allocation) for Record<.A = A, .allocator = alloc>
+where A :- std.mem.Allocator, quote alloc: lift *A;
+derive Deserialize<.json>.use(from_json) for Record<.A = A, .allocator = alloc>
+where A :- std.mem.Allocator, quote alloc: lift *A;
+
+pub fn main() -> i32 {
+    let input = "{\"id\":7,\"label\":\"a\\\"b\",\"text\":\"a long field that needs storage\\nnext\"}";
+    var arena = ArenaAllocator.new();
+    let value = from_json_str(Record<.A = ArenaAllocator, .allocator = arena.ref>, input).unwrap();
+    return 1i32 while value.id != 7u32 or not value.label.is_inline() or value.text.is_inline();
+    return 2i32 while value.label.as_str() != "a\"b" or arena.total_allocated() == 0usize;
+    let wire = to_json_string(value.ref).unwrap();
+    return 3i32 while wire.as_str() != input;
+    let owned = parse_json(wire.as_str()).unwrap();
+    let borrowed = parse_json_borrowed(input).unwrap();
+    return 4i32 while owned.root().get("text").as_str().unwrap() != "a long field that needs storage\nnext";
+    return 5i32 while borrowed.root().get("id").as_i64().unwrap() != 7i64;
+    std.fmt.println("{}", wire.as_str()).unwrap();
+    0i32
+}
