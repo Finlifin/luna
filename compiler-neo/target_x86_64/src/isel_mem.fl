@@ -58,6 +58,7 @@ where
         mem_chain: u16,
         .snapshot: bool = false,
         .scalar_words: bool = false,
+        .single_use_home: bool = false,
         .is_volatile: bool = false,
     ) -> ![AllocErr, X86CodegenErr] void {
         -- Keep large transfers as one dependency through scheduling and
@@ -87,22 +88,29 @@ where
         }
         -- Capture every source word before writing a possibly overlapping result.
         var pending = Vec<MachInstId, .A = A, .allocator = alloc>.new();
-        -- Snapshot copies buffer every load before the first write.
-        -- Use unaligned XMM chunks to bound its register pressure. Keep
-        -- scalar granularity on ordinary copies of freshly stored words
-        -- so store forwarding does not have to merge adjacent writes.
-        let use_xmm = self.features.avx2.* and snapshot and not scalar_words;
+        -- Fresh load homes cannot overlap their source. Keep scalar
+        -- copies for multiple field consumers and for transfers relying
+        -- on store forwarding. Snapshots buffer all reads before writing.
+        let use_xmm = self.features.avx2.* and not is_volatile
+            and (single_use_home or (snapshot and not scalar_words));
+        -- Amortize the cost of clearing upper lanes across multiple chunks.
+        let use_ymm = use_xmm and byte_len >= 64u32;
         var off: u32 = 0u32;
         while off < byte_len {
             let rem = byte_len - off;
             let (step, ld_op, st_op) = when {
+                use_ymm and rem >= 32u32 => (32u32, X86MachOp.vmovdqu_ym, X86MachOp.vmovdqu_my),
                 use_xmm and rem >= 16u32 => (16u32, X86MachOp.vmovdqu_xm, X86MachOp.vmovdqu_mx),
                 rem >= 8u32 => (8u32, X86MachOp.mov_rm64, X86MachOp.mov_mr64),
                 rem >= 4u32 => (4u32, X86MachOp.mov_rm32, X86MachOp.mov_mr32),
                 rem >= 2u32 => (2u32, X86MachOp.movzx_r64_m16, X86MachOp.mov_mr16),
                 else => (1u32, X86MachOp.movzx_r64_m8, X86MachOp.mov_mr8),
             }
-            let cls = if step == 16u32 { RegClass.vec128 } else { RegClass.gpr64 }
+            let cls = step match {
+                32u32 => RegClass.vec256,
+                16u32 => RegClass.vec128,
+                _ => RegClass.gpr64,
+            }
             let tmp = self.func.try_new_vreg(cls)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -890,7 +898,8 @@ where
             }
             insts.try_push(lid)!;
             self.try_emit_multiword_copy(
-                insts, dst, 0i32, base_r, total_disp, width_hint, mem_chain, .is_volatile = hot.flags.is_volatile,
+                insts, dst, 0i32, base_r, total_disp, width_hint, mem_chain,
+                .is_volatile = hot.flags.is_volatile, .single_use_home = self.node_use_count.get(out_slot) == 1u32,
             )!;
         } else {
             var flags = MachInstFlags.empty();

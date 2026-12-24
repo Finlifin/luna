@@ -1428,9 +1428,11 @@ where
             -- pressure and forbid any intervening operation.
             if base.op == .mem_load and not base.flags.is_dead and not base.flags.is_volatile {
                 let pkt? = graph.decode_packet(slot) else { return false; }
-                -- Large copies have overlap-safe lowering. Keep the
-                -- intermediate range out of the register snapshot path.
-                return false while part.size <= 8u32 or (part.size > 64u32 and part.size < 128u32)
+                -- AVX2 can snapshot up to 127 bytes in at most three
+                -- YMMs, one XMM and four scalar tail registers. Cap scalar
+                -- snapshots at eight words. Larger copies use memmove.
+                return false while part.size <= 8u32
+                    or (part.size > 64u32 and part.size < 128u32 and not self.features.avx2.*)
                     or graph.packet_aux(pkt, 1usize) != part.size
                     or graph.extra_word(row.nodes.start_usize() + part.before - 1usize) != slot.raw_u32()
                     or self.node_use_count.get(slot.index()) != part.uses;

@@ -1,0 +1,106 @@
+use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use isa.IsaFeatureMask;
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_flow_ir.{
+    FLOW_RET_ABI_SRET, FlowGraph, FlowNodeColdRow, FlowNodeFlags, FlowNodeHotRow,
+    FlowRegionRow, FlowValId, StateChainId,
+}
+use luna_mach_ir.{MachBlockId, RegTargetConfig, allocate_chordal, verify_allocation}
+use luna_pipeline.HydrateGroupId;
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use std.prelude.*;
+use tests.make_test_cgu_key;
+
+test wide_copies_respect_snapshot_order_volatile_width_and_unaligned_tails {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let st = [StateChainId.root_io];
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    for mode in 0usize..5usize {
+        let snapshot = mode == 0usize;
+        let volatile = mode == 1usize;
+        let avx = mode != 2usize;
+        let bytes = if mode == 3usize { 16u32 } else { 95u32 }
+        var graph = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let out = graph.alloc_region_arg_val().unwrap();
+        let src = graph.alloc_region_arg_val().unwrap();
+        let states = graph.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var region = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: graph.push_extra_words([out.raw_u32(), src.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
+            state_in: states, state_out: states, nodes: ExtraSlice.EMPTY,
+        }
+        let root = graph.append_region(region);
+        graph.root_region = root;
+        var flags = FlowNodeFlags.STATEFUL_PACKET;
+        flags.is_volatile = volatile;
+        let load = graph.append_node(FlowNodeHotRow {
+            op: .mem_load, flags: flags, region: root, result_ty: ty,
+            data: graph.encode_packet([src].as_slice(), st.as_slice(), [ty].as_slice(),
+                st.as_slice(), [3u32, bytes].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let val = FlowValId.out_at(load.raw_u32()).unwrap();
+        let exit = graph.append_node(FlowNodeHotRow {
+            op: if snapshot { .early_exit } else { .mem_store },
+            flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: if snapshot {
+                graph.encode_packet([val, out].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                    st.as_slice(), [FLOW_RET_ABI_SRET, bytes].as_slice())
+            } else {
+                graph.encode_packet([out, val].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                    st.as_slice(), [5u32, bytes].as_slice())
+            },
+        }, cold, RuntimeEnvId.empty);
+        region.nodes = graph.push_extra_words([load.raw_u32(), exit.raw_u32()].as_slice());
+        if snapshot { region.results = graph.push_extra_words([val.raw_u32()].as_slice()); }
+        graph.try_update_region_row(root, region)! { _ => std.panic.panic("update root failed"), }
+        let isa = if avx { IsaFeatureMask.x86_64_v3() } else { IsaFeatureMask.baseline_x86_64() }
+        var f = lower_flow_to_mach_x86(graph.ref, IselConfig { features: isa }).unwrap();
+        let block = f.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+        var reads = 0u32;
+        var writes = 0u32;
+        var xmm = 0u32;
+        var ymm = 0u32;
+        for i in 0usize..block.len() {
+            break while writes == bytes;
+            let id = block[i].*;
+            let inst = f.inst_row(id).unwrap();
+            continue while not inst.flags.has_mem_read and not inst.flags.has_mem_write;
+            let op = X86MachOp.from_code(inst.opcode).unwrap();
+            let width = op match {
+                .vmovdqu_ym or .vmovdqu_my => 32u32,
+                .vmovdqu_xm or .vmovdqu_mx => 16u32,
+                .mov_rm64 or .mov_mr64 => 8u32,
+                .mov_rm32 or .mov_mr32 => 4u32,
+                .movzx_r64_m16 or .mov_mr16 => 2u32,
+                .movzx_r64_m8 or .mov_mr8 => 1u32,
+                _ => std.panic.panic("unexpected transfer"),
+            }
+            if width == 32u32 { ymm += 1u32; }
+            if width == 16u32 { xmm += 1u32; }
+            let disp = f.inst_operands(id)[2usize].*.payload;
+            if inst.flags.has_mem_read {
+                std.panic.assert_eq(disp, 3u32 + reads);
+                if snapshot { std.panic.assert_eq(writes, 0u32); }
+                reads += width;
+            } else {
+                std.panic.assert_eq(disp, writes);
+                if snapshot { std.panic.assert_eq(reads, bytes); }
+                writes += width;
+            }
+        }
+        std.panic.assert_eq(reads, bytes);
+        std.panic.assert_eq(writes, bytes);
+        std.panic.assert_eq(ymm, if avx and not volatile and bytes >= 64u32 { 4u32 } else { 0u32 });
+        std.panic.assert_eq(xmm, if avx and not volatile { 2u32 } else { 0u32 });
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(f.ref, target).unwrap();
+        verify_allocation(f.ref, target).unwrap();
+        let _ = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary, target: target, features: isa,
+        }).unwrap();
+    }
+}
