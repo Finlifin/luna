@@ -62,6 +62,7 @@ use native_lower.{
     layout_field_byte_offset,
     layout_member_term,
     layout_type_align_bytes,
+    needs_word_parts,
     nominal_decl_for_term,
     region_ends_with_exit,
     ret_abi_for_term,
@@ -227,6 +228,14 @@ impl:aggregates FlowLowerer {
                 and is_vector_or_wrapper_term(self.fc.*, self.info.*, src_term)
                 and is_vector_or_wrapper_term(self.fc.*, self.info.*, field_term);
         let is_addr = not zero_copy_vec and flow_value_size_bytes(pool, self.layouts.*, src_term) > 8u32;
+        if needs_word_parts(field_w) {
+            if is_addr {
+                return self.emit_mem_load(rid, src_v, byte_off, field_ty, false, span, origin);
+            }
+            return self.emit_extract_bits(
+                rid, src_v, src_term, byte_off.as(u32) * 8u32, field_w * 8u32, field_ty, span, origin,
+            );
+        }
         let vin = [src_v];
         let vout = [field_ty];
         let aux = [field_idx, byte_off'bitvec.as(u32), field_w, is_addr.select(1u32, 0u32)];

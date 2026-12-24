@@ -3959,6 +3959,47 @@ test native_string_slice_optional_bounds {
     assert_native_tpde_and_max_opt_exit("string-slice", source, 42i32, .sysroot = "library");
 }
 
+test native_small_aggregate_accesses_preserve_adjacent_fields {
+    let source =
+        "struct Three { a: u8, b: u8, c: u8 }\n"
+        "struct Five { lo: Three, d: u8, e: u8 }\n"
+        "struct Six { lo: Five, f: u8 }\n"
+        "struct Seven { lo: Six, g: u8 }\n"
+        "struct Row { head: u8, value: Seven, tail: u8 }\n"
+        "derive Clone, Copy for Three;\n"
+        "derive Clone, Copy for Five;\n"
+        "derive Clone, Copy for Six;\n"
+        "derive Clone, Copy for Seven;\n"
+        "fn read(p: *Seven) -> Seven = p.*;\n"
+        "fn three(n: u8) -> Three = Three { a: n, b: 9u8, c: 17u8 }\n"
+        "fn five(n: u8) -> Five = Five { lo: three(n), d: n, e: 33u8 }\n"
+        "fn six(n: u8) -> Six = Six { lo: five(n), f: n }\n"
+        "fn seven(n: u8) -> Seven = Seven { lo: six(n), g: n }\n"
+        "fn put3(p: *Three) { p.* = three(3u8); }\n"
+        "fn put5(p: *Five) { p.* = five(5u8); }\n"
+        "fn put6(p: *Six) { p.* = six(6u8); }\n"
+        "fn put7(p: *Seven) { p.* = seven(7u8); }\n"
+        "fn check(p: *Row) -> i32 {\n"
+        "    put3(p.value.lo.lo.lo);\n"
+        "    return 1i32 while p.value.lo.lo.d.* != 41u8 or p.value.lo.lo.lo.a.* != 3u8;\n"
+        "    put5(p.value.lo.lo);\n"
+        "    return 2i32 while p.value.lo.f.* != 41u8 or p.value.lo.lo.e.* != 33u8;\n"
+        "    put6(p.value.lo);\n"
+        "    return 3i32 while p.value.g.* != 41u8 or p.value.lo.f.* != 6u8;\n"
+        "    put7(p.value);\n"
+        "    return 4i32 while p.head.* != 51u8 or p.tail.* != 61u8 or p.value.g.* != 7u8;\n"
+        "    let result = read(p.value);\n"
+        "    return 5i32 while result.lo.lo.lo.b != 9u8 or result.lo.lo.lo.c != 17u8;\n"
+        "    return 6i32 while result.lo.lo.e != 33u8 or result.lo.f != 7u8 or result.g != 7u8;\n"
+        "    42i32\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var row = Row { head: 51u8, value: seven(41u8), tail: 61u8 }\n"
+        "    check(row.ref)\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("small-aggregate-access", source, 42i32, .sysroot = "library");
+}
+
 test native_two_word_overflow {
     let source =
         "fn check(a: i128, b: u128) -> i32 { "

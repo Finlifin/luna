@@ -49,6 +49,7 @@ use native_lower.{
     layout_field_byte_offset,
     layout_member_term,
     layout_type_align_bytes,
+    needs_word_parts,
     nominal_decl_for_term,
     ret_abi_for_term,
     unsigned_narrow_mask,
@@ -323,6 +324,14 @@ impl:state FlowLowerer {
         self.alloc_region_stack_slot(self.root_rid.*, size_bytes, span)
     }
 
+    -- Use disjoint pieces, including for volatile accesses. Reusing an
+    -- overlapping final word would read or write some bytes twice.
+    fn next_word_part(*self, remaining: u32) -> Tuple<u32, TypeId> {
+        return (4u32, self.ty_u32.*) while remaining >= 4u32;
+        return (2u32, TypeId.from_term(self.fc.*.pool, TermId.ty_u16).unwrap()) while remaining >= 2u32;
+        (1u32, self.ty_u8.*)
+    }
+
     fn emit_mem_load(
         *self,
         rid: FlowRegionId,
@@ -335,6 +344,28 @@ impl:state FlowLowerer {
         .proven_readable: bool = false,
         .immutable: bool = false,
     ) -> FlowValId {
+        let width_hint = width_hint_for_term(self.fc.*.pool, self.layouts.*, ty.term());
+        if needs_word_parts(width_hint) {
+            let word = self.ty_u64.*;
+            let (first, first_ty) = self.next_word_part(width_hint);
+            var result = self.emit_mem_load(
+                rid, ptr_val, disp, first_ty, is_volatile, span, origin,
+                .proven_readable = proven_readable, .immutable = immutable,
+            );
+            var off = first;
+            while off < width_hint {
+                let (size, part_ty) = self.next_word_part(width_hint - off);
+                let part = self.emit_mem_load(
+                    rid, ptr_val, disp + off.as(i32), part_ty, is_volatile, span, origin,
+                    .proven_readable = proven_readable, .immutable = immutable,
+                );
+                let sh = self.emit_const_int(rid, word, off.as(u64) * 8u64, span);
+                let high = self.emit_int_binop(rid, .bit_shl, .wrapping, word, part, sh, span, origin);
+                result = self.emit_int_binop(rid, .bit_or, .wrapping, ty, result, high, span, origin);
+                off += size;
+            }
+            return result;
+        }
         let chain = self.state_plan.fallback_mem_chain();
         let st = [chain];
         let vin = [ptr_val];
@@ -344,7 +375,6 @@ impl:state FlowLowerer {
         } else {
             single_ty.as_slice()
         }
-        let width_hint = width_hint_for_term(self.fc.*.pool, self.layouts.*, ty.term());
         let aux = [disp'bitvec.as(u32), width_hint];
         let stable_read = immutable and proven_readable and not is_volatile;
         let states = if stable_read { Slice<StateChainId>.empty() } else { st.as_slice() }
@@ -387,6 +417,22 @@ impl:state FlowLowerer {
     ) {
         let width_hint = width_hint_for_term(self.fc.*.pool, self.layouts.*, val_ty.term());
         return while width_hint == 0u32 and not is_volatile;
+        if needs_word_parts(width_hint) {
+            let word = self.ty_u64.*;
+            var off = 0u32;
+            while off < width_hint {
+                let (size, part_ty) = self.next_word_part(width_hint - off);
+                let part = if off == 0u32 {
+                    val
+                } else {
+                    let sh = self.emit_const_int(rid, word, off.as(u64) * 8u64, span);
+                    self.emit_int_binop(rid, .bit_shr, .wrapping, word, val, sh, span, origin)
+                }
+                self.emit_mem_store(rid, ptr_val, part, part_ty, disp + off.as(i32), is_volatile, span, origin);
+                off += size;
+            }
+            return;
+        }
         let chain = self.state_plan.fallback_mem_chain();
         let st = [chain];
         let vin = [ptr_val, val];

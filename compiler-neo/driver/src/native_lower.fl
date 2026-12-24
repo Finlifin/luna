@@ -537,18 +537,12 @@ fn unsigned_narrow_mask(term: TermId) -> ?u64 {
 }
 
 fn width_hint_for_term(pool: *SemanticPool, world: *PoolLayoutWorld, term: TermId) -> u32 {
-    let eff = unwrap_effect_term(pool, term);
-    return 0u32 while is_void_or_unit_term(eff);
-    let sz = flow_value_size_bytes(pool, world, eff);
-    when {
-        sz == 0u32 => 0u32,
-        sz == 1u32 => 1u32,
-        sz == 2u32 => 2u32,
-        sz == 4u32 => 4u32,
-        sz == 8u32 => 8u32,
-        sz > 8u32 => sz,
-        else => 8u32,
-    }
+    flow_value_size_bytes(pool, world, term)
+}
+
+-- A value can fit in a single register while occupying fewer bytes in memory.
+pure fn needs_word_parts(width: u32) -> bool {
+    width > 2u32 and width < 8u32 and width != 4u32
 }
 
 -- Extract `(lane_bits, lanes, is_signed)` from a vector type or single-field `Simd<T, N>` wrapper.
