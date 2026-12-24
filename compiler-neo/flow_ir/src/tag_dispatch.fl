@@ -159,9 +159,17 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         let id = FlowNodeId.new(graph.extra_word(k)?)?;
         let hot = graph.hot_row(id)?;
         continue while hot.flags.is_dead;
-        return null while hot.op == .mem_load;
+        -- The entire arm stays under its original guard. Keep earlier
+        -- memory operations in place relative to each other and the
+        -- construction. Counting every use of the slot below excludes
+        -- reads, aliases and address escapes even in that prefix.
+        if hot.op == .mem_load {
+            return null while cursor != 0u64;
+            continue;
+        }
         continue while hot.op != .mem_store;
         let store = graph.decode_packet(id)?;
+        continue while cursor == 0u64 and graph.packet_val_in(store, 0usize)? != value;
         return null while store.val_in.len != 2u32 or store.aux.len != 2u32
             or graph.packet_val_in(store, 0usize) != value
             or graph.packet_aux(store, 0usize)?.as(u64) != cursor;
@@ -253,7 +261,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 -- A producer keeps its memory operations under the same guard. No control transfer,
 -- ownership change or dialect-specific operation is moved across regions.
 fn movable(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, row: FlowRegionRow,
+    graph: *FlowGraph<.A = A, .allocator = alloc>, row: FlowRegionRow, address: bool,
 ) -> bool
 where A: Type, requires A :- Allocator, quote alloc: lift *A
 {
@@ -262,7 +270,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         let hot = graph.hot_row(id).unwrap();
         continue while hot.flags.is_dead;
         return false while hot.flags.is_volatile or hot.flags.has_dialect_ext or op_has_child_regions(hot.op);
-        if hot.op == .mem_store {
+        if hot.op == .mem_store or (address and hot.op == .mem_load) {
             let (exact, state) = single_state_chain_exact(graph, id);
             return false while not exact or state.is_none();
             var present = false;
@@ -375,7 +383,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         let d = targets[i].*;
         return false while not compatible_arm(graph, s, branch, src) or not compatible_arm(graph, d, owner, pkt);
         let row = graph.region_row(s).unwrap();
-        return false while not movable(graph, row);
+        return false while not movable(graph, row, address);
         continue while tag.is_none();
         let result = FlowValId.new(graph.extra_word(row.results.start_usize()).unwrap()).unwrap();
         let nodes = graph.region_row(d).unwrap().nodes;

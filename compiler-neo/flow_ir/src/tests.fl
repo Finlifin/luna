@@ -15335,7 +15335,9 @@ test private_dispatch_requires_complete_local_initialization_and_state {
     -- Exercise an incomplete or overlapping write, both forms of
     -- escape, volatile stores and reads, a missing state chain, shared
     -- arms and slots, and a nonconstant or displaced discriminator.
-    for mode in 0usize..12usize {
+    -- Also preserve a load and store preceding construction, and
+    -- reject intervening, volatile or aliasing memory operations.
+    for mode in 0usize..16usize {
         var g = FlowGraph.new(test_phys_key(937u32), SymId.empty);
         let read = g.push_state_chain(StateChainKind.mem_disjoint(0u32));
         let both = [StateChainId.root_io, read];
@@ -15343,9 +15345,11 @@ test private_dispatch_requires_complete_local_initialization_and_state {
         let single = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
         let pred = g.alloc_region_arg_val().unwrap();
         let payload = g.alloc_region_arg_val().unwrap();
+        let address = g.alloc_region_arg_val().unwrap();
+        var effects = Vec<FlowNodeId>.new();
         var row = FlowRegionRow {
             kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
-            args: g.push_extra_words([pred.raw_u32(), payload.raw_u32()].as_slice()),
+            args: g.push_extra_words([pred.raw_u32(), payload.raw_u32(), address.raw_u32()].as_slice()),
             results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
         }
         let root = g.append_region(row);
@@ -15401,7 +15405,32 @@ test private_dispatch_requires_complete_local_initialization_and_state {
                 data: g.encode_packet([slot, payload].as_slice(), io.as_slice(), empty, io.as_slice(),
                     [offset, width].as_slice()),
             }, w8_cold(), RuntimeEnvId.empty);
-            arm.nodes = g.push_extra_words([tag.raw_u32(), set.raw_u32(), data.raw_u32()].as_slice());
+            if mode >= 12usize and k == 0usize {
+                let src = if mode == 15usize { slot } else { address }
+                let before = g.append_node(FlowNodeHotRow {
+                    op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 14usize),
+                    region: dest, result_ty: word,
+                    data: g.encode_packet([src].as_slice(), io.as_slice(), [word].as_slice(), io.as_slice(),
+                        [0u32, 8u32].as_slice()),
+                }, w8_cold(), RuntimeEnvId.empty);
+                let loaded = FlowValId.out_at(before.raw_u32()).unwrap();
+                let write = g.append_node(FlowNodeHotRow {
+                    op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: dest, result_ty: unit,
+                    data: g.encode_packet([address, loaded].as_slice(), io.as_slice(), empty, io.as_slice(),
+                        [8u32, 8u32].as_slice()),
+                }, w8_cold(), RuntimeEnvId.empty);
+                effects.push(before);
+                effects.push(write);
+                arm.nodes = if mode == 13usize {
+                    g.push_extra_words([tag.raw_u32(), set.raw_u32(), before.raw_u32(),
+                        write.raw_u32(), data.raw_u32()].as_slice())
+                } else {
+                    g.push_extra_words([before.raw_u32(), write.raw_u32(), tag.raw_u32(),
+                        set.raw_u32(), data.raw_u32()].as_slice())
+                }
+            } else {
+                arm.nodes = g.push_extra_words([tag.raw_u32(), set.raw_u32(), data.raw_u32()].as_slice());
+            }
             arm.results = g.push_extra_words([slot.raw_u32()].as_slice());
             expect_flow_void(g.try_update_region_row(dest, arm));
         }
@@ -15453,7 +15482,20 @@ test private_dispatch_requires_complete_local_initialization_and_state {
         let report = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
         let _ = verify_flow_graph(g.ref).unwrap();
         let packet = g.decode_packet(owner).unwrap();
-        if mode == 0usize or mode == 11usize {
+        if mode >= 12usize {
+            let dest = if mode == 12usize { found } else { yes }
+            let region = g.region_row(dest).unwrap();
+            let start = region.nodes.start_usize() + (if mode == 13usize { 2usize } else { 0usize });
+            for k in 0usize..effects.len() {
+                let id = effects[k].*;
+                std.panic.assert_eq(g.extra_word(start + k).unwrap(), id.raw_u32());
+                std.panic.assert(g.hot_row(id).unwrap().region == dest);
+                std.panic.assert(not g.flags_of(id).unwrap().is_dead);
+            }
+            std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.mem_load), 1usize);
+            std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.mem_store), 5usize);
+        }
+        if mode == 0usize or mode == 11usize or mode == 12usize {
             std.panic.assert_eq(report.switches_folded, 1u32);
             std.panic.assert_eq(g.hot_row(owner).unwrap().op, FlowOpKind.gamma_branch);
             std.panic.assert_eq(g.packet_val_in(packet, 0usize).unwrap(), pred);
