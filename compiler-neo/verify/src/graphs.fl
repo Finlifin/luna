@@ -275,7 +275,6 @@ impl ResourceGraph {
     fn permits_default_allocation_kill(
         *self,
         f: Fact,
-        id: ExprId,
         fc: ?*luna_fcu.Fcu,
         body: ?*luna_body_ir.BodyIr,
     ) -> !VerifyErr bool {
@@ -287,7 +286,7 @@ impl ResourceGraph {
         let ir? = body else { return false; }
         let typed? = alias_domain.scoped_formal(ir, p.root, p.ordinal, self.scope.*) else { return false; }
         let carrier = memory_flow.argument_carrier(unit.pool, typed.core)!;
-        let paths = alias_domain.default_allocations(unit, self.drop_trait.*, carrier, id)!;
+        let paths = alias_domain.default_allocations(unit, self.drop_trait.*, carrier)!;
         var relative = p;
         relative.ordinal = 0u32;
         paths.as_slice().contains(relative.ref)
@@ -406,7 +405,7 @@ impl ResourceGraph {
                 .FootprintExceeded(
                     issue,
                 ) while fact.action == .kill and (p.root matches .param or .env_param)
-                    and not (self.permits_default_allocation_kill(fact, id, fc, body)!);
+                    and not (self.permits_default_allocation_kill(fact, fc, body)!);
             if p.root == .global or p.root == .tls {
                 return error VerifyErr.FootprintExceeded(issue) while fact.action != .returned;
             }

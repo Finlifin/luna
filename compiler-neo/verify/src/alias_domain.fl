@@ -2983,90 +2983,12 @@ fn default_allocations(
     fc: *luna_fcu.Fcu,
     drop_trait: ?DeclId,
     carrier: TermId,
-    id: luna_body_ir.ExprId,
-) -> !passes.VerifyErr Vec<Place> {
-    let pool = fc.pool;
-    return Vec<Place>.new() while pool.tag_of(carrier) != RawTermTag.pointer;
-    let owner? = TermId.from_raw(pool.data_of(carrier)) else { return Vec<Place>.new(); }
-    let dt? = drop_trait else { return Vec<Place>.new(); }
-    var budget = 65_536u32;
-    allocation_fields(fc, dt, owner, null, id, 0u32, budget.ref)
-}
-
--- A by-value field is part of the descriptor even if the outer
--- structure has no explicit destructor. A stored pointer is a borrow,
--- not an ownership edge. Keep each nominal's lexical argument frame:
--- a field may select a type argument of another nested application.
-struct AllocationFrame {
-    subject: TermId,
-    parent: ?*AllocationFrame,
-}
-
-fn allocation_fields(
-    fc: *luna_fcu.Fcu,
-    dt: DeclId,
-    raw: TermId,
-    parent: ?*AllocationFrame,
-    id: luna_body_ir.ExprId,
-    depth: u32,
-    budget: *u32,
-) -> !passes.VerifyErr Vec<Place> {
-    let pool = fc.pool;
-    var owner = raw;
-    var scope = parent;
-    while pool.tag_of(owner) matches .bound or .bound_large {
-        let frame? = scope else { return Vec<Place>.new(); }
-        let (level, index, sort) = pool.bound_parts(owner);
-        return Vec<Place>.new() while level != 0u32 or sort != 0u32;
-        let word = pool.extra_word(frame.subject.*, 2usize + index.as(usize)).ok_or(passes.VerifyErr.CfgMalformed)!;
-        owner = TermId.from_raw(word).ok_or(passes.VerifyErr.CfgMalformed)!;
-        scope = frame.parent.*;
-    }
-    let tag = pool.tag_of(owner);
-    return Vec<Place>.new() while not (tag matches .nominal or .nominal_nullary or .record);
-    return error passes.VerifyErr.MemoryBudgetExceeded(id) while depth >= 64u32 or budget.* == 0u32;
-    budget.* -= 1u32;
-
-    var paths = descriptor_allocations(fc, dt, owner)!;
-    var decl: ?DeclId = null;
-    let count = if tag == RawTermTag.record {
-        pool.extra_word(owner, 0usize).ok_or(passes.VerifyErr.CfgMalformed)!.as(usize)
-    } else {
-        let head? = luna_resolution.nominal_head(fc, owner) else { return paths; }
-        let meta = fc.metadata(head)! { _ => return error passes.VerifyErr.CfgMalformed, }
-        return paths while meta.kind != .structure;
-        decl = head;
-        meta.fields.len_usize()
-    }
-    let frame = AllocationFrame { subject: owner, parent: scope }
-    for i in 0usize..count {
-        let child = if decl is head? do {
-            fc.field_type(head, i).ok_or(passes.VerifyErr.CfgMalformed)!
-        } else {
-            let word = pool.extra_word(owner, 2usize + 2usize * i).ok_or(passes.VerifyErr.CfgMalformed)!;
-            TermId.from_raw(word).ok_or(passes.VerifyErr.CfgMalformed)!
-        }
-        continue while not (pool.tag_of(child) matches .nominal or .nominal_nullary or .record
-            or .bound or .bound_large);
-        let outer: ?*AllocationFrame = if decl.is_some() { frame.ref } else { scope }
-        let fields = allocation_fields(fc, dt, child, outer, id, depth + 1u32, budget)!;
-        continue while fields.is_empty();
-        let root = Place { root: .param, ordinal: 0u32 }
-        let prefix = root.project(i.as(u32), id)!;
-        for j in 0usize..fields.len() {
-            paths.push(fields.get(j).unwrap().rebase(prefix, id)!);
-        }
-    }
-    paths
-}
-
-fn descriptor_allocations(
-    fc: *luna_fcu.Fcu,
-    dt: DeclId,
-    owner: TermId,
 ) -> !passes.VerifyErr Vec<Place> {
     var paths = Vec<Place>.new();
     let pool = fc.pool;
+    return paths while pool.tag_of(carrier) != RawTermTag.pointer;
+    let owner? = TermId.from_raw(pool.data_of(carrier)) else { return paths; }
+    let dt? = drop_trait else { return paths; }
     let decl? = luna_resolution.nominal_head(fc, owner) else { return paths; }
     return paths while not nominal_has_drop_impl(fc, dt, owner);
     for k in 0usize..1usize + fc.mounted_image_count() {

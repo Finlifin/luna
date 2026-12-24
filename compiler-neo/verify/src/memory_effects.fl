@@ -1773,7 +1773,7 @@ impl Analysis {
                 {
                     let ty = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
                     let carrier = memory_flow.argument_carrier(input_fc.pool, ty.core)!;
-                    let slots = alias_domain.default_allocations(input_fc, drop_trait, carrier, id)!;
+                    let slots = alias_domain.default_allocations(input_fc, drop_trait, carrier)!;
                     for j in 0usize..slots.len() {
                         var path = slots.get(j).unwrap();
                         path.ordinal = i.as(u32);
