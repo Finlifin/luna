@@ -70,6 +70,7 @@ struct Draft {
     -- A declaration may project the result of a callback. Its argument
     -- paths remain symbolic until the caller supplies a concrete target.
     callback_views: Vec<luna_pool.TermId> = Vec<luna_pool.TermId>.new(),
+    callback_result_only: bool = false,
     default_bound: bool = false,
     default_signature: ?luna_pool.TermId = null,
     declared_bound: bool = false,
@@ -231,6 +232,8 @@ impl Draft {
                     }
                 }
             }
+            d.callback_result_only = sig.declares_reach and sig.returns.is_empty()
+                and d.callback_views.len() == sig.views.len();
             let inputs = sig.opaque_view_inputs(fc.pool, .defer_callbacks = declaration.is_some())!;
             d.facts.extend_from_slice(inputs.as_slice());
         }

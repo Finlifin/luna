@@ -256,13 +256,14 @@ fn result_roots(
     }
     if (concrete(fc, oracle, scoped, body, site, function)!) is summary? do {
         if summary.callback_views.is_empty() {
+            let start = out.len();
             for i in 0usize..summary.facts.len() {
                 let fact = summary.facts.get(i).unwrap();
                 continue while fact.action != .returned;
                 let source = substitute(fact.place, args.as_slice(), function, id)!;
                 out.push(Fact { action: .returned, place: source });
             }
-            return;
+            return while out.len() != start or not summary.default_bound or summary.empty_result;
         }
     }
 
@@ -299,6 +300,20 @@ fn instantiate(
     for i in 0usize..d.callback_views.len() {
         let view = d.callback_views.get(i).unwrap();
         result_roots(fc, oracle, scoped, body, id, site, view, d.facts)!;
+    }
+    -- An empty result projection is evidence when every explicit view
+    -- was a callback invocation. Unknown callbacks above still contribute
+    -- their environment and arguments. Do not turn the default effect
+    -- bound into a second, unrelated result dependency on every input.
+    if d.callback_result_only.* and not d.callback_views.is_empty() {
+        var empty = true;
+        for i in 0usize..d.facts.len() {
+            if d.facts.get(i).unwrap().action == .returned {
+                empty = false;
+                break;
+            }
+        }
+        d.empty_result.* = empty;
     }
     return (true, true) while not projected;
     var inst_no_sync = true;
@@ -437,4 +452,42 @@ test callback_argument_preserves_unique_element_source_only {
     std.panic.assert(not transported_argument(joined.ref, id, first).unwrap());
     g.depend(.register(id), first);
     std.panic.assert(not transported_argument(g.ref, id, first).unwrap());
+}
+
+test empty_callback_view_does_not_borrow_its_environment {
+    var unit = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let f = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let view = pool.intern(RawTermTag.call_view, 0u32, [f.raw_u32(), 0u32].as_slice());
+    let ty = luna_pool.TypeRef.pure_core(TermId.ty_usize);
+    var b = luna_body_ir.BodyIrBuilder.new(fc.decls.add());
+    let value = b.push_expr(luna_body_ir.RawOp.lit_u64, 0u64, ty);
+    let packet = [luna_body_ir.BodyOperand.word(0u32), .word(0u32)];
+    let words = [ty.core.raw_u32(), 0u32];
+    let callback = luna_pool.TypeRef.pure_core(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
+    let literal = b.packet_expr(luna_body_ir.RawOp.closure, .expr(value), packet.as_slice(), callback).unwrap();
+    let body = b.finish(literal).unwrap();
+    let site = Call { callee: fc.decls.add(.exported = true), receiver: literal, arguments: luna_base.ExtraSlice.EMPTY }
+    var lookup = Oracle {}
+    let env = Fact { action: .returned, place: Place { root: .env_param, ordinal: 0u32 } }
+    for mode in 0u32..3u32 {
+        var proofs = callbacks.ArgumentProofs {}
+        if mode == 0u32 {
+            proofs.save_closure(literal, Slice<Fact>.empty(), oracle.Behavior.identity());
+        } else if mode == 1u32 {
+            proofs.save_closure(literal, [env].as_slice(), oracle.Behavior.identity());
+        }
+        -- The third case has no known callback summary.
+        var sig = signatures.Signature { declares_reach: true, returns: Vec<Place>.new() }
+        sig.views.push(view);
+        var d = Draft.from_signature(fc, sig, site.callee).unwrap();
+        let _ = instantiate(fc, lookup.ref, proofs.ref, body.ref, literal, site, d.ref).unwrap();
+        std.panic.assert(d.default_bound);
+        std.panic.assert(d.empty_result == (mode == 0u32));
+        if mode != 0u32 {
+            let root = Fact { action: .returned, place: Place { root: .param, ordinal: 0u32 } }
+            std.panic.assert(root.permits(d.facts.as_slice()));
+        }
+    }
 }
