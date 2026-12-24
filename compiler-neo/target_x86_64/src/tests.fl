@@ -15084,11 +15084,11 @@ test cold_returns_share_only_completed_abi_moves {
         let success = out.product.header.bb_layout.get(hot.index()).unwrap();
         let a = out.product.header.bb_layout.get(cold_a.index()).unwrap();
         let b = out.product.header.bb_layout.get(cold_b.index()).unwrap();
-        std.panic.assert_eq(first_row.rel_offset + first_row.byte_len, a.rel_offset);
-        std.panic.assert_eq(a.rel_offset + a.byte_len, second_row.rel_offset);
-        std.panic.assert_eq(second_row.rel_offset + second_row.byte_len + b.byte_len, success.rel_offset);
+        std.panic.assert_eq(first_row.rel_offset + first_row.byte_len, second_row.rel_offset);
+        std.panic.assert_eq(second_row.rel_offset + second_row.byte_len, success.rel_offset);
+        std.panic.assert_eq(success.rel_offset + success.byte_len, a.rel_offset);
         if edited {
-            std.panic.assert_eq(b.rel_offset, second_row.rel_offset + second_row.byte_len);
+            std.panic.assert_eq(b.rel_offset, a.rel_offset + a.byte_len);
             std.panic.assert(b.byte_len > a.byte_len);
         } else {
             std.panic.assert_eq(b.rel_offset, a.rel_offset);
@@ -15097,11 +15097,74 @@ test cold_returns_share_only_completed_abi_moves {
         if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
             let sec = sections.get_ref(0usize).unwrap().bytes.as_slice();
             let off = b.rel_offset.as(usize);
+            -- Both conditions branch directly to the original failure
+            -- labels, even when those labels share the same epilogue.
+            let second_start = second_row.rel_offset.as(usize);
+            let success_start = success.rel_offset.as(usize);
+            std.panic.assert_eq(sec[second_start - 2usize].*, 0x74u8);
+            std.panic.assert_eq(sec[success_start - 2usize].*, 0x74u8);
+            std.panic.assert_eq(second_start + sec[second_start - 1usize].*.as(usize), a.rel_offset.as(usize));
+            std.panic.assert_eq(success_start + sec[success_start - 1usize].*.as(usize), off);
             if edited { std.panic.assert_eq(sec[off].*, 0x48u8); }
             std.panic.assert_eq(sec[(a.rel_offset + a.byte_len - 1u32).as(usize)].*, 0xC3u8);
         } else {
             std.panic.panic("expected cold return code");
         }
+    }
+}
+
+test cold_path_keeps_the_jump_back_to_its_hot_continuation {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    let slow = f.add_block(.is_cold = true).unwrap();
+    let done = f.add_block().unwrap();
+    let x = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(x, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    var flags = MachInstFlags.empty();
+    flags.defs_flags = true;
+    let check = f.push_inst(X86MachOp.test_rr64.code(),
+        [MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64)].as_slice(), .flags = flags).unwrap();
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    var cond = term;
+    cond.uses_flags = true;
+    let branch = f.push_inst(X86MachOp.jcc_nz.code(),
+        [MachOperand.branch_target(done)].as_slice(), .flags = cond).unwrap();
+    let jump = f.push_inst(X86MachOp.jmp.code(),
+        [MachOperand.branch_target(slow)].as_slice(), .flags = term).unwrap();
+    let slow_check = f.push_inst(X86MachOp.test_rr64.code(),
+        [MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64)].as_slice(), .flags = flags).unwrap();
+    let back = f.push_inst(X86MachOp.jmp.code(),
+        [MachOperand.branch_target(done)].as_slice(), .flags = term).unwrap();
+    let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [check, branch, jump].as_slice(), regs,
+        [done, slow].as_slice(), blocks, regs).unwrap();
+    f.set_block_contents(slow, [slow_check, back].as_slice(), regs,
+        [done].as_slice(), [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(done, [ret].as_slice(), regs, blocks, [entry, slow].as_slice(), regs).unwrap();
+    let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+        key: make_test_cgu_key(),
+        hydrate_group: HydrateGroupId.primary,
+        target: RegTargetConfig.x86_64_flurry_fast(),
+        features: IsaFeatureMask.x86_64_v3(),
+    }).unwrap();
+    let head = out.product.header.bb_layout.get(entry.index()).unwrap();
+    let hot = out.product.header.bb_layout.get(done.index()).unwrap();
+    let tail = out.product.header.bb_layout.get(slow.index()).unwrap();
+    std.panic.assert_eq(head.rel_offset + head.byte_len, hot.rel_offset);
+    std.panic.assert_eq(hot.rel_offset + hot.byte_len, tail.rel_offset);
+    if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let sec = sections.get_ref(0usize).unwrap().bytes.as_slice();
+        let start = hot.rel_offset.as(usize);
+        let end = (tail.rel_offset + tail.byte_len).as(usize);
+        std.panic.assert_eq(sec[start - 2usize].*, 0x74u8);
+        std.panic.assert_eq(start + sec[start - 1usize].*.as(usize), tail.rel_offset.as(usize));
+        std.panic.assert_eq(sec[end - 2usize].*, 0xEBu8);
+        std.panic.assert_eq(end + sec[end - 1usize].*.as(usize), start + 256usize);
+    } else {
+        std.panic.panic("expected native_sections");
     }
 }
 

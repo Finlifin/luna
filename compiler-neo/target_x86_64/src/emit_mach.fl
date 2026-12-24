@@ -99,10 +99,9 @@ where
     pub patch_point_count: usize,
 }
 
--- Keep terminal paths intact, including calls, return setup and edits.
--- A return inside a loop can execute at most once per invocation. Let
--- the continuing path fall through when the exit has explicit entry.
-fn detached_exit(func: *MachFunc<.A = FA, .allocator = fa>, bi: usize) -> bool
+-- Moving a block must preserve both the incoming and outgoing control
+-- transfers. Keep implicitly entered blocks and loop headers in place.
+fn detached_path(func: *MachFunc<.A = FA, .allocator = fa>, bi: usize) -> bool
 where
     FA: Type,
     requires FA :- Allocator,
@@ -114,24 +113,36 @@ where
     return false while insts.is_empty();
     let last = insts.len() - 1usize;
     let row? = func.inst_row(insts[last].*) else { return false; }
-    return false while not row.flags.is_terminator or not func.block_succ_slice(id).is_empty();
+    return false while not row.flags.is_terminator;
     let meta? = func.blocks.get(bi) else { return false; }
     return false while meta.align_bytes > 1u8 or meta.is_loop_header;
-    if row.opcode == X86MachOp.ret.code() {
-        return false while meta.loop_depth == 0u16;
-        let next? = func.blocks.get(bi + 1usize) else { return false; }
-        return false while next.loop_depth < meta.loop_depth or next.is_cold;
+    if row.opcode == X86MachOp.jmp.code() {
+        return false while not meta.is_cold;
     } else {
-        return false while row.opcode != X86MachOp.ud2.code() or not row.flags.is_cold;
+        return false while not func.block_succ_slice(id).is_empty();
+        if row.opcode == X86MachOp.ret.code() {
+            -- A return inside a loop runs at most once per invocation.
+            if not meta.is_cold {
+                return false while meta.loop_depth == 0u16;
+                let next? = func.blocks.get(bi + 1usize) else { return false; }
+                return false while next.loop_depth < meta.loop_depth or next.is_cold;
+            }
+        } else {
+            return false while row.opcode != X86MachOp.ud2.code() or not (meta.is_cold or row.flags.is_cold);
+        }
     }
     let prev? = MachBlockId.from_index(bi - 1usize) else { return false; }
     let before = func.block_inst_slice(prev);
     return false while before.is_empty();
     let tail? = func.inst_row(before[before.len() - 1usize].*) else { return false; }
-    return false while not tail.flags.is_terminator or tail.opcode != X86MachOp.jmp.code();
+    let end? = X86MachOp.from_code(tail.opcode) else { return false; }
+    return false while not tail.flags.is_terminator or not (end matches .jmp or .ud2 or .ret);
     for i in 0usize..last {
         let op? = func.inst_row(insts[i].*) else { return false; }
-        return false while op.flags.is_terminator;
+        continue while not op.flags.is_terminator;
+        return false while i + 1usize != last or row.opcode != X86MachOp.jmp.code();
+        let branch? = X86MachOp.from_code(op.opcode) else { return false; }
+        return false while not (branch matches .jcc_cc or .jcc_nz or .jcc_z);
     }
     true
 }
@@ -1275,24 +1286,31 @@ where
                         entry.destination = first;
                     } else {
                         shared_return = bi;
+                        entry.detached = true;
                     }
                 },
             }
-        } else if detached_exit(func, bi) {
+        } else if detached_path(func, bi) {
             entry.detached = true;
         }
         placement.set(bi, entry);
     }
+    -- A cold branch that rejoins the hot path needs an explicit jump.
+    -- Its physical successor is the next detached block, not the next
+    -- hot label in MachIR order.
     var following = n_blocks;
+    var next_cold = n_blocks;
     var rev = n_blocks;
     while rev > 0usize {
         rev -= 1usize;
         var entry = placement.get(rev).unwrap();
-        entry.following = following;
+        entry.following = if entry.detached { next_cold } else { following }
         if entry.destination != rev {
             entry.destination = label_root(placement.ref, entry.destination);
             bb_labels.set(rev, bb_labels.get(entry.destination).unwrap());
-        } else if not entry.detached {
+        } else if entry.detached {
+            next_cold = rev;
+        } else {
             following = rev;
         }
         placement.set(rev, entry);
@@ -1385,8 +1403,8 @@ where
         let bb_end = code.cur_offset_u32()! {
             e => return error X86CodegenErr.EncodeFailure(e),
         }
-        var bb_flags = if late { BB_FLAG_COLD } else { BB_FLAG_CAN_FALLTHROUGH }
-        if b_meta.is_cold {
+        var bb_flags = if late and entry.following == n_blocks { 0u16 } else { BB_FLAG_CAN_FALLTHROUGH }
+        if late or b_meta.is_cold {
             bb_flags = (bb_flags'bitvec or BB_FLAG_COLD'bitvec).as(u16);
         }
         if b_meta.is_loop_header {
