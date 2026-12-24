@@ -432,3 +432,55 @@ test private_waves_separate_dependencies_and_preserve_certificate_order {
         std.panic.assert_eq(flags.terminates, i < 4usize);
     }
 }
+
+test specialized_trait_view_tracks_the_selected_field_of_the_actual_parameter {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let f = fc.ref;
+    let subject = f.pool.alloc_term(RawTermTag.nominal_nullary, f.decls.add().raw_u32());
+    let ptr = TypeRef.pure_core(f.pool.alloc_term(RawTermTag.pointer, subject.raw_u32()));
+    let iface = f.decls.add();
+    let impl_id = f.decls.add();
+    let selected = f.strings.intern("selected").unwrap();
+    let other = f.strings.intern("other").unwrap();
+    let target = f.decls.add(.name = selected);
+    let sibling = f.decls.add(.name = other);
+    let chosen = f.decls.add(.name = selected);
+    let ignored = f.decls.add(.name = other);
+    std.panic.assert(f.decls.set_associated(iface, [target, sibling].as_slice()));
+    std.panic.assert(f.decls.set_associated(impl_id, [ignored, chosen].as_slice()));
+    var index = luna_fcu.ImplIndexBuilder.new();
+    std.panic.assert(index.add_for(f.pool, luna_fcu.ImplEntry {
+        impl_decl: impl_id, trait_decl: iface, subject: subject, phase: .runtime,
+    }));
+    f.impl_index.* = index.freeze();
+
+    var b = BodyIrBuilder.new(f.decls.add());
+    let _ = b.push_local(param(ptr)).unwrap();
+    let receiver = b.push_local(param(ptr)).unwrap();
+    let site = b.local_read(receiver).unwrap();
+    let body = b.finish(site).unwrap();
+    let root = places.Place { root: .param, ordinal: 0u32 }
+    var words = Vec<u32>.new();
+    let field = root.project(0u32, site).unwrap().pointee(site).unwrap();
+    let other_field = root.project(1u32, site).unwrap().pointee(site).unwrap();
+    places.Fact { action: .returned, place: field }.encode(words.ref);
+    std.panic.assert(f.decls.set_contract(chosen, words.as_slice()));
+    words.clear();
+    places.Fact { action: .returned, place: other_field }.encode(words.ref);
+    std.panic.assert(f.decls.set_contract(ignored, words.as_slice()));
+
+    var sig = signatures.Signature.empty();
+    let expected = places.Place { root: .param, ordinal: 1u32 }
+    var declared = expected;
+    declared.projection = target;
+    sig.returns.push(declared);
+    var pt = PerThread<f>.new(0u8);
+    var overlay = ImplOverlay.new();
+    pipeline.specialize_return_views(pt.ref, body.ref, overlay.ref, sig.ref).unwrap();
+    let allowed = field.rebase(expected, site).unwrap();
+    let wrong = other_field.rebase(expected, site).unwrap();
+    std.panic.assert(sig.returns.as_slice().contains(allowed.ref));
+    std.panic.assert(not sig.returns.as_slice().contains(wrong.ref));
+    std.panic.assert(not sig.returns.as_slice().contains(field.ref));
+    std.panic.assert(not sig.returns.as_slice().contains(expected.ref));
+}

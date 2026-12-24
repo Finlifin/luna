@@ -48,7 +48,8 @@ fn prepare(
     .private_group: bool = false,
     .assumptions: ?*BodyAssumptions = null,
 ) -> !VerifyErr LocalEvidence where quote fc: *Fcu {
-    let sig = Signature.read(fc, body.owner.*)!;
+    var sig = Signature.read(fc, body.owner.*)!;
+    specialize_return_views(pt, body, overlay, sig.ref)!;
     let graph = build_cfg(body)!;
     purity_stack.safety(fc, body, graph.ref, sig.ref)!;
     let is_verified = if fc.decls.source(body.owner.*) is src? do {
@@ -794,13 +795,13 @@ fn trait_method_is_read_only(
     )
 }
 
-fn empty_override(
+fn view_override(
     pt: *PerThread<fc>,
     overlay: *ImplOverlay,
     subject: luna_pool.TypeRef,
     iface: DeclId,
     member: DeclId,
-) -> !VerifyErr bool where quote fc: *Fcu {
+) -> !VerifyErr ?DeclId where quote fc: *Fcu {
     var inf = luna_pool.InferenceArena.new();
     var solver = luna_resolution.PtcSolver.new();
     let choice =
@@ -815,10 +816,10 @@ fn empty_override(
                 inf.ref,
                 solver.ref,
             );
-    let .selected(witness) = choice else { return false; }
+    let .selected(witness) = choice else { return null; }
     let owner = witness.kind match {
         .frozen_impl(d) or .mounted_named_impl(d) => d,
-        _ => return false,
+        _ => return null,
     }
     let implementation = fc.metadata(owner)! {
         _ => return error VerifyErr.CfgMalformed,
@@ -828,14 +829,79 @@ fn empty_override(
             _ => return error VerifyErr.CfgMalformed,
         }
         continue while conformance.member_for(fc, owner, iface, candidate)! != member;
-        let paths_opt = fc.forwarded_views(candidate)! {
-            _ => return error VerifyErr.CfgMalformed,
-        }
-        let paths? = paths_opt else { return false; }
-        let selected? = signatures.selected_projections(fc, paths.as_slice())! else { return false; }
-        return selected.is_empty();
+        return candidate;
     }
-    false
+    null
+}
+
+fn empty_override(
+    pt: *PerThread<fc>,
+    overlay: *ImplOverlay,
+    subject: luna_pool.TypeRef,
+    iface: DeclId,
+    member: DeclId,
+) -> !VerifyErr bool where quote fc: *Fcu {
+    let candidate? = view_override(pt, overlay, subject, iface, member)! else { return false; }
+    let paths_opt = fc.forwarded_views(candidate)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let paths? = paths_opt else { return false; }
+    let selected? = signatures.selected_projections(fc, paths.as_slice())! else { return false; }
+    selected.is_empty()
+}
+
+-- A generic return qualifier names a particular trait view. After re-elaboration
+-- the receiver may be concrete and calls through its witness then return actual
+-- field paths. Expand the very same view on the specialized formal without ever
+-- authorizing the full receiver or a sibling projection.
+fn specialize_return_views(
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    sig: *Signature,
+) -> !VerifyErr void where quote fc: *Fcu {
+    let original = sig.returns.len();
+    for i in 0usize..original {
+        var base = sig.returns.get(i).unwrap();
+        let member? = base.projection else { continue; }
+        continue while base.root != .param or base.depth != 0u32 or base.carried;
+        let locals = body.locals_slice();
+        var ordinal = 0u32;
+        for j in 0usize..locals.len() {
+            let arg = locals[j].*;
+            continue while not arg.is_param or arg.is_env_param;
+            if ordinal != base.ordinal {
+                ordinal += 1u32;
+                continue;
+            }
+            break while arg.ty.has_runtime_env();
+            let subject? = pointer_subject(fc, arg.ty.core) else { break; }
+            break while not luna_pool.all_closed(fc.pool, [subject.core].as_slice());
+            let iface? = owning_trait(fc, member) else { break; }
+            let candidate? = view_override(pt, overlay, subject, iface, member)! else { break; }
+            base.projection = null;
+            append_return_view(fc, candidate, base, sig.returns)!;
+            break;
+        }
+    }
+}
+
+fn append_return_view(fc: *Fcu, candidate: DeclId, base: Place, out: *Vec<Place>) -> !VerifyErr void {
+    let site = ExprId.new(0u32).unwrap();
+    let paths_opt = fc.forwarded_views(candidate)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    if paths_opt is paths? do {
+        let roots? = signatures.selected_projections(fc, paths.as_slice())! else { return; }
+        for i in 0usize..roots.len() {
+            out.push(roots.get(i).unwrap().rebase(base, site)!);
+        }
+    } else {
+        var roots = Vec<Place>.new();
+        if (signatures.append_concrete_returned(fc, candidate, base, site, roots.ref)!) {
+            out.extend_from_slice(roots.as_slice());
+        }
+    }
 }
 
 fn draft_trait_effect_members(fc: *Fcu, trait_decl: DeclId, draft: *oracle.Draft) -> ?Vec<DeclId> {
