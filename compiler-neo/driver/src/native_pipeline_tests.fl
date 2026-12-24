@@ -555,6 +555,9 @@ test native_opt_inherited_immutable_float_inputs {
     let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
     let dump = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
     std.panic.assert_eq(dump.exit_code, 0i32);
+    let (_, rest) = dump.payload.as_str().split_once("(flow-graph (symbol \"sample\")").unwrap();
+    let (host, _) = rest.split_once("(flow-graph ").unwrap();
+    std.panic.assert(host.contains("(op theta_loop)"));
     let (_, bound) = dump.payload.as_str().split_once("(flow-graph (symbol \"flurry_bound_").unwrap();
     let (before, loop_body) = bound.split_once("(op theta_loop)").unwrap();
     -- Only the subtraction and multiplication forming scale are invariant.

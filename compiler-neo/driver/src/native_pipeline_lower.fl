@@ -1020,7 +1020,8 @@ where
                 let last = effect_synth.synth_units.len() - 1usize;
                 let _ = effect_synth.synth_units.swap(ai, last);
                 var arm = effect_synth.synth_units.pop().unwrap();
-                native_inline.inline_bound_arm(fc.pool, helper.ref, arm.ref, flow_features)!;
+                let _ = native_inline.inline_private_effect(fc.pool, helper.ref, arm.ref, flow_features)!;
+                pre_inline_clean_flow(helper.graph.ref, .max_opt, .fc = fc)!;
                 effect_synth.synth_units.push(arm);
                 let _ = effect_synth.synth_units.swap(ai, last);
             } else {
@@ -1038,6 +1039,18 @@ where
     }
 
     -- Phase 2B: Post-inline mid-end optimization in deterministic order.
+    var loop_positions = std.collections.HashMap<SymId, usize>.new();
+    for i in 0usize..effect_synth.synth_units.len() {
+        let item = effect_synth.synth_units[i];
+        continue while item.bound_arm.*.is_none();
+        for j in 0usize..item.graph.node_count() {
+            let hot = item.graph.hot_row(FlowNodeId.from_index(j).unwrap()).unwrap();
+            if not hot.flags.is_dead and hot.op == .theta_loop {
+                let _ = loop_positions.insert(item.sym.*, i);
+                break;
+            }
+        }
+    }
     metas.reverse();
     flows.reverse();
     var lowered = Vec<LoweredFlowUnit>.with_capacity(metas.len());
@@ -1055,6 +1068,34 @@ where
             }
         }
         var imports = m.import_syms;
+        var deps = m.dep_summary_hashes;
+        var frame = m.frame_est_bytes;
+        if prof == .max_opt and m.inline_hint != .cold and not loop_positions.is_empty() {
+            -- One pass over the original import prefix. Never feed newly
+            -- exposed nested callees back into this round.
+            var host = SyntheticFlowUnit {
+                sym: m.sym, graph: flow, import_syms: imports, call_facts: m.call_facts, is_rt_helper: false,
+            }
+            host.call_facts.local_frame_est_bytes = frame;
+            for j in 0usize..host.import_syms.len() {
+                let sym = host.import_syms.get(j).unwrap();
+                let pos? = loop_positions.get(sym) else { continue; }
+                let last = effect_synth.synth_units.len() - 1usize;
+                let _ = effect_synth.synth_units.swap(pos, last);
+                var producer = effect_synth.synth_units.pop().unwrap();
+                if native_inline.inline_private_effect(
+                    fc.pool, host.ref, producer.ref, flow_features,
+                    .loop_callee = true, .ceiling = plan.max_frame_bytes,
+                )! is digest? do {
+                    deps.push(digest);
+                }
+                effect_synth.synth_units.push(producer);
+                let _ = effect_synth.synth_units.swap(pos, last);
+            }
+            frame = host.call_facts.local_frame_est_bytes;
+            flow = host.graph;
+            imports = host.import_syms;
+        }
         if backend == .max_opt and prof == .max_opt {
             native_finite.fold_byte_selections(fc, flow.ref, imports.ref, rodata.ref, .unit = units[m.unit_idx])!;
         }
@@ -1064,7 +1105,7 @@ where
             prof,
             req_features,
             .self_sym_raw = self_imp_idx,
-            .frame_est_bytes = m.frame_est_bytes,
+            .frame_est_bytes = frame,
             .fc = fc,
         )!;
         lowered
@@ -1079,7 +1120,7 @@ where
                     flow: flow,
                     import_syms: imports,
                     call_facts: m.call_facts,
-                    dep_summary_hashes: m.dep_summary_hashes,
+                    dep_summary_hashes: deps,
                 },
             );
     }
