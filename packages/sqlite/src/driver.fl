@@ -1,0 +1,358 @@
+use database.{Connection, Executor, IsolationLevel, RowAccessor, RowCursor, SqlErr, SqlParamSink, SqlValueRef, Transaction}
+use std.ffi.{CStr, c, with_cstr}
+use std.prelude.*;
+
+const Api: Type = c.StaticLink {
+    "sqlite3",
+    sqlite3_open: fn(usize, usize) -> i32,
+    sqlite3_close_v2: fn(usize) -> i32,
+    sqlite3_prepare_v2: fn(usize, usize, i32, usize, usize) -> i32,
+    sqlite3_finalize: fn(usize) -> i32,
+    sqlite3_step: fn(usize) -> i32,
+    sqlite3_bind_parameter_count: fn(usize) -> i32,
+    sqlite3_bind_parameter_name: fn(usize, i32) -> usize,
+    sqlite3_bind_null: fn(usize, i32) -> i32,
+    sqlite3_bind_int64: fn(usize, i32, i64) -> i32,
+    sqlite3_bind_double: fn(usize, i32, f64) -> i32,
+    sqlite3_bind_text: fn(usize, i32, usize, i32, usize) -> i32,
+    sqlite3_bind_blob: fn(usize, i32, usize, i32, usize) -> i32,
+    sqlite3_column_count: fn(usize) -> i32,
+    sqlite3_column_name: fn(usize, i32) -> usize,
+    sqlite3_column_type: fn(usize, i32) -> i32,
+    sqlite3_column_int64: fn(usize, i32) -> i64,
+    sqlite3_column_double: fn(usize, i32) -> f64,
+    sqlite3_column_text: fn(usize, i32) -> usize,
+    sqlite3_column_blob: fn(usize, i32) -> usize,
+    sqlite3_column_bytes: fn(usize, i32) -> i32,
+    sqlite3_changes64: fn(usize) -> i64,
+    sqlite3_total_changes64: fn(usize) -> i64,
+    sqlite3_next_stmt: fn(usize, usize) -> usize,
+    sqlite3_errcode: fn(usize) -> i32,
+    sqlite3_get_autocommit: fn(usize) -> i32,
+} match {
+    t! => t,
+    error _ => builtin.compiler.compile_error("invalid SQLite ABI"),
+}
+
+pub struct Db {
+    handle: usize,
+}
+
+pub fn open(path: str) -> !SqlErr Db {
+    var handle = 0usize;
+
+    -- SQLite copies the terminated filename and initializes the local out parameter.
+    let out = handle.ref;
+    let rc = with_cstr(path, |p| unsafe { Api.sqlite3_open(p.addr(), out.addr()) })! {
+        _ => return error SqlErr.InvalidText,
+    }
+    let db = Db { handle: handle }
+    return error SqlErr.ConnectionFailed while rc != 0i32 or handle == 0usize;
+    db
+}
+
+impl Drop for Db {
+    fn drop(*self) {
+        -- The sole owner releases the handle, including partially opened databases.
+        if self.handle.* != 0usize {
+            let _ = unsafe { Api.sqlite3_close_v2(self.handle.*) }
+        }
+    }
+}
+
+fn failure(rc: i32) -> SqlErr {
+    (rc % 256i32) match {
+        1i32 => .SyntaxError,
+        5i32 or 6i32 => .Busy,
+        7i32 => .DriverOutOfMemory,
+        19i32 => .ConstraintViolation,
+        20i32 => .TypeMismatch,
+        25i32 => .InvalidParameter,
+        _ => .QueryFailed,
+    }
+}
+
+enum Phase {
+    binding,
+    row,
+    done,
+    failed,
+}
+
+derive Clone, Copy, Eq for Phase;
+
+pub struct Cursor {
+    stmt: usize,
+    db: usize,
+    phase: Phase,
+    bound: usize,
+    changed: u64,
+    before: i64,
+    autocommit: i32,
+}
+
+fn compile(db: usize, sql: str) -> !SqlErr Cursor {
+    return error SqlErr.SyntaxError while sql.is_empty() or sql.len() > 2147483647usize;
+    for i in 0usize..sql.len() {
+        return error SqlErr.InvalidText while sql.byte(i.as(u64)) == 0u8;
+    }
+    var stmt = 0usize;
+    var tail = 0usize;
+
+    -- The length is in bytes. SQLite copies the SQL and returns a tail within that slice.
+    let start = unsafe { sql.ptr().addr() }
+    let rc = unsafe { Api.sqlite3_prepare_v2(db, start, sql.len().as(i32), stmt.ref.addr(), tail.ref.addr()) }
+    return error failure(rc) while rc != 0i32;
+    return error SqlErr.SyntaxError while stmt == 0usize;
+    let cursor = Cursor {
+        stmt: stmt,
+        db: db,
+        phase: .binding,
+        bound: 0usize,
+        changed: 0u64,
+        before: 0i64,
+        autocommit: unsafe { Api.sqlite3_get_autocommit(db) },
+    }
+    for i in (tail - start)..sql.len() {
+        let b = sql.byte(i.as(u64));
+        return error SqlErr.SyntaxError while b != 32u8 and b != 9u8 and b != 10u8 and b != 13u8;
+    }
+    cursor
+}
+
+impl Executor<.sqlite> for Db {
+    assoc Cursor: Type = driver.Cursor;
+
+    fn prepare(*self, sql: str) -> &self !SqlErr driver.Cursor {
+        -- Only the transaction may execute while autocommit is disabled.
+        return error SqlErr.InvalidState while unsafe { Api.sqlite3_get_autocommit(self.handle.*) } == 0i32;
+        compile(self.handle.*, sql)
+    }
+}
+
+impl Cursor {
+    fn finish(*self) -> i32 {
+        let s = self.stmt.*;
+        self.stmt.* = 0usize;
+
+        -- Take the sole statement handle once, including on step failure.
+        unsafe { Api.sqlite3_finalize(s) }
+    }
+
+    pub fn parameter_name(*self, index: usize) -> &self ?CStr {
+        return null while index >= self.parameter_count();
+
+        -- The prepared statement owns the NUL-terminated name.
+        let p = unsafe { Api.sqlite3_bind_parameter_name(self.stmt.*, index.as(i32) + 1i32) }
+        return null while p == 0usize;
+        let name = unsafe { CStr.from_ptr(builtin.mem.raw_ptr(u8, p)) }
+        name
+    }
+}
+
+impl Drop for Cursor {
+    fn drop(*self) {
+        if self.stmt.* != 0usize {
+            -- An earlier step error has already been reported to the caller.
+            let _ = self.finish();
+        }
+    }
+}
+
+impl SqlParamSink for Cursor {
+    fn parameter_count(*self) -> usize {
+        -- The statement is live through the borrow.
+        unsafe { Api.sqlite3_bind_parameter_count(self.stmt.*).as(usize) }
+    }
+
+    fn bind(*self, index: usize, value: SqlValueRef) -> !SqlErr void {
+        return error SqlErr.InvalidState while self.phase.* != .binding;
+        return error SqlErr.InvalidParameter while index != self.bound.* or index >= self.parameter_count();
+        let slot = index.as(i32) + 1i32;
+        let s = self.stmt.*;
+
+        -- SQLITE_TRANSIENT copies the complete data within the call, including embedded zeros.
+        let rc = unsafe {
+            value match {
+                .null_val => Api.sqlite3_bind_null(s, slot),
+                .bool_val(v) => Api.sqlite3_bind_int64(s, slot, v.select(1i64, 0i64)),
+                .i64_val(v) => Api.sqlite3_bind_int64(s, slot, v),
+                .f64_val(v) => Api.sqlite3_bind_double(s, slot, v),
+                .text_val(v) => {
+                    return error SqlErr.InvalidParameter while v.len() > 2147483647usize;
+                    let p = if v.is_empty() { " ".ptr().addr() } else { v.ptr().addr() }
+                    Api.sqlite3_bind_text(s, slot, p, v.len().as(i32), usize.MAX)
+                },
+                .bytes_val(v) => {
+                    return error SqlErr.InvalidParameter while v.len() > 2147483647usize;
+                    let p = if v.is_empty() { " ".ptr().addr() } else { v.as_addr() }
+                    Api.sqlite3_bind_blob(s, slot, p, v.len().as(i32), usize.MAX)
+                },
+            }
+        }
+        return error failure(rc) while rc != 0i32;
+        self.bound.* += 1usize;
+    }
+}
+
+impl RowCursor for Cursor {
+    fn advance(*self) -> !SqlErr bool {
+        return false while self.phase.* == .done;
+        return error SqlErr.InvalidState while self.phase.* == .failed;
+        return error SqlErr.InvalidParameter while self.bound.* != self.parameter_count();
+
+        -- A statement retains its connection until finalize. Never step a failed statement again.
+        if unsafe { Api.sqlite3_get_autocommit(self.db.*) } != self.autocommit.* {
+            self.phase.* = .failed;
+            return error SqlErr.TransactionAborted;
+        }
+        if self.phase.* == .binding {
+            self.before.* = unsafe { Api.sqlite3_total_changes64(self.db.*) }
+        }
+        let rc = unsafe { Api.sqlite3_step(self.stmt.*) }
+        rc match {
+            100i32 => {
+                self.phase.* = .row;
+                true
+            },
+            101i32 => {
+                self.phase.* = .done;
+                if unsafe { Api.sqlite3_total_changes64(self.db.*) } != self.before.* {
+                    self.changed.* = unsafe { Api.sqlite3_changes64(self.db.*).as(u64) }
+                }
+                false
+            },
+            _ => {
+                self.phase.* = .failed;
+                error failure(rc)
+            },
+        }
+    }
+
+    fn affected(*self) -> !SqlErr u64 {
+        return error SqlErr.InvalidState while self.phase.* != .done;
+        self.changed.*
+    }
+
+    fn close(self) -> !SqlErr void {
+        let rc = self.finish();
+        return error failure(rc) while rc != 0i32;
+    }
+}
+
+impl RowAccessor for Cursor {
+    fn column_count(*self) -> usize {
+        -- The statement is live through the borrow.
+        unsafe { Api.sqlite3_column_count(self.stmt.*).as(usize) }
+    }
+
+    fn column_index(*self, name: str) -> ?usize {
+        var found: ?usize = null;
+        for i in 0usize..self.column_count() {
+            -- Column names are NUL-terminated and live until reprepare or finalize.
+            let p = unsafe { Api.sqlite3_column_name(self.stmt.*, i.as(i32)) }
+            return null while p == 0usize;
+            let key = unsafe { CStr.from_ptr(builtin.mem.raw_ptr(u8, p)) }
+            let label = key.to_str()! {
+                _ => return null,
+            }
+            if label == name {
+                return null while found.is_some();
+                found = i;
+            }
+        }
+        found
+    }
+
+    fn column_value(*self, index: usize) -> &self !SqlErr SqlValueRef {
+        return error SqlErr.InvalidState while self.phase.* != .row;
+        return error SqlErr.ColumnNotFound while index >= self.column_count();
+        let s = self.stmt.*;
+        let i = index.as(i32);
+
+        -- Access only the native storage class so a later read cannot convert a borrowed cell.
+        unsafe {
+            let kind = Api.sqlite3_column_type(s, i);
+            kind match {
+                1i32 => SqlValueRef.i64_val(Api.sqlite3_column_int64(s, i)),
+                2i32 => SqlValueRef.f64_val(Api.sqlite3_column_double(s, i)),
+                5i32 => SqlValueRef.null_val,
+                _ => {
+                    let p = if kind == 3i32 { Api.sqlite3_column_text(s, i) } else { Api.sqlite3_column_blob(s, i) }
+                    return error SqlErr.DriverOutOfMemory while p == 0usize and Api.sqlite3_errcode(self.db.*) == 7i32;
+                    let len = Api.sqlite3_column_bytes(s, i).as(usize);
+                    let bytes = if len == 0usize { Slice<u8>.empty() } else { Slice<u8>.from_raw_parts(p, len) }
+                    return SqlValueRef.bytes_val(bytes) while kind == 4i32;
+                    return SqlValueRef.text_val("") while len == 0usize;
+                    builtin.text.validate_utf8(bytes)! {
+                        _ => return error SqlErr.InvalidText,
+                    }
+                    SqlValueRef.text_val(builtin.mem.borrow_str<u8>(bytes.ptr(), p, len))
+                },
+            }
+        }
+    }
+}
+
+pub struct Tx {
+    db: *Db,
+}
+
+fn control(db: usize, sql: str) -> !SqlErr void {
+    var cursor = compile(db, sql)!;
+    return error SqlErr.InvalidState while cursor.advance()!;
+    cursor.close()
+}
+
+impl Connection<.sqlite> for Db {
+    assoc Tx: Type = driver.Tx;
+
+    fn begin_tx(*self, isolation: IsolationLevel) -> &self !SqlErr driver.Tx {
+        return error SqlErr.UnsupportedIsolation while isolation != .serializable;
+
+        -- A previously prepared cursor must not enter a new transaction implicitly.
+        let db = self.handle.*;
+        return error SqlErr.Busy while unsafe { Api.sqlite3_next_stmt(db, 0usize) } != 0usize;
+        return error SqlErr.InvalidState while unsafe { Api.sqlite3_get_autocommit(db) } == 0i32;
+        control(db, "BEGIN")!;
+        driver.Tx { db: self }
+    }
+}
+
+impl Executor<.sqlite> for Tx {
+    assoc Cursor: Type = driver.Cursor;
+
+    fn prepare(*self, sql: str) -> &self !SqlErr driver.Cursor {
+        let db = self.db.*.handle.*;
+
+        -- SQLite may have automatically aborted a transaction on a prior error.
+        return error SqlErr.TransactionAborted while unsafe { Api.sqlite3_get_autocommit(db) } != 0i32;
+        compile(db, sql)
+    }
+}
+
+impl Transaction<.sqlite> for Tx {
+    fn commit(self) -> !SqlErr void {
+        let db = self.db.handle.*;
+
+        -- An unfinished statement may still yield rows or fail.
+        return error SqlErr.Busy while unsafe { Api.sqlite3_next_stmt(db, 0usize) } != 0usize;
+        return error SqlErr.TransactionAborted while unsafe { Api.sqlite3_get_autocommit(db) } != 0i32;
+        control(db, "COMMIT")!;
+    }
+
+    fn rollback(self) -> !SqlErr void {
+        control(self.db.handle.*, "ROLLBACK")!;
+    }
+}
+
+impl Drop for Tx {
+    fn drop(*self) {
+        let db = self.db.*.handle.*;
+
+        -- During cleanup a failed rollback leaves the connection gated by autocommit.
+        if unsafe { Api.sqlite3_get_autocommit(db) } == 0i32 {
+            let _ = control(db, "ROLLBACK");
+        }
+    }
+}

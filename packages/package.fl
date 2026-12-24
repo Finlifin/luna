@@ -71,6 +71,7 @@ pub const UMBRELLA = {
         "codec_base",
         "json_kit",
         "json_kit_neo",
+        "sqlite",
         "toml_cfg",
         "yaml_kit",
         "csv_kit",
