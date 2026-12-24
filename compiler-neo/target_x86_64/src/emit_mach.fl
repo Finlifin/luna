@@ -1092,8 +1092,8 @@ where
             }
         }
         continue while reuse_flags and pos + 3usize == n_inst;
-        if pos + 3usize == n_inst {
-            if memory_compare is cmp? do {
+        if memory_compare is cmp? do {
+            if pos == cmp.position {
                 if cmp.load.from_edit { try_emit_memory_compare(code, cmp)!; }
                 scratch = ScalarScratch {}
                 reloads.known = 0u32;
@@ -1122,8 +1122,8 @@ where
                 }
             }
         }
-        if pos + 4usize == n_inst {
-            if memory_compare is cmp? do {
+        if memory_compare is cmp? do {
+            if pos + 1usize == cmp.position {
                 if not cmp.load.from_edit {
                     try_emit_memory_compare(code, cmp)!;
                     continue;

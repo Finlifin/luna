@@ -11,7 +11,7 @@ use errors.{X86CodegenErr, X86EncodeErr}
 use isa.{encode_mem_operand, fits_i8}
 use isel.X86MachOp;
 use luna_mach_ir.{MachBlockId, MachFunc, MachInstId, edit_range}
-use regs.{Gpr64, MemAddr, Scale}
+use regs.{CondCode, Gpr64, MemAddr, Scale}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -33,6 +33,7 @@ enum CompareUse {
 derive Copy, Clone for CompareUse;
 
 struct MemoryCompare {
+    position: usize,
     load: BranchLoad,
     operand: CompareUse,
 }
@@ -117,7 +118,10 @@ where FA :- Allocator, quote fa: lift *FA
 {
     let n = insts.len();
     return null while n < 3usize;
-    let pos = n - 3usize;
+    let succs = func.block_succ_slice(block);
+    let triple = succs.len() == 3usize;
+    return null while triple and n < 4usize;
+    let pos = if triple { n - 4usize } else { n - 3usize }
     let id = insts[pos].*;
     let row = func.inst_row(id)?;
     let op = X86MachOp.from_code(row.opcode)?;
@@ -132,17 +136,36 @@ where FA :- Allocator, quote fa: lift *FA
         or row.flags.has_mem_write or row.flags.has_side_effect or row.flags.is_call or row.flags.is_terminator;
     let pair = terminal_pair(func, insts)?;
     let load = adjacent_load(func, index, block, insts, pos)?;
-    return null while load.bits != bits or load.reg == .rbp or load.reg == .rsp;
+    return null while load.reg == .rbp or load.reg == .rsp or pair.taken == pair.fall;
     -- The dataflow proof uses the CFG, while the encoder follows
     -- operands. Require those two views of the successors to agree.
-    let succs = func.block_succ_slice(block);
-    return null while succs.len() != 2usize or pair.taken == pair.fall;
-    return null while not ((succs[0usize].* == pair.taken and succs[1usize].* == pair.fall)
-        or (succs[1usize].* == pair.taken and succs[0usize].* == pair.fall));
+    if triple {
+        -- CMP against one partitions a zero-extended load into zero,
+        -- one and larger values. The two branches only read CF and ZF.
+        return null while op != .cmp_ri32 or load.from_edit;
+        let branch = insts[pos + 1usize].*;
+        let first = func.inst_row(branch)?;
+        let args = func.inst_operands(branch);
+        return null while first.opcode != X86MachOp.jcc_cc.code() or not first.flags.is_terminator
+            or not first.flags.uses_flags or first.flags.defs_flags
+            or args.len() != 2usize or args[1usize].role.* != .imm32;
+        let dest = args[0usize].*.as_block()?;
+        return null while dest.index() >= func.block_count() or dest == pair.taken or dest == pair.fall
+            or succs[0usize].* != dest or succs[1usize].* != pair.taken or succs[2usize].* != pair.fall;
+        let cc = args[1usize].payload.*;
+        return null while not ((cc == CondCode.b.raw_u8().as(u32) and pair.cc == .e)
+            or (cc == CondCode.e.raw_u8().as(u32) and pair.cc == .b));
+    } else {
+        return null while succs.len() != 2usize or load.bits != bits;
+        return null while not ((succs[0usize].* == pair.taken and succs[1usize].* == pair.fall)
+            or (succs[1usize].* == pair.taken and succs[0usize].* == pair.fall));
+    }
     let bit = load.reg.bit_mask().as(u16);
-    for dest in [pair.taken, pair.fall] {
+    for i in 0usize..succs.len() {
+        let dest = succs[i].*;
         return null while builtin.math.bit_and(live_in[dest.index()].*, bit) != 0u16
-            or has_edge_copies_for(func, block, dest);
+            or has_edge_copies_for(func, block, dest)
+            or (load.bits != bits and not kills_incoming_flags(func, dest));
     }
     for i in (pos + 1usize)..n {
         return null while has_non_noop_edit_at(func, index, block, i, true)
@@ -152,8 +175,9 @@ where FA :- Allocator, quote fa: lift *FA
     return null while args.len() != 2usize or not args[0usize].*.is_use();
     let left = preg_to_gpr(operand_phys_reg(func, args[0usize].*)?)?;
     if op matches .cmp_ri32 or .cmp_ri32_w32 or .cmp_ri8 or .cmp_ri16 {
-        return null while left != load.reg or args[1usize].role.* != .imm32;
-        return MemoryCompare { load: load, operand: .immediate(args[1usize].payload.*'bitvec.as(i32)) }
+        return null while left != load.reg or args[1usize].role.* != .imm32
+            or (triple and args[1usize].payload.* != 1u32);
+        return MemoryCompare { position: pos, load: load, operand: .immediate(args[1usize].payload.*'bitvec.as(i32)) }
     }
     return null while not args[1usize].*.is_use();
     let right = preg_to_gpr(operand_phys_reg(func, args[1usize].*)?)?;
@@ -162,11 +186,11 @@ where FA :- Allocator, quote fa: lift *FA
         -- to die on both arms because TEST leaves AF undefined.
         return null while left != load.reg or right != load.reg
             or not kills_incoming_flags(func, pair.taken) or not kills_incoming_flags(func, pair.fall);
-        return MemoryCompare { load: load, operand: .immediate(0i32) }
+        return MemoryCompare { position: pos, load: load, operand: .immediate(0i32) }
     }
     return null while left == right;
-    return MemoryCompare { load: load, operand: .memory_left(right) } while left == load.reg;
-    return MemoryCompare { load: load, operand: .memory_right(left) } while right == load.reg;
+    return MemoryCompare { position: pos, load: load, operand: .memory_left(right) } while left == load.reg;
+    return MemoryCompare { position: pos, load: load, operand: .memory_right(left) } while right == load.reg;
     null
 }
 

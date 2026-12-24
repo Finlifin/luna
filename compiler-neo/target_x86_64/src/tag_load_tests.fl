@@ -1,0 +1,102 @@
+use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use isel.X86MachOp;
+use luna_base.SymId;
+use luna_mach_ir.{EdgeCopy, MachBlockId, MachFunc, MachInstFlags, MachOperand, PReg, PhysLoc, VReg}
+use luna_pipeline.HydrateGroupId;
+use regs.CondCode;
+use std.prelude.*;
+use tests.{assert_bytes_eq, make_test_cgu_key}
+
+test tag_compare_checks_all_three_edges_before_narrowing_the_load {
+    for mode in 0usize..9usize {
+        let word = mode == 1usize;
+        let reversed = mode == 2usize;
+        let signed = mode == 3usize;
+        let wrong_constant = mode == 4usize;
+        let edge_copy = mode == 5usize;
+        let live_flags = mode == 6usize;
+        let live_reg = mode == 7usize;
+        let volatile = mode == 8usize;
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let first = f.add_block().unwrap();
+        let second = f.add_block().unwrap();
+        let miss = f.add_block().unwrap();
+        let ptr = f.new_vreg(.gpr64).unwrap();
+        let tmp = f.new_vreg(.gpr64).unwrap();
+        let r9 = PhysLoc.from_reg(PReg.gp(9u8).unwrap());
+        f.assign_vreg(ptr, PhysLoc.from_reg(PReg.gp(7u8).unwrap())).unwrap();
+        f.assign_vreg(tmp, r9).unwrap();
+        var memory = MachInstFlags.empty();
+        memory.has_mem_read = true;
+        memory.has_side_effect = volatile;
+        let load_op = if word { X86MachOp.movzx_r64_m16 } else { X86MachOp.movzx_r64_m8 }
+        let load = f.push_inst(load_op.code(), [
+            MachOperand.def_reg(tmp, .gpr64), MachOperand.use_reg(ptr, .gpr64), MachOperand.imm_i32(8i32),
+        ].as_slice(), .flags = memory).unwrap();
+        let x = MachOperand.use_reg(tmp, .gpr64);
+        var cmp = MachInstFlags.empty();
+        cmp.defs_flags = true;
+        let check = f.push_inst(X86MachOp.cmp_ri32.code(), [
+            x, MachOperand.imm_i32(if wrong_constant { 257i32 } else { 1i32 }),
+        ].as_slice(), .flags = cmp).unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        var cond = term;
+        cond.uses_flags = true;
+        let below = if signed { CondCode.l } else { CondCode.b }
+        let cc1 = if reversed { CondCode.e } else { below }
+        let cc2 = if reversed { below } else { CondCode.e }
+        let left = f.push_inst(X86MachOp.jcc_cc.code(), [
+            MachOperand.branch_target(first), MachOperand.imm_i32(cc1.raw_u8().as(i32)),
+        ].as_slice(), .flags = cond).unwrap();
+        let right = f.push_inst(X86MachOp.jcc_cc.code(), [
+            MachOperand.branch_target(second), MachOperand.imm_i32(cc2.raw_u8().as(i32)),
+        ].as_slice(), .flags = cond).unwrap();
+        let fallback = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(miss)].as_slice(), .flags = term).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(entry, [load, check, left, right, fallback].as_slice(), regs,
+            [first, second, miss].as_slice(), blocks, regs).unwrap();
+        if edge_copy {
+            f.record_edge_copy(EdgeCopy {
+                from_block: entry, to_block: first, reg_class: .gpr64,
+                src: r9, dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
+            });
+        }
+        for dest in [first, second, miss] {
+            let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+            if dest == miss and live_reg {
+                let take = f.push_inst(X86MachOp.test_rr64.code(), [x, x].as_slice(), .flags = cmp).unwrap();
+                f.set_block_contents(dest, [take, ret].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+            } else if dest == second and live_flags {
+                let result = f.new_vreg(.gpr64).unwrap();
+                f.assign_vreg(result, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+                var flags = MachInstFlags.empty();
+                flags.uses_flags = true;
+                let take = f.push_inst(X86MachOp.setcc_r8.code(), [
+                    MachOperand.def_reg(result, .gpr64), MachOperand.imm_i32(CondCode.s.raw_u8().as(i32)),
+                ].as_slice(), .flags = flags).unwrap();
+                f.set_block_contents(dest, [take, ret].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+            } else {
+                f.set_block_contents(dest, [ret].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+            }
+        }
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary,
+        }).unwrap();
+        let start = out.product.header.bb_layout.get(entry.index()).unwrap().rel_offset.as(usize);
+        let .native_sections { sections, ... } = out.product.payload.ref else {
+            std.panic.panic("expected native code");
+        }
+        let b = sections[0usize].bytes.as_slice();
+        if word {
+            assert_bytes_eq(b.slice(start, start + 5usize).unwrap(), [0x66u8, 0x83u8, 0x7Fu8, 8u8, 1u8].as_slice());
+        } else if mode < 3usize {
+            assert_bytes_eq(b.slice(start, start + 4usize).unwrap(), [0x80u8, 0x7Fu8, 8u8, 1u8].as_slice());
+        } else {
+            assert_bytes_eq(b.slice(start, start + 4usize).unwrap(), [0x44u8, 0x0Fu8, 0xB6u8, 0x4Fu8].as_slice());
+        }
+    }
+}
