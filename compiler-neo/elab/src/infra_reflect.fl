@@ -108,6 +108,39 @@ fn kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool = luna_resolution.type_kind(fc,
 
 fn qualified(tag: RawTermTag, axis: u32) -> ?bool = luna_resolution.type_qualifier(tag, axis);
 
+fn member_nodes(input: UnitInput, owner: DeclId, variants: bool) -> ?Vec<luna_hir.HirNodeId> {
+    let file? = input.for_decl(owner) else { return null; }
+    let item? = file.owner(owner) else { return null; }
+    var nodes = Vec<luna_hir.HirNodeId>.new();
+    if variants {
+        return null while item.item_tag != .enum_def;
+        infra_headers.leaves(file, item.node, nodes.ref, 0u32)! {
+            _ => return null,
+        }
+    } else {
+        return null while item.item_tag != .struct_def;
+        for i in 0usize..file.hir.node(item.node).unwrap().children.len_usize() {
+            let field = file.hir.child(item.node, i).unwrap();
+            if file.hir.element(field) matches .clause(.field)? {
+                nodes.push(field);
+            }
+        }
+    }
+    nodes
+}
+
+-- A member attribute may read an instance argument, including a type
+-- carrying quotes. Only the all-empty list follows from the shape alone.
+fn unannotated_members(fc: *Fcu, input: UnitInput, subject: TermId, variants: bool) -> bool {
+    let owner? = head(fc, subject) else { return false; }
+    let file? = input.for_decl(owner) else { return false; }
+    let nodes? = member_nodes(input, owner, variants) else { return false; }
+    for i in 0usize..nodes.len() {
+        return false while not file.hir.member_attrs_of(nodes.get(i).unwrap()).is_empty();
+    }
+    true
+}
+
 -- Attributes share the ordinals of the field and variant queries. In
 -- particular, group declarations have no row and an unannotated member
 -- still contributes an empty Object.
@@ -119,22 +152,7 @@ fn member_attributes(
     variants: bool,
 ) -> HostObserveReply where quote fc: *Fcu {
     let file? = input.for_decl(owner) else { return failed(); }
-    let item? = file.owner(owner) else { return failed(); }
-    var nodes = Vec<luna_hir.HirNodeId>.new();
-    if variants {
-        return failed() while item.item_tag != .enum_def;
-        infra_headers.leaves(file, item.node, nodes.ref, 0u32)! {
-            _ => return failed(),
-        }
-    } else {
-        return failed() while item.item_tag != .struct_def;
-        for i in 0usize..file.hir.node(item.node).unwrap().children.len_usize() {
-            let field = file.hir.child(item.node, i).unwrap();
-            if file.hir.element(field) matches .clause(.field)? {
-                nodes.push(field);
-            }
-        }
-    }
+    let nodes? = member_nodes(input, owner, variants) else { return failed(); }
     return failed() while nodes.len() != fc.field_count(owner);
     let empty = fc.pool.intern(RawTermTag.val_record, 0u32, [0u32].as_slice());
     var values = Vec<ComptimeVal>.new();

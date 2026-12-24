@@ -183,7 +183,7 @@ fn open_comptime_call(
     open_quote or dependent
 }
 
-fn body_field_names_query(fc: *Fcu, decl: DeclId) -> ?u8 {
+fn body_metadata_query(fc: *Fcu, decl: DeclId) -> ?Tuple<RawOp, u8> {
     let loaded = fc.body_or_load(decl)! {
         _ => return null,
     }
@@ -191,13 +191,13 @@ fn body_field_names_query(fc: *Fcu, decl: DeclId) -> ?u8 {
     let body = guard.view();
     let id = query_root(body)?;
     let query = BodyExprView<.body = body> { id: id }
-    let .reflection(.query { op: .reflect_unary, selector, operand }) = query else { return null; }
+    let .reflection(.query { op, selector, operand }) = query else { return null; }
     let param = BodyExprView<.body = body> { id: operand }
     let .local_read(slot) = param else { return null; }
     return null while slot.index() != 0usize;
     let input = body.locals_slice()[slot.index()].*;
     return null while not input.is_param or input.ty != ty(TermId.ty_type);
-    selector
+    (op, selector)
 }
 
 impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
@@ -244,22 +244,16 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
-    -- A pure wrapper is transparent here only if its whole body is
-    -- the query on the incoming type. Inspect the published IR without
-    -- executing an initializer or interpreting a function name.
-    fn field_names_query(*self, decl: DeclId) -> ?u8 {
-        return null while not sigs.is_pure_comptime_decl(fc, decl);
-        body_field_names_query(fc, decl)
-    }
-
-    -- A shape determines its names. A shape and a known symbol can
-    -- also determine an open field type. Evaluate the original expression
-    -- in the VM so forwarding calls record observations and spend fuel.
-    fn fixed_projection(*self, id: ExprId, mark: luna_body_ir.BodyMark) -> ?bool {
+    -- Only a direct structural observation may project a quoted subject
+    -- to its core. The VM still executes the original pure wrapper, charging
+    -- fuel and recording observations. Its argument cannot escape into a
+    -- type-valued result, an identity comparison or an attribute expression.
+    fn fixed_projection(*self, n: HirNode, id: ExprId, mark: luna_body_ir.BodyMark) -> ?ExprId {
         let body = self.unit.*.body.body;
         let view = BodyExprView<.body = body> { id: id }
-        let (sel, argument) = view match {
-            .reflection(.query { op: .reflect_unary, selector, operand }) => (selector, operand),
+        var wrapper: ?ExprId = null;
+        let (operation, sel, argument) = view match {
+            .reflection(.query { op, selector, operand }) => (op, selector, operand),
             .call(.simple { callee, arguments }) => {
                 return null while arguments.len == 0u32 or arguments.len > 2u32;
                 let target = BodyExprView<.body = body> { id: callee }
@@ -270,24 +264,43 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     let key = ExprId.new(body.extra_slice()[first + 1usize].*)?;
                     let (subject, sym) = self.field_operands(arg, key, mark)?;
                     return null while not sigs.is_pure_comptime_decl(fc, d);
-                    return self.open_field_query(d, [subject, sym].as_slice());
+                    return null while not self.open_field_query(d, [subject, sym].as_slice());
+                    return id;
                 }
-                let arg_view = BodyExprView<.body = body> { id: arg }
-                let .constant(.type_value(t)) = arg_view else { return null; }
-                return null while t.has_runtime_env() or arg.index() < mark.expr_len;
-                let tag = fc.pool.tag_of(t.core);
-                let found_sel = self.field_names_query(d)?;
-                return (found_sel == expr_intrinsics.STRUCT_NAMES and tag == .nominal)
-                    or (found_sel == expr_intrinsics.RECORD_NAMES and tag == .record);
+                return null while not sigs.is_pure_comptime_decl(fc, d);
+                let (op, selector) = body_metadata_query(fc, d)?;
+                wrapper = callee;
+                (op, selector, arg)
             },
             _ => return null,
         }
         let arg = BodyExprView<.body = body> { id: argument }
         let .constant(.type_value(t)) = arg else { return null; }
-        return null while t.has_runtime_env() or argument.index() < mark.expr_len;
+        return null while argument.index() < mark.expr_len;
         let tag = fc.pool.tag_of(t.core);
-        (sel == expr_intrinsics.STRUCT_NAMES and tag == .nominal)
-            or (sel == expr_intrinsics.RECORD_NAMES and tag == .record)
+        let fixed = operation match {
+            .reflect_unary => when {
+                sel == expr_intrinsics.STRUCT_NAMES => tag == .nominal,
+                sel == expr_intrinsics.RECORD_NAMES => tag == .record,
+                sel == RawOp.STRUCT_FIELD_ATTRIBUTES or sel == RawOp.ENUM_VARIANT_ATTRIBUTES =>
+                    tag == .nominal and infra_reflect.unannotated_members(
+                        fc, self.input.*, t.core, sel == RawOp.ENUM_VARIANT_ATTRIBUTES,
+                    ),
+                else => false,
+            },
+            .enum_structure => sel <= 3u8 and tag == .nominal,
+            _ => false,
+        }
+        return null while not fixed;
+        return id while not t.has_runtime_env();
+        let result = self.value_type(id);
+        let core = self.emit(n, RawOp.type_value, t.core.raw_u32().as(u64), ty(TermId.ty_type));
+        if wrapper is callee? do {
+            return self.unit.*.body.call(callee, [core].as_slice(), result, .span = n.span)! {
+                _ => return null,
+            }
+        }
+        self.emit(n, operation, pack_sub(sel, core.raw_u32()), result)
     }
 
     -- Layout queries (`Type.size_of`, `Type.align_of`, `Type.stride_of`,
@@ -320,6 +333,8 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return root while self.checking_inline.*
             or (fc.pool.tag_of(t.core) matches .contextual_code or .code_pattern);
         var bindings = Vec<ExprId>.new();
+        let before = self.unit.*.body.checkpoint();
+        var evaluation = root;
         if
             open_comptime_call(
                 fc,
@@ -328,18 +343,19 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 bindings.ref,
                 .open_receiver = open_receiver,
             )
-                and (open_receiver or not self.fixed_projection(root, mark).unwrap_or(false))
         {
-            if not open_receiver {
+            return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t) while open_receiver;
+            let fixed? = self.fixed_projection(n, root, mark) else {
+                self.unit.*.body.rollback(before);
                 if self.fixed_layout_value(root, mark) is measured? do {
                     self.unit.*.body.rollback(mark);
                     return self.emit(n, RawOp.lit_u64, measured, t);
                 }
+                return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t);
             }
-            return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t);
+            evaluation = fixed;
         }
-        let before = self.unit.*.body.checkpoint();
-        let entry = self.finish_steps(n, bindings.as_slice(), root)!;
+        let entry = self.finish_steps(n, bindings.as_slice(), evaluation)!;
         let folded = self.fold_term(entry, .failure = failure, .at = at);
         self.unit.*.body.rollback(before);
         let term = folded!;

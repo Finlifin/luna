@@ -227,11 +227,18 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
     -- Only a known symbol can be replayed with an open type. A local
     -- key must have an immutable constant initializer in the VM frame.
-    fn fixed_field_key(*self, id: ExprId, mark: luna_body_ir.BodyMark) -> bool {
+    fn fixed_field_key(*self, n: HirNode, id: ExprId, mark: luna_body_ir.BodyMark) -> ?ExprId {
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: id }
-        let .reflection(.binary { op: .type_has_field, left, right }) = view else { return false; }
-        self.field_operands(left, right, mark).is_some()
+        let .reflection(.binary { op: .type_has_field, left, right }) = view else { return null; }
+        let subject = luna_body_ir.BodyExprView<.body = body> { id: left }
+        let .constant(.type_value(t)) = subject else { return null; }
+        return null while not (fc.pool.tag_of(t.core) matches .nominal or .record);
+        let _ = self.known_symbol(right, mark.expr_len)?;
+        return id while not t.has_runtime_env();
+        -- Membership depends on the field labels, never on field identities.
+        let core = self.emit(n, RawOp.type_value, t.core.raw_u32().as(u64), ty(TermId.ty_type));
+        self.emit(n, RawOp.type_has_field, pack2(core.raw_u32(), right.raw_u32()), ty(TermId.ty_bool))
     }
 
     fn field_operands(
@@ -312,19 +319,20 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return null;
         }
         var bindings = Vec<ExprId>.new();
-        if
-            expr_stage.open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref, .selector = true)
-                and not self.fixed_field_key(expression, mark)
-        {
-            let known = self.known_selector(expression);
-            self.unit.*.body.rollback(mark);
-            let value? = known else { return null; }
-            return (value, expr_ty);
+        var evaluation = expression;
+        if expr_stage.open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref, .selector = true) {
+            let fixed? = self.fixed_field_key(self.node(id), expression, mark) else {
+                let known = self.known_selector(expression);
+                self.unit.*.body.rollback(mark);
+                let value? = known else { return null; }
+                return (value, expr_ty);
+            }
+            evaluation = fixed;
         }
 
         -- A selector runs in its own VM frame. Replay the same frozen
         -- leaf bindings as a folded call, without invoking producers again.
-        let entry = self.finish_steps(self.node(id), bindings.as_slice(), expression)! {
+        let entry = self.finish_steps(self.node(id), bindings.as_slice(), evaluation)! {
             err => {
                 self.unit.*.body.rollback(mark);
                 return error err;

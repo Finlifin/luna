@@ -1587,3 +1587,37 @@ test block_local_use_statement_elaborates_as_unit {
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(contains(body.ref, RawOp.unit));
 }
+
+test quoted_metadata_folds_only_shape_observations {
+    let defs =
+        "pub const Seq: pure comptime fn<T:Type> -> Type = .List'builtin; "
+        "pub const fields: pure comptime fn(Type) -> Seq<Symbol> = .struct_field_names'builtin; "
+        "pub const attrs: pure comptime fn(Type) -> Seq<Object> = .struct_field_attributes'builtin; "
+        "pure comptime fn names(t:Type) -> Seq<Symbol> { fields(t) } "
+        "struct Row where quote owner:lift *u32 { count:u32, } ";
+    var code = 0u16;
+    let source = std.fmt.format(
+        "{}fn run() -> u32 where quote q:lift *u32 {{ "
+        "const labels = names(Row<q>); const attributes = attrs(Row<q>); "
+        "const key:Symbol = labels[0]; "
+        "inline if Type.predicates.has_field(Row<q>, key) {{ 1u32 }} else {{ 0u32 }} }}",
+        defs,
+    );
+    let body = program(source.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("shape projection failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(not contains(body.ref, RawOp.residual_comptime));
+    std.panic.assert(not contains(body.ref, RawOp.type_has_field));
+
+    -- A wrapper that inspects its argument must still receive the complete
+    -- type. Its result cannot be inferred from its final expression.
+    let dependent = std.fmt.format(
+        "{}pure comptime fn inspected(t:Type) -> Seq<Symbol> {{ const copy = t; fields(t) }} "
+        "fn run() where quote q:lift *u32 {{ const labels = inspected(Row<q>); }}",
+        defs,
+    );
+    let open = program(dependent.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("dependent call failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(contains(open.ref, RawOp.residual_comptime));
+}
