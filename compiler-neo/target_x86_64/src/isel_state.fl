@@ -21,6 +21,7 @@ use luna_flow_ir.{
     FlowCmpKind,
     FlowFloatBinOp,
     FlowGraph,
+    FlowNodeHotRow,
     FlowNodeId,
     FlowPacket,
     FlowRegionId,
@@ -212,6 +213,7 @@ struct ResultPart {
     size: u32,
     offset: u32,
     uses: u32,
+    deferred_start: ?usize = null,
 }
 
 derive Clone, Copy for ResultPart;
@@ -1220,10 +1222,61 @@ where
                 graph, row, part.before, part.slot, part.size, part.uses,
                 .child = child.ref, .disp = part.offset,
             );
-            return false while valid != true;
+            if valid != true {
+                -- The outer destination is proven private up to its
+                -- transfer. A nested slot may have been built earlier,
+                -- before writes that must still precede the result.
+                return false while parts.is_empty() or part.size > 64u32
+                    or self.node_use_count.get(slot.index()).unwrap_or(u32.MAX) > 9u32;
+                var from = part.before;
+                let delayed = self.private_writes(
+                    graph, row, part.before, part.slot, part.size, part.uses,
+                    .disp = part.offset, .defer_from = from.ref,
+                );
+                return false while delayed != true;
+                part.deferred_start = from;
+            }
             parts.try_push(part)!;
             let next? = child else { return true; }
             part = next;
+        }
+        false
+    }
+
+    -- A parent field transfer normally disappears. If the last child
+    -- was built before other effects, its scalar stores must run here,
+    -- in source order. Every redirected store uses the alias-all chain.
+    fn try_emit_result_store(
+        *self, graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        row: FlowRegionRow, parts: Slice<ResultPart>, nid: FlowNodeId, hot: FlowNodeHotRow,
+    ) -> ![AllocErr, X86CodegenErr] bool
+    where FA: Type, requires FA :- Allocator, quote fa: lift *FA,
+    {
+        if part_for_transfer(parts, nid) {
+            let last = parts[parts.len() - 1usize].*;
+            return true while last.transfer != nid;
+            let from? = last.deferred_start else { return true; }
+            for k in from..last.before {
+                let raw = graph.extra_word(row.nodes.start_usize() + k).unwrap();
+                let field = FlowNodeId.new(raw).unwrap();
+                let info = graph.hot_row(field).unwrap();
+                continue while info.flags.is_dead or info.op != .mem_store;
+                let p = graph.decode_packet(field).unwrap();
+                continue while graph.packet_val_in(p, 0usize) != last.slot;
+                self.try_lower_mem_store(graph, insts, field, info, .redirected = true)!;
+            }
+            return true;
+        }
+        let pkt? = graph.decode_packet(nid) else { return false; }
+        let dst? = graph.packet_val_in(pkt, 0usize) else { return false; }
+        for i in 0usize..parts.len() {
+            let part = parts[i].*;
+            continue while part.slot != dst;
+            if part.deferred_start.is_none() {
+                self.try_lower_mem_store(graph, insts, nid, hot, .redirected = true)!;
+            }
+            return true;
         }
         false
     }
@@ -1274,6 +1327,7 @@ where
         consumed: u32,
         .child: ?*?ResultPart = null,
         .disp: u32 = 0u32,
+        .defer_from: ?*usize = null,
     ) -> ?bool
     where
         FA: Type,
@@ -1287,11 +1341,22 @@ where
         var i = before;
         let start = row.nodes.start_usize();
         while i > 0usize and seen < uses {
+            return false while defer_from.is_some() and before - i >= 32usize;
             i -= 1usize;
             let id = FlowNodeId.new(graph.extra_word(start + i)?)?;
             let hot = graph.hot_row(id)?;
             continue while hot.flags.is_dead;
-            return false while hot.flags.is_volatile;
+            return false while hot.flags.is_volatile or hot.flags.has_dialect_ext;
+            if defer_from.is_some() {
+                -- Leave all observations in place. Only stores of scalar
+                -- SSA values to this slot can move. A reference from any
+                -- other operand prevents the use count from balancing.
+                continue while hot.op == .mem_load;
+                if hot.op == .mem_store {
+                    continue while graph.packet_val_in(graph.decode_packet(id)?, 0usize)? != slot;
+                }
+                return false while hot.op == .simd_mem;
+            }
             if hot.op != .mem_store and hot.op != .simd_mem {
                 return false while hot.flags.has_state_edge or not hot.flags.no_trap;
                 if hot.op == .simd_op {
@@ -1345,6 +1410,7 @@ where
             seen += 1u32;
         }
         return false while seen != uses or seen == consumed;
+        if defer_from is from? do { from.* = i; }
         if nested is part? do {
             -- The parent may be allocated in an enclosing region. Skip
             -- only its own declaration and literal header values. The
@@ -1958,7 +2024,10 @@ where
                     }
                 },
                 .mem_store or .bit_mem_write => {
-                    continue while merged_copy == nid or part_for_transfer(parts.as_slice(), nid);
+                    continue while merged_copy == nid;
+                    if hot.op == .mem_store and not parts.is_empty() {
+                        continue while self.try_emit_result_store(graph, bb.insts.ref, row, parts.as_slice(), nid, hot)!;
+                    }
                     if pair_out.is_some() and ni + 2usize == row.nodes.len_usize() {
                         if self.result_words(graph, row) is words? do {
                             let lo = self.try_get_val_vreg(words[0usize].*, RegClass.gpr64)!;

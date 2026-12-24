@@ -899,6 +899,7 @@ where
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         nid: FlowNodeId,
         hot: FlowNodeHotRow,
+        .redirected: bool = false,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -919,7 +920,9 @@ where
             return;
         }
         let ptr_slot = ptr_v.slot_index();
-        let mem_chain = if pkt.state_in.len_usize() > 0usize {
+        -- A redirected write no longer belongs to the private slot's
+        -- alias partition. Order it against all earlier memory chains.
+        let mem_chain = if not redirected and pkt.state_in.len_usize() > 0usize {
             graph.packet_state_in(pkt, 0usize).map(|c| c.raw_u32().as(u16)).unwrap_or(0u16)
         } else {
             0u16
