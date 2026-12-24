@@ -102,7 +102,7 @@ where T: Type, requires T :- JsonDecode
 -- Map the two error rows as values. Propagating the domain error here
 -- would skip the caller's cursor and batch cleanup.
 ^inline_always
-fn cursor_result(result: ![AllocErr, DeserializeErr] T) -> !DeserializeErr T where T {
+pub fn cursor_result(result: ![AllocErr, DeserializeErr] T) -> &result !DeserializeErr T where T {
     result match {
         value! => value,
         error AllocErr.OutOfMemory => error DeserializeErr.AllocFailed,

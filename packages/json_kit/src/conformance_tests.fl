@@ -1996,3 +1996,13 @@ test compact_field_dispatch_checks_the_entire_separator {
     let bad = "{\"ab\" 2,\"a\":1,\"abcdefghijklmn\":4,\"abcdefghijklm\":3}";
     std.panic.assert(from_json_str(IndexedFields, bad) matches error .SyntaxError);
 }
+
+test derived_document_checks_framing_once {
+    var input = str_to_bytes("  {\"a\":-42}\r\n");
+    let value = SmallStruct.as(Deserialize<.json>).deserialize(input.as_slice()).unwrap();
+    std.panic.assert(value.a == -42i64);
+    input.push(49u8);
+    std.panic.assert(SmallStruct.as(Deserialize<.json>).deserialize(input.as_slice()) matches error .TrailingData);
+    input.push(255u8);
+    std.panic.assert(SmallStruct.as(Deserialize<.json>).deserialize(input.as_slice()) matches error .InvalidUtf8);
+}

@@ -1,7 +1,7 @@
 use attrs.compilation.{cold, inline_always}
 use builtin.fmt.ByteWriter;
 use builtin.mem.NonNull;
-use codec.{JsonDecode, JsonEncode}
+use codec.{JsonDecode, JsonEncode, cursor_result}
 use dom.write_escaped_json_str;
 use meta;
 use reader.{
@@ -1614,6 +1614,24 @@ pub derive fn serialize_json(.wrap_key: ?str = null) for Serialize<.json> {
 }
 
 {-
+    A standalone decode owns validation and the final EOF check. Pass
+    the validated slice to the same cursor specialization that decodes
+    nested values, so each type has just one generated field loop.
+-}
+^attrs.compilation.inline_never
+pub fn read_document(input: Slice<u8>) -> &input !DeserializeErr T
+where T :- Deserialize<.json>
+{
+    var reader = JsonRawReader.from_validated_slice(input)!;
+    var cursor = JsonCursorAlloc.new(reader.position(), 0usize, 64usize);
+    let result = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>(input);
+    let value = cursor_result(result)!;
+    reader.set_position(cursor.pos);
+    reader.expect_eof()!;
+    value
+}
+
+{-
     Single-pass streaming, SWAR-predicted `Deserialize<.json>` deriver for
     structs and enums.
     Usage: `derive Deserialize<.json>.use(json_kit.from_json) for MyType;`
@@ -1625,9 +1643,13 @@ pub derive fn from_json for Deserialize<.json> {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        let (init_r, depth, max_depth) = deserialize_init_reader<A, allocator>(input, 64usize)!;
         inline when {
+            not (A == JsonCursorAlloc) => {
+                let value = read_document<Self>(input)!;
+                value
+            },
             Type.predicates.is_struct(Self) => {
+                let (init_r, depth, max_depth) = deserialize_init_reader<A, allocator>(input, 64usize)!;
                 var reader = init_r;
                 return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
                 const field_names = meta.reflection.struct_field_names(Self);
@@ -1855,7 +1877,7 @@ pub derive fn from_json for Deserialize<.json> {
                     var present_heap = Vec<bool>.new();
                     const fc_sz: usize = field_count.as(usize);
                     present_heap.reserve(fc_sz);
-                    let present_ptr = present_heap.as_ptr();
+                    let present_ptr = unsafe { present_heap.as_ptr() };
                     unsafe {
                         builtin.mem.write_bytes(present_ptr, 0u8, fc_sz);
                         present_heap.set_len(fc_sz);
@@ -1941,6 +1963,7 @@ pub derive fn from_json for Deserialize<.json> {
                 }
             },
             Type.predicates.is_enum(Self) => {
+                let (init_r, depth, max_depth) = deserialize_init_reader<A, allocator>(input, 64usize)!;
                 var reader = init_r;
                 const variant_paths = meta.reflection.enum_variant_paths(Self);
                 const variant_shapes = meta.reflection.enum_variant_shapes(Self);
@@ -2507,7 +2530,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                 var present_heap = Vec<bool>.new();
                 const fc_sz: usize = field_count.as(usize);
                 present_heap.reserve(fc_sz);
-                let present_ptr = present_heap.as_ptr();
+                let present_ptr = unsafe { present_heap.as_ptr() };
                 unsafe {
                     builtin.mem.write_bytes(present_ptr, 0u8, fc_sz);
                     present_heap.set_len(fc_sz);
