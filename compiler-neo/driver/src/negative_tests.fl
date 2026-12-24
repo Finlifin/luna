@@ -56,6 +56,19 @@ test possible_kill_across_a_join_invalidates_only_overlapping_views {
     );
 }
 
+test an_inferred_field_retains_the_original_borrow {
+    repair(
+        7302u16,
+        "use std.prelude.*; pub fn main() -> i32 { var source = String.from_str(\"hi\"); "
+        "let record = { label: source.as_str() }; source.push_str(\" world\"); "
+        "if record.label == \"hi\" { 42i32 } else { 1i32 } }",
+        "use std.prelude.*; pub fn main() -> i32 { var source = String.from_str(\"hi\"); "
+        "source.push_str(\" world\"); let record = { label: source.as_str() }; "
+        "if record.label == \"hi world\" { 42i32 } else { 1i32 } }",
+        .sysroot = "library",
+    );
+}
+
 test a_single_footprint_resolves_overlapping_actuals_before_invalidation {
     repair(
         7302u16,

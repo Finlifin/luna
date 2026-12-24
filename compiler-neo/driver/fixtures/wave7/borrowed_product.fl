@@ -1,0 +1,8 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let source = String.from_str("hi");
+    let text = std.fmt.format("({})", source.as_str());
+    let record = { label: source.as_str() };
+    if text.as_str() == "(hi)" and record.label == "hi" { 42i32 } else { 1i32 }
+}

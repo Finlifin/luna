@@ -177,7 +177,10 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         var fields = Vec<BodyOperand>.new();
         for i in 0usize..values.len() {
             let value = values[i].*;
-            types.push(self.value_type(value));
+            -- A return view belongs to the producing expression. Keep
+            -- that expression for verification, and infer the product's
+            -- field type just as for an ordinary tuple literal.
+            types.push(self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!);
             fields.push(.expr(value));
         }
         let t = self.literal_instance(head, types.as_slice())!;

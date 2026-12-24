@@ -675,6 +675,15 @@ test specialized_quote_domains_keep_multiple_receiver_origins {
     );
 }
 
+test inferred_record_and_variadic_fields_accept_borrowed_results {
+    native(
+        "borrowed_product.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "library",
+    );
+}
+
 test splicing_rebinds_generic_method_arguments_alongside_the_witness {
     native(
         "quote_method.fl",

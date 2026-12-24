@@ -1040,7 +1040,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             for i in 0usize..count {
                 let v = values.get(i).unwrap();
-                types.push(self.value_type(v));
+                types.push(self.value_operand(self.value_type(v)).ok_or(ElabErr.InvalidType)!);
                 packet.push(.expr(v));
             }
 
