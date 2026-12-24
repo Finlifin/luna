@@ -254,6 +254,17 @@ fn expr_tag_of(hir: *FileHir, id: HirNodeId) -> ?HirExprTag {
 
 fn package_for_attrs(input: UnitInput) -> ?PackageId {
     let root = input.attrs_root?;
+    -- Mounted sysroots hydrate referenced modules on demand. The
+    -- package root itself may have no live declarations in this view.
+    if input.module_names is modules? do {
+        if input.package_names is packages? do {
+            if modules.get(root.index()) is canonical? do {
+                for i in 0usize..input.sysroot_count.min(packages.len()) {
+                    return PackageId.new(i.as(u16)) while packages.get(i) == canonical;
+                }
+            }
+        }
+    }
     return input.hir.pkg.* while input.hir.module.* == root;
     let files = input.files?;
     for i in 0usize..files.len() {
@@ -734,4 +745,28 @@ where
     }
 
     ResolvedItemAttrs { plan: merged_plan, inline_hint: hint, is_default_plan: is_default_plan }
+}
+
+test upstream_cache_mounted_inline_policy {
+    let root = semantic.upstream_cache_fixture("mounted-policy");
+    let cache = std.fmt.format("{}/cache", root.as_str());
+    let path = std.fmt.format("{}/app/src/lib.fl", root.as_str());
+    std.fs.write_str(
+        path.as_str(),
+        "^attrs.compilation.inline_never\nfn step(x: i32) -> i32 { x + 1i32 }\n"
+        "pub fn main() -> i32 { step(41i32) }\n",
+    ).unwrap();
+    var opts = SessionOptions.default_options();
+    opts.backend = .max_opt;
+    opts.opt_level = 3u8;
+    let req = requests.SemanticRequest { path: path.as_str(), sysroot: "library", cache_dir: cache.as_str() }
+    let result = semantic.process(.dump_cmd(.flow_ir), req, opts).unwrap();
+    semantic.cleanup_upstream_fixture(root.as_str());
+    std.panic.assert_eq(result.exit_code, 0i32);
+    let (_, tail) = result.payload.as_str().split_once("(flow-graph (symbol \"main\")").unwrap();
+    let body = if tail.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else { tail }
+    std.panic.assert(body.contains("(op apply_direct)"));
 }
