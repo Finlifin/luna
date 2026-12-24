@@ -26,14 +26,19 @@ struct Store {
     trail: Vec<Cell>,
 }
 
+-- Each road counts admissions lazily on the first visit of a new tick.
+-- The map encodes at most four lanes.
+struct Road {
+    tick: usize,
+    capacity: u8,
+    arrivals: u8,
+}
+
 struct City {
     grid: Grid,
     depots: Vec<Depot>,
     stores: Vec<Store>,
-
-    -- Each road admits a bounded number of arrivals per tick.
-    capacity: Vec<usize>,
-    arrivals: Vec<usize>,
+    roads: Vec<Road>,
 }
 
 struct Ledger {
@@ -48,8 +53,7 @@ impl City {
     fn load(source: str) -> ?Self {
         var width = 0usize;
         var height = 0usize;
-        var capacity = Vec<usize>.new();
-        var arrivals = Vec<usize>.new();
+        var roads = Vec<Road>.new();
         var stores = Vec<Store>.new();
         var sites = Vec<Cell>.new();
         for line in source.lines() {
@@ -60,22 +64,21 @@ impl City {
             var x = 0usize;
             for tile in line.chars() {
                 let here = Cell { x: x, y: height, z: 0usize }
-                var lanes = 1usize;
+                var lanes = 1u8;
                 if tile == '#' {
-                    lanes = 0usize;
+                    lanes = 0u8;
                 } else if tile == '=' {
-                    lanes = 4usize;
+                    lanes = 4u8;
                 } else if tile == 'D' {
                     sites.push(here);
-                    lanes = 2usize;
+                    lanes = 2u8;
                 } else if tile >= '1' and tile <= '9' {
                     stores
                         .push(Store { position: here, demand: tile.as(u32).as(usize) - 48usize, stock: 0usize, trip: .idle, trail: Vec<Cell>.new() });
                 } else if tile != '.' {
                     return null;
                 }
-                capacity.push(lanes);
-                arrivals.push(0usize);
+                roads.push(Road { tick: 0usize, capacity: lanes, arrivals: 0u8 });
                 x += 1usize;
             }
             height += 1usize;
@@ -85,17 +88,22 @@ impl City {
         var depots = Vec<Depot>.new();
         for i in 0usize..sites.len() {
             var field = FlowField.new(grid);
-            let roads = capacity.as_slice();
-            let _ = field.rebuild(sites[i].*, |cell| roads[grid.index_of(cell).unwrap()].* > 0usize, |a, b| true);
+            let view = roads.as_slice();
+            let _ = field.rebuild(sites[i].*, |cell| view[grid.index_of(cell).unwrap()].capacity.* > 0u8, |a, b| true);
             depots.push(Depot { field: field, stock: 0usize, reservations: 0usize });
         }
-        Self { grid: grid, depots: depots, stores: stores, capacity: capacity, arrivals: arrivals }
+        Self { grid: grid, depots: depots, stores: stores, roads: roads }
     }
 
-    fn admit(*self, target: Cell) -> bool {
+    fn admit(*self, target: Cell, time: usize) -> bool {
         let index = self.grid.*.index_of(target).unwrap();
-        return false while self.arrivals[index].* >= self.capacity[index].*;
-        self.arrivals[index].* += 1usize;
+        let road = self.roads[index];
+        if road.tick.* != time {
+            road.tick.* = time;
+            road.arrivals.* = 0u8;
+        }
+        return false while road.arrivals.* >= road.capacity.*;
+        road.arrivals.* += 1u8;
         true
     }
 
@@ -124,7 +132,7 @@ impl City {
         store.trip.* = Trip.outbound(j);
     }
 
-    fn advance(*self, index: usize, rate: usize, ledger: *Ledger) {
+    fn advance(*self, index: usize, time: usize, rate: usize, ledger: *Ledger) {
         let store = self.stores[index];
         let demand = store.demand.*;
         let used = if demand < store.stock.* { demand } else { store.stock.* }
@@ -141,7 +149,7 @@ impl City {
                     depot.stock.* -= LOAD;
                     depot.reservations.* -= 1usize;
                     store.trip.* = Trip.returning;
-                } else if self.admit(route.next) {
+                } else if self.admit(route.next, time) {
                     store.trail.push(store.position.*);
                     store.position.* = route.next;
                 } else {
@@ -150,7 +158,7 @@ impl City {
             },
             .returning => {
                 let target = store.trail.last().unwrap();
-                if not self.admit(target) {
+                if not self.admit(target, time) {
                     ledger.blocked.* += 1usize;
                     return;
                 }
@@ -169,13 +177,15 @@ impl City {
             self.depots[j].stock.* += rate;
             ledger.produced.* += rate;
         }
-        for i in 0usize..self.arrivals.len() {
-            self.arrivals[i].* = 0usize;
-        }
 
         -- Rotate contention priority independently of map scan order.
-        for i in 0usize..self.stores.len() {
-            self.advance((i + time) % self.stores.len(), rate, ledger);
+        let count = self.stores.len();
+        let first = time % count;
+        for i in first..count {
+            self.advance(i, time, rate, ledger);
+        }
+        for i in 0usize..first {
+            self.advance(i, time, rate, ledger);
         }
     }
 

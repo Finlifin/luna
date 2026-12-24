@@ -52,6 +52,18 @@ class Applications(unittest.TestCase):
         (self.root / "map").write_text("D1\n#\n")
         self.invoke("freight", "map", "5", "128", "bad", status=4)
 
+    def test_rotating_priority_and_road_capacity(self):
+        # Three trucks share a single lane. The second store goes first on
+        # tick two. With four lanes all three pass. At the two-lane depot
+        # on tick three, stores three and one have priority.
+        for road, blocked, consumed in ((".", [0, 2, 3, 3], 2), ("=", [0, 0, 1, 1], 4)):
+            with self.subTest(road=road):
+                (self.root / "map").write_text(f"#1#\n2{road}3\n#D#\n")
+                self.invoke("freight", "map", "7", "512", "out")
+                rows = self.rows("out")
+                self.assertEqual([int(row[8]) for row in rows[:4]], blocked)
+                self.assertEqual(int(rows[6][6]), consumed)
+
     def test_depth_is_independent_of_face_order(self):
         vertices = "v -1 -1 0\nv 1 -1 0\nv 0 1 0\nv -1 -1 1\nv 1 -1 1\nv 0 1 0.5\n"
         back, front = "f 1 2 3\n", "f -3/1 -2/2 -1/3\n"
