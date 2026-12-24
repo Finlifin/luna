@@ -44,6 +44,7 @@ where
     slots: Vec<SlotInfo, .A = A, .allocator = allocator>,
     node_remap: Vec<?FlowValId, .A = A, .allocator = allocator>,
     report: Mem2RegReport,
+    exposed_address: bool = false,
 }
 
 -- 按与 FlowGraph.try_encode_packet 完全一致的 4 字头格式编码 Packet（直接复用既有 val_out_tys 原始 u32）
@@ -339,9 +340,15 @@ where
                     if find_slot_index(ctx.slots.as_slice(), ptr_v) is sidx? do {
                         let sinfo = ctx.slots[sidx].*;
                         if sinfo.promotable {
-                            if sinfo.has_any_load {
-                                if graph.packet_val_in(pkt, 1usize) is val_v? do {
-                                    let resolved = resolve_val(ctx.node_remap.as_slice(), val_v);
+                            if graph.packet_val_in(pkt, 1usize) is val_v? do {
+                                let resolved = resolve_val(ctx.node_remap.as_slice(), val_v);
+                                if resolved.is_node_out() and graph.packet_aux(pkt, 1usize) == 8u32 {
+                                    let source = FlowNodeId.from_index(resolved.slot_index()).unwrap();
+                                    if graph.op_of(source) == FlowOpKind.stack_slot {
+                                        ctx.exposed_address.* = true;
+                                    }
+                                }
+                                if sinfo.has_any_load {
                                     slot_env.set(sidx, resolved);
                                     slot_tys.set(sidx, value_ty_of(graph, resolved, slot_tys[sidx].*));
                                 }
@@ -990,13 +997,34 @@ where
 {
     let root_rid? = graph.root_region.* else { return Mem2RegReport.EMPTY; }
     try_split_snapshots(graph, root_rid)!;
-    let redirected = try_split_private_fields(graph, root_rid)!;
-    var report = try_promote_simd_slots(graph, root_rid)!;
+    let (first, exposed) = try_promote_slots(graph, root_rid, null)!;
+    return first while not exposed or first.slots_escaped == 0u32;
+
+    -- Removing a store of a local address into a private cell can expose
+    -- its target (e.g. a captured variable). Recheck all remaining uses,
+    -- including forwarded escapes, catch subtrees and branch results.
+    -- Retry just once and count surviving slots only on the final scan.
+    var prior = first;
+    prior.slots_scanned -= first.slots_escaped;
+    prior.slots_escaped = 0u32;
+    let (second, _) = try_promote_slots(graph, root_rid, prior)!;
+    second
+}
+
+fn try_promote_slots(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    root_rid: FlowRegionId,
+    prior: ?Mem2RegReport,
+) -> ![AllocErr, FlowErr] Tuple<Mem2RegReport, bool>
+where A: Type, requires A :- Allocator, quote alloc: lift *A,
+{
+    let redirected = try_split_private_fields(graph)!;
+    var report = if prior is previous? do { previous } else { try_promote_simd_slots(graph, root_rid)! }
     report.stores_eliminated += redirected;
     report.slots_scanned += redirected;
     report.slots_promoted += redirected;
     var slots = scan_promotable_slots(graph)!;
-    return report while slots.is_empty();
+    return (report, false) while slots.is_empty();
 
     let n_slots = slots.len();
     var empty_outer = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_slots)!;
@@ -1033,7 +1061,7 @@ where
             report.slots_escaped += 1u32;
         }
     }
-    return report while not any_promotable;
+    return (report, false) while not any_promotable;
 
     var node_remap = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(graph.node_count())!;
     for _ in 0usize..graph.node_count() {
@@ -1058,7 +1086,7 @@ where
         empty_outer.as_slice(),
         0usize,
     )!;
-    ctx.report
+    (ctx.report, ctx.exposed_address)
 }
 
 -- 在 Linear FlowTx 事务内提升所有非逃逸 stack_slot 为纯 RVSDG SSA，并经 verify_flow_graph 验真
