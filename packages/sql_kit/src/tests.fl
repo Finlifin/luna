@@ -117,3 +117,95 @@ test {
     var db = session.open(":memory:").unwrap();
     assert(db.all<.A = FixedBufferAllocator, .allocator = tiny.ref> { i64, "SELECT 1" } matches error AllocErr.OutOfMemory);
 }
+
+test {
+    var db = session.open(":memory:").unwrap();
+    let ddl = db.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    let insert = db.execute { "INSERT INTO people(id,name) VALUES(1,'Ada'),(2,'Ada')" }.unwrap();
+    let people = db.table(Person, "people");
+    let found = people.all { name: "Ada", clauses.limit(1i64) }.unwrap();
+    assert(found.len() == 1usize);
+}
+
+use clauses.{asc, desc, limit, offset, order_by}
+use table.{between, ge, is_null, like}
+
+test {
+    var db = session.open(":memory:").unwrap();
+    let ddl = db.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    let insert = db.execute { "INSERT INTO people(id,name) VALUES(1,'Ada'),(2,'Ada'),(3,'Al')" }.unwrap();
+    let people = db.table(Person, "people");
+    let found = people.all { id: ge(1), name: like("A%"), email: is_null(), order_by { desc(.id), asc(.name) }, limit(1), offset(1) }.unwrap();
+    assert(found.len() == 1usize);
+    assert(found.as_slice().get_ptr(0usize).unwrap().id.* == 2i64);
+    let two = people.all { id: between(1, 2) }.unwrap();
+    assert(two.len() == 2usize);
+    assert(people.all { id: table.one_of(1, 3, 90) }.unwrap().len() == 2usize);
+    assert(people.all { name: table.one_of("Ada", "Bob") }.unwrap().len() == 2usize);
+    assert(people.one { id: 1 } matches _!);
+    assert(people.optional { name: "Ada" } matches error CardinalityErr.TooManyRows);
+    assert(people.all { limit(1), limit(2) } matches error SqlErr.InvalidParameter);
+    assert(people.all {}.unwrap().len() == 3usize);
+}
+
+test {
+    run_writes() match {
+        _! => (),
+        error _ => assert(false),
+    }
+}
+
+fn run_writes() -> ![SqlErr, CardinalityErr] void {
+    var db = session.open(":memory:")!;
+    let ddl = db.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT UNIQUE, email TEXT)" }!;
+    let people = db.table(Person, "people");
+    let initial = people.insert { name: "Ada" }!;
+    assert(initial.id == 1i64);
+    assert(people.insert { name: "Ada" } matches error SqlErr.ConstraintViolation);
+    let n = people.by_id(initial.id).update { name: "陈", email: "a@b" }!;
+    assert(n == 1u64);
+    let row = people.one { name: "陈" }!;
+    assert(row.email.unwrap().as_str() == "a@b");
+    let changed = people.filter { name: like("陈%") }.update { id: table.increment(2) }!;
+    assert(changed == 1u64);
+    assert(people.filter {}.delete() matches error SqlErr.InvalidParameter);
+    assert(people.by_id(3).delete()! == 1u64);
+    assert(people.delete_all()! == 0u64);
+}
+
+const App = schema.Schema { people: Person, archive: Person }
+
+test {
+    var conn = session.open(":memory:").unwrap();
+    let ddl = conn.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    let ddl2 = conn.execute { "CREATE TABLE archive(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    let db = conn.tables(App);
+    assert(db.people.insert { name: "Ada" } matches _!);
+    assert(db.people.all { limit(1) }.unwrap().len() == 1usize);
+    assert(db.archive.all {}.unwrap().is_empty());
+    assert(db.people.one { id: 1 } matches _!);
+}
+
+test {
+    var conn = session.open(":memory:").unwrap();
+    let ddl = conn.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    let db = conn.tables(App);
+    assert(db.people.one {} matches error CardinalityErr.NoRows);
+    assert(db.people.optional {} matches null!);
+    let missing: ?i64 = null;
+    assert(db.people.filter { id: table.if_present(missing) }.delete() matches error SqlErr.InvalidParameter);
+}
+
+const TxApp = schema.Schema<.E = sqlite.Tx> { people: Person }
+
+test {
+    var conn = session.open(":memory:").unwrap();
+    let ddl = conn.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
+    var tx = conn.begin().unwrap();
+    do {
+        let db = tx.tables(TxApp);
+        assert(db.people.insert { name: "Ada" } matches _!);
+    }
+    tx.rollback().unwrap();
+    assert(conn.scalar { i64, "SELECT count(*) FROM people" } matches 0i64!);
+}

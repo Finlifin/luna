@@ -1,4 +1,7 @@
+pub use clauses.{asc, desc, limit, offset, order_by}
 pub use database.SqlErr;
 pub use decoding.{CardinalityErr, Decode, by_column_name}
 pub use plan.parameters;
+pub use schema.Schema;
 pub use session.{Prepare, Query, Session, open}
+pub use table.{Table, between, decrement, ge, gt, if_present, increment, is_not_null, is_null, le, like, lt, ne, one_of}

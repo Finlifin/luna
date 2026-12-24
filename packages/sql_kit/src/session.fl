@@ -5,6 +5,7 @@ use decoding.CardinalityErr;
 use sqlite;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
+use table.Table;
 
 pub struct Session where E {
     executor: E,
@@ -187,4 +188,44 @@ impl Query<T, text> where T, text: str {
     {
         session.all<.A = A, .allocator = allocator>(T, text, .params = params)
     }
+}
+
+impl Session<E> where E :- Prepare {
+    pub fn table(*self, comptime T: Type, comptime name: str) -> &self defer Table<E, T, name> {
+        Table<E, T, name> { source: self }
+    }
+}
+
+impl Session<E> where E :- Prepare {
+    pub fn tables(*self, comptime S: Type) -> &self S {
+        const code: < src: *Session<E> |- Any > = do {
+            const names = meta.reflection.struct_field_names(S);
+            const rows = meta.reflection.struct_field_types(S);
+            var acc: < src: *Session<E> |- Any > = '(());
+            inline for i in 0..names.len() {
+                const Handle: Type = rows[i];
+                let prev: < src: *Session<E> |- Any > = acc;
+                acc = '(meta.structs.tuple_append(~[src = src]<prev>, link(Handle, src)));
+            }
+            acc
+        }
+        let source = self;
+        meta.structs.construct_struct(S, ~[src = source]<code>)
+    }
+}
+
+trait Link where E {
+    fn connect(src: *Session<E>) -> &src Self;
+}
+
+impl Link<E> for Table<E, R, name> where E, R, name: str {
+    fn connect(src: *Session<E>) -> &src Self = Self { source: src }
+}
+
+fn link(comptime T: Type, src: *Session<E>) -> &src T
+where
+    E,
+    requires T :- Link<E>,
+{
+    T.as(Link<E>).connect(src)
 }

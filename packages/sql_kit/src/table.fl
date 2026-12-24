@@ -1,0 +1,510 @@
+use clauses.Options;
+use database.{RowCursor, SqlErr, SqlParamSink, SqlValueRef, ToSql}
+use decoding.CardinalityErr;
+use session.{Prepare, Session}
+use sqlite;
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub struct Table where E, T, name: str {
+    source: *Session<E>,
+}
+
+-- The collector owns variable-width parameters until SQLite has copied them.
+enum Bound {
+    scalar(SqlValueRef),
+    text(String),
+    blob(Vec<u8>),
+}
+
+struct Writer {
+    text: String,
+    args: Vec<Bound>,
+}
+
+impl SqlParamSink for Writer {
+    fn parameter_count(*self) -> usize = self.args.len();
+
+    fn bind(*self, index: usize, value: SqlValueRef) -> !SqlErr void {
+        return error SqlErr.InvalidParameter while index != self.args.len();
+        value match {
+            .text_val(s) => self.args.push(.text(String.from_str(s))),
+            .bytes_val(b) => {
+                var bytes = Vec<u8>.new();
+                bytes.extend_from_slice(b);
+                self.args.push(.blob(bytes));
+            },
+            _ => self.args.push(.scalar(value)),
+        }
+    }
+}
+
+impl Writer {
+    fn new() -> Self = Self { text: String.new(), args: Vec<Bound>.new() }
+
+    fn write(*self, piece: str) {
+        self.text.push_str(piece);
+    }
+
+    fn param(*self, v: *V) -> !SqlErr void where V :- ToSql<.sqlite> {
+        self.write("?");
+        v.as(ToSql<.sqlite>).to_sql(self, self.args.len())
+    }
+
+    fn transfer(*self, c: *S, start: usize) -> !SqlErr void where S :- SqlParamSink {
+        for i in 0usize..self.args.len() {
+            let args = self.args.as_slice();
+            let ptr = args.get_ptr(i).unwrap();
+            ptr match {
+                .scalar(val) => c.bind(start + i, val.*)!,
+                .text(s) => c.bind(start + i, .text_val(s.as_str()))!,
+                .blob(b) => c.bind(start + i, .bytes_val(b.as_slice()))!,
+            }
+        }
+    }
+}
+
+comptime fn quoted(name: str) -> str {
+    meta.str_concat("\"", meta.str_concat(name.replace("\"", "\"\""), "\""))
+}
+
+comptime fn column(T: Type, key: Symbol) -> str {
+    let names = meta.reflection.struct_field_names(T);
+    let attrs = meta.reflection.struct_field_attributes(T);
+    var i: Integer = 0;
+    while i < names.len() {
+        if names[i] == key {
+            let attr: meta.Object = attrs.get(i).unwrap_or({});
+            return quoted(attr.get(.database_column, str).unwrap_or(meta.symbol_to_str(key)));
+        }
+        i = i + 1;
+    }
+    meta.compilation.err(meta.str_concat("unknown SQL column: ", meta.symbol_to_str(key)))
+}
+
+trait Condition {
+    fn enabled(*self) -> bool {
+        true
+    }
+
+    fn emit(*self, w: *Writer) -> !SqlErr void;
+}
+
+impl Condition for T where T :- ToSql<.sqlite> {
+    fn emit(*self, w: *Writer) -> !SqlErr void {
+        w.write(" = ");
+        w.param(self)
+    }
+}
+
+enum Comparison {
+    gt,
+    ge,
+    lt,
+    le,
+    ne,
+    like,
+}
+
+derive Copy, Clone for Comparison;
+
+pub struct Predicate where T {
+    kind: Comparison,
+    value: T,
+}
+
+pub fn ge(value: T) -> &value Predicate<T> where T = Predicate<T> { kind: .ge, value: value }
+pub fn gt(value: T) -> &value Predicate<T> where T = Predicate<T> { kind: .gt, value: value }
+pub fn le(value: T) -> &value Predicate<T> where T = Predicate<T> { kind: .le, value: value }
+pub fn lt(value: T) -> &value Predicate<T> where T = Predicate<T> { kind: .lt, value: value }
+pub fn ne(value: T) -> &value Predicate<T> where T = Predicate<T> { kind: .ne, value: value }
+pub fn like(value: str) -> &value Predicate<str> = Predicate<str> { kind: .like, value: value }
+
+impl Condition for Predicate<T> where T :- ToSql<.sqlite> {
+    fn emit(*self, w: *Writer) -> !SqlErr void {
+        w
+            .write(
+                self.kind.* match {
+                    .gt => " > ",
+                    .ge => " >= ",
+                    .lt => " < ",
+                    .le => " <= ",
+                    .ne => " <> ",
+                    .like => " LIKE ",
+                },
+            );
+        w.param(self.value)
+    }
+}
+
+pub struct Interval where T {
+    lo: T,
+    hi: T,
+}
+
+pub fn between(lo: T, hi: T) -> &(lo, hi) Interval<T> where T = Interval<T> { lo: lo, hi: hi }
+
+impl Condition for Interval<T> where T :- ToSql<.sqlite> {
+    fn emit(*self, w: *Writer) -> !SqlErr void {
+        w.write(" BETWEEN ");
+        w.param(self.lo)!;
+        w.write(" AND ");
+        w.param(self.hi)
+    }
+}
+
+pub struct NullTest {
+    present: bool,
+}
+
+pub fn is_null() -> NullTest = NullTest { present: false }
+pub fn is_not_null() -> NullTest = NullTest { present: true }
+
+impl Condition for NullTest {
+    fn emit(*self, w: *Writer) -> !SqlErr void {
+        w.write(if self.present.* { " IS NOT NULL" } else { " IS NULL" });
+    }
+}
+
+pub struct Delta {
+    amount: i64,
+    subtract: bool,
+}
+
+pub fn increment(n: i64) -> Delta = Delta { amount: n, subtract: false }
+pub fn decrement(n: i64) -> Delta = Delta { amount: n, subtract: true }
+
+pub struct IfPresent where P {
+    inner: ?P,
+}
+
+pub fn if_present(value: ?P) -> &value IfPresent<P> where P {
+    IfPresent<P> { inner: value }
+}
+
+impl Condition for IfPresent<P> where P :- Condition + Copy {
+    fn enabled(*self) -> bool = self.inner.*.is_some();
+
+    fn emit(*self, w: *Writer) -> !SqlErr void {
+        let v? = self.inner.* else { return error SqlErr.InvalidState; }
+        v.as(Condition).emit(w)
+    }
+}
+
+comptime fn check_value(field: Type, actual: Type) -> bool {
+    if actual == field or field == ?actual or actual == SqlValueRef {
+        return true;
+    }
+    if actual == str or actual == String or actual == ?str {
+        return field == String or field == ?String;
+    }
+    if actual == i32 or actual == i64 or actual == ?i32 or actual == ?i64 {
+        return field == i32 or field == i64 or field == ?i32 or field == ?i64;
+    }
+    if actual == Delta {
+        return field == i32 or field == i64 or field == f64;
+    }
+    if actual == Slice<u8> {
+        return field == Vec<u8> or field == ?Vec<u8>;
+    }
+    if actual == bool or actual == f64 {
+        return false;
+    }
+
+    -- Domain encoders and compound predicates check their own input contracts.
+    true
+}
+
+fn conditions(comptime T: Type, w: *Writer, props: *P) -> !SqlErr void where P {
+    const fields = plan.keys(P);
+    var first = true;
+    inline for i in 0..fields.len() {
+        const sym: Symbol = fields[i];
+        const key = column(T, sym);
+        inline if Type.predicates.has_field(P, sym) {
+            inline if Type.predicates.has_field(T, sym) {
+                const valid = check_value(meta.structs.FieldType(T, sym), meta.structs.FieldType(P, sym));
+                inline if not valid {
+                    meta.compilation.err("SQL column and value types disagree")
+                }
+            }
+            if meta.structs.field_ptr(props, sym).as(Condition).enabled() {
+                w.write(if first { " WHERE " } else { " AND " });
+                w.write(key);
+                meta.structs.field_ptr(props, sym).as(Condition).emit(w)!;
+                first = false;
+            }
+        }
+    }
+}
+
+fn options(comptime T: Type, w: *Writer, opts: *Options) -> !SqlErr void {
+    return error SqlErr.InvalidParameter while opts.invalid.*;
+    const fields = meta.reflection.struct_field_names(T);
+    for i in 0usize..opts.sorts.len() {
+        let sort = opts.sorts.get(i).unwrap();
+        w.write(if i == 0usize { " ORDER BY " } else { ", " });
+        var matched = false;
+        inline for j in 0..fields.len() {
+            const sym: Symbol = fields[j];
+            if sort.key == sym'tag_name {
+                const key = column(T, sym);
+                w.write(key);
+                matched = true;
+            }
+        }
+        return error SqlErr.ColumnNotFound while not matched;
+        if sort.descending {
+            w.write(" DESC");
+        }
+    }
+    if opts.count.* is n? do {
+        w.write(" LIMIT ");
+        w.param(n.ref)!;
+    }
+    if opts.skip.* is n? do {
+        if opts.count.* == null {
+            w.write(" LIMIT -1");
+        }
+        w.write(" OFFSET ");
+        w.param(n.ref)!;
+    }
+}
+
+pub struct Filters where T {
+    w: Writer,
+    failure: ?SqlErr,
+}
+
+impl ExtendedVariadicCollector for Filters<T> where T {
+    assoc Tmp: for<P: Type> Type = |_p: Type| -> Type { void }
+
+    fn extended_variadic_init() -> Tmp<P> where P {
+        ()
+    }
+
+    fn extended_variadic_collect(_tmp: *Tmp<P>, props: P) -> Self where P {
+        Filters<T>.make(props)
+    }
+}
+
+impl Filters<T> where T {
+    fn make(props: P) -> Self where P {
+        var w = Writer.new();
+        let failure: ?SqlErr = conditions(T, w.ref, props.ref) match {
+            _! => null,
+            error e => e,
+        }
+        Self { w: w, failure: failure }
+    }
+}
+
+impl Table<E, T, name> where E :- Prepare, T, name: str {
+    fn select_rows(*self, filters: *Filters<T>, opts: *Options) -> &self !SqlErr sqlite.Cursor {
+        if filters.failure.* is e? do {
+            return error e;
+        }
+        const table_name = quoted(name);
+        var text = String.from_str("SELECT * FROM ");
+        text.push_str(table_name);
+        options(T, filters.w, opts)!;
+        text.push_str(filters.w.text.as_str());
+        var c = self.source.*.executor.statement(text.as_str())!;
+        filters.w.transfer(c.ref, 0usize)!;
+        c
+    }
+
+    pub fn all(*self, ...clauses: Options, ...filters: Filters<T>) -> !DecideAllocErr(allocator) !SqlErr Vec<T, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        var result = Vec<T, .A = A, .allocator = allocator>.new();
+        session.collect_into(self.select_rows(filters.ref, clauses.ref)!, result.ref)!;
+        result
+    }
+
+    pub fn one(*self, ...props: P) -> ![CardinalityErr, SqlErr] T where P {
+        let filters = Filters<T>.make(props);
+        let opts = Options.new();
+        decoding.exactly_one(T, self.select_rows(filters.ref, opts.ref)!)
+    }
+
+    pub fn optional(*self, ...props: P) -> ![CardinalityErr, SqlErr] ?T where P {
+        let filters = Filters<T>.make(props);
+        let opts = Options.new();
+        decoding.at_most_one(T, self.select_rows(filters.ref, opts.ref)!)
+    }
+}
+
+fn assignments(comptime T: Type, w: *Writer, values: *P, comptime insert: bool) -> !SqlErr void where P {
+    const fields = plan.keys(P);
+    inline if fields.len() == 0 {
+        meta.compilation.err("expected at least one column to write")
+    }
+    inline if insert {
+        w.write(" (");
+        inline for i in 0..fields.len() {
+            const sym: Symbol = fields[i];
+            const key = column(T, sym);
+            inline if i != 0 {
+                w.write(", ");
+            }
+            w.write(key);
+        }
+        w.write(") VALUES (");
+    } else {
+        w.write(" SET ");
+    }
+    inline for i in 0..fields.len() {
+        const sym: Symbol = fields[i];
+        const key = column(T, sym);
+        inline if i != 0 {
+            w.write(", ");
+        }
+        inline if not insert {
+            w.write(key);
+            w.write(" = ");
+        }
+        inline if Type.predicates.has_field(P, sym) {
+            inline if Type.predicates.has_field(T, sym) {
+                const valid = check_value(meta.structs.FieldType(T, sym), meta.structs.FieldType(P, sym));
+                inline if not valid {
+                    meta.compilation.err("SQL column and value types disagree")
+                }
+            }
+            let v = meta.structs.field_ptr(values, sym);
+            inline if meta.structs.FieldType(P, sym) == Delta {
+                inline if insert {
+                    meta.compilation.err("relative changes require an UPDATE")
+                }
+                let subtract = v.subtract.*;
+                let amount = v.amount.*;
+                w.write(key);
+                w.write(if subtract { " - " } else { " + " });
+                w.param(amount.ref)!;
+            } else {
+                w.param(v)!;
+            }
+        }
+    }
+    inline if insert {
+        w.write(")");
+    }
+}
+
+pub struct Selection where E, T, name: str {
+    source: *Session<E>,
+    filters: Filters<T>,
+}
+
+impl Table<E, T, name> where E :- Prepare, T, name: str {
+    pub fn insert(*self, ...values: P) -> ![SqlErr, CardinalityErr] T where P {
+        const table_name = quoted(name);
+        var w = Writer.new();
+        w.write("INSERT INTO ");
+        w.write(table_name);
+        assignments(T, w.ref, values.ref, true)!;
+        w.write(" RETURNING *");
+        var c = self.source.*.executor.statement(w.text.as_str())!;
+        w.transfer(c.ref, 0usize)!;
+        decoding.exactly_one(T, c)
+    }
+
+    pub fn filter(*self, ...props: P) -> &self Selection<E, T, name> where P {
+        let filters = Filters<T>.make(props);
+        Selection<E, T, name> { source: self.source.*, filters: filters }
+    }
+
+    pub fn by_id(*self, id: K) -> &(self, id) Selection<E, T, name> where K :- ToSql<.sqlite> {
+        self.filter { id: id }
+    }
+
+    pub fn delete_all(*self) -> !SqlErr u64 {
+        const table_name = quoted(name);
+        var sql = String.from_str("DELETE FROM ");
+        sql.push_str(table_name);
+        var c = self.source.*.executor.statement(sql.as_str())!;
+        return error SqlErr.InvalidState while c.advance()!;
+        c.affected()
+    }
+}
+
+impl Selection<E, T, name> where E :- Prepare, T, name: str {
+    fn execute_write(*self, w: *Writer) -> !SqlErr u64 {
+        if self.filters.failure.* is e? do {
+            return error e;
+        }
+        return error SqlErr.InvalidParameter while self.filters.w.text.is_empty();
+        w.write(self.filters.w.text.as_str());
+        var c = self.source.*.executor.statement(w.text.as_str())!;
+        w.transfer(c.ref, 0usize)!;
+        self.filters.w.transfer(c.ref, w.args.len())!;
+        return error SqlErr.InvalidState while c.advance()!;
+        c.affected()
+    }
+
+    pub fn update(self, ...values: P) -> !SqlErr u64 where P {
+        const table_name = quoted(name);
+        var w = Writer.new();
+        w.write("UPDATE ");
+        w.write(table_name);
+        assignments(T, w.ref, values.ref, false)!;
+        self.execute_write(w.ref)
+    }
+
+    pub fn delete(self) -> !SqlErr u64 {
+        const table_name = quoted(name);
+        var w = Writer.new();
+        w.write("DELETE FROM ");
+        w.write(table_name);
+        self.execute_write(w.ref)
+    }
+}
+
+pub struct Values {
+    items: Writer,
+    failure: ?SqlErr,
+}
+
+impl VariadicCollector for Values {
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
+
+    fn variadic_init() -> Tmp(S) where S {
+        ()
+    }
+
+    fn variadic_collect(_tmp: *Tmp(S), args: S) -> Self where S {
+        var w = Writer.new();
+        var failure: ?SqlErr = null;
+        inline if Type.predicates.is_tuple(S) {
+            inline for (i, item) in args'tuple_indexed {
+                inline if i != 0 {
+                    w.write(", ");
+                }
+                w.param(item.ref)! {
+                    e => {
+                        failure = e;
+                    },
+                }
+            }
+        }
+        Self { items: w, failure: failure }
+    }
+}
+
+pub fn one_of(...items: Values) -> &items Values = items;
+
+impl Condition for Values {
+    fn emit(*self, w: *Writer) -> !SqlErr void {
+        if self.failure.* is e? do {
+            return error e;
+        }
+        return error SqlErr.InvalidParameter while self.items.args.is_empty();
+        w.write(" IN (");
+        w.write(self.items.text.as_str());
+        w.write(")");
+        self.items.transfer(w, w.args.len())
+    }
+}

@@ -1,0 +1,20 @@
+use sql_kit as sql;
+use std.prelude.*;
+
+struct User {
+    pub id: i64,
+    pub name: String,
+}
+
+const App = sql.Schema { users: User }
+
+test {
+    var conn = sql.open(":memory:").unwrap();
+    let _created = conn.execute { "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)" }.unwrap();
+    let db = conn.tables(App);
+    assert(db.users.insert { name: "A" } matches _!);
+    assert(db.users.one { id: 1 } matches _!);
+    assert(db.users.by_id(1).update { name: "B" }.unwrap() == 1u64);
+    assert(db.users.all { id: sql.ge(1), sql.desc(.name), sql.limit(5) }.unwrap().len() == 1usize);
+    assert(db.users.filter { name: "B" }.delete().unwrap() == 1u64);
+}

@@ -1,0 +1,15 @@
+use sqlite;
+use std.prelude.*;
+use table.Table;
+
+pub pure comptime fn Schema(...tables: meta.Object) -> Type where .E: Type = sqlite.Db {
+    var b = meta.StructBuilder.new(.name = .SqlSchema);
+    for key in tables.keys() {
+        let row? = tables.get(key, Type) else { meta.compilation.err("expected a row type") }
+        if not Type.predicates.is_struct(row) {
+            meta.compilation.err("expected a row struct")
+        }
+        b.add_field(key, Table<E, row, meta.symbol_to_str(key)>);
+    }
+    b.Build()
+}
