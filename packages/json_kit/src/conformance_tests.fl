@@ -2147,3 +2147,39 @@ test unordered_fields_use_every_lane {
     std.panic.assert(v.a == 1u32 and v.b == 2u32 and v.c == 3u32 and v.d == 4u32);
     std.panic.assert(v.e == 5u32 and v.f == 6u32 and v.g == 7u32 and v.h == 8u32);
 }
+
+struct ScoreCard {
+    id: u32,
+    score: f32,
+    scores: Vec<i64>,
+    ^serialization.attrs.rename("score_label")
+    label: String,
+}
+
+derive Deserialize<.json>.use(from_json) for ScoreCard;
+
+test reordered_mixed_fields_resume_after_partial_prefix {
+    let input = "[{\"id\":1,\"score\":1.5,\"scores\":[2],\"score_label\":\"A\"},{\"id\":2,\"score_label\":\"B\",\"scores\":[3],\"score\":2.5}]";
+    let rows = from_json_str(Vec<ScoreCard>, input).unwrap();
+    std.panic.assert(rows.len() == 2usize);
+    let row = rows.get_ref(1usize).unwrap();
+    std.panic.assert(row.id.* == 2u32 and row.score.* == 2.5f32);
+    std.panic.assert(row.scores.get(0usize).unwrap() == 3i64 and row.label.as_str() == "B");
+
+    let wire = "{\"score_label\":\"C\",\"score_later\":[{}],\"scores\":[4],\"sc\\u006fre\" : -0,\"id\":3}";
+    let card = from_json_str(ScoreCard, wire).unwrap();
+    std.panic.assert(card.label.as_str() == "C" and card.scores.get(0usize).unwrap() == 4i64);
+    std.panic.assert(card.score.to_bits() == 0x80000000u32 and card.id == 3u32);
+    std.panic.assert(from_json_str(ScoreCard, wire, .max_depth = 2usize) matches error .DepthLimitExceeded);
+}
+
+test reordered_mixed_fields_reject_invalid_keys_and_delimiters {
+    let duplicate = "{\"score_label\":\"C\",\"scores\":[4],\"score_\\u006cabel\":\"D\"}";
+    std.panic.assert(from_json_str(ScoreCard, duplicate) matches error .DuplicateField);
+    let repeated = "{\"id\":1,\"scores\":[4],\"id\":3,\"score_label\":\"D\"}";
+    std.panic.assert(from_json_str(ScoreCard, repeated) matches error .DuplicateField);
+    std.panic.assert(from_json_str(ScoreCard, "}") matches error .TypeMismatch);
+    std.panic.assert(from_json_str(ScoreCard, "{\"scores\":[],}") matches error .SyntaxError);
+    std.panic.assert(from_json_str(ScoreCard, "{\"scores\":[]\"score\":0,\"id\":1}") matches error .SyntaxError);
+    std.panic.assert(from_json_str(ScoreCard, "{\"scores\" [],\"score\":0,\"id\":1}") matches error .SyntaxError);
+}
