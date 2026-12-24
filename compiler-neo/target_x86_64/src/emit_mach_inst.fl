@@ -124,6 +124,19 @@ fn map_enc(res: ![AllocErr, X86EncodeErr] T) -> ![AllocErr, X86CodegenErr] T whe
     }
 }
 
+-- A color may hold differently sized values at disjoint points. Check
+-- the logical slot here and choose the transfer width from the edit.
+fn edit_stack_offset(
+    func: *MachFunc<.A = FA, .allocator = fa>, id: u32, reg_class: RegClass,
+) -> !X86CodegenErr i32
+where FA :- Allocator, quote fa: lift *FA
+{
+    let slot? = func.spill_slots.get(id.as(usize)) else { return error X86CodegenErr.InvalidMachOperand; }
+    let size = if slot.size_bytes == 0u32 { 8u32 } else { slot.size_bytes }
+    return error X86CodegenErr.InvalidMachOperand while size < reg_class.byte_size();
+    slot.rbp_offset
+}
+
 fn try_emit_phys_move(
     func: *MachFunc<.A = FA, .allocator = fa>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
@@ -162,9 +175,8 @@ where
             return;
         }
         if dst.as_stack_slot() is si? do {
-            let slot? = func.spill_slots.get(si.as(usize)) else { return error X86CodegenErr.InvalidMachOperand; }
-            return error X86CodegenErr.InvalidMachOperand while slot.size_bytes < 8u32;
-            map_enc(code.try_mov_mi(MemAddr.disp(Gpr64.rbp, slot.rbp_offset), literal.as(i32), 8u32))!;
+            let off = edit_stack_offset(func, si, reg_class)!;
+            map_enc(code.try_mov_mi(MemAddr.disp(Gpr64.rbp, off), literal.as(i32), 8u32))!;
             return;
         }
         return error X86CodegenErr.InvalidMachOperand;
@@ -172,7 +184,8 @@ where
     if src.as_reg() is sp? do {
         if dst.as_reg() is dp? do {
             if preg_to_gpr(sp) is sg? and preg_to_gpr(dp) is dg? do {
-                code.try_mov_rr64(dg, sg)!;
+                if reg_class == .gpr32 { code.try_mov_rr32(dg, sg)!; }
+                else { code.try_mov_rr64(dg, sg)!; }
                 return;
             }
             if preg_to_ymm(sp) is sy? and preg_to_ymm(dp) is dy? do {
@@ -186,9 +199,12 @@ where
             return error X86CodegenErr.InvalidMachOperand;
         }
         if dst.as_stack_slot() is slot_i? do {
-            let off = func.spill_slots.get(slot_i.as(usize)).map(|s| s.rbp_offset).unwrap_or(-8i32);
+            return error X86CodegenErr.InvalidMachOperand while sp.bank_bits().as(usize) != reg_class.bank_index();
+            let off = edit_stack_offset(func, slot_i, reg_class)!;
             if preg_to_gpr(sp) is sg? do {
-                map_enc(code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off), sg))!;
+                let addr = MemAddr.disp(Gpr64.rbp, off);
+                if reg_class == .gpr32 { map_enc(code.try_mov_mr32(addr, sg))!; }
+                else { map_enc(code.try_mov_mr64(addr, sg))!; }
                 return;
             }
             if preg_to_ymm(sp) is sy? do {
@@ -203,10 +219,13 @@ where
         }
     }
     if src.as_stack_slot() is slot_i? do {
-        let off = func.spill_slots.get(slot_i.as(usize)).map(|s| s.rbp_offset).unwrap_or(-8i32);
+        let off = edit_stack_offset(func, slot_i, reg_class)!;
         if dst.as_reg() is dp? do {
+            return error X86CodegenErr.InvalidMachOperand while dp.bank_bits().as(usize) != reg_class.bank_index();
             if preg_to_gpr(dp) is dg? do {
-                map_enc(code.try_mov_rm64(dg, MemAddr.disp(Gpr64.rbp, off)))!;
+                let addr = MemAddr.disp(Gpr64.rbp, off);
+                if reg_class == .gpr32 { map_enc(code.try_mov_rm32(dg, addr))!; }
+                else { map_enc(code.try_mov_rm64(dg, addr))!; }
                 return;
             }
             if preg_to_ymm(dp) is dy? do {
@@ -220,8 +239,12 @@ where
             return error X86CodegenErr.InvalidMachOperand;
         }
         if dst.as_stack_slot() is dst_slot? do {
-            let doff = func.spill_slots.get(dst_slot.as(usize)).map(|s| s.rbp_offset).unwrap_or(-8i32);
+            let doff = edit_stack_offset(func, dst_slot, reg_class)!;
             when {
+                reg_class == .gpr32 => {
+                    map_enc(code.try_mov_rm32(Gpr64.r11, MemAddr.disp(Gpr64.rbp, off)))!;
+                    map_enc(code.try_mov_mr32(MemAddr.disp(Gpr64.rbp, doff), Gpr64.r11))!;
+                },
                 reg_class == .vec128 => {
                     let x15 = XmmReg.from_u8(15u8).unwrap();
                     map_enc(code.try_vmovdqu_xm(x15, MemAddr.disp(Gpr64.rbp, off)))!;
