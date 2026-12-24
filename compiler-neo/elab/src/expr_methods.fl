@@ -1418,9 +1418,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     -- when a borrowed pointer was followed to reach the subject.
     fn adapt_receiver(*self, n: HirNode, invocation: Invocation, subject: TypeRef) -> !ElabErr Invocation {
         let receiver? = invocation.receiver else { return invocation; }
-        let sig = self.callable(self.value_type(invocation.callee).core).ok_or(ElabErr.InvalidCall)!;
+        let callee = self.value_type(invocation.callee);
+        let sig = self.callable(callee.core).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) == 0u32;
-        let first = self.signature_term(sig, 2usize)!;
+        -- The result may introduce a quote before the receiver's first
+        -- hole. Project the receiver into its own environment before
+        -- deciding whether the method expects the address of Self.
+        let first = self.component(callee, self.signature_term(sig, 2usize)!);
         let actual = self.value_operand(self.value_type(receiver)).ok_or(ElabErr.InvalidType)!;
         var call = invocation;
 
@@ -1430,7 +1434,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let resolved = invocation.narrowed_receiver.unwrap_or(subject);
         let narrowed = invocation.narrowed_receiver.is_some() and resolved != subject;
         var expected = resolved.core;
-        if fc.pool.tag_of(first) == RawTermTag.pointer {
+        if fc.pool.tag_of(first.core) == RawTermTag.pointer {
             let member =
                 calls
                     .static_target(self.unit.*.body.body, invocation.callee, invocation.witness.is_some())!;
@@ -1440,7 +1444,10 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
         }
-        if fc.pool.tag_of(first) == RawTermTag.pointer and fc.pool.data_of(first) == expected.raw_u32() {
+        if fc.pool.tag_of(first.core) == RawTermTag.pointer
+            and fc.pool.data_of(first.core) == expected.raw_u32()
+            and first.env == resolved.env
+        {
             let target = self.pointer_to(subject);
             let adapted = if actual == subject {
                 return error self.packed_address() while self.projects_packed_field(receiver);
@@ -2307,4 +2314,24 @@ test unqualified_frame_dependent_trait_method_defers_during_inline_for_and_check
                 .is_err(),
         );
     std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
+}
+
+test method_address_adaptation_projects_the_receiver_environment {
+    let prefix =
+        "struct Token where quote key:lift *u32 {} "
+        "trait Relay where name:Symbol { "
+        "fn forward(*self) -> Token<to> where quote to:lift *u32 { Token<to> {} } } "
+        "impl Relay<.ok> for Token<p> where quote p:lift *u32 {} "
+        "fn run() { var x = 0u32; var y = 1u32; let t = Token<x.ref> {} ";
+    var code = 0u16;
+    let pass =
+        "let a:Token<x.ref> = t.as(Relay<.ok>).forward<x.ref>(); "
+        "let b:Token<y.ref> = t.as(Relay<.ok>).forward<y.ref>(); }";
+    let body = expr_tests.program(std.fmt.format("{}{}", prefix, pass).as_str(), code.ref)! {
+        reason => std.panic.panic("receiver projection failed {} {}", code, reason'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.address_of));
+    let fail = "let b:Token<x.ref> = t.as(Relay<.ok>).forward<y.ref>(); }";
+    let bad = expr_tests.program(std.fmt.format("{}{}", prefix, fail).as_str(), code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
