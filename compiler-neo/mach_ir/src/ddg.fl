@@ -832,6 +832,37 @@ where
                 push_arc(arcs.ref, e, j, 0u16, .effect_barrier, 1u8);
             }
         }
+        -- An incoming argument can occupy a register reserved for spill
+        -- reloads. Its capture must precede the body, whose implicit
+        -- scratch writes do not exist yet during pre-RA scheduling.
+        for i in entry_end..n {
+            let id = insts[i].*;
+            break while not func.inst_row(id).unwrap().flags.is_copy;
+            let ops = func.inst_operands(id);
+            var capture = false;
+            for k in 0usize..ops.len() {
+                let op = ops[k].*;
+                continue while not op.is_use();
+                let arg? = op.as_vreg() else { continue; }
+                let def? = vreg_def_local.get(arg.index()).unwrap() else { continue; }
+                continue while def.as(usize) >= entry_end;
+                let incoming = func.inst_operands(insts[def.as(usize)].*);
+                for p in 0usize..incoming.len() {
+                    let raw = incoming[p].*;
+                    continue while raw.role != .fixed_def or raw.as_vreg() != arg;
+                    let reg = raw.as_fixed_preg();
+                    capture = reg.is_some() and (reg == target.gpr_scratch or reg == target.gpr_scratch2
+                        or reg == target.vec_scratch or reg == target.vec_scratch2);
+                    break;
+                }
+                break while capture;
+            }
+            if capture {
+                for j in i + 1usize..n {
+                    push_arc(arcs.ref, i, j, 0u16, .effect_barrier, 1u8);
+                }
+            }
+        }
     }
 
     assemble_csr(n, arcs.as_slice())

@@ -4607,6 +4607,31 @@ test ddg_pins_entry_block_fixed_def_abi_args_across_pre_and_post_ra_sched {
     verify_allocation(f.ref, target).unwrap();
 }
 
+test entry_scratch_argument_is_captured_before_unrelated_body_work {
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    for preg in [target.gpr_scratch2.unwrap(), PReg.gp(7u8).unwrap()] {
+        var f = MachFunc.new(luna_base.SymId.empty);
+        let b = f.add_block().unwrap();
+        let arg = f.new_vreg(.gpr64).unwrap();
+        let dst = f.new_vreg(.gpr64).unwrap();
+        let other = f.new_vreg(.gpr64).unwrap();
+        let entry = f.push_inst(0u16, [MachOperand.fixed_def_reg(arg, .gpr64, preg)].as_slice()).unwrap();
+        var flags = MachInstFlags.empty();
+        flags.is_copy = true;
+        let copy = f.push_inst(
+            1u16, [MachOperand.def_reg(dst, .gpr64), MachOperand.use_reg(arg, .gpr64)].as_slice(),
+            .flags = flags,
+        ).unwrap();
+        let body = f.push_inst(2u16, [MachOperand.def_reg(other, .gpr64)].as_slice()).unwrap();
+        f.set_block_contents(
+            b, [entry, copy, body].as_slice(), Slice<VReg>.empty(), Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(), Slice<VReg>.empty(),
+        ).unwrap();
+        let ddg = build_block_ddg(f.ref, b, test_latency, .target = target).unwrap();
+        std.panic.assert_eq(ddg.has_edge(1usize, 2usize), preg == target.gpr_scratch2.unwrap());
+    }
+}
+
 test chordal_and_spl_forbid_fixed_use_def_reg_and_spill_under_tied_saturation {
     -- Regression for #888 / #889 (`flurry_cont_abort` `i10..i14` pattern):
     -- 1. `compute_vreg_forbidden_masks` must forbid a VReg's `.fixed_use` PReg (`rax`) for all
