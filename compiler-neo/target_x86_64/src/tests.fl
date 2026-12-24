@@ -13523,8 +13523,8 @@ test frame_projection_preserves_nested_offsets_and_pointer_escapes {
     }
 }
 
-test frame_forwarding_crosses_only_unique_jump_edges_and_preserves_extension {
-    for mode in 0usize..3usize {
+test frame_forwarding_crosses_only_unique_incoming_edges_and_preserves_extension {
+    for mode in 0usize..6usize {
         var f = MachFunc.new(SymId.empty);
         let first = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
         let second = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
@@ -13556,8 +13556,21 @@ test frame_forwarding_crosses_only_unique_jump_edges_and_preserves_extension {
             [MachOperand.branch_target(second)].as_slice(), .flags = term).unwrap();
         let empty = Slice<VReg>.empty();
         let blocks = Slice<MachBlockId>.empty();
-        f.set_block_contents(first, [init, store, jump].as_slice(), [input].as_slice(),
-            [second].as_slice(), blocks, empty).unwrap();
+        if mode >= 3usize {
+            let other = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
+            let taken = if mode == 3usize { second } else { other }
+            let fall = if mode == 4usize { second } else { other }
+            let cond = f.push_inst(X86MachOp.jcc_z.code(),
+                [MachOperand.branch_target(taken)].as_slice(), .flags = term).unwrap();
+            let tail = f.push_inst(X86MachOp.jmp.code(),
+                [MachOperand.branch_target(fall)].as_slice(), .flags = term).unwrap();
+            f.set_block_contents(first, [init, store, cond, tail].as_slice(), [input].as_slice(),
+                [second, other].as_slice(), blocks, empty).unwrap();
+            f.set_block_contents(other, Slice<MachInstId>.empty(), empty, blocks, [first].as_slice(), empty).unwrap();
+        } else {
+            f.set_block_contents(first, [init, store, jump].as_slice(), [input].as_slice(),
+                [second].as_slice(), blocks, empty).unwrap();
+        }
         if mode == 2usize {
             let other = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
             let another = f.push_inst(X86MachOp.jmp.code(),
@@ -13569,14 +13582,14 @@ test frame_forwarding_crosses_only_unique_jump_edges_and_preserves_extension {
         }
         try_fold_frame_bases(f.ref, .forward = true).unwrap();
         let row = f.inst_row(load).unwrap();
-        if mode == 2usize {
+        if mode == 2usize or mode == 5usize {
             std.panic.assert(row.flags.has_mem_read);
-            std.panic.assert_eq(f.block_inst_slice(first).len(), 3usize);
+            std.panic.assert_eq(f.block_inst_slice(first).len(), if mode == 5usize { 4usize } else { 3usize });
         } else {
             std.panic.assert(not row.flags.has_mem_read);
-            std.panic.assert_eq(f.block_inst_slice(first).len(), 2usize);
-            std.panic.assert_eq(row.flags.is_copy, mode == 0usize);
-            std.panic.assert_eq(row.opcode, if mode == 0usize {
+            std.panic.assert_eq(f.block_inst_slice(first).len(), if mode >= 3usize { 3usize } else { 2usize });
+            std.panic.assert_eq(row.flags.is_copy, mode != 1usize);
+            std.panic.assert_eq(row.opcode, if mode != 1usize {
                 X86MachOp.mov_rr64.code()
             } else { X86MachOp.movzx_r64_r8.code() });
         }

@@ -36,10 +36,10 @@ pure fn width_of(op: X86MachOp) -> u32 {
     }
 }
 
--- A jump with a single source and destination behaves like straight-line
--- code. Require a real terminator and agreement in both CFG directions.
--- Ignore backedges and joins, which would require a dataflow fixed point.
-fn linear_predecessor(func: *MachFunc<.A = A, .allocator = alloc>, bi: usize) -> ?usize
+-- Every instruction before the final branch pair dominates both
+-- successors with one incoming edge. Verify the targets as well as
+-- the recorded CFG. Never carry facts through a join or a backedge.
+fn unique_predecessor(func: *MachFunc<.A = A, .allocator = alloc>, bi: usize) -> ?usize
 where A :- Allocator, quote alloc: lift *A
 {
     return null while bi == 0usize or func.blocks[bi].is_loop_header.*;
@@ -49,14 +49,30 @@ where A :- Allocator, quote alloc: lift *A
     let pred = preds[0usize].*;
     return null while pred.index() >= bi;
     let succs = func.block_succ_slice(pred);
-    return null while succs.len() != 1usize or succs[0usize].* != block;
+    return null while succs.is_empty() or succs.len() > 2usize;
     let insts = func.block_inst_slice(pred);
-    return null while insts.is_empty();
+    return null while insts.len() < succs.len();
     let tail = insts[insts.len() - 1usize].*;
     let row = func.inst_row(tail)?;
     return null while not row.flags.is_terminator or row.opcode != X86MachOp.jmp.code();
     let args = func.inst_operands(tail);
-    return null while args.len() != 1usize or args[0usize].*.as_block() != block;
+    return null while args.len() != 1usize;
+    let fall = args[0usize].*.as_block()?;
+    if succs.len() == 1usize {
+        return null while fall != block or fall != succs[0usize].*;
+        return pred.index();
+    }
+    let branch = insts[insts.len() - 2usize].*;
+    let cond = func.inst_row(branch)?;
+    let op = X86MachOp.from_code(cond.opcode)?;
+    return null while not (op matches .jcc_z or .jcc_nz or .jcc_cc);
+    let ops = func.inst_operands(branch);
+    return null while ops.len() != (op == .jcc_cc).select(2usize, 1usize);
+    let taken = ops[0usize].*.as_block()?;
+    return null while fall == taken or (block != taken and block != fall);
+    let first = succs[0usize].*;
+    let second = succs[1usize].*;
+    return null while not ((first == taken and second == fall) or (first == fall and second == taken));
     pred.index()
 }
 
@@ -169,7 +185,7 @@ where
     -- the entire entry, so a subsequent wider load cannot see stale bytes.
     var words = Array<?Word, 32usize>.from_repeat(null);
     for bi in 0usize..func.block_count() {
-        let predecessor = linear_predecessor(func, bi);
+        let predecessor = unique_predecessor(func, bi);
         let range = func.blocks[bi].insts.*;
         for pos in range.start_usize()..range.end_usize() {
             let id = func.block_insts[pos].*;
