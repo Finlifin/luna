@@ -27,7 +27,7 @@ use ra_chordal.{
     resolve_affinity_preg,
     resolve_incoming_edge_arg_preg,
 }
-use ra_unison.{UnisonConfig, UnisonOutcome, is_unison_eligible, solve_unison_block}
+use ra_unison.{UnisonConfig, UnisonOutcome, is_unison_eligible, solve_live_block}
 use ra_verify.verify_allocation;
 use sched.{MicroArchProfile, SchedInstDesc}
 use std.mem.Allocator;
@@ -708,80 +708,94 @@ where
 
     -- Tier B refinement: run bounded Unison joint RA+Scheduling on eligible hot inner-loop blocks.
     var unison_count = 0u32;
-    let live = compute_liveness_and_next_use(func);
+    -- Most functions have no eligible loop. Avoid constructing a
+    -- second whole-function liveness matrix for those functions.
     let nb = func.block_count();
-    for bi in 0usize..nb {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        let blk = func.blocks.get(bi).unwrap();
-        continue while blk.loop_depth == 0u16;
-        continue while not is_unison_eligible(func, bid, unison_cfg);
-        var has_block_edits = false;
-        for ei in 0usize..func.edits.len() {
-            if func.edits.get(ei).unwrap().block == bid {
-                has_block_edits = true;
+    var first = nb;
+    if func.vreg_count() <= unison_cfg.max_vregs {
+        for bi in 0usize..nb {
+            continue while func.blocks[bi].loop_depth.* == 0u16;
+            if is_unison_eligible(func, MachBlockId.from_index(bi).unwrap(), unison_cfg) {
+                first = bi;
                 break;
             }
         }
-        continue while has_block_edits;
+    }
+    if first < nb {
+        let live = compute_liveness_and_next_use(func);
+        for bi in first..nb {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            let blk = func.blocks.get(bi).unwrap();
+            continue while blk.loop_depth == 0u16;
+            continue while not is_unison_eligible(func, bid, unison_cfg);
+            var has_block_edits = false;
+            for ei in 0usize..func.edits.len() {
+                if func.edits.get(ei).unwrap().block == bid {
+                    has_block_edits = true;
+                    break;
+                }
+            }
+            continue while has_block_edits;
 
-        -- Snapshot block instructions and current vreg assignments before speculative Unison solve.
-        let b_slice = blk.insts;
-        var saved_insts = Vec<MachInstId>.new();
-        for k in 0usize..b_slice.len_usize() {
-            saved_insts.push(func.block_insts.get(b_slice.start_usize() + k).unwrap());
-        }
-        var saved_assigned = Vec<?PhysLoc>.new();
-        for vi in 0usize..func.vreg_assigned.len() {
-            saved_assigned.push(func.vreg_assigned.get(vi).unwrap());
-        }
+            -- Snapshot block instructions and current vreg assignments before speculative Unison solve.
+            let b_slice = blk.insts;
+            var saved_insts = Vec<MachInstId>.new();
+            for k in 0usize..b_slice.len_usize() {
+                saved_insts.push(func.block_insts.get(b_slice.start_usize() + k).unwrap());
+            }
+            var saved_assigned = Vec<?PhysLoc>.new();
+            for vi in 0usize..func.vreg_assigned.len() {
+                saved_assigned.push(func.vreg_assigned.get(vi).unwrap());
+            }
 
-        -- Identify strictly block-local VRegs (defined in `bid`, NOT live-out, NOT edge-args)
-        -- and clear their assignment so Unison jointly optimizes both schedule and local RA.
-        let last_use = compute_block_last_use_inst(func, live.ref, bid);
-        let n_local = b_slice.len_usize();
-        for k in 0usize..n_local {
-            let iid = saved_insts.get(k).unwrap();
-            let ops_len = func.inst_operands(iid).len();
-            for oi in 0usize..ops_len {
-                let op = func.inst_operands(iid)[oi].*;
-                if op.is_def() {
-                    if op.as_vreg() is dv? do {
-                        let di = dv.index();
-                        if last_use.get(di).unwrap() < n_local.as(i32) and di < func.vreg_assigned.len() {
-                            func.vreg_assigned.set(di, null);
+            -- Identify strictly block-local VRegs (defined in `bid`, NOT live-out, NOT edge-args)
+            -- and clear their assignment so Unison jointly optimizes both schedule and local RA.
+            let last_use = compute_block_last_use_inst(func, live.ref, bid);
+            let n_local = b_slice.len_usize();
+            for k in 0usize..n_local {
+                let iid = saved_insts.get(k).unwrap();
+                let ops_len = func.inst_operands(iid).len();
+                for oi in 0usize..ops_len {
+                    let op = func.inst_operands(iid)[oi].*;
+                    if op.is_def() {
+                        if op.as_vreg() is dv? do {
+                            let di = dv.index();
+                            if last_use.get(di).unwrap() < n_local.as(i32) and di < func.vreg_assigned.len() {
+                                func.vreg_assigned.set(di, null);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        let u_res = solve_unison_block(func, bid, target, profile, desc_of, .cfg = unison_cfg) match {
-            v! => v,
-            error _ => .fallback,
-        }
-        let u_frame: ?FrameLayout = u_res match {
-            .optimal { makespan: _, nodes_explored: _, frame } => frame,
-            .incumbent { makespan: _, nodes_explored: _, frame } => frame,
-            .fallback => null,
-        }
-        var accepted = false;
-        if u_frame is frame? do {
-            verify_allocation(func, target) match {
-                _! => {
-                    frame_layout = frame;
-                    unison_count += 1u32;
-                    accepted = true;
-                },
-                error _ => {},
+            let u_res = solve_live_block(func, bid, target, profile, desc_of, live.ref, unison_cfg) match {
+                v! => v,
+                error _ => .fallback,
             }
-        }
-        if not accepted {
-            for k in 0usize..saved_insts.len() {
-                func.block_insts.set(b_slice.start_usize() + k, saved_insts.get(k).unwrap());
+            let u_frame: ?FrameLayout = u_res match {
+                .optimal { makespan: _, nodes_explored: _, frame } => frame,
+                .incumbent { makespan: _, nodes_explored: _, frame } => frame,
+                .fallback => null,
             }
-            func.vreg_assigned.truncate(saved_assigned.len());
-            for vi in 0usize..saved_assigned.len() {
-                func.vreg_assigned.set(vi, saved_assigned.get(vi).unwrap());
+            var accepted = false;
+            if u_frame is frame? do {
+                verify_allocation(func, target) match {
+                    _! => {
+                        frame_layout = frame;
+                        unison_count += 1u32;
+                        accepted = true;
+                    },
+                    error _ => {},
+                }
+            }
+            if not accepted {
+                for k in 0usize..saved_insts.len() {
+                    func.block_insts.set(b_slice.start_usize() + k, saved_insts.get(k).unwrap());
+                }
+                func.vreg_assigned.truncate(saved_assigned.len());
+                for vi in 0usize..saved_assigned.len() {
+                    func.vreg_assigned.set(vi, saved_assigned.get(vi).unwrap());
+                }
             }
         }
     }
