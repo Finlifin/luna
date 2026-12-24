@@ -15,6 +15,7 @@ use errors.X86CodegenErr;
 use isa.IsaFeatureMask;
 use isel.X86MachOp;
 use luna_flow_ir.{
+    FLOW_RET_ABI_GPRS,
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
@@ -1737,7 +1738,7 @@ where
         null
     }
 
-    -- The stack object must have exactly two full-word writes and
+    -- The stack object must have only these full-word writes and
     -- one result use (plus the explicit return's possible root mirror).
     fn private_words(
         *self,
@@ -1745,7 +1746,8 @@ where
         slot: FlowValId,
         start: usize,
         uses: u32,
-    ) -> ?Array<FlowValId, 2>
+        .count: usize = 2usize,
+    ) -> ?Array<FlowValId, 4>
     where
         FA: Type,
         requires FA :- Allocator,
@@ -1755,17 +1757,18 @@ where
         return null while self.node_use_count.get(slot.slot_index()) != uses;
         let node? = FlowNodeId.from_index(slot.slot_index()) else { return null; }
         let base? = graph.hot_row(node) else { return null; }
-        return null while base.op != .stack_slot or base.data != 16u64;
-        var words = [slot, slot];
-        for i in 0usize..2usize {
+        return null while base.op != .stack_slot or base.flags.is_volatile or base.data != count.as(u64) * 8u64;
+        var words = [slot, slot, slot, slot];
+        for i in 0usize..count {
             let id = FlowNodeId.new(graph.extra_word(start + i).unwrap()).unwrap();
             let hot? = graph.hot_row(id) else { return null; }
-            return null while hot.flags.is_dead or hot.flags.is_volatile or hot.op != .mem_store;
+            return null while hot.flags.is_dead or hot.flags.is_volatile or hot.flags.has_dialect_ext or hot.op != .mem_store;
             let pkt? = graph.decode_packet(id) else { return null; }
             return null while graph.packet_val_in(pkt, 0usize) != slot
                 or graph.packet_aux(pkt, 0usize) != i.as(u32) * 8u32
                 or graph.packet_aux(pkt, 1usize) != 8u32;
             let val? = graph.packet_val_in(pkt, 1usize) else { return null; }
+            return null while val == slot;
             words[i].* = val;
         }
         words
@@ -1775,7 +1778,7 @@ where
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         row: FlowRegionRow,
-    ) -> ?Array<FlowValId, 2>
+    ) -> ?Array<FlowValId, 4>
     where
         FA: Type,
         requires FA :- Allocator,
@@ -1786,13 +1789,13 @@ where
         self.private_words(graph, slot, row.nodes.end_usize() - 2usize, 3u32)
     }
 
-    -- Every consumer must be a scalar projection of a private pair.
-    -- A branch's result can then stay in the two join parameters even
-    -- when its tag and payload are accessed in different successor blocks.
-    fn projected_pair(
+    -- Every consumer must read one scalar within a returned word.
+    -- Counting region results too excludes escaping and merged objects.
+    fn projected_words(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         nid: FlowNodeId,
+        bytes: u32,
     ) -> bool
     where
         FA: Type,
@@ -1800,7 +1803,6 @@ where
         quote fa: lift *FA,
     {
         let n = self.node_use_count.get(nid.index()).unwrap_or(0u32);
-        return false while n == 0u32;
         var raw = self.projection_links.get(nid.index()).unwrap();
         for _ in 0u32..n {
             return false while raw == u32.MAX;
@@ -1808,31 +1810,26 @@ where
             let hot? = graph.hot_row(field) else { return false; }
             return false while hot.flags.is_volatile;
             let pkt? = graph.decode_packet(field) else { return false; }
-            let base = if hot.op == .field_get { 1usize } else { 0usize }
-            let offset? = graph.packet_aux(pkt, base) else { return false; }
-            let width? = graph.packet_aux(pkt, base + 1usize) else { return false; }
-            return false while graph.packet_aux(pkt, base + 2usize) != 1u32
-                or (offset != 0u32 and offset != 8u32)
-                or (width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32)
+            let (off, width)? = projection_range(graph, hot, pkt, bytes) else { return false; }
+            return false while off % 8u32 != 0u32 or width > 8u32
                 or self.scalar_load_class(field.index(), hot, width) != .gpr64;
             raw = self.projection_links.get(field.index()).unwrap();
         }
-        raw == u32.MAX and self.pair_branch(graph, nid, 0u32, .stores = true)
+        raw == u32.MAX
     }
 
-    fn try_bind_pair_fields(
+    fn try_bind_word_fields(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
-        bb: *IselBlockBuilder<A, alloc>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         nid: FlowNodeId,
-        words: Tuple<VReg, VReg>,
+        words: Slice<VReg>,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
-        let (lo, hi) = words;
         var raw = self.projection_links.get(nid.index()).unwrap();
         while raw != u32.MAX {
             let id = FlowNodeId.new(raw).unwrap();
@@ -1841,7 +1838,7 @@ where
             let pkt = graph.decode_packet(id).unwrap();
             let base = if hot.op == .field_get { 1usize } else { 0usize }
             let width = graph.packet_aux(pkt, base + 1usize).unwrap();
-            let src = if graph.packet_aux(pkt, base) == 0u32 { lo } else { hi }
+            let src = words[graph.packet_aux(pkt, base).unwrap().as(usize) / 8usize].*;
             self.try_ensure_node(slot)!;
             if width == 8u32 {
                 self.node_to_vreg.set(slot, src);
@@ -1858,7 +1855,7 @@ where
                 )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
-                bb.insts.try_push(inst)!;
+                insts.try_push(inst)!;
                 self.node_is_zext32.set(slot, true);
                 if width < 4u32 { self.node_is_sext32.set(slot, true); }
             }
@@ -1867,40 +1864,49 @@ where
         }
     }
 
-    -- Forward a fully initialized private pair directly to the ABI. The
-    -- slot may have no uses other than both stores and this return. Any
-    -- intervening operation, alias, partial store or volatile access keeps
-    -- the general memory path.
-    fn try_forward_pair(
-        *self,
-        graph: *FlowGraph<.A = FA, .allocator = fa>,
-        bb: *IselBlockBuilder<A, alloc>,
-        row: FlowRegionRow,
-        ni: usize,
+    -- Forward full-word construction directly to the ABI. A root
+    -- result can mirror the explicit exit. Any other use, intervening
+    -- operation, partial store or volatile access keeps the memory path.
+    fn try_forward_return_words(
+        *self, graph: *FlowGraph<.A = FA, .allocator = fa>, bb: *IselBlockBuilder<A, alloc>,
+        row: FlowRegionRow, ni: usize,
     ) -> ![AllocErr, X86CodegenErr] bool
-    where
-        FA: Type,
-        requires FA :- Allocator,
-        quote fa: lift *FA,
+    where FA: Type, requires FA :- Allocator, quote fa: lift *FA,
     {
         return false while ni + 2usize >= row.nodes.len_usize();
         let start = row.nodes.start_usize() + ni;
-        let exit = FlowNodeId.new(graph.extra_word(start + 2usize).unwrap()).unwrap();
+        let first = FlowNodeId.new(graph.extra_word(start).unwrap()).unwrap();
+        let store? = graph.decode_packet(first) else { return false; }
+        let slot? = graph.packet_val_in(store, 0usize) else { return false; }
+        return false while not slot.is_node_out() or graph.packet_aux(store, 0usize) != 0u32;
+        let obj = graph.hot_row(FlowNodeId.from_index(slot.slot_index()).unwrap()).unwrap();
+        return false while obj.op != .stack_slot or obj.data < 16u64 or obj.data > 32u64;
+        let n = obj.data.as(usize) / 8usize;
+        return false while ni + n >= row.nodes.len_usize();
+        let exit = FlowNodeId.new(graph.extra_word(start + n).unwrap()).unwrap();
         let end? = graph.hot_row(exit) else { return false; }
         return false while end.flags.is_dead or end.op != .early_exit;
         let ret? = graph.decode_packet(exit) else { return false; }
-        return false while graph.packet_aux(ret, 0usize) != FLOW_RET_ABI_PAIR16;
-        let slot? = graph.packet_val_in(ret, 0usize) else { return false; }
-        return false while slot.is_region_arg();
-        -- A root result mirrors the explicit exit. It is not an additional
-        -- consumer of the storage. Nested region outputs can escape.
+        return false while graph.packet_val_in(ret, 0usize) != slot;
+        let abi = graph.packet_aux(ret, 0usize);
+        if n == 2usize {
+            return false while abi != FLOW_RET_ABI_PAIR16;
+        } else {
+            return false while abi != FLOW_RET_ABI_GPRS or graph.packet_aux(ret, 1usize) != obj.data.as(u32)
+                or graph.packet_aux(ret, 2usize) != obj.data.as(u32)
+                or self.abi.private_result_words(obj.data.as(u32)) != n;
+        }
         let mirrored = row.parent.is_none() and row.results.len_usize() == 1usize
             and graph.extra_word(row.results.start_usize()) == slot.raw_u32();
-        let uses = if mirrored { 4u32 } else { 3u32 }
-        let words? = self.private_words(graph, slot, start, uses) else { return false; }
-        let lo = self.try_get_val_vreg(words[0usize].*, RegClass.gpr64)!;
-        let hi = self.try_get_val_vreg(words[1usize].*, RegClass.gpr64)!;
-        self.try_emit_pair_ret(bb, lo, hi)!;
+        let uses = n.as(u32) + mirrored.select(2u32, 1u32);
+        let words? = self.private_words(graph, slot, start, uses, .count = n) else { return false; }
+        var regs = Vec<VReg, .A = A, .allocator = alloc>.new();
+        for i in 0usize..n {
+            let reg? = self.lookup_existing_val_vreg(words[i].*) else { return false; }
+            return false while self.func.vreg_class(reg) != RegClass.gpr64;
+            regs.try_push(reg)!;
+        }
+        self.try_emit_return_words(bb, regs.as_slice())!;
         true
     }
 
@@ -2286,7 +2292,7 @@ where
                             continue;
                         }
                     }
-                    let forwarded = self.try_forward_pair(graph, bb.ref, row, ni)!;
+                    let forwarded = self.try_forward_return_words(graph, bb.ref, row, ni)!;
                     if not forwarded {
                         self.try_lower_mem_store(graph, bb.insts.ref, nid, hot)!;
                     }
@@ -2396,7 +2402,9 @@ where
                     var route: ?*Propagation = if last { propagate } else { null }
                     let arm_result = pair_out.is_some() and last;
                     let projected = not arm_result and route.is_none() and not guard
-                        and self.projected_pair(graph, nid);
+                        and self.node_use_count.get(nid.index()).unwrap_or(0u32) != 0u32
+                        and self.projected_words(graph, nid, 16u32)
+                        and self.pair_branch(graph, nid, 0u32, .stores = true);
                     if projected or arm_result {
                         capture = pair.ref;
                     } else if route.is_none() and not guard {
@@ -2418,7 +2426,8 @@ where
                         .pair_out = capture, .propagate = route,
                     )!;
                     if projected {
-                        self.try_bind_pair_fields(graph, bb.ref, nid, pair.unwrap())!;
+                        let (lo, hi) = pair.unwrap();
+                        self.try_bind_word_fields(graph, bb.insts.ref, nid, [lo, hi].as_slice())!;
                         pair = null;
                     }
                     self.clear_block_ext32_cache();

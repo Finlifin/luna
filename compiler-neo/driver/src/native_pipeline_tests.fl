@@ -1586,26 +1586,29 @@ test native_opt_guard {
     assert_native_tpde_and_max_opt_exit("opt-guard", source, 134i32, .sysroot = "library");
 }
 
-fn assert_return_graph(source: str, symbol: str, expected: str, count: usize) {
+fn assert_return_graph(source: str, checks: Slice<Tuple<str, str, usize>>) {
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
     opts.backend = BackendKind.max_opt;
     opts.opt_level = 3u8;
-    let path = std.fmt.format("/tmp/luna-abi-{}-{}.fl", symbol, std.process.id());
+    let path = std.fmt.format("/tmp/luna-abi-{}.fl", std.process.id());
     var engine = DriverEngine.new(opts);
     engine.set_overlay(path.as_str(), source).unwrap();
     let request = SemanticRequest { path: path.as_str(), sysroot: "library" }
     let dump = engine.execute_semantic(.dump_cmd(.flow_ir), request).unwrap();
     std.panic.assert_eq(dump.exit_code, 0i32);
-    let marker = std.fmt.format("(flow-graph (symbol \"{}\")", symbol);
-    let (_, tail) = dump.payload.as_str().split_once(marker.as_str()).unwrap();
-    let body = if tail.split_once("(flow-graph ") is pair? do {
-        let (head, _) = pair;
-        head
-    } else {
-        tail
+    for i in 0usize..checks.len() {
+        let (symbol, expected, count) = checks[i].*;
+        let marker = std.fmt.format("(flow-graph (symbol \"{}\")", symbol);
+        let (_, tail) = dump.payload.as_str().split_once(marker.as_str()).unwrap();
+        let body = if tail.split_once("(flow-graph ") is pair? do {
+            let (head, _) = pair;
+            head
+        } else {
+            tail
+        }
+        std.panic.assert_eq(count_substr(body, expected), count);
     }
-    std.panic.assert_eq(count_substr(body, expected), count);
 }
 
 test native_opt_private_returns_args {
@@ -1628,9 +1631,11 @@ test native_opt_private_returns_args {
         "    42i32\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("private-args", source, 42i32, .sysroot = "library");
-    assert_return_graph(source, "first", "(return-abi gprs (bytes 24))", 1usize);
-    assert_return_graph(source, "second", "(return-abi gprs (bytes 32))", 1usize);
-    assert_return_graph(source, "main", "(return-abi gprs", 2usize);
+    assert_return_graph(source, [
+        ("first", "(return-abi gprs (bytes 24))", 1usize),
+        ("second", "(return-abi gprs (bytes 32))", 1usize),
+        ("main", "(return-abi gprs", 2usize),
+    ].as_slice());
 }
 
 test native_opt_private_returns_partial_word {
@@ -1650,7 +1655,9 @@ test native_opt_private_returns_partial_word {
         "    42i32\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("private-partial_word", source, 42i32, .sysroot = "library");
-    assert_return_graph(source, "short", "(return-abi gprs (bytes 19))", 1usize);
+    assert_return_graph(source, [
+        ("short", "(return-abi gprs (bytes 19))", 1usize),
+    ].as_slice());
 }
 
 test native_opt_private_returns_propagation {
@@ -1678,7 +1685,9 @@ test native_opt_private_returns_propagation {
         "}\n"
         "pub fn main() -> i32 { (score(0u64) + score(1u64) + score(2u64)).as(i32) }\n";
     assert_native_tpde_and_max_opt_exit("private-propagation", source, 42i32, .sysroot = "library");
-    assert_return_graph(source, "relay", "(return-abi gprs (bytes 32))", 3usize);
+    assert_return_graph(source, [
+        ("relay", "(return-abi gprs (bytes 32))", 3usize),
+    ].as_slice());
 }
 
 test native_opt_private_returns_escape {
@@ -1703,10 +1712,12 @@ test native_opt_private_returns_escape {
         "    (x.a + x.b + x.c + y.a + y.b + y.c + apply(escaped)).as(i32)\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("private-escape", source, 42i32, .sysroot = "library");
-    assert_return_graph(source, "escaped", "(return-abi sret)", 1usize);
-    assert_return_graph(source, "apply", "(op apply_indirect)", 1usize);
-    assert_return_graph(source, "visible", "(return-abi sret)", 1usize);
-    assert_return_graph(source, "main", "(return-abi gprs", 0usize);
+    assert_return_graph(source, [
+        ("escaped", "(return-abi sret)", 1usize),
+        ("apply", "(op apply_indirect)", 1usize),
+        ("visible", "(return-abi sret)", 1usize),
+        ("main", "(return-abi gprs", 0usize),
+    ].as_slice());
 }
 
 test native_opt_error_variant_returns {

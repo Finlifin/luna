@@ -630,7 +630,7 @@ where
                             -- A producer cannot also be a projection. Use one
                             -- column for list heads and field successors.
                             if vi == 0usize and (hot.op == .field_get or hot.op == .enum_tag_get)
-                                and (graph.hot_row(FlowNodeId.from_index(s).unwrap()).unwrap().op matches .mem_load or .gamma_branch)
+                                and (graph.hot_row(FlowNodeId.from_index(s).unwrap()).unwrap().op matches .mem_load or .gamma_branch or .apply_direct)
                             {
                                 self.projection_links.set(ni, self.projection_links.get(s).unwrap());
                                 self.projection_links.set(s, nid.raw_u32());

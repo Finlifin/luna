@@ -804,6 +804,16 @@ where
                     return;
                 }
             }
+            -- Shorten fixed-register lifetimes before leaving the call.
+            -- A consumer may be in a later block or beyond another call.
+            let bytes = if word_count == 2usize { 16u32 } else { graph.packet_aux(pkt, 2usize).unwrap() }
+            if self.projected_words(graph, nid, bytes) {
+                for i in 0usize..word_count {
+                    returned[i].* = self.try_copy_gpr(insts, returned[i].*)!;
+                }
+                self.try_bind_word_fields(graph, insts, nid, returned.as_slice())!;
+                return;
+            }
             let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
             let slot_id = self
                 .func
@@ -3767,21 +3777,21 @@ where
     fn try_emit_pair_ret(
         *self, bb: *IselBlockBuilder<A, alloc>, w0: VReg, w1: VReg,
     ) -> ![AllocErr, X86CodegenErr] void {
-        var ret_flags = MachInstFlags.empty();
-        ret_flags.is_terminator = true;
-        let c0 = self.try_pair_word(bb.insts, w0)!;
-        let c1 = self.try_pair_word(bb.insts, w1)!;
-        let id = self
-            .func
-            .try_push_inst(
-                X86MachOp.ret.code(),
-                [
-                    MachOperand.fixed_use_reg(c0, RegClass.gpr64, PReg.gp(0u8).unwrap()),
-                    MachOperand.fixed_use_reg(c1, RegClass.gpr64, PReg.gp(2u8).unwrap()),
-                ]
-                    .as_slice(),
-                .flags = ret_flags,
-            )! {
+        self.try_emit_return_words(bb, [w0, w1].as_slice())
+    }
+
+    fn try_emit_return_words(
+        *self, bb: *IselBlockBuilder<A, alloc>, words: Slice<VReg>,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        var ops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
+        for i in 0usize..words.len() {
+            let value = self.try_pair_word(bb.insts, words[i].*)!;
+            let reg = if i == 1usize { 2u8 } else { self.abi.gp_rets[i].*.raw_u8() }
+            ops.try_push(MachOperand.fixed_use_reg(value, RegClass.gpr64, PReg.gp(reg).unwrap()))!;
+        }
+        var flags = MachInstFlags.empty();
+        flags.is_terminator = true;
+        let id = self.func.try_push_inst(X86MachOp.ret.code(), ops.as_slice(), .flags = flags)! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
         bb.insts.try_push(id)!;
