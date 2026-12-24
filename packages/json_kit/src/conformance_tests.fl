@@ -2621,3 +2621,24 @@ test ordered_records_with_nested_lists_validate_empty_spans {
     let duplicate = "{\"index\":1,\"entries\":[],\"entries\":[]}";
     std.panic.assert(from_json_str(NestedList, duplicate) matches error .DuplicateField);
 }
+
+test dom_scratch_grows_across_nested_arrays_objects_and_frames {
+    -- The last child forces the parent to retain its prefix while the
+    -- nested container appends to the same scratch storage.
+    for depth in [2usize, 140usize] {
+        var input = String.new();
+        for _ in 0usize..depth { input.push_str("["); }
+        for _ in 0usize..4200usize { input.push_str("0,"); }
+        input.push_str("{");
+        for i in 0usize..1100usize {
+            input.push_str(std.fmt.format("\"m{}\":0,", i).as_str());
+        }
+        input.push_str("\"last\":{\"tail\":[1,2,3]}}");
+        for _ in 0usize..depth { input.push_str("]"); }
+        let text = input.as_str();
+        let owned = parse_json(text, .max_depth = 160usize).unwrap();
+        let borrowed = parse_json_borrowed(text, .max_depth = 160usize).unwrap();
+        std.panic.assert(owned.to_json_string().unwrap().as_str() == text);
+        std.panic.assert(borrowed.to_compact_json_string().unwrap().as_str() == text);
+    }
+}

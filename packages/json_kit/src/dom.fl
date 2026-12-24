@@ -528,32 +528,6 @@ where
     v.eq(Simd<u8, N>.splat(0x22u8)).bit_or(v.eq(Simd<u8, N>.splat(0x5Cu8))).bit_or(v.lt(Simd<u8, N>.splat(0x20u8)))
 }
 
--- Copies `len` clean bytes from `src` to `dst` where `src` has >= 64B readable and `dst` has >= 64B writable.
--- Fast-paths `0..8` bytes with zero length branches via unconditional 8B copy!
-^inline_always
-unsafe fn emit_copy_span_64(dst: *u8, src: *u8, len: usize) {
-    dst.write_padding(0, src.read_padding(0, u64, .aligned = false), .aligned = false);
-    if len > 8usize {
-        if len <= 16usize {
-            dst.write_padding(8usize, src.read_padding(8usize, u64, .aligned = false), .aligned = false);
-        } else {
-            inline when {
-                simd.x86.has_avx512bw() => {
-                    let v = u8x64.load_unaligned_addr(src.addr());
-                    v.store_unaligned_addr(dst.addr());
-                },
-                else => {
-                    var i: usize = 8usize;
-                    while i < len {
-                        dst.write_padding(i, src.read_padding(i, u64, .aligned = false), .aligned = false);
-                        i = i.wrapping_add(8usize);
-                    }
-                },
-            }
-        }
-    }
-}
-
 -- Fast bitmask-driven escape finish for `< 64B` string/key where `"` and 64B `src` were already
 -- written at `p` and `p+1`, and `valid_m != 0` gives the exact escape byte positions!
 -- 1-shot AVX-512 register-only emitter for `< 64B` escaped keys/strings (bit 31 == 1).
@@ -2876,11 +2850,15 @@ fn parse_string_slow_flat(p_ref: **u8, end: *u8, slab_base: *u8, slab_len_ref: *
 
                     let cur_rel = unsafe { p.byte_diff(chunk_base) }
                     break while cur_rel >= 64usize;
+                    -- Both windows start with at least 128 bytes. The
+                    -- decoder never writes more than it consumes, so a
+                    -- full vector fits while cur_rel < 64. Only the clean
+                    -- prefix is committed. The next escape overwrites the tail.
                     let rem_m = m.wrapping_shr(cur_rel.as(u64)'bitvec[0..32].as(u32));
                     if rem_m != 0u64 {
                         let span = ctz64_usize(rem_m);
                         unsafe {
-                            emit_copy_span_64(sp, p, span);
+                            emit_clean_copy_64(sp, p);
                         }
                         p = unsafe { p.padding_add(span) }
                         sp = unsafe { sp.padding_add(span) }
@@ -2888,7 +2866,7 @@ fn parse_string_slow_flat(p_ref: **u8, end: *u8, slab_base: *u8, slab_len_ref: *
                     }
                     let safe_rem = 64usize.wrapping_sub(cur_rel);
                     unsafe {
-                        emit_copy_span_64(sp, p, safe_rem);
+                        emit_clean_copy_64(sp, p);
                     }
                     p = unsafe { chunk_base.padding_add(64usize) }
                     sp = unsafe { sp.padding_add(safe_rem) }
@@ -3142,11 +3120,15 @@ fn parse_borrowed_escape_into_sink(
 
                     let cur_rel = unsafe { p.byte_diff(chunk_base) }
                     break while cur_rel >= 64usize;
+                    -- Both windows start with at least 128 bytes. The
+                    -- decoder never writes more than it consumes, so a
+                    -- full vector fits while cur_rel < 64. Only the clean
+                    -- prefix is committed. The next escape overwrites the tail.
                     let rem_m = m.wrapping_shr(cur_rel.as(u64)'bitvec[0..32].as(u32));
                     if rem_m != 0u64 {
                         let span = ctz64_usize(rem_m);
                         unsafe {
-                            emit_copy_span_64(sp, p, span);
+                            emit_clean_copy_64(sp, p);
                         }
                         p = unsafe { p.padding_add(span) }
                         sp = unsafe { sp.padding_add(span) }
@@ -3154,7 +3136,7 @@ fn parse_borrowed_escape_into_sink(
                     }
                     let safe_rem = 64usize.wrapping_sub(cur_rel);
                     unsafe {
-                        emit_copy_span_64(sp, p, safe_rem);
+                        emit_clean_copy_64(sp, p);
                     }
                     p = unsafe { chunk_base.padding_add(64usize) }
                     sp = unsafe { sp.padding_add(safe_rem) }
@@ -3342,81 +3324,51 @@ where
     DOM_ERR_OK
 }
 
-^cold
-fn grow_scratch_items(heap: *Vec<u32>, cur_base: *u32, cur_len: usize, need: usize) -> u8 {
-    let min_cap = cur_len.wrapping_add(need);
-    let target = if min_cap < 2048usize { 2048usize } else { min_cap.wrapping_shl(1u32) }
-    if heap.capacity() == 0usize {
-        var next = Vec<u32>.try_with_capacity(target) match {
-            v! => v,
-            error _ => return DOM_ERR_ALLOC,
-        }
-        if cur_len > 0usize {
-            unsafe {
-                builtin.mem.copy_nonoverlapping(cur_base, next.as_ptr(), cur_len);
-                next.set_len(cur_len);
-            }
-        }
-        heap.* = next;
-        return DOM_ERR_OK;
-    }
-    unsafe {
-        heap.set_len(cur_len);
-    }
-    heap.try_reserve(need.wrapping_add(cur_len)) match {
-        _! => DOM_ERR_OK,
-        error _ => DOM_ERR_ALLOC,
-    }
+-- The stack pointer never aliases the spill allocation. Only the used
+-- prefix is initialized, including when a nested container hands control
+-- back to its parent. The vector takes ownership on the first spill.
+struct ScratchBuffer where T :- Copy {
+    stack: *T,
+    spill: Vec<T> = Vec<T>.new(),
 }
 
-^cold
-fn grow_scratch_entries(heap: *Vec<CompactEntry>, cur_base: *CompactEntry, cur_len: usize, need: usize) -> u8 {
-    let min_cap = cur_len.wrapping_add(need);
-    let target = if min_cap < 256usize { 256usize } else { min_cap.wrapping_shl(1u32) }
-    if heap.capacity() == 0usize {
-        var next = Vec<CompactEntry>.try_with_capacity(target) match {
-            v! => v,
-            error _ => return DOM_ERR_ALLOC,
+impl ScratchBuffer<T> where T :- Copy {
+    ^inline_always
+    fn base(*self) -> &self.stack.* &self.spill.buffer() *T {
+        if self.spill.capacity() == 0usize {
+            self.stack.*
+        } else {
+            unsafe { self.spill.as_ptr() }
         }
-        if cur_len > 0usize {
-            unsafe {
-                builtin.mem.copy_nonoverlapping(cur_base, next.as_ptr(), cur_len);
-                next.set_len(cur_len);
-            }
-        }
-        heap.* = next;
-        return DOM_ERR_OK;
     }
-    unsafe {
-        heap.set_len(cur_len);
-    }
-    heap.try_reserve(need.wrapping_add(cur_len)) match {
-        _! => DOM_ERR_OK,
-        error _ => DOM_ERR_ALLOC,
-    }
-}
 
-^cold
-fn grow_scratch_frames(heap: *Vec<ParseFrame>, cur_base: *ParseFrame, cur_len: usize) -> u8 {
-    let target = cur_len.wrapping_shl(1u32);
-    if heap.capacity() == 0usize {
-        var next = Vec<ParseFrame>.try_with_capacity(target) match {
-            v! => v,
-            error _ => return DOM_ERR_ALLOC,
+    ^cold
+    fn grow(*self, used: usize, need: usize, minimum: usize) -> u8
+    where
+        outcomes modify(self, .heap) and kill(self.spill.buffer(), .heap) and system(),
+    {
+        return DOM_ERR_OVERFLOW while need > usize.MAX - used;
+        if self.spill.capacity() == 0usize {
+            let required = used + need;
+            let target = if required < minimum { minimum } else { required.saturating_mul(2usize) }
+            var next = Vec<T>.try_with_capacity(target) match {
+                v! => v,
+                error _ => return DOM_ERR_ALLOC,
+            }
+            if used > 0usize {
+                unsafe {
+                    builtin.mem.copy_nonoverlapping(self.stack.*, next.as_ptr(), used);
+                    next.set_len(used);
+                }
+            }
+            self.spill.* = next;
+            return DOM_ERR_OK;
         }
-        unsafe {
-            builtin.mem.copy_nonoverlapping(cur_base, next.as_ptr(), cur_len);
-            next.set_len(cur_len);
+        unsafe { self.spill.set_len(used); }
+        self.spill.try_reserve(need) match {
+            _! => DOM_ERR_OK,
+            error _ => DOM_ERR_ALLOC,
         }
-        heap.* = next;
-        return DOM_ERR_OK;
-    }
-    unsafe {
-        heap.set_len(cur_len);
-    }
-    heap.try_reserve(cur_len) match {
-        _! => DOM_ERR_OK,
-        error _ => DOM_ERR_ALLOC,
     }
 }
 
@@ -3491,12 +3443,12 @@ fn parse_root_leaf_flat(b: u8, p_in: *u8, end: *u8, cur: *DomCursors) -> u8 {
 }
 
 struct DomScratch {
-    frames_base: *ParseFrame,
+    frames: ScratchBuffer<ParseFrame>,
     frames_cap: usize,
-    items_base: *u32,
+    items: ScratchBuffer<u32>,
     items_len: usize,
     items_cap: usize,
-    entries_base: *CompactEntry,
+    entries: ScratchBuffer<CompactEntry>,
     entries_len: usize,
     entries_cap: usize,
     direct_arr_frame: usize,
@@ -3544,36 +3496,34 @@ unsafe fn copy_items_fast(dst: *u32, src: *u32, cnt: usize) {
     builtin.mem.copy_nonoverlapping(src, dst, cnt);
 }
 
-fn spill_direct_obj(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, entries_base: *CompactEntry, entries_len_ref: *usize) -> u8
+fn spill_direct_obj(sc: *DomScratch, entries_base: *CompactEntry, entries_len_ref: *usize) -> u8
 where
-    requires separated(heap_entries, entries_base),
+    requires separated(sc, entries_base),
     outcomes
-        modify(sc, heap_entries, entries_base, entries_len_ref)
+        modify(sc, entries_base, entries_len_ref)
             and verification.read(.heap)
             and verification.write(.heap)
-            and kill(heap_entries.buffer())
+            and kill(sc.entries.spill.buffer())
             and kill(.heap)
-            and connect(heap_entries, sc)
             and system(),
 {
     let df_idx = sc.direct_obj_frame.*;
     return DOM_ERR_OK while df_idx == NO_DIRECT_FRAME;
-    let df_ptr = unsafe { sc.frames_base.*.padding_add(df_idx.wrapping_shl(4u32)) }
+    let df_ptr = unsafe { sc.frames.base().padding_add(df_idx.wrapping_shl(4u32)) }
     let df = unsafe { df_ptr.* }
     let old_start = df.start.as(usize);
     let cur_len = entries_len_ref.*;
     let cnt = cur_len.wrapping_sub(old_start);
     let sc_len = sc.entries_len.*;
     if sc_len.wrapping_add(cnt) > sc.entries_cap.* {
-        let rc = grow_scratch_entries(heap_entries, sc.entries_base.*, sc_len, cnt);
+        let rc = sc.entries.grow(sc_len, cnt, 256usize);
         return rc while rc != DOM_ERR_OK;
-        sc.entries_base.* = unsafe { heap_entries.as_ptr() };
-        sc.entries_cap.* = heap_entries.capacity();
+        sc.entries_cap.* = sc.entries.spill.capacity();
     }
     if cnt > 0usize {
         unsafe {
             copy_entries_fast(
-                sc.entries_base.*.padding_add(sc_len.wrapping_mul(12usize)),
+                sc.entries.base().padding_add(sc_len.wrapping_mul(12usize)),
                 entries_base.padding_add(old_start.wrapping_mul(12usize)),
                 cnt,
             );
@@ -3596,35 +3546,33 @@ where
     DOM_ERR_OK
 }
 
-fn spill_direct_arr(sc: *DomScratch, heap_items: *Vec<u32>, items_base: *u32, items_len_ref: *usize) -> u8
+fn spill_direct_arr(sc: *DomScratch, items_base: *u32, items_len_ref: *usize) -> u8
 where
-    requires separated(heap_items, items_base),
+    requires separated(sc, items_base),
     outcomes
-        modify(sc, heap_items, items_base, items_len_ref)
+        modify(sc, items_base, items_len_ref)
             and verification.read(.heap)
             and verification.write(.heap)
-            and kill(heap_items.buffer())
+            and kill(sc.items.spill.buffer())
             and kill(.heap)
-            and connect(heap_items, sc)
             and system(),
 {
     let df_idx = sc.direct_arr_frame.*;
     return DOM_ERR_OK while df_idx == NO_DIRECT_FRAME;
-    let df_ptr = unsafe { sc.frames_base.*.padding_add(df_idx.wrapping_shl(4u32)) }
+    let df_ptr = unsafe { sc.frames.base().padding_add(df_idx.wrapping_shl(4u32)) }
     let df = unsafe { df_ptr.* }
     let old_start = df.start.as(usize);
     let cur_len = items_len_ref.*;
     let cnt = cur_len.wrapping_sub(old_start);
     let sc_len = sc.items_len.*;
     if sc_len.wrapping_add(cnt) > sc.items_cap.* {
-        let rc = grow_scratch_items(heap_items, sc.items_base.*, sc_len, cnt);
+        let rc = sc.items.grow(sc_len, cnt, 2048usize);
         return rc while rc != DOM_ERR_OK;
-        sc.items_base.* = unsafe { heap_items.as_ptr() };
-        sc.items_cap.* = heap_items.capacity();
+        sc.items_cap.* = sc.items.spill.capacity();
     }
     if cnt > 0usize {
         unsafe {
-            copy_items_fast(sc.items_base.*.padding_add(sc_len.wrapping_shl(2u32)), items_base.padding_add(old_start.wrapping_shl(2u32)), cnt);
+            copy_items_fast(sc.items.base().padding_add(sc_len.wrapping_shl(2u32)), items_base.padding_add(old_start.wrapping_shl(2u32)), cnt);
         }
     }
     unsafe {
@@ -3645,52 +3593,48 @@ where
 }
 
 ^inline_always
-fn push_sc_entry_cold(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, k_start: u32, k_len: u32, val_idx: u32) -> u8
+fn push_sc_entry_cold(sc: *DomScratch, k_start: u32, k_len: u32, val_idx: u32) -> u8
 where
     outcomes
-        modify(sc, heap_entries)
+        modify(sc)
             and verification.read(.heap)
             and verification.write(.heap)
-            and kill(heap_entries.buffer())
+            and kill(sc.entries.spill.buffer())
             and kill(.heap)
-            and connect(heap_entries, sc)
             and system(),
 {
     let len = sc.entries_len.*;
     if len >= sc.entries_cap.* {
-        let rc = grow_scratch_entries(heap_entries, sc.entries_base.*, len, 1usize);
+        let rc = sc.entries.grow(len, 1usize, 256usize);
         return rc while rc != DOM_ERR_OK;
-        sc.entries_base.* = unsafe { heap_entries.as_ptr() };
-        sc.entries_cap.* = heap_entries.capacity();
+        sc.entries_cap.* = sc.entries.spill.capacity();
     }
     unsafe {
-        sc.entries_base.*.padding_add(len.wrapping_mul(12usize)).write_ptr(CompactEntry { key_start: k_start, key_len: k_len, value_idx: val_idx });
+        sc.entries.base().padding_add(len.wrapping_mul(12usize)).write_ptr(CompactEntry { key_start: k_start, key_len: k_len, value_idx: val_idx });
     }
     sc.entries_len.* = len.wrapping_add(1usize);
     DOM_ERR_OK
 }
 
 ^inline_always
-fn push_sc_item_slow(sc: *DomScratch, heap_items: *Vec<u32>, val_idx: u32) -> u8
+fn push_sc_item_slow(sc: *DomScratch, val_idx: u32) -> u8
 where
     outcomes
-        modify(sc, heap_items)
+        modify(sc)
             and verification.read(.heap)
             and verification.write(.heap)
-            and kill(heap_items.buffer())
+            and kill(sc.items.spill.buffer())
             and kill(.heap)
-            and connect(heap_items, sc)
             and system(),
 {
     let len = sc.items_len.*;
     if len >= sc.items_cap.* {
-        let rc = grow_scratch_items(heap_items, sc.items_base.*, len, 1usize);
+        let rc = sc.items.grow(len, 1usize, 2048usize);
         return rc while rc != DOM_ERR_OK;
-        sc.items_base.* = unsafe { heap_items.as_ptr() };
-        sc.items_cap.* = heap_items.capacity();
+        sc.items_cap.* = sc.items.spill.capacity();
     }
     unsafe {
-        sc.items_base.*.padding_add(len.wrapping_shl(2u32)).* = val_idx;
+        sc.items.base().padding_add(len.wrapping_shl(2u32)).* = val_idx;
     }
     sc.items_len.* = len.wrapping_add(1usize);
     DOM_ERR_OK
@@ -3810,7 +3754,7 @@ where
         unsafe {
             copy_entries_fast(
                 entries_base.padding_add(dst.wrapping_mul(12usize)),
-                sc.entries_base.*.padding_add(cur_start.wrapping_mul(12usize)),
+                sc.entries.base().padding_add(cur_start.wrapping_mul(12usize)),
                 cnt,
             );
         }
@@ -3839,7 +3783,7 @@ where
     return DOM_ERR_OVERFLOW while items_cap.wrapping_sub(dst) < cnt;
     if cnt > 0usize {
         unsafe {
-            copy_items_fast(items_base.padding_add(dst.wrapping_shl(2u32)), sc.items_base.*.padding_add(cur_start.wrapping_shl(2u32)), cnt);
+            copy_items_fast(items_base.padding_add(dst.wrapping_shl(2u32)), sc.items.base().padding_add(cur_start.wrapping_shl(2u32)), cnt);
         }
     }
     sc.items_len.* = cur_start;
@@ -3851,7 +3795,6 @@ where
 
 fn push_new_frame_helper(
     sc: *DomScratch,
-    heap_frames: *Vec<ParseFrame>,
     sp: usize,
     cur_is_obj: bool,
     k_start: u32,
@@ -3860,22 +3803,20 @@ fn push_new_frame_helper(
     new_flags: u32,
 ) -> u8 {
     if cur_is_obj {
-        let parent_ptr = unsafe { sc.frames_base.*.padding_add(sp.wrapping_sub(1usize).wrapping_shl(4u32)) }
+        let parent_ptr = unsafe { sc.frames.base().padding_add(sp.wrapping_sub(1usize).wrapping_shl(4u32)) }
         let pf = unsafe { parent_ptr.* }
         unsafe {
             parent_ptr.write_ptr(ParseFrame { start: pf.start, key_start: k_start, key_len: k_len, flags: pf.flags });
         }
     }
     if sp >= sc.frames_cap.* {
-        let rc = grow_scratch_frames(heap_frames, sc.frames_base.*, sp);
+        let rc = sc.frames.grow(sp, 1usize, 256usize);
         return rc while rc != DOM_ERR_OK;
-        sc.frames_base.* = unsafe { heap_frames.as_ptr() };
-        sc.frames_cap.* = heap_frames.capacity();
+        sc.frames_cap.* = sc.frames.spill.capacity();
     }
     unsafe {
         sc
-            .frames_base
-            .*
+            .frames.base()
             .padding_add(sp.wrapping_shl(4u32))
             .write_ptr(ParseFrame { start: new_start.as(u64)'bitvec[0..32].as(u32), key_start: 0u32, key_len: 0u32, flags: new_flags });
     }
@@ -3931,9 +3872,6 @@ fn open_container_flat(
     k_start: u32,
     k_len: u32,
     sc: *DomScratch,
-    heap_items: *Vec<u32>,
-    heap_entries: *Vec<CompactEntry>,
-    heap_frames: *Vec<ParseFrame>,
     entries_base: *CompactEntry,
     entries_len_ref: *usize,
     items_base: *u32,
@@ -3941,8 +3879,8 @@ fn open_container_flat(
     out_empty: *bool,
 ) -> u8
 where
-    requires separated(heap_entries, entries_base),
-    requires separated(heap_items, items_base),
+    requires separated(sc, entries_base),
+    requires separated(sc, items_base),
     outcomes
         modify(
             p_ref,
@@ -3951,9 +3889,6 @@ where
             cur_direct_ref,
             cur_start_ref,
             sc,
-            heap_items,
-            heap_entries,
-            heap_frames,
             entries_base,
             entries_len_ref,
             items_base,
@@ -3963,13 +3898,10 @@ where
         )
             and verification.read(.heap)
             and verification.write(.heap)
-            and kill(heap_entries.buffer())
-            and kill(heap_items.buffer())
-            and kill(heap_frames.buffer())
+            and kill(sc.entries.spill.buffer())
+            and kill(sc.items.spill.buffer())
+            and kill(sc.frames.spill.buffer())
             and kill(.heap)
-            and connect(heap_entries, sc)
-            and connect(heap_items, sc)
-            and connect(heap_frames, sc)
             and system(),
 {
     let sp = sp_ref.*;
@@ -3990,13 +3922,13 @@ where
     out_empty.* = false;
     if is_new_obj {
         if sc.direct_obj_frame.* != NO_DIRECT_FRAME {
-            let rc = spill_direct_obj(sc, heap_entries, entries_base, entries_len_ref);
+            let rc = spill_direct_obj(sc, entries_base, entries_len_ref);
             if rc != DOM_ERR_OK {
                 return rc;
             }
         }
         let el = entries_len_ref.*;
-        let rc2 = push_new_frame_helper(sc, heap_frames, sp, cur_is_obj_ref.*, k_start, k_len, el, 3u32);
+        let rc2 = push_new_frame_helper(sc, sp, cur_is_obj_ref.*, k_start, k_len, el, 3u32);
         if rc2 != DOM_ERR_OK {
             return rc2;
         }
@@ -4006,13 +3938,13 @@ where
         cur_start_ref.* = el;
     } else {
         if sc.direct_arr_frame.* != NO_DIRECT_FRAME {
-            let rc = spill_direct_arr(sc, heap_items, items_base, items_len_ref);
+            let rc = spill_direct_arr(sc, items_base, items_len_ref);
             if rc != DOM_ERR_OK {
                 return rc;
             }
         }
         let il = items_len_ref.*;
-        let rc2 = push_new_frame_helper(sc, heap_frames, sp, cur_is_obj_ref.*, k_start, k_len, il, 2u32);
+        let rc2 = push_new_frame_helper(sc, sp, cur_is_obj_ref.*, k_start, k_len, il, 2u32);
         if rc2 != DOM_ERR_OK {
             return rc2;
         }
@@ -4111,7 +4043,7 @@ where
     let new_sp = sp_ref.wrapping_sub(1usize);
     sp_ref.* = new_sp;
     if new_sp > 0usize {
-        let pf = unsafe { sc.frames_base.*.padding_add(new_sp.wrapping_sub(1usize).wrapping_shl(4u32)).* }
+        let pf = unsafe { sc.frames.base().padding_add(new_sp.wrapping_sub(1usize).wrapping_shl(4u32)).* }
         cur_is_obj_ref.* = builtin.math.bit_and(pf.flags, 1u32) != 0u32;
         cur_direct_ref.* = builtin.math.bit_and(pf.flags, 2u32) != 0u32;
         cur_start_ref.* = pf.start.as(usize);
@@ -5384,12 +5316,12 @@ fn init_root_container_flat(rb: u8, p_ref: **u8, end: *u8, cur: *DomCursors, sc:
     out_is_obj.* = is_obj;
     if is_obj {
         unsafe {
-            sc.frames_base.*.write_ptr(ParseFrame { start: 0u32, key_start: 0u32, key_len: 0u32, flags: 3u32 });
+            sc.frames.base().write_ptr(ParseFrame { start: 0u32, key_start: 0u32, key_len: 0u32, flags: 3u32 });
         }
         sc.direct_obj_frame.* = 0usize;
     } else {
         unsafe {
-            sc.frames_base.*.write_ptr(ParseFrame { start: 0u32, key_start: 0u32, key_len: 0u32, flags: 2u32 });
+            sc.frames.base().write_ptr(ParseFrame { start: 0u32, key_start: 0u32, key_len: 0u32, flags: 2u32 });
         }
         sc.direct_arr_frame.* = 0usize;
     }
@@ -5702,17 +5634,10 @@ fn parse_object_rec(
     offset: usize,
     cur: *DomCursors,
     sc: *DomScratch,
-    heap_items: *Vec<u32>,
-    heap_entries: *Vec<CompactEntry>,
 ) -> u8
 where
-    requires separated(heap_items, input),
-    requires separated(heap_entries, input),
-    requires separated(heap_items, cur),
-    requires separated(heap_entries, cur),
     requires separated(sc, input),
     requires separated(sc, cur),
-    requires separated(heap_items, heap_entries),
 {
     let p_in = unsafe { input.padding_add(offset) }
     let end = cur.input_end.*;
@@ -5818,7 +5743,7 @@ where
                             and unsafe { p_after_str.read_padding(0, u16, .aligned = false) } == 0x222Cu16
                             and cur_e < sc.entries_cap.*
                     {
-                        let ep = unsafe { sc.entries_base.*.padding_add(cur_e.wrapping_mul(12usize)) }
+                        let ep = unsafe { sc.entries.base().padding_add(cur_e.wrapping_mul(12usize)) }
                         unsafe {
                             node_p.write_ptr(CompactNode { payload: s_off, aux: s_len32, tag: TAG_STRING });
                             ep.write_padding(0, key_hdr, .aligned = false);
@@ -5893,7 +5818,7 @@ where
                 }
                 sc.entries_len.* = cur_e;
                 cur.max_depth_rem.* = rem.wrapping_sub(1usize);
-                let orc = parse_object_rec(borrowed, input, unsafe { p.byte_diff(input) }, cur, sc, heap_items, heap_entries);
+                let orc = parse_object_rec(borrowed, input, unsafe { p.byte_diff(input) }, cur, sc);
                 cur.max_depth_rem.* = rem;
                 if orc != DOM_ERR_OK {
                     return orc;
@@ -5923,7 +5848,7 @@ where
                 }
                 sc.entries_len.* = cur_e;
                 cur.max_depth_rem.* = rem.wrapping_sub(1usize);
-                let arc = parse_array_rec(borrowed, input, unsafe { p.byte_diff(input) }, cur, sc, heap_items, heap_entries);
+                let arc = parse_array_rec(borrowed, input, unsafe { p.byte_diff(input) }, cur, sc);
                 cur.max_depth_rem.* = rem;
                 if arc != DOM_ERR_OK {
                     return arc;
@@ -5952,7 +5877,7 @@ where
             node_idx = node_idx.wrapping_add(1u32);
         }
         if cur_e < sc.entries_cap.* {
-            let ep = unsafe { sc.entries_base.*.padding_add(cur_e.wrapping_mul(12usize)) }
+            let ep = unsafe { sc.entries.base().padding_add(cur_e.wrapping_mul(12usize)) }
             unsafe {
                 ep.write_padding(0, key_hdr, .aligned = false);
                 ep.value_idx.* = val_idx;
@@ -5962,7 +5887,7 @@ where
             sc.entries_len.* = cur_e;
             let ks_c = key_hdr'bitvec[0..32].as(u32);
             let kl_c = key_hdr'bitvec[32..64].as(u32);
-            let prc = push_sc_entry_cold(sc, heap_entries, ks_c, kl_c, val_idx);
+            let prc = push_sc_entry_cold(sc, ks_c, kl_c, val_idx);
             if prc != DOM_ERR_OK {
                 return prc;
             }
@@ -6013,7 +5938,7 @@ where
     unsafe {
         copy_entries_fast(
             cur.entries_base.*.padding_add(e_start.wrapping_mul(12usize)),
-            sc.entries_base.*.padding_add(start_e.wrapping_mul(12usize)),
+            sc.entries.base().padding_add(start_e.wrapping_mul(12usize)),
             cnt,
         );
         node_p.write_ptr(CompactNode.object_node(e_start, cnt));
@@ -6047,7 +5972,7 @@ fn try_arr_flat_obj(
     let nodes_base = cur.nodes_base.*;
     let saved_fb = cur.can_direct_arr.*;
     let saved_rem = cur.max_depth_rem.*;
-    let dst_p0 = unsafe { sc.items_base.*.padding_add(cur_i_ref.wrapping_shl(2u32)) }
+    let dst_p0 = unsafe { sc.items.base().padding_add(cur_i_ref.wrapping_shl(2u32)) }
     cur.nodes_len.* = node_idx_ref.*.as(usize);
     inline if not borrowed {
         cur.slab_len.* = unsafe { slab_p_ref.*.byte_diff(slab_base) }
@@ -6055,12 +5980,12 @@ fn try_arr_flat_obj(
     cur.can_direct_arr.* = true;
     cur.max_depth_rem.* = rem_depth.wrapping_sub(1usize);
     var dst_p = dst_p0;
-    let dst_end = unsafe { sc.items_base.*.padding_add(sc.items_cap.wrapping_shl(2u32)) }
+    let dst_end = unsafe { sc.items.base().padding_add(sc.items_cap.wrapping_shl(2u32)) }
     let frc = parse_direct_object_fast(borrowed, p1, cur, dst_p.ref, dst_end);
     cur.can_direct_arr.* = saved_fb;
     cur.max_depth_rem.* = saved_rem;
     if frc == DOM_ERR_OK or frc == DOM_ERR_HANDOFF {
-        cur_i_ref.* = unsafe { dst_p.byte_diff(sc.items_base.*) }.wrapping_shr(2u32);
+        cur_i_ref.* = unsafe { dst_p.byte_diff(sc.items.base()) }.wrapping_shr(2u32);
         p_ref.* = unsafe { cur.input_base.*.padding_add(cur.p_out_off.*) }
         node_idx_ref.* = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
         node_p_ref.* = unsafe { nodes_base.padding_add(cur.nodes_len.wrapping_shl(4u32)) }
@@ -6082,17 +6007,10 @@ fn parse_array_rec(
     offset: usize,
     cur: *DomCursors,
     sc: *DomScratch,
-    heap_items: *Vec<u32>,
-    heap_entries: *Vec<CompactEntry>,
 ) -> u8
 where
-    requires separated(heap_items, input),
-    requires separated(heap_entries, input),
-    requires separated(heap_items, cur),
-    requires separated(heap_entries, cur),
     requires separated(sc, input),
     requires separated(sc, cur),
-    requires separated(heap_items, heap_entries),
 {
     let p_in = unsafe { input.padding_add(offset) }
     let end = cur.input_end.*;
@@ -6186,7 +6104,7 @@ where
                     }
                     sc.items_len.* = cur_i;
                     cur.max_depth_rem.* = rem.wrapping_sub(1usize);
-                    let orc = parse_object_rec(borrowed, input, unsafe { p.byte_diff(input) }, cur, sc, heap_items, heap_entries);
+                    let orc = parse_object_rec(borrowed, input, unsafe { p.byte_diff(input) }, cur, sc);
                     cur.max_depth_rem.* = rem;
                     if orc != DOM_ERR_OK {
                         return orc;
@@ -6213,11 +6131,11 @@ where
                 node_payload = cur.items_len.*.as(u64);
             } else if unsafe { end.byte_diff(p1) } > 140usize and (unsafe { p1.* } == 45u8 or unsafe { p1.* }.wrapping_sub(48u8) <= 9u8) {
                 cur.nodes_len.* = node_idx.as(usize);
-                var dst_p = unsafe { sc.items_base.*.padding_add(cur_i.wrapping_shl(2u32)) }
-                let dst_end = unsafe { sc.items_base.*.padding_add(sc.items_cap.wrapping_shl(2u32)) }
+                var dst_p = unsafe { sc.items.base().padding_add(cur_i.wrapping_shl(2u32)) }
+                let dst_end = unsafe { sc.items.base().padding_add(sc.items_cap.wrapping_shl(2u32)) }
                 let arc = parse_num_array_direct_fast(p1, p, cur, dst_p.ref, dst_end, true);
                 if arc == DOM_ERR_OK or arc == DOM_ERR_HANDOFF {
-                    cur_i = unsafe { dst_p.byte_diff(sc.items_base.*) }.wrapping_shr(2u32);
+                    cur_i = unsafe { dst_p.byte_diff(sc.items.base()) }.wrapping_shr(2u32);
                     node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
                     node_p = unsafe { nodes_base.padding_add(cur.nodes_len.wrapping_shl(4u32)) }
                 }
@@ -6232,7 +6150,7 @@ where
                     }
                     sc.items_len.* = cur_i;
                     cur.max_depth_rem.* = rem.wrapping_sub(1usize);
-                    let arc2 = parse_array_rec(borrowed, input, unsafe { p.byte_diff(input) }, cur, sc, heap_items, heap_entries);
+                    let arc2 = parse_array_rec(borrowed, input, unsafe { p.byte_diff(input) }, cur, sc);
                     cur.max_depth_rem.* = rem;
                     if arc2 != DOM_ERR_OK {
                         return arc2;
@@ -6255,7 +6173,7 @@ where
                 }
                 sc.items_len.* = cur_i;
                 cur.max_depth_rem.* = rem.wrapping_sub(1usize);
-                let arc = parse_array_rec(borrowed, input, unsafe { p.byte_diff(input) }, cur, sc, heap_items, heap_entries);
+                let arc = parse_array_rec(borrowed, input, unsafe { p.byte_diff(input) }, cur, sc);
                 cur.max_depth_rem.* = rem;
                 if arc != DOM_ERR_OK {
                     return arc;
@@ -6353,12 +6271,12 @@ where
         }
         if cur_i < sc.items_cap.* {
             unsafe {
-                sc.items_base.*.padding_add(cur_i.wrapping_shl(2u32)).* = val_idx;
+                sc.items.base().padding_add(cur_i.wrapping_shl(2u32)).* = val_idx;
             }
             cur_i = cur_i.wrapping_add(1usize);
         } else {
             sc.items_len.* = cur_i;
-            let prc = push_sc_item_slow(sc, heap_items, val_idx);
+            let prc = push_sc_item_slow(sc, val_idx);
             if prc != DOM_ERR_OK {
                 return prc;
             }
@@ -6402,7 +6320,7 @@ where
         return DOM_ERR_OVERFLOW;
     }
     unsafe {
-        copy_items_fast(cur.items_base.*.padding_add(i_start.wrapping_shl(2u32)), sc.items_base.*.padding_add(start_i.wrapping_shl(2u32)), cnt);
+        copy_items_fast(cur.items_base.*.padding_add(i_start.wrapping_shl(2u32)), sc.items.base().padding_add(start_i.wrapping_shl(2u32)), cnt);
         node_p.write_ptr(CompactNode.array_node(i_start, cnt));
     }
     sc.items_len.* = start_i;
@@ -6440,15 +6358,13 @@ fn parse_dom_loop(comptime borrowed: bool, max_depth: usize, cur: *DomCursors) -
         var dummy_frame = ParseFrame { start: 0u32, key_start: 0u32, key_len: 0u32, flags: 0u32 }
         var stk_items = unsafe { builtin.mem.MaybeUninit<Array<u32, 1024>>.uninit() }
         var stk_entries = unsafe { builtin.mem.MaybeUninit<Array<CompactEntry, 512>>.uninit() }
-        var heap_items = Vec<u32>.new();
-        var heap_entries = Vec<CompactEntry>.new();
         var sc = DomScratch {
-            frames_base: dummy_frame.ref,
+            frames: ScratchBuffer<ParseFrame> { stack: dummy_frame.ref },
             frames_cap: 0usize,
-            items_base: unsafe { stk_items.as_mut_ptr().cast_ptr(u32) },
+            items: ScratchBuffer<u32> { stack: unsafe { stk_items.as_mut_ptr().cast_ptr(u32) } },
             items_len: 0usize,
             items_cap: 1024usize,
-            entries_base: unsafe { stk_entries.as_mut_ptr().cast_ptr(CompactEntry) },
+            entries: ScratchBuffer<CompactEntry> { stack: unsafe { stk_entries.as_mut_ptr().cast_ptr(CompactEntry) } },
             entries_len: 0usize,
             entries_cap: 512usize,
             direct_arr_frame: NO_DIRECT_FRAME,
@@ -6458,9 +6374,9 @@ fn parse_dom_loop(comptime borrowed: bool, max_depth: usize, cur: *DomCursors) -
         cur.max_depth_rem.* = if max_depth > 48usize { 47usize } else { max_depth.wrapping_sub(1usize) }
         cur.can_direct_arr.* = max_depth > 48usize;
         if rb == 123u8 {
-            parse_object_rec(borrowed, p, 0usize, cur, sc.ref, heap_items.ref, heap_entries.ref)
+            parse_object_rec(borrowed, p, 0usize, cur, sc.ref)
         } else {
-            parse_array_rec(borrowed, p, 0usize, cur, sc.ref, heap_items.ref, heap_entries.ref)
+            parse_array_rec(borrowed, p, 0usize, cur, sc.ref)
         }
     }
     if rec_rc == DOM_ERR_OK {
@@ -6490,12 +6406,6 @@ fn parse_dom_loop(comptime borrowed: bool, max_depth: usize, cur: *DomCursors) -
 
 ^cold
 fn parse_dom_loop_iter(comptime borrowed: bool, p_in: *u8, rb: u8, base: *u8, end: *u8, max_depth: usize, cur: *DomCursors) -> u8 {
-    var heap_items_buf = Vec<u32>.new();
-    var heap_entries_buf = Vec<CompactEntry>.new();
-    var heap_frames_buf = Vec<ParseFrame>.new();
-    let heap_items = heap_items_buf.ref;
-    let heap_entries = heap_entries_buf.ref;
-    let heap_frames = heap_frames_buf.ref;
     var p = p_in;
     let nodes_base = cur.nodes_base.*;
     let nodes_cap = cur.nodes_cap.*;
@@ -6515,12 +6425,12 @@ fn parse_dom_loop_iter(comptime borrowed: bool, p_in: *u8, rb: u8, base: *u8, en
     var stk_items = unsafe { builtin.mem.MaybeUninit<Array<u32, 1024>>.uninit() }
     var stk_entries = unsafe { builtin.mem.MaybeUninit<Array<CompactEntry, 64>>.uninit() }
     var sc = DomScratch {
-        frames_base: unsafe { stk_frames.as_mut_ptr().cast_ptr(ParseFrame) },
+        frames: ScratchBuffer<ParseFrame> { stack: unsafe { stk_frames.as_mut_ptr().cast_ptr(ParseFrame) } },
         frames_cap: 128usize,
-        items_base: unsafe { stk_items.as_mut_ptr().cast_ptr(u32) },
+        items: ScratchBuffer<u32> { stack: unsafe { stk_items.as_mut_ptr().cast_ptr(u32) } },
         items_len: 0usize,
         items_cap: 1024usize,
-        entries_base: unsafe { stk_entries.as_mut_ptr().cast_ptr(CompactEntry) },
+        entries: ScratchBuffer<CompactEntry> { stack: unsafe { stk_entries.as_mut_ptr().cast_ptr(CompactEntry) } },
         entries_len: 0usize,
         entries_cap: 64usize,
         direct_arr_frame: NO_DIRECT_FRAME,
@@ -6648,7 +6558,7 @@ fn parse_dom_loop_iter(comptime borrowed: bool, p_in: *u8, rb: u8, base: *u8, en
                             if cur_direct {
                                 unsafe { items_base.padding_add(items_len.wrapping_shl(2u32)) }
                             } else {
-                                unsafe { sc.items_base.padding_add(sc.items_len.wrapping_shl(2u32)) }
+                                unsafe { sc.items.base().padding_add(sc.items_len.wrapping_shl(2u32)) }
                             }
                         } else {
                             items_base
@@ -6657,7 +6567,7 @@ fn parse_dom_loop_iter(comptime borrowed: bool, p_in: *u8, rb: u8, base: *u8, en
                             if cur_direct {
                                 cur.items_end.*
                             } else {
-                                unsafe { sc.items_base.padding_add(sc.items_cap.wrapping_shl(2u32)) }
+                                unsafe { sc.items.base().padding_add(sc.items_cap.wrapping_shl(2u32)) }
                             }
                         } else {
                             items_base
@@ -6668,7 +6578,7 @@ fn parse_dom_loop_iter(comptime borrowed: bool, p_in: *u8, rb: u8, base: *u8, en
                                 if cur_direct {
                                     items_len = unsafe { dst_p.byte_diff(items_base) }.wrapping_shr(2u32);
                                 } else {
-                                    sc.items_len = unsafe { dst_p.byte_diff(sc.items_base) }.wrapping_shr(2u32);
+                                    sc.items_len = unsafe { dst_p.byte_diff(sc.items.base()) }.wrapping_shr(2u32);
                                 }
                             }
                             nodes_len = cur.nodes_len.*;
@@ -6700,9 +6610,6 @@ fn parse_dom_loop_iter(comptime borrowed: bool, p_in: *u8, rb: u8, base: *u8, en
                             k_start,
                             k_len,
                             sc.ref,
-                            heap_items,
-                            heap_entries,
-                            heap_frames,
                             entries_base,
                             entries_len.ref,
                             items_base,
@@ -6748,7 +6655,7 @@ fn parse_dom_loop_iter(comptime borrowed: bool, p_in: *u8, rb: u8, base: *u8, en
                 }
                 entries_len = entries_len.wrapping_add(1usize);
             } else {
-                let rc = push_sc_entry_cold(sc.ref, heap_entries, k_start, k_len, val_idx);
+                let rc = push_sc_entry_cold(sc.ref, k_start, k_len, val_idx);
                 if rc != DOM_ERR_OK {
                     return rc;
                 }
@@ -6776,7 +6683,7 @@ fn parse_dom_loop_iter(comptime borrowed: bool, p_in: *u8, rb: u8, base: *u8, en
                 }
                 items_len = items_len.wrapping_add(1usize);
             } else {
-                let rc = push_sc_item_slow(sc.ref, heap_items, val_idx);
+                let rc = push_sc_item_slow(sc.ref, val_idx);
                 if rc != DOM_ERR_OK {
                     return rc;
                 }
