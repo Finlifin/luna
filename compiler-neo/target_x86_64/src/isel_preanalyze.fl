@@ -17,7 +17,8 @@
     5. `node_max_region_out[owner_slot]` so multi-output `gamma`/`theta` nodes emit
        exact `join_bb`/`exit_bb` block parameters for every `region_out` projection.
 -}
-use isel_state.{IselState, scalar_float_bit_width, xmm_binary}
+use isel_arith.scaled_stride;
+use isel_state.{IselState, scalar_float_bit_width, scalar_int_bit_width, xmm_binary}
 use luna_flow_ir.{FlowCmpKind, FlowFloatUnOp, FlowScalarConvKind, FlowGraph, FlowIntBinOp, FlowNodeId, FlowOpKind, FlowPacket, FlowRegionId, FlowValId}
 use luna_flow_ir.may_use_local_stack_home;
 use std.mem.{AllocErr, Allocator}
@@ -755,12 +756,14 @@ where
         if bop == .int_mul {
             let lc = flow_const_u64(graph, lv);
             let rc = flow_const_u64(graph, rv);
-            if rc is f? do {
-                return lc.is_none() and (f == 2u64 or f == 4u64 or f == 8u64);
-            }
-            if lc is f? do {
-                return rc.is_none() and (f == 2u64 or f == 4u64 or f == 8u64);
-            }
+            return false while lc.is_some() == rc.is_some();
+            let factor = lc.unwrap_or(rc.unwrap_or(0u64));
+            return true while factor == 2u64 or factor == 4u64 or factor == 8u64;
+            -- Avoid extending the lifetime of an intermediate shared by
+            -- unrelated consumers. Narrow products must truncate first.
+            return self.node_use_count.get(s) == 1u32 and factor <= 72u64
+                and scalar_int_bit_width(hot.result_ty) == 64u32
+                and scaled_stride(factor.as(i32)).is_some();
         }
         false
     }

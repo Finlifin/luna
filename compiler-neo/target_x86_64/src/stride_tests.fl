@@ -1,0 +1,83 @@
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_flow_ir.{
+    FlowGraph, FlowIntBinOp, FlowNodeColdRow, FlowNodeFlags, FlowNodeHotRow,
+    FlowRegionRow, FlowValId, StateChainId,
+}
+use luna_mach_ir.{MachBlockId, RegTargetConfig, allocate_chordal, verify_allocation}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use std.prelude.*;
+use tests.make_test_cgu_key;
+
+test composite_strides_only_elide_scaling_for_private_full_width_indices {
+    var pool = SemanticPool.new();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    let strides = [6u64, 10u64, 12u64, 18u64, 20u64, 24u64, 36u64, 40u64, 72u64, 24u64, 24u64];
+    for i in 0usize..strides.len() {
+        let narrow = i == 9usize;
+        let shared = i == 10usize;
+        let ty = TypeId.from_term(pool.ref, if narrow { TermId.ty_u32 } else { TermId.ty_u64 }).unwrap();
+        var graph = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let base = graph.alloc_region_arg_val().unwrap();
+        let index = graph.alloc_region_arg_val().unwrap();
+        var region = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
+            args: graph.push_extra_words([base.raw_u32(), index.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+        }
+        let root = graph.append_region(region);
+        graph.root_region = root;
+        let c = graph.append_node(FlowNodeHotRow {
+            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: strides[i].*,
+        }, cold, RuntimeEnvId.empty);
+        let k = FlowValId.out_at(c.raw_u32()).unwrap();
+        let st = Slice<StateChainId>.empty();
+        let factors = if i % 2usize == 0usize { [k, index] } else { [index, k] }
+        let mul = graph.append_node(FlowNodeHotRow {
+            op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: graph.encode_packet(factors.as_slice(),
+                st, [ty].as_slice(), st, [FlowIntBinOp.int_mul.code()].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let product = FlowValId.out_at(mul.raw_u32()).unwrap();
+        let address = if shared {
+            [product, product]
+        } else if i % 2usize == 0usize {
+            [product, base]
+        } else {
+            [base, product]
+        }
+        let add = graph.append_node(FlowNodeHotRow {
+            op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: graph.encode_packet(address.as_slice(),
+                st, [ty].as_slice(), st, [FlowIntBinOp.int_add.code()].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let sum = FlowValId.out_at(add.raw_u32()).unwrap();
+        region.nodes = graph.push_extra_words([c.raw_u32(), mul.raw_u32(), add.raw_u32()].as_slice());
+        region.results = graph.push_extra_words([sum.raw_u32()].as_slice());
+        graph.try_update_region_row(root, region)! { _ => std.panic.panic("update root failed"), }
+        var f = lower_flow_to_mach_x86(graph.ref, IselConfig { certified_max_frame: null }).unwrap();
+        let block = f.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+        var shifts = 0usize;
+        var scales = Vec<u32>.new();
+        for j in 0usize..block.len() {
+            let id = block[j].*;
+            let op = X86MachOp.from_code(f.inst_row(id).unwrap().opcode).unwrap();
+            if op == .lea_sib { scales.push(f.inst_operands(id)[3usize].*.payload); }
+            if op == .shl_ri8 { shifts += 1usize; }
+        }
+        if narrow or shared {
+            std.panic.assert_eq(shifts, 1usize);
+        } else {
+            std.panic.assert_eq(shifts, 0usize);
+            std.panic.assert_eq(scales.len(), 2usize);
+            let stride = (1u32 + scales.get(0usize).unwrap()) * scales.get(1usize).unwrap();
+            std.panic.assert_eq(stride.as(u64), strides[i].*);
+        }
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(f.ref, target).unwrap();
+        verify_allocation(f.ref, target).unwrap();
+    }
+}

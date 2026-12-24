@@ -31,6 +31,23 @@ use regs.CondCode;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
+-- Decompose a stride into (1 + scale) << shift. The shift can be
+-- encoded by the addressing mode of a consuming 64-bit addition.
+pub pure fn scaled_stride(value: i32) -> ?Tuple<i32, i32> {
+    value match {
+        6i32 => (2i32, 1i32),
+        10i32 => (4i32, 1i32),
+        12i32 => (2i32, 2i32),
+        18i32 => (8i32, 1i32),
+        20i32 => (4i32, 2i32),
+        24i32 => (2i32, 3i32),
+        36i32 => (8i32, 2i32),
+        40i32 => (4i32, 3i32),
+        72i32 => (8i32, 3i32),
+        _ => null,
+    }
+}
+
 -- Bounds use the ordered coordinate of the input domain. Signed integers
 -- become monotonically ordered after flipping the sign bit. The final
 -- displacement uses the original bit pattern and wraps at operand width.
@@ -682,25 +699,15 @@ where
                 self.try_emit_lea_sib_op(insts, dst, base2, t, s2, 0i32, is_w32)!;
             },
             -- 2-cycle `LEA + SHL` for `(3|5|9) * (2|4|8)`.
-            imm == 6i32
-                or imm == 10i32
-                or imm == 12i32
-                or imm == 18i32
-                or imm == 20i32
-                or imm == 24i32
-                or imm == 36i32
-                or imm == 40i32
-                or imm == 72i32 => {
-                let (s1, sh) = imm match {
-                    6i32 => (2i32, 1i32),
-                    10i32 => (4i32, 1i32),
-                    12i32 => (2i32, 2i32),
-                    18i32 => (8i32, 1i32),
-                    20i32 => (4i32, 2i32),
-                    24i32 => (2i32, 3i32),
-                    36i32 => (8i32, 2i32),
-                    40i32 => (4i32, 3i32),
-                    _ => (8i32, 3i32),
+            scaled_stride(imm).is_some() => {
+                let (s1, sh) = scaled_stride(imm).unwrap();
+                if not is_w32 and self.is_scaled_only_fused(out_slot) {
+                    -- Keep the odd multiple in a register. The only use
+                    -- consumes its scaling directly as a SIB index.
+                    self.try_emit_lea_sib_op(insts, dst, l_r, l_r, s1, 0i32, false)!;
+                    self.node_scaled_src.set(out_slot, dst);
+                    self.node_scaled_factor.set(out_slot, 1u8.wrapping_shl(sh.as(u32)));
+                    return;
                 }
                 let t = self.func.try_new_vreg(RegClass.gpr64)! {
                     _ => return error X86CodegenErr.MachIrFailure,
