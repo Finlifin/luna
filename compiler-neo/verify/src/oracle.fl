@@ -279,9 +279,14 @@ impl Draft {
         }
         var bound_views: ?Vec<u32> = null;
         if implementation is member? do {
-            if fc.decls.contract_words(member, .trait_bound = true) is bound? do {
+            let inherited = fc.contract_words(member, .trait_bound = true)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            if inherited is bound? do {
                 contract = bound;
-                bound_views = fc.decls.effect_views(member, .trait_bound = true);
+                bound_views = fc.effect_views(member, .trait_bound = true)! {
+                    _ => return error VerifyErr.CfgMalformed,
+                }
             }
         }
         var published = false;
@@ -311,9 +316,15 @@ impl Draft {
         -- result and preconditions. An absent or unexpanded `trait_effect`
         -- contract keeps the signature default.
         if not method_bound and not sig.pure_call and not d.has_outcomes() {
-            if fc.decls.contract_words(id, .trait_bound = true) is bound? do {
+            let inherited = fc.contract_words(id, .trait_bound = true)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            if inherited is bound? do {
                 var applied = Self { behavior: d.behavior }
-                if fc.decls.effect_views(id, .trait_bound = true) is views? do {
+                let projected = fc.effect_views(id, .trait_bound = true)! {
+                    _ => return error VerifyErr.CfgMalformed,
+                }
+                if projected is views? do {
                     applied.decode(bound.as_slice(), .spec_projection = true, .views = views.ref)!;
                 } else {
                     applied.decode(bound.as_slice(), .spec_projection = true)!;

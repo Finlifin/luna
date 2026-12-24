@@ -256,14 +256,14 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         self.mounted_images.get_ref(lo)
     }
 
-    pub fn contract_words(*self, id: DeclId) -> !FlimgErr ?Vec<u32> {
-        let image? = self.upstream(id) else { return self.decls.contract_words(id); }
-        image.contract_words(id.raw_u32() - image.decl_base.*)
+    pub fn contract_words(*self, id: DeclId, .trait_bound: bool = false) -> !FlimgErr ?Vec<u32> {
+        let image? = self.upstream(id) else { return self.decls.contract_words(id, .trait_bound = trait_bound); }
+        image.contract_words(id.raw_u32() - image.decl_base.*, .trait_bound = trait_bound)
     }
 
-    pub fn effect_views(*self, id: DeclId) -> !FlimgErr ?Vec<u32> {
-        let image? = self.upstream(id) else { return self.decls.effect_views(id); }
-        image.effect_views(self.pool, id.raw_u32() - image.decl_base.*)
+    pub fn effect_views(*self, id: DeclId, .trait_bound: bool = false) -> !FlimgErr ?Vec<u32> {
+        let image? = self.upstream(id) else { return self.decls.effect_views(id, .trait_bound = trait_bound); }
+        image.effect_views(self.pool, id.raw_u32() - image.decl_base.*, .trait_bound = trait_bound)
     }
 
     pub fn forwarded_views(*self, id: DeclId) -> !FlimgErr ?Vec<TermId> {

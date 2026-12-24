@@ -154,6 +154,49 @@ fn exports(table: *DeclColumns, strings: *StringPool, plan: *TermPlan) -> !Flimg
     swiss.encode(.export_swiss_table)
 }
 
+fn contract_span(table: *DeclColumns, i: usize, applied: bool, projections: bool) -> ?ExtraSlice {
+    let row = table.contracts.get(i).unwrap()?;
+    if applied {
+        return if projections { row.trait_bound_views } else { row.trait_bound }
+    }
+    if projections { row.effect_views } else { row.words }
+}
+
+fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied: bool) -> !FlimgErr void {
+    for col_idx in 0usize..2usize {
+        let projections = col_idx == 1usize;
+        var size = 0u32;
+        for i in 0usize..table.len() {
+            let row? = table.contracts.get(i).unwrap() else { continue; }
+            return error FlimgErr.InvalidRecord while row.pending_spec;
+            let span? = contract_span(table, i, applied, projections) else { continue; }
+            return error FlimgErr.InvalidRecord while projections and span.len % 3u32 != 0u32;
+            size = size.checked_add(span.len).ok_or(FlimgErr.ImageTooLarge)!;
+        }
+        return error FlimgErr.ImageTooLarge while size == u32.MAX;
+        out.word(size);
+        var base = 0u32;
+        for i in 0usize..table.len() {
+            if contract_span(table, i, applied, projections) is span? do {
+                out.word(base);
+                out.word(span.len);
+                base += span.len;
+            } else {
+                out.word(u32.MAX);
+                out.word(0u32);
+            }
+        }
+        for i in 0usize..table.len() {
+            let span? = contract_span(table, i, applied, projections) else { continue; }
+            for j in 0usize..span.len_usize() {
+                let word = table.contract_extra.get(span.start_usize() + j).unwrap();
+                -- Each projection is (fact index, member, interface).
+                out.word(if projections and j % 3usize != 0usize { plan.decl(word)! } else { word });
+            }
+        }
+    }
+}
+
 fn declarations(
     table: *DeclColumns,
     input: TermPlan,
@@ -342,75 +385,10 @@ fn declarations(
         }
     }
 
-    -- Public outcomes are declaration facts. Their index follows the
-    -- layout offsets and never requires touching a summary or body.
-    var size = 0u32;
-
-    for i in 0usize..table.len() {
-        let r? = table.contracts.get(i).unwrap() else { continue; }
-        return error FlimgErr.InvalidRecord while r.pending_spec;
-        size = size.checked_add(r.words.len).ok_or(FlimgErr.ImageTooLarge)!;
-    }
-
-    out.word(size);
-    var base = 0u32;
-    for i in 0usize..table.len() {
-        if table.contracts.get(i).unwrap() is contract? do {
-            out.word(base);
-            out.word(contract.words.len);
-            base = base.checked_add(contract.words.len).ok_or(FlimgErr.ImageTooLarge)!;
-        } else {
-            out.word(u32.MAX);
-            out.word(0u32);
-        }
-    }
-
-    for i in 0usize..table.len() {
-        let range? = table.contracts.get(i).unwrap() else { continue; }
-        for j in range.words.start_usize()..range.words.end_usize() {
-            out.word(table.contract_extra.get(j).unwrap());
-        }
-    }
-
-    -- Effect-view projection triples `(fact_index, member_decl, iface_decl)`
-    -- follow `contract_words` so mounted upstream outcomes preserve
-    -- trait-projected views such as `Allocator.alloc_state_view`.
-    var view_size = 0u32;
-    for i in 0usize..table.len() {
-        let r? = table.contracts.get(i).unwrap() else { continue; }
-        let ev? = r.effect_views else { continue; }
-        return error FlimgErr.InvalidRecord while ev.len % 3u32 != 0u32;
-        view_size = view_size.checked_add(ev.len).ok_or(FlimgErr.ImageTooLarge)!;
-    }
-
-    out.word(view_size);
-    var view_base = 0u32;
-    for i in 0usize..table.len() {
-        let ev_opt: ?ExtraSlice = table.contracts.get(i).unwrap() match {
-            contract? => contract.effect_views,
-            null => null,
-        }
-        if ev_opt is ev? do {
-            out.word(view_base);
-            out.word(ev.len);
-            view_base = view_base.checked_add(ev.len).ok_or(FlimgErr.ImageTooLarge)!;
-        } else {
-            out.word(u32.MAX);
-            out.word(0u32);
-        }
-    }
-
-    for i in 0usize..table.len() {
-        let r? = table.contracts.get(i).unwrap() else { continue; }
-        let ev? = r.effect_views else { continue; }
-        let triples = ev.len_usize() / 3usize;
-        for k in 0usize..triples {
-            let off = ev.start_usize() + 3usize * k;
-            out.word(table.contract_extra.get(off).unwrap());
-            out.word(plan.decl(table.contract_extra.get(off + 1usize).unwrap())!);
-            out.word(plan.decl(table.contract_extra.get(off + 2usize).unwrap())!);
-        }
-    }
+    -- An applied trait contract belongs to its implementation. It is
+    -- distinct from both the member's own outcomes and the generic bound.
+    append_outcomes(table, out.ref, plan.ref, false)!;
+    append_outcomes(table, out.ref, plan.ref, true)!;
 
     -- Forwarded view recipes (`Some([])` encodes `proved_empty`, distinct
     -- from `null` encoded as `(u32.MAX, 0)`) and direct view roots follow
@@ -595,16 +573,16 @@ impl:decl_access MappedFlimg {
                 + 8u64 * col(v, 19usize).as(u64);
         let minimum = end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while minimum > d.byte_len or col(v, 17usize) > col(v, 18usize);
-        -- All four tail counts are determined by the same nonzero end
+        -- All tail counts are determined by the same nonzero end
         -- within this image. A row with a different end must validate it.
         return v while self.checked_decl_tail.load(.acquire) == end;
-        let count = self.word(.decl_table, end.as(usize))!;
-        let views_end = minimum + 4u64 * count.as(u64);
-        let views_min = views_end + 4u64 + d.entry_count * 8u64;
-        return error FlimgErr.InvalidRecord while views_min > d.byte_len;
-        let view_count = self.word(.decl_table, views_end.as(usize))!;
-        return error FlimgErr.InvalidRecord while view_count % 3u32 != 0u32;
-        let fwd_end = views_min + 4u64 * view_count.as(u64);
+        var fwd_end = end;
+        for i in 0usize..4usize {
+            let words = self.word(.decl_table, fwd_end.as(usize))!;
+            return error FlimgErr.InvalidRecord while i % 2usize != 0usize and words % 3u32 != 0u32;
+            fwd_end += 4u64 + d.entry_count * 8u64 + 4u64 * words.as(u64);
+            return error FlimgErr.InvalidRecord while fwd_end > d.byte_len;
+        }
         let fwd_min = fwd_end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while fwd_min > d.byte_len;
         let fwd_count = self.word(.decl_table, fwd_end.as(usize))!;
@@ -625,19 +603,28 @@ impl:decl_access MappedFlimg {
         col(record, 4usize) % C_VARIADIC >= PACKAGE_SOURCE
     }
 
-    pub fn contract_words(*self, index: u32) -> !FlimgErr ?Vec<u32> {
+    -- Indexed arrays in wire order: public words and projections,
+    -- applied words and projections, then forwarding recipes.
+    fn contract_column(*self, v: ReadView, skip: usize) -> !FlimgErr usize {
+        let count = self.section(.decl_table).entry_count.as(usize);
+        var at = count * STRIDE + col(v, 18usize).as(usize) * 4usize + col(v, 19usize).as(usize) * 8usize;
+        for _ in 0usize..skip {
+            at += 4usize + 8usize * count + self.word(.decl_table, at)!.as(usize) * 4usize;
+        }
+        at + 4usize
+    }
+
+    pub fn contract_words(*self, index: u32, .trait_bound: bool = false) -> !FlimgErr ?Vec<u32> {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let base =
-            4usize
-                + count * STRIDE
-                + col(v, 18usize).as(usize) * 4usize
-                + col(v, 19usize).as(usize) * 8usize;
+        let base = self.contract_column(v, if trait_bound { 2usize } else { 0usize })!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
         return null while start == u32.MAX and len == 0u32;
         let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
+        let total = self.word(.decl_table, base - 4usize)!;
+        return error FlimgErr.InvalidRecord while range.end_usize() > total.as(usize);
         let data =
             self
                 .view(
@@ -652,40 +639,30 @@ impl:decl_access MappedFlimg {
         result
     }
 
-    fn contract_tail_offsets(
-        *self,
-        assoc_end: usize,
-        offset_end: usize,
-    ) -> !FlimgErr Tuple<usize, usize, usize, usize> {
+    fn direct_view_base(*self, v: ReadView) -> !FlimgErr usize {
+        let base = self.contract_column(v, 4usize)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let contract_end = count * STRIDE + assoc_end * 4usize + offset_end * 8usize;
-        let contract_words_count = self.word(.decl_table, contract_end)!.as(usize);
-        let views_end = contract_end + 4usize + 8usize * count + contract_words_count * 4usize;
-        let view_count = self.word(.decl_table, views_end)!.as(usize);
-        let fwd_end = views_end + 4usize + 8usize * count + view_count * 4usize;
-        let fwd_count = self.word(.decl_table, fwd_end)!.as(usize);
-        let direct_start = fwd_end + 4usize + 8usize * count + fwd_count * 4usize;
-        let members_end = direct_start + 4usize * count;
-        let _ = self.word(.decl_table, members_end)!;
-        (views_end + 4usize, fwd_end + 4usize, direct_start, members_end + 4usize)
+        let words = self.word(.decl_table, base - 4usize)!.as(usize);
+        base + 8usize * count + 4usize * words
     }
 
     pub fn effect_views(
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
+        .trait_bound: bool = false,
     ) -> !FlimgErr ?Vec<u32> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
-        let assoc_end = col(v, 18usize).as(usize);
-        let offset_end = col(v, 19usize).as(usize);
         let count = self.section(.decl_table).entry_count.as(usize);
-        let (base, _, _, _) = self.contract_tail_offsets(assoc_end, offset_end)!;
+        let base = self.contract_column(v, if trait_bound { 3usize } else { 1usize })!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
         return null while start == u32.MAX and len == 0u32;
         return error FlimgErr.InvalidRecord while len % 3u32 != 0u32;
         let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
+        let total = self.word(.decl_table, base - 4usize)!;
+        return error FlimgErr.InvalidRecord while range.end_usize() > total.as(usize);
         let data =
             self
                 .view(
@@ -715,10 +692,8 @@ impl:decl_access MappedFlimg {
         index: u32,
     ) -> !FlimgErr ?Vec<TermId> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
-        let assoc_end = col(v, 18usize).as(usize);
-        let offset_end = col(v, 19usize).as(usize);
         let count = self.section(.decl_table).entry_count.as(usize);
-        let (_, base, _, _) = self.contract_tail_offsets(assoc_end, offset_end)!;
+        let base = self.contract_column(v, 4usize)!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
@@ -746,9 +721,7 @@ impl:decl_access MappedFlimg {
         index: u32,
     ) -> !FlimgErr ?TermId where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
-        let assoc_end = col(v, 18usize).as(usize);
-        let offset_end = col(v, 19usize).as(usize);
-        let (_, _, direct_start, _) = self.contract_tail_offsets(assoc_end, offset_end)!;
+        let direct_start = self.direct_view_base(v)!;
         let raw = self.word(.decl_table, direct_start + 4usize * index.as(usize))!;
         return null while raw == u32.MAX;
         decode_term(pool, self.lane.*, raw)!
@@ -760,10 +733,8 @@ impl:decl_access MappedFlimg {
         index: u32,
     ) -> !FlimgErr Vec<u32> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
-        let assoc_end = col(v, 18usize).as(usize);
-        let offset_end = col(v, 19usize).as(usize);
         let count = self.section(.decl_table).entry_count.as(usize);
-        let (_, _, _, base) = self.contract_tail_offsets(assoc_end, offset_end)!;
+        let base = self.direct_view_base(v)! + 4usize * count + 4usize;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
@@ -1181,20 +1152,14 @@ test indexed_vector_is_unique_even_with_valid_image_checksums {
             decls.word(if col == 4usize { role(.vector) } else { 0u32 });
         }
     }
-    decls.word(0u32);
-    for row in 0usize..2usize {
-        decls.word(u32.MAX);
+    -- Public and applied contracts each have words and projections,
+    -- followed by the forwarded view column.
+    for _ in 0usize..5usize {
         decls.word(0u32);
-    }
-    decls.word(0u32);
-    for row in 0usize..2usize {
-        decls.word(u32.MAX);
-        decls.word(0u32);
-    }
-    decls.word(0u32);
-    for row in 0usize..2usize {
-        decls.word(u32.MAX);
-        decls.word(0u32);
+        for row in 0usize..2usize {
+            decls.word(u32.MAX);
+            decls.word(0u32);
+        }
     }
     for row in 0usize..2usize {
         decls.word(u32.MAX);
@@ -1255,6 +1220,8 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
                         .forwarding = [fwd_term].as_slice(),
                         .direct_view = direct_term,
                         .effect_views = views.as_slice(),
+                        .trait_bound = [11u32].as_slice(),
+                        .trait_bound_views = [0u32, member.raw_u32(), iface.raw_u32()].as_slice(),
                     ),
             );
         std.panic.assert(up.ref.decls.set_contract(plain, words.as_slice()));
@@ -1272,6 +1239,16 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
     std.panic.assert(fc.effect_views(DeclId.new(6u32).unwrap()).unwrap().is_none());
     std.panic.assert(fc.forwarded_views(DeclId.new(6u32).unwrap()).unwrap().is_none());
     std.panic.assert(fc.direct_view(DeclId.new(6u32).unwrap()).unwrap().is_none());
+    let mounted = DeclId.new(5u32).unwrap();
+    std.panic.assert(fc.contract_words(DeclId.new(6u32).unwrap(), .trait_bound = true).unwrap().is_none());
+    let bound = fc.contract_words(mounted, .trait_bound = true).unwrap().unwrap();
+    std.panic.assert_eq(bound.len(), 1usize);
+    std.panic.assert_eq(bound.get(0usize), 11u32);
+    let applied = fc.effect_views(mounted, .trait_bound = true).unwrap().unwrap();
+    std.panic.assert_eq(applied.len(), 3usize);
+    std.panic.assert_eq(applied.get(0usize), 0u32);
+    std.panic.assert_eq(applied.get(1usize), 4u32);
+    std.panic.assert_eq(applied.get(2usize), 3u32);
     let relocated = fc.effect_views(DeclId.new(5u32).unwrap()).unwrap().unwrap();
     std.panic.assert_eq(relocated.len(), 3usize);
     std.panic.assert_eq(relocated.get(0usize), 2u32);
