@@ -119,7 +119,7 @@ fn search_joint(
         let u = ready.get(ri).unwrap();
         let iid = insts[u].*;
         let row = func.inst_row(iid).unwrap();
-        let d = desc_of(row.opcode);
+        let d = desc_of(row.scheduling_key());
         let ops = func.inst_operands(iid);
 
         var next_table = table;
@@ -394,7 +394,7 @@ where
     let n = insts.len();
     var lats = Vec<u16>.new();
     for i in 0usize..n {
-        let op = func.inst_row(insts[i].*).unwrap().opcode;
+        let op = func.inst_row(insts[i].*).unwrap().scheduling_key();
         lats.push(desc_of(op).latency.as(u16));
     }
     let ddg = build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = false, .target = target)! {

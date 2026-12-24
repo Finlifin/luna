@@ -852,7 +852,7 @@ where
     let insts = func.block_inst_slice(block);
     var lats = Vec<u16>.new();
     for i in 0usize..insts.len() {
-        let op = func.inst_row(insts[i].*).unwrap().opcode;
+        let op = func.inst_row(insts[i].*).unwrap().scheduling_key();
         lats.push(lat_of(op));
     }
     build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = post_ra, .target = target)

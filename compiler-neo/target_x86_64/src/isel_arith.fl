@@ -11,6 +11,7 @@
 -}
 use errors.X86CodegenErr;
 use isel.X86MachOp;
+use schedule.scalar_fp_class;
 use isel_state.{IselState, xmm_binary, checked_add_disp, pow2_shift_i32, scalar_float_bit_width, scalar_int_bit_width}
 use luna_flow_ir.{
     FlowCmpKind,
@@ -1937,6 +1938,7 @@ where
                     MachOperand.imm_i32(width_bits.as(i32)),
                 ]
                     .as_slice(),
+                .sched_class = scalar_fp_class(bin_op, width_bits),
                 .flags = flags,
             )! {
             _ => return error X86CodegenErr.MachIrFailure,

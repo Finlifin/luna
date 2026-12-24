@@ -16,7 +16,6 @@ use luna_mach_ir.{
     MachInstId,
     MicroArchProfile,
     RegTargetConfig,
-    SchedInstDesc,
     SplDpConfig,
     VReg,
     allocate_chordal,
@@ -47,7 +46,8 @@ use luna_target_x86_64.{
     EmitMachConfig,
     IselConfig,
     TpdeConfig,
-    X86MachOp,
+    x86_post_ra_desc,
+    x86_pre_ra_latency,
     compile_flow_tpde,
     emit_mach_func_x86,
     lower_flow_to_mach_x86,
@@ -75,131 +75,6 @@ pure fn microarch_for(cpu: TargetCpuProfile) -> MicroArchProfile {
     cpu match {
         .baseline => .generic_x86_64,
         .x86_64_v3 or .native_cpu => .zen4_5,
-    }
-}
-
--- Skylake / Zen 4-5 instruction latency table for Pre-RA CC '22 DDG scheduling.
-fn x86_pre_ra_latency(raw_op: u16) -> u16 {
-    let op? = X86MachOp.from_code(raw_op) else { return 1u16; }
-    op match {
-        .sdiv_rr64 or .udiv_rr64 or .srem_rr64 or .urem_rr64 => 24u16,
-        .vmovdqu_ym or .vmovdqa_ym or .vmovdqu_xm or .vmovdqa_xm => 7u16,
-        .pclmul_prefix_xor => 6u16,
-        .call_sym
-        or .call_r
-        or .mov_rm64_sib
-        or .mov_rm32_sib
-        or .movzx_r64_m8_sib
-        or .movzx_r64_m16_sib => 5u16,
-        .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16 or .mulhi_u64 or .mulhi_s64 => 4u16,
-        .imul_rr64
-        or .imul_rri32
-        or .popcnt_rr64
-        or .lzcnt_rr64
-        or .tzcnt_rr64
-        or .pext_rrr64
-        or .pdep_rrr64
-        or .lea_sib
-        or .vpbroadcastb_yr
-        or .vpmovmskb_ry
-        or .vextract_byte_ryi
-        or .shl_cl64
-        or .shr_cl64
-        or .sar_cl64
-        or .rol_cl64
-        or .ror_cl64 => 3u16,
-        .bswap_r64 or .vpblendvb_yyyy => 2u16,
-        _ => 1u16,
-    }
-}
-
--- Complete Skylake / Zen 4-5 execution-port & latency model for Post-RA reservation scheduling.
--- Port bits: p0=0x0001, p1=0x0002, p2/p3(load)=0x000C, p4(store)=0x0010, p5=0x0020, p6=0x0040.
-fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc {
-    let op? = X86MachOp.from_code(raw_op) else { return SchedInstDesc.default_alu(); }
-    op match {
-        .sdiv_rr64
-        or .udiv_rr64
-        or .srem_rr64
-        or .urem_rr64 => SchedInstDesc { latency: 24u8, uops: 10u8, port_mask: 0x0001u16'bitvec },
-        .vmovdqu_ym
-        or .vmovdqa_ym
-        or .vmovdqu_xm
-        or .vmovdqa_xm => SchedInstDesc { latency: 7u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
-        .pclmul_prefix_xor => SchedInstDesc { latency: 6u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
-        .mov_rm64_sib
-        or .mov_rm32_sib
-        or .movzx_r64_m8_sib
-        or .movzx_r64_m16_sib => SchedInstDesc { latency: 5u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
-        .mov_rm64
-        or .mov_rm32
-        or .movzx_r64_m8
-        or .movzx_r64_m16 => SchedInstDesc { latency: 4u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
-        .mov_mr64
-        or .mov_mr32
-        or .mov_mr16
-        or .mov_mr8
-        or .mov_mr64_sib
-        or .mov_mr32_sib
-        or .mov_mr16_sib
-        or .mov_mr8_sib
-        or .vmovdqu_my
-        or .vmovdqa_my
-        or .vmovdqu_mx
-        or .vmovdqa_mx => SchedInstDesc { latency: 1u8, uops: 2u8, port_mask: 0x001Cu16'bitvec },
-        .mulhi_u64 or .mulhi_s64 => SchedInstDesc { latency: 4u8, uops: 2u8, port_mask: 0x0002u16'bitvec },
-        .imul_rr64
-        or .imul_rri32
-        or .popcnt_rr64
-        or .lzcnt_rr64
-        or .tzcnt_rr64
-        or .pext_rrr64
-        or .pdep_rrr64
-        or .lea_sib => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0002u16'bitvec },
-        .vpbroadcastb_yr => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
-        .vpshufb_yyy => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
-        .vpblendvb_yyyy => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0020u16'bitvec },
-        .vpmovmskb_ry
-        or .vextract_byte_ryi => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0001u16'bitvec },
-        .vpcmpeqb_yyy
-        or .vpcmpgtb_yyy
-        or .vpmaxub_yyy
-        or .vpminub_yyy
-        or .vpaddb_yyy
-        or .vpsubb_yyy
-        or .vpand_yyy
-        or .vpor_yyy
-        or .vpxor_yyy
-        or .vpandn_yyy
-        or .vpsrld_yyi => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0023u16'bitvec },
-        .lea_disp or .lea_rip_sym => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0022u16'bitvec },
-        .bswap_r64 => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0022u16'bitvec },
-        .cmovcc_rr64
-        or .shlx_rrr64
-        or .shrx_rrr64
-        or .sarx_rrr64
-        or .shl_ri8
-        or .shr_ri8
-        or .sar_ri8
-        or .rol_ri8
-        or .ror_ri8
-        or .blsr_rr64
-        or .andn_rrr64 => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0041u16'bitvec },
-        .shl_cl64
-        or .shr_cl64
-        or .sar_cl64
-        or .rol_cl64
-        or .ror_cl64 => SchedInstDesc { latency: 3u8, uops: 3u8, port_mask: 0x0041u16'bitvec },
-        .jmp
-        or .jcc_nz
-        or .jcc_z
-        or .jcc_cc
-        or .jmp_sym
-        or .jmp_r => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0040u16'bitvec },
-        .call_sym
-        or .call_r
-        or .ret => SchedInstDesc { latency: 5u8, uops: 3u8, port_mask: 0x0041u16'bitvec },
-        _ => SchedInstDesc.default_alu(),
     }
 }
 

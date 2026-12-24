@@ -248,6 +248,13 @@ pub struct MachInstHotRow {
 
 derive Clone, Copy, Eq, Debug, SoaRecord for MachInstHotRow;
 
+impl MachInstHotRow {
+    -- Zero keeps the target opcode as the default scheduling key.
+    -- A target may distinguish multiple costs of one encoding opcode.
+    pub pure fn scheduling_key(self) -> u16 =
+        if self.sched_class == 0u16 { self.opcode } else { self.sched_class }
+}
+
 pub enum SpillSlotKind {
     local_var,
     spill,

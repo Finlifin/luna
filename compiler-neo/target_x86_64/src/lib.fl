@@ -1,6 +1,7 @@
 {-
     `luna_target_x86_64` — explicit public API re-exports (no wildcard `pub use`).
 -}
+pub use schedule.{x86_post_ra_desc, x86_pre_ra_latency}
 pub use abi.{AbiRegSpec, CallingConv, OsdcContextLayout, gp_mask_2, gp_mask_6}
 pub use branch_threading.try_thread_boolean_joins;
 pub use crocus_rules.{BUILTIN_CROCUS_RULE_COUNT, CrocusRule, builtin_crocus_rules, count_enabled_rules}
