@@ -19,7 +19,7 @@ use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.verify_flow_graph;
 use luna_base.deliver_domain_alloc;
 use luna_pool.TypeId;
-use ops.{FlowIntBinOp, FlowOpKind, OverflowMode, SimdMemMode, SimdSubOp, StateChainKind, purity_rank}
+use ops.{FlowFloatBinOp, FlowIntBinOp, FlowOpKind, OverflowMode, SimdMemMode, SimdSubOp, StateChainKind, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -698,11 +698,12 @@ where
         load_metas.truncate(saved_ch);
     }
 
-    -- 4. 同构纯 `int_binary` 打包（支持交换律操作数重排以对齐连续 load / splat）
+    -- 4. 同构纯二元操作。仅允许整数交换律操作重排操作数。
     var alu_nids = Vec<FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     var lhs_vec = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     var rhs_vec = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     var op0_opt: ?FlowIntBinOp = null;
+    var fp_op: ?SimdSubOp = null;
     var alu_ty: ?TypeId = null;
 
     for i in 0usize..n {
@@ -718,23 +719,30 @@ where
             or not hot.flags.no_trap
             or purity_rank(hot.flags.purity()) < 4u8
             or not hot.flags.is_packet
-            or hot.op.code() != FlowOpKind.int_binary.code()
             or hot.region.raw_u32() != region.raw_u32();
         let pkt? = graph.decode_packet(nid) else { return null; }
         return null while pkt.val_in.len_usize() != 2usize;
         let sub_raw? = graph.packet_aux(pkt, 0usize) else { return null; }
-        let bop? = FlowIntBinOp.from_code(sub_raw) else { return null; }
-        return null while bop.may_trap();
-        if pkt.aux.len_usize() >= 2usize {
-            let ov = graph.packet_aux(pkt, 1usize).unwrap_or(OverflowMode.wrapping.code());
-            return null while ov == OverflowMode.checked_trap.code()
-                or ov == OverflowMode.saturating.code();
-        }
-        if op0_opt is prev_op? do {
-            return null while prev_op.code() != bop.code();
+        if alu_ty is previous? do { return null while previous != hot.result_ty; }
+        alu_ty = hot.result_ty;
+        if hot.op == .float_binary {
+            return null while op0_opt.is_some() or pkt.aux.len_usize() != 2usize;
+            let fp? = FlowFloatBinOp.from_code(sub_raw) else { return null; }
+            let bits = graph.packet_aux(pkt, 1usize).unwrap();
+            let packed? = fp.packed(bits, lane_bits, n.as(u32)) else { return null; }
+            if fp_op is prev? do { return null while prev != packed; }
+            fp_op = packed;
         } else {
+            return null while hot.op != .int_binary or fp_op.is_some();
+            let bop? = FlowIntBinOp.from_code(sub_raw) else { return null; }
+            return null while bop.may_trap();
+            if pkt.aux.len_usize() >= 2usize {
+                let ov = graph.packet_aux(pkt, 1usize).unwrap_or(OverflowMode.wrapping.code());
+                return null while ov == OverflowMode.checked_trap.code()
+                    or ov == OverflowMode.saturating.code();
+            }
+            if op0_opt is prev_op? do { return null while prev_op.code() != bop.code(); }
             op0_opt = bop;
-            alu_ty = hot.result_ty;
         }
         let lv? = graph.packet_val_in(pkt, 0usize) else { return null; }
         let rv? = graph.packet_val_in(pkt, 1usize) else { return null; }
@@ -743,15 +751,20 @@ where
         rhs_vec.try_push(rv)!;
     }
 
-    let bop? = op0_opt else { return null; }
-
-    -- 检测全路等常量右操作数（支持移位/旋转立即数编码）
-    let rhs_const: ?u64 = if match_all_splat(graph, rhs_vec.as_slice()) is (_, cimm)? do {
-        cimm
+    var can_swap = false;
+    let (simd_sub, imm, is_unary_imm) = if fp_op is packed? do {
+        (packed.code(), 0u32, false)
     } else {
-        null
+        let bop? = op0_opt else { return null; }
+        can_swap = binop_is_commutative(bop);
+        let rhs_const: ?u64 = if match_all_splat(graph, rhs_vec.as_slice()) is (_, cimm)? do {
+            cimm
+        } else {
+            null
+        }
+        let mapping? = map_slp_binop(bop, lane_bits, rhs_const) else { return null; }
+        mapping
     }
-    let (simd_sub, imm, is_unary_imm)? = map_slp_binop(bop, lane_bits, rhs_const) else { return null; }
 
     let saved_tree = tree.len();
     let saved_ld = absorbed_loads.len();
@@ -838,7 +851,7 @@ where
     absorbed_alu.truncate(saved_alu);
     load_metas.truncate(saved_ch);
 
-    if binop_is_commutative(bop) {
+    if can_swap {
         var swapped_any = false;
         for i in 0usize..n {
             let lv = lhs_vec[i].*;

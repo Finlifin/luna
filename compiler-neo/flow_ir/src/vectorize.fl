@@ -26,6 +26,7 @@ use luna_base.{ExtraSlice, ItemRelSpan, PurityTier, deliver_domain_alloc}
 use luna_pool.{RuntimeEnvId, TypeId}
 use ops.{
     FlowCmpKind,
+    FlowFloatBinOp,
     FlowIntBinOp,
     FlowNodeFlags,
     FlowOpKind,
@@ -1443,6 +1444,15 @@ where
         }
 
         hot.op match {
+            .float_binary => {
+                let raw = graph.packet_aux(pkt, 0usize).unwrap_or(256u32);
+                let bits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                if pkt.val_in.len_usize() != 2usize or pkt.aux.len_usize() != 2usize
+                    or FlowFloatBinOp.from_code(raw).and_then(|fp| fp.packed(bits, lane_bits, lanes)).is_none() {
+                    report.skipped_unsupported_op.* += 1u32;
+                    return false;
+                }
+            },
             .int_binary => {
                 let sub_raw? = graph.packet_aux(pkt, 0usize) else {
                     report.skipped_unsupported_op.* += 1u32;
@@ -1916,10 +1926,9 @@ where
                         vec_body_nodes.ref,
                     )!;
             },
-            .int_binary => {
+            .int_binary or .float_binary => {
                 let sub_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
-                let bin_op = FlowIntBinOp.from_code(sub_raw).ok_or(FlowErr.MalformedPacket)!;
-                if bin_op == .cmov_select {
+                if hot.op == .int_binary and sub_raw == FlowIntBinOp.cmov_select.code() {
                     let cv = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
                     let tv = graph.packet_val_in(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
                     let fv = graph.packet_val_in(pkt, 2usize).ok_or(FlowErr.MalformedPacket)!;
@@ -1999,9 +2008,16 @@ where
                 } else {
                     let lhs_v = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
                     let rhs_v = graph.packet_val_in(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
-                    let (sub_code, imm, mode) =
+                    let (sub_code, imm, mode) = if hot.op == .float_binary {
+                        let fp = FlowFloatBinOp.from_code(sub_raw).ok_or(FlowErr.MalformedPacket)!;
+                        let bits = graph.packet_aux(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
+                        let op = fp.packed(bits, lane_bits, lanes).ok_or(FlowErr.MalformedPacket)!;
+                        (op.code(), 0u32, 0u8)
+                    } else {
+                        let bin_op = FlowIntBinOp.from_code(sub_raw).ok_or(FlowErr.MalformedPacket)!;
                         map_int_binop_to_simd(graph, info.body_rid, body_row, bin_op, rhs_v, lane_bits)
-                            .unwrap();
+                            .ok_or(FlowErr.MalformedPacket)!
+                    }
                     let v_l =
                         try_resolve_vec_operand(
                             graph,

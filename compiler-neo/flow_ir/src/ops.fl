@@ -545,6 +545,10 @@ pub enum SimdSubOp {
     shl_scalar,
     shr_u_scalar,
     sar_s_scalar,
+    float_add,
+    float_sub,
+    float_mul,
+    float_div,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for SimdSubOp;
@@ -607,6 +611,10 @@ impl SimdSubOp {
             .shl_scalar => 48u32,
             .shr_u_scalar => 49u32,
             .sar_s_scalar => 50u32,
+            .float_add => 51u32,
+            .float_sub => 52u32,
+            .float_mul => 53u32,
+            .float_div => 54u32,
         }
     }
 
@@ -663,6 +671,10 @@ impl SimdSubOp {
             48u32 => .shl_scalar,
             49u32 => .shr_u_scalar,
             50u32 => .sar_s_scalar,
+            51u32 => .float_add,
+            52u32 => .float_sub,
+            53u32 => .float_mul,
+            54u32 => .float_div,
             _ => null,
         }
     }
@@ -1161,6 +1173,20 @@ unsafe impl Send for FlowFloatBinOp {}
 unsafe impl Sync for FlowFloatBinOp {}
 
 impl FlowFloatBinOp {
+    -- Preserve the operand order and the evaluation tree. Only full
+    -- vectors are eligible so no invented lane can raise an exception.
+    pure fn packed(self, bits: u32, lane_bits: u32, lanes: u32) -> ?SimdSubOp {
+        return null while bits != lane_bits
+            or not ((bits == 32u32 and lanes == 8u32) or (bits == 64u32 and lanes == 4u32));
+        self match {
+            .add => .float_add,
+            .sub => .float_sub,
+            .mul => .float_mul,
+            .div => .float_div,
+            _ => null,
+        }
+    }
+
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn code_u8(self) -> u8 = self'bitvec.as(u8);

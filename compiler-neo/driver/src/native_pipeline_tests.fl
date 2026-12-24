@@ -1462,6 +1462,50 @@ test native_opt_outer {
     assert_native_tpde_and_max_opt_exit("opt-outer", source, 42i32);
 }
 
+test native_opt_fp_vectors {
+    let source =
+        "struct V64 { a: f64, b: f64, c: f64, d: f64 }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn calc64(v: *V64, x: f64, y: f64) {\n"
+        "    v.a.* = (v.a.* + x) * y;\n"
+        "    v.b.* = (v.b.* + x) * y;\n"
+        "    v.c.* = (v.c.* + x) * y;\n"
+        "    v.d.* = (v.d.* + x) * y;\n"
+        "}\n"
+        "struct V32 { a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32 }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn calc32(v: *V32, x: f32, y: f32) {\n"
+        "    v.a.* = (v.a.* + x) * y;\n"
+        "    v.b.* = (v.b.* + x) * y;\n"
+        "    v.c.* = (v.c.* + x) * y;\n"
+        "    v.d.* = (v.d.* + x) * y;\n"
+        "    v.e.* = (v.e.* + x) * y;\n"
+        "    v.f.* = (v.f.* + x) * y;\n"
+        "    v.g.* = (v.g.* + x) * y;\n"
+        "    v.h.* = (v.h.* + x) * y;\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var v64 = V64 { a: 0.0f64, b: 1.0f64, c: 2.0f64, d: 3.0f64 }\n"
+        "    calc64(v64.ref, 3.0f64, 2.0f64);\n"
+        "    return 1i32 while v64.a != 6.0f64;\n"
+        "    return 2i32 while v64.b != 8.0f64;\n"
+        "    return 3i32 while v64.c != 10.0f64;\n"
+        "    return 4i32 while v64.d != 12.0f64;\n"
+        "    var v32 = V32 { a: 0.0f32, b: 1.0f32, c: 2.0f32, d: 3.0f32, e: 4.0f32, f: 5.0f32, g: 6.0f32, h: 7.0f32 }\n"
+        "    calc32(v32.ref, 3.0f32, 2.0f32);\n"
+        "    return 1i32 while v32.a != 6.0f32;\n"
+        "    return 2i32 while v32.b != 8.0f32;\n"
+        "    return 3i32 while v32.c != 10.0f32;\n"
+        "    return 4i32 while v32.d != 12.0f32;\n"
+        "    return 5i32 while v32.e != 14.0f32;\n"
+        "    return 6i32 while v32.f != 16.0f32;\n"
+        "    return 7i32 while v32.g != 18.0f32;\n"
+        "    return 8i32 while v32.h != 20.0f32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("opt-fp-vectors", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_fp_load {
     let source =
         "struct Values { x: f32, y: f32, z: f64 }\n"

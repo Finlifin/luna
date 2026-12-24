@@ -76,6 +76,7 @@ use ops.{
     FlowAtomicOp,
     FlowAtomicOrdering,
     FlowCpuHint,
+    FlowFloatBinOp,
     FlowNodeFlags,
     FlowOpKind,
     OverflowMode,
@@ -6512,15 +6513,26 @@ test wave8_unroll_counted_theta_4x_multi_carried_and_bound_gate {
     verify_flow_graph(g.ref).unwrap();
 }
 
-test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
+fn check_vectorize_loop_map(floating: bool) {
     var pool = SemanticPool.new();
     let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
-    let ty_u8 = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let elem = TypeId.from_term(pool.ref, if floating { TermId.ty_f32 } else { TermId.ty_u8 }).unwrap();
+    let op = if floating { FlowOpKind.float_binary } else { FlowOpKind.int_binary }
+    let first = if floating {
+        [FlowFloatBinOp.sub.code(), 32u32]
+    } else {
+        [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()]
+    }
+    let second = if floating {
+        [FlowFloatBinOp.div.code(), 32u32]
+    } else {
+        [FlowIntBinOp.bit_xor.code(), OverflowMode.wrapping.code()]
+    }
+    let packed_first = if floating { SimdSubOp.float_sub } else { SimdSubOp.add }
+    let packed_second = if floating { SimdSubOp.float_div } else { SimdSubOp.bit_xor }
     let ty_bool = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
 
-    -- ========================================================================
-    -- A. 正例 1：HO-DOSL 分离链 `dst[i] = (a[i] + b[i]) ^ mask`（32x u8 AVX2）+ 零运行时别名分支
-    -- ========================================================================
+    let width = if floating { 4u32 } else { 1u32 }
     var g = FlowGraph.new(test_phys_key(96u32), SymId.empty);
     let ch_b = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
     let ch_dst = g.push_state_chain(StateChainKind.mem_disjoint(2u32));
@@ -6596,7 +6608,7 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
                             Slice<StateChainId>.empty(),
                             [ty_u64].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [1u32, 0u32].as_slice(),
+                            [width, 0u32].as_slice(),
                         ),
                 },
                 w8_cold(),
@@ -6609,14 +6621,14 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
                     op: .mem_load,
                     flags: FlowNodeFlags.PURE_PACKET,
                     region: r_body,
-                    result_ty: ty_u8,
+                    result_ty: elem,
                     data: g
                         .encode_packet(
                             [FlowValId.out_at(ptr_a.raw_u32()).unwrap()].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [ty_u8].as_slice(),
+                            [elem].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [0u32, 1u32].as_slice(),
+                            [0u32, width].as_slice(),
                         ),
                 },
                 w8_cold(),
@@ -6636,7 +6648,7 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
                             Slice<StateChainId>.empty(),
                             [ty_u64].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [1u32, 0u32].as_slice(),
+                            [width, 0u32].as_slice(),
                         ),
                 },
                 w8_cold(),
@@ -6649,14 +6661,14 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
                     op: .mem_load,
                     flags: FlowNodeFlags.STATEFUL_PACKET,
                     region: r_body,
-                    result_ty: ty_u8,
+                    result_ty: elem,
                     data: g
                         .encode_packet(
                             [FlowValId.out_at(ptr_b.raw_u32()).unwrap()].as_slice(),
                             [ch_b].as_slice(),
-                            [ty_u8].as_slice(),
+                            [elem].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [0u32, 1u32].as_slice(),
+                            [0u32, width].as_slice(),
                         ),
                 },
                 w8_cold(),
@@ -6666,10 +6678,10 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
         g
             .append_node(
                 FlowNodeHotRow {
-                    op: .int_binary,
+                    op: op,
                     flags: FlowNodeFlags.PURE_PACKET,
                     region: r_body,
-                    result_ty: ty_u8,
+                    result_ty: elem,
                     data: g
                         .encode_packet(
                             [
@@ -6678,9 +6690,9 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
                             ]
                                 .as_slice(),
                             Slice<StateChainId>.empty(),
-                            [ty_u8].as_slice(),
+                            [elem].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+                            first.as_slice(),
                         ),
                 },
                 w8_cold(),
@@ -6690,17 +6702,17 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
         g
             .append_node(
                 FlowNodeHotRow {
-                    op: .int_binary,
+                    op: op,
                     flags: FlowNodeFlags.PURE_PACKET,
                     region: r_body,
-                    result_ty: ty_u8,
+                    result_ty: elem,
                     data: g
                         .encode_packet(
                             [FlowValId.out_at(n_sum.raw_u32()).unwrap(), p_mask].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [ty_u8].as_slice(),
+                            [elem].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [FlowIntBinOp.bit_xor.code(), OverflowMode.wrapping.code()].as_slice(),
+                            second.as_slice(),
                         ),
                 },
                 w8_cold(),
@@ -6720,7 +6732,7 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
                             Slice<StateChainId>.empty(),
                             [ty_u64].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [1u32, 0u32].as_slice(),
+                            [width, 0u32].as_slice(),
                         ),
                 },
                 w8_cold(),
@@ -6733,7 +6745,7 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
                     op: .mem_store,
                     flags: FlowNodeFlags.STATEFUL_PACKET,
                     region: r_body,
-                    result_ty: ty_u8,
+                    result_ty: elem,
                     data: g
                         .encode_packet(
                             [
@@ -6744,7 +6756,7 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
                             [ch_dst].as_slice(),
                             Slice<TypeId>.empty(),
                             [ch_dst].as_slice(),
-                            [0u32, 1u32].as_slice(),
+                            [0u32, width].as_slice(),
                         ),
                 },
                 w8_cold(),
@@ -6863,10 +6875,23 @@ test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
     std.panic.assert_eq(vrep.loops_vectorized, 1u32);
     std.panic.assert_eq(vrep.skipped_aliasing, 0u32);
     std.panic.assert_eq(w8_count_live_op(g.ref, FlowOpKind.simd_mem), 3usize);
-    std.panic.assert_eq(w8_count_live_simd_sub(g.ref, SimdSubOp.add.code()), 1usize);
+    std.panic.assert_eq(w8_count_live_simd_sub(g.ref, packed_first.code()), 1usize);
     std.panic.assert_eq(w8_count_live_simd_sub(g.ref, SimdSubOp.splat.code()), 1usize);
-    std.panic.assert_eq(w8_count_live_simd_sub(g.ref, SimdSubOp.bit_xor.code()), 1usize);
+    std.panic.assert_eq(w8_count_live_simd_sub(g.ref, packed_second.code()), 1usize);
     verify_flow_graph(g.ref).unwrap();
+}
+
+test vectorize_loop_float_preserves_subtract_then_divide {
+    check_vectorize_loop_map(true);
+}
+
+test wave8_vectorize_loop_ho_dosl_separated_alu_reduction_and_alias_reject {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let ty_u8 = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let ty_bool = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+
+    check_vectorize_loop_map(false);
 
     -- ========================================================================
     -- B. 负例：别名共享链 `shared_mutable` (`mem_disjoint(0)`) 必须被静态拒绝（0 污染回滚）
@@ -7853,14 +7878,23 @@ test wave8_auto_vectorize_scan_loops_eq_and_copy32 {
     verify_flow_graph(g.ref).unwrap();
 }
 
-test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {
+fn check_slp_vectorize_map(floating: bool) {
     var pool = SemanticPool.new();
-    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
-    let ty_u32 = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let elem = TypeId.from_term(pool.ref, if floating { TermId.ty_f64 } else { TermId.ty_u64 }).unwrap();
+    let op = if floating { FlowOpKind.float_binary } else { FlowOpKind.int_binary }
+    let first = if floating {
+        [FlowFloatBinOp.sub.code(), 64u32]
+    } else {
+        [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()]
+    }
+    let second = if floating {
+        [FlowFloatBinOp.div.code(), 64u32]
+    } else {
+        [FlowIntBinOp.bit_xor.code(), OverflowMode.wrapping.code()]
+    }
+    let packed_first = if floating { SimdSubOp.float_sub } else { SimdSubOp.add }
+    let packed_second = if floating { SimdSubOp.float_div } else { SimdSubOp.bit_xor }
 
-    -- ========================================================================
-    -- A. 正例 1：`4x u64` 直线 `dst[0..4] = (a[0..4] + b[0..4]) ^ mask` -> 32B AVX2 SLP 打包
-    -- ========================================================================
     var g = FlowGraph.new(test_phys_key(100u32), SymId.empty);
     let ch_a = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
     let ch_b = g.push_state_chain(StateChainKind.mem_disjoint(2u32));
@@ -7900,12 +7934,12 @@ test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {
                         op: .mem_load,
                         flags: FlowNodeFlags.STATEFUL_PACKET,
                         region: r_root,
-                        result_ty: ty_u64,
+                        result_ty: elem,
                         data: g
                             .encode_packet(
                                 [p_a].as_slice(),
                                 [ch_a].as_slice(),
-                                [ty_u64].as_slice(),
+                                [elem].as_slice(),
                                 Slice<StateChainId>.empty(),
                                 [disp, 8u32].as_slice(),
                             ),
@@ -7920,12 +7954,12 @@ test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {
                         op: .mem_load,
                         flags: FlowNodeFlags.STATEFUL_PACKET,
                         region: r_root,
-                        result_ty: ty_u64,
+                        result_ty: elem,
                         data: g
                             .encode_packet(
                                 [p_b].as_slice(),
                                 [ch_b].as_slice(),
-                                [ty_u64].as_slice(),
+                                [elem].as_slice(),
                                 Slice<StateChainId>.empty(),
                                 [disp, 8u32].as_slice(),
                             ),
@@ -7937,10 +7971,10 @@ test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {
             g
                 .append_node(
                     FlowNodeHotRow {
-                        op: .int_binary,
+                        op: op,
                         flags: FlowNodeFlags.PURE_PACKET,
                         region: r_root,
-                        result_ty: ty_u64,
+                        result_ty: elem,
                         data: g
                             .encode_packet(
                                 [
@@ -7949,9 +7983,9 @@ test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {
                                 ]
                                     .as_slice(),
                                 Slice<StateChainId>.empty(),
-                                [ty_u64].as_slice(),
+                                [elem].as_slice(),
                                 Slice<StateChainId>.empty(),
-                                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+                                first.as_slice(),
                             ),
                     },
                     w8_cold(),
@@ -7961,17 +7995,17 @@ test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {
             g
                 .append_node(
                     FlowNodeHotRow {
-                        op: .int_binary,
+                        op: op,
                         flags: FlowNodeFlags.PURE_PACKET,
                         region: r_root,
-                        result_ty: ty_u64,
+                        result_ty: elem,
                         data: g
                             .encode_packet(
                                 [FlowValId.out_at(add_n.raw_u32()).unwrap(), p_mask].as_slice(),
                                 Slice<StateChainId>.empty(),
-                                [ty_u64].as_slice(),
+                                [elem].as_slice(),
                                 Slice<StateChainId>.empty(),
-                                [FlowIntBinOp.bit_xor.code(), OverflowMode.wrapping.code()].as_slice(),
+                                second.as_slice(),
                             ),
                     },
                     w8_cold(),
@@ -7984,7 +8018,7 @@ test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {
                         op: .mem_store,
                         flags: FlowNodeFlags.STATEFUL_PACKET,
                         region: r_root,
-                        result_ty: ty_u64,
+                        result_ty: elem,
                         data: g
                             .encode_packet(
                                 [p_dst, FlowValId.out_at(xor_n.raw_u32()).unwrap()].as_slice(),
@@ -8024,9 +8058,20 @@ test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {
         let pkt = g.decode_packet(id).unwrap();
         std.panic.assert_eq(g.packet_aux(pkt, 2usize).unwrap(), 16u32);
     }
-    std.panic.assert_eq(w8_count_live_simd_sub(g.ref, SimdSubOp.add.code()), 1usize);
-    std.panic.assert_eq(w8_count_live_simd_sub(g.ref, SimdSubOp.bit_xor.code()), 1usize);
+    std.panic.assert_eq(w8_count_live_simd_sub(g.ref, packed_first.code()), 1usize);
+    std.panic.assert_eq(w8_count_live_simd_sub(g.ref, packed_second.code()), 1usize);
     verify_flow_graph(g.ref).unwrap();
+}
+
+test slp_vectorize_float_preserves_subtract_then_divide {
+    check_slp_vectorize_map(true);
+}
+
+test wave8_slp_vectorize_region_4x_and_8x_plus_overlap_reject {
+    var pool = SemanticPool.new();
+    let ty_u32 = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+
+    check_slp_vectorize_map(false);
 
     -- ========================================================================
     -- B. 负例：交错重叠递推 `a[1..5] = a[0..4] + 1`（同链跨通道写后读冲突！）必须拒绝！

@@ -1152,6 +1152,14 @@ where
         or .vpxor_yyy
         or .vpaddb_yyy
         or .vpaddw_yyy
+        or .vaddps_yyy
+        or .vaddpd_yyy
+        or .vsubps_yyy
+        or .vsubpd_yyy
+        or .vmulps_yyy
+        or .vmulpd_yyy
+        or .vdivps_yyy
+        or .vdivpd_yyy
         or .vpaddd_yyy
         or .vpaddq_yyy
         or .vpsubb_yyy
@@ -1204,6 +1212,14 @@ where
                 .vpxor_yyy => code.try_vpxor_yyy(dst, s1, s2)!,
                 .vpaddb_yyy => code.try_vpaddb_yyy(dst, s1, s2)!,
                 .vpaddw_yyy => code.try_vpaddw_yyy(dst, s1, s2)!,
+                .vaddps_yyy => code.try_packed_float_yyy(0x58u8, false, dst, s1, s2)!,
+                .vaddpd_yyy => code.try_packed_float_yyy(0x58u8, true, dst, s1, s2)!,
+                .vsubps_yyy => code.try_packed_float_yyy(0x5Cu8, false, dst, s1, s2)!,
+                .vsubpd_yyy => code.try_packed_float_yyy(0x5Cu8, true, dst, s1, s2)!,
+                .vmulps_yyy => code.try_packed_float_yyy(0x59u8, false, dst, s1, s2)!,
+                .vmulpd_yyy => code.try_packed_float_yyy(0x59u8, true, dst, s1, s2)!,
+                .vdivps_yyy => code.try_packed_float_yyy(0x5Eu8, false, dst, s1, s2)!,
+                .vdivpd_yyy => code.try_packed_float_yyy(0x5Eu8, true, dst, s1, s2)!,
                 .vpaddd_yyy => code.try_vpaddd_yyy(dst, s1, s2)!,
                 .vpaddq_yyy => code.try_vpaddq_yyy(dst, s1, s2)!,
                 .vpsubb_yyy => code.try_vpsubb_yyy(dst, s1, s2)!,

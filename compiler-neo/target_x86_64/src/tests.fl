@@ -7780,10 +7780,14 @@ test avx2_vec_alu_shift_minmax_interleave_sdm_encodings {
     std.panic.assert_eq(SimdSubOp.interleave_lo.code(), 46u32);
     std.panic.assert_eq(SimdSubOp.interleave_hi.code(), 47u32);
     std.panic.assert_eq(SimdSubOp.sar_s_scalar.code(), 50u32);
-    if SimdSubOp.decode(51u32) is _? do {
-        std.panic.panic("SimdSubOp.decode(51) should be null");
+    std.panic.assert_eq(SimdSubOp.float_add.code(), 51u32);
+    std.panic.assert_eq(SimdSubOp.float_sub.code(), 52u32);
+    std.panic.assert_eq(SimdSubOp.float_mul.code(), 53u32);
+    std.panic.assert_eq(SimdSubOp.float_div.code(), 54u32);
+    if SimdSubOp.decode(55u32) is _? do {
+        std.panic.panic("SimdSubOp.decode(55) should be null");
     }
-    for c in 31u32..51u32 {
+    for c in 31u32..55u32 {
         let dec? = SimdSubOp.decode(c) else { std.panic.panic("SimdSubOp.decode failed"); }
         std.panic.assert_eq(dec.code(), c);
     }
@@ -7809,6 +7813,20 @@ test avx2_vec_alu_shift_minmax_interleave_sdm_encodings {
     let x9 = XmmReg.from_u8(9u8).unwrap();
     let x10 = XmmReg.from_u8(10u8).unwrap();
     let x11 = XmmReg.from_u8(11u8).unwrap();
+
+    code.try_packed_float_yyy(0x58u8, false, y1, y2, y3)! { _ => std.panic.panic("vaddps"), }
+    code.try_packed_float_yyy(0x5Cu8, true, y1, y2, y3)! { _ => std.panic.panic("vsubpd"), }
+    code.try_packed_float_yyy(0x59u8, false, y1, y2, y3)! { _ => std.panic.panic("vmulps"), }
+    code.try_packed_float_yyy(0x5Eu8, true, y1, y2, y3)! { _ => std.panic.panic("vdivpd"), }
+    assert_bytes_eq(
+        code.as_bytes(),
+        [
+            0xC5u8, 0xECu8, 0x58u8, 0xCBu8,
+            0xC5u8, 0xEDu8, 0x5Cu8, 0xCBu8,
+            0xC5u8, 0xECu8, 0x59u8, 0xCBu8,
+            0xC5u8, 0xEDu8, 0x5Eu8, 0xCBu8,
+        ].as_slice(),
+    );
 
     -- Broadcasts: `vpbroadcast{w,d,q} ymm1, xmm2` + high-reg `vpbroadcastd ymm9, xmm10`
     code.clear();

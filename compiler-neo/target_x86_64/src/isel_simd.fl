@@ -927,6 +927,27 @@ where
                     self.try_emit_vec_yyy(insts, vop, dst, a_v, b_v)!;
                 }
             },
+            sub >= 51u32 and sub <= 54u32 => {
+                if not ((lane_bits == 32u32 and lanes_aux == 8u32)
+                    or (lane_bits == 64u32 and lanes_aux == 4u32)) {
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let double = lane_bits == 64u32;
+                let a_v = self.try_get_val_as_vec256(insts, v0)!;
+                let b_v = self.try_get_val_as_vec256(insts, v1)!;
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
+                let vop = sub match {
+                    51u32 => if double { X86MachOp.vaddpd_yyy } else { X86MachOp.vaddps_yyy },
+                    52u32 => if double { X86MachOp.vsubpd_yyy } else { X86MachOp.vsubps_yyy },
+                    53u32 => if double { X86MachOp.vmulpd_yyy } else { X86MachOp.vmulps_yyy },
+                    54u32 => if double { X86MachOp.vdivpd_yyy } else { X86MachOp.vdivps_yyy },
+                    _ => return error X86CodegenErr.UnsupportedFlowOp,
+                }
+                self.try_emit_vec_yyy(insts, vop, dst, a_v, b_v)!;
+            },
             sub == 31u32 => {
                 -- `31=mul`: 32-bit `vpmulld`; 64-bit exact wrapping mul via `vpmuludq` + `vpshufd $0xB1`.
                 let v1? = graph.packet_val_in(pkt, 1usize) else {

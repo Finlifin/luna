@@ -1105,6 +1105,28 @@ where
                 }
                 map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y2))!;
             },
+            sub >= 51u32 and sub <= 54u32 => {
+                if not ((lane_bits == 32u32 and lanes_aux == 8u32)
+                    or (lane_bits == 64u32 and lanes_aux == 4u32)) {
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let double = lane_bits == 64u32;
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0)!;
+                self.try_load_vec_to_ymm(self.val_slot_of(v1), y1)!;
+                let dst_off = self.ensure_vec_home_off(out_slot)!;
+                let opcode = sub match {
+                    51u32 => 0x58u8,
+                    52u32 => 0x5Cu8,
+                    53u32 => 0x59u8,
+                    54u32 => 0x5Eu8,
+                    _ => return error X86CodegenErr.UnsupportedFlowOp,
+                }
+                self.code.try_packed_float_yyy(opcode, double, y2, y0, y1)!;
+                map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y2))!;
+            },
             sub == 31u32 => {
                 -- `31=mul`: 32-bit `vpmulld`; 64-bit exact wrapping mul via `vpmuludq` + `vpshufd $0xB1`.
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
