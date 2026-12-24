@@ -1924,3 +1924,16 @@ test derived_fields_preserve_depth_in_compact_and_fallback_paths {
     let batch = "[{\"child\":{\"leaf\":{\"a\":42}}}]";
     std.panic.assert(from_json_str(Vec<Tree>, batch, .max_depth = 3usize) matches error .DepthLimitExceeded);
 }
+
+test member_window_quotes_separators_and_fallback {
+    let input = "{\"a:long-key-with-colon\" \t:\r\n42,\"123456789012345678901234567890123456789012345678901234567890123\":true,\"escaped\\\"key\":null,\"tail\":\"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\"}";
+    let doc = parse_json(input).unwrap();
+    let borrowed = parse_json_borrowed(input).unwrap();
+    let id = doc.get_field(doc.root_id(), "a:long-key-with-colon").unwrap();
+    std.panic.assert(doc.as_i64(id) matches 42i64?);
+    std.panic.assert(doc.get_field(doc.root_id(), "escaped\"key").is_some());
+    assert_dom_borrowed_eq(doc.ref, doc.root_id(), borrowed.ref, borrowed.root_id());
+    let bad = "{\"a:long-key-with-colon\" x:42,\"tail\":\"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\"}";
+    std.panic.assert(parse_json(bad) matches error .UnexpectedToken);
+    std.panic.assert(parse_json_borrowed(bad) matches error .UnexpectedToken);
+}
