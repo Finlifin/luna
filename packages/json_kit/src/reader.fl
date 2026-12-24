@@ -597,7 +597,7 @@ where
             next! => next,
             error err => {
                 unsafe { buf.set_len(out_len); }
-                return error err;
+                return error detach_deserialize_err(err);
             },
         }
         out_len = out_len.wrapping_add(written);
@@ -695,7 +695,7 @@ fn read_string_escaped_slow(
     first_clean: usize,
     hit: *u8,
     e: *u8,
-) -> !DeserializeErr String<.A = A, .allocator = alloc>
+) -> &empty_view() !DeserializeErr String<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -754,7 +754,7 @@ where
                     unsafe {
                         buf.set_len(out_len);
                     }
-                    return error err;
+                    return error detach_deserialize_err(err);
                 },
             }
             next_p match {

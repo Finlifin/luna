@@ -530,6 +530,7 @@ impl JsonRawSink {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
+        outcomes verification.read(vec, alloc),
     {
         let kind = alloc_kind_of(A);
         let len = vec.len();
@@ -559,6 +560,7 @@ impl JsonRawSink {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
+        outcomes verification.read(self, alloc) and modify(vec),
     {
         let written = unsafe { self.cur.*.byte_diff(self.base.*) }
         unsafe {
