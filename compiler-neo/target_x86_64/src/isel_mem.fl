@@ -482,13 +482,11 @@ where
         }
     }
 
-    -- A scalar memory operand used only by same-region AVX arithmetic
-    -- can stay in XMM from its first load. Keep the exact access width.
+    -- Register choice never changes the load width or its position.
     fn scalar_load_class(*self, out_slot: usize, hot: FlowNodeHotRow, width: u32) -> RegClass {
         return RegClass.gpr64 while not self.features.avx2.* or (width != 4u32 and width != 8u32);
         return RegClass.gpr64 while scalar_float_bit_width(hot.result_ty) != width * 8u32;
-        let uses = self.node_use_count.get(out_slot).unwrap_or(0u32);
-        if uses != 0u32 and self.node_fp_use_count.get(out_slot) == uses {
+        if self.scalar_xmm_only(out_slot) {
             RegClass.vec128
         } else {
             RegClass.gpr64

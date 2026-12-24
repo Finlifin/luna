@@ -1437,6 +1437,43 @@ test native_opt_ordered_float_branches {
     assert_native_tpde_and_max_opt_exit("opt-ordered-float", source, 42i32, .sysroot = "library");
 }
 
+test native_opt_fp_nested_uses_preserve_pre_call_values {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn update(x: *f64, y: f64) {\n"
+        "    x.* = (y + 1.0f64) * (y - 1.0f64);\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn nested(x: *f64, a: f64, b: f64) -> f64 {\n"
+        "    let old = x.*;\n"
+        "    let step = a * b;\n"
+        "    if step > 0.0f64 {\n"
+        "        update(x, a);\n"
+        "        if x.* > b { old + step } else { old - step }\n"
+        "    } else {\n"
+        "        step - old\n"
+        "    }\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn weight(a: f32, b: f32, c: f32) -> f32 {\n"
+        "    let x = a * b;\n"
+        "    let y = b * c;\n"
+        "    let z = c * a;\n"
+        "    return -1.0f32 while x < 0.0f32 or y < 0.0f32 or z < 0.0f32;\n"
+        "    x + y * z\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var x = 7.0f64;\n"
+        "    return 1i32 while nested(x.ref, 3.0f64, 2.0f64) != 13.0f64 or x != 8.0f64;\n"
+        "    return 2i32 while nested(x.ref, 2.0f64, 5.0f64) != -2.0f64 or x != 3.0f64;\n"
+        "    return 3i32 while nested(x.ref, -2.0f64, 5.0f64) != -13.0f64 or x != 3.0f64;\n"
+        "    return 4i32 while weight(2.0f32, 3.0f32, 4.0f32) != 102.0f32;\n"
+        "    return 5i32 while weight(2.0f32, 0.0f32, -4.0f32) != -1.0f32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("fp-nested", source, 42i32, .sysroot = "library");
+}
+
 test native_opt_fp_chain {
     let source =
         "fn chain(a: f64, b: f64, c: f64) -> f64 {\n"

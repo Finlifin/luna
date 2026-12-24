@@ -610,7 +610,7 @@ where
                                 self.projection_links.set(ni, self.projection_links.get(s).unwrap());
                                 self.projection_links.set(s, nid.raw_u32());
                             }
-                            if scalar_fp and vi < 2usize and graph.region_of(FlowNodeId.from_index(s).unwrap()) == hot.region {
+                            if scalar_fp and vi < 2usize {
                                 self.node_fp_use_count.set(s, self.node_fp_use_count.get(s).unwrap() + 1u32);
                             }
                             if (is_gamma_br or is_cmov_sel) and vi == 0usize {

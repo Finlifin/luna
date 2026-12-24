@@ -760,6 +760,14 @@ where
         tag == 1u32
     }
 
+    -- Dominating SSA values can be read directly in nested regions. Count
+    -- only operands that accept XMM. Region results, loop initializers,
+    -- calls and stores still count as uses but require the scalar ABI.
+    fn scalar_xmm_only(*self, slot: usize) -> bool {
+        let uses = self.node_use_count.get(slot).unwrap_or(0u32);
+        uses != 0u32 and self.node_fp_use_count.get(slot) == uses
+    }
+
     fn is_branch_only_cmp(*self, slot: usize) -> bool {
         return false while slot >= self.node_use_count.len() or slot >= self.node_branch_use_count.len();
         let u = self.node_use_count.get(slot).unwrap();

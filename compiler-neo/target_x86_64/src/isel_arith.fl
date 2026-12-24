@@ -2087,9 +2087,7 @@ where
                 .unwrap_or_else(|| scalar_float_bit_width(hot.result_ty).unwrap_or(64u32));
         let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
         let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
-        let uses = self.node_use_count.get(out_slot).unwrap_or(0u32);
-        let keep = self.features.avx2.* and xmm_binary(bin_op.code())
-            and uses != 0u32 and self.node_fp_use_count.get(out_slot) == uses;
+        let keep = self.features.avx2.* and xmm_binary(bin_op.code()) and self.scalar_xmm_only(out_slot);
         let vector_inputs = keep or self.func.vreg_class(l_r) == RegClass.vec128
             or self.func.vreg_class(r_r) == RegClass.vec128;
         let src_class = if vector_inputs { RegClass.vec128 } else { RegClass.gpr64 }
