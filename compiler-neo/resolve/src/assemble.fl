@@ -748,15 +748,65 @@ where
             and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
             and system(),
 {
-    var b = Builder.new(copy_base(base));
+    let extended = extend_package_set_internal(
+        copy_base(base), base.next_decl_raw.*, packages, sources, strings, macro_limits, macro_registry, false,
+    )#!;
+    extended.scope
+}
+
+pub struct ResolvedPackageSetWithAsts {
+    pub scope: ResolvedPackageSet,
+    pub asts: ParsedAstCache,
+}
+
+-- A freshly decoded upstream image has a single consumer. Transfer the
+-- tree to the builder and retain only newly parsed downstream modules.
+pub fn extend_package_set_owned(
+    base: PackageSetBase,
+    packages: Slice<PackageSources>,
+    sources: *SourceMap,
+    strings: *StringPool,
+    .macro_limits: MacroBudget = MacroBudget {},
+    .macro_registry: MacroRegistry = MacroRegistry.new(),
+) -> #emit_diag &base !ResolveErr ResolvedPackageSetWithAsts
+where
+    outcomes
+        modify(sources, strings, packages)
+            and read(.heap, .external)
+            and write(.heap, .external)
+            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
+            and system(),
+{
+    let boundary = base.next_decl_raw;
+    extend_package_set_internal(
+        base.tree, boundary, packages, sources, strings, macro_limits, macro_registry, true,
+    )#
+}
+
+fn extend_package_set_internal(
+    initial: ModuleTree,
+    boundary: u32,
+    packages: Slice<PackageSources>,
+    sources: *SourceMap,
+    strings: *StringPool,
+    macro_limits: MacroBudget,
+    macro_registry: MacroRegistry,
+    retain_asts: bool,
+) -> #emit_diag !ResolveErr ResolvedPackageSetWithAsts {
+    var b = Builder.new(initial);
+    b.retain_asts = retain_asts;
     b.registry = macro_registry;
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
     b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits })#!;
     var tree = b.tree;
+    let asts = b.asts;
     link_imports(tree.ref, strings, b.imports)#!;
-    ResolvedPackageSet { tree: tree, upstream_decl_end: base.next_decl_raw.* }
+    ResolvedPackageSetWithAsts {
+        scope: ResolvedPackageSet { tree: tree, upstream_decl_end: boundary },
+        asts: asts,
+    }
 }
 
 -- A single-file dump has no dependency snapshots. Keep declarations from

@@ -767,13 +767,19 @@ fn lower_inputs(
     pool: *StringPool,
     diags: *Vec<CompilerDiag>,
     .recover: bool = false,
+    .upstream_count: usize = 0usize,
 ) -> !DriverErr Vec<FileHir> {
     var files = Vec<FileHir>.new();
     for i in 0usize..project.original_files.* {
         let raw = FileId.from_raw(i.as(u32)).unwrap();
         let file = scope.tree.expanded_file(raw);
-        let module? = scope.tree.module_for_file(file) else { return error DriverErr.CompilationFailed; }
+        let module? = scope.tree.module_for_file(file) else {
+            -- Mounted upstream files can use remapped source IDs.
+            continue while upstream_count != 0usize;
+            return error DriverErr.CompilationFailed;
+        }
         let pkg = scope.tree.get(module).unwrap().pkg;
+        continue while pkg.index() < upstream_count;
 
         -- Reuse the AST retained during resolution; fall back to reparsing
         -- only when a caller constructed a Project without retained ASTs.

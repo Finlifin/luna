@@ -3,9 +3,11 @@
 -}
 pub use assemble.{
     PackageSetBaseWithAsts,
+    ResolvedPackageSetWithAsts,
     build_package_set_base,
     build_package_set_base_with_asts,
     extend_package_set,
+    extend_package_set_owned,
     resolve_file,
 }
 pub use ast_cache.ParsedAstCache;

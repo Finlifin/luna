@@ -443,12 +443,12 @@ where
     let pkgs_slice = project.packages.as_slice();
     let user_pkgs =
         pkgs_slice.slice(tier.upstream_count, project.packages.len()).ok_or(DriverErr.CompilationFailed)!;
-    var base = bundle.base;
+    let base = bundle.base;
     let resolved_item_count = base.next_decl_raw.as(usize);
-    let extend_res = luna_resolve.extend_package_set(base.ref, user_pkgs, sources, fc.strings)# {
+    let extend_res = luna_resolve.extend_package_set_owned(base, user_pkgs, sources, fc.strings)# {
         luna_base.emit_diag(d) => frontend.record(diags, d),
     }
-    var scope = extend_res! {
+    let extended = extend_res! {
         _ => {
             if not has_errors(diags) {
                 let primary_file = project.packages[project.primary.*.index()].entry.*;
@@ -462,26 +462,15 @@ where
             return error DriverErr.CompilationFailed;
         },
     }
+    var scope = extended.scope;
+    project.asts.* = extended.asts;
     origins_out.extend_from_slice(scope.tree.expansions.as_slice());
     timings.add_resolve_us(prof, t_res);
 
     let t_hir = timings.mark_opt(prof);
-    var user_files = Vec<luna_hir.FileHir>.new();
-    for i in 0usize..project.original_files.* {
-        let raw = source_map.FileId.from_raw(i.as(u32)).unwrap();
-        let file = scope.tree.expanded_file(raw);
-        let module? = scope.tree.module_for_file(file) else { continue; }
-        let pkg = scope.tree.get(module).unwrap().pkg;
-        continue while pkg.index() < tier.upstream_count;
-
-        var parsed = Vec<CompilerDiag>.new();
-        var tokens = frontend.scan<sources, file>(fc.strings, parsed.ref)! {
-            _ => return error DriverErr.CompilationFailed,
-        }
-        var tree = frontend.parse(tokens.ref, fc.strings, parsed.ref);
-        user_files.push(lowering.lower(tree.ref, scope.ref, fc.strings, pkg, module, diags));
-    }
-    return error DriverErr.CompilationFailed while has_errors(diags);
+    var user_files = lower_inputs(
+        project, scope.ref, sources, fc.strings, diags, .upstream_count = tier.upstream_count,
+    )!;
     timings.add_hir_us(prof, t_hir);
 
     let t_elab = timings.mark_opt(prof);
