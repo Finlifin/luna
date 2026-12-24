@@ -420,13 +420,35 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.site.* = site;
 
         if t.core == TermId.ty_type {
-            let item = ty(self.type_at(id)!);
+            let body = self.unit.*.body.body;
+            let checked = luna_body_ir.BodyExprView<.body = body> { id: base }
+            let item = checked match {
+                .constant(.type_value(value)) => value,
+                _ => ty(self.type_at(id)!),
+            }
             if self.inherent_member(item, name, true)! is member? do {
                 return self
                     .constant_value(n, member.id, self.signature(member.id)!)!
                     .ok_or(ElabErr.InvalidDeclaration)!;
             }
 
+            -- Taking the address of an inherent function must keep the
+            -- implementation's substitutions, just like a direct call.
+            -- A plain function pointer cannot carry a hidden local frame.
+            if self.inherent_member(item, name, false)! is member? do {
+                self.check_callable_value(site, member.id)!;
+                if member.open_receiver and self.staging.* {
+                    self.open_selector.* = true;
+                }
+                for i in 0usize..member.inputs.len() {
+                    let env = member.inputs.get(i).unwrap().env;
+                    for j in 0usize..fc.pool.env_len(env) {
+                        let atom = fc.pool.env_atom(env, j).ok_or(ElabErr.InvalidType)!;
+                        return error ElabErr.InvalidCall while atom.kind != .global_singleton;
+                    }
+                }
+                return self.inherent_callee(n, member.ref, item);
+            }
             return self.constructor(n, item, name, null);
         }
         if self.pointee(t) is object? do {
@@ -1365,4 +1387,24 @@ test generic_field_default_with_quote_param_preserves_runtime_arg {
     let _ = expr_tests.program(ok, code.ref)! {
         err => std.panic.panic("quote-param struct field default failed {} {}", code, err'tag_name),
     }
+}
+
+test inherent_function_values_keep_the_impl_arguments_and_call_contract {
+    let defs =
+        "struct Ops where A {} impl Ops<A> where A { "
+        "fn identity(x:A) -> A { x } "
+        "verified fn checked(x:i32) -> i32 where requires x > 0i32 { x } } ";
+    var code = 0u16;
+    let source = std.fmt.format("{}fn run() -> fn(u32) -> u32 {{ Ops<u32>.identity }}", defs);
+    let body = expr_tests.program(source.as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.function_instance));
+    let bad = std.fmt.format("{}fn run() -> fn(i32) -> i32 {{ Ops<u32>.checked }}", defs);
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.InvalidCall);
+    std.panic.assert_eq(code, 2268u16);
+
+    let captured =
+        "struct Bound where quote slot:lift *u32 {} "
+        "impl Bound<p> where quote p:lift *u32 { fn value() -> u32 { p.* } } "
+        "fn read() -> fn() -> u32 where quote input:lift *u32 { Bound<input>.value }";
+    std.panic.assert(expr_tests.program(captured, code.ref) matches error ElabErr.InvalidCall);
 }
