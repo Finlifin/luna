@@ -627,7 +627,6 @@ test reflect_callable_abi_fn_type_and_build_impl_synthesize_callable_methods {
     let file = expr_tests.frontend(src, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
-    input.synth_decls = fc.ref.decls;
     literals.prepare_literals(fc.ref, input);
     var builder = luna_fcu.ImplIndexBuilder.new();
     let collected = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
@@ -651,7 +650,9 @@ test reflect_callable_abi_fn_type_and_build_impl_synthesize_callable_methods {
             );
     }
     let api_decl = infra_tests.find(fc.ref, input, "Api");
-    let api_ty = elaborate_const_val(pt.ref, input, api_decl)# {
+    var producer = input;
+    producer.synth_decls = fc.ref.decls;
+    let api_ty = elaborate_const_val(pt.ref, producer, api_decl)# {
         emit_diag(
             d,
         ) =>
@@ -680,6 +681,7 @@ test reflect_callable_abi_fn_type_and_build_impl_synthesize_callable_methods {
         );
     let struct_decl = infra_reflect.head(fc.ref, resolved_ty).unwrap();
     std.panic.assert_eq(fc.ref.metadata(struct_decl).unwrap().associated.len_usize(), 2usize);
+    input.synth_decls = fc.ref.decls;
     let use_decl = infra_tests.find(fc.ref, input, "use_api");
     let checked = freeze.elaborate_fn_body(pt.ref, input, use_decl)# {
         emit_diag(d) => std.panic.panic("use_api diag {} {}", d.code.number, d.message.as_str()),
@@ -855,7 +857,6 @@ test generic_comptime_map_and_dynamic_link_descriptor_pipeline {
     let file = expr_tests.frontend(src, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
-    input.synth_decls = fc.ref.decls;
     literals.prepare_literals(fc.ref, input);
     var builder = luna_fcu.ImplIndexBuilder.new();
     let collected = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
@@ -879,7 +880,9 @@ test generic_comptime_map_and_dynamic_link_descriptor_pipeline {
             );
     }
     let fc_decl = infra_tests.find(fc.ref, input, "Fc");
-    let fc_ty = elaborate_const_val(pt.ref, input, fc_decl)# {
+    var producer = input;
+    producer.synth_decls = fc.ref.decls;
+    let fc_ty = elaborate_const_val(pt.ref, producer, fc_decl)# {
         emit_diag(
             d,
         ) =>
@@ -908,6 +911,7 @@ test generic_comptime_map_and_dynamic_link_descriptor_pipeline {
         );
     let struct_decl = infra_reflect.head(fc.ref, resolved_ty).unwrap();
     std.panic.assert_eq(fc.ref.metadata(struct_decl).unwrap().associated.len_usize(), 4usize);
+    input.synth_decls = fc.ref.decls;
     let use_decl = infra_tests.find(fc.ref, input, "use_fc");
     let checked = freeze.elaborate_fn_body(pt.ref, input, use_decl)# {
         emit_diag(d) => std.panic.panic("use_fc diag {} {}", d.code.number, d.message.as_str()),

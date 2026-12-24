@@ -173,7 +173,9 @@ fn validate_wire(fc: *Fcu, body: *BodyIr) -> !ElabErr void {
     return error ElabErr.FreezeFailed while audit.count != body.word_count();
 }
 
-fn close_region(unit: *UnitElab) -> !ElabErr void where quote fc: *Fcu {
+fn close_region(unit: *UnitElab) -> !ElabErr void
+where quote fc: *Fcu, requires separated(fc, unit.scheduler.state_view())
+{
     return error ElabErr.FreezeFailed while unit.trial_depth.* != 0u32 or unit.ptc.scope_depth() != 0u32;
     unit.scheduler.drain()! {
         .BudgetExhausted => return error ElabErr.BudgetExhausted,

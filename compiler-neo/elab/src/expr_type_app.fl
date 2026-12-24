@@ -33,7 +33,7 @@ fn application_head(binder: *Binder, params: *Vec<HirNodeId>) -> !ElabErr Tuple<
 
     for i in 0usize..source.hir.node(owner).unwrap().children.len_usize() {
         let edge = binder.child(owner, i)!;
-        let formal = source.hir.node(edge).unwrap();
+        let formal = binder.input.*.hir.node(edge).unwrap();
         continue while not (formal.element matches .clause(.clause_parameter) or .clause(.parameter));
         params.push(edge);
     }

@@ -292,12 +292,16 @@ fn variant_fields(
 
 fn enum_metadata(
     fc: *Fcu,
-    input: UnitInput,
+    input: *UnitInput,
     owner: DeclId,
     variants: Slice<ComptimeVal>,
     selector: u32,
-) -> ?HostObserveReply {
-    let file = input.for_decl(owner)?;
+) -> ?HostObserveReply
+where
+    requires separated(input, fc.pool),
+    requires separated(input, fc.strings),
+{
+    let file = input.*.for_decl(owner)?;
     let header = file.owner(owner)?;
     return null while header.item_tag != .enum_def;
     var leaves = Vec<luna_hir.HirNodeId>.new();
@@ -324,13 +328,14 @@ fn enum_metadata(
     for i in 0usize..leaves.len() {
         let part = variants[i].*.as_term_id()?;
         let leaf = leaves.get(i)?;
+        let source = input.*.for_decl(owner)?;
         if selector == 2u32 {
-            let flags = file.hir.node(leaf)?.flags;
+            let flags = source.hir.node(leaf)?.flags;
             let spelling = flags match {
                 2u16 => "struct",
                 3u16 => "tuple",
                 4u16 => {
-                    let payload = infra_headers.variant_payload_for(fc, file, owner, i, leaf)! {
+                    let payload = infra_headers.variant_payload_for(fc, source, owner, i, leaf)! {
                         _ => return null,
                     }
                     when {
@@ -347,7 +352,7 @@ fn enum_metadata(
             let value = fc.pool.alloc_term(RawTermTag.val_symbol, key.raw_u32());
             shapes.push(ComptimeVal.from_term_id(value));
         } else {
-            groups.push(variant_fields(fc, file, owner, i, leaf, part, selector == 3u32)?);
+            groups.push(variant_fields(fc, source, owner, i, leaf, part, selector == 3u32)?);
         }
     }
     return HostObserveReply.items(shapes) while selector == 2u32;
@@ -1013,7 +1018,7 @@ fn query(
         if op == RawOp.enum_structure.code() and variant == u32.MAX {
             let scope? = input else { return failed(); }
             return failed() while selector > 4u32;
-            let data? = enum_metadata(fc, scope, owner, variants.as_slice(), selector) else {
+            let data? = enum_metadata(fc, scope.ref, owner, variants.as_slice(), selector) else {
                 return failed();
             }
             return data;
@@ -1178,33 +1183,32 @@ test bounded_stack_bytes_certifies_bounded_and_rejects_recursive_functions {
         err => std.panic.panic("leaf err {}", err'tag_name),
     }
 
-    let pool = fc.ref.pool;
     let leaf_decl = infra_tests.find(fc.ref, input, "leaf_bound");
     let leaf_val = infra_eval.elaborate_const_val(pt.ref, input, leaf_decl)# {
         luna_base.emit_diag(d) => std.panic.panic("leaf_bound {} {}", d.code.number, d.message.as_str()),
     }
     let leaf_term = leaf_val.unwrap();
-    std.panic.assert_eq(pool.tag_of(leaf_term), RawTermTag.val_opt_some);
-    let leaf_bytes = TermId.from_raw(pool.extra_word(leaf_term, 1usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(leaf_bytes), RawTermTag.val_int);
-    std.panic.assert(pool.data_of(leaf_bytes) > 0u32 and pool.data_of(leaf_bytes) <= 256u32);
+    std.panic.assert_eq(fc.ref.pool.tag_of(leaf_term), RawTermTag.val_opt_some);
+    let leaf_bytes = TermId.from_raw(fc.ref.pool.extra_word(leaf_term, 1usize).unwrap()).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(leaf_bytes), RawTermTag.val_int);
+    std.panic.assert(fc.ref.pool.data_of(leaf_bytes) > 0u32 and fc.ref.pool.data_of(leaf_bytes) <= 256u32);
 
     let coro_decl = infra_tests.find(fc.ref, input, "coro_bound");
     let coro_val = infra_eval.elaborate_const_val(pt.ref, input, coro_decl)# {
         luna_base.emit_diag(d) => std.panic.panic("coro_bound {} {}", d.code.number, d.message.as_str()),
     }
     let coro_term = coro_val.unwrap();
-    std.panic.assert_eq(pool.tag_of(coro_term), RawTermTag.val_opt_some);
-    let coro_bytes = TermId.from_raw(pool.extra_word(coro_term, 1usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(coro_bytes), RawTermTag.val_int);
-    std.panic.assert(pool.data_of(coro_bytes) >= 64u32 and pool.data_of(coro_bytes) <= 1024u32);
+    std.panic.assert_eq(fc.ref.pool.tag_of(coro_term), RawTermTag.val_opt_some);
+    let coro_bytes = TermId.from_raw(fc.ref.pool.extra_word(coro_term, 1usize).unwrap()).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(coro_bytes), RawTermTag.val_int);
+    std.panic.assert(fc.ref.pool.data_of(coro_bytes) >= 64u32 and fc.ref.pool.data_of(coro_bytes) <= 1024u32);
 
     let rec_decl = infra_tests.find(fc.ref, input, "rec_bound");
     let rec_val = infra_eval.elaborate_const_val(pt.ref, input, rec_decl)# {
         luna_base.emit_diag(d) => std.panic.panic("rec_bound {} {}", d.code.number, d.message.as_str()),
     }
     let rec_term = rec_val.unwrap();
-    std.panic.assert_eq(pool.tag_of(rec_term), RawTermTag.val_opt_none);
+    std.panic.assert_eq(fc.ref.pool.tag_of(rec_term), RawTermTag.val_opt_none);
 }
 
 test multilevel_enum_reflection_and_header_names_use_full_dotted_paths {

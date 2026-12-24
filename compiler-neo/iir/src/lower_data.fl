@@ -244,7 +244,9 @@ impl:values Lower {
     -- word needed at this step across each visit.
     fn pattern_word(*self, index: usize) -> ?u32 = self.body.*.pat_extra_slice().get(index);
 
-    fn lower_pattern_exprs(*self, pat: PatId, seen: *Vec<u32>, depth: u32) -> !IirVerifyErr void {
+    fn lower_pattern_exprs(*self, pat: PatId, seen: *Vec<u32>, depth: u32) -> !IirVerifyErr void
+    where requires separated(seen, self.fc.*.decls)
+    {
         return error IirVerifyErr.InvalidControlTarget while depth >= 256u32;
         for k in 0usize..seen.len() {
             return while seen.get(k) == pat.raw_u32();

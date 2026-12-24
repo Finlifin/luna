@@ -20,13 +20,23 @@ pub struct TypePrinter {
 
 derive Clone, Copy for TypePrinter;
 
--- Siblings share the remaining output budget and the caller's runtime
--- environment. Each child starts at the same depth in the type tree.
+-- The output and remaining traversal budget belong to the same render.
+-- Sibling terms share this state, but keep the same starting depth.
+struct TypeOutput {
+    text: String = String.new(),
+    remaining: usize,
+}
+
+impl TypeOutput {
+    fn push_str(*self, part: str) {
+        self.text.push_str(part);
+    }
+}
+
 struct Children {
     parent: TermId,
     env: RuntimeEnvId,
     depth: usize,
-    budget: *usize,
     len: usize,
 }
 
@@ -74,10 +84,9 @@ fn param(input: UnitInput, owner: DeclId, kind: ParamKind, slot: usize) -> ?HirN
 
 impl TypePrinter {
     pub fn format(self, t: TypeRef) -> String {
-        var text = String.new();
-        var budget = 512usize;
-        self.write(text.ref, t.core, t.env, 0usize, budget.ref);
-        text
+        var output = TypeOutput { remaining: 512usize }
+        self.write(output.ref, t.core, t.env, 0usize);
+        output.text
     }
 
     fn name(self, key: ?SymId) -> &self.fc str {
@@ -184,10 +193,10 @@ impl TypePrinter {
         types
     }
 
-    fn write(self, out: *String, term: TermId, env: RuntimeEnvId, depth: usize, budget: *usize) {
+    fn write(self, out: *TypeOutput, term: TermId, env: RuntimeEnvId, depth: usize) {
         let pool = self.fc.pool;
-        return out.push_str("…") while depth >= 48usize or budget.* == 0usize;
-        budget.* -= 1usize;
+        return out.push_str("…") while depth >= 48usize or out.remaining.* == 0usize;
+        out.remaining.* -= 1usize;
         return out.push_str("_") while not pool.contains(term);
 
         let tag = pool.tag_of(term);
@@ -200,7 +209,6 @@ impl TypePrinter {
             parent: term,
             env: env,
             depth: depth + 1usize,
-            budget: budget,
             len: pool.extra_slice(term).len_usize(),
         }
 
@@ -273,24 +281,24 @@ impl TypePrinter {
         }
     }
 
-    fn child(self, out: *String, children: Children, slot: usize) {
+    fn child(self, out: *TypeOutput, children: Children, slot: usize) {
         let raw? = self.fc.pool.extra_word(children.parent, slot) else { return out.push_str("_"); }
         let t? = TermId.from_raw(raw) else { return out.push_str("_"); }
-        self.write(out, t, children.env, children.depth, children.budget);
+        self.write(out, t, children.env, children.depth);
     }
 
-    fn sequence(self, out: *String, children: Children, first: usize) {
+    fn sequence(self, out: *TypeOutput, children: Children, first: usize) {
         for i in first..children.len {
             if i > first {
                 out.push_str(", ");
             }
 
             self.child(out, children, i);
-            break while children.budget.* == 0usize;
+            break while out.remaining.* == 0usize;
         }
     }
 
-    fn primitive(self, out: *String, term: TermId) {
+    fn primitive(self, out: *TypeOutput, term: TermId) {
         let pool = self.fc.pool;
         let names =
             [
@@ -343,7 +351,7 @@ impl TypePrinter {
         return out.push_str("_");
     }
 
-    fn prefixed(self, out: *String, children: Children, tag: RawTermTag, data: u32) {
+    fn prefixed(self, out: *TypeOutput, children: Children, tag: RawTermTag, data: u32) {
         let prefix = tag match {
             .pointer => "*",
             .optional => "?",
@@ -357,10 +365,10 @@ impl TypePrinter {
 
         out.push_str(prefix);
         let inner? = TermId.from_raw(data) else { return out.push_str("_"); }
-        return self.write(out, inner, children.env, children.depth, children.budget);
+        return self.write(out, inner, children.env, children.depth);
     }
 
-    fn bound_name(self, out: *String, term: TermId) {
+    fn bound_name(self, out: *TypeOutput, term: TermId) {
         let pool = self.fc.pool;
         let (level, index, sort) = pool.bound_parts(term);
         var decl = self.owner;
@@ -379,7 +387,7 @@ impl TypePrinter {
             );
     }
 
-    fn named_argument(self, out: *String, head: u32, index: usize) {
+    fn named_argument(self, out: *TypeOutput, head: u32, index: usize) {
         let input? = self.input else { return; }
         let decl? = DeclId.new(head) else { return; }
         let file? = input.for_decl(decl) else { return; }
@@ -392,7 +400,7 @@ impl TypePrinter {
         }
     }
 
-    fn application(self, out: *String, children: Children, tag: RawTermTag) {
+    fn application(self, out: *TypeOutput, children: Children, tag: RawTermTag) {
         let pool = self.fc.pool;
         if tag == RawTermTag.trait_object {
             out.push_str("dyn ");
@@ -410,8 +418,8 @@ impl TypePrinter {
                         out.push_str(", ");
                     }
 
-                    self.write(out, fields.get(i).unwrap(), children.env, children.depth, children.budget);
-                    break while children.budget.* == 0usize;
+                    self.write(out, fields.get(i).unwrap(), children.env, children.depth);
+                    break while out.remaining.* == 0usize;
                 }
 
                 return out.push_str(">");
@@ -423,14 +431,14 @@ impl TypePrinter {
                 out.push_str(", ");
             }
 
-            break while children.budget.* == 0usize;
+            break while out.remaining.* == 0usize;
             self.named_argument(out, head, i - 2usize);
             self.child(out, children, i);
         }
         out.push_str(">");
     }
 
-    fn argument_label(self, out: *String, term: TermId, index: usize) {
+    fn argument_label(self, out: *TypeOutput, term: TermId, index: usize) {
         let id? = self.owner else { return; }
         let sig? = sigs.published_sig(self.fc, id) else { return; }
         if sigs.function_core(self.fc, sig) == term {
@@ -439,7 +447,7 @@ impl TypePrinter {
         }
     }
 
-    fn signature(self, out: *String, children: Children) {
+    fn signature(self, out: *TypeOutput, children: Children) {
         let pool = self.fc.pool;
         let count =
             pool
@@ -456,7 +464,7 @@ impl TypePrinter {
 
             self.argument_label(out, children.parent, i);
             self.child(out, children, 2usize + i);
-            break while children.budget.* == 0usize;
+            break while out.remaining.* == 0usize;
         }
 
         out.push_str(") -> ");
@@ -465,16 +473,17 @@ impl TypePrinter {
 
     -- Pool order uses internal IDs. Keep diagnostic text stable when
     -- unrelated declarations are reordered. Return the first unprinted slot.
-    fn sorted_errors(self, out: *String, children: Children) -> usize {
+    fn sorted_errors(self, out: *TypeOutput, children: Children) -> usize {
         let pool = self.fc.pool;
         var i = 2usize;
         var errors = Vec<String>.new();
 
-        while i < children.len and children.budget.* != 0usize {
+        while i < children.len and out.remaining.* != 0usize {
             let member? = TermId.from_raw(pool.extra_word(children.parent, i).unwrap()) else { break; }
-            var text = String.new();
-            self.write(text.ref, member, children.env, children.depth, children.budget);
-            errors.push(text);
+            var item = TypeOutput { remaining: out.remaining.* }
+            self.write(item.ref, member, children.env, children.depth);
+            out.remaining.* = item.remaining;
+            errors.push(item.text);
             i += 1usize;
         }
 
@@ -489,7 +498,7 @@ impl TypePrinter {
         i
     }
 
-    fn effect_member(self, out: *String, children: Children, slot: usize) -> usize {
+    fn effect_member(self, out: *TypeOutput, children: Children, slot: usize) -> usize {
         let pool = self.fc.pool;
         var i = slot;
         out.push_str(self.decl_name(pool.extra_word(children.parent, i).unwrap()));
@@ -504,7 +513,7 @@ impl TypePrinter {
                 }
 
                 self.child(out, children, i + j);
-                break while children.budget.* == 0usize;
+                break while out.remaining.* == 0usize;
             }
 
             out.push_str(">");
@@ -513,7 +522,7 @@ impl TypePrinter {
         i
     }
 
-    fn qualified_result(self, out: *String, children: Children, is_effect: bool) {
+    fn qualified_result(self, out: *TypeOutput, children: Children, is_effect: bool) {
         out.push_str(is_effect.select("#", "!"));
         let many = self.fc.pool.extra_word(children.parent, 1usize) != 1u32;
         if many {
@@ -525,7 +534,7 @@ impl TypePrinter {
             i = self.sorted_errors(out, children);
         }
 
-        while i < children.len and children.budget.* != 0usize {
+        while i < children.len and out.remaining.* != 0usize {
             if i > 2usize {
                 out.push_str(", ");
             }
@@ -546,14 +555,14 @@ impl TypePrinter {
         self.child(out, children, 0usize);
     }
 
-    fn deferred_result(self, out: *String, children: Children) {
+    fn deferred_result(self, out: *TypeOutput, children: Children) {
         out.push_str("!");
         self.child(out, children, 0usize);
         out.push_str(" ");
         self.child(out, children, 1usize);
     }
 
-    fn refined(self, out: *String, children: Children) {
+    fn refined(self, out: *TypeOutput, children: Children) {
         if children.len == 3usize {
             out.push_str("&");
             self.child(out, children, 2usize);
@@ -572,14 +581,14 @@ impl TypePrinter {
         self.child(out, children, 0usize);
     }
 
-    fn closure(self, out: *String, children: Children, contextual: bool) {
+    fn closure(self, out: *TypeOutput, children: Children, contextual: bool) {
         out.push_str("%");
         self.child(out, children, contextual.select(0usize, 2usize));
         out.push_str(" ");
         self.child(out, children, contextual.select(1usize, 0usize));
     }
 
-    fn record(self, out: *String, children: Children) {
+    fn record(self, out: *TypeOutput, children: Children) {
         let pool = self.fc.pool;
         out.push_str("{");
 
@@ -596,13 +605,13 @@ impl TypePrinter {
             }
 
             self.child(out, children, i * 2usize + 2usize);
-            break while children.budget.* == 0usize;
+            break while out.remaining.* == 0usize;
         }
 
         out.push_str("}");
     }
 
-    fn associated(self, out: *String, children: Children) {
+    fn associated(self, out: *TypeOutput, children: Children) {
         let pool = self.fc.pool;
         self.child(out, children, 2usize);
         out.push_str(".as(");
@@ -611,7 +620,7 @@ impl TypePrinter {
         out.push_str(self.decl_name(pool.extra_word(children.parent, 1usize).unwrap_or(u32.MAX)));
     }
 
-    fn contextual_code(self, out: *String, children: Children, pattern: bool) {
+    fn contextual_code(self, out: *TypeOutput, children: Children, pattern: bool) {
         let pool = self.fc.pool;
         if not pattern and pool.code_expr_is_unsafe(children.parent) {
             out.push_str("unsafe ");
@@ -634,7 +643,7 @@ impl TypePrinter {
                 );
             out.push_str(": ");
             self.child(out, children, i * 2usize + 3usize);
-            break while children.budget.* == 0usize;
+            break while out.remaining.* == 0usize;
         }
 
         if not pattern {
@@ -645,7 +654,7 @@ impl TypePrinter {
         out.push_str(">");
     }
 
-    fn runtime_field(self, out: *String, children: Children) {
+    fn runtime_field(self, out: *TypeOutput, children: Children) {
         let pool = self.fc.pool;
         self.child(out, children, 0usize);
 

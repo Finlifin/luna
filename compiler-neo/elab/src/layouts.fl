@@ -186,12 +186,13 @@ impl Chain {
         for i in 0usize..sites.len() {
             let field? = self.fc.*.field_type(decl, i) else { continue; }
             let site = sites.get(i).unwrap();
-            let node = file.hir.node(site).unwrap();
+            let source = self.input.*.for_decl(decl).unwrap();
+            let node = source.hir.node(site).unwrap();
             var type_site: ?DiagSpan = null;
 
             if node.element matches .clause(.field) or .clause(.union_variant) {
-                if file.hir.child(site, 0usize) is target? do {
-                    type_site = file.span(target);
+                if source.hir.child(site, 0usize) is target? do {
+                    type_site = source.span(target);
                 }
             }
 
@@ -200,7 +201,7 @@ impl Chain {
                 .push(
                     luna_fcu.LayoutEdge {
                         owner: decl,
-                        field: file.span(site),
+                        field: source.span(site),
                         name: node.name,
                         type_site: type_site,
                     },

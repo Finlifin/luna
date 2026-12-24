@@ -540,9 +540,9 @@ fn forwarded_view(
         }
     }
     var route = Path { steps: Vec<Step>.new() }
-    let slot = trace(fc, input, owner, id, route.ref)?;
+    let slot = trace(fc, input.ref, owner, id, route.ref)?;
     var original = Path { steps: Vec<Step>.new() }
-    return null while trace(fc, input, owner, actual, original.ref)? != slot
+    return null while trace(fc, input.ref, owner, actual, original.ref)? != slot
         or route.steps.len() != original.steps.len() + 1usize;
     let first = route.steps.get(0usize)?;
     return path while cell and (first matches .address);
@@ -1397,7 +1397,10 @@ struct Path {
 
 -- Collect from result to input. A wrapper may forward any one of its
 -- parameters. Branches and computations require the full spec evaluator.
-fn trace(fc: *Fcu, file: UnitInput, owner: HirOwnerRecord, id: HirNodeId, path: *Path) -> ?usize {
+fn trace(fc: *Fcu, source: *UnitInput, owner: HirOwnerRecord, id: HirNodeId, path: *Path) -> ?usize
+where requires separated(source, path.steps.buffer())
+{
+    let file = source.*;
     return null while path.fuel.* == 0u32;
     path.fuel.* -= 1u32;
     let h = file.hir;
@@ -1430,7 +1433,7 @@ fn trace(fc: *Fcu, file: UnitInput, owner: HirOwnerRecord, id: HirNodeId, path: 
                 let member = h.node(head)?;
                 return null while member.children.len != 1u32;
                 path.steps.push(.forward(member.name?));
-                return trace(fc, file, owner, h.child(head, 0usize)?, path);
+                return trace(fc, source, owner, source.*.hir.child(head, 0usize)?, path);
             }
 
             if h.expr_tag(f) == .nf_call {
@@ -1450,16 +1453,16 @@ fn trace(fc: *Fcu, file: UnitInput, owner: HirOwnerRecord, id: HirNodeId, path: 
                 let scope = file.for_decl(d)?;
                 let inner = scope.owner(d)?;
                 return null while not inner.modifiers.is_spec;
-                slot = trace(fc, scope, inner, inner.body?, path)?;
+                slot = trace(fc, scope.ref, inner, inner.body?, path)?;
             }
 
-            return trace(fc, file, owner, h.child(id, slot + 1usize)?, path);
+            return trace(fc, source, owner, source.*.hir.child(id, slot + 1usize)?, path);
         },
         _ => return null,
     }
 
     return null while n.children.len != 1u32;
-    trace(fc, file, owner, h.child(id, 0usize)?, path)
+    trace(fc, source, owner, source.*.hir.child(id, 0usize)?, path)
 }
 
 -- Inherent dispatch uses the instantiated receiver. A field name alone
@@ -1482,7 +1485,7 @@ fn forward(
             let sig = state.callable(signature.core).ok_or(ElabErr.InvalidCall)!;
             return null while fc.pool.extra_word(sig, 1usize) != 1u32
                 or state.signature_term(sig, 0usize)! != TermId.ty_memory_view;
-            let slot? = trace(fc, file, owner, root, path) else { return null; }
+            let slot? = trace(fc, file.ref, owner, root, path) else { return null; }
             return null while slot != 0usize;
 
             let callee = state.emit(n, RawOp.function, method.id.raw_u32().as(u64), signature);
@@ -1829,7 +1832,7 @@ fn observation(
     let tag? = h.expr_tag(e) else { return value; }
     return value while not (tag matches .deref or .call);
     var path = Path { steps: Vec<Step>.new() }
-    return value while trace(fc, file, owner, id, path.ref) != 0usize;
+    return value while trace(fc, file.ref, owner, id, path.ref) != 0usize;
     for i in 0usize..path.steps.len() {
         let step = path.steps.get(i).unwrap();
         if i == 0usize and tag == .call {
@@ -2046,7 +2049,7 @@ fn referent(
         }
     }
     var path = Path { steps: Vec<Step>.new() }
-    let slot? = trace(fc, file, owner, root, path.ref) else {
+    let slot? = trace(fc, file.ref, owner, root, path.ref) else {
         return expand_selected(state, file, call, root, value, bound_to_instance);
     }
     var result = projected_argument(state, call, slot, n)!;

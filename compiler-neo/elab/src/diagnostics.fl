@@ -395,8 +395,9 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     function,
                     printer.format(t).as_str(),
                 );
+        let span = file.span(source);
         for i in mark..self.issues.len() {
-            label(self.issues[i], file.span(source), msg.as_str());
+            label(self.issues[i], span, msg.as_str());
         }
     }
 

@@ -249,18 +249,17 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn proven_scalar(*self, t: TermId) -> ?TermId {
-        let unit = self.unit.*;
-        if unit.ptc.proven_constructor(fc.pool, t) is concrete? do {
+        if self.unit.*.ptc.proven_constructor(fc.pool, t) is concrete? do {
             return concrete;
         }
         if
-            unit.ptc.proven_type_pred(fc.pool, t, 19u32)
-                or unit.ptc.proven_type_pred(fc.pool, t, 20u32)
-                or unit.ptc.proven_type_pred(fc.pool, t, 21u32)
+            self.unit.*.ptc.proven_type_pred(fc.pool, t, 19u32)
+                or self.unit.*.ptc.proven_type_pred(fc.pool, t, 20u32)
+                or self.unit.*.ptc.proven_type_pred(fc.pool, t, 21u32)
         {
             return TermId.ty_integer;
         }
-        return TermId.ty_float while unit.ptc.proven_type_pred(fc.pool, t, 22u32);
+        return TermId.ty_float while self.unit.*.ptc.proven_type_pred(fc.pool, t, 22u32);
         null
     }
 

@@ -257,14 +257,10 @@ fn defer_inputs(
         let left = argument(args, 0usize)!;
         let right = argument(args, 1usize)!;
         return null while not deferred(body, left) and not deferred(body, right);
+        let lhs = state.value_operand(state.value_type(left)).ok_or(ElabErr.InvalidType)!;
+        let rhs = state.value_operand(state.value_type(right)).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while not reflection_products
-            .result_type(
-                fc,
-                state.input.*,
-                target.core,
-                state.value_operand(state.value_type(left)).ok_or(ElabErr.InvalidType)!.core,
-                state.value_operand(state.value_type(right)).ok_or(ElabErr.InvalidType)!.core,
-            );
+            .result_type(fc, state.input.*, target.core, lhs.core, rhs.core);
         return state.emit(n, RawOp.tuple_append, pack2(left.raw_u32(), right.raw_u32()), ty(TermId.ty_any));
     }
     return null while not (op matches .construct_struct or .construct_enum);

@@ -562,30 +562,31 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn body_selected_row(
         *self,
-        guard: luna_fcu.BodyRead,
         decl: DeclId,
         actuals: Slice<TypeRef>,
         where_count: usize,
-        members: *Vec<TermId>,
-    ) -> !ElabErr bool {
-        let root? = guard.root() else { return false; }
+    ) -> !ElabErr ?Vec<TermId> {
+        let loaded = fc.body_or_load(decl)! { _ => return null, }
+        let guard? = loaded else { return null; }
+        let root? = guard.root() else { return null; }
         var current = root;
+        var members = Vec<TermId>.new();
         for _ in 0usize..128usize {
             self.unit.*.budgets.spend(1u64)!;
             let body = guard.view();
             let view = luna_body_ir.BodyExprView<.body = body> { id: current }
             view match {
                 .control_flow(.block { op: _, statements, result }) if statements.is_empty() => {
-                    let tail? = result else { return false; }
+                    let tail? = result else { return null; }
                     current = tail;
                 },
                 .control_flow(.branch { condition, yes, no }) => {
-                    let alt? = no else { return false; }
+                    let alt? = no else { return null; }
                     let comparison? = self
                         .body_type_comparison(body, condition, decl, actuals, where_count, 0u32)! else {
-                        return false;
+                        return null;
                     }
-                    let active? = self.decide_type_test(comparison) else { return false; }
+                    let active? = self.decide_type_test(comparison) else { return null; }
                     current = if active { yes } else { alt }
                 },
                 .aggregate(.sequence { op, items }) if op == RawOp.array or op == RawOp.type_list => {
@@ -595,30 +596,30 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         let raw_t = elem match {
                             .constant(.type_value(t)) => t,
                             .constant(.comptime_value(t)) => t,
-                            _ => return false,
+                            _ => return null,
                         }
                         let sub? = self.body_subst_type(raw_t, decl, actuals, where_count)! else {
-                            return false;
+                            return null;
                         }
-                        return false while sub.has_runtime_env()
+                        return null while sub.has_runtime_env()
                             or not luna_pool.closed_identity(fc.pool, sub.core, .env = sub.env);
                         members.push(sub.core);
                     }
-                    return true;
+                    return members;
                 },
                 .constant(.comptime_value(v)) if not v.has_runtime_env() => {
-                    self.frozen_list_members(v.core, members, 0u32)! {
-                        _ => return false,
+                    self.frozen_list_members(v.core, members.ref, 0u32)! {
+                        _ => return null,
                     }
-                    return true;
+                    return members;
                 },
                 .constant(.term(v)) => {
-                    self.frozen_list_members(v, members, 0u32)! {
-                        _ => return false,
+                    self.frozen_list_members(v, members.ref, 0u32)! {
+                        _ => return null,
                     }
-                    return true;
+                    return members;
                 },
-                _ => return false,
+                _ => return null,
             }
         }
         error ElabErr.BudgetExhausted
@@ -799,23 +800,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         return null while not sigs.is_pure_comptime_decl(fc, decl);
         return null while not all_closed and self.unit.*.type_tests.is_empty();
-        var members = Vec<TermId>.new();
-        -- Release the mounted body guard before publishing the error row.
-        do {
-            let loaded = fc.body_or_load(decl)! {
-                _ => return null,
-            }
-            let guard? = loaded else { return null; }
-            let where_count = pool.extra_word(recipe.core, 2usize).ok_or(ElabErr.InvalidType)!.as(usize);
-            return null while not (self
-                .body_selected_row(
-                    guard,
-                    decl,
-                    args.as_slice(),
-                    where_count,
-                    members.ref,
-                )!);
-        }
+        -- Keep the mounted body guard inside selection, so it is released
+        -- before publishing the reduced row.
+        let where_count = pool.extra_word(recipe.core, 2usize).ok_or(ElabErr.InvalidType)!.as(usize);
+        let members? = self.body_selected_row(decl, args.as_slice(), where_count)! else { return null; }
         pool.error_result(success, members.as_slice())
     }
 

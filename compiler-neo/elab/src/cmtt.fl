@@ -615,7 +615,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
                 return self.emit(n, RawOp.type_value, term.raw_u32().as(u64), meta.ty);
             }
-            return unit.body.local_read(slot, .span = n.span)! {
+            return self.unit.*.body.local_read(slot, .span = n.span)! {
                 _ => return error ElabErr.InvalidExpression,
             }
         }
