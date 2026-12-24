@@ -706,8 +706,8 @@ test callback_field_proofs_preserve_the_callable_abi {
     native("callback_fields.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
 }
 
-test wide_simd_masks_preserve_lane_boundaries_and_inactive_values {
-    let req = SemanticRequest { path: "compiler-neo/driver/fixtures/simd/wide_memory.fl", sysroot: "library" }
+fn check_simd_memory(path: str) {
+    let req = SemanticRequest { path: path, sysroot: "library" }
     for mode in 0u8..2u8 {
         var opts = SessionOptions.default_options();
         opts.no_cache = true;
@@ -724,4 +724,12 @@ test wide_simd_masks_preserve_lane_boundaries_and_inactive_values {
         std.panic.assert(reply.diagnostics.is_empty());
         std.panic.assert_eq(reply.exit_code, 42i32);
     }
+}
+
+test wide_simd_masks_preserve_lane_boundaries_and_inactive_values {
+    check_simd_memory("compiler-neo/driver/fixtures/simd/wide_memory.fl");
+}
+
+test narrow_simd_operands_keep_exact_access_bounds {
+    check_simd_memory("compiler-neo/driver/fixtures/simd/narrow_memory.fl");
 }

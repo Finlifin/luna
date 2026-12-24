@@ -1,0 +1,36 @@
+use std.prelude.*;
+use std.simd.{Mask, Simd}
+
+^attrs.compilation.inline_never
+unsafe fn read_pair(addr: usize) -> Simd<u8, 2> {
+    Simd<u8, 2>.load_unaligned_addr(addr)
+}
+
+pub fn main() -> i32 {
+    var data = [0u64, 0u64, 0u64];
+    let src = "abcdefghijklmnopqrstuvwxyz";
+    unsafe {
+        let ptr = data.as_mut_ptr().cast_ptr(u8);
+        let dst = ptr.padding_add(1usize);
+        let pair = read_pair(src.ptr().addr());
+        pair.store_unaligned_addr(dst.addr());
+        return 1i32 while ptr.* != 0u8 or dst.* != 97u8 or dst.padding_add(1usize).* != 98u8;
+        return 2i32 while dst.padding_add(2usize).* != 0u8;
+        let quarter = Simd<u8, 4>.load_masked_addr(
+            src.ptr().padding_add(24usize).addr(), Mask<4>.from_bitmask(3u64), Simd<u8, 4>.splat(42u8),
+        );
+        quarter.store_unaligned_addr(dst.addr());
+        return 3i32 while dst.* != 121u8 or dst.padding_add(1usize).* != 122u8;
+        return 4i32 while dst.padding_add(2usize).* != 42u8 or dst.padding_add(3usize).* != 42u8;
+        return 5i32 while dst.padding_add(4usize).* != 0u8;
+        let words = Simd<u16, 4>.splat(0x0101u16);
+        words.store_masked_addr(dst.addr(), Mask<4>.from_bitmask(9u64));
+        return 6i32 while dst.* != 1u8 or dst.padding_add(1usize).* != 1u8;
+        return 7i32 while dst.padding_add(2usize).* != 42u8 or dst.padding_add(5usize).* != 0u8;
+        return 8i32 while dst.padding_add(6usize).* != 1u8 or dst.padding_add(7usize).* != 1u8;
+        return 9i32 while dst.padding_add(8usize).* != 0u8;
+        return 10i32 while quarter.eq(Simd<u8, 4>.splat(42u8)).to_bitmask() != 12u64;
+        return 11i32 while words.get_unchecked(2usize) != 257u16;
+    }
+    42i32
+}

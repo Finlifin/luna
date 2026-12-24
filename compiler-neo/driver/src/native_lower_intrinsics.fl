@@ -1762,6 +1762,58 @@ impl:intrinsics FlowLowerer {
         self.emit_int_binop(rid, .bit_shr, .wrapping, self.ty_u64.*, mask, shift, span, inst)
     }
 
+    -- Vectors fitting one machine word follow the scalar ABI. A vector
+    -- instruction can still operate on a zero-extended private copy.
+    fn narrow_simd_packet(
+        *self, rid: FlowRegionId, value: FlowValId, width: u32, span: ItemRelSpan, inst: IirInstId,
+    ) -> FlowValId {
+        let slot = self.simd_input_slot(rid, value, width, span, inst);
+        self.emit_simd_mem(rid, 0u32, 16u32, 0i32, self.ty_u64.*, [slot].as_slice(), span, inst)
+    }
+
+    fn narrow_simd_word(
+        *self, rid: FlowRegionId, packet: FlowValId, ty: TypeId, span: ItemRelSpan, inst: IirInstId,
+    ) -> FlowValId {
+        let slot = self.simd_input_slot(rid, packet, 16u32, span, inst);
+        self.emit_mem_load(rid, slot, 0i32, ty, false, span, inst)
+    }
+
+    fn narrow_simd_op(
+        *self,
+        rid: FlowRegionId,
+        op: SimdSubOp,
+        lb: u32,
+        lanes: u32,
+        imm: u32,
+        ty: TypeId,
+        vin: Slice<FlowValId>,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        let width = lanes * (lb / 8u32);
+        let word = self.ty_u64.*;
+        var inputs = Vec<FlowValId>.new();
+        for k in 0usize..vin.len() {
+            var v = vin[k].*;
+            if op != .splat and not (op == .select_bitmask and k == 0usize) {
+                if op == .interleave_hi {
+                    let shift = self.emit_const_int(rid, word, (width * 4u32).as(u64), span);
+                    v = self.emit_int_binop(rid, .bit_shr, .wrapping, word, v, shift, span, inst);
+                }
+                v = self.narrow_simd_packet(rid, v, width, span, inst);
+            }
+            inputs.push(v);
+        }
+        -- Reductions must observe only the original lane count. Other
+        -- operations can compute extra lanes that will be discarded.
+        if op.result_is_gpr() {
+            return self.emit_simd_op(rid, op.code(), lb, lanes, imm, ty, inputs.as_slice(), span, inst);
+        }
+        let sub = if op == .interleave_hi { SIMD_SUB_INTERLEAVE_LO } else { op.code() }
+        let result = self.emit_simd_op(rid, sub, lb, 128u32 / lb, imm, word, inputs.as_slice(), span, inst);
+        self.narrow_simd_word(rid, result, ty, span, inst)
+    }
+
     fn try_lower_intrinsic_simd_mem(
         *self,
         rid: FlowRegionId,
@@ -1792,8 +1844,27 @@ impl:intrinsics FlowLowerer {
             .x86_avx2_loadu_256 or .x86_avx2_loada_256 or .x86_avx2_storeu_256 or .x86_avx2_storea_256 => 32u32,
             _ => lanes * (lb / 8u32),
         }
-        -- A physical vector packet must never widen the caller's memory range.
-        return null while width < 16u32;
+        if width < 16u32 {
+            let ptr = args[0usize].*;
+            let value_ty = TypeId.from_term(self.fc.*.pool, term).unwrap();
+            if not masked {
+                if store {
+                    self.emit_mem_store(rid, ptr, args[1usize].*, value_ty, 0i32, false, span, inst);
+                    return self.emit_const_unit(rid, span);
+                }
+                return self.emit_mem_load(rid, ptr, 0i32, ty, false, span, inst);
+            }
+            -- Clear all physical padding lanes before touching user memory.
+            let word = self.ty_u64.*;
+            let limit = self.emit_const_int(rid, word, 1u64.wrapping_shl(lanes) - 1u64, span);
+            let mask = self.emit_int_binop(rid, .bit_and, .wrapping, word, args[1usize].*, limit, span, inst);
+            let vec = self.narrow_simd_packet(rid, args[2usize].*, width, span, inst);
+            let result = self.emit_simd_mem(
+                rid, mode, 16u32, 0i32, ty, [ptr, mask, vec].as_slice(), span, inst, .lane_bits = lb,
+            );
+            return result while store;
+            return self.narrow_simd_word(rid, result, ty, span, inst);
+        }
         if width <= SIMD_PACKET_BYTES {
             return self.emit_simd_mem(rid, mode, width, 0i32, ty, args, span, inst, .lane_bits = lb);
         }
@@ -1847,9 +1918,21 @@ impl:intrinsics FlowLowerer {
         inst: IirInstId,
     ) -> FlowValId {
         return v while width > SIMD_PACKET_BYTES;
-        let size = width.max(16u32);
-        let slot = self.alloc_root_stack_slot(size, span);
-        let _ = self.emit_simd_mem(rid, 2u32, size, 0i32, self.ty_unit.*, [slot, v].as_slice(), span, inst);
+        let slot = self.alloc_root_stack_slot(width.max(16u32), span);
+        if width < 16u32 {
+            let word = self.ty_u64.*;
+            let zero = self.emit_const_int(rid, word, 0u64, span);
+            let low = if width == 8u32 {
+                v
+            } else {
+                let mask = self.emit_const_int(rid, word, 1u64.wrapping_shl(width * 8u32) - 1u64, span);
+                self.emit_int_binop(rid, .bit_and, .wrapping, word, v, mask, span, inst)
+            }
+            self.emit_mem_store(rid, slot, low, word, 0i32, false, span, inst);
+            self.emit_mem_store(rid, slot, zero, word, 8i32, false, span, inst);
+            return slot;
+        }
+        let _ = self.emit_simd_mem(rid, 2u32, width, 0i32, self.ty_unit.*, [slot, v].as_slice(), span, inst);
         slot
     }
 
@@ -1881,7 +1964,7 @@ impl:intrinsics FlowLowerer {
             .simd_gt => if signed { FlowCmpKind.sgt } else { FlowCmpKind.ugt },
             _ => if signed { FlowCmpKind.sge } else { FlowCmpKind.uge },
         }
-        let raw_elem = if not sign_bit { elem } else if lb == 16u32 { TermId.ty_u16 } else if lb == 32u32 {
+        let raw_elem = if not sign_bit { elem } else if lb == 8u32 { TermId.ty_u8 } else if lb == 16u32 { TermId.ty_u16 } else if lb == 32u32 {
             TermId.ty_u32
         } else {
             TermId.ty_u64
@@ -1922,7 +2005,7 @@ impl:intrinsics FlowLowerer {
         inst: IirInstId,
     ) -> FlowValId {
         let width = lanes * (lb / 8u32);
-        if width <= SIMD_PACKET_BYTES and (sub != 16u32 or (lb == 8u32 and imm < lanes)) {
+        if width >= 16u32 and width <= SIMD_PACKET_BYTES and (sub != 16u32 or (lb == 8u32 and imm < lanes)) {
             return self.emit_simd_op(rid, sub, lb, lanes, imm, ty, vin, span, inst);
         }
         let op = SimdSubOp.decode(sub).unwrap();
@@ -1936,6 +2019,9 @@ impl:intrinsics FlowLowerer {
             let offset = self.emit_int_binop(rid, .int_mul, .wrapping, word, vin[1usize].*, stride, span, inst);
             let addr = self.emit_int_binop(rid, .int_add, .wrapping, word, slot, offset, span, inst);
             return self.emit_mem_load(rid, addr, 0i32, ty, false, span, inst);
+        }
+        if width < 16u32 {
+            return self.narrow_simd_op(rid, op, lb, lanes, imm, ty, vin, span, inst);
         }
         -- Fold equal lane positions together before a single horizontal
         -- reduction. All of these reductions are associative on integers.
@@ -2102,7 +2188,7 @@ impl:intrinsics FlowLowerer {
                 let v0_term = self.intrinsic_arg_term(call, 0usize);
                 let (lb, ln, elem) = self.simd_geometry_for_term(v0_term);
                 let is_s = is_signed_int_term(elem);
-                if lb > 8u32 {
+                if lb > 8u32 or ln < 16u32 {
                     return self.simd_lane_mask(rid, op, args, elem, lb, ln, span, inst);
                 }
                 let sub = op match {
@@ -2403,7 +2489,7 @@ impl:intrinsics FlowLowerer {
                 } else {
                     let v0_term = self.intrinsic_arg_term(call, 0usize);
                     let (a_lb, a_ln, elem) = self.simd_geometry_for_term(v0_term);
-                    if a_lb > 8u32 {
+                    if a_lb > 8u32 or a_ln < 16u32 {
                         return self.simd_lane_mask(rid, op, args, elem, a_lb, a_ln, span, inst);
                     }
                     (a_lb, a_ln)
