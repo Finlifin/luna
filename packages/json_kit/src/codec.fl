@@ -2,7 +2,7 @@ use attrs.compilation.{cold, inline_always}
 use builtin.fmt.ByteWriter;
 use builtin.mem.NonNull;
 use dom.{JsonDoc, parse_json}
-use errors.{JsonErr, detach_ser_alloc_res, json_err_to_deserialize_err, num_err_to_deserialize_err}
+use errors.{JsonDiagnostic, JsonErr, JsonLocation, detach_ser_alloc_res, json_err_to_deserialize_err, num_err_to_deserialize_err}
 use fast_num.{
     parse_f64_fast_inline,
     parse_f64_ptr,
@@ -36,16 +36,9 @@ use writer.{
 }
 
 {-
-    Local RFC 8259 JSON codec traits (`JsonEncode` / `JsonDecode`) with
-    structural-precision specialization:
-
-    - Precision 0 blanket impls bridge ANY user type implementing Tier 2
-      `Serialize<.json>` or `Deserialize<.json>` (with single-pass
-      `JsonCursorAlloc` streaming for derived structs/enums — zero subtree
-      re-scanning and zero redundant UTF-8 validation!).
-    - Precision 1+ impls provide direct zero-DOM, SIMD-accelerated encoding
-      and single-pass raw-pointer decoding for Flurry primitives, `str`,
-      `String`, `?T`, `Slice<T>`, `Vec<T>`, `Box<T>`, and `JsonDoc`.
+    Primitive and container implementations operate directly on the JSON
+    reader and writer. Derived structs and enums use the serialization
+    traits with a shared input cursor.
 -}
 pub trait JsonEncode {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter;
@@ -106,6 +99,29 @@ where T: Type, requires T :- JsonDecode
     T.try_decode_inline(p, e, out)
 }
 
+-- Map the two error rows as values. Propagating the domain error here
+-- would skip the caller's cursor and batch cleanup.
+^inline_always
+fn cursor_result(result: ![AllocErr, DeserializeErr] T) -> !DeserializeErr T where T {
+    result match {
+        value! => value,
+        error AllocErr.OutOfMemory => error DeserializeErr.AllocFailed,
+        error AllocErr.InvalidLayout => error DeserializeErr.AllocFailed,
+        error DeserializeErr.UnexpectedEof => error DeserializeErr.UnexpectedEof,
+        error DeserializeErr.SyntaxError => error DeserializeErr.SyntaxError,
+        error DeserializeErr.TypeMismatch => error DeserializeErr.TypeMismatch,
+        error DeserializeErr.MissingField => error DeserializeErr.MissingField,
+        error DeserializeErr.DuplicateField => error DeserializeErr.DuplicateField,
+        error DeserializeErr.UnknownField => error DeserializeErr.UnknownField,
+        error DeserializeErr.NumericOverflow => error DeserializeErr.NumericOverflow,
+        error DeserializeErr.InvalidUtf8 => error DeserializeErr.InvalidUtf8,
+        error DeserializeErr.TrailingData => error DeserializeErr.TrailingData,
+        error DeserializeErr.DepthLimitExceeded => error DeserializeErr.DepthLimitExceeded,
+        error DeserializeErr.AllocFailed => error DeserializeErr.AllocFailed,
+        error DeserializeErr.Custom(message) => error DeserializeErr.Custom(message),
+    }
+}
+
 -- Precision 0 blanket bridge: any non-pointer type implementing Tier 2 `Serialize<.json>`
 -- automatically participates in `JsonEncode`.
 impl JsonEncode for T
@@ -151,11 +167,8 @@ where
         let saved_pos = unsafe { skip_ws_ptr(reader.position(), end_p) }
         let rem_slice = unsafe { Slice<u8>.from_raw_parts(saved_pos.addr(), end_p.byte_diff(saved_pos)) }
         var cursor = JsonCursorAlloc.new_batch(saved_pos, depth, max_depth, b_dst, b_lim);
-        let res_de: !DeserializeErr Self = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>(rem_slice)! {
-            AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
-            AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
-        }
-        res_de match {
+        let result = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>(rem_slice);
+        cursor_result(result) match {
             val! => {
                 reader.set_position(if cursor.consumed { cursor.pos } else { end_p });
                 if cursor.consumed and cursor.batch_count > 0usize {
@@ -165,6 +178,7 @@ where
             },
             error err => {
                 if cursor.consumed {
+                    reader.set_position(cursor.pos);
                     if cursor.batch_count > 0usize {
                         reader.set_batch_written(cursor.batch_count);
                     }
@@ -1943,22 +1957,86 @@ where
     unsafe { String<.A = A, .allocator = allocator>.from_utf8_vec_unchecked(buf) }
 }
 
-pub fn from_json_str(comptime T: Type, input: str, .max_depth: usize = 64usize) -> &input !DeserializeErr T
-where
-    requires T :- JsonDecode,
+^cold
+fn report_decode_error(reader: *JsonRawReader, err: DeserializeErr, limit: usize, out: *?JsonDiagnostic) {
+    -- The reader was constructed from validated UTF-8. Preserve the
+    -- decoder cursor for errors on otherwise well-formed JSON.
+    let base = reader.base_ptr();
+    let input = unsafe { builtin.mem.borrow_str(base, base.addr(), reader.end_ptr().byte_diff(base)) }
+    var report = JsonDiagnostic.from_decode(input, err, .max_depth = limit);
+    if report.location matches null {
+        let offset = unsafe { reader.position().byte_diff(base) }
+        report.location = JsonLocation.at(input, offset.as(u64));
+    }
+    out.* = report;
+}
+
+^cold
+fn report_utf8_error(input: Slice<u8>, out: *?JsonDiagnostic) {
+    std.text.validate_utf8_slice(input)! {
+        err => {
+            let n = err.valid_up_to();
+            let base = unsafe { input.as_ptr() };
+            let prefix = unsafe { builtin.mem.borrow_str(base, base.addr(), n) }
+            var loc = JsonLocation.at(prefix, n.as(u64));
+            loc.found = input.get(n);
+            out.* = JsonDiagnostic {
+                syntax: JsonErr.InvalidUtf8,
+                message: JsonErr.InvalidUtf8.message(),
+                location: loc,
+                expected: "a UTF-8 scalar",
+            }
+            return;
+        },
+    }
+}
+
+^inline_always
+fn decode_document(comptime T: Type, reader: *JsonRawReader, limit: usize) -> !DeserializeErr T
+where requires T :- JsonDecode
 {
-    var reader = JsonRawReader.from_str(input);
-    let value = T.decode_json_raw(reader.ref, 0usize, max_depth)!;
+    let value = T.decode_json_raw(reader, 0usize, limit)!;
     reader.expect_eof()!;
     value
 }
 
-pub fn from_json_slice(comptime T: Type, input: Slice<u8>, .max_depth: usize = 64usize) -> &input !DeserializeErr T
-where
-    requires T :- JsonDecode,
+pub fn from_json_str(
+    comptime T: Type,
+    input: str,
+    .max_depth: usize = 64usize,
+    .diagnostic: ?*?JsonDiagnostic = null,
+) -> &input !DeserializeErr T
+where requires T :- JsonDecode
 {
-    var reader = JsonRawReader.from_validated_slice(input)!;
-    let value = T.decode_json_raw(reader.ref, 0usize, max_depth)!;
-    reader.expect_eof()!;
+    var reader = JsonRawReader.from_str(input);
+    let value = decode_document(T, reader.ref, max_depth)! {
+        err => {
+            if diagnostic is out? do { report_decode_error(reader.ref, err, max_depth, out); }
+            return error err;
+        },
+    }
+    value
+}
+
+pub fn from_json_slice(
+    comptime T: Type,
+    input: Slice<u8>,
+    .max_depth: usize = 64usize,
+    .diagnostic: ?*?JsonDiagnostic = null,
+) -> &input !DeserializeErr T
+where requires T :- JsonDecode
+{
+    var reader = JsonRawReader.from_validated_slice(input)! {
+        err => {
+            if diagnostic is out? do { report_utf8_error(input, out); }
+            return error err;
+        },
+    }
+    let value = decode_document(T, reader.ref, max_depth)! {
+        err => {
+            if diagnostic is out? do { report_decode_error(reader.ref, err, max_depth, out); }
+            return error err;
+        },
+    }
     value
 }

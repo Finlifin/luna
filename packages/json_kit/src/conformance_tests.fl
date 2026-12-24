@@ -6,7 +6,7 @@
 use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_string}
 use deriving.{deserialize_json, from_json, without_allocation}
 use dom.{JsonBorrowedDoc, JsonDoc, JsonNode, JsonNodeId, parse_json, parse_json_borrowed}
-use errors.JsonErr;
+use errors.{JsonDiagnostic, JsonErr}
 use scanner.{JsonScanner, JsonTokenKind}
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
@@ -1936,4 +1936,39 @@ test member_window_quotes_separators_and_fallback {
     let bad = "{\"a:long-key-with-colon\" x:42,\"tail\":\"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\"}";
     std.panic.assert(parse_json(bad) matches error .UnexpectedToken);
     std.panic.assert(parse_json_borrowed(bad) matches error .UnexpectedToken);
+}
+
+test typed_diagnostics_preserve_cursor_and_error_tags {
+    var issue: ?JsonDiagnostic = null;
+    let wrong = "{\"child\":{\"leaf\":{\"a\":\"no\"}}}";
+    std.panic.assert(from_json_str(Tree, wrong, .diagnostic = issue.ref) matches error .TypeMismatch);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == 22u64);
+}
+
+test typed_diagnostic_number {
+    var issue: ?JsonDiagnostic = null;
+    let bad = "{\"a\":1e+}";
+    std.panic.assert(from_json_str(SmallStruct, bad, .diagnostic = issue.ref) matches error .SyntaxError);
+    std.panic.assert(issue.unwrap().syntax matches .InvalidNumber?);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == 8u64);
+    issue = null;
+    let ok = from_json_str(SmallStruct, "{\"a\":2}", .diagnostic = issue.ref).unwrap();
+    std.panic.assert(ok.a == 2i64 and issue.is_none());
+}
+
+test typed_diagnostic_utf8 {
+    var issue: ?JsonDiagnostic = null;
+    var bytes = str_to_bytes("[");
+    bytes.push(255u8);
+    std.panic.assert(from_json_slice(i64, bytes.as_slice(), .diagnostic = issue.ref) matches error .InvalidUtf8);
+    std.panic.assert(issue.unwrap().location.unwrap().offset == 1u64);
+}
+
+test partial_batch_reports_the_failing_record {
+    var issue: ?JsonDiagnostic = null;
+    let batch = "[{\"a\":1},{\"a\":2},{\"a\":3},{\"a\":4},{\"a\":5},{\"a\":6},{\"a\":false}]";
+    let result = from_json_str(Vec<SmallStruct>, batch, .diagnostic = issue.ref);
+    std.panic.assert(result matches error .TypeMismatch);
+    let location = issue.unwrap().location.unwrap();
+    std.panic.assert(location.offset == 54u64 and location.found matches 102u8?);
 }

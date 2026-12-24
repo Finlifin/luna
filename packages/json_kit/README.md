@@ -39,3 +39,35 @@ document. Navigation and iteration allocate no memory.
   A missing target yields a missing view. The error row retains `InvalidPointer`.
 - `id()` returns the optional document-local handle for use with the
   existing node API. Use `root_id()` and `pointer()` for direct handle access.
+
+## Diagnostics
+
+`JsonErr` keeps its existing tags and implements `Display`. After a DOM
+failure, call `err.diagnose(input)` with the same input and `.max_depth`
+to get a `JsonDiagnostic`. For example, a missing colon in `{"a" 7}` gives
+`unexpected JSON token at line 1, column 6 (byte 5), expected a colon`.
+
+Typed decoding can capture a diagnostic at the point of failure.
+
+```flurry
+use json_kit.{JsonDiagnostic, from_json_str}
+
+var issue: ?JsonDiagnostic = null;
+let result = from_json_str(Vec<i64>, "[1,2,false]", .diagnostic = issue.ref);
+```
+
+`from_json_slice` accepts the same argument. The slot is written only on
+failure. Initialize it to null before each call if you reuse it. Keep
+matching the returned `DeserializeErr` for programmatic error handling.
+
+- `message` describes the failure. `syntax` holds the scanner's optional
+  JSON category, and `expected` describes the required token when known.
+- `location` carries a zero-based byte `offset`, one-based `line` and
+  Unicode scalar `column`, and the first byte at that position in `found`
+  (null at EOF). CRLF counts as one line break.
+- Syntax diagnosis replays the scanner on demand with a recursion limit
+  of 512. For deeper inputs the report can omit the location. A typed
+  mismatch uses the decoder cursor. A missing field can therefore point
+  just past the object. A custom decoder may only expose the start of its
+  input. `JsonDiagnostic.from_decode(input, err)` is also available after
+  the fact, without the decoder cursor.

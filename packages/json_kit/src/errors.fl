@@ -1,4 +1,5 @@
-use builtin.fmt.Debug;
+use builtin.fmt.{ByteWriter, Debug, Display}
+use scanner.JsonScanner;
 use fast_num.NumParseErr;
 use serialization.{DeserializeErr, SerializeErr}
 use std.mem.AllocErr;
@@ -25,6 +26,33 @@ pub enum JsonErr {
 derive Clone, Copy, Eq, Debug for JsonErr;
 
 impl JsonErr {
+    pub pure fn message(self) -> str {
+        self match {
+            .UnexpectedEof => "unexpected end of JSON input",
+            .UnexpectedToken => "unexpected JSON token",
+            .InvalidNumber => "invalid JSON number",
+            .InvalidString => "invalid JSON string",
+            .InvalidEscape => "invalid string escape",
+            .InvalidSurrogate => "invalid Unicode surrogate pair",
+            .ControlCharInString => "unescaped control character in string",
+            .TrailingCharacters => "trailing data after JSON value",
+            .DepthLimitExceeded => "JSON nesting limit exceeded",
+            .InvalidPointer => "invalid JSON pointer",
+            .InvalidUtf8 => "invalid UTF-8",
+        }
+    }
+
+    -- Build context only after parsing fails. Pointer errors concern a
+    -- separate string, so never assign them a location in the document.
+    pub fn diagnose(self, input: str, .max_depth: usize = 64usize) -> JsonDiagnostic {
+        if not (self matches .InvalidPointer) {
+            var scanner = JsonScanner.new(input);
+            if scanner.diagnose(max_depth) is report? do { return report; }
+        }
+        JsonDiagnostic { syntax: self, message: self.message(), expected: "", location: null }
+    }
+
+
     pub pure fn to_deserialize_err(self) -> DeserializeErr {
         self match {
             .UnexpectedEof => DeserializeErr.UnexpectedEof,
@@ -37,6 +65,97 @@ impl JsonErr {
             .InvalidSurrogate or .InvalidUtf8 => DeserializeErr.InvalidUtf8,
             .TrailingCharacters => DeserializeErr.TrailingData,
             .DepthLimitExceeded => DeserializeErr.DepthLimitExceeded,
+        }
+    }
+}
+
+impl Display for JsonErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.message())
+    }
+}
+
+pub struct JsonLocation {
+    pub offset: u64,
+    pub line: u64,
+    pub column: u64,
+    pub found: ?u8,
+}
+
+derive Clone, Copy, Debug for JsonLocation;
+
+impl JsonLocation {
+    -- Offsets count bytes from zero. Columns count Unicode scalar values
+    -- from one. CRLF counts as a single line break.
+    pub fn at(input: str, offset: u64) -> Self {
+        let end = if offset < input.byte_length() { offset } else { input.byte_length() }
+        var i = 0u64;
+        var line = 1u64;
+        var column = 1u64;
+        var cr = false;
+        while i < end {
+            let b? = input.byte(i) else { break; }
+            if b == 13u8 or b == 10u8 {
+                if b != 10u8 or not cr { line += 1u64; }
+                column = 1u64;
+            } else if b < 128u8 or b >= 192u8 {
+                column += 1u64;
+            }
+            cr = b == 13u8;
+            i += 1u64;
+        }
+        Self { offset: end, line: line, column: column, found: input.byte(end) }
+    }
+}
+
+pub struct JsonDiagnostic {
+    pub syntax: ?JsonErr,
+    pub message: str,
+    pub expected: str,
+    pub location: ?JsonLocation,
+}
+
+derive Clone, Copy, Debug for JsonDiagnostic;
+
+impl JsonDiagnostic {
+    pub fn from_decode(input: str, err: DeserializeErr, .max_depth: usize = 64usize) -> Self {
+        let message = err match {
+            .UnexpectedEof => "unexpected end of JSON input",
+            .SyntaxError => "invalid JSON syntax",
+            .TypeMismatch => "JSON value does not match the target type",
+            .MissingField => "missing required field",
+            .DuplicateField => "duplicate field",
+            .UnknownField => "unknown field",
+            .NumericOverflow => "number is outside the target range",
+            .InvalidUtf8 => "invalid UTF-8",
+            .TrailingData => "trailing data after JSON value",
+            .DepthLimitExceeded => "JSON nesting limit exceeded",
+            .AllocFailed => "allocation failed while decoding JSON",
+            .Custom(_) => "custom JSON decoder failed",
+        }
+        if err matches .SyntaxError or .UnexpectedEof or .InvalidUtf8 or .TrailingData or .DepthLimitExceeded {
+            var scanner = JsonScanner.new(input);
+            if scanner.diagnose(max_depth) is report? do { return report; }
+        }
+        Self { syntax: null, message: message, expected: "", location: null }
+    }
+}
+
+impl Display for JsonDiagnostic {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.message.*)!;
+        if self.location.* is loc? do {
+            output.write_str(" at line ")!;
+            loc.line.fmt(output)!;
+            output.write_str(", column ")!;
+            loc.column.fmt(output)!;
+            output.write_str(" (byte ")!;
+            loc.offset.fmt(output)!;
+            output.write_byte(41u8)!;
+        }
+        if self.expected.* != "" {
+            output.write_str(", expected ")!;
+            output.write_str(self.expected.*)!;
         }
     }
 }
@@ -55,13 +174,7 @@ pub struct NumParseErrToDeserializeErrAdaptor {}
 
 impl HandleError<NumParseErr, !DeserializeErr T> for NumParseErrToDeserializeErrAdaptor where T {
     fn handle_error(*self, value: NumParseErr) -> !DeserializeErr T {
-        let mapped = value match {
-            .SyntaxError => DeserializeErr.SyntaxError,
-            .UnexpectedEof => DeserializeErr.UnexpectedEof,
-            .TypeMismatch => DeserializeErr.TypeMismatch,
-            .NumericOverflow => DeserializeErr.NumericOverflow,
-        }
-        error mapped
+        error num_err_as_deserialize_err(value)
     }
 }
 

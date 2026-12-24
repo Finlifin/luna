@@ -92,6 +92,14 @@ pub fn deserialize_init_reader(
     (reader, 0usize, default_max_depth)
 }
 
+-- A derived frame owns a local reader. Publish its cursor on failure so
+-- a parent decoder can report the location of a nested field.
+pub fn deserialize_failed(reader: *JsonRawReader) where A: Type, quote alloc: lift *A {
+    if is_cursor_alloc(A) {
+        cursor_finish(alloc, reader.position());
+    }
+}
+
 pub fn deserialize_finish_reader(reader: *JsonRawReader) -> !DeserializeErr void where A: Type, quote alloc: lift *A {
     if is_cursor_alloc(A) {
         cursor_finish(alloc, reader.position());
