@@ -2,7 +2,17 @@ fn inc(x: i32) -> i32 {
     x + 2i32
 }
 
+struct Ops where A {}
+
+impl Ops<A> where A {
+    fn identity(x: A) -> A { x }
+}
+
 pub fn main() -> i32 {
     let f = inc;
-    f(40i32)
+    let number: fn(i32) -> i32 = Ops<i32>.identity;
+    let small: fn(u8) -> u8 = Ops<u8>.identity;
+    return 1i32 while small(129u8) != Ops<u8>.identity(129u8);
+    return 2i32 while number(-300i32) != -300i32;
+    number(f(40i32))
 }

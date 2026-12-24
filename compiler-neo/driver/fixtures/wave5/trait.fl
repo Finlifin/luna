@@ -13,7 +13,53 @@ impl Read for Pair {
     }
 }
 
+trait Seed {}
+
+trait Code {
+    fn forward() -> i32;
+    fn number() -> i32 { 91i32 }
+}
+
+impl Code for T
+where T :- Seed
+{
+    fn forward() -> i32 { Self.number() }
+    fn number() -> i32 { 17i32 }
+}
+
+struct Data {}
+impl Seed for Data {}
+
+struct Specific {}
+impl Seed for Specific {}
+impl Code for Specific {
+    fn forward() -> i32 { 25i32 }
+    fn number() -> i32 { 26i32 }
+}
+
+struct Inherited {}
+impl Code for Inherited {
+    fn forward() -> i32 { Self.number() }
+}
+
+fn read_code(comptime S: Type) -> i32
+where requires S :- Seed
+{
+    S.number()
+}
+
+fn forward_code(comptime S: Type) -> i32
+where requires S :- Code
+{
+    S.forward()
+}
+
 pub fn main() -> u32 {
     let a = Pair { x: 2u32, y: 42u32 }
+    return 1u32 while read_code(Data) != 17i32;
+    return 2u32 while read_code(Specific) != 26i32;
+    return 3u32 while forward_code(Data) != 17i32;
+    return 4u32 while forward_code(Specific) != 25i32;
+    return 5u32 while forward_code(Inherited) != 91i32;
     a.get()
 }
