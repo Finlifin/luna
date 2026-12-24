@@ -325,7 +325,7 @@ where
                 and nested_loop_candidate(graph, nid, loop_rid)) {
                 candidates.try_push(nid)!;
             }
-            if op_may_mutate_state(hot.op) {
+            if op_may_mutate_state(hot.op) or hot.flags.is_volatile or hot.flags.has_dialect_ext {
                 out_writers.try_push(nid)!;
             }
         }
@@ -608,21 +608,24 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     null
 }
 
--- A post-tested theta runs at least once after entering its parent arm.
--- Move only its first memory access and keep it in that arm. A fault
--- therefore still follows the zero-trip test, and precedes the same
--- checked arithmetic. Verify the whole flat body for later clobbers.
-fn first_guarded_read(
+-- Entering a theta executes its body before testing the backedge.
+-- Stay in its immediate parent, below any entry test. Only advance
+-- through the mandatory prefix after the preceding loads have moved,
+-- preserving the order of faults. The caller checks the whole subtree
+-- for writes, opaque effects and volatile accesses before this walk.
+fn next_mandatory_read(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     rid: FlowRegionId,
     owner: FlowNodeId,
+    moved: Slice<u32>,
 ) -> ?FlowNodeId
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
     let row = graph.region_row(rid)?;
     let parent = row.parent?;
     let arm = graph.region_row(parent)?;
-    return null while arm.kind != .gamma or graph.op_of(arm.owner_node?) != FlowOpKind.gamma_branch;
+    return null while arm.kind != .fn_region
+        and (arm.kind != .gamma or graph.op_of(arm.owner_node?) != FlowOpKind.gamma_branch);
     let theta = graph.hot_row(owner)?;
     return null while theta.op != .theta_loop or theta.region != parent or theta.flags.is_dead
         or theta.flags.is_volatile or theta.flags.has_dialect_ext or not theta.flags.has_state_edge;
@@ -630,20 +633,18 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     return null while graph.packet_aux(ports, 0usize) != rid.raw_u32()
         or row.results.len_usize() != 1usize + row.args.len_usize()
         or ports.val_in.len != row.args.len;
-    var candidate: ?FlowNodeId = null;
     for pos in row.nodes.start_usize()..row.nodes.end_usize() {
         let id = FlowNodeId.new(graph.extra_word(pos)?)?;
         let hot = graph.hot_row(id)?;
-        continue while hot.flags.is_dead;
+        continue while hot.flags.is_dead or contains_u32(moved, id.raw_u32());
         return null while hot.region != rid or hot.flags.is_volatile or hot.flags.has_dialect_ext;
         if hot.op != .mem_load {
             return null while hot.flags.has_state_edge or not (hot.op.is_inline_const()
                 or (hot.op matches .int_binary or .int_unary or .scalar_cmp or .bool_logic
                     or .scalar_conv or .ptr_field or .ptr_elem or .float_unary or .float_binary));
-            return null while candidate.is_none() and not dce.is_pure_memory_transparent(graph, id, hot);
+            return null while not dce.is_pure_memory_transparent(graph, id, hot);
             continue;
         }
-        continue while candidate.is_some();
         let pkt = graph.decode_packet(id)?;
         return null while not hot.flags.has_state_edge or hot.flags.is_cold or hot.flags.no_trap
             or pkt.val_in.len != 1u32 or pkt.val_out_tys.len != 1u32 or pkt.aux.len != 2u32;
@@ -660,9 +661,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             }
             return null while not seen;
         }
-        candidate = id;
+        return id;
     }
-    candidate
+    null
 }
 
 fn try_hoist_body(
@@ -751,8 +752,8 @@ where
         -- Charge a must-execute scalar load against the live-ins,
         -- carried values and prior moves. Keep explicit pressure limits.
         let room = reserve.as(usize) + lrow.args.len_usize() + hoisted_in_loop.len() < pressure_cap.as(usize);
-        let first_read = if room and writers.is_empty() {
-            first_guarded_read(graph, loop_rid, owner_theta)
+        var first_read = if room and writers.is_empty() {
+            next_mandatory_read(graph, loop_rid, owner_theta, hoisted_in_loop.as_slice())
         } else { null }
         for ci in 0usize..cands.len() {
             let nid = cands[ci].*;
@@ -789,8 +790,8 @@ where
                     and not hot.flags.has_state_edge
                     and hot.flags.no_trap;
 
-            -- Speculative loads need no_trap. Only the first access
-            -- in a proven read-only post-tested body is mandatory.
+            -- Never speculate a potentially failing read past an
+            -- earlier operation that still executes inside the loop.
             let is_load_cand =
                 hot.op.code() == FlowOpKind.mem_load.code()
                     and not hot.flags.is_volatile
@@ -831,6 +832,12 @@ where
             hoisted_in_loop.try_push(nid.raw_u32())!;
             cur_pressure = cur_pressure.saturating_add(1u16);
             if is_load_cand {
+                if first_read == nid {
+                    let used = reserve.as(usize) + lrow.args.len_usize() + hoisted_in_loop.len();
+                    first_read = if used < pressure_cap.as(usize) {
+                        next_mandatory_read(graph, loop_rid, owner_theta, hoisted_in_loop.as_slice())
+                    } else { null }
+                }
                 report.separated_loads_hoisted += 1u32;
             } else {
                 report.pure_hoisted += 1u32;
