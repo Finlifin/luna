@@ -137,3 +137,59 @@ test invariant_bounds_guard_stays_after_observable_work {
         std.panic.assert_eq(g.region_row(fail).unwrap().parent.unwrap(), expected);
     }
 }
+
+test enclosing_integer_guards_preserve_order_and_operand_identity {
+    var pool = SemanticPool.new();
+    let ty = tests.test_type_bool(pool.ref);
+    let none = Slice<u32>.empty();
+    var g = FlowGraph.new(tests.test_phys_key(925u32), SymId.empty);
+    let x = g.alloc_region_arg_val().unwrap();
+    let bound = g.alloc_region_arg_val().unwrap();
+    let other = g.alloc_region_arg_val().unwrap();
+    let root = region(g.ref, .fn_region, null, [x.raw_u32(), bound.raw_u32(), other.raw_u32()].as_slice());
+    g.root_region = root;
+    let yes = region(g.ref, .gamma, root, none);
+    let no = region(g.ref, .gamma, root, none);
+    let cmp = node(g.ref, root, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.uge.code()].as_slice());
+    let guard = node(g.ref, root, .gamma_branch, ty, [value(cmp)].as_slice(),
+        [yes.raw_u32(), no.raw_u32()].as_slice());
+    let reverse = node(g.ref, no, .scalar_cmp, ty, [bound, x].as_slice(), [FlowCmpKind.ugt.code()].as_slice());
+    let equal = node(g.ref, no, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.eq.code()].as_slice());
+    let signed = node(g.ref, no, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.slt.code()].as_slice());
+    let changed = node(g.ref, no, .scalar_cmp, ty, [x, other].as_slice(), [FlowCmpKind.ult.code()].as_slice());
+    set_region(g.ref, root, null, [cmp.raw_u32(), guard.raw_u32()].as_slice(), [value(guard).raw_u32()].as_slice());
+    set_region(g.ref, yes, guard, none, [value(cmp).raw_u32()].as_slice());
+    set_region(g.ref, no, guard, [reverse.raw_u32(), equal.raw_u32(), signed.raw_u32(), changed.raw_u32()].as_slice(),
+        [value(reverse).raw_u32()].as_slice());
+    lower_iir.verify_flow_graph(g.ref).unwrap();
+    std.panic.assert_eq(dce.dominated_guard_constant(g.ref, no, value(reverse)).unwrap(), 1u64);
+    std.panic.assert_eq(dce.dominated_guard_constant(g.ref, no, value(equal)).unwrap(), 0u64);
+    std.panic.assert(dce.dominated_guard_constant(g.ref, no, value(signed)).is_none());
+    std.panic.assert(dce.dominated_guard_constant(g.ref, no, value(changed)).is_none());
+}
+
+test repeated_guard_depends_on_the_nonreturning_arm {
+    var pool = SemanticPool.new();
+    let ty = tests.test_type_bool(pool.ref);
+    let none = Slice<u32>.empty();
+    var g = FlowGraph.new(tests.test_phys_key(926u32), SymId.empty);
+    let x = g.alloc_region_arg_val().unwrap();
+    let bound = g.alloc_region_arg_val().unwrap();
+    let root = region(g.ref, .fn_region, null, [x.raw_u32(), bound.raw_u32()].as_slice());
+    g.root_region = root;
+    let yes = region(g.ref, .gamma, root, none);
+    let no = region(g.ref, .gamma, root, none);
+    let cmp = node(g.ref, root, .scalar_cmp, ty, [x, bound].as_slice(), [FlowCmpKind.ult.code()].as_slice());
+    let guard = action(g.ref, root, .gamma_branch, ty, [value(cmp)].as_slice(), [yes.raw_u32(), no.raw_u32()].as_slice());
+    let check = node(g.ref, root, .scalar_cmp, ty, [bound, x].as_slice(), [FlowCmpKind.ule.code()].as_slice());
+    set_region(g.ref, root, null, [cmp.raw_u32(), guard.raw_u32(), check.raw_u32()].as_slice(),
+        [value(check).raw_u32()].as_slice());
+    set_region(g.ref, yes, guard, none, none);
+    set_region(g.ref, no, guard, none, none);
+    std.panic.assert(dce.dominated_guard_constant(g.ref, root, value(check), .before = check).is_none());
+    let trap = action(g.ref, no, .runtime_trap, ty, Slice<FlowValId>.empty(), none);
+    set_region(g.ref, no, guard, [trap.raw_u32()].as_slice(), none);
+    lower_iir.verify_flow_graph(g.ref).unwrap();
+    std.panic.assert_eq(dce.dominated_guard_constant(g.ref, root, value(check), .before = check).unwrap(), 0u64);
+    std.panic.assert(dce.dominated_guard_constant(g.ref, root, value(check), .before = guard).is_none());
+}

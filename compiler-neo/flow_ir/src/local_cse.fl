@@ -131,6 +131,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 clean = false;
                 break;
             }
+            -- A failing bounds arm does not reach the join. It cannot
+            -- disturb reads on the continuing path.
+            break while hot.op == .runtime_trap and not hot.flags.is_volatile;
             -- Pure scalar computations in an arm do not clobber a
             -- dominating read. Keep their evaluation (including traps)
             -- in place. Only number addresses and memory reads here.
