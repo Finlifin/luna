@@ -7663,6 +7663,66 @@ test forward_labels_share_offsets_without_skipping_edge_copies {
     }
 }
 
+test mixed_direction_jump_chains_keep_a_bound_label_for_cycles {
+    for mode in 0usize..3usize {
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let mid = f.add_block().unwrap();
+        let back = f.add_block().unwrap();
+        let exit = f.add_block().unwrap();
+        let cycle = mode == 1usize;
+        let transfer = mode == 2usize;
+        let target = if cycle { back } else { exit }
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        let a = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(back)].as_slice(), .flags = term).unwrap();
+        let b = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(target)].as_slice(), .flags = term).unwrap();
+        let c = f.push_inst(X86MachOp.jmp.code(),
+            [MachOperand.branch_target(mid)].as_slice(), .flags = term).unwrap();
+        let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        var incoming = Vec<MachBlockId>.new();
+        incoming.push(entry);
+        if cycle { incoming.push(mid); }
+        f.set_block_contents(entry, [a].as_slice(), regs, [back].as_slice(), blocks, regs).unwrap();
+        f.set_block_contents(mid, [b].as_slice(), regs, [target].as_slice(), [back].as_slice(), regs).unwrap();
+        f.set_block_contents(back, [c].as_slice(), regs, [mid].as_slice(), incoming.as_slice(), regs).unwrap();
+        incoming.clear();
+        if not cycle { incoming.push(mid); }
+        f.set_block_contents(exit, [ret].as_slice(), regs, blocks, incoming.as_slice(), regs).unwrap();
+        if transfer {
+            f.record_edge_copy(EdgeCopy {
+                from_block: back, to_block: mid,
+                src: PhysLoc.from_reg(PReg.gp(1u8).unwrap()),
+                dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
+                reg_class: RegClass.gpr64,
+            });
+        }
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary,
+            target: RegTargetConfig.x86_64_flurry_fast(), features: IsaFeatureMask.x86_64_v3(),
+        }).unwrap();
+        let m = out.product.header.bb_layout.get(mid.index()).unwrap();
+        let r = out.product.header.bb_layout.get(back.index()).unwrap();
+        let e = out.product.header.bb_layout.get(exit.index()).unwrap();
+        std.panic.assert_eq(m.byte_len, 0u32);
+        std.panic.assert_eq(r.byte_len != 0u32, cycle or transfer);
+        std.panic.assert_eq(m.rel_offset, if cycle { r.rel_offset } else { e.rel_offset });
+        std.panic.assert_eq(r.rel_offset == e.rel_offset, not cycle and not transfer);
+        if cycle {
+            if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+                let bytes = sections.get_ref(0usize).unwrap().bytes.as_slice();
+                let pc = r.rel_offset.as(usize);
+                std.panic.assert_eq(bytes[pc].*, 0xEBu8);
+                std.panic.assert_eq(bytes[pc + 1usize].*, 0xFEu8);
+            } else { std.panic.panic("expected native sections"); }
+        }
+    }
+}
+
 test perf_single_branch_macro_fused_loop_latch_hoist {
     let key = make_test_cgu_key();
     let target = RegTargetConfig.x86_64_flurry_fast();

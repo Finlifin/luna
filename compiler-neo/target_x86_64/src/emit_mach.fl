@@ -141,7 +141,6 @@ derive Copy, Clone for BlockPlacement;
 
 -- Redirect a jump-only label only if control cannot enter implicitly,
 -- and resolving the label would skip neither edits nor edge copies.
--- Forward edges form an acyclic graph, resolved in one backward scan.
 fn forwarding_target(
     func: *MachFunc<.A = FA, .allocator = fa>,
     index: Slice<usize>,
@@ -162,7 +161,7 @@ where
     let ops = func.inst_operands(end);
     return null while ops.len() != 1usize;
     let to? = ops[0usize].*.as_block() else { return null; }
-    return null while to.index() <= bi or to.index() >= func.block_count();
+    return null while to.index() == bi or to.index() >= func.block_count();
     let previous = func.block_inst_slice(MachBlockId.from_index(bi - 1usize).unwrap());
     return null while previous.is_empty();
     let tail = func.inst_row(previous[previous.len() - 1usize].*).unwrap();
@@ -172,6 +171,27 @@ where
         or has_non_noop_edit_at(func, index, block, 0usize, false)
         or has_edge_copies_for(func, block, to);
     to.index()
+}
+
+-- The alias forest is built one outgoing jump at a time. Path halving
+-- keeps mixed forward/backward chains cheap without recursive walks.
+fn label_root(
+    placement: *Vec<BlockPlacement, .A = A, .allocator = alloc>,
+    start: usize,
+) -> usize
+where A :- Allocator, quote alloc: lift *A
+{
+    var at = start;
+    var row = placement.get(at).unwrap();
+    while row.destination != at {
+        let parent = placement.get(row.destination).unwrap();
+        return row.destination while parent.destination == row.destination;
+        row.destination = parent.destination;
+        placement.set(at, row);
+        at = row.destination;
+        row = placement.get(at).unwrap();
+    }
+    at
 }
 
 fn try_emit_edge_copies_for(
@@ -1223,18 +1243,28 @@ where
     for i in 0usize..n_blocks {
         placement.try_push(BlockPlacement { destination: i, following: n_blocks, trap: false })!;
     }
+    -- Each unprocessed block is still a root, even if earlier jumps
+    -- already target it. Keep the closing jump of a cycle so an infinite
+    -- loop always retains a real instruction and a bound target label.
+    for bi in 0usize..n_blocks {
+        var entry = placement.get(bi).unwrap();
+        if forwarding_target(func, index.as_slice(), bi) is to? do {
+            entry.destination = label_root(placement.ref, to);
+        } else if detached_trap(func, bi) {
+            entry.trap = true;
+        }
+        placement.set(bi, entry);
+    }
     var following = n_blocks;
     var rev = n_blocks;
     while rev > 0usize {
         rev -= 1usize;
         var entry = placement.get(rev).unwrap();
         entry.following = following;
-        if forwarding_target(func, index.as_slice(), rev) is to? do {
-            entry.destination = placement.get(to).unwrap().destination;
-            bb_labels.set(rev, bb_labels.get(to).unwrap());
-        } else if detached_trap(func, rev) {
-            entry.trap = true;
-        } else {
+        if entry.destination != rev {
+            entry.destination = label_root(placement.ref, entry.destination);
+            bb_labels.set(rev, bb_labels.get(entry.destination).unwrap());
+        } else if not entry.trap {
             following = rev;
         }
         placement.set(rev, entry);
