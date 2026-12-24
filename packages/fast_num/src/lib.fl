@@ -1675,9 +1675,8 @@ unsafe fn try_parse_decimal_pext_bits(pos: *u8, end: *u8, out_bits: *u64) -> ?*u
     let non_dig = swar_non_digit_mask8(sub);
     let dot_bits = (ctz64(non_dig)'bitvec and 56u64'bitvec).as(u64);
     let dot_sh = dot_bits'bitvec[0..32].as(u32);
-    if dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 46u8 or (sub'bitvec[0..8].as(u8) == 0u8 and dot_bits > 8u64) {
-        return null;
-    }
+    return null while dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 0x2Eu8;
+    return null while dot_bits > 8u64 and sub'bitvec[0..8].as(u8) == 0u8;
     let end_bits = (ctz64(blsr64(non_dig))'bitvec and 120u64'bitvec).as(u64);
     let f_bytes = end_bits.wrapping_sub(dot_bits).wrapping_sub(8u64);
     return null while f_bytes == 0u64;
@@ -1977,11 +1976,14 @@ pub unsafe fn parse_u32_fast_inline(pos: *u8, end: *u8, out: *u32) -> &pos ?*u8 
 ^inline_always
 pub unsafe fn parse_i64_fast_inline(pos: *u8, end: *u8, out: *i64) -> &pos ?*u8 {
     return null while end.byte_diff(pos) < 10usize;
-    let w_a = pos.read_padding(0, u64, .aligned = false);
-    let w_b = pos.read_padding(1, u64, .aligned = false);
-    let neg = w_a'bitvec[0..8].as(u8) == 45u8;
-    let dig_start = pos.padding_add(if neg { 1usize } else { 0usize });
-    let sub0 = swar_sub_zero8(if neg { w_b } else { w_a });
+    -- Both loads are in bounds even with a sign and a delimiter.
+    -- Keep the loads independent of the sign test.
+    let word = pos.read_padding(0, u64, .aligned = false);
+    let signed = pos.read_padding(1, u64, .aligned = false);
+    let neg = word'bitvec[0..8].as(u8) == 0x2Du8;
+    let dig_start = pos.padding_add(neg.select(1usize, 0usize));
+    let w = if neg { signed } else { word }
+    let sub0 = swar_sub_zero8(w);
     let nd_bits = (ctz64(swar_non_digit_mask8(sub0))'bitvec and 120u64'bitvec).as(u64);
     return null while nd_bits == 0u64 or (sub0'bitvec[0..8].as(u8) == 0u8 and nd_bits > 8u64);
     let acc = swar_fold_8digits(sub0.wrapping_shl(64u32.wrapping_sub(nd_bits'bitvec[0..32].as(u32))));
@@ -2009,24 +2011,26 @@ unsafe fn parse_f64_long_after_w(p: *u8, end: *u8, neg: bool, sub: u64, dot_bits
 ^inline_always
 pub unsafe fn parse_f64_fast_inline(pos: *u8, end: *u8, out: *f64) -> &pos ?*u8 {
     return null while end.byte_diff(pos) < 10usize;
-    let w0 = pos.read_padding(0, u64, .aligned = false);
-    let w1 = pos.read_padding(1, u64, .aligned = false);
-    let neg = w0'bitvec[0..8].as(u8) == 45u8;
-    let p = pos.padding_add(if neg { 1usize } else { 0usize });
-    let w = if neg { w1 } else { w0 }
+    -- Both loads are in bounds even with a sign and a delimiter.
+    -- Keep the loads independent of the sign test.
+    let word = pos.read_padding(0, u64, .aligned = false);
+    let signed = pos.read_padding(1, u64, .aligned = false);
+    let neg = word'bitvec[0..8].as(u8) == 0x2Du8;
+    let p = pos.padding_add(neg.select(1usize, 0usize));
+    let w = if neg { signed } else { word }
     let sub = swar_sub_zero8(w);
     let non_dig = swar_non_digit_mask8(sub);
     let dot_bits = (ctz64(non_dig)'bitvec and 56u64'bitvec).as(u64);
     let dot_sh = dot_bits'bitvec[0..32].as(u32);
-    if dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 46u8 or (sub'bitvec[0..8].as(u8) == 0u8 and dot_bits > 8u64) {
-        return null;
-    }
+    return null while dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 0x2Eu8;
+    return null while dot_bits > 8u64 and sub'bitvec[0..8].as(u8) == 0u8;
     let end_bits = (ctz64(blsr64(non_dig))'bitvec and 120u64'bitvec).as(u64);
     let f_bytes = end_bits.wrapping_sub(dot_bits).wrapping_sub(8u64);
     let end_p = p.padding_add(end_bits.wrapping_shr(3u32).as(usize));
-    if f_bytes == 0u64 or not is_fast_num_delim(end_p.*) {
-        return parse_f64_long_after_w(p, end, neg, sub, dot_bits, out) while end_bits == 64u64 and f_bytes > 0u64;
-        return null;
+    return null while f_bytes == 0u64;
+    if not is_fast_num_delim(end_p.*) {
+        return null while end_bits != 64u64;
+        return parse_f64_long_after_w(p, end, neg, sub, dot_bits, out);
     }
     let merged = swar_remove_dot(sub, dot_sh).wrapping_shl(64u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)));
     let mant = swar_fold_8digits(merged);

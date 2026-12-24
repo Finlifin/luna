@@ -47,3 +47,21 @@ test integer_prefix_consumes_only_digits {
     std.panic.assert(used == 3usize);
     std.panic.assert(unsafe { fast_num.parse_int_prefix(f64, start, end) } matches error .TypeMismatch);
 }
+
+test inline_number_delimiters_and_rollback {
+    var input = std.string.String.from_str("-123.125,456789");
+    let mut_start = unsafe { input.as_str().ptr() };
+    let end = unsafe { mut_start.padding_add(input.as_str().len()) }
+    var value = 0.0f64;
+    let next? = unsafe { fast_num.parse_f64_fast_inline(mut_start, end, value.ref) } else { std.process.abort() }
+    std.panic.assert(value == -123.125f64 and unsafe { next.* } == 44u8);
+
+    var invalid = std.string.String.from_str("-01.25,456789");
+    let start = unsafe { invalid.as_str().ptr() };
+    let limit = unsafe { start.padding_add(invalid.as_str().len()) }
+    std.panic.assert(unsafe { fast_num.parse_f64_fast_inline(start, limit, value.ref) } matches null);
+    std.panic.assert(value == -123.125f64);
+    var integer = 81i64;
+    std.panic.assert(unsafe { fast_num.parse_i64_fast_inline(start, limit, integer.ref) } matches null);
+    std.panic.assert(integer == 81i64);
+}

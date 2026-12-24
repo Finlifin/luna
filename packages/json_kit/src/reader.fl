@@ -12,7 +12,6 @@ use std.mem.{AllocErr, Allocator, DefaultAllocator, Id, Layout, RawBlock}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
 use std.text.encode_utf8_raw;
-use writer.{find_json_escape_fast, swar_escape_mask}
 
 {-
     Single-pass direct raw-pointer RFC 8259 JSON reader (`JsonRawReader`) and
@@ -242,6 +241,11 @@ pub unsafe fn skip_ws_ptr(p_in: *u8, e: *u8) -> &p_in *u8 {
         }
     }
     skip_ws_ptr_slow(p, e)
+}
+
+^cold
+unsafe fn scan_string_clean_tail(start: *u8, end: *u8) -> &start *u8 {
+    start.padding_add(simd_json.find_json_escape(start.addr(), end.byte_diff(start)))
 }
 
 ^cold
@@ -1038,25 +1042,21 @@ impl JsonRawReader {
             let m64 = simd_json.find_json_escape_mask_64(start.addr());
             return start.padding_add(cttz_usize(m64)) while m64 != 0;
             let tail = start.padding_add(64);
-            return tail.padding_add(simd_json.find_json_escape(tail.addr(), rem.wrapping_sub(64)));
+            return scan_string_clean_tail(tail, e);
         }
         scan_string_clean_end_short(start, e)
     }
 
-    {-
-        Ultra-compact zero-sret inline unescaped string scanner (<= 63 bytes).
-        Expects `'"'` at `p`. Returns `null` on escapes, >= 64B strings, or near-EOF.
-    -}
+    -- [p, e) must be a readable UTF-8 range. An escape or a control
+    -- byte leaves the caller's output untouched for the full decoder.
+    ^inline_always
     pub unsafe fn try_scan_clean_string_inline(p: *u8, e: *u8, out_len: *usize) -> &p ?*u8 {
-        return null while e.byte_diff(p) < 65 or p.* != 34;
-        let start = p.padding_add(1);
-        let m64 = simd_json.find_json_escape_mask_64(start.addr());
-        return null while m64 == 0;
-        let tz = cttz_usize(m64);
-        let hit = start.padding_add(tz);
-        return null while hit.* != 34;
-        out_len.* = tz;
-        hit.padding_add(1)
+        return null while e.byte_diff(p) < 2usize or p.* != 0x22u8;
+        let start = p.padding_add(1usize);
+        let hit = Self.scan_string_clean_end(start, e);
+        return null while hit == e or hit.* != 0x22u8;
+        out_len.* = hit.byte_diff(start);
+        hit.padding_add(1usize)
     }
 
     ^inline_always
@@ -1227,19 +1227,16 @@ impl JsonRawReader {
     unsafe fn try_scan_key_colon_fast(p0: *u8, e: *u8, out_start: *?NonNull<u8>, out_len: *usize) -> ?*u8 {
         return null while e.byte_diff(p0) < 18;
         let start = p0.padding_add(1);
-        let m0 = swar_escape_mask(start.read_padding(0, u64, .aligned = false));
-        let tz: usize = if m0 != 0 {
-            cttz_usize(m0).wrapping_shr(3)
+        -- The guard includes both the opening quote and a byte after
+        -- the last lane, so the colon check is in bounds.
+        let mask = simd_json.find_json_escape_mask_16(start.addr());
+        let tz = if mask != 0u32 {
+            mask.trailing_zeros().as(usize)
         } else {
-            let m1 = swar_escape_mask(start.read_padding(8, u64, .aligned = false));
-            if m1 != 0 {
-                8usize.wrapping_add(cttz_usize(m1).wrapping_shr(3))
-            } else {
-                return null while e.byte_diff(start) < 81;
-                let m64 = simd_json.find_json_escape_mask_64(start.padding_add(16).addr());
-                return null while m64 == 0;
-                16usize.wrapping_add(cttz_usize(m64))
-            }
+            return null while e.byte_diff(start) < 81usize;
+            let next = simd_json.find_json_escape_mask_64(start.padding_add(16usize).addr());
+            return null while next == 0u64;
+            16usize.wrapping_add(cttz_usize(next))
         }
         let hit = start.padding_add(tz);
         return null while hit.* != 34;
@@ -1266,6 +1263,14 @@ impl JsonRawReader {
                 and system(),
     {
         let e = self.end.*;
+        inline if expect_comma {
+            let cur = self.pos.*;
+            if unsafe { e.byte_diff(cur) >= 19usize and cur.* == 44u8 and cur.padding_add(1usize).* == 34u8 } {
+                let np? = unsafe { JsonRawReader.try_scan_key_colon_fast(cur.padding_add(1usize), e, out_start, out_len) } else { return -1; }
+                self.pos.* = np;
+                return 1;
+            }
+        }
         var p = unsafe { skip_ws_ptr(self.pos.*, e) }
         return -1 while unsafe { e.byte_diff(p) } == 0;
         let b = unsafe { p.* }

@@ -582,35 +582,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let avail = unsafe { e.byte_diff(p) }
-    if avail < 65usize or unsafe { p.* } != 34u8 {
-        return null;
-    }
+    -- The reader validates the quote and the entire clean UTF-8 span
+    -- before we allocate or publish an initialized String.
+    var len = 0usize;
+    let next_p? = unsafe { JsonRawReader.try_scan_clean_string_inline(p, e, len.ref) } else { return null; }
     let start = unsafe { p.padding_add(1usize) }
-    let body_avail = avail.wrapping_sub(1usize);
-    var cur_off: usize = 0usize;
-    var len: usize = 0usize;
-    var found = false;
-    while cur_off + 64usize <= body_avail {
-        let m64 = unsafe { simd_json.find_json_escape_mask_64(start.padding_add(cur_off).addr()) }
-        if m64 != 0u64 {
-            let tz: usize = inline if simd.x86.has_bmi1() {
-                unsafe { simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize) }
-            } else {
-                m64.trailing_zeros().as(usize)
-            }
-            len = cur_off.wrapping_add(tz);
-            found = true;
-            break;
-        }
-        cur_off = cur_off.wrapping_add(64usize);
-    }
-    return null while not found;
-    let hit = unsafe { start.padding_add(len) }
-    if unsafe { hit.* } != 34u8 {
-        return null;
-    }
-    let next_p = unsafe { hit.padding_add(1usize) }
     if len == 0usize {
         unsafe {
             out.write_ptr(String<.A = A, .allocator = alloc>.new());
@@ -660,25 +636,14 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if unsafe { e.byte_diff(p) } < 65usize or unsafe { p.* } != 34u8 {
-        return null;
-    }
-    let start = unsafe { p.padding_add(1usize) }
-    let m64 = unsafe { simd_json.find_json_escape_mask_64(start.addr()) }
-    return null while m64 == 0u64;
-    let tz: usize = inline if simd.x86.has_bmi1() {
-        unsafe { simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize) }
-    } else {
-        m64.trailing_zeros().as(usize)
-    }
-    let hit = unsafe { start.padding_add(tz) }
-    if unsafe { hit.* } != 34u8 {
-        return null;
-    }
+    var len = 0usize;
+    let next? = unsafe { JsonRawReader.try_scan_clean_string_inline(p, e, len.ref) } else { return null; }
+    -- The borrowed bytes lie between two verified quotes in the input.
     unsafe {
-        out.write_ptr(JsonStr<.A = A, .allocator = alloc>.from_borrowed_raw(start.addr(), tz));
+        let start = p.padding_add(1usize);
+        out.write_ptr(JsonStr<.A = A, .allocator = alloc>.from_borrowed_raw(start.addr(), len));
     }
-    unsafe { hit.padding_add(1usize) }
+    next
 }
 
 impl JsonDecode for JsonStr<.A = A, .allocator = alloc>
