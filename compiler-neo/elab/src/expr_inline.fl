@@ -59,6 +59,23 @@ fn closed_instance_type(pool: *SemanticPool, t: TypeRef, .allow_rigid_env: bool 
     closed_instance_term(pool, t.core, t.env, 0u32, 0u32, allow_rigid_env)
 }
 
+-- A normalized instance fixes the runtime identities of its type
+-- arguments. They are still abstract during declaration checking.
+fn closed_trait_application(
+    pool: *SemanticPool,
+    subject: TypeRef,
+    args: Slice<TypeRef>,
+    normalized: bool,
+) -> bool {
+    return false while not closed_instance_type(pool, subject, .allow_rigid_env = normalized);
+    for i in 0usize..args.len() {
+        let arg = args[i].*;
+        return false while pool.sort(arg.core) == .runtime_val
+            or not closed_instance_type(pool, arg, .allow_rigid_env = normalized);
+    }
+    true
+}
+
 impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- A selector is evaluated at comptime, but asks for evidence in
     -- the phase of the branch. Preserve its proposition during open
@@ -96,13 +113,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             -- A miss only proves absence for a closed application. Preserve
             -- each actual's own origin map, and defer an open selector until
             -- the enclosing body is instantiated.
-            var closed = closed_instance_type(fc.pool, subject, .allow_rigid_env = false);
-            for i in 0usize..values.len() {
-                let arg = values.get(i).unwrap();
-                closed = closed and fc.pool.sort(arg.core) != .runtime_val
-                    and closed_instance_type(fc.pool, arg, .allow_rigid_env = false);
-            }
-            if closed {
+            if closed_trait_application(fc.pool, subject, values.as_slice(), self.unit.*.normalized_instance.*) {
                 return self.emit(n, RawOp.lit_bool, 0u64, result);
             }
             return error ElabErr.UnresolvedMandatoryObligation while not self.staging.*;
@@ -862,6 +873,22 @@ test open_selectors_keep_comptime_parameters_but_reject_runtime_inputs {
                 )
                 matches error _,
         );
+}
+
+test normalized_trait_selectors_preserve_runtime_origins {
+    var pool = SemanticPool.new();
+    let decl = luna_base.DeclId.new(1u32).unwrap();
+    let holes = [pool.runtime_hole(0u16)];
+    let nominal = pool.application(RawTermTag.nominal, decl, holes.as_slice());
+    let origins = [luna_pool.RuntimeAtom.local_slot(2u32)];
+    let subject = TypeRef.with_env(nominal, pool.intern_env(origins.as_slice()));
+    let args = [subject];
+    let empty = Slice<TypeRef>.empty();
+    std.panic.assert(not closed_trait_application(pool.ref, subject, empty, false));
+    std.panic.assert(closed_trait_application(pool.ref, subject, empty, true));
+    std.panic.assert(not closed_trait_application(pool.ref, ty(nominal), empty, true));
+    std.panic.assert(not closed_trait_application(pool.ref, ty(TermId.ty_u8), args.as_slice(), false));
+    std.panic.assert(closed_trait_application(pool.ref, ty(TermId.ty_u8), args.as_slice(), true));
 }
 
 test inline_trait_conditions_select_in_the_branch_phase {
