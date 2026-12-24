@@ -1965,6 +1965,141 @@ where
         }
     }
 
+    fn try_join_word_bits(
+        *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        op: X86MachOp, source: VReg, rhs: MachOperand,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        let out = self.func.try_new_vreg(.gpr64)! { _ => return error X86CodegenErr.MachIrFailure, }
+        var flags = MachInstFlags.empty();
+        flags.is_two_addr = true;
+        flags.is_commutable = op == .or_rr64;
+        flags.defs_flags = true;
+        let id = self.func.try_push_inst(op.code(), [
+            MachOperand.def_reg(out, .gpr64), MachOperand.tied_use(source, .gpr64, 0u8), rhs,
+        ].as_slice(), .flags = flags)! { _ => return error X86CodegenErr.MachIrFailure, }
+        insts.try_push(id)!;
+        out
+    }
+
+    -- The private payload is written once, in order, then copied to
+    -- an immediately returned wrapper. Bypass both materializations
+    -- when the final word is a sequence of narrow integer fields.
+    fn try_pack_wrapped_return(
+        *self, graph: *FlowGraph<.A = FA, .allocator = fa>, bb: *IselBlockBuilder<A, alloc>,
+        row: FlowRegionRow, ni: usize, slot: FlowValId, size: u32,
+    ) -> ![AllocErr, X86CodegenErr] bool
+    where FA: Type, requires FA :- Allocator, quote fa: lift *FA,
+    {
+        let stores = row.nodes.len_usize() - ni - 2usize;
+        let prefix = (size / 8u32 - 1u32).as(usize);
+        return false while size % 8u32 != 0u32 or size > 24u32
+            or stores < prefix + 2usize or stores > prefix + 8usize
+            or self.node_use_count.get(slot.slot_index()) != stores.as(u32) + 1u32;
+        let first = row.nodes.start_usize() + ni;
+        let base = FlowNodeId.from_index(slot.slot_index()).unwrap();
+        let obj = graph.hot_row(base).unwrap();
+        return false while obj.flags.is_dead or obj.flags.is_packet or obj.flags.is_volatile
+            or obj.flags.has_dialect_ext or not graph.env_of(base).unwrap().is_empty();
+        let wrap = FlowNodeId.new(graph.extra_word(first + stores).unwrap()).unwrap();
+        let exit = FlowNodeId.new(graph.extra_word(first + stores + 1usize).unwrap()).unwrap();
+        return false while graph.op_of(wrap) != FlowOpKind.err_wrap or graph.op_of(exit) != FlowOpKind.early_exit;
+        let val = FlowValId.out_at(wrap.raw_u32()).unwrap();
+        let mirrored = row.parent.is_none() and row.results.len_usize() == 1usize
+            and graph.extra_word(row.results.start_usize()) == val.raw_u32();
+        let packet? = graph.decode_packet(wrap) else { return false; }
+        let ret? = graph.decode_packet(exit) else { return false; }
+        let tag? = graph.packet_aux(packet, 0usize) else { return false; }
+        let total = size + 8u32;
+        return false while self.node_use_count.get(wrap.index()) != mirrored.select(2u32, 1u32)
+            or packet.val_in.len_usize() != 1usize or graph.packet_val_in(packet, 0usize) != slot
+            or graph.packet_aux(packet, 1usize) != size or graph.err_wrap_slot_bytes(packet) != total
+            or ret.val_in.len_usize() != 1usize or graph.packet_val_in(ret, 0usize) != val
+            or graph.packet_aux(ret, 0usize) != FLOW_RET_ABI_GPRS or graph.packet_aux(ret, 1usize) != total
+            or graph.packet_aux(ret, 2usize) != total or self.abi.private_result_words(total) != prefix + 2usize;
+        let chain? = graph.packet_state_in(packet, 0usize) else { return false; }
+        var fields = Vec<VReg, .A = A, .allocator = alloc>.new();
+        var widths = Vec<u32, .A = A, .allocator = alloc>.new();
+        var end = 0u32;
+        for k in 0usize..(stores + 2usize) {
+            let id = FlowNodeId.new(graph.extra_word(first + k).unwrap()).unwrap();
+            let hot = graph.hot_row(id).unwrap();
+            let pkt? = graph.decode_packet(id) else { return false; }
+            return false while hot.flags.is_dead or hot.flags.is_volatile or hot.flags.has_dialect_ext
+                or not graph.env_of(id).unwrap().is_empty() or pkt.state_in.len_usize() != 1usize
+                or graph.packet_state_in(pkt, 0usize) != chain or pkt.state_out.len_usize() != 1usize
+                or graph.packet_state_out(pkt, 0usize) != chain;
+            continue while k >= stores;
+            let width? = graph.packet_aux(pkt, 1usize) else { return false; }
+            return false while hot.op != .mem_store or pkt.val_in.len_usize() != 2usize
+                or not pkt.val_out_tys.is_empty() or graph.packet_val_in(pkt, 0usize) != slot
+                or pkt.aux.len_usize() != 2usize or graph.packet_aux(pkt, 0usize) != end
+                or (k < prefix and width != 8u32)
+                or (k >= prefix and width != 1u32 and width != 2u32 and width != 4u32);
+            let source = graph.packet_val_in(pkt, 1usize).unwrap();
+            let reg? = self.lookup_existing_val_vreg(source) else { return false; }
+            return false while source == slot or self.func.vreg_class(reg) != RegClass.gpr64;
+            end += width;
+            fields.try_push(reg)!;
+            widths.try_push(width)!;
+        }
+        return false while end > size;
+        let addr? = self.lookup_existing_val_vreg(slot) else { return false; }
+        var tail: ?VReg = null;
+        let bits = (end - (size - 8u32)) * 8u32;
+        if bits < 64u32 {
+            let tail_word = self.func.try_new_vreg(.gpr64)! { _ => return error X86CodegenErr.MachIrFailure, }
+            -- Keep the exact final-word read of the private payload.
+            -- Only the untouched high bytes contribute. No newly
+            -- written field depends on a partial-store reload.
+            var flags = MachInstFlags.empty();
+            flags.has_mem_read = true;
+            let load = self.func.try_push_inst(X86MachOp.mov_rm64.code(), [
+                MachOperand.def_reg(tail_word, .gpr64), MachOperand.use_reg(addr, .gpr64),
+                MachOperand.imm_i32(size.as(i32) - 8i32),
+            ].as_slice(), .flags = flags, .mem_chain = chain.raw_u32().as(u16))! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb.insts.try_push(load)!;
+            if bits < 32u32 {
+                tail = self.try_join_word_bits(bb.insts, .and_ri32, tail_word,
+                    MachOperand.imm_i32(u32.MAX.wrapping_shl(bits)'bitvec.as(i32)))!;
+            } else {
+                let count = MachOperand.imm_i32(bits.as(i32));
+                let hi = self.try_join_word_bits(bb.insts, .shr_ri8, tail_word, count)!;
+                tail = self.try_join_word_bits(bb.insts, .shl_ri8, hi, count)!;
+            }
+        }
+        var shift = 0u32;
+        for k in prefix..stores {
+            let op = widths[k].* match {
+                1u32 => X86MachOp.movzx_r64_r8,
+                2u32 => X86MachOp.movzx_r64_r16,
+                _ => X86MachOp.mov_rr32,
+            }
+            let low = self.func.try_new_vreg(.gpr64)! { _ => return error X86CodegenErr.MachIrFailure, }
+            let zext_id = self.func.try_push_inst(op.code(), [
+                MachOperand.def_reg(low, .gpr64), MachOperand.use_reg(fields[k].*, .gpr64),
+            ].as_slice())! { _ => return error X86CodegenErr.MachIrFailure, }
+            bb.insts.try_push(zext_id)!;
+            let shifted = if shift == 0u32 { low } else {
+                self.try_join_word_bits(bb.insts, .shl_ri8, low, MachOperand.imm_i32(shift.as(i32)))!
+            }
+            if tail is prior? do {
+                tail = self.try_join_word_bits(bb.insts, .or_rr64, prior, MachOperand.use_reg(shifted, .gpr64))!;
+            } else {
+                tail = shifted;
+            }
+            shift += widths[k].* * 8u32;
+        }
+        let code = self.try_emit_load_imm64(bb.insts, tag.as(u64))!;
+        var regs = Vec<VReg, .A = A, .allocator = alloc>.new();
+        regs.try_push(code)!;
+        for k in 0usize..prefix { regs.try_push(fields[k].*)!; }
+        regs.try_push(tail.unwrap())!;
+        self.try_emit_return_words(bb, regs.as_slice())!;
+        true
+    }
+
     -- Forward full-word construction directly to the ABI. A root
     -- result can mirror the explicit exit. Any other use, intervening
     -- operation, partial store or volatile access keeps the memory path.
@@ -1982,6 +2117,9 @@ where
         return false while not slot.is_node_out() or graph.packet_aux(store, 0usize) != 0u32;
         let obj = graph.hot_row(FlowNodeId.from_index(slot.slot_index()).unwrap()).unwrap();
         return false while obj.op != .stack_slot or obj.data < 16u64 or obj.data > 32u64;
+        if ni + 2usize + obj.data.as(usize) / 8usize < row.nodes.len_usize() {
+            return self.try_pack_wrapped_return(graph, bb, row, ni, slot, obj.data.as(u32))!;
+        }
         let n = obj.data.as(usize) / 8usize;
         return false while ni + n >= row.nodes.len_usize();
         let exit = FlowNodeId.new(graph.extra_word(start + n).unwrap()).unwrap();

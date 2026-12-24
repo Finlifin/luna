@@ -1,0 +1,115 @@
+use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use isa.IsaFeatureMask;
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_flow_ir.{
+    FLOW_RET_ABI_GPRS, FlowGraph, FlowNodeColdRow, FlowNodeFlags, FlowNodeHotRow,
+    FlowRegionRow, FlowValId, StateChainId,
+}
+use luna_mach_ir.{MachBlockId, RegTargetConfig, allocate_chordal, verify_allocation}
+use luna_pipeline.HydrateGroupId;
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use std.prelude.*;
+use tests.make_test_cgu_key;
+
+test wrapped_register_return_packs_small_fields_and_preserves_padding {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let st = [StateChainId.root_io];
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    for mode in 0usize..8usize {
+        let size = if mode == 1usize { 16u32 } else { 24u32 }
+        let prefix = size / 8u32 - 1u32;
+        let widths = mode match {
+            1usize => [4u32, 2u32, 2u32],
+            2usize => [2u32, 2u32, 1u32],
+            _ => [1u32, 1u32, 1u32],
+        }
+        var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let a = g.alloc_region_arg_val().unwrap();
+        let b = g.alloc_region_arg_val().unwrap();
+        let c = g.alloc_region_arg_val().unwrap();
+        let args = [a, b, c];
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var row = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p1, owner_node: null, parent: null,
+            args: g.push_extra_words([a.raw_u32(), b.raw_u32(), c.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        }
+        let root = g.append_region(row);
+        g.root_region = root;
+        let slot = g.append_node(FlowNodeHotRow {
+            op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: size.as(u64),
+        }, cold, RuntimeEnvId.empty);
+        let ptr = FlowValId.out_at(slot.raw_u32()).unwrap();
+        var nodes = Vec<u32>.new();
+        nodes.push(slot.raw_u32());
+        var off = 0u32;
+        for k in 0u32..(prefix + 3u32) {
+            let width = if k < prefix { 8u32 } else { widths[(k - prefix).as(usize)].* }
+            if k == prefix + 1u32 and mode == 4usize { off += 1u32; }
+            if k == prefix + 1u32 and mode == 7usize { off -= 1u32; }
+            let value = args[(k % 3u32).as(usize)].*;
+            let store = g.append_node(FlowNodeHotRow {
+                op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(mode == 3usize and k == prefix),
+                region: root, result_ty: ty,
+                data: g.encode_packet([ptr, value].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                    st.as_slice(), [off, width].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            nodes.push(store.raw_u32());
+            off += width;
+        }
+        let tag = (mode == 6usize).select(1u32, 0u32);
+        let total = size + 8u32;
+        let wrap = g.append_node(FlowNodeHotRow {
+            op: .err_wrap, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([ptr].as_slice(), st.as_slice(), [ty].as_slice(),
+                st.as_slice(), [tag, size, total].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let val = FlowValId.out_at(wrap.raw_u32()).unwrap();
+        let exit = g.append_node(FlowNodeHotRow {
+            op: .early_exit, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([val].as_slice(), st.as_slice(), Slice<TypeId>.empty(),
+                st.as_slice(), [FLOW_RET_ABI_GPRS, total, total].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        nodes.push(wrap.raw_u32());
+        nodes.push(exit.raw_u32());
+        row.nodes = g.push_extra_words(nodes.as_slice());
+        let mirror = if mode == 5usize { ptr } else { val }
+        row.results = g.push_extra_words([mirror.raw_u32()].as_slice());
+        g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
+        let isa = IsaFeatureMask.baseline_x86_64();
+        var f = lower_flow_to_mach_x86(g.ref, IselConfig { features: isa }).unwrap();
+        let block = f.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+        var reads = 0u32;
+        var writes = 0u32;
+        var joins = 0u32;
+        let packed = mode < 3usize or mode == 6usize;
+        for i in 0usize..block.len() {
+            let id = block[i].*;
+            let inst = f.inst_row(id).unwrap();
+            if inst.flags.has_mem_read {
+                reads += 1u32;
+                if packed { std.panic.assert_eq(f.inst_operands(id)[2usize].payload.*, size - 8u32); }
+            }
+            if inst.flags.has_mem_write { writes += 1u32; }
+            if inst.opcode == X86MachOp.or_rr64.code() { joins += 1u32; }
+        }
+        if packed {
+            std.panic.assert_eq(reads, (off < size).select(1u32, 0u32));
+            std.panic.assert_eq(writes, 0u32);
+            std.panic.assert_eq(joins, (off < size).select(3u32, 2u32));
+        } else {
+            std.panic.assert_eq(joins, 0u32);
+            std.panic.assert(writes > 0u32);
+        }
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(f.ref, target).unwrap();
+        verify_allocation(f.ref, target).unwrap();
+        let _ = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary, target: target, features: isa,
+        }).unwrap();
+    }
+}
