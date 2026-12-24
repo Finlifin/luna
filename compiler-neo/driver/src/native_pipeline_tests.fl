@@ -4884,3 +4884,24 @@ test native_scalar_powers_preserve_sign_domain_and_precision {
         "}\n";
     assert_native_tpde_and_max_opt_exit("scalar-powers", source, 42i32, .sysroot = "library");
 }
+
+test generic_destructors_forward_nested_allocator_carriers {
+    let source =
+        "use std.prelude.*;\n"
+        "use std.mem.ArenaAllocator;\n"
+        "struct Boxed where T { value: T, count: *u32, }\n"
+        "impl Drop for Boxed<T> where T {\n"
+        "    fn drop(*self) { self.count.*.* += 1u32; }\n"
+        "}\n"
+        "fn dispose(x: T) where T { builtin.mem.drop(x); }\n"
+        "pub fn main() -> i32 {\n"
+        "    var arena = ArenaAllocator.new();\n"
+        "    var count = 0u32;\n"
+        "    var v = Vec<u8, .A = ArenaAllocator, .allocator = arena.ref>.new();\n"
+        "    v.try_push(7u8).unwrap();\n"
+        "    dispose(Boxed<Vec<u8, .A = ArenaAllocator, .allocator = arena.ref>> { value: v, count: count.ref });\n"
+        "    return 1i32 while count != 1u32;\n"
+        "    42i32\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("drop-carriers", source, 42i32, .sysroot = "library");
+}

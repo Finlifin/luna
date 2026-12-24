@@ -524,7 +524,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
 
     -- A generic drop obligation can select a method only once its
     -- subject is concrete. These arguments are already instantiated.
-    pub fn discover_drops(*self, body: *BodyIr, unit: *unit.IirUnit) -> !MonoErr void
+    pub fn discover_drops(*self, parent: Instance, body: *BodyIr, unit: *unit.IirUnit) -> !MonoErr void
     where
         outcomes
             modify(self, unit, fc)
@@ -541,6 +541,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                 )
                 and system(),
     {
+        return error MonoErr.InvalidArgument while parent.key.decl != body.owner.*;
         for i in 0usize..unit.instance_drops.len() {
             let edge = unit.instance_drops.get(i).unwrap();
             let loaded = fc.body_or_load(edge.method)! {
@@ -558,7 +559,10 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             } else {
                 edge.subject.env
             }
-            let instance = self.enqueue(child, types, env, .caller = body)!;
+            -- Specialized subjects can carry hidden type arguments before
+            -- the declared quotes. Resolve their physical slots in the
+            -- enclosing instance, not in the unspecialized body.
+            let instance = self.enqueue(child, types, env, .caller = body, .parent = parent)!;
             unit.bind_callee(edge.instruction.ok_or(MonoErr.InvalidWitness)!, instance.physical);
         }
     }

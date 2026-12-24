@@ -400,7 +400,7 @@ where quote fc: *Fcu, B, requires B :- InstanceBody
     }
     return unit while unit.instance_drops.is_empty();
 
-    queue.discover_drops(body.instance_view(), unit.ref)! {
+    queue.discover_drops(item, body.instance_view(), unit.ref)! {
         e => return error failure(fc, id, "drop discovery", e.description()),
     }
     unit
