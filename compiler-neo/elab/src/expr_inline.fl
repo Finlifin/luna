@@ -213,7 +213,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         if view is .reflection(.query { op: .type_kind, selector, operand }) do {
             let arg = luna_body_ir.BodyExprView<.body = body> { id: operand }
             let .constant(.type_value(t)) = arg else { return null; }
-            return null while t.has_runtime_env() or fc.pool.tag_of(t.core) != .nominal;
+            -- Runtime quotes participate in identity, but never change a
+            -- nominal declaration's kind. No runtime operand enters the VM.
+            return null while fc.pool.tag_of(t.core) != .nominal;
             let value = luna_resolution.type_kind(fc, t.core, selector.as(u32))?;
             return value.select(TermId.val_true, TermId.val_false);
         }
@@ -873,6 +875,24 @@ test open_selectors_keep_comptime_parameters_but_reject_runtime_inputs {
                 )
                 matches error _,
         );
+}
+
+test nominal_kind_does_not_require_runtime_quote_values {
+    var code = 0u16;
+    let shape = expr_tests.program(
+        "struct Entry where quote a: *u32 { value:u32, } "
+        "fn classify() -> bool where quote a: *u32 { "
+        "inline when { Type.predicates.is_enum(Entry<a>) => false, "
+        "Type.predicates.is_struct(Entry<a>) => true, else => false, } }",
+        code.ref,
+    ).unwrap();
+    std.panic.assert(not expr_tests.contains(shape.ref, RawOp.inline_control));
+    let open = expr_tests.program(
+        "fn classify() -> bool where T { "
+        "inline if Type.predicates.is_struct(T) { true } else { false } }",
+        code.ref,
+    ).unwrap();
+    std.panic.assert(expr_tests.contains(open.ref, RawOp.inline_control));
 }
 
 test normalized_trait_selectors_preserve_runtime_origins {
