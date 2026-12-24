@@ -659,6 +659,28 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let slot = WitnessIdx.new(index).unwrap();
         let member = self.method_id(iface, name).ok_or(ElabErr.UnknownName)!;
         let phase = self.method_phase(iface, member)!;
+        -- A blanket implementation can prove the goal without fixing
+        -- the callee. Keep the trait signature and reselect on the closed
+        -- subject, even if this declaration has a default body. Freezing
+        -- the blanket witness here would dispatch to that default instead
+        -- of the method supplied by the winning implementation.
+        let pending =
+            luna_resolution
+                .has_pending_specialization(
+                    self.pt.*,
+                    t,
+                    iface,
+                    phase,
+                    self.unit.*.overlay,
+                    self.unit.*.inf,
+                    self.unit.*.ptc,
+                    .trait_args = arguments,
+                );
+        if pending {
+            let checked = self.trial_method(t, iface, arguments, false, .requested = phase)!;
+            return error ElabErr.InvalidCall while checked.is_none();
+            return self.dependent_trait_invocation(n, iface, t, name, receiver, arguments);
+        }
         let record? = self.trial_method(t, iface, arguments, true, .requested = phase)! else {
             return error ElabErr.InvalidCall;
         }
@@ -672,22 +694,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let contract = self.method_id(interface, name);
         let provided = self.method_id(owner, name);
-        let overridden =
-            contract.is_some()
-                and luna_resolution
-                    .has_pending_specialization(
-                        self.pt.*,
-                        t,
-                        interface,
-                        record.phase,
-                        self.unit.*.overlay,
-                        self.unit.*.inf,
-                        self.unit.*.ptc,
-                        .trait_args = arguments,
-                    );
-        let d = if overridden {
-            contract.unwrap()
-        } else if provided is method? do {
+        let d = if provided is method? do {
             method
         } else {
             -- A default keeps the selected implementation as evidence.
@@ -2334,4 +2341,21 @@ test method_address_adaptation_projects_the_receiver_environment {
     let fail = "let b:Token<x.ref> = t.as(Relay<.ok>).forward<y.ref>(); }";
     let bad = expr_tests.program(std.fmt.format("{}{}", prefix, fail).as_str(), code.ref);
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test open_blanket_calls_reselect_instead_of_freezing_a_trait_default {
+    let defs =
+        "trait Read { fn value() -> i32 { 91i32 } } "
+        "impl Read for T where T { fn value() -> i32 { 1i32 } } "
+        "impl Read for i32 { fn value() -> i32 { 2i32 } } ";
+    var code = 0u16;
+    let open = std.fmt.format("{}fn run() -> i32 where T {{ T.value() }}", defs);
+    let generic = expr_tests.program(open.as_str(), code.ref).unwrap();
+    let call = calls.witness_call(generic.ref);
+    let proof = generic.witness_of(call.witness).unwrap();
+    std.panic.assert(proof.kind matches .dependent_member(_));
+    let closed = std.fmt.format("{}fn run() -> i32 {{ i32.value() }}", defs);
+    let concrete = expr_tests.program(closed.as_str(), code.ref).unwrap();
+    let selected = calls.witness_call(concrete.ref);
+    std.panic.assert(concrete.witness_of(selected.witness).unwrap().kind matches .frozen_impl(_));
 }
