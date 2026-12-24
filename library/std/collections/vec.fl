@@ -53,6 +53,21 @@ where
     }
 }
 
+-- A Copy value cannot own a destructor, even transitively. For other
+-- types retire exactly the initialized suffix, in element order. The
+-- owner has already published its shortened length.
+^attrs.compilation.inline_always
+fn retire_range(addr: usize, start: usize, end: usize) where T {
+    inline if T :- Copy {
+        return;
+    } else {
+        for i in start..end {
+            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, i)) }
+            retire_value(elem);
+        }
+    }
+}
+
 impl Drop for Vec<T, .A = A, .allocator = alloc>
 where
     T,
@@ -67,10 +82,7 @@ where
         self.raw_len.* = 0usize;
         self.raw_cap.* = 0usize;
         self.raw_addr.* = 0usize;
-        for i in 0usize..len {
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, i)) }
-            retire_value(elem);
-        }
+        retire_range<T>(addr, 0usize, len);
         dealloc_vec_buffer<T, A>(alloc, addr, cap);
     }
 }
@@ -607,10 +619,7 @@ where
         return while new_len >= len;
         let addr = self.raw_addr.*;
         self.raw_len.* = new_len;
-        for i in new_len..len {
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, i)) }
-            retire_value(elem);
-        }
+        retire_range<T>(addr, new_len, len);
     }
 
     pub fn clear(*self)
@@ -621,10 +630,7 @@ where
         return while len == 0usize;
         let addr = self.raw_addr.*;
         self.raw_len.* = 0usize;
-        for i in 0usize..len {
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, i)) }
-            retire_value(elem);
-        }
+        retire_range<T>(addr, 0usize, len);
     }
 
     pub fn reverse(*self)
@@ -1000,10 +1006,7 @@ where
         self.raw_len.* = 0usize;
         self.raw_cap.* = 0usize;
         self.raw_addr.* = 0usize;
-        for i in head..len {
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, i)) }
-            retire_value(elem);
-        }
+        retire_range<T>(addr, head, len);
         dealloc_vec_buffer<T, A>(alloc, addr, cap);
     }
 }

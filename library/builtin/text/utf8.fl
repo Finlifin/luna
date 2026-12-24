@@ -2,6 +2,7 @@ use bindings.{str_byte, str_byte_length, try_u32_to_char}
 use mem.raw;
 use mem.slice.Slice;
 use numeric.comparison.Eq;
+use numeric.math_intrinsics.bit_and;
 use primitives.{bool, char, str, u32, u64, u8, usize, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.display.Display;
@@ -126,6 +127,14 @@ pub fn validate_utf8(bytes: Slice<u8>) -> !Utf8Err void {
     let len = bytes.len();
     var i: usize = 0;
     while i < len {
+        -- Skip complete ASCII words. Restart at the beginning of a
+        -- mixed word so malformed sequences retain their exact offsets.
+        while len - i >= 8usize {
+            let word = unsafe { raw.read_padding(bytes.as_ptr(), i, u64, .aligned = false) }
+            break while bit_and(word, 0x8080808080808080u64) != 0u64;
+            i += 8usize;
+        }
+        return while i == len;
         let b0 = bytes.get(i) match {
             v? => v,
             null => return,
