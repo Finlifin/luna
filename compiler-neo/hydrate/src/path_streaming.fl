@@ -486,7 +486,9 @@ where
 -}
 -- Resident products already own validated section descriptors, relocations
 -- and debug fragments. Only a section being relocated needs writable bytes.
-fn native_scratch(product: *CguProduct) -> !HydrateErr usize {
+fn native_scratch(product: *CguProduct) -> !HydrateErr usize
+where outcomes read(product, product'reach, .heap) and system(),
+{
     let .native_sections { sections, ... } = product.payload else {
         return error HydrateErr.CorruptProductFormat;
     }
@@ -505,7 +507,14 @@ fn write_native(
     index: usize,
     product: *CguProduct,
     arena: *StreamingChunkArena,
-) -> !HydrateErr void {
+) -> !HydrateErr void
+where
+    outcomes
+        read(plan, plan'reach, product, product'reach)
+            and modify(arena, .heap)
+            and kill(arena.buf.storage_view(), .heap)
+            and system(),
+{
     let .native_sections { sections, relocs, ... } = product.payload else {
         return error HydrateErr.CorruptProductFormat;
     }
