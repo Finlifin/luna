@@ -562,14 +562,14 @@ test native_opt_nested_loop_invariant {
     std.panic.assert(not preheader.contains("(op mem_store)"));
 }
 
-fn assert_inline_result(path: str, source: str) {
+fn assert_inline_result(path: str, source: str, .sysroot: str = "") {
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
     opts.backend = BackendKind.max_opt;
     opts.opt_level = 3u8;
     var engine = DriverEngine.new(opts);
     engine.set_overlay(path, source).unwrap();
-    let request = SemanticRequest { path: path }
+    let request = SemanticRequest { path: path, sysroot: sysroot }
     let run = engine.execute_semantic(.run_cmd, request).unwrap();
     std.panic.assert(run.diagnostics.is_empty());
     std.panic.assert_eq(run.exit_code, 42i32);
@@ -698,6 +698,27 @@ test max_opt_specializes_constant_calls_without_changing_other_callers {
         "    a + b + n - 1i32 "
         "}";
     assert_inline_result(path.as_str(), source);
+}
+
+test max_opt_inlines_guarded_aggregate_return_and_preserves_snapshot {
+    let path = std.fmt.format("/tmp/luna-guarded-record-{}.fl", std.process.id());
+    let source =
+        "struct Triple { a: i64, b: i64, c: i64 } "
+        "derive Clone, Copy for Triple; "
+        "fn pick(n: *i64, value: *Triple) -> Triple { "
+        "    return value.* while n.* == 0i64; "
+        "    n.* = n.* + 1i64; "
+        "    Triple { a: n.*, b: 2i64, c: 3i64 } "
+        "} "
+        "pub fn main() -> i32 { "
+        "    var n = 0i64; "
+        "    var value = Triple { a: 17i64, b: 18i64, c: 19i64 } "
+        "    let a = pick(n.ref, value.ref); "
+        "    n = n + 1i64; value.a = 0i64; "
+        "    let b = pick(n.ref, value.ref); "
+        "    (a.a + a.b + b.a + b.c + n).as(i32) "
+        "}";
+    assert_inline_result(path.as_str(), source, .sysroot = "library");
 }
 
 test max_opt_inlines_guarded_returns_without_running_skipped_effects {

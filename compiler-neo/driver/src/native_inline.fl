@@ -1376,8 +1376,16 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
     return false while exit.op != .early_exit or exit.flags.is_volatile;
     let ret? = graph.decode_packet(last) else { return false; }
     let abi? = graph.packet_aux(ret, 0usize) else { return false; }
-    return false while abi == FLOW_RET_ABI_SRET or ret.val_in.len_usize() != 1usize
-        or ret.aux.len_usize() != 1usize;
+    let sret = abi == FLOW_RET_ABI_SRET;
+    let arity = if sret { 2usize } else { 1usize }
+    return false while ret.val_in.len_usize() != arity or ret.aux.len_usize() != arity;
+    -- Both arms produce the address of the value to be copied. Keep the
+    -- hidden destination separate from that address and copy exactly once
+    -- after the join. Short error payloads cannot share this exit.
+    if sret {
+        return false while graph.packet_aux(ret, 1usize).unwrap() <= 8u32
+            or not graph.packet_val_in(ret, 1usize).unwrap().is_region_arg();
+    }
     let tail = graph.packet_val_in(ret, 0usize).unwrap();
     return false while graph.extra_word(row.results.start_usize()) != tail.raw_u32();
 
@@ -1408,7 +1416,14 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
         continue while early.flags.is_dead or early.op != .early_exit or early.flags.is_volatile
             or early.result_ty != exit.result_ty;
         let ep? = graph.decode_packet(stop) else { continue; }
-        continue while ep.val_in.len_usize() != 1usize or graph.packet_aux(ep, 0usize) != abi;
+        continue while ep.val_in.len_usize() != arity or ep.aux.len_usize() != arity
+            or graph.packet_aux(ep, 0usize) != abi;
+        if sret {
+            continue while graph.packet_val_in(ep, 1usize) != graph.packet_val_in(ret, 1usize)
+                or graph.packet_aux(ep, 1usize) != graph.packet_aux(ret, 1usize)
+                or ep.state_in.len_usize() != 1usize or ret.state_in.len_usize() != 1usize
+                or graph.packet_state_in(ep, 0usize) != graph.packet_state_in(ret, 0usize);
+        }
         let value = graph.packet_val_in(ep, 0usize).unwrap();
         let cond = graph.packet_val_in(pkt, 0usize).unwrap();
         let joined = FlowValId.out_at(guard.raw_u32()).unwrap();
@@ -1429,9 +1444,11 @@ fn fold_return_guard(graph: *FlowGraph) -> !DriverErr bool {
             [cond].as_slice(), states.as_slice(), [exit.result_ty].as_slice(), states.as_slice(),
             [left.raw_u32(), right.raw_u32()].as_slice(),
         );
+        let operands = [joined, graph.packet_val_in(ret, 1usize).unwrap_or(joined)];
+        let layout = [abi, graph.packet_aux(ret, 1usize).unwrap_or(0u32)];
         exit.data = graph.encode_packet(
-            [joined].as_slice(), returned.as_slice(), Slice<TypeId>.empty(),
-            returned.as_slice(), [abi].as_slice(),
+            operands.as_slice().slice(0usize, arity).unwrap(), returned.as_slice(), Slice<TypeId>.empty(),
+            returned.as_slice(), layout.as_slice().slice(0usize, arity).unwrap(),
         );
         early.flags.is_dead = true;
         graph.try_update_hot_row(stop, early)! { _ => return error DriverErr.CompilationFailed, }
