@@ -193,6 +193,10 @@ impl Reader {
 
     fn opt_symbol(*self) -> ?SymId {
         let raw = self.word()?;
+        self.remap(raw)
+    }
+
+    fn remap(*self, raw: u32) -> ?SymId {
         return null while raw == u32.MAX;
         let value = self.symbols.*.get(raw.as(usize));
         if value.is_none() { self.bad_symbol.* = true; }
@@ -219,10 +223,13 @@ impl Reader {
         let n = self.count()?;
         return null while n > (self.words.*.len() - self.pos.*) / 2usize;
         target.reserve(n);
-        for _ in 0usize..n {
-            let start = self.word()?;
-            target.push(ItemRelSpan { rel_start: start, rel_len: self.word()? });
+        let words = self.words.*;
+        let base = self.pos.*;
+        for i in 0usize..n {
+            let at = base + i * 2usize;
+            target.push(ItemRelSpan { rel_start: words[at].*, rel_len: words[at + 1usize].* });
         }
+        self.pos.* = base + n * 2usize;
         n
     }
 }
@@ -281,21 +288,29 @@ pub fn read_hir_words(
     if strategy != u32.MAX { f.strategy_pkg = PackageId.new(strategy.as(u16))?; }
     return null while not r.words_into(f.line_starts.ref) or not r.words_into(f.extra.ref);
     let names = r.count()?;
+    return null while names > (words.len() - r.pos) / 2usize;
+    f.spellings.reserve(names);
     for _ in 0usize..names {
         let m = ModuleId.new(r.word()?)?;
         f.spellings.push((m, r.symbol()?));
     }
     let unresolved = r.count()?;
+    return null while unresolved > (words.len() - r.pos) / 2usize;
+    f.unresolved.reserve(unresolved);
     for _ in 0usize..unresolved {
         let n = r.node()?;
         f.unresolved.push((n, ModuleId.new(r.word()?)?));
     }
     let attrs = r.count()?;
+    return null while attrs > (words.len() - r.pos) / 3usize;
+    f.member_attrs.reserve(attrs);
     for _ in 0usize..attrs {
         let n = r.node()?;
         f.member_attrs.push((n, r.range()?));
     }
     let origins = r.count()?;
+    return null while origins > (words.len() - r.pos) / 2usize;
+    f.origins.reserve(origins);
     for _ in 0usize..origins {
         let n = r.word()?.as(usize);
         f.origins.push((n, r.word()?));
@@ -303,9 +318,12 @@ pub fn read_hir_words(
     let nodes = r.count()?;
     return null while nodes > (words.len() - r.pos) / 7usize;
     f.nodes.reserve(nodes);
-    for _ in 0usize..nodes {
-        let flags = r.word()?;
-        let index = r.word()?;
+    -- The count check covers the entire fixed-width section. Keep
+    -- symbol relocation and child range checks on each decoded link.
+    for i in 0usize..nodes {
+        let at = r.pos + i * 7usize;
+        let flags = words[at].*;
+        let index = words[at + 1usize].*;
         return null while flags'bitvec[0..16].as(u16) == 4u16 and index > u8.MAX.as(u32);
         let element = flags'bitvec[0..16].as(u16) match {
             0u16 => HirElement.file_scope,
@@ -315,16 +333,17 @@ pub fn read_hir_words(
             4u16 => HirElement.clause(HirClauseTag.try_from(index.as(u8))?),
             _ => return null,
         }
-        let children = r.range()?;
+        let children = ExtraSlice.new(words[at + 2usize].*, words[at + 3usize].*)?;
         return null while children.start_usize() > f.extra.len()
             or children.len_usize() > f.extra.len() - children.start_usize();
-        let name = r.opt_symbol();
-        let token = r.opt_symbol();
+        let name = r.remap(words[at + 4usize].*);
+        let token = r.remap(words[at + 5usize].*);
         f.nodes.push(Link {
             element: element, children: children, name: name, token: token,
-            flags: flags'bitvec[16..32].as(u16), cold: r.word()?,
+            flags: flags'bitvec[16..32].as(u16), cold: words[at + 6usize].*,
         });
     }
+    r.pos += nodes * 7usize;
     let views = r.count()?;
     return null while views > (words.len() - r.pos) / 4usize;
     f.views.reserve(views);

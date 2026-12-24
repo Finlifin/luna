@@ -910,6 +910,12 @@ test stored_templates_preserve_bindings_after_symbol_relocation {
     words.set(3usize, 0x10000u32);
     std.panic.assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice()).is_none());
     words.set(3usize, original_strategy);
-    let _ = words.pop();
-    std.panic.assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice()).is_none());
+    let data = words.as_slice();
+    let remap = symbols.as_slice();
+    for end in 0usize..words.len() {
+        let prefix = data.slice(0usize, end).unwrap();
+        std.panic.assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, prefix, symbols.as_slice()).is_none());
+    }
+    let missing = remap.slice(0usize, 1usize).unwrap();
+    std.panic.assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), missing).is_none());
 }
