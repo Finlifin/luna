@@ -1,6 +1,7 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
-use scanner.JsonScanner;
 use fast_num.NumParseErr;
+use parser_protocol.TextLocation;
+use scanner.JsonScanner;
 use serialization.{DeserializeErr, SerializeErr}
 use std.mem.AllocErr;
 use std.prelude.*;
@@ -47,11 +48,12 @@ impl JsonErr {
     pub fn diagnose(self, input: str, .max_depth: usize = 64usize) -> JsonDiagnostic {
         if not (self matches .InvalidPointer) {
             var scanner = JsonScanner.new(input);
-            if scanner.diagnose(max_depth) is report? do { return report; }
+            if scanner.diagnose(max_depth) is report? do {
+                return report;
+            }
         }
         JsonDiagnostic { syntax: self, message: self.message(), expected: "", location: null }
     }
-
 
     pub pure fn to_deserialize_err(self) -> DeserializeErr {
         self match {
@@ -89,22 +91,8 @@ impl JsonLocation {
     -- from one. CRLF counts as a single line break.
     pub fn at(input: str, offset: u64) -> Self {
         let end = if offset < input.byte_length() { offset } else { input.byte_length() }
-        var i = 0u64;
-        var line = 1u64;
-        var column = 1u64;
-        var cr = false;
-        while i < end {
-            let b? = input.byte(i) else { break; }
-            if b == 13u8 or b == 10u8 {
-                if b != 10u8 or not cr { line += 1u64; }
-                column = 1u64;
-            } else if b < 128u8 or b >= 192u8 {
-                column += 1u64;
-            }
-            cr = b == 13u8;
-            i += 1u64;
-        }
-        Self { offset: end, line: line, column: column, found: input.byte(end) }
+        let loc = TextLocation.at(input, end.as(usize));
+        Self { offset: loc.offset.as(u64), line: loc.line.as(u64), column: loc.column.as(u64), found: loc.found_byte(input) }
     }
 }
 
@@ -135,7 +123,9 @@ impl JsonDiagnostic {
         }
         if err matches .SyntaxError or .UnexpectedEof or .InvalidUtf8 or .TrailingData or .DepthLimitExceeded {
             var scanner = JsonScanner.new(input);
-            if scanner.diagnose(max_depth) is report? do { return report; }
+            if scanner.diagnose(max_depth) is report? do {
+                return report;
+            }
         }
         Self { syntax: null, message: message, expected: "", location: null }
     }

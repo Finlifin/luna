@@ -2,16 +2,22 @@ use attrs.compilation.{cold, inline_always, inline_never}
 use builtin.fmt.ByteWriter;
 use fast_num.write_num_ptr;
 use luts.ESC_CHAR_LUT;
+use meta;
 use simd;
+use simd.lex.{ByteEscapePolicy, write_framed_clean_short_64}
 use simd_json;
+use simd_json.JsonEscapePolicy;
+use staged_lookup.{framed_len, framed_word_count, pack_framed_chunk_len, pack_framed_mask, pack_framed_word}
+use std.io.VecByteSink;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-use std.simd.{Mask, Simd, u8x16, u8x32, u8x64}
+use std.simd.{Mask, u8x64}
 
 {-
-    High-throughput raw-pointer JSON output sink (`JsonRawSink`), zero-overhead
-    comptime-dispatched `sink_*` helpers, speculative AVX-512/AVX2
-    store-then-check string escaping, and comptime SWAR key word packers.
+    High-throughput raw-pointer JSON output sink (`JsonRawSink` backed by
+    `std.io.VecByteSink`), zero-overhead comptime-dispatched `sink_*` helpers,
+    speculative SIMD/SWAR store-then-check string escaping, and comptime SWAR
+    key word packers delegating to `staged_lookup`.
 -}
 const HEX_LOWER_WRITER: str = "0123456789abcdef";
 
@@ -23,196 +29,54 @@ pure fn hex_nibble_byte(n: u8) -> u8 {
 }
 
 -- ============================================================================
--- Comptime SWAR Key Framing & Packing Helpers (Glaze / Sonic-rs style)
+-- Comptime SWAR Key Framing & Packing Helpers (delegated to `staged_lookup`)
 -- ============================================================================
 pub pure comptime fn str_needs_json_escape(s: str) -> bool {
-    let len = s.byte_length();
-    var i: u64 = 0;
+    let len = s.byte_length().as(Integer);
+    var i: Integer = 0;
     while i < len {
-        let b = s.byte(i) match {
-            v? => v,
-            null => 0,
-        }
-        return true while b < 32 or b == 34 or b == 92;
-        i = i + 1;
+        let b = meta.ascii_byte(s, i);
+        return true while b < 32u8 or b == 34u8 or b == 92u8;
+        i += 1;
     }
     false
 }
 
+pure comptime fn json_key_prefix(prefix_char: u8) -> str {
+    when {
+        prefix_char == 0u8 => "\"",
+        prefix_char == 123u8 => "{\"",
+        prefix_char == 44u8 => ",\"",
+        else => meta.str_from_char(char.as(meta.ComptimeTryFrom<u32>).try_from(prefix_char.as(u32)).unwrap()).concat("\""),
+    }
+}
+
 pub pure comptime fn baked_key_len(wire_key: str, prefix_char: u8) -> u64 {
-    let klen = wire_key.byte_length();
-    if prefix_char == 0 { klen + 3 } else { klen + 4 }
+    framed_len(wire_key, .prefix = json_key_prefix(prefix_char), .suffix = "\":")
 }
 
 pub pure comptime fn baked_key_word_count(total_len: u64) -> Integer {
-    if total_len == 0 {
-        0
-    } else if total_len <= 8 {
-        1
-    } else if total_len <= 16 {
-        2
-    } else if total_len <= 24 {
-        3
-    } else {
-        let chunks = (total_len + 7) / 8;
-        var out: Integer = 0;
-        var c: u64 = 0;
-        while c < chunks {
-            out = out + 1;
-            c = c + 1;
-        }
-        out
-    }
-}
-
-pure comptime fn baked_key_byte_at(wire_key: str, prefix_char: u8, pos: u64) -> u8 {
-    let klen = wire_key.byte_length();
-    if prefix_char != 0 {
-        return prefix_char while pos == 0;
-        return 34 while pos == 1;
-        let ki = pos - 2;
-        if ki < klen {
-            return wire_key.byte(ki) match {
-                v? => v,
-                null => 0,
-            }
-        }
-        return 34 while ki == klen;
-        return 58 while ki == klen + 1;
-        0
-    } else {
-        return 34 while pos == 0;
-        let ki = pos - 1;
-        if ki < klen {
-            return wire_key.byte(ki) match {
-                v? => v,
-                null => 0,
-            }
-        }
-        return 34 while ki == klen;
-        return 58 while ki == klen + 1;
-        0
-    }
-}
-
-pure comptime fn u8_to_u64_ct(b: u8) -> u64 {
-    var rem: u8 = b;
-    var out: u64 = 0;
-    if rem >= 128 {
-        out = out + 128;
-        rem = rem - 128;
-    }
-    if rem >= 64 {
-        out = out + 64;
-        rem = rem - 64;
-    }
-    if rem >= 32 {
-        out = out + 32;
-        rem = rem - 32;
-    }
-    if rem >= 16 {
-        out = out + 16;
-        rem = rem - 16;
-    }
-    if rem >= 8 {
-        out = out + 8;
-        rem = rem - 8;
-    }
-    if rem >= 4 {
-        out = out + 4;
-        rem = rem - 4;
-    }
-    if rem >= 2 {
-        out = out + 2;
-        rem = rem - 2;
-    }
-    if rem >= 1 {
-        out = out + 1;
-    }
-    out
-}
-
-pure comptime fn word_start_u64(word_idx: Integer) -> u64 {
-    if word_idx == 0 {
-        0
-    } else if word_idx == 1 {
-        8
-    } else if word_idx == 2 {
-        16
-    } else {
-        var start: u64 = 0;
-        var w: Integer = 0;
-        while w < word_idx {
-            start = start + 8;
-            w = w + 1;
-        }
-        start
-    }
+    framed_word_count(total_len)
 }
 
 pub pure comptime fn pack_baked_key_word(wire_key: str, prefix_char: u8, word_idx: Integer) -> u64 {
-    let total = baked_key_len(wire_key, prefix_char);
-    let start = word_start_u64(word_idx);
-    var acc: u64 = 0;
-    var mul: u64 = 1;
-    var i: u64 = 0;
-    while i < 8 {
-        let pos = start + i;
-        if pos < total {
-            let b = baked_key_byte_at(wire_key, prefix_char, pos);
-            acc = acc + u8_to_u64_ct(b) * mul;
-        }
-        if i < 7 {
-            mul = mul * 256;
-        }
-        i = i + 1;
-    }
-    acc
+    pack_framed_word(wire_key, word_idx, .prefix = json_key_prefix(prefix_char), .suffix = "\":")
 }
 
 pub pure comptime fn pack_baked_key_mask(total_len: u64, word_idx: Integer) -> u64 {
-    simd.swar.pack_prefix_mask(total_len, word_idx)
+    pack_framed_mask(total_len, word_idx)
 }
 
 pub pure comptime fn pack_baked_key_chunk_len(total_len: u64, word_idx: Integer) -> usize {
-    simd.swar.pack_chunk_len(total_len, word_idx)
+    pack_framed_chunk_len(total_len, word_idx)
 }
 
 pub pure comptime fn pack_quoted_str_len(s: str) -> u64 {
-    s.byte_length() + 2
+    framed_len(s, .prefix = "\"", .suffix = "\"")
 }
 
 pub pure comptime fn pack_quoted_str_word(s: str, word_idx: Integer) -> u64 {
-    let klen = s.byte_length();
-    let total = klen + 2;
-    var start: u64 = 0;
-    var w: Integer = 0;
-    while w < word_idx {
-        start = start + 8;
-        w = w + 1;
-    }
-    var acc: u64 = 0;
-    var mul: u64 = 1;
-    var i: u64 = 0;
-    while i < 8 {
-        let pos = start + i;
-        if pos < total {
-            let b: u8 = if pos == 0 or pos == klen + 1 {
-                34
-            } else {
-                s.byte(pos - 1) match {
-                    v? => v,
-                    null => 0,
-                }
-            }
-            acc = acc + u8_to_u64_ct(b) * mul;
-        }
-        if i < 7 {
-            mul = mul * 256;
-        }
-        i = i + 1;
-    }
-    acc
+    pack_framed_word(s, word_idx, .prefix = "\"", .suffix = "\"")
 }
 
 pub pure comptime fn pack_raw_str_len(s: str) -> u64 {
@@ -220,9 +84,11 @@ pub pure comptime fn pack_raw_str_len(s: str) -> u64 {
 }
 
 pub pure comptime fn pack_raw_str_word(s: str, word_idx: Integer) -> u64 {
-    simd.swar.pack_str_word(s, word_idx)
+    pack_framed_word(s, word_idx)
 }
 
+-- ============================================================================
+-- SIMD/SWAR Escape Scanning & Writing (delegated to `simd.lex`)
 -- ============================================================================
 ^inline_always
 unsafe fn write_single_escape_raw(dst: *u8, b: u8) -> usize {
@@ -239,64 +105,17 @@ unsafe fn write_single_escape_raw(dst: *u8, b: u8) -> usize {
     6
 }
 
-{-
-    Mycroft / Lemire / Sonic-rs 8-byte SWAR JSON escape detector:
-    sets bit 7 of every byte lane that is `< 0x20`, `'"'` (0x22), or `'\\'` (0x5C).
-    UTF-8 bytes >= 0x80 are guaranteed untouched (`~w` clears bit 7).
-    When nonzero, `cttz(mask) >> 3` is mathematically the exact first escape lane.
--}
 ^inline_always
 pub pure fn swar_escape_mask(w: u64) -> u64 {
     simd_json.json_escape_mask(w)
 }
 
-{-
-    Fast hybrid SWAR + SIMD scanner for first byte `< 0x20`, `'"'`, or `'\\'`.
-    Zero-call inline 8-byte SWAR handles 99% of JSON keys and short strings
-    in ~1-4 cycles; long strings (>= 256B remaining) dispatch to AVX-512/AVX2 SIMD.
--}
 pub unsafe fn find_json_escape_fast(src: *u8, len: usize) -> usize {
-    var pos: usize = 0;
-    let swar_limit = if len > 256 { 256usize } else { len }
-    while pos.wrapping_add(8) <= swar_limit {
-        let w = src.padding_add(pos).read_padding(0, u64, .aligned = false);
-        let m = swar_escape_mask(w);
-        return pos.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3)) while m != 0;
-        pos = pos.wrapping_add(8);
-    }
-    return pos.wrapping_add(simd_json.find_json_escape(src.padding_add(pos).addr(), len.wrapping_sub(pos))) while len.wrapping_sub(pos) >= 64;
-    while pos < len {
-        let b = src.padding_add(pos).*;
-        return pos while b < 32 or b == 34 or b == 92;
-        pos = pos.wrapping_add(1);
-    }
-    len
+    simd.lex.find_special_fast(JsonEscapePolicy, src, len)
 }
 
-{- Fast hybrid SWAR + SIMD single-byte finder (e.g. for `'\\'` in unescape). -}
 pub unsafe fn find_byte_fast(src: *u8, len: usize, needle: u8) -> usize {
-    let broadcast = needle.as(u64).wrapping_mul(0x0101010101010101);
-    var pos: usize = 0;
-    let swar_limit = if len > 256 { 256usize } else { len }
-    while pos.wrapping_add(8) <= swar_limit {
-        let w = src.padding_add(pos).read_padding(0, u64, .aligned = false);
-        let x = builtin.math.bit_xor(w, broadcast);
-        let m = (x.wrapping_sub(0x0101010101010101)'bitvec and (not x'bitvec) and 0x8080808080808080u64'bitvec).as(u64);
-        return pos.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3)) while m != 0;
-        pos = pos.wrapping_add(8);
-    }
-    return pos
-        .wrapping_add(
-            simd.bytes.find_byte_raw(src.padding_add(pos), len.wrapping_sub(pos), needle) match {
-                idx? => idx,
-                null => len.wrapping_sub(pos),
-            },
-        ) while len.wrapping_sub(pos) >= 64;
-    while pos < len {
-        return pos while src.padding_add(pos).* == needle;
-        pos = pos.wrapping_add(1);
-    }
-    len
+    simd.lex.find_byte_fast(src, len, needle)
 }
 
 unsafe fn write_quoted_escaped_simd_long(dst: *u8, src: *u8, len: usize) -> usize {
@@ -332,79 +151,14 @@ unsafe fn write_quoted_escaped_scalar_slow(dst: *u8, src: *u8, len: usize) -> us
     dp.padding_add(1).byte_diff(dst)
 }
 
-^inline_always
-pure fn escape_mask(v: Simd<u8, N>) -> Mask<N>
-where
-    N: usize,
-    requires std.simd.backend.is_valid_lane_count(N),
-    requires Simd<u8, N> :- Copy,
-{
-    v.lt(Simd<u8, N>.splat(0x20u8)).bit_or(v.eq(Simd<u8, N>.splat(0x22u8))).bit_or(v.eq(Simd<u8, N>.splat(0x5Cu8)))
-}
-
 {-
     Writes `"` + escaped `src[0..len]` + `"` directly into `dst` (for `len < 64`)
-    using zero-overread overlapping head+tail portable SIMD (32B / 16B) / SWAR (8B/4B)
-    store-then-check with zero loops on clean strings.
+    using `simd.lex.write_framed_clean_short_64` with scalar fallback on escapes.
     Caller MUST ensure `dst` has `len * 6 + 16` spare bytes.
 -}
 pub unsafe fn write_quoted_escaped_short_unchecked(dst: *u8, src: *u8, len: usize) -> usize {
-    if len >= 16 {
-        if len >= 32 {
-            let tail_off = len.wrapping_sub(32);
-            let v0 = u8x32.load_unaligned_addr(src.addr());
-            let v1 = u8x32.load_unaligned_addr(src.padding_add(tail_off).addr());
-            dst.* = 34;
-            v0.store_unaligned_addr(dst.padding_add(1).addr());
-            v1.store_unaligned_addr(dst.padding_add(1usize.wrapping_add(tail_off)).addr());
-            if escape_mask(v0).bit_or(escape_mask(v1)).none() {
-                dst.padding_add(1usize.wrapping_add(len)).* = 34;
-                return len.wrapping_add(2);
-            }
-            return write_quoted_escaped_scalar_slow(dst, src, len);
-        }
-        let tail_off = len.wrapping_sub(16);
-        let v0 = u8x16.load_unaligned_addr(src.addr());
-        let v1 = u8x16.load_unaligned_addr(src.padding_add(tail_off).addr());
-        dst.* = 34;
-        v0.store_unaligned_addr(dst.padding_add(1).addr());
-        v1.store_unaligned_addr(dst.padding_add(1usize.wrapping_add(tail_off)).addr());
-        if escape_mask(v0).bit_or(escape_mask(v1)).none() {
-            dst.padding_add(1usize.wrapping_add(len)).* = 34;
-            return len.wrapping_add(2);
-        }
-        return write_quoted_escaped_scalar_slow(dst, src, len);
-    }
-    if len >= 8 {
-        let tail_off = len.wrapping_sub(8);
-        let w0 = src.read_padding(0, u64, .aligned = false);
-        let w1 = src.read_padding(tail_off, u64, .aligned = false);
-        dst.* = 34;
-        dst.write_padding(1, w0, .aligned = false);
-        dst.write_padding(1usize.wrapping_add(tail_off), w1, .aligned = false);
-        if (swar_escape_mask(w0)'bitvec or swar_escape_mask(w1)'bitvec).as(u64) == 0 {
-            dst.padding_add(1usize.wrapping_add(len)).* = 34;
-            return len.wrapping_add(2);
-        }
-        return write_quoted_escaped_scalar_slow(dst, src, len);
-    }
-    if len >= 4 {
-        let tail_off = len.wrapping_sub(4);
-        let w0 = src.read_padding(0, u32, .aligned = false);
-        let w1 = src.read_padding(tail_off, u32, .aligned = false);
-        dst.* = 34;
-        dst.write_padding(1, w0, .aligned = false);
-        dst.write_padding(1usize.wrapping_add(tail_off), w1, .aligned = false);
-        let packed = (w1'bitvec ++ w0'bitvec).as(u64);
-        if swar_escape_mask(packed) == 0 {
-            dst.padding_add(1usize.wrapping_add(len)).* = 34;
-            return len.wrapping_add(2);
-        }
-        return write_quoted_escaped_scalar_slow(dst, src, len);
-    }
-    if len == 0 {
-        dst.write_padding(0, 0x2222, .aligned = false);
-        return 2;
+    if write_framed_clean_short_64(JsonEscapePolicy, dst, src, len, 34u8, 34u8) is written? do {
+        return written;
     }
     write_quoted_escaped_scalar_slow(dst, src, len)
 }
@@ -419,57 +173,11 @@ pub unsafe fn write_quoted_escaped_unchecked(dst: *u8, src: *u8, len: usize) -> 
 }
 
 -- ============================================================================
--- Concrete Non-Generic `JsonRawSink`: Register-Promoted Bump Writer for ANY Allocator
+-- Concrete Non-Generic `JsonRawSink` backed by `std.io.VecByteSink`
 -- ============================================================================
 pub struct JsonRawSink {
-    cur: *u8,
-    end: *u8,
-    base: *u8,
-    owner_ptr: *u8,
-    alloc_ptr: *u8,
-    grow: refines { nonescaping_args(itself) } (fn(*JsonRawSink, usize) -> u8),
-    last_err: u8,
-}
-
-^cold
-fn grow_vec_with_alloc(comptime A: Type, alloc: *A, sink: *JsonRawSink, additional: usize) -> u8
-where
-    requires A :- Allocator,
-{
-    -- for_vec erases the original vector and its allocator together.
-    -- Recover both with the matching allocator type before growing it.
-    let vec = unsafe { sink.owner_ptr.*.cast_ptr(Vec<u8, .A = A, .allocator = alloc>) }
-    let len = unsafe { sink.cur.*.byte_diff(sink.base.*) }
-    return 2u8 while len > vec.capacity() or additional > usize.MAX - 64usize;
-    let previous = vec.len();
-    unsafe {
-        vec.set_len(len);
-    }
-    vec.ensure_spare(additional + 64usize) match {
-        _! => {},
-        error e => {
-            unsafe {
-                vec.set_len(previous);
-            }
-            return e match {
-                .OutOfMemory => 1u8,
-                .InvalidLayout => 2u8,
-            }
-        },
-    }
-    let base = unsafe { vec.as_ptr() }
-    sink.base.* = base;
-    sink.cur.* = unsafe { base.padding_add(len) }
-    sink.end.* = unsafe { base.padding_add(vec.capacity()) }
-    0u8
-}
-
-struct Growth where A :- Allocator {}
-
-impl Growth<A> where A :- Allocator {
-    fn reserve(sink: *JsonRawSink, additional: usize) -> u8 {
-        grow_vec_with_alloc(A, unsafe { sink.alloc_ptr.*.cast_ptr(A) }, sink, additional)
-    }
+    inner: VecByteSink,
+    pending_err: ?AllocErr,
 }
 
 impl JsonRawSink {
@@ -480,18 +188,7 @@ impl JsonRawSink {
         quote alloc: lift *A,
         outcomes read(vec, alloc),
     {
-        let len = vec.len();
-        let cap = vec.capacity();
-        let base = unsafe { vec.as_ptr() }
-        JsonRawSink {
-            cur: unsafe { base.padding_add(len) },
-            end: unsafe { base.padding_add(cap) },
-            base: base,
-            owner_ptr: unsafe { vec.cast_ptr(u8, .align = 1) },
-            alloc_ptr: unsafe { alloc.cast_ptr(u8, .align = 1) },
-            grow: Growth<A>.reserve,
-            last_err: 0,
-        }
+        JsonRawSink { inner: VecByteSink.from_vec(vec), pending_err: null }
     }
 
     pub pure fn is_alloc_supported(comptime A: Type) -> bool {
@@ -502,52 +199,104 @@ impl JsonRawSink {
         true
     }
 
-    pub fn sync_len(*self, vec: *Vec<u8, .A = A, .allocator = alloc>)
+    pub fn sync_len(*self, _vec: *Vec<u8, .A = A, .allocator = alloc>)
     where
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes read(self, alloc) and modify(vec),
     {
-        let written = unsafe { self.cur.*.byte_diff(self.base.*) }
-        unsafe {
-            vec.set_len(written);
-        }
+        self.inner.sync_len();
+    }
+
+    ^inline_always
+    pub unsafe fn cur_ptr(*self) -> &self.inner.spare_view() *u8
+    where
+        outcomes read(self) and system(),
+    {
+        self.inner.spare_ptr().unwrap()
+    }
+
+    ^inline_always
+    pub unsafe fn base_ptr(*self) -> &self.inner.spare_view() *u8
+    where
+        outcomes read(self) and system(),
+    {
+        let cur = self.cur_ptr();
+        cur.padding_sub(self.inner.written_len())
+    }
+
+    ^inline_always
+    pub unsafe fn end_ptr(*self) -> &self.inner.spare_view() *u8
+    where
+        outcomes read(self) and system(),
+    {
+        let cur = self.cur_ptr();
+        cur.padding_add(self.inner.remaining())
+    }
+
+    ^inline_always
+    pub fn remaining(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.inner.remaining()
+    }
+
+    ^inline_always
+    pub fn written_len(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.inner.written_len()
     }
 
     ^cold
-    pub fn grow_and_get(*self, additional: usize) -> &self.cur.* ?*u8 {
-        let grow = self.grow.*;
-        let rc = grow(self, additional);
-        if rc != 0 {
-            self.last_err.* = rc;
+    pub fn grow_and_get(*self, additional: usize) -> &self.inner.spare_view() ?*u8 {
+        if additional > usize.MAX - 64usize {
+            self.pending_err.* = AllocErr.InvalidLayout;
             return null;
         }
-        self.cur.*
+        self.inner.reserve(additional + 64usize) match {
+            _! => {
+                self.pending_err.* = null;
+                unsafe { self.inner.spare_ptr() }
+            },
+            error err => {
+                self.pending_err.* = err;
+                null
+            },
+        }
     }
 
-    {- Returns writable destination pointer with `additional` spare bytes, or `null` on error (recording `last_err`). -}
+    {- Returns writable destination pointer with `additional` spare bytes, or `null` on error (recording `pending_err`). -}
     ^inline_always
-    pub fn try_ensure(*self, additional: usize) -> &self.cur.* ?*u8 {
-        let cur = self.cur.*;
-        return cur while unsafe { self.end.*.byte_diff(cur) } >= additional;
+    pub fn try_ensure(*self, additional: usize) -> &self.inner.spare_view() ?*u8 {
+        return unsafe { self.inner.spare_ptr() } while self.inner.remaining() >= additional;
         self.grow_and_get(additional)
     }
 
     ^inline_always
-    pub unsafe fn advance(*self, written: usize) {
-        self.cur.* = self.cur.*.padding_add(written);
+    pub unsafe fn advance(*self, written: usize)
+    where
+        outcomes modify(self),
+    {
+        self.inner.advance(written);
     }
 
     ^inline_always
-    pub unsafe fn set_cur(*self, new_cur: *u8) {
-        let base = self.base.*;
-        self.cur.* = base.padding_add(new_cur.byte_diff(base));
+    pub unsafe fn set_cur(*self, new_cur: *u8)
+    where
+        outcomes modify(self),
+    {
+        self.inner.set_cur(new_cur);
     }
 
     ^inline_always
-    pub unsafe fn set_offset(*self, off: usize) {
-        self.cur.* = self.base.*.padding_add(off);
+    pub unsafe fn set_offset(*self, off: usize)
+    where
+        outcomes modify(self),
+    {
+        self.inner.set_offset(off);
     }
 
     unsafe fn try_write_escaped_long_body(*self, src: *u8, len: usize) -> bool {
@@ -577,7 +326,7 @@ impl JsonRawSink {
             let need = len.wrapping_mul(6).wrapping_add(66);
             let dst? = self.try_ensure(need) else { return false; }
             let written = write_quoted_escaped_simd_long(dst, src, len);
-            self.cur.* = dst.padding_add(written);
+            self.set_cur(dst.padding_add(written));
             return true;
         }
         let dst0? = self.try_ensure(len.wrapping_add(66)) else { return false; }
@@ -623,7 +372,7 @@ impl JsonRawSink {
             dp = dp.padding_add(tail);
         }
         dp.* = 34;
-        self.cur.* = dp.padding_add(1);
+        self.set_cur(dp.padding_add(1));
     }
 
     -- src must contain width initialized bytes disjoint from the width + 1
@@ -631,8 +380,8 @@ impl JsonRawSink {
     -- len bytes. Speculative bytes stay outside the committed output.
     ^inline_always
     pub unsafe fn try_write_clean_inline(*self, src: *u8, len: usize, width: usize) -> bool {
-        let dst = self.cur.*;
-        return false while self.end.*.byte_diff(dst) <= width;
+        return false while self.inner.remaining() <= width;
+        let dst = self.cur_ptr();
         dst.* = 34u8;
         builtin.mem.copy_nonoverlapping(src, dst.padding_add(1usize), width);
         dst.padding_add(len + 1usize).* = 34u8;
@@ -646,23 +395,21 @@ impl JsonRawSink {
         if len == 0 {
             let dst? = self.try_ensure(2) else { return false; }
             dst.write_padding(0, 0x2222, .aligned = false);
-            self.cur.* = dst.padding_add(2);
+            self.advance(2);
             return true;
         }
         return self.try_write_escaped_long(src, len) while len >= 64;
         inline if simd.x86.has_avx512bw() {
-            let cur = self.cur.*;
-            let spare = self.end.*.byte_diff(cur);
+            let spare = self.inner.remaining();
             if spare >= 66 {
-                -- Only the string bytes are readable. Fill inactive lanes
-                -- with spaces so they never contribute an escape.
+                let cur = self.cur_ptr();
                 let v = u8x64.load_masked_addr(src.addr(), Mask<64>.first_n(len), u8x64.splat(32u8));
                 cur.* = 34;
                 v.store_unaligned_addr(cur.padding_add(1).addr());
-                let active = escape_mask(v).to_bitmask();
+                let active = JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x64(v).to_bitmask();
                 if active == 0 {
                     cur.padding_add(1usize.wrapping_add(len)).* = 34;
-                    self.cur.* = cur.padding_add(len.wrapping_add(2));
+                    self.advance(len.wrapping_add(2));
                     return true;
                 }
                 if spare >= len.wrapping_mul(6).wrapping_add(16) {
@@ -674,16 +421,15 @@ impl JsonRawSink {
         let need = len.wrapping_mul(6).wrapping_add(16);
         let dst? = self.try_ensure(need) else { return false; }
         let written = write_quoted_escaped_short_unchecked(dst, src, len);
-        self.cur.* = dst.padding_add(written);
+        self.advance(written);
         true
     }
 
     ^cold
     fn take_alloc_err(*self) -> AllocErr {
-        let rc = self.last_err.*;
-        self.last_err.* = 0;
-        return AllocErr.OutOfMemory while rc == 1;
-        AllocErr.InvalidLayout
+        let err = self.pending_err.*.unwrap_or(AllocErr.InvalidLayout);
+        self.pending_err.* = null;
+        err
     }
 }
 
@@ -691,17 +437,16 @@ impl ByteWriter for JsonRawSink {
     assoc Err: Type = AllocErr;
 
     spec fn spare_view(*self) -> MemoryView {
-        self.cur.*
+        self.inner.spare_view()
     }
 
     ^inline_always
     fn write_byte(*self, byte: u8) -> !AllocErr void {
-        return error self.take_alloc_err() while self.last_err.* != 0;
-        let dst? = self.try_ensure(1) else { return error self.take_alloc_err(); }
-        unsafe {
-            dst.* = byte;
-            self.advance(1);
+        if self.pending_err.* is err? do {
+            self.pending_err.* = null;
+            return error err;
         }
+        self.inner.write_byte(byte)
     }
 
     ^inline_always
@@ -714,37 +459,28 @@ impl ByteWriter for JsonRawSink {
     ^inline_always
     ^attrs.experimental
     unsafe fn spare_ptr(*self) -> &Self.as(ByteWriter).spare_view(self) ?*u8 {
-        self.cur.*
+        self.inner.spare_ptr()
     }
 
     ^inline_always
     ^attrs.experimental
     unsafe fn advance_spare(*self, written: usize) -> void {
-        self.advance(written);
+        self.inner.advance_spare(written);
     }
 
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {
-        return while len == 0;
-        let dst? = self.try_ensure(len) else { return error self.take_alloc_err(); }
-        builtin.mem.copy_nonoverlapping(builtin.mem.raw_ptr(u8, src), dst, len);
-        self.advance(len);
+        self.inner.write_raw_bytes(src, len)
     }
 
     fn write_str(*self, text: str) -> !AllocErr void {
-        let len = text.len();
-        return while len == 0;
-        let dst? = self.try_ensure(len) else { return error self.take_alloc_err(); }
-        unsafe {
-            builtin.mem.copy_nonoverlapping(text.ptr(), dst, len);
-            self.advance(len);
-        }
+        self.inner.write_str(text)
     }
 }
 
 -- ============================================================================
 -- Zero-Overhead Sink Operations for ANY `W :- ByteWriter`
--- Uses `ByteWriter.{spare_capacity_ptr, advance_spare}` so both `JsonRawSink`
--- and `Vec<u8>` (any allocator) share the direct buffer fast path.
+-- Uses promoted `ByteWriter.{reserve_spare, spare_ptr, advance_spare,
+-- write_u64_le_prefix, write_words2}` across `JsonRawSink` and `Vec<u8>`.
 -- ============================================================================
 ^inline_always
 pub fn sink_reserve_spare(out: *W, additional: usize) -> !W.Err bool where W :- ByteWriter {
@@ -791,8 +527,7 @@ pub unsafe fn sink_write_key_word_p(out: *W, p: ?*u8, word: u64, count: usize) -
         let bp? = p else { return; }
         builtin.mem.write_padding(bp, 0, word, .aligned = false);
     } else {
-        var tmp: u64 = word;
-        out.write_raw_bytes(tmp.ref.addr(), count)!;
+        out.write_u64_le_prefix(word, count)!;
     }
 }
 
@@ -803,10 +538,7 @@ pub unsafe fn sink_write_key_words2_p(out: *W, p: ?*u8, w0: u64, w1: u64, total_
         builtin.mem.write_padding(bp, 0, w0, .aligned = false);
         builtin.mem.write_padding(bp, 8, w1, .aligned = false);
     } else {
-        var t0: u64 = w0;
-        var t1: u64 = w1;
-        out.write_raw_bytes(t0.ref.addr(), 8)!;
-        out.write_raw_bytes(t1.ref.addr(), total_len.wrapping_sub(8))!;
+        out.write_words2(w0, w1, total_len)!;
     }
 }
 
@@ -828,45 +560,12 @@ pub fn sink_write_byte(out: *W, byte: u8) -> !W.Err void where W :- ByteWriter {
 
 ^inline_always
 pub fn sink_write_word_u64(out: *W, word: u64, count: usize) -> !W.Err void where W :- ByteWriter {
-    unsafe {
-        let has_spare = out.reserve_spare(8)!;
-        if has_spare {
-            let dst? = out.spare_ptr() else {
-                var tmp: u64 = word;
-                out.write_raw_bytes(tmp.ref.addr(), count)!;
-                return;
-            }
-            dst.cast_ptr(u64, .align = 1).write_ptr(word, .aligned = false);
-            out.advance_spare(count);
-        } else {
-            var tmp: u64 = word;
-            out.write_raw_bytes(tmp.ref.addr(), count)!;
-        }
-    }
+    out.write_u64_le_prefix(word, count)
 }
 
 ^inline_always
 pub fn sink_write_words2(out: *W, w0: u64, w1: u64, total_len: usize) -> !W.Err void where W :- ByteWriter {
-    unsafe {
-        let has_spare = out.reserve_spare(16)!;
-        if has_spare {
-            let dst? = out.spare_ptr() else {
-                var t0: u64 = w0;
-                var t1: u64 = w1;
-                out.write_raw_bytes(t0.ref.addr(), 8)!;
-                out.write_raw_bytes(t1.ref.addr(), total_len.wrapping_sub(8))!;
-                return;
-            }
-            dst.write_padding(0, w0, .aligned = false);
-            dst.write_padding(8, w1, .aligned = false);
-            out.advance_spare(total_len);
-        } else {
-            var t0: u64 = w0;
-            var t1: u64 = w1;
-            out.write_raw_bytes(t0.ref.addr(), 8)!;
-            out.write_raw_bytes(t1.ref.addr(), total_len.wrapping_sub(8))!;
-        }
-    }
+    out.write_words2(w0, w1, total_len)
 }
 
 pub unsafe fn sink_write_escaped_bytes(out: *W, src: *u8, len: usize) -> !W.Err void where W :- ByteWriter {

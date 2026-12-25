@@ -1,94 +1,48 @@
-use meta;
+use fast_num;
 
 {-
     Comptime-generated contiguous `.rodata` lookup tables shared across
     `dom.fl`, `reader.fl`, `scanner.fl`, and `writer.fl`.
 -}
-pure comptime fn row16(xs: meta.List<u8>, base: Integer) -> Array<u8, 16> {
-    [
-        xs[base],
-        xs[base + 1],
-        xs[base + 2],
-        xs[base + 3],
-        xs[base + 4],
-        xs[base + 5],
-        xs[base + 6],
-        xs[base + 7],
-        xs[base + 8],
-        xs[base + 9],
-        xs[base + 10],
-        xs[base + 11],
-        xs[base + 12],
-        xs[base + 13],
-        xs[base + 14],
-        xs[base + 15],
-    ]
-}
-
-pure comptime fn pack_128(xs: meta.List<u8>) -> Array<Array<u8, 16>, 8> {
-    [row16(xs, 0), row16(xs, 16), row16(xs, 32), row16(xs, 48), row16(xs, 64), row16(xs, 80), row16(xs, 96), row16(xs, 112)]
-}
-
-pure comptime fn pack_256(xs: meta.List<u8>) -> Array<Array<u8, 16>, 16> {
-    [
-        row16(xs, 0),
-        row16(xs, 16),
-        row16(xs, 32),
-        row16(xs, 48),
-        row16(xs, 64),
-        row16(xs, 80),
-        row16(xs, 96),
-        row16(xs, 112),
-        row16(xs, 128),
-        row16(xs, 144),
-        row16(xs, 160),
-        row16(xs, 176),
-        row16(xs, 192),
-        row16(xs, 208),
-        row16(xs, 224),
-        row16(xs, 240),
-    ]
-}
-
 -- The reader rejects the combined nibbles if any has a high bit set.
 const INVALID_HEX: u8 = 0xFFu8;
 
-pure comptime fn hex_value(byte: Integer) -> u8 {
+pure comptime fn hex_value(byte: usize) -> u8 {
     when {
-        byte >= 0x30 and byte <= 0x39 => (byte - 0x30).as(u8),
-        byte >= 0x41 and byte <= 0x46 => (byte - 0x41 + 10).as(u8),
-        byte >= 0x61 and byte <= 0x66 => (byte - 0x61 + 10).as(u8),
+        byte >= 0x30usize and byte <= 0x39usize => (byte - 0x30usize).as(u8),
+        byte >= 0x41usize and byte <= 0x46usize => (byte - 0x41usize + 10usize).as(u8),
+        byte >= 0x61usize and byte <= 0x66usize => (byte - 0x61usize + 10usize).as(u8),
         else => INVALID_HEX,
     }
 }
 
 -- JSON accepts an escaped slash, but the writer never needs to emit it.
-pure comptime fn decode_escape(byte: Integer) -> u8 {
+pure comptime fn decode_escape(byte: usize) -> u8 {
     when {
-        byte == 0x22 or byte == 0x2F or byte == 0x5C => byte.as(u8),
-        byte == 0x62 => 0x08u8,
-        byte == 0x66 => 0x0Cu8,
-        byte == 0x6E => 0x0Au8,
-        byte == 0x72 => 0x0Du8,
-        byte == 0x74 => 0x09u8,
+        byte == 0x22usize or byte == 0x2Fusize or byte == 0x5Cusize => byte.as(u8),
+        byte == 0x62usize => 0x08u8,
+        byte == 0x66usize => 0x0Cu8,
+        byte == 0x6Eusize => 0x0Au8,
+        byte == 0x72usize => 0x0Du8,
+        byte == 0x74usize => 0x09u8,
         else => 0u8,
     }
 }
 
-pure comptime fn encode_escape(byte: Integer) -> u8 {
+pure comptime fn encode_escape(byte: usize) -> u8 {
     when {
-        byte == 0x22 or byte == 0x5C => byte.as(u8),
-        byte == 0x08 => 0x62u8,
-        byte == 0x0C => 0x66u8,
-        byte == 0x0A => 0x6Eu8,
-        byte == 0x0D => 0x72u8,
-        byte == 0x09 => 0x74u8,
+        byte == 0x22usize or byte == 0x5Cusize => byte.as(u8),
+        byte == 0x08usize => 0x62u8,
+        byte == 0x0Cusize => 0x66u8,
+        byte == 0x0Ausize => 0x6Eu8,
+        byte == 0x0Dusize => 0x72u8,
+        byte == 0x09usize => 0x74u8,
         else => 0u8,
     }
 }
 
-pure comptime fn clean_string_byte(byte: Integer) -> u8 {
-    if byte >= 0x20 and byte != 0x22 and byte != 0x5C { 1u8 } else { 0u8 }
+pure comptime fn clean_string_byte(byte: usize) -> u8 {
+    if byte >= 0x20usize and byte != 0x22usize and byte != 0x5Cusize { 1u8 } else { 0u8 }
 }
 
 {-
@@ -96,88 +50,28 @@ pure comptime fn clean_string_byte(byte: Integer) -> u8 {
     also distinguishes strings, numbers, literals, whitespace and invalid
     bytes without allocating token objects.
 -}
-pure comptime fn scan_class(byte: Integer) -> u8 {
+pure comptime fn scan_class(byte: usize) -> u8 {
     when {
-        byte == 0x7B => 0u8,
-        byte == 0x7D => 1u8,
-        byte == 0x5B => 2u8,
-        byte == 0x5D => 3u8,
-        byte == 0x3A => 4u8,
-        byte == 0x2C => 5u8,
-        byte == 0x22 => 6u8,
-        byte == 0x2D or (byte >= 0x30 and byte <= 0x39) => 7u8,
-        byte == 0x66 or byte == 0x6E or byte == 0x74 => 8u8,
-        byte == 0x09 or byte == 0x0A or byte == 0x0D or byte == 0x20 => 9u8,
+        byte == 0x7Busize => 0u8,
+        byte == 0x7Dusize => 1u8,
+        byte == 0x5Busize => 2u8,
+        byte == 0x5Dusize => 3u8,
+        byte == 0x3Ausize => 4u8,
+        byte == 0x2Cusize => 5u8,
+        byte == 0x22usize => 6u8,
+        byte == 0x2Dusize or (byte >= 0x30usize and byte <= 0x39usize) => 7u8,
+        byte == 0x66usize or byte == 0x6Eusize or byte == 0x74usize => 8u8,
+        byte == 0x09usize or byte == 0x0Ausize or byte == 0x0Dusize or byte == 0x20usize => 9u8,
         else => 10u8,
     }
 }
 
-enum ByteTable {
-    hex_value,
-    decode_escape,
-    clean_string_byte,
-    scan_class,
-    encode_escape,
-}
-
-pure comptime fn byte_table(kind: ByteTable) -> meta.List<u8> {
-    let size: Integer = if kind matches .encode_escape { 128 } else { 256 }
-    var values: meta.List<u8> = [];
-    var i: Integer = 0;
-    while i < size {
-        let value = kind match {
-            .hex_value => hex_value(i),
-            .decode_escape => decode_escape(i),
-            .clean_string_byte => clean_string_byte(i),
-            .scan_class => scan_class(i),
-            .encode_escape => encode_escape(i),
-        }
-        values.push(value);
-        i = i + 1;
-    }
-    values
-}
-
--- The packed word stores the tens digit in its least significant byte.
-pure comptime fn digit_pair(tens: u8, ones: u8) -> u16 {
-    let first = tens + 0x30u8;
-    let second = ones + 0x30u8;
-    (second'bitvec ++ first'bitvec).as(u16)
-}
-
-pure comptime fn digits_row10(tens: u8) -> Array<u16, 10> {
-    [
-        digit_pair(tens, 0u8),
-        digit_pair(tens, 1u8),
-        digit_pair(tens, 2u8),
-        digit_pair(tens, 3u8),
-        digit_pair(tens, 4u8),
-        digit_pair(tens, 5u8),
-        digit_pair(tens, 6u8),
-        digit_pair(tens, 7u8),
-        digit_pair(tens, 8u8),
-        digit_pair(tens, 9u8),
-    ]
-}
-
-pub static HEX_VAL_LUT: Array<Array<u8, 16>, 16> = pack_256(byte_table(ByteTable.hex_value));
-pub static UNESC_CHAR_LUT: Array<Array<u8, 16>, 16> = pack_256(byte_table(ByteTable.decode_escape));
-pub static JSON_STR_CLEAN_LUT: Array<Array<u8, 16>, 16> = pack_256(byte_table(ByteTable.clean_string_byte));
-pub static SCAN_CLASS_LUT: Array<Array<u8, 16>, 16> = pack_256(byte_table(ByteTable.scan_class));
-pub static ESC_CHAR_LUT: Array<Array<u8, 16>, 8> = pack_128(byte_table(ByteTable.encode_escape));
-pub static DIGITS_100_U16: Array<Array<u16, 10>, 10> =
-    [
-        digits_row10(0u8),
-        digits_row10(1u8),
-        digits_row10(2u8),
-        digits_row10(3u8),
-        digits_row10(4u8),
-        digits_row10(5u8),
-        digits_row10(6u8),
-        digits_row10(7u8),
-        digits_row10(8u8),
-        digits_row10(9u8),
-    ];
+pub static HEX_VAL_LUT: Array<u8, 256> = Array<u8, 256>.comptime_from_fn(|i: usize| -> u8 { hex_value(i) });
+pub static UNESC_CHAR_LUT: Array<u8, 256> = Array<u8, 256>.comptime_from_fn(|i: usize| -> u8 { decode_escape(i) });
+pub static JSON_STR_CLEAN_LUT: Array<u8, 256> = Array<u8, 256>.comptime_from_fn(|i: usize| -> u8 { clean_string_byte(i) });
+pub static SCAN_CLASS_LUT: Array<u8, 256> = Array<u8, 256>.comptime_from_fn(|i: usize| -> u8 { scan_class(i) });
+pub static ESC_CHAR_LUT: Array<u8, 128> = Array<u8, 128>.comptime_from_fn(|i: usize| -> u8 { encode_escape(i) });
+pub static DIGITS_100_U16: Array<u16, 100> = fast_num.DIGITS_100_U16;
 
 test json_hex_and_decimal_tables {
     for i in 0usize..256usize {
@@ -185,10 +79,10 @@ test json_hex_and_decimal_tables {
             value? => value.as(u8),
             null => 0xFFu8,
         }
-        std.panic.assert(HEX_VAL_LUT[i / 16usize][i % 16usize].* == expected);
+        std.panic.assert(HEX_VAL_LUT[i].* == expected);
     }
     for i in 0usize..100usize {
-        let word = DIGITS_100_U16[i / 10usize][i % 10usize].*;
+        let word = DIGITS_100_U16[i].*;
         assumes word'bitvec[0..8].as(u8) == 0x30u8 + (i / 10usize).as(u8);
         assumes word'bitvec[8..16].as(u8) == 0x30u8 + (i % 10usize).as(u8);
     }
@@ -196,20 +90,20 @@ test json_hex_and_decimal_tables {
 
 test json_byte_classes_and_escape_roundtrip {
     for i in 0usize..128usize {
-        let escaped = ESC_CHAR_LUT[i / 16usize][i % 16usize].*.as(usize);
+        let escaped = ESC_CHAR_LUT[i].*.as(usize);
         if escaped != 0usize {
-            std.panic.assert(UNESC_CHAR_LUT[escaped / 16usize][escaped % 16usize].* == i.as(u8));
+            std.panic.assert(UNESC_CHAR_LUT[escaped].* == i.as(u8));
         }
-        let clean = JSON_STR_CLEAN_LUT[i / 16usize][i % 16usize].* != 0u8;
+        let clean = JSON_STR_CLEAN_LUT[i].* != 0u8;
         assumes clean == (i >= 0x20usize and escaped == 0usize);
     }
-    std.panic.assert(ESC_CHAR_LUT[0usize][10usize].* == 0x6Eu8);
-    std.panic.assert(ESC_CHAR_LUT[0usize][9usize].* == 0x74u8);
-    std.panic.assert(ESC_CHAR_LUT[2usize][2usize].* == 0x22u8);
-    std.panic.assert(ESC_CHAR_LUT[5usize][12usize].* == 0x5Cu8);
-    std.panic.assert(UNESC_CHAR_LUT[2usize][15usize].* == 0x2Fu8);
-    std.panic.assert(ESC_CHAR_LUT[2usize][15usize].* == 0u8);
-    std.panic.assert(SCAN_CLASS_LUT[0usize][9usize].* == 9u8);
-    std.panic.assert(SCAN_CLASS_LUT[3usize][6usize].* == 7u8);
-    std.panic.assert(SCAN_CLASS_LUT[15usize][15usize].* == 10u8);
+    std.panic.assert(ESC_CHAR_LUT[10usize].* == 0x6Eu8);
+    std.panic.assert(ESC_CHAR_LUT[9usize].* == 0x74u8);
+    std.panic.assert(ESC_CHAR_LUT[0x22usize].* == 0x22u8);
+    std.panic.assert(ESC_CHAR_LUT[0x5Cusize].* == 0x5Cu8);
+    std.panic.assert(UNESC_CHAR_LUT[0x2Fusize].* == 0x2Fu8);
+    std.panic.assert(ESC_CHAR_LUT[0x2Fusize].* == 0u8);
+    std.panic.assert(SCAN_CLASS_LUT[9usize].* == 9u8);
+    std.panic.assert(SCAN_CLASS_LUT[0x36usize].* == 7u8);
+    std.panic.assert(SCAN_CLASS_LUT[0xFFusize].* == 10u8);
 }

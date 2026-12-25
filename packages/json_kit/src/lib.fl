@@ -8,28 +8,34 @@
     - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_into, to_json_string, to_json_vec, to_json_writer}
-pub use deriving.{deserialize_json, from_json, json_schema, serialize_json, without_allocation}
-pub use dom.{
-    JsonBorrowedDoc,
-    JsonDoc,
-    JsonEntry,
-    JsonNode,
-    JsonNodeId,
-    JsonSpan,
-    parse_json,
-    parse_json_borrowed,
-    write_escaped_json_str,
+pub use deriving.{
+    deserialize_json,
+    deserialize_json_cursor,
+    from_json,
+    from_json_batch,
+    from_json_cursor,
+    from_json_in_place,
+    json_schema,
+    serialize_json,
+    without_allocation,
 }
+pub use dom.{JsonBorrowedDoc, JsonDoc, JsonEntry, JsonNode, JsonNodeId, JsonSpan, parse_json, parse_json_borrowed, write_escaped_json_str}
 pub use errors.{JsonDiagnostic, JsonErr, JsonLocation}
-pub use reader.{JsonCursorAlloc, JsonRawReader, RawKeySpan}
+pub use reader.{JsonRawReader, RawKeySpan}
 pub use scanner.{JsonScanner, JsonToken, JsonTokenKind, JsonTokenSpan, is_json_ws, on_json_token, scan_json_stream}
 
 pub mod simd_json;
 
 pub use serialization.{
+    BatchDecodeStatus,
+    BatchDeserialize,
     ComptimeSchemaFieldOps,
+    CursorDeserialize,
+    DecodeBudget,
+    DecodeCursor,
     Deserialize,
     DeserializeErr,
+    InPlaceDeserialize,
     Schema,
     SchemaErr,
     SchemaField,
@@ -1089,7 +1095,9 @@ test json_value_navigation {
     std.panic.assert(doc.at_pointer("no slash") matches error .InvalidPointer);
     std.panic.assert(borrowed.at_pointer("/absent").unwrap().is_missing());
     var arena = ArenaAllocator.new();
-    let extra = parse_json_borrowed<.A = ArenaAllocator, .allocator = arena.ref>("{\"a\\u002fb\":1.5}")! { _ => fail(), }
+    let extra = parse_json_borrowed<.A = ArenaAllocator, .allocator = arena.ref>("{\"a\\u002fb\":1.5}")! {
+        _ => fail(),
+    }
     std.panic.assert(extra.root().key_at(0usize).unwrap() == "a/b");
     std.panic.assert(extra.at_pointer("/a~1b").unwrap().as_f64() matches 1.5f64?);
 }
@@ -1127,4 +1135,53 @@ test diagnostic_points_to_bad_lexeme_and_formats {
     var out = String.new();
     number.fmt(out.ref).unwrap();
     std.panic.assert(out.as_str() == "invalid JSON number at line 1, column 5 (byte 4), expected a JSON number");
+}
+
+struct CursorPoint {
+    x: i64,
+    y: i64,
+}
+
+derive Deserialize<.json>.use(from_json) for CursorPoint;
+derive CursorDeserialize<.json, JsonRawReader>.use(from_json_cursor) for CursorPoint;
+derive InPlaceDeserialize<.json, JsonRawReader>.use(from_json_in_place) for CursorPoint;
+derive BatchDeserialize<.json, JsonRawReader>.use(from_json_batch) for CursorPoint;
+
+test json_cursor_in_place_and_batch_protocols {
+    -- DecodeCursor + CursorDeserialize
+    var r1 = JsonRawReader.from_str("{\"x\":10,\"y\":20}  ");
+    expect(r1.as(DecodeCursor).byte_offset() == 0usize);
+    expect(not r1.as(DecodeCursor).is_eof());
+    let p1 = CursorPoint.as(CursorDeserialize<.json, JsonRawReader>).deserialize_cursor(r1.ref, DecodeBudget.new()).unwrap();
+    expect(p1.x == 10i64 and p1.y == 20i64);
+    expect(r1.as(DecodeCursor).byte_offset() == 15usize);
+    expect(r1.as(DecodeCursor).remaining_bytes() == 2usize);
+
+    -- InPlaceDeserialize into MaybeUninit<CursorPoint>
+    var r2 = JsonRawReader.from_str("{\"y\":-5,\"x\":7}");
+    var slot = unsafe { builtin.mem.MaybeUninit<CursorPoint>.uninit() }
+    CursorPoint.as(InPlaceDeserialize<.json, JsonRawReader>).deserialize_into(r2.ref, DecodeBudget.new(), slot.ref).unwrap();
+    let p2 = unsafe { slot.assume_init() }
+    expect(p2.x == 7i64 and p2.y == -5i64);
+    expect(r2.as(DecodeCursor).is_eof());
+
+    -- BatchDeserialize across two chunks of a JSON array body
+    var r3 = JsonRawReader.from_str("{\"x\":1,\"y\":2},{\"x\":3,\"y\":4},{\"x\":5,\"y\":6}]");
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<CursorPoint, 2>>.uninit() }
+    let s1 = unsafe {
+        let slice = Slice<builtin.mem.MaybeUninit<CursorPoint>>.from_raw_parts(buf.as_mut_ptr().addr(), 2usize);
+        CursorPoint.as(BatchDeserialize<.json, JsonRawReader>).deserialize_batch(r3.ref, DecodeBudget.new(), slice).unwrap()
+    }
+    expect(s1.written() == 2usize and not s1.is_completed());
+    let arr1 = unsafe { buf.assume_init_read() }
+    expect(arr1[0usize].*.x == 1i64 and arr1[1usize].*.y == 4i64);
+
+    let s2 = unsafe {
+        let slice = Slice<builtin.mem.MaybeUninit<CursorPoint>>.from_raw_parts(buf.as_mut_ptr().addr(), 2usize);
+        CursorPoint.as(BatchDeserialize<.json, JsonRawReader>).deserialize_batch(r3.ref, DecodeBudget.new(), slice).unwrap()
+    }
+    expect(s2.written() == 1usize and s2.is_completed());
+    let p3 = unsafe { builtin.mem.read(buf.as_ptr().cast_ptr(CursorPoint)) }
+    expect(p3.x == 5i64 and p3.y == 6i64);
+    expect(r3.as(DecodeCursor).is_eof());
 }

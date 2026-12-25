@@ -1,9 +1,9 @@
 use errors.JsonErr;
 use scanner.decode_hex4_digit;
-use simd;
+use simd.lex.find_byte_fast;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-use writer.find_byte_fast;
+use std.text.utf8.{decode_utf16_surrogate_pair_char, is_high_surrogate, is_low_surrogate}
 
 {-
     Low-level RFC 8259 lexical decoding helpers:
@@ -96,19 +96,17 @@ where
         } else if esc == 117u8 {
             let u1 = parse_u16_hex4(raw, i.wrapping_add(1u64))!;
             i = i.wrapping_add(5u64);
-            if u1 >= 55296u32 and u1 <= 56319u32 {
+            let h1 = u1.as(u16);
+            if is_high_surrogate(h1) {
                 return error JsonErr.InvalidSurrogate while len.wrapping_sub(i) < 6u64;
                 let s0? = raw.byte(i) else { return error JsonErr.InvalidSurrogate; }
                 let s1? = raw.byte(i.wrapping_add(1u64)) else { return error JsonErr.InvalidSurrogate; }
                 return error JsonErr.InvalidSurrogate while s0 != 92u8 or s1 != 117u8;
                 let u2 = parse_u16_hex4(raw, i.wrapping_add(2u64))!;
-                return error JsonErr.InvalidSurrogate while u2 < 56320u32 or u2 > 57343u32;
+                let ch? = decode_utf16_surrogate_pair_char(h1, u2.as(u16)) else { return error JsonErr.InvalidSurrogate; }
                 i = i.wrapping_add(6u64);
-                let hi_part = u1.wrapping_sub(55296u32).wrapping_shl(10u32);
-                let lo_part = u2.wrapping_sub(56320u32);
-                let cp = 65536u32.wrapping_add(hi_part).wrapping_add(lo_part);
-                push_utf8_codepoint(cp, buf.ref)!;
-            } else if u1 >= 56320u32 and u1 <= 57343u32 {
+                push_utf8_codepoint(ch.as(u32), buf.ref)!;
+            } else if is_low_surrogate(h1) {
                 return error JsonErr.InvalidSurrogate;
             } else {
                 push_utf8_codepoint(u1, buf.ref)!;
@@ -234,21 +232,19 @@ pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
         } else if esc == 117u8 {
             let u1 = parse_u16_hex4(raw, i.wrapping_add(1u64))!;
             i = i.wrapping_add(5u64);
-            if u1 >= 55296u32 and u1 <= 56319u32 {
+            let h1 = u1.as(u16);
+            if is_high_surrogate(h1) {
                 return error JsonErr.InvalidSurrogate while len.wrapping_sub(i) < 6u64;
                 let s0? = raw.byte(i) else { return error JsonErr.InvalidSurrogate; }
                 let s1? = raw.byte(i.wrapping_add(1u64)) else { return error JsonErr.InvalidSurrogate; }
                 return error JsonErr.InvalidSurrogate while s0 != 92u8 or s1 != 117u8;
                 let u2 = parse_u16_hex4(raw, i.wrapping_add(2u64))!;
-                return error JsonErr.InvalidSurrogate while u2 < 56320u32 or u2 > 57343u32;
+                let ch? = decode_utf16_surrogate_pair_char(h1, u2.as(u16)) else { return error JsonErr.InvalidSurrogate; }
                 i = i.wrapping_add(6u64);
-                let hi_part = u1.wrapping_sub(55296u32).wrapping_shl(10u32);
-                let lo_part = u2.wrapping_sub(56320u32);
-                let cp = 65536u32.wrapping_add(hi_part).wrapping_add(lo_part);
                 if matched {
-                    matched = match_expected_codepoint(expected, ei.ref, cp);
+                    matched = match_expected_codepoint(expected, ei.ref, ch.as(u32));
                 }
-            } else if u1 >= 56320u32 and u1 <= 57343u32 {
+            } else if is_low_surrogate(h1) {
                 return error JsonErr.InvalidSurrogate;
             } else {
                 if matched {

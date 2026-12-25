@@ -1,6 +1,6 @@
 use attrs.compilation.{cold, inline_always}
 use builtin.fmt.ByteWriter;
-use builtin.mem.NonNull;
+use builtin.mem.MaybeUninit;
 use dom.{JsonDoc, parse_json}
 use errors.{JsonDiagnostic, JsonErr, JsonLocation, detach_ser_alloc_res, json_err_to_deserialize_err, num_err_to_deserialize_err}
 use fast_num.{
@@ -12,9 +12,19 @@ use fast_num.{
     write_f64_finite_raw,
     write_num_ptr,
 }
-use reader.{JsonCursorAlloc, JsonRawReader, parse_float_ptr, skip_ws_ptr}
+use reader.{JsonRawReader, parse_float_ptr, skip_ws_ptr}
 use scanner.JsonScanner;
-use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
+use serialization.{
+    BatchDecodeStatus,
+    BatchDeserialize,
+    CursorDeserialize,
+    DecodeBudget,
+    Deserialize,
+    DeserializeErr,
+    InPlaceDeserialize,
+    Serialize,
+    SerializeErr,
+}
 use simd;
 use simd_json;
 use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, Id}
@@ -67,26 +77,6 @@ pub trait JsonDecode {
     -}
     fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8;
 
-    -- A decoder that opts in must also implement decode_batch. Scalar
-    -- decoders always use decode_json_raw and never receive spare storage.
-    ^inline_always
-    fn accepts_batch() -> bool = false;
-
-    -- Requires accepts_batch(). Returned views may borrow the input
-    -- bytes, never the destination. A non-null destination has room for
-    -- limit + 1 values of Self, including the returned value. On either
-    -- exit report the initialized prefix, excluding the returned value.
-    unsafe fn decode_batch(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-        _dst: ?NonNull<u8>,
-        _limit: usize,
-    ) -> &reader.pos.* !DeserializeErr Self {
-        reader.clear_batch();
-        error DeserializeErr.Custom("decoder does not support batch input")
-    }
-
     -- Scalars do not consume depth. Composite decoders must propagate the
     -- caller's current depth even when speculating on the next field.
     ^inline_always
@@ -121,29 +111,6 @@ where
     T.try_decode_inline(p, e, out)
 }
 
--- Map the two error rows as values. Propagating the domain error here
--- would skip the caller's cursor and batch cleanup.
-^inline_always
-pub fn cursor_result(result: ![AllocErr, DeserializeErr] T) -> &result !DeserializeErr T where T {
-    result match {
-        value! => value,
-        error AllocErr.OutOfMemory => error DeserializeErr.AllocFailed,
-        error AllocErr.InvalidLayout => error DeserializeErr.AllocFailed,
-        error DeserializeErr.UnexpectedEof => error DeserializeErr.UnexpectedEof,
-        error DeserializeErr.SyntaxError => error DeserializeErr.SyntaxError,
-        error DeserializeErr.TypeMismatch => error DeserializeErr.TypeMismatch,
-        error DeserializeErr.MissingField => error DeserializeErr.MissingField,
-        error DeserializeErr.DuplicateField => error DeserializeErr.DuplicateField,
-        error DeserializeErr.UnknownField => error DeserializeErr.UnknownField,
-        error DeserializeErr.NumericOverflow => error DeserializeErr.NumericOverflow,
-        error DeserializeErr.InvalidUtf8 => error DeserializeErr.InvalidUtf8,
-        error DeserializeErr.TrailingData => error DeserializeErr.TrailingData,
-        error DeserializeErr.DepthLimitExceeded => error DeserializeErr.DepthLimitExceeded,
-        error DeserializeErr.AllocFailed => error DeserializeErr.AllocFailed,
-        error DeserializeErr.Custom(message) => error DeserializeErr.Custom(message),
-    }
-}
-
 -- Precision 0 blanket bridge: any non-pointer type implementing Tier 2 `Serialize<.json>`
 -- automatically participates in `JsonEncode`.
 impl JsonEncode for T
@@ -171,55 +138,22 @@ where
     T.as(Deserialize<.json>).deserialize(exact)
 }
 
--- Precision 0 blanket bridge: single-pass streaming via `JsonCursorAlloc` for derived
--- `Deserialize<.json>` types, with cold fallback for custom hand-written impls.
+-- Precision 0 blanket bridge: dispatches directly to Tier 2 `CursorDeserialize`
+-- and `InPlaceDeserialize` when implemented, with a cold fallback to
+-- `Deserialize<.json>` for hand-written custom deserializers.
 impl JsonDecode for T
 where
     T: Type,
     requires not Type.predicates.is_pointer(T),
     requires T :- Deserialize<.json>,
 {
-    ^inline_always
-    fn accepts_batch() -> bool = true;
-
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        let b_dst = reader.batch_dst();
-        let b_lim = reader.batch_limit();
-        if b_dst.is_some() {
-            reader.clear_batch();
+        inline if T :- CursorDeserialize<.json, JsonRawReader> {
+            T.as(CursorDeserialize<.json, JsonRawReader>).deserialize_cursor(reader, DecodeBudget.at(depth, max_depth))
+        } else {
+            let saved_pos = unsafe { skip_ws_ptr(reader.position(), reader.end_ptr()) }
+            decode_custom_deserialize_fallback(T, reader, saved_pos, depth, max_depth)
         }
-        unsafe { Self.decode_batch(reader, depth, max_depth, b_dst, b_lim) }
-    }
-
-    unsafe fn decode_batch(reader: *JsonRawReader, depth: usize, max_depth: usize, b_dst: ?NonNull<u8>, b_lim: usize) -> !DeserializeErr Self {
-        let end_p = reader.end_ptr();
-        let saved_pos = unsafe { skip_ws_ptr(reader.position(), end_p) }
-        let rem_slice = unsafe { Slice<u8>.from_raw_parts(saved_pos.addr(), end_p.byte_diff(saved_pos)) }
-        var cursor = JsonCursorAlloc<.Element = T>.new_batch(saved_pos, depth, max_depth, b_dst, b_lim);
-        let result = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc<.Element = T>, .allocator = cursor.ref>(rem_slice);
-        cursor_result(result) match {
-            val! => {
-                if cursor.progress.is_some() {
-                    if cursor.batch_count > 0usize {
-                        reader.set_batch_written(cursor.batch_count);
-                    }
-                    reader.set_position(cursor.position(rem_slice.len())!);
-                } else {
-                    reader.set_position(end_p);
-                }
-                return val;
-            },
-            error err => {
-                if cursor.progress.is_some() {
-                    if cursor.batch_count > 0usize {
-                        reader.set_batch_written(cursor.batch_count);
-                    }
-                    reader.set_position(cursor.position(rem_slice.len())!);
-                    return error err;
-                }
-            },
-        }
-        decode_custom_deserialize_fallback(T, reader, saved_pos, depth, max_depth)
     }
 
     fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8 {
@@ -228,21 +162,21 @@ where
 
     fn try_decode_at(p: *u8, e: *u8, out: *Self, depth: usize, max_depth: usize) -> &p ?*u8 {
         return null while depth >= max_depth;
-        let rem_len = unsafe { e.byte_diff(p) }
-        return null while rem_len < 2usize;
-        let rem_slice = unsafe { Slice<u8>.from_raw_parts(p.addr(), rem_len) }
-        var cursor = JsonCursorAlloc<.Element = T>.new(p, depth, max_depth);
-        let val = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc<.Element = T>, .allocator = cursor.ref>(rem_slice)! {
-            _ => return null,
+        inline if T :- InPlaceDeserialize<.json, JsonRawReader> {
+            let rem_len = unsafe { e.byte_diff(p) }
+            return null while rem_len < 2usize;
+            var reader = unsafe { JsonRawReader.from_raw_parts(p, rem_len) }
+            let out_mu = unsafe { out.cast_ptr(MaybeUninit<Self>) }
+            T.as(InPlaceDeserialize<.json, JsonRawReader>).deserialize_into(reader.ref, DecodeBudget.at(depth, max_depth), out_mu) match {
+                _! => {
+                    let consumed = unsafe { reader.position().byte_diff(p) }
+                    unsafe { p.padding_add(consumed) }
+                },
+                error _ => null,
+            }
+        } else {
+            null
         }
-        return null while cursor.progress.is_none();
-        let next = cursor.position(rem_len)! {
-            _ => return null,
-        }
-        unsafe {
-            out.write_ptr(val);
-        }
-        next
     }
 }
 
@@ -707,9 +641,6 @@ where
     requires T :- JsonDecode,
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        if reader.batch_dst().is_some() {
-            reader.clear_batch();
-        }
         return null while reader.try_consume_null();
         let val = T.decode_json_raw(reader, depth, max_depth)!;
         let opt: ?T = val;
@@ -1415,7 +1346,6 @@ where
     quote alloc: lift *A,
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        reader.clear_batch();
         return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
         reader.expect_lbracket()!;
 
@@ -1495,7 +1425,6 @@ where
 
         var cap = items.capacity();
         var cur_len: usize = 1usize;
-        let batchable = T.accepts_batch();
 
         do {
             let first_ptr = unsafe { items.as_ptr() }
@@ -1503,8 +1432,9 @@ where
                 first_ptr.write_ptr(first_elem);
             }
 
-            while true {
+            inline if T :- BatchDeserialize<.json, JsonRawReader> {
                 var sp = reader.position();
+                var has_more = false;
                 var elem_p = sp;
                 if unsafe { e.byte_diff(sp) } > 0usize {
                     let sb = unsafe { sp.* }
@@ -1521,6 +1451,7 @@ where
                                     return error DeserializeErr.SyntaxError;
                                 }
                             }
+                            has_more = true;
                         } else {
                             unsafe {
                                 items.set_len(cur_len);
@@ -1529,7 +1460,6 @@ where
                         }
                     } else if sb == 93u8 {
                         reader.set_position(unsafe { sp.padding_add(1usize) });
-                        break;
                     } else {
                         sp = unsafe { skip_ws_ptr(sp, e) }
                         if unsafe { e.byte_diff(sp) } == 0usize {
@@ -1541,16 +1471,16 @@ where
                         let sep = unsafe { sp.* }
                         if sep == 93u8 {
                             reader.set_position(unsafe { sp.padding_add(1usize) });
-                            break;
-                        }
-                        if sep != 44u8 {
-                            unsafe {
-                                items.set_len(cur_len);
+                        } else if sep == 44u8 {
+                            elem_p = unsafe { skip_ws_ptr(sp.padding_add(1usize), e) }
+                            if unsafe { e.byte_diff(elem_p) } == 0usize or unsafe { elem_p.* } == 93u8 {
+                                unsafe {
+                                    items.set_len(cur_len);
+                                }
+                                return error DeserializeErr.SyntaxError;
                             }
-                            return error DeserializeErr.SyntaxError;
-                        }
-                        elem_p = unsafe { skip_ws_ptr(sp.padding_add(1usize), e) }
-                        if unsafe { e.byte_diff(elem_p) } == 0usize or unsafe { elem_p.* } == 93u8 {
+                            has_more = true;
+                        } else {
                             unsafe {
                                 items.set_len(cur_len);
                             }
@@ -1563,60 +1493,127 @@ where
                     }
                     return error DeserializeErr.UnexpectedEof;
                 }
-
-                if cur_len >= cap {
-                    unsafe {
-                        items.set_len(cur_len);
+                if has_more {
+                    reader.set_position(elem_p);
+                    while true {
+                        if cur_len >= cap {
+                            unsafe {
+                                items.set_len(cur_len);
+                            }
+                            vec_reserve_de(items.ref, cur_len)!;
+                            cap = items.capacity();
+                        }
+                        let base_ptr = unsafe { items.as_ptr() }
+                        let dst_ptr = unsafe { base_ptr.padding_add(cur_len.wrapping_mul(stride)) }
+                        let avail = cap.wrapping_sub(cur_len);
+                        let slots = unsafe { Slice<MaybeUninit<T>>.from_raw_parts(dst_ptr.addr(), avail) }
+                        let status = T
+                            .as(BatchDeserialize<.json, JsonRawReader>)
+                            .deserialize_batch(reader, DecodeBudget.at(next_depth, max_depth), slots) match {
+                            s! => s,
+                            error err => {
+                                unsafe {
+                                    items.set_len(cur_len);
+                                }
+                                return error err;
+                            },
+                        }
+                        cur_len = cur_len.wrapping_add(status.written());
+                        break while status.is_completed();
                     }
-                    vec_reserve_de(items.ref, cur_len)!;
-                    cap = items.capacity();
                 }
-                let base_ptr = unsafe { items.as_ptr() }
-                let dst_ptr = unsafe { base_ptr.padding_add(cur_len.wrapping_mul(stride)) }
+            } else {
+                while true {
+                    var sp = reader.position();
+                    var elem_p = sp;
+                    if unsafe { e.byte_diff(sp) } > 0usize {
+                        let sb = unsafe { sp.* }
+                        if sb == 44u8 {
+                            elem_p = unsafe { sp.padding_add(1usize) }
+                            if unsafe { e.byte_diff(elem_p) } > 0usize {
+                                let nb = unsafe { elem_p.* }
+                                if nb <= 32u8 or nb == 93u8 {
+                                    elem_p = unsafe { skip_ws_ptr(elem_p, e) }
+                                    if unsafe { e.byte_diff(elem_p) } == 0usize or unsafe { elem_p.* } == 93u8 {
+                                        unsafe {
+                                            items.set_len(cur_len);
+                                        }
+                                        return error DeserializeErr.SyntaxError;
+                                    }
+                                }
+                            } else {
+                                unsafe {
+                                    items.set_len(cur_len);
+                                }
+                                return error DeserializeErr.UnexpectedEof;
+                            }
+                        } else if sb == 93u8 {
+                            reader.set_position(unsafe { sp.padding_add(1usize) });
+                            break;
+                        } else {
+                            sp = unsafe { skip_ws_ptr(sp, e) }
+                            if unsafe { e.byte_diff(sp) } == 0usize {
+                                unsafe {
+                                    items.set_len(cur_len);
+                                }
+                                return error DeserializeErr.UnexpectedEof;
+                            }
+                            let sep = unsafe { sp.* }
+                            if sep == 93u8 {
+                                reader.set_position(unsafe { sp.padding_add(1usize) });
+                                break;
+                            }
+                            if sep != 44u8 {
+                                unsafe {
+                                    items.set_len(cur_len);
+                                }
+                                return error DeserializeErr.SyntaxError;
+                            }
+                            elem_p = unsafe { skip_ws_ptr(sp.padding_add(1usize), e) }
+                            if unsafe { e.byte_diff(elem_p) } == 0usize or unsafe { elem_p.* } == 93u8 {
+                                unsafe {
+                                    items.set_len(cur_len);
+                                }
+                                return error DeserializeErr.SyntaxError;
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            items.set_len(cur_len);
+                        }
+                        return error DeserializeErr.UnexpectedEof;
+                    }
 
-                -- A streaming deserializer can fill consecutive slots. A
-                -- successful single-element probe would hide that span.
-                if not batchable {
+                    if cur_len >= cap {
+                        unsafe {
+                            items.set_len(cur_len);
+                        }
+                        vec_reserve_de(items.ref, cur_len)!;
+                        cap = items.capacity();
+                    }
+                    let base_ptr = unsafe { items.as_ptr() }
+                    let dst_ptr = unsafe { base_ptr.padding_add(cur_len.wrapping_mul(stride)) }
+
                     if T.try_decode_at(elem_p, e, dst_ptr, next_depth, max_depth) is next? do {
                         reader.set_position(next);
                         cur_len = cur_len.wrapping_add(1usize);
                         continue;
                     }
-                }
-                reader.set_position(elem_p);
-
-                -- Keep the output span separate from the input cursor.
-                let avail = cap.wrapping_sub(cur_len);
-                let many = batchable and avail >= 2usize;
-                let decoded = if many {
-                    -- The last slot is reserved for the returned value.
+                    reader.set_position(elem_p);
+                    let elem = T.decode_json_raw(reader, next_depth, max_depth) match {
+                        v! => v,
+                        error err => {
+                            unsafe {
+                                items.set_len(cur_len);
+                            }
+                            return error err;
+                        },
+                    }
                     unsafe {
-                        let dst = NonNull<u8>.new(dst_ptr.cast_ptr(u8, .align = 1));
-                        T.decode_batch(reader, next_depth, max_depth, dst, avail.wrapping_sub(1usize))
+                        base_ptr.padding_add(cur_len.wrapping_mul(stride)).write_ptr(elem);
                     }
-                } else {
-                    T.decode_json_raw(reader, next_depth, max_depth)
+                    cur_len = cur_len.wrapping_add(1usize);
                 }
-                let written = reader.take_batch_written();
-                if many {
-                    -- Never publish a prefix beyond the reserved region.
-                    if written >= avail {
-                        unsafe { items.set_len(cur_len) }
-                        return error DeserializeErr.SyntaxError;
-                    }
-                    cur_len = cur_len.wrapping_add(written);
-                }
-                let elem = decoded match {
-                    v! => v,
-                    error err => {
-                        unsafe { items.set_len(cur_len) }
-                        return error err;
-                    },
-                }
-                unsafe {
-                    base_ptr.padding_add(cur_len.wrapping_mul(stride)).write_ptr(elem);
-                }
-                cur_len = cur_len.wrapping_add(1usize);
             }
         }
         unsafe {
@@ -1639,7 +1636,6 @@ where
     quote alloc: lift *A,
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        reader.clear_batch();
         let inner = T.decode_json_raw(reader, depth, max_depth)!;
         box_new_de<T, A, alloc>(inner)
     }

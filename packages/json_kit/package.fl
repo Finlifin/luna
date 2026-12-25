@@ -8,7 +8,9 @@ pub const PACKAGE = {
     dependencies: {
         std: { namespace: "lang.flurry" },
         serialization: { namespace: "lang.flurry", version: "^0.1.0", path: "../../ecosystem/serialization" },
+        parser_protocol: { namespace: "lang.flurry", version: "^0.1.0", path: "../../ecosystem/parser_protocol" },
         fast_num: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../fast_num" },
         simd: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../simd" },
+        staged_lookup: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../staged_lookup" },
     },
 }

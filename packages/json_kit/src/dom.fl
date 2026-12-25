@@ -483,12 +483,12 @@ struct EmitCtx {
 ^cold
 unsafe fn emit_grow_ctx(ctx: *EmitCtx, p_in: *u8, need: usize) -> ?*u8 {
     let sink = ctx.sink.*;
-    sink.set_offset(p_in.byte_diff(sink.base.*));
+    sink.set_offset(p_in.byte_diff(sink.base_ptr()));
     let grown? = sink.grow_and_get(need) else {
         ctx.err.* = EMIT_OOM;
         return null;
     }
-    ctx.p_end_addr.* = sink.end.*.addr();
+    ctx.p_end_addr.* = sink.end_ptr().addr();
     grown
 }
 
@@ -501,10 +501,10 @@ unsafe fn emit_grow_sink(sink: *JsonRawSink, p_ref: **u8, p_end_ref: **u8, need:
 where
     outcomes modify(sink, p_ref, p_end_ref, .external) and connect(sink, p_ref) and connect(sink, p_end_ref) and system(),
 {
-    sink.set_offset(p_ref.*.byte_diff(sink.base.*));
+    sink.set_offset(p_ref.*.byte_diff(sink.base_ptr()));
     let grown? = sink.grow_and_get(need) else { return false; }
     p_ref.* = grown;
-    p_end_ref.* = sink.end.*;
+    p_end_ref.* = sink.end_ptr();
     true
 }
 
@@ -992,7 +992,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
     let nodes_base = ctx.nodes_base.*;
     let root = nodes_base.padding_add(root_idx.wrapping_shl(4u32)).*;
     if (root.tag != TAG_ARRAY and root.tag != TAG_OBJECT) or root.aux == 0u32 {
-        var pe = sink.end.*;
+        var pe = sink.end_ptr();
         let rc = emit_root_leaf_raw(root, ctx, sink, p.ref, pe.ref);
         ctx.p_end_addr.* = pe.addr();
         p_ref.* = p;
@@ -1144,7 +1144,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
 unsafe fn emit_clean_long_ctx(ctx: *EmitCtx, p_in: *u8, src: *u8, s_len: usize, append_colon: bool) -> ?*u8 {
     let sink = ctx.sink.*;
     var cp = p_in;
-    var ce = sink.end.*;
+    var ce = sink.end_ptr();
     let crc = emit_clean_long_str_dom(sink, cp.ref, ce.ref, src, s_len, append_colon);
     if crc != EMIT_OK {
         ctx.err.* = crc;
@@ -1158,7 +1158,7 @@ unsafe fn emit_clean_long_ctx(ctx: *EmitCtx, p_in: *u8, src: *u8, s_len: usize, 
 unsafe fn emit_str_slow_ctx(ctx: *EmitCtx, p_in: *u8, src: *u8, s_len: usize, append_colon: bool) -> ?*u8 {
     let sink = ctx.sink.*;
     var sp_p = p_in;
-    var sp_e = sink.end.*;
+    var sp_e = sink.end_ptr();
     if not emit_str_slow_raw(sink, sp_p.ref, sp_e.ref, src, s_len, ctx.slab_end.*, append_colon) {
         ctx.err.* = EMIT_OOM;
         return null;
@@ -1236,7 +1236,7 @@ unsafe fn emit_str_esc_ctx(ctx: *EmitCtx, p_in: *u8, src: *u8, len: usize, appen
 unsafe fn emit_array_special_ctx(ctx: *EmitCtx, p_in: *u8, cur_ptr_in: *u32, end_ptr: *u32, first_tag: u32) -> ?*u8 {
     let sink = ctx.sink.*;
     var np = p_in;
-    var ne = sink.end.*;
+    var ne = sink.end_ptr();
     var cur = cur_ptr_in;
     let nst = if first_tag == TAG_ARRAY {
         emit_pair_array_fast(sink, np.ref, ne.ref, cur.ref, end_ptr, ctx.nodes_base.*, ctx.items_base.*)
@@ -1266,7 +1266,7 @@ unsafe fn emit_depth_fallback_ctx(ctx: *EmitCtx, p_in: *u8, val_idx: usize) -> ?
         ctx.err.* = irc;
         return null;
     }
-    ctx.p_end_addr.* = sink.end.*.addr();
+    ctx.p_end_addr.* = sink.end_ptr().addr();
     cp
 }
 
@@ -1535,11 +1535,11 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: *u8, i_start: usize, i_count: usiz
 unsafe fn emit_compact_raw_dispatch(ctx: *EmitCtx, root_idx: usize) -> Tuple<u8, usize> {
     let sink = ctx.sink.*;
     let root = ctx.nodes_base.*.padding_add(root_idx.wrapping_shl(4u32)).*;
-    var p = sink.cur.*;
-    var p_end = sink.end.*;
+    var p = sink.cur_ptr();
+    var p_end = sink.end_ptr();
     if (root.tag != TAG_ARRAY and root.tag != TAG_OBJECT) or root.aux == 0u32 {
         let rc = emit_root_leaf_raw(root, ctx, sink, p.ref, p_end.ref);
-        return (rc, p.byte_diff(sink.base.*));
+        return (rc, p.byte_diff(sink.base_ptr()));
     }
     ctx.p_end_addr.* = p_end.addr();
     ctx.rem_depth.* = 48usize;
@@ -1551,7 +1551,7 @@ unsafe fn emit_compact_raw_dispatch(ctx: *EmitCtx, root_idx: usize) -> Tuple<u8,
     } else {
         return (ctx.err.*, 0usize);
     }
-    (EMIT_OK, out_p.byte_diff(sink.base.*))
+    (EMIT_OK, out_p.byte_diff(sink.base_ptr()))
 }
 
 -- ============================================================================
@@ -2049,7 +2049,7 @@ where
                 esc_lut: unsafe { DOM_ESC_U64_LUT.as_ptr() },
                 lit_lut: unsafe { DOM_CONST_LIT_U64.as_ptr() },
                 sink: sink,
-                p_end_addr: unsafe { sink.end.*.addr() },
+                p_end_addr: unsafe { sink.end_ptr().addr() },
                 rem_depth: 48usize,
                 resume_off: 0usize,
                 err: EMIT_OK,
@@ -2631,10 +2631,10 @@ fn unescape_chunk_into_sink_borrowed(
     out_len: *u32,
 ) -> u8 {
     if unsafe { end.byte_diff(chunk_p) } >= 128 {
-        if unsafe { sink.end.*.byte_diff(sink.cur.*) } < 128 {
+        if sink.remaining() < 128 {
             let _? = sink.grow_and_get(1024) else { return DOM_ERR_ALLOC; }
         }
-        let sp0 = sink.cur.*;
+        let sp0 = unsafe { sink.cur_ptr() }
         if first_esc > 0usize {
             if first_esc <= 8usize {
                 unsafe {
@@ -2660,13 +2660,13 @@ fn unescape_chunk_into_sink_borrowed(
         var dummy_re_esc = false;
         let urc = unsafe { unescape_in_chunk_owned(chunk_p, sp0, first_esc, m, tp.ref, tsp.ref, dummy_re_esc.ref) }
         if urc == 0 {
-            let slab_start = unsafe { sp0.byte_diff(sink.base.*) }
+            let slab_start = unsafe { sp0.byte_diff(sink.base_ptr()) }
             let dec_len = unsafe { tsp.byte_diff(sp0) }
             if dec_len > BORROWED_LEN_MASK.as(usize) {
                 return DOM_ERR_OVERFLOW;
             }
             unsafe {
-                sink.set_offset(tsp.byte_diff(sink.base.*));
+                sink.set_offset(tsp.byte_diff(sink.base_ptr()));
             }
             out_p.* = tp;
             out_start.* = slab_start.as(u64)'bitvec[0..32].as(u32);
@@ -2677,9 +2677,9 @@ fn unescape_chunk_into_sink_borrowed(
 
         -- Partial progress in `sp0..tsp`: commit prefix and continue slow from `tp`!
         let pre_len = unsafe { tsp.byte_diff(sp0) }
-        let slab_start = unsafe { sp0.byte_diff(sink.base.*) }
+        let slab_start = unsafe { sp0.byte_diff(sink.base_ptr()) }
         unsafe {
-            sink.set_offset(tsp.byte_diff(sink.base.*));
+            sink.set_offset(tsp.byte_diff(sink.base_ptr()));
         }
         var ts2: u32 = 0u32;
         var tl2: u32 = 0u32;
@@ -2968,14 +2968,14 @@ fn parse_borrowed_escape_into_sink(
     out_len: *u32,
 ) -> u8 {
     let init_need = prefix_len.wrapping_add(256);
-    if unsafe { sink.end.*.byte_diff(sink.cur.*) } < init_need {
+    if sink.remaining() < init_need {
         let grow_req = if init_need < 4096 { 4096usize } else { init_need }
         let _? = sink.grow_and_get(grow_req) else { return DOM_ERR_ALLOC; }
     }
-    var slab_base = sink.base.*;
-    let slab_start = unsafe { sink.cur.*.byte_diff(slab_base) }
-    var sp = sink.cur.*;
-    var slab_end = sink.end.*;
+    var slab_base = unsafe { sink.base_ptr() }
+    var sp = unsafe { sink.cur_ptr() }
+    let slab_start = unsafe { sp.byte_diff(slab_base) }
+    var slab_end = unsafe { sink.end_ptr() }
     if prefix_len > 0usize {
         if prefix_len <= 16usize and unsafe { end.byte_diff(prefix_start) } >= 16usize {
             unsafe {
@@ -3006,8 +3006,8 @@ fn parse_borrowed_escape_into_sink(
                     }
                     let grown? = sink.grow_and_get(4096) else { return DOM_ERR_ALLOC; }
                     sp = grown;
-                    slab_base = sink.base.*;
-                    slab_end = sink.end.*;
+                    slab_base = unsafe { sink.base_ptr() }
+                    slab_end = unsafe { sink.end_ptr() }
                 }
                 let chunk_base = p;
 
@@ -3123,8 +3123,8 @@ fn parse_borrowed_escape_into_sink(
             }
             let grown? = sink.grow_and_get(4096) else { return DOM_ERR_ALLOC; }
             sp = grown;
-            slab_base = sink.base.*;
-            slab_end = sink.end.*;
+            slab_base = unsafe { sink.base_ptr() }
+            slab_end = unsafe { sink.end_ptr() }
         }
         while unsafe { end.byte_diff(p) } >= 8usize and unsafe { slab_end.byte_diff(sp) } >= 16usize {
             let w = unsafe { p.read_padding(0, u64, .aligned = false) }
@@ -4648,7 +4648,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: *u8, cur: *DomCursors
     var obj_il0 = cur.items_len.*;
     var obj_sl0 = inline if borrowed {
         let sk? = cur.sink.* else { return DOM_ERR_ALLOC; }
-        unsafe { sk.cur.*.byte_diff(sk.base.*) }
+        sk.written_len()
     } else {
         cur.slab_len.*
     }
@@ -5089,7 +5089,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: *u8, cur: *DomCursors
                         obj_il0 = cur.items_len.*;
                         obj_sl0 = inline if borrowed {
                             let sk? = cur.sink.* else { return DOM_ERR_ALLOC; }
-                            unsafe { sk.cur.*.byte_diff(sk.base.*) }
+                            sk.written_len()
                         } else {
                             unsafe { slab_p.byte_diff(slab_base) }
                         }
@@ -6760,7 +6760,7 @@ fn run_dom_parse(
     let rc = parse_dom_loop(borrowed, max_depth, cur.ref);
     let slab_written = inline if borrowed {
         sink match {
-            s? => unsafe { s.cur.*.byte_diff(s.base.*) },
+            s? => s.written_len(),
             null => 0usize,
         }
     } else {

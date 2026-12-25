@@ -5,127 +5,22 @@ use fast_num.{NumParseErr, parse_f32_ptr, parse_f64_fast_inline, parse_f64_ptr, 
 use luts.{HEX_VAL_LUT, UNESC_CHAR_LUT}
 use parser.{json_raw_str_equals, push_utf8_codepoint}
 use scanner.decode_hex4_digit;
-use serialization.DeserializeErr;
+use serialization.{DecodeCursor, DeserializeErr}
 use simd;
 use simd_json;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, Id, Layout, RawBlock, alloc_effect}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, Id}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
 use std.text.encode_utf8_raw;
+use std.text.utf8.{decode_utf16_surrogate_pair_char, is_high_surrogate, is_low_surrogate}
 
 {-
-    Single-pass direct raw-pointer RFC 8259 JSON reader (`JsonRawReader`) and
-    zero-overhead streaming cursor allocator carrier (`JsonCursorAlloc`).
+    Single-pass direct raw-pointer RFC 8259 JSON reader (`JsonRawReader`)
+    implementing Tier 2 `serialization.DecodeCursor`.
 
     Eliminates per-byte `Option` checks, intermediate `JsonToken` slicing,
     redundant O(depth) UTF-8 re-validation, and DOM round-trips.
 -}
--- A cursor carrying spare array slots is specific to the element type.
--- A custom decoder may delegate to another type using the same allocator.
--- That type must never treat the outer slots as its own storage.
-pub struct JsonCursorAlloc where .Element: Type = void {
-    base: *u8,
-    depth: usize,
-    max_depth: usize,
-
-    -- null until the streaming decoder accepts the frame. The offset
-    -- stays relative to the original span even for delegated sub-slices.
-    progress: ?usize,
-    batch_dst: ?NonNull<u8>,
-    batch_limit: usize,
-    batch_count: usize,
-}
-
-derive Clone, Copy for JsonCursorAlloc<.Element = E> where E: Type;
-
-impl JsonCursorAlloc<.Element = E> where E: Type {
-    pub pure fn new(pos: *u8, depth: usize, max_depth: usize) -> &pos Self {
-        JsonCursorAlloc<
-            .Element = E> { base: pos, depth: depth, max_depth: max_depth, progress: null, batch_dst: null, batch_limit: 0usize, batch_count: 0usize }
-    }
-
-    pub pure fn new_batch(pos: *u8, depth: usize, max_depth: usize, batch_dst: ?NonNull<u8>, batch_limit: usize) -> &(pos, batch_dst) Self {
-        JsonCursorAlloc<
-            .Element = E> {
-            base: pos,
-            depth: depth,
-            max_depth: max_depth,
-            progress: null,
-            batch_dst: batch_dst,
-            batch_limit: batch_limit,
-            batch_count: 0usize,
-        }
-    }
-
-    ^inline_always
-    fn position(*self, available: usize) -> &self.base.* !DeserializeErr *u8 {
-        let offset = self.progress.*.unwrap_or(0usize);
-        let start = self.base.*;
-        return error DeserializeErr.SyntaxError while offset > available;
-        unsafe { start.padding_add(offset) }
-    }
-}
-
-pub fn deserialize_init_reader(
-    input: Slice<u8>,
-    default_max_depth: usize,
-) -> &input !DeserializeErr Tuple<JsonRawReader, usize, usize> where A: Type, quote alloc: lift *A, T: Type {
-    const E: Type = inline if A == JsonCursorAlloc { void } else { T }
-    inline if A == JsonCursorAlloc<.Element = E> {
-        let cursor = unsafe { alloc.as(*JsonCursorAlloc<.Element = E>) }
-        cursor.progress.* = 0usize;
-        let reader = unsafe { JsonRawReader.from_raw_parts(input.as_ptr(), input.len()) }
-        return (reader, cursor.depth.*, cursor.max_depth.*);
-    }
-    let reader = JsonRawReader.from_validated_slice(input)!;
-    (reader, 0usize, default_max_depth)
-}
-
--- Publish a derived frame's position on both success and failure.
-pub fn publish_position(reader: *JsonRawReader) where A: Type, quote alloc: lift *A, T: Type {
-    const E: Type = inline if A == JsonCursorAlloc { void } else { T }
-    inline if A == JsonCursorAlloc<.Element = E> {
-        let cursor = unsafe { alloc.as(*JsonCursorAlloc<.Element = E>) }
-        cursor.progress.* = unsafe { reader.pos.*.byte_diff(cursor.base.*) }
-    }
-}
-
-pub fn deserialize_finish_reader(reader: *JsonRawReader) -> !DeserializeErr void where A: Type, quote alloc: lift *A, T: Type {
-    inline if A == JsonCursorAlloc<.Element = T> or A == JsonCursorAlloc {
-        publish_position<A, alloc, T>(reader);
-    } else {
-        reader.expect_eof()!;
-    }
-}
-
-unsafe impl Allocator for JsonCursorAlloc<.Element = E> where E: Type {
-    fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock
-    where
-        outcomes alloc_effect(self),
-    {
-        error AllocErr.OutOfMemory
-    }
-
-    fn allocate_zeroed(*self, _layout: Layout) -> !AllocErr RawBlock
-    where
-        outcomes alloc_effect(self),
-    {
-        error AllocErr.OutOfMemory
-    }
-
-    unsafe fn deallocate(*self, _block: RawBlock)
-    where
-        outcomes alloc_effect(self),
-    {}
-
-    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !AllocErr RawBlock
-    where
-        outcomes alloc_effect(self),
-    {
-        error AllocErr.OutOfMemory
-    }
-}
-
 pub struct RawKeySpan {
     start: ?NonNull<u8>,
     len: usize,
@@ -159,9 +54,6 @@ pub struct JsonRawReader {
     base: *u8,
     pos: *u8,
     end: *u8,
-    batch_dst: ?NonNull<u8>,
-    batch_limit: usize,
-    batch_written: usize,
 }
 
 derive Clone, Copy for JsonRawReader;
@@ -290,13 +182,14 @@ unsafe fn skip_string_body_raw(start: *u8, end: *u8) -> !DeserializeErr *u8 {
             let u1 = parse_hex4_fast(p.padding_add(1), end);
             return error DeserializeErr.SyntaxError while u1 == 0xFFFFFFFF;
             p = p.padding_add(5);
-            if u1 >= 0xD800 and u1 <= 0xDBFF {
+            let h1 = u1.as(u16);
+            if is_high_surrogate(h1) {
                 return error DeserializeErr.InvalidUtf8 while end.byte_diff(p) < 6 or p.* != 92 or p.padding_add(1).* != 117;
                 let u2 = parse_hex4_fast(p.padding_add(2), end);
                 return error DeserializeErr.SyntaxError while u2 == 0xFFFFFFFF;
-                return error DeserializeErr.InvalidUtf8 while u2 < 0xDC00 or u2 > 0xDFFF;
+                return error DeserializeErr.InvalidUtf8 while not is_low_surrogate(u2.as(u16));
                 p = p.padding_add(6);
-            } else if u1 >= 0xDC00 and u1 <= 0xDFFF {
+            } else if is_low_surrogate(h1) {
                 return error DeserializeErr.InvalidUtf8;
             }
         } else {
@@ -364,17 +257,17 @@ unsafe fn decode_unicode_escape_at(esc_p: *u8, e: *u8, dst: *u8, out_written: *u
     let u1 = parse_hex4_fast(esc_p.padding_add(1), e);
     return error DeserializeErr.SyntaxError while u1 == 0xFFFFFFFF;
     var next_abs = esc_p.padding_add(5);
-    if u1 >= 55296 and u1 <= 56319 {
+    let h1 = u1.as(u16);
+    if is_high_surrogate(h1) {
         return error DeserializeErr.InvalidUtf8 while e.byte_diff(next_abs) < 6 or next_abs.* != 92 or next_abs.padding_add(1).* != 117;
         let u2 = parse_hex4_fast(next_abs.padding_add(2), e);
         return error DeserializeErr.SyntaxError while u2 == 0xFFFFFFFF;
-        return error DeserializeErr.InvalidUtf8 while u2 < 56320 or u2 > 57343;
+        let ch? = decode_utf16_surrogate_pair_char(h1, u2.as(u16)) else { return error DeserializeErr.InvalidUtf8; }
         next_abs = next_abs.padding_add(6);
-        let cp = 65536u32.wrapping_add(u1.wrapping_sub(55296).wrapping_shl(10)).wrapping_add(u2.wrapping_sub(56320));
-        out_written.* = encode_utf8_raw(dst, cp);
+        out_written.* = encode_utf8_raw(dst, ch.as(u32));
         return next_abs;
     }
-    return error DeserializeErr.InvalidUtf8 while u1 >= 56320 and u1 <= 57343;
+    return error DeserializeErr.InvalidUtf8 while is_low_surrogate(h1);
     out_written.* = encode_utf8_raw(dst, u1);
     next_abs
 }
@@ -773,15 +666,25 @@ impl AsCell for JsonRawReader {
     spec fn as_cell(self) -> MemoryView = union_view(self.pos, self.end);
 }
 
+impl DecodeCursor for JsonRawReader {
+    fn byte_offset(*self) -> usize {
+        unsafe { self.pos.*.byte_diff(self.base.*) }
+    }
+
+    fn remaining_bytes(*self) -> usize {
+        self.remaining_len()
+    }
+}
+
 impl JsonRawReader {
     pub fn from_str(input: str) -> &input Self {
         let len = input.len();
         let base = unsafe { input.ptr() }
-        JsonRawReader { base: base, pos: base, end: unsafe { base.padding_add(len) }, batch_dst: null, batch_limit: 0usize, batch_written: 0usize }
+        JsonRawReader { base: base, pos: base, end: unsafe { base.padding_add(len) } }
     }
 
     pub unsafe fn from_raw_parts(base: *u8, len: usize) -> &base Self {
-        JsonRawReader { base: base, pos: base, end: base.padding_add(len), batch_dst: null, batch_limit: 0usize, batch_written: 0usize }
+        JsonRawReader { base: base, pos: base, end: base.padding_add(len) }
     }
 
     pub fn from_validated_slice(input: Slice<u8>) -> &input !DeserializeErr Self {
@@ -790,47 +693,7 @@ impl JsonRawReader {
         if not simd.bytes.validate_utf8(unsafe { Slice<u8>.from_raw_parts(base.addr(), len) }) {
             return error DeserializeErr.InvalidUtf8;
         }
-        JsonRawReader { base: base, pos: base, end: unsafe { base.padding_add(len) }, batch_dst: null, batch_limit: 0usize, batch_written: 0usize }
-    }
-
-    ^inline_always
-    pub fn set_batch(*self, dst: ?NonNull<u8>, limit: usize)
-    where
-        outcomes modify(self, .heap) and read(dst'cell) and connect(dst'cell, self.batch_dst) and system(),
-    {
-        self.batch_dst.* = dst;
-        self.batch_limit.* = limit;
-        self.batch_written.* = 0usize;
-    }
-
-    ^inline_always
-    pub fn clear_batch(*self) {
-        self.batch_dst.* = null;
-        self.batch_limit.* = 0usize;
-        self.batch_written.* = 0usize;
-    }
-
-    ^inline_always
-    pub fn batch_dst(*self) -> &self.batch_dst.* ?NonNull<u8> {
-        self.batch_dst.*
-    }
-
-    ^inline_always
-    pub fn batch_limit(*self) -> usize {
-        self.batch_limit.*
-    }
-
-    ^inline_always
-    pub fn set_batch_written(*self, written: usize) {
-        self.batch_written.* = written;
-    }
-
-    ^inline_always
-    pub fn take_batch_written(*self) -> usize {
-        let w = self.batch_written.*;
-        self.batch_written.* = 0usize;
-        self.batch_dst.* = null;
-        w
+        JsonRawReader { base: base, pos: base, end: unsafe { base.padding_add(len) } }
     }
 
     ^inline_always
