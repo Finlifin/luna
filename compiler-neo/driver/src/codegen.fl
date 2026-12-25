@@ -21,6 +21,90 @@ struct Bindings {
     pipeline: pipeline_session.Plan = pipeline_session.Plan {},
 }
 
+fn has_pipeline_sources(bindings: *Bindings) -> bool {
+    if bindings.pipeline.sources is _? do { true } else { false }
+}
+
+-- Lazily elaborate an unchanged local declaration whose BodyIr was skipped during
+-- incremental analysis because its verified summary was reused from `.flinc`.
+fn ensure_local_body_for_codegen(fc: *Fcu, id: DeclId, bindings: *Bindings) -> !DriverErr void {
+    return while id.raw_u32() < fc.decls.first_local() or fc.decls.body(id).is_some();
+    return while fc.decls.summary(id).is_none();
+    let src_info? = fc.decls.source(id) else { return; }
+    return while src_info.owner.item_tag != .fn_def
+        or src_info.owner.body.is_none()
+        or src_info.owner.modifiers.is_comptime
+        or src_info.owner.modifiers.is_spec;
+    let srcs? = bindings.pipeline.sources else { return; }
+    let input? = srcs.input(id) else { return; }
+    var src = input;
+    src.synth_decls = fc.decls;
+    var pt = luna_fcu.PerThread<fc>.new(0u16);
+    let _ = providers.ensure_fn_body(pt.ref, src, id)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+}
+
+-- Materialize skipped 1-hop local callees referenced by `body` before `MonoQueue.discover`
+-- computes their `PhysicalCodegenKey` to check `skip_physical`.
+fn ensure_body_callees_for_codegen(
+    fc: *Fcu,
+    body: *luna_body_ir.BodyIr,
+    bindings: *Bindings,
+) -> !DriverErr void {
+    let _srcs? = bindings.pipeline.sources else { return; }
+    let first = fc.decls.first_local();
+    for i in 0usize..body.expr_count() {
+        let id = luna_body_ir.ExprId.new(i.as(u32)).unwrap();
+        let op = body.ops_slice()[i].*;
+        if op == luna_body_ir.RawOp.function {
+            let raw = body.data_slice()[i].*'bitvec[0..32].as(u32);
+            if raw >= first {
+                if DeclId.new(raw) is d? do {
+                    ensure_local_body_for_codegen(fc, d, bindings)!;
+                }
+            }
+            continue;
+        }
+        continue while op != luna_body_ir.RawOp.call;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+        view match {
+            .call(.function { decl, arguments: _ }) => {
+                if decl.raw_u32() >= first {
+                    ensure_local_body_for_codegen(fc, decl, bindings)!;
+                }
+            },
+            .call(.method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ }) => {
+                if member.raw_u32() >= first {
+                    ensure_local_body_for_codegen(fc, member, bindings)!;
+                }
+            },
+            _ => {},
+        }
+    }
+    let witnesses = body.witnesses_slice();
+    for wi in 0usize..witnesses.len() {
+        witnesses[wi].kind.* match {
+            .frozen_impl(impl_decl) => {
+                if impl_decl.raw_u32() >= first {
+                    let imeta = fc.metadata(impl_decl)! {
+                        _ => continue,
+                    }
+                    for ai in 0usize..imeta.associated.len_usize() {
+                        let member = fc.associated(impl_decl, ai)! {
+                            _ => continue,
+                        }
+                        if member.raw_u32() >= first {
+                            ensure_local_body_for_codegen(fc, member, bindings)!;
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
 -- Load a demand-decoded body and release the declaration read guard before
 -- entering lowering/discovery, preventing RwLock self-deadlock and Vec
 -- reallocation hazards when subsequent callees trigger lazy `.flimg` loads.
@@ -151,6 +235,7 @@ fn expand(
     }
 
     let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
+    ensure_local_body_for_codegen(fc, id, bindings)!;
     if deferred(fc, id) {
         if reusable {
             let _ = proofs.slots.insert(id, Prepared.replay);
@@ -329,7 +414,7 @@ fn lower_saved_direct(
     cert: *luna_fcu.Certificate,
 ) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
-    if fc.mounted_image_count() > 0usize {
+    if fc.mounted_image_count() > 0usize or has_pipeline_sources(bindings) {
         let owned = load_owned_body(fc, id)! {
             _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
         }
@@ -350,7 +435,7 @@ fn lower_saved(
     reusable: bool,
 ) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
-    if fc.mounted_image_count() > 0usize {
+    if fc.mounted_image_count() > 0usize or has_pipeline_sources(bindings) {
         if reusable {
             if proofs.bodies.get(id) is bidx? do {
                 return lower_verified(
@@ -429,6 +514,7 @@ fn lower_verified(
     .declared_result: ?luna_pool.TypeRef = null,
 ) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
+    ensure_body_callees_for_codegen(fc, body, bindings)!;
     let edges = queue.discover(item, body, cert)! {
         e => return error failure(fc, id, "discovery", e.description()),
     }
@@ -491,6 +577,9 @@ fn lower_verified(
     }
     return unit while unit.instance_drops.is_empty();
 
+    for di in 0usize..unit.instance_drops.len() {
+        ensure_local_body_for_codegen(fc, unit.instance_drops[di].method.*, bindings)!;
+    }
     queue.discover_drops(item, body, unit.ref)! {
         e => return error failure(fc, id, "drop discovery", e.description()),
     }
@@ -586,6 +675,7 @@ fn instances(
     }
     if not roots.is_empty() {
         for i in 0usize..roots.len() {
+            ensure_local_body_for_codegen(fc, roots[i].*, bindings)!;
             root(queue.ref, roots[i].*)!;
         }
     } else if selected is id? do {
@@ -663,7 +753,15 @@ fn instances(
             let subjects = options.subjects<fc>(unit.ref)!;
             for i in 0usize..subjects.len() {
                 options
-                    .bind(queue.ref, bindings.world, iface, item.key.decl, unit.ref, subjects.get(i).unwrap())!;
+                    .bind(
+                        queue.ref,
+                        bindings.world,
+                        iface,
+                        item.key.decl,
+                        unit.ref,
+                        subjects.get(i).unwrap(),
+                        .bindings = bindings,
+                    )!;
             }
         }
 

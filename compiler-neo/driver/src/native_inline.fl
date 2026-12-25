@@ -277,7 +277,7 @@ fn pre_inline_clean_flow(
     -- Discard unreachable exits and constant-folded branches before
     -- testing the single-return invariant of the structured graph splicer
     -- and re-pricing callers in the next Inline -> Simplify -> Re-inline round.
-    if profile == .max_opt and graph.node_count() <= 512usize {
+    if profile == .max_opt and graph.node_count() <= 2048usize {
         let _ = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
             e => return error fail_midend(fc, decl, "max-opt pre-inline sccp", e'tag_name),
         }
@@ -1563,12 +1563,15 @@ fn infer_flow_val_type(pool: *SemanticPool, graph: *FlowGraph, v: FlowValId) -> 
 
 -- Rewrite `early_exit` inside a void-tail `theta_loop` into a structured `gamma`
 -- returning `false` for the loop's continuation predicate (preserving any loop-carried
--- `Mem2Reg` SSA lanes via `region_out` projections).
+-- `Mem2Reg` SSA lanes via `region_out` projections). When `exited_slot` is provided,
+-- each early-exiting arm also writes `1` to `exited_slot` so a non-empty post-loop
+-- suffix in the enclosing void region can be skipped cleanly.
 fn fold_theta_void_exit(
     pool: *SemanticPool,
     graph: *FlowGraph,
     loop_rid: FlowRegionId,
     last: FlowNodeId,
+    .exited_slot: ?FlowValId = null,
 ) -> !DriverErr bool {
     let row? = graph.region_row(loop_rid) else { return false; }
     let k0 = row.args.len_usize();
@@ -1576,6 +1579,8 @@ fn fold_theta_void_exit(
     let exit? = graph.hot_row(last) else { return false; }
     return false while exit.op != .early_exit or exit.flags.is_volatile;
     let ty_bool = TypeId.from_term(pool, TermId.ty_bool).ok_or(DriverErr.CompilationFailed)!;
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).ok_or(DriverErr.CompilationFailed)!;
+    let ty_unit = TypeId.from_term(pool, TermId.ty_unit).ok_or(DriverErr.CompilationFailed)!;
     let begin = row.nodes.start_usize();
     let end = row.nodes.len_usize();
 
@@ -1800,9 +1805,69 @@ fn fold_theta_void_exit(
                             },
                             RuntimeEnvId.empty,
                         );
-                var arm_nodes = Vec<u32>.with_capacity(arm.nodes.len_usize() + 1usize);
+                var arm_nodes = Vec<u32>.with_capacity(arm.nodes.len_usize() + 3usize);
                 for k in arm.nodes.start_usize()..arm.nodes.end_usize() {
                     arm_nodes.push(graph.extra_word(k).unwrap());
+                }
+                if exited_slot is eslot? do {
+                    let states_all = states.as_slice();
+                    let mem_st_slice = if not states_all.is_empty() {
+                        states_all.slice(0usize, 1usize).unwrap()
+                    } else {
+                        Slice<StateChainId>.empty()
+                    }
+                    let one_nid =
+                        graph
+                            .append_node(
+                                FlowNodeHotRow {
+                                    op: .const_int,
+                                    flags: FlowNodeFlags.PURE_INLINE,
+                                    region: id,
+                                    result_ty: ty_u64,
+                                    data: 1u64,
+                                },
+                                FlowNodeColdRow {
+                                    span: ItemRelSpan.SYNTHETIC,
+                                    origin_inst: null,
+                                    dialect_op: null,
+                                    proof_tag: 0u32,
+                                },
+                                RuntimeEnvId.empty,
+                            );
+                    let one_fv = FlowValId.out_at(one_nid.raw_u32()).unwrap();
+                    let st_data =
+                        graph
+                            .encode_packet(
+                                [eslot, one_fv].as_slice(),
+                                mem_st_slice,
+                                Slice<TypeId>.empty(),
+                                mem_st_slice,
+                                [0u32, 8u32].as_slice(),
+                            );
+                    let st_nid =
+                        graph
+                            .append_node(
+                                FlowNodeHotRow {
+                                    op: .mem_store,
+                                    flags: if mem_st_slice.is_empty() {
+                                        FlowNodeFlags.PURE_PACKET
+                                    } else {
+                                        FlowNodeFlags.STATEFUL_PACKET
+                                    },
+                                    region: id,
+                                    result_ty: ty_unit,
+                                    data: st_data,
+                                },
+                                FlowNodeColdRow {
+                                    span: ItemRelSpan.SYNTHETIC,
+                                    origin_inst: null,
+                                    dialect_op: null,
+                                    proof_tag: 0u32,
+                                },
+                                RuntimeEnvId.empty,
+                            );
+                    arm_nodes.push(one_nid.raw_u32());
+                    arm_nodes.push(st_nid.raw_u32());
                 }
                 arm_nodes.push(false_nid.raw_u32());
                 arm.nodes = graph.push_extra_words(arm_nodes.as_slice());
@@ -1911,6 +1976,371 @@ fn fold_theta_void_exit(
     false
 }
 
+-- Fold an interior void `early_exit` inside a `theta_loop` that is followed
+-- by a non-empty suffix in its enclosing void-tail parent (e.g. a direct-effect
+-- `flurry_arm_*` thunk whose loop may return early before writing its resume value
+-- to `out_arg`). Uses a local 8-byte `exited_slot` flag that `Mem2Reg` promotes to SSA.
+fn fold_theta_void_exit_with_suffix(
+    pool: *SemanticPool,
+    graph: *FlowGraph,
+    loop_rid: FlowRegionId,
+    root: FlowRegionId,
+    last: FlowNodeId,
+) -> !DriverErr bool {
+    let lrow? = graph.region_row(loop_rid) else { return false; }
+    return false while lrow.kind != .theta or lrow.results.len_usize() != 1usize + lrow.args.len_usize();
+    let owner? = lrow.owner_node else { return false; }
+    let op? = graph.hot_row(owner) else { return false; }
+    return false while op.flags.is_dead or op.flags.is_volatile or op.op != .theta_loop;
+    let op_pkt? = graph.decode_packet(owner) else { return false; }
+    return false while not op_pkt.val_out_tys.is_empty();
+    let parent? = lrow.parent else { return false; }
+    return false while op.region != parent;
+    return false while parent != root and not void_tail(graph, parent, root, last);
+    let prow? = graph.region_row(parent) else { return false; }
+    return false while prow.state_in.is_empty();
+
+    -- Locate `owner` inside `parent` and confirm there is a non-empty suffix after it.
+    let pbegin = prow.nodes.start_usize();
+    var pend = prow.nodes.len_usize();
+    if parent == root {
+        while pend > 0usize {
+            pend -= 1usize;
+            break while graph.extra_word(pbegin + pend) == last.raw_u32();
+        }
+    }
+    var loop_pos: ?usize = null;
+    var has_suffix = false;
+    for k in 0usize..pend {
+        let raw = graph.extra_word(pbegin + k).unwrap();
+        let nid = FlowNodeId.new(raw).unwrap();
+        let nhot = graph.hot_row(nid).unwrap();
+        continue while nhot.flags.is_dead;
+        if nid == owner {
+            loop_pos = k;
+        } else if loop_pos.is_some() and nhot.op != .stack_slot {
+            has_suffix = true;
+        }
+    }
+    let lpos? = loop_pos else { return false; }
+    return false while not has_suffix;
+
+    -- Quick check: ensure `loop_rid` actually contains a child gamma with a live `early_exit`.
+    var has_inner_exit = false;
+    for ri in 0usize..graph.region_count() {
+        let crid = FlowRegionId.from_index(ri).unwrap();
+        let crow? = graph.region_row(crid) else { continue; }
+        continue while crow.kind != .gamma or crow.parent != loop_rid;
+        if trailing_return(graph, crow).is_some() {
+            has_inner_exit = true;
+            break;
+        }
+    }
+    return false while not has_inner_exit;
+
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).ok_or(DriverErr.CompilationFailed)!;
+    let ty_bool = TypeId.from_term(pool, TermId.ty_bool).ok_or(DriverErr.CompilationFailed)!;
+    let ty_unit = TypeId.from_term(pool, TermId.ty_unit).ok_or(DriverErr.CompilationFailed)!;
+    let slot_nid =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: 8u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let slot_fv = FlowValId.out_at(slot_nid.raw_u32()).unwrap();
+    let folded = fold_theta_void_exit(pool, graph, loop_rid, last, .exited_slot = slot_fv)!;
+    if not folded {
+        var dead_slot = graph.hot_row(slot_nid).unwrap();
+        dead_slot.flags.is_dead = true;
+        graph.try_update_hot_row(slot_nid, dead_slot)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        return false;
+    }
+
+    -- Hoist `slot_nid` to `root` if `parent != root`.
+    if parent != root {
+        let rrow = graph.region_row(root).unwrap();
+        var rnodes = Vec<u32>.with_capacity(rrow.nodes.len_usize() + 1usize);
+        rnodes.push(slot_nid.raw_u32());
+        for k in rrow.nodes.start_usize()..rrow.nodes.end_usize() {
+            rnodes.push(graph.extra_word(k).unwrap());
+        }
+        var upd_root = rrow;
+        upd_root.nodes = graph.push_extra_words(rnodes.as_slice());
+        graph.try_update_region_row(root, upd_root)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+
+    let cur_prow = graph.region_row(parent).unwrap();
+    var pstates = Vec<StateChainId>.new();
+    for k in cur_prow.state_in.start_usize()..cur_prow.state_in.end_usize() {
+        pstates.push(StateChainId.new(graph.extra_word(k).unwrap()).unwrap());
+    }
+    let mem_st = [pstates.get(0usize).unwrap()];
+
+    -- Initialize `exited_slot = 0` right before `owner`.
+    let zero_init =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: parent,
+                    result_ty: ty_u64,
+                    data: 0u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let init_store_data =
+        graph
+            .encode_packet(
+                [slot_fv, FlowValId.out_at(zero_init.raw_u32()).unwrap()].as_slice(),
+                mem_st.as_slice(),
+                Slice<TypeId>.empty(),
+                mem_st.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+    let init_store =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: parent,
+                    result_ty: ty_unit,
+                    data: init_store_data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    -- After `owner`, load `exited_slot` and guard the suffix with `gamma_branch(flag == 0, suffix_rid, skip_rid)`.
+    let load_data =
+        graph
+            .encode_packet(
+                [slot_fv].as_slice(),
+                mem_st.as_slice(),
+                [ty_u64].as_slice(),
+                mem_st.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+    let load_nid =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: parent,
+                    result_ty: ty_u64,
+                    data: load_data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let zero_cmp =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: parent,
+                    result_ty: ty_u64,
+                    data: 0u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let cmp_data =
+        graph
+            .encode_packet(
+                [
+                    FlowValId.out_at(load_nid.raw_u32()).unwrap(),
+                    FlowValId.out_at(zero_cmp.raw_u32()).unwrap(),
+                ]
+                    .as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty_bool].as_slice(),
+                Slice<StateChainId>.empty(),
+                [FlowCmpKind.eq.code()].as_slice(),
+            );
+    let cmp_nid =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: parent,
+                    result_ty: ty_bool,
+                    data: cmp_data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    let suffix_rid =
+        graph
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p0,
+                    owner_node: null,
+                    parent: parent,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: cur_prow.state_in,
+                    state_out: cur_prow.state_out,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let skip_rid =
+        graph
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p0,
+                    owner_node: null,
+                    parent: parent,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: cur_prow.state_in,
+                    state_out: cur_prow.state_out,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let gbr_data =
+        graph
+            .encode_packet(
+                [FlowValId.out_at(cmp_nid.raw_u32()).unwrap()].as_slice(),
+                pstates.as_slice(),
+                Slice<TypeId>.empty(),
+                pstates.as_slice(),
+                [suffix_rid.raw_u32(), skip_rid.raw_u32()].as_slice(),
+            );
+    let gbr_nid =
+        graph
+            .append_node(
+                FlowNodeHotRow {
+                    op: .gamma_branch,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: parent,
+                    result_ty: ty_unit,
+                    data: gbr_data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    -- Rebuild `parent.nodes` and move suffix nodes into `suffix_rid`.
+    var outer_nodes = Vec<u32>.with_capacity(pend + 8usize);
+    var suffix_nodes = Vec<u32>.new();
+    if parent == root {
+        outer_nodes.push(slot_nid.raw_u32());
+    }
+    let cur_pbegin = cur_prow.nodes.start_usize();
+    for k in 0usize..pend {
+        let raw = graph.extra_word(cur_pbegin + k).unwrap();
+        let nid = FlowNodeId.new(raw).unwrap();
+        var nhot = graph.hot_row(nid).unwrap();
+        continue while nhot.flags.is_dead;
+        if k == lpos {
+            outer_nodes.push(zero_init.raw_u32());
+            outer_nodes.push(init_store.raw_u32());
+            outer_nodes.push(raw);
+        } else if k < lpos or nhot.op == .stack_slot {
+            outer_nodes.push(raw);
+        } else {
+            suffix_nodes.push(raw);
+            nhot.region = suffix_rid;
+            graph.try_update_hot_row(nid, nhot)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+    }
+    outer_nodes.push(load_nid.raw_u32());
+    outer_nodes.push(zero_cmp.raw_u32());
+    outer_nodes.push(cmp_nid.raw_u32());
+    outer_nodes.push(gbr_nid.raw_u32());
+    if parent == root {
+        outer_nodes.push(last.raw_u32());
+    }
+
+    for ri in 0usize..graph.region_count() {
+        let id = FlowRegionId.from_index(ri).unwrap();
+        continue while id == suffix_rid or id == skip_rid;
+        var child = graph.region_row(id).unwrap();
+        continue while child.parent != parent;
+        let ch_owner? = child.owner_node else { continue; }
+        continue while graph.region_of(ch_owner) != suffix_rid;
+        child.parent = suffix_rid;
+        graph.try_update_region_row(id, child)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+
+    var suf_row = graph.region_row(suffix_rid).unwrap();
+    suf_row.owner_node = gbr_nid;
+    suf_row.nodes = graph.push_extra_words(suffix_nodes.as_slice());
+    graph.try_update_region_row(suffix_rid, suf_row)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    var skp_row = graph.region_row(skip_rid).unwrap();
+    skp_row.owner_node = gbr_nid;
+    graph.try_update_region_row(skip_rid, skp_row)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    var upd_parent = cur_prow;
+    upd_parent.nodes = graph.push_extra_words(outer_nodes.as_slice());
+    graph.try_update_region_row(parent, upd_parent)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    true
+}
+
 fn fold_return_guard(pool: *SemanticPool, graph: *FlowGraph) -> !DriverErr bool {
     let root? = graph.root_region.* else { return false; }
     let row? = graph.region_row(root) else { return false; }
@@ -1931,6 +2361,8 @@ fn fold_return_guard(pool: *SemanticPool, graph: *FlowGraph) -> !DriverErr bool 
                 if (fold_theta_void_exit(pool, graph, id, last)!) {
                     return true;
                 }
+            } else if (fold_theta_void_exit_with_suffix(pool, graph, id, root, last)!) {
+                return true;
             }
         } else if value_tail(graph, id, root, last) {
             if (fold_region_guard(pool, graph, id, last, false)!) {
@@ -2305,6 +2737,147 @@ fn fold_region_guard(
             or r.owner_node != guard;
         let le = trailing_return(graph, l);
         let re = trailing_return(graph, r);
+        if le.is_some() and re.is_some() {
+            -- Both arms return early: strip both interior exits and join them directly
+            -- at the enclosing return, discarding any unreachable trailing nodes.
+            var has_live_suffix = false;
+            for sk in (pos + 1usize)..end {
+                let sraw = graph.extra_word(begin + sk).unwrap();
+                let snid = FlowNodeId.new(sraw).unwrap();
+                let shot = graph.hot_row(snid).unwrap();
+                if not shot.flags.is_dead and shot.op != .stack_slot {
+                    has_live_suffix = true;
+                    break;
+                }
+            }
+            continue while has_live_suffix;
+            let lstop = le.unwrap();
+            let rstop = re.unwrap();
+            var learly = graph.hot_row(lstop).unwrap();
+            var rearly = graph.hot_row(rstop).unwrap();
+            continue while learly.flags.is_dead
+                or rearly.flags.is_dead
+                or learly.op != .early_exit
+                or rearly.op != .early_exit
+                or learly.flags.is_volatile
+                or rearly.flags.is_volatile
+                or learly.result_ty != exit.result_ty
+                or rearly.result_ty != exit.result_ty;
+            let lep? = graph.decode_packet(lstop) else { continue; }
+            let rep? = graph.decode_packet(rstop) else { continue; }
+            continue while lep.val_in.len_usize() != arity
+                or rep.val_in.len_usize() != arity
+                or lep.aux.len_usize() != layout_words
+                or rep.aux.len_usize() != layout_words
+                or graph.packet_aux(lep, 0usize) != abi
+                or graph.packet_aux(rep, 0usize) != abi;
+            if sret {
+                continue while graph.packet_val_in(lep, 1usize) != graph.packet_val_in(ret, 1usize)
+                    or graph.packet_val_in(rep, 1usize) != graph.packet_val_in(ret, 1usize)
+                    or graph.packet_aux(lep, 1usize) != graph.packet_aux(ret, 1usize)
+                    or graph.packet_aux(rep, 1usize) != graph.packet_aux(ret, 1usize)
+                    or lep.state_in.len_usize() != 1usize
+                    or rep.state_in.len_usize() != 1usize
+                    or ret.state_in.len_usize() != 1usize
+                    or graph.packet_state_in(lep, 0usize) != graph.packet_state_in(ret, 0usize)
+                    or graph.packet_state_in(rep, 0usize) != graph.packet_state_in(ret, 0usize);
+            }
+            continue while no_result
+                and (not lep.state_in.is_empty()
+                    or not lep.state_out.is_empty()
+                    or not rep.state_in.is_empty()
+                    or not rep.state_out.is_empty());
+            let cond = graph.packet_val_in(pkt, 0usize).unwrap();
+            let joined = FlowValId.out_at(guard.raw_u32()).unwrap();
+            let cur_row = graph.region_row(root).unwrap();
+            var lrow_m = graph.region_row(left).unwrap();
+            var rrow_m = graph.region_row(right).unwrap();
+            var states = Vec<StateChainId>.new();
+            for k in cur_row.state_in.start_usize()..cur_row.state_in.end_usize() {
+                states.push(StateChainId.new(graph.extra_word(k).unwrap()).unwrap());
+            }
+            let results = [exit.result_ty];
+            if not no_result {
+                let lv = graph.packet_val_in(lep, 0usize).unwrap();
+                let rv = graph.packet_val_in(rep, 0usize).unwrap();
+                lrow_m.results = graph.push_extra_words([lv.raw_u32()].as_slice());
+                rrow_m.results = graph.push_extra_words([rv.raw_u32()].as_slice());
+                branch.result_ty = exit.result_ty;
+                if at_root {
+                    let cur_ret = graph.decode_packet(last).unwrap();
+                    var returned = Vec<StateChainId>.new();
+                    for k in 0usize..cur_ret.state_in.len_usize() {
+                        returned.push(graph.packet_state_in(cur_ret, k).unwrap());
+                    }
+                    let operands = [joined, graph.packet_val_in(cur_ret, 1usize).unwrap_or(joined)];
+                    let layout = [abi, graph.packet_aux(cur_ret, 1usize).unwrap_or(0u32)];
+                    exit.data =
+                        graph
+                            .encode_packet(
+                                operands.as_slice().slice(0usize, arity).unwrap(),
+                                returned.as_slice(),
+                                Slice<TypeId>.empty(),
+                                returned.as_slice(),
+                                layout.as_slice().slice(0usize, layout_words).unwrap(),
+                            );
+                    graph.try_update_hot_row(last, exit)! {
+                        _ => return error DriverErr.CompilationFailed,
+                    }
+                }
+            } else {
+                lrow_m.results = ExtraSlice.EMPTY;
+                rrow_m.results = ExtraSlice.EMPTY;
+                branch.result_ty = TypeId.from_term(pool, TermId.ty_unit).unwrap();
+            }
+            branch.data =
+                graph
+                    .encode_packet(
+                        [cond].as_slice(),
+                        states.as_slice(),
+                        results.as_slice().slice(0usize, cur_row.results.len_usize()).unwrap(),
+                        states.as_slice(),
+                        [left.raw_u32(), right.raw_u32()].as_slice(),
+                    );
+            learly.flags.is_dead = true;
+            rearly.flags.is_dead = true;
+            graph.try_update_hot_row(lstop, learly)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            graph.try_update_hot_row(rstop, rearly)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            graph.try_update_hot_row(guard, branch)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            while lrow_m.nodes.len > 0u32 {
+                let id = graph.extra_word(lrow_m.nodes.end_usize() - 1usize).unwrap();
+                lrow_m.nodes.len -= 1u32;
+                break while id == lstop.raw_u32();
+            }
+            while rrow_m.nodes.len > 0u32 {
+                let id = graph.extra_word(rrow_m.nodes.end_usize() - 1usize).unwrap();
+                rrow_m.nodes.len -= 1u32;
+                break while id == rstop.raw_u32();
+            }
+            lrow_m.state_in = cur_row.state_in;
+            lrow_m.state_out = cur_row.state_out;
+            rrow_m.state_in = cur_row.state_in;
+            rrow_m.state_out = cur_row.state_out;
+            graph.try_update_region_row(left, lrow_m)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            graph.try_update_region_row(right, rrow_m)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            if not cur_row.results.is_empty() {
+                var upd = cur_row;
+                upd.results = graph.push_extra_words([joined.raw_u32()].as_slice());
+                graph.try_update_region_row(root, upd)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+            }
+            return true;
+        }
         continue while le.is_some() == re.is_some();
         let taken = if le.is_some() { left } else { right }
         let next = if le.is_some() { right } else { left }
@@ -2811,7 +3384,7 @@ where
         -- Work backwards so each converted suffix becomes part of the
         -- next continuation. Deeper or unsupported exits fail the regular
         -- single-exit gate and leave both graphs unchanged.
-        let fold_iters = if private_effect { 32usize } else { 16usize }
+        let fold_iters = 32usize;
         for _ in 0usize..fold_iters {
             let changed = fold_return_guard(pool, callee_graph)!;
             break while not changed;
@@ -3244,13 +3817,19 @@ where
     caller.import_syms.append(pending.ref);
 
     -- Promote argument vectors and capture-frame cells exposed by the splice,
-    -- then clean dead nodes so outer handlers see the true post-splice cost.
+    -- fold newly exposed constant branches via SCCP, then clean dead nodes so
+    -- outer handlers see the true post-splice cost.
     if changed {
         let _ = promote_stack_slots_to_ssa(caller.graph, .pointer_bytes = ptr_bytes)! {
             _ => return error DriverErr.CompilationFailed,
         }
         let _ = if_convert_pure_gammas(caller.graph, .fold_identity = true)! {
             _ => return error DriverErr.CompilationFailed,
+        }
+        if caller.graph.node_count() <= 2048usize {
+            let _ = run_flow_sccp_and_copy_prop(caller.graph, SccpConfig.DEFAULT)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
         }
         let _ = eliminate_dead_flow_nodes(caller.graph, DceConfig.DEFAULT)! {
             _ => return error DriverErr.CompilationFailed,
@@ -3556,7 +4135,7 @@ where
                 and tiny_hot
                 and not caller_is_cold
                 and live < 2usize * CALLER_GROWTH_LIMIT
-                and (in_loop or (callee_sum.call_count.* == 0u32 and callee_sum.inst_cost.* <= 16u32));
+                and (in_loop or callee_sum.is_tiny_nonloop_leaf());
         continue while available == 0u32 and callee_sum.hint.* != .always and not tiny_priority;
         let cfg = InlineGateConfig {
             caller_features: caller_features,
@@ -3588,7 +4167,7 @@ where
                             caller_imports,
                             pending,
                             .allow_wrapper = allow_wrapper,
-                            .call_limit = if discounted and in_loop { 2usize } else { 1usize },
+                            .call_limit = if in_loop { 3usize } else { 1usize },
                         );
                     if allow_wrapper and profile == .max_opt {
                         splice_res match {
@@ -3968,4 +4547,65 @@ test native_tiny_hot_accessor_inlining_and_guard_folding {
         "}\n";
     native_pipeline_tests
         .assert_native_tpde_and_max_opt_exit("tiny-hot-accessor-fold", source, 42i32, .sysroot = "library");
+}
+
+test native_slot_accessor_and_loop_early_exit_arm_inlining {
+    -- Covers:
+    -- (a) 3-hop bounds-checked `slot_address`-style accessor (`noreturn` trap + constant
+    --     branch `elem_bytes == 0`) inlined into a `for` loop handler arm with SCCP folding;
+    -- (b) `for` loop handler arm containing an inner `while` loop with early `?` exit
+    --     followed by post-loop continuation (`fold_theta_void_exit_with_suffix`).
+    let source =
+        "use std.prelude.*;\n"
+        "fn checked_slot(xs: Slice<u64>, idx: usize) -> u64 {\n"
+        "    if idx >= xs.len() { builtin.control.runtime_abort(); }\n"
+        "    let elem_bytes: usize = 8usize;\n"
+        "    if elem_bytes == 0usize { return 0u64; }\n"
+        "    xs[idx].*\n"
+        "}\n"
+        "fn wrapper_get(xs: Slice<u64>, idx: usize) -> ?u64 {\n"
+        "    return null while idx >= xs.len();\n"
+        "    checked_slot(xs, idx)\n"
+        "}\n"
+        "fn outer_get(xs: Slice<u64>, idx: usize) -> ?u64 { wrapper_get(xs, idx) }\n"
+        "^attrs.compilation.inline_never\n"
+        "fn sum_with_inner_while_early_exit(xs: Slice<u64>, limit: usize) -> ?u64 {\n"
+        "    var acc: u64 = 0u64;\n"
+        "    for i in 0usize..limit {\n"
+        "        var k = 0usize;\n"
+        "        while k < 2usize {\n"
+        "            let v? = outer_get(xs, i + k) else { return null; }\n"
+        "            acc += v;\n"
+        "            k += 1usize;\n"
+        "        }\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let arr = [1u64, 2u64, 3u64, 4u64, 5u64];\n"
+        "    let ok = sum_with_inner_while_early_exit(arr.as_slice(), 4usize).unwrap_or(0u64);\n"
+        "    -- i=0: 1+2=3, i=1: 2+3=5, i=2: 3+4=7, i=3: 4+5=9 => total 24\n"
+        "    return 1i32 while ok != 24u64;\n"
+        "    let oob = sum_with_inner_while_early_exit(arr.as_slice(), 5usize);\n"
+        "    return 2i32 while oob.is_some();\n"
+        "    42i32\n"
+        "}\n";
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit("slot-accessor-and-loop-arm", source, 42i32, .sysroot = "library");
+    var opts = requests.SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = requests.BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    opts.target_cpu = requests.TargetCpuProfile.x86_64_v3;
+    let src_path = std.fmt.format("/tmp/luna-slot-arm-dump-{}.fl", std.process.id());
+    var drv = engine.DriverEngine.new(opts);
+    drv.set_overlay(src_path.as_str(), source).unwrap();
+    let req = requests.SemanticRequest { path: src_path.as_str(), sysroot: "library" }
+    let dump = drv.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    -- Verify `checked_slot` was inlined into the loop handler and does not remain
+    -- as an outline `apply_direct` call inside `sum_with_inner_while_early_exit`.
+    let text = dump.payload.as_str();
+    std.panic.assert(text.contains("sum_with_inner_while_early_exit"));
+    std.panic.assert(not text.contains("call checked_slot"));
 }

@@ -18,6 +18,7 @@ fn member(
     name: str,
     args: Slice<TypeRef>,
     carriers: Slice<TypeRef>,
+    .bindings: ?*codegen.Bindings = null,
 ) -> !DriverErr PhysicalCodegenKey where quote fc: *Fcu {
     let impl_meta = fc.metadata(owner)! {
         _ => return error DriverErr.CacheCorrupted,
@@ -30,6 +31,9 @@ fn member(
             _ => return error DriverErr.CacheCorrupted,
         }
         continue while fc.strings.get(meta.name) != name;
+        if bindings is b? do {
+            codegen.ensure_local_body_for_codegen(fc, id, b)!;
+        }
         let carrier_opt: ?Slice<TypeRef> = if carriers.is_empty() { null } else { carriers }
         let method = queue.root(id, .arguments = args, .carriers = carrier_opt)! {
             e => return error codegen.failure(fc, id, "optional method discovery", e'tag_name),
@@ -104,6 +108,7 @@ impl Discovery {
         owner: DeclId,
         unit: *IirUnit,
         subject: TypeRef,
+        .bindings: ?*codegen.Bindings = null,
     ) -> !DriverErr void where quote fc: *Fcu {
         var pt = PerThread<fc>.new(0u16);
         var inf = InferenceArena.new();
@@ -190,9 +195,23 @@ impl Discovery {
         }
 
         let presence =
-            member(queue, implementation, "option_case_is_some", actuals.as_slice(), carriers.as_slice())!;
+            member(
+                queue,
+                implementation,
+                "option_case_is_some",
+                actuals.as_slice(),
+                carriers.as_slice(),
+                .bindings = bindings,
+            )!;
         let absent =
-            member(queue, implementation, "option_case_null", actuals.as_slice(), carriers.as_slice())!;
+            member(
+                queue,
+                implementation,
+                "option_case_null",
+                actuals.as_slice(),
+                carriers.as_slice(),
+                .bindings = bindings,
+            )!;
         self
             .entries
             .push(

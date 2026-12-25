@@ -928,11 +928,17 @@ where
             user_inputs.push(input);
         }
 
-        analyze(fc, user_inputs.as_slice(), jobs, fuel, discard)! {
+        analyze(fc, user_inputs.as_slice(), jobs, fuel, discard, .inc_ctx = inc_ctx)! {
             err => {
                 timings.add_elab_us(prof, t_elab);
                 return error err;
             },
+        }
+        if inc_ctx is ctx? do {
+            if ctx.private_summary_drifted.* {
+                timings.add_elab_us(prof, t_elab);
+                return MountAttempt.compiled(null);
+            }
         }
         let projections = pipeline_session.discover(fc, user_inputs.as_slice())!;
         if bindings is output? do {
@@ -1345,7 +1351,12 @@ fn compile_resolved(
             edit.trace(fc, inputs.as_slice());
         }
 
-        analyze(fc, inputs.as_slice(), jobs, fuel, discard, .revision = revision)!;
+        analyze(fc, inputs.as_slice(), jobs, fuel, discard, .revision = revision, .inc_ctx = inc_ctx)!;
+        if inc_ctx is ctx? do {
+            if ctx.private_summary_drifted.* {
+                return null;
+            }
+        }
         let projections = pipeline_session.discover(fc, inputs.as_slice())!;
         if bindings is output? do {
             if not inputs.is_empty() {
@@ -1647,6 +1658,9 @@ fn process(
     var selected: ?DeclId = null;
     var compiled_via_mount = false;
     var inc_cached_hit = false;
+    var active_mount_tier: ?UpstreamTier = null;
+    var active_mount_dir = String.new();
+    var active_mount_ro = false;
     let upstream_cache_dir = effective_cache_dir(req, opts);
     var inc_ctx_storage = codegen_cache.IncrementalContext {
         bundle_path: String.new(),
@@ -1754,20 +1768,30 @@ fn process(
                     .compiled(sel) => {
                         selected = sel;
                         compiled_via_mount = true;
+                        active_mount_tier = mount_tier;
+                        active_mount_dir = mount_dir;
+                        active_mount_ro = mount_ro;
                     },
                     .cached_bundle => {
                         compiled_via_mount = true;
                         inc_cached_hit = true;
                     },
                     .miss => {
-                        -- When the upstream tier is the sysroot itself, publish it once into
-                        -- the shared prebuilt sysroot cache so subsequent cold builds with
-                        -- brand-new `--cache-dir`s mmap-mount it without re-publishing.
+                        -- Always populate the global readonly prebuilt sysroot cache once
+                        -- per compiler binary + sysroot digest (even when the project also
+                        -- has workspace/external dependencies) so every subsequent cold
+                        -- build with a fresh `--cache-dir` mounts sysroot with ~0 ms publish.
+                        let sys_tier = UpstreamTier {
+                            upstream_count: project.sysroot_count,
+                            key: project.sysroot_key,
+                        }
                         let publish_to_sys =
                             not sys_dir.is_empty()
-                                and tier.upstream_count == project.sysroot_count
-                                and sys_dir.as_str() != udir.as_str();
+                                and project.sysroot_count > 0usize
+                                and sys_dir.as_str() != udir.as_str()
+                                and not has_upstream_pair(sys_dir.as_str(), project.sysroot_key);
                         let t_upstream = prof.mark();
+                        var published_tier = tier;
                         var published_dir = String.from_str(udir.as_str());
                         var published_ro = false;
                         var published = false;
@@ -1779,11 +1803,12 @@ fn process(
                                     fc.ref.strings,
                                     opts,
                                     req.fuel,
-                                    tier,
+                                    sys_tier,
                                     sys_dir.as_str(),
                                 )
                             {
                                 published = true;
+                                published_tier = sys_tier;
                                 published_dir = String.from_str(sys_dir.as_str());
                                 published_ro = true;
                             }
@@ -1813,7 +1838,7 @@ fn process(
                                 discard_bodies,
                                 maybe_bindings,
                                 expansions.ref,
-                                tier,
+                                published_tier,
                                 published_dir.as_str(),
                                 opts.target,
                                 .read_only = published_ro,
@@ -1832,6 +1857,9 @@ fn process(
                                 .compiled(sel) => {
                                     selected = sel;
                                     compiled_via_mount = true;
+                                    active_mount_tier = published_tier;
+                                    active_mount_dir = published_dir;
+                                    active_mount_ro = published_ro;
                                 },
                                 .cached_bundle => {
                                     compiled_via_mount = true;
@@ -1874,6 +1902,95 @@ fn process(
             if ctx.plan is plan? do {
                 if plan.zero_changes.* {
                     inc_cached_hit = true;
+                }
+            }
+        }
+    }
+
+    -- If a dirty private function's verification summary drifted while unchanged
+    -- sibling summaries were reused from `.flinc`, reset the FCU (preserving the
+    -- project's string table 1-to-1) and re-run full verification cleanly.
+    if maybe_inc_ctx is ctx? do {
+        if ctx.private_summary_drifted.* {
+            var fresh_fc = Fcu.new(opts.target);
+            for si in 1usize..fc.ref.strings.len() {
+                let sid = SymId.new(si.as(u32)).unwrap();
+                let text = fc.ref.strings.get(sid).unwrap_or("");
+                let _ = fresh_fc.ref.strings.intern(text)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+            }
+            fc = fresh_fc;
+            if maybe_bindings is b? do {
+                b.* = codegen.Bindings {};
+            }
+            expansions.clear();
+            diags.clear();
+            code = 0i32;
+            selected = null;
+            inc_cached_hit = false;
+            ctx.bundle.* = null;
+            ctx.plan.* = null;
+            ctx.skipped_decls.clear();
+            ctx.skipped_verify_count.* = 0usize;
+            ctx.private_summary_drifted.* = false;
+            var retried_via_mount = false;
+            if compiled_via_mount {
+                if active_mount_tier is mt? do {
+                    retried_via_mount = true;
+                    let retry = compile_mounted(
+                        fc.ref,
+                        project.ref,
+                        sources.ref,
+                        diags.ref,
+                        opts.jobs,
+                        req.fuel,
+                        entry,
+                        discard_bodies,
+                        maybe_bindings,
+                        expansions.ref,
+                        mt,
+                        active_mount_dir.as_str(),
+                        opts.target,
+                        .read_only = active_mount_ro,
+                        .keep_sources = use_p13_stack,
+                        .prof = prof.ref,
+                        .inc_ctx = maybe_inc_ctx,
+                    )! {
+                        .CompilationFailed => {
+                            code = 1i32;
+                            MountAttempt.compiled(null)
+                        },
+                        _ as err => return error err,
+                    }
+                    retry match {
+                        .compiled(sel) => selected = sel,
+                        _ => {},
+                    }
+                }
+            }
+            if not retried_via_mount {
+                selected = compile(
+                    fc.ref,
+                    project.ref,
+                    sources.ref,
+                    diags.ref,
+                    opts.jobs,
+                    req.fuel,
+                    entry,
+                    discard_bodies,
+                    maybe_bindings,
+                    expansions.ref,
+                    .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
+                    .keep_sources = use_p13_stack,
+                    .prof = prof.ref,
+                    .inc_ctx = maybe_inc_ctx,
+                )! {
+                    .CompilationFailed => {
+                        code = 1i32;
+                        null
+                    },
+                    _ as err => return error err,
                 }
             }
         }

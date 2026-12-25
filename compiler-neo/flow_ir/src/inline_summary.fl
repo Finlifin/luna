@@ -23,11 +23,11 @@ pub const MAX_INLINE_DEPTH: u32 = 4u32;
 
 pub const DEFAULT_INLINE_COST_BUDGET: u32 = 128u32;
 
-pub const TINY_LEAF_INLINE_MAX_COST: u32 = 24u32;
+pub const TINY_LEAF_INLINE_MAX_COST: u32 = 36u32;
 
-pub const TINY_WRAPPER_INLINE_MAX_COST: u32 = 20u32;
+pub const TINY_WRAPPER_INLINE_MAX_COST: u32 = 28u32;
 
-pub const TINY_NONLOOP_LEAF_MAX_COST: u32 = 16u32;
+pub const TINY_NONLOOP_LEAF_MAX_COST: u32 = 24u32;
 
 pub enum InlineHint {
     normal,
@@ -146,6 +146,15 @@ where
             and self.inst_cost.* <= TINY_LEAF_INLINE_MAX_COST;
         self.call_count.* <= 1u32 and self.inst_cost.* <= TINY_WRAPPER_INLINE_MAX_COST
     }
+
+    pub fn is_tiny_nonloop_leaf(*self) -> bool
+    where
+        outcomes read(self),
+    {
+        self.is_tiny_hot_accessor()
+            and self.call_count.* == 0u32
+            and self.inst_cost.* <= TINY_NONLOOP_LEAF_MAX_COST
+    }
 }
 
 pub struct InlineGateConfig {
@@ -229,9 +238,17 @@ where
                 or hot.op.code() == FlowOpKind.apply_dyn.code()
                 or hot.op.code() == FlowOpKind.intrinsic_call.code()
         {
-            call_count += 1u32;
-            if hot.op.code() != FlowOpKind.apply_direct.code() {
-                has_mem_write = true;
+            -- Cold `noreturn` trap calls (e.g. bounds/overflow `runtime_abort`
+            -- guards inside slice/vec `slot_address` accessors) do not represent
+            -- hot call overhead and must not disqualify tiny hot accessors.
+            let is_cold_trap_call =
+                hot.op.code() == FlowOpKind.apply_direct.code()
+                    and hot.result_ty.term() == luna_pool.TermId.ty_noreturn;
+            if not is_cold_trap_call {
+                call_count += 1u32;
+                if hot.op.code() != FlowOpKind.apply_direct.code() {
+                    has_mem_write = true;
+                }
             }
         }
         h.write_u32(hot.op.code().as(u32));
@@ -813,9 +830,9 @@ test tiny_hot_accessor_classification_and_gates {
     std.panic.assert(is_hot_inline_profitable(leaf_sum.ref, zero_cfg, true));
     std.panic.assert(not is_hot_inline_profitable(leaf_sum.ref, zero_cfg, false));
 
-    -- 3. Readonly leaf vs mem-write threshold (24 vs 20) and loop rejection
+    -- 3. Readonly leaf vs mem-write threshold (36 vs 28) and loop rejection
     leaf_sum.call_count = 0u32;
-    leaf_sum.inst_cost = 22u32;
+    leaf_sum.inst_cost = 30u32;
     leaf_sum.has_mem_write = false;
     std.panic.assert(leaf_sum.ref.is_tiny_hot_accessor());
     leaf_sum.has_mem_write = true;
@@ -823,4 +840,41 @@ test tiny_hot_accessor_classification_and_gates {
     leaf_sum.has_mem_write = false;
     leaf_sum.has_loop = true;
     std.panic.assert(not leaf_sum.ref.is_tiny_hot_accessor());
+
+    -- 4. Bounds-checked pointer-arithmetic accessor with `noreturn` trap calls
+    --    still has `call_count == 0` and classifies as a tiny hot accessor.
+    let ty_noreturn = TypeId.from_term(pool.ref, luna_pool.TermId.ty_noreturn).unwrap();
+    let trap_nid =
+        leaf
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: lr,
+                    result_ty: ty_noreturn,
+                    data: leaf
+                        .encode_packet(
+                            Slice<FlowValId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, 0u32].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                luna_pool.RuntimeEnvId.empty,
+            );
+    var lrow2 = leaf.region_row(lr).unwrap();
+    lrow2.nodes = leaf.push_extra_words([add_nid.raw_u32(), trap_nid.raw_u32()].as_slice());
+    let _ = leaf.try_update_region_row(lr, lrow2);
+    let guarded_sum = build_inline_summary(leaf.ref, .normal, IsaFeatureMask.BASELINE, 16u32, false, 48u32);
+    std.panic.assert_eq(guarded_sum.call_count, 0u32);
+    std.panic.assert(not guarded_sum.has_mem_write);
+    std.panic.assert(guarded_sum.ref.is_tiny_hot_accessor());
+    std.panic.assert(is_hot_inline_profitable(guarded_sum.ref, zero_cfg, true));
 }

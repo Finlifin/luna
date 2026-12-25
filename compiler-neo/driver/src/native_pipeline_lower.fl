@@ -267,7 +267,9 @@ struct LoweredSession {
     units: Vec<IirUnit>,
     lowered: Vec<LoweredFlowUnit>,
     synth_helpers: Vec<SyntheticFlowUnit>,
+    uses_effect_rt: bool = false,
     uses_capturing_rt: bool,
+    next_synth_serial: u32 = 0u32,
     rodata: RodataTable,
 }
 
@@ -1060,7 +1062,8 @@ where
             effect_synth.uses_capturing_rt = effect_synth.uses_capturing_rt or done.uses_capturing_rt;
             done.low
         } else {
-            lower_ready(
+            let prev_synth = effect_synth.synth_units.len();
+            let out = lower_ready(
                 fc,
                 u,
                 unit_syms_tbl.ref,
@@ -1075,6 +1078,10 @@ where
                     return error codegen.failure(fc, u.key.decl.*, "FlowIR lowering", dmsg.as_str());
                 },
             }
+            for si in prev_synth..effect_synth.synth_units.len() {
+                effect_synth.synth_units[si].owner_decl.* = u.key.decl.*;
+            }
+            out
         }
         let sym = ready.sym;
         let atom_id = ready.atom_id;
@@ -1184,8 +1191,14 @@ where
                         .effect_synth = effect_synth.ref,
                         .bound_call = bound,
                     )!;
+                let bound_owner: ?DeclId = if arm_positions.get(bound.arm) is ai? do {
+                    effect_synth.synth_units[ai].owner_decl.*
+                } else {
+                    u.key.decl.*
+                }
                 SyntheticFlowUnit {
                     bound_arm: bound.arm,
+                    owner_decl: bound_owner,
                     sym: bound.symbol,
                     graph: low.graph,
                     import_syms: low.import_syms,
@@ -1196,10 +1209,10 @@ where
             var dependencies = Vec<Digest128>.new();
 
             -- Resolve the calls exposed by a successful wrapper splice
-            -- while the ordinary callee table is still available. Never
-            -- redrive the entire helper to a fixed point.
+            -- while the ordinary callee table is still available (up to 4
+            -- hops, e.g. `Vec.get` -> `Slice.get` -> `slot_address`).
             var old_end = 0usize;
-            for depth in 0u32..2u32 {
+            for depth in 0u32..4u32 {
                 let end = helper.graph.node_count();
                 var extra = Vec<SymId>.new();
                 let result =
@@ -1224,7 +1237,7 @@ where
                     )!;
                 helper.import_syms.append(extra.ref);
                 helper.call_facts.local_frame_est_bytes = result.frame_est;
-                break while result.inlined == 0u32 or depth != 0u32;
+                break while result.inlined == 0u32;
                 old_end = end;
                 pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
             }
@@ -1235,10 +1248,39 @@ where
                 let last = effect_synth.synth_units.len() - 1usize;
                 let _ = effect_synth.synth_units.swap(ai, last);
                 var arm = effect_synth.synth_units.pop().unwrap();
-                let _ =
+                let pre_arm_nodes = helper.graph.node_count();
+                let spliced_arm =
                     native_inline
                         .inline_private_effect(fc.pool, helper.ref, arm.ref, flow_features, ptr_bytes)!;
                 pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
+                if spliced_arm.is_some() {
+                    var post_extra = Vec<SymId>.new();
+                    let post_res =
+                        run_cross_cgu_inlining_round(
+                            fc.pool,
+                            helper.graph.ref,
+                            helper.import_syms.as_slice(),
+                            metas.ref,
+                            post_extra.ref,
+                            default_plan.ref,
+                            flow_features,
+                            false,
+                            helper.call_facts.local_frame_est_bytes,
+                            positions.ref,
+                            changed_at.as_slice(),
+                            flows.ref,
+                            summaries.ref,
+                            dependencies.ref,
+                            early.ref,
+                            0u32,
+                            .previous_end = pre_arm_nodes,
+                        )!;
+                    helper.import_syms.append(post_extra.ref);
+                    helper.call_facts.local_frame_est_bytes = post_res.frame_est;
+                    if post_res.inlined > 0u32 {
+                        pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
+                    }
+                }
                 effect_synth.synth_units.push(arm);
                 let _ = effect_synth.synth_units.swap(ai, last);
             } else {
@@ -1263,16 +1305,19 @@ where
     }
 
     -- Phase 2B: Post-inline mid-end optimization in deterministic order.
+    -- Collect specialized `flurry_bound_*` producers (both loop-bearing and small
+    -- direct single-use producers) as well as small direct `flurry_arm_*` thunks
+    -- so callers can inline them directly and eliminate outline handler overhead.
     var loop_positions = std.collections.HashMap<SymId, usize>.new();
     for i in 0usize..effect_synth.synth_units.len() {
         let item = effect_synth.synth_units[i];
-        continue while item.bound_arm.*.is_none();
-        for j in 0usize..item.graph.node_count() {
-            let hot = item.graph.hot_row(FlowNodeId.from_index(j).unwrap()).unwrap();
-            if not hot.flags.is_dead and hot.op == .theta_loop {
-                let _ = loop_positions.insert(item.sym.*, i);
-                break;
-            }
+        continue while item.is_rt_helper.*;
+        if item.bound_arm.*.is_some() {
+            let _ = loop_positions.insert(item.sym.*, i);
+            continue;
+        }
+        if item.arm_ctx.*.is_some() {
+            let _ = loop_positions.insert(item.sym.*, i);
         }
     }
 
@@ -1303,6 +1348,7 @@ where
                 let pos? = loop_positions.get(sym) else { continue; }
                 continue while order.node_to_scc.get(pos) == order.node_to_scc.get(i);
                 let at = if pos == last { i } else { pos }
+                continue while effect_synth.synth_units[at].bound_arm.*.is_none();
                 let tail = last - 1usize;
                 let _ = effect_synth.synth_units.swap(at, tail);
                 var producer = effect_synth.synth_units.pop().unwrap();
@@ -1496,7 +1542,9 @@ where
         units: units,
         lowered: lowered,
         synth_helpers: effect_synth.synth_units,
+        uses_effect_rt: effect_synth.uses_effect_rt,
         uses_capturing_rt: effect_synth.uses_capturing_rt,
+        next_synth_serial: effect_synth.synth_serial,
         rodata: rodata,
     }
 }
@@ -1684,8 +1732,13 @@ struct IncrementalCompileOutput {
     dirty_syms: Vec<SymId>,
     dirty_takes_ctx: Vec<bool>,
     dirty_max_frames: Vec<?u32>,
+    dirty_synth_products: Vec<luna_pipeline.CguProduct>,
+    dirty_synth_owners: Vec<?DeclId>,
     new_rodata: Vec<luna_pipeline.CguProduct>,
     replaced_keys: std.collections.HashSet<PhysicalCodegenKey>,
+    replaced_decls: std.collections.HashSet<DeclId>,
+    uses_effect_rt: bool,
+    next_synth_serial: u32,
     skipped_count: usize,
 }
 
@@ -1871,12 +1924,16 @@ where
 
     var cached_dirty_idx = std.collections.HashMap<DeclId, usize>.with_capacity(plan.dirty_decls.len());
     var replaced_keys = std.collections.HashSet<PhysicalCodegenKey>.with_capacity(plan.dirty_decls.len());
+    var replaced_decls = std.collections.HashSet<DeclId>.with_capacity(plan.dirty_decls.len());
+    var cached_phys_keys =
+        std.collections.HashSet<PhysicalCodegenKey>.with_capacity(bundle.instances.len());
     var skip_keys = Vec<PhysicalCodegenKey>.with_capacity(bundle.instances.len());
     var reachable_dirty_roots = Vec<DeclId>.with_capacity(plan.dirty_decls.len());
 
     for i in 0usize..bundle.instances.len() {
         let inst = bundle.instances[i];
         let pk = inst.physical_key.*;
+        let _ = cached_phys_keys.insert(pk);
         if dirty_set.contains(pk.decl) {
             -- Bail cleanly if this decl was instantiated more than once (generic),
             -- inlined into another cached CGU, return-ABI-specialized, or uses
@@ -1903,6 +1960,7 @@ where
             return null while builtin.math.bit_and(f, unsafe_mask) != 0u8;
             let _ = cached_dirty_idx.insert(pk.decl, i);
             let _ = replaced_keys.insert(pk);
+            let _ = replaced_decls.insert(pk.decl);
             reachable_dirty_roots.push(pk.decl);
         } else {
             skip_keys.push(pk);
@@ -1917,14 +1975,19 @@ where
             dirty_syms: Vec<SymId>.new(),
             dirty_takes_ctx: Vec<bool>.new(),
             dirty_max_frames: Vec<?u32>.new(),
+            dirty_synth_products: Vec<luna_pipeline.CguProduct>.new(),
+            dirty_synth_owners: Vec<?DeclId>.new(),
             new_rodata: Vec<luna_pipeline.CguProduct>.new(),
             replaced_keys: replaced_keys,
+            replaced_decls: replaced_decls,
+            uses_effect_rt: bundle.uses_effect_rt.*,
+            next_synth_serial: bundle.next_synth_serial.*,
             skipped_count: skip_keys.len(),
         }
     }
 
     let t_iir = timings.mark_opt(prof);
-    var option_cases = Vec<CodegenOptionCase>.new();
+    var opt_cases = Vec<CodegenOptionCase>.new();
     var methods = Vec<CodegenMethod>.new();
     var skipped_count = 0usize;
     var dirty_units =
@@ -1935,7 +1998,7 @@ where
                 opts,
                 bindings,
                 null,
-                .cases = option_cases.ref,
+                .cases = opt_cases.ref,
                 .methods = methods.ref,
                 .roots = reachable_dirty_roots.as_slice(),
                 .skip_physical = skip_keys.as_slice(),
@@ -1944,7 +2007,7 @@ where
     if prof is stats? do {
         stats.iir_instances_us.* += timings.PhaseTimings.elapsed_us(t_iir);
     }
-    return null while not option_cases.is_empty() or not methods.is_empty();
+    return null while not methods.is_empty();
 
     -- Verify every recompiled dirty unit preserves its sealed physical key, ABI,
     -- context-passing convention, and (when private) verification summary hash.
@@ -1956,6 +2019,20 @@ where
         dedup_units.push(u);
     }
     dedup_units.reverse();
+
+    -- Allow `OptionCase` rows whose `is_some`/`make_null` targets are already sealed
+    -- and verified in `bundle.instances` (or both freshly compiled in `dedup_units`).
+    for ci in 0usize..opt_cases.len() {
+        let row = opt_cases.get(ci).unwrap();
+        let cached_both =
+            cached_phys_keys.contains(row.is_some) and cached_phys_keys.contains(row.make_null);
+        continue while cached_both;
+        let fresh_both = seen_phys.contains(row.is_some) and seen_phys.contains(row.make_null);
+        return null while not fresh_both;
+        option_cases.check_targets(fc, dedup_units.as_slice(), row)! {
+            _ => return null,
+        }
+    }
 
     for i in 0usize..dedup_units.len() {
         let u = dedup_units[i];
@@ -1980,9 +2057,10 @@ where
             .snapshot(
                 fc,
                 dedup_units.as_slice(),
-                option_cases,
+                opt_cases,
                 .methods = methods,
                 .compute_digest = false,
+                .skip_option_target_check = true,
             )!;
     if prof is stats? do {
         stats.iir_snapshot_us.* += timings.PhaseTimings.elapsed_us(t_snapshot);
@@ -2011,6 +2089,7 @@ where
     let feat_superset = x86_feats.to_u64();
     var groups = HydrateGroupTable.new();
     var effect_synth = EffectSynthContext.new();
+    effect_synth.synth_serial = bundle.next_synth_serial.*;
 
     var lowered = Vec<LoweredFlowUnit>.with_capacity(dedup_units.len());
     var dirty_syms = Vec<SymId>.with_capacity(dedup_units.len());
@@ -2058,6 +2137,7 @@ where
             inline_hint: resolved_attrs.inline_hint,
             entry: is_entry_or_test,
         }
+        let prev_synth = effect_synth.synth_units.len();
         var low = lower_ready(
             fc,
             u,
@@ -2070,8 +2150,10 @@ where
         )! {
             _ => return null,
         }
-        return null while not effect_synth.synth_units.is_empty()
-            or (effect_synth.uses_effect_rt and not bundle.uses_capturing_rt.*);
+        return null while effect_synth.uses_capturing_rt and not bundle.uses_capturing_rt.*;
+        for si in prev_synth..effect_synth.synth_units.len() {
+            effect_synth.synth_units[si].owner_decl.* = decl;
+        }
 
         let prof_kind = ready.plan.profile.unwrap_or(.debug);
         pre_inline_clean_flow(low.graph.ref, prof_kind, ptr_bytes, .fc = fc)!;
@@ -2120,12 +2202,38 @@ where
                 },
             );
     }
+
+    -- Demand-synthesize direct-effect OSDC runtime helpers if the dirty edit
+    -- introduced the first non-capturing effect handler in this bundle.
+    if effect_synth.uses_effect_rt and not bundle.uses_effect_rt.* {
+        synthesize_osdc_runtime_units(fc, true, false, effect_synth.synth_units.ref)!;
+    }
+    if not effect_synth.synth_units.is_empty() {
+        let synth_prof = profile_for_options(backend, opts);
+        var default_plan = AugmentPlan.new();
+        default_plan.profile = synth_prof;
+        default_plan.route_domain = domain_for_backend(backend);
+        for si in 0usize..effect_synth.synth_units.len() {
+            let su = effect_synth.synth_units[si];
+            pre_inline_clean_flow(su.graph, synth_prof, ptr_bytes, .fc = fc)!;
+            if backend == .max_opt and synth_prof == .max_opt and not su.is_rt_helper.* {
+                native_finite.fold_byte_selections(fc, su.graph, su.import_syms, rodata.ref)!;
+            }
+            optimize_flow_midend(su.graph, default_plan.ref, synth_prof, req_features, ptr_bytes, .fc = fc)!;
+        }
+    }
     timings.add_flow_lower_us(prof, t_flow);
 
     let t_cg = timings.mark_opt(prof);
-    var names = SymSet.with_capacity(lowered.len());
+    var names = SymSet.with_capacity(lowered.len() + effect_synth.synth_units.len());
     for i in 0usize..lowered.len() {
         let syms = lowered[i].import_syms.as_slice();
+        for k in 0usize..syms.len() {
+            names.ref.insert(syms[k].*);
+        }
+    }
+    for si in 0usize..effect_synth.synth_units.len() {
+        let syms = effect_synth.synth_units[si].import_syms.as_slice();
         for k in 0usize..syms.len() {
             names.ref.insert(syms[k].*);
         }
@@ -2160,6 +2268,31 @@ where
         )!;
         dirty_products.push(prod);
     }
+
+    var dirty_synth_products = Vec<luna_pipeline.CguProduct>.with_capacity(effect_synth.synth_units.len());
+    var dirty_synth_owners = Vec<?DeclId>.with_capacity(effect_synth.synth_units.len());
+    let diag_decl = if not dedup_units.is_empty() {
+        dedup_units[0usize].key.decl.*
+    } else {
+        DeclId.new(0u32).unwrap()
+    }
+    for si in 0usize..effect_synth.synth_units.len() {
+        let su = effect_synth.synth_units[si];
+        let (sprod, _srt) =
+            native_pipeline_codegen
+                .compile_x86_synth_unit(
+                    fc,
+                    su,
+                    diag_decl,
+                    backend,
+                    opts,
+                    x86_feats,
+                    feat_superset,
+                    extern_c.ref,
+                )!;
+        dirty_synth_products.push(sprod);
+        dirty_synth_owners.push(su.owner_decl.*);
+    }
     let new_rodata = rodata.emit_products(fc, DomainId.HOST_NATIVE)!;
     timings.add_codegen_user_us(prof, t_cg);
 
@@ -2169,8 +2302,13 @@ where
         dirty_syms: dirty_syms,
         dirty_takes_ctx: dirty_takes_ctx,
         dirty_max_frames: dirty_max_frames,
+        dirty_synth_products: dirty_synth_products,
+        dirty_synth_owners: dirty_synth_owners,
         new_rodata: new_rodata,
         replaced_keys: replaced_keys,
+        replaced_decls: replaced_decls,
+        uses_effect_rt: effect_synth.uses_effect_rt or bundle.uses_effect_rt.*,
+        next_synth_serial: effect_synth.synth_serial,
         skipped_count: skipped_count,
     }
 }

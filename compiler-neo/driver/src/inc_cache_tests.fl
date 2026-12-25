@@ -238,6 +238,8 @@ test inc_bundle_body_edit_reuses_unchanged_instances_and_handles_new_out_and_com
         let plan? = inc_ctx.plan else { std.panic.panic("missing incremental plan"); }
         std.panic.assert(not plan.zero_changes);
         std.panic.assert_eq(plan.dirty_decls.len(), 1usize);
+        -- Unchanged sibling functions (`steady`, `bonus`, `extra`, `main`) must skip elab+verify!
+        std.panic.assert(inc_ctx.skipped_verify_count >= 3usize);
         let b? = inc_ctx.bundle else { std.panic.panic("missing incremental bundle"); }
         let compiled =
             native_pipeline_lower
@@ -517,6 +519,352 @@ test prebuilt_readonly_sysroot_mounts_across_fresh_cache_dirs_and_invalidates {
         std.fs.remove_file(semantic.upstream_flres_path(sys_prebuilt.as_str(), k).as_str())! {
             _ => {},
         }
+    }
+    remove_tree_flat(root.as_str());
+}
+
+test inc_bundle_for_loop_direct_effect_main_hits_splice {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-inc-freight-{}-{}", std.process.id(), stamp);
+    let app = std.fmt.format("{}/app", root.as_str());
+    let src_dir = std.fmt.format("{}/src", app.as_str());
+    let cache_dir = std.fmt.format("{}/cache", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", app.as_str()).as_str(),
+            "pub const PACKAGE = {\n"
+            "    name: \"freightinc\",\n"
+            "    version: \"1.0.0\",\n"
+            "    entry: \"src/main.fl\",\n"
+            "    dependencies: { std: { namespace: \"lang.flurry\" } },\n"
+            "}\n",
+        )
+        .unwrap();
+    let main_path = std.fmt.format("{}/main.fl", src_dir.as_str());
+    let src_v1 =
+        "use std.prelude.*;\n"
+        "pub fn sibling_a(x: usize) -> usize { x + 3usize }\n"
+        "pub fn sibling_b(x: usize) -> usize { x * 2usize }\n"
+        "pub fn main() -> i32 {\n"
+        "    var total: usize = 0usize;\n"
+        "    var last: ?usize = null;\n"
+        "    for i in 0usize..5usize {\n"
+        "        let v = sibling_a(i);\n"
+        "        total += v;\n"
+        "        last = v;\n"
+        "    }\n"
+        "    let tail = last.unwrap_or(0usize);\n"
+        "    (total + sibling_b(1usize) + tail).as(i32)\n"
+        "}\n";
+    let src_v2 =
+        "use std.prelude.*;\n"
+        "pub fn sibling_a(x: usize) -> usize { x + 3usize }\n"
+        "pub fn sibling_b(x: usize) -> usize { x * 2usize }\n"
+        "pub fn main() -> i32 {\n"
+        "    var total: usize = 0usize;\n"
+        "    var last: ?usize = null;\n"
+        "    for i in 0usize..5usize {\n"
+        "        let v = sibling_a(i);\n"
+        "        total += v;\n"
+        "        last = v;\n"
+        "    }\n"
+        "    let tail = last.unwrap_or(0usize);\n"
+        "    (total + sibling_b(4usize) + tail).as(i32)\n"
+        "}\n";
+    std.fs.write_str(main_path.as_str(), src_v1).unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+
+    let bin1 = join_paths(out_dir.as_str(), "bin1");
+    let req1 = SemanticRequest {
+        path: app.as_str(),
+        sysroot: "library",
+        cache_dir: cache_dir.as_str(),
+        output: bin1.as_str(),
+    }
+    -- Build 1: (3+4+5+6+7) + 2 + 7 = 34.
+    let r1 = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
+    if r1.exit_code != 0i32 {
+        let msg = if not r1.diagnostics.is_empty() {
+            r1.diagnostics[0usize].message.as_str()
+        } else {
+            r1.payload.as_str()
+        }
+        std.panic.panic("freight inc build1 failed exit={} diags={} msg={}", r1.exit_code, r1.diagnostics.len(), msg);
+    }
+    std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 34i32);
+
+    var map1 = SourceMap.new();
+    var str1 = StringPool.new();
+    let proj1 = project.read_project(req1, opts, map1.ref, str1.ref).unwrap();
+    let bpath = codegen_cache.inc_bundle_path(cache_dir.as_str(), proj1.ref, .tpde, opts, req1).unwrap();
+    let b1 = codegen_cache.load_inc_bundle(bpath.as_str()).unwrap();
+    std.panic.assert(b1.uses_effect_rt);
+    std.panic.assert(b1.next_synth_serial > 0u32);
+
+    -- Build 2: edit 1 line in `main()` containing `for` loop -> MUST hit `.flinc` (`units <= 3`)!
+    std.fs.write_str(main_path.as_str(), src_v2).unwrap();
+    do {
+        var fc = Fcu.new(opts.target);
+        var sources = SourceMap.new();
+        var diags = Vec<luna_base.CompilerDiag>.new();
+        var bindings = codegen.Bindings {}
+        var exps = Vec<luna_resolve.ExpansionRecord>.new();
+        let proj2 = project.read_project(req1, opts, sources.ref, fc.ref.strings).unwrap();
+        var inc_ctx = codegen_cache.IncrementalContext {
+            bundle_path: String.from_str(bpath.as_str()),
+            header_digest: Digest128.ZERO,
+            owners: Vec<codegen_cache.IncOwnerEntry>.new(),
+            bundle: codegen_cache.load_inc_bundle(bpath.as_str()),
+            plan: null,
+        }
+        let tier = semantic.select_upstream_tier(proj2.ref).unwrap();
+        let sys_dir = semantic.sysroot_prebuilt_dir();
+        let mount_dir = if semantic.has_upstream_pair(cache_dir.as_str(), tier.key) {
+            String.from_str(cache_dir.as_str())
+        } else {
+            sys_dir
+        }
+        let attempt =
+            semantic
+                .compile_mounted(
+                    fc.ref,
+                    proj2.ref,
+                    sources.ref,
+                    diags.ref,
+                    opts.jobs,
+                    req1.fuel,
+                    "",
+                    false,
+                    bindings.ref,
+                    exps.ref,
+                    tier,
+                    mount_dir.as_str(),
+                    opts.target,
+                    .read_only = true,
+                    .keep_sources = true,
+                    .inc_ctx = inc_ctx.ref,
+                )
+                .unwrap();
+        std.panic.assert(attempt matches .compiled(_));
+        std.panic.assert(diags.is_empty());
+        let plan? = inc_ctx.plan else { std.panic.panic("missing incremental plan"); }
+        std.panic.assert(not plan.zero_changes);
+        std.panic.assert_eq(plan.dirty_decls.len(), 1usize);
+        std.panic.assert(inc_ctx.skipped_verify_count >= 2usize);
+        let b? = inc_ctx.bundle else { std.panic.panic("missing incremental bundle"); }
+        let compiled =
+            native_pipeline_lower
+                .compile_incremental_dirty_units<
+                    fc.ref>(proj2.primary, null, .tpde, opts, bindings.ref, b.ref, plan.ref)
+                .unwrap()
+                .unwrap();
+        std.panic.assert(compiled.dirty_units.len() <= 3usize);
+        std.panic.assert(compiled.skipped_count >= 1usize);
+        std.panic.assert(not compiled.dirty_synth_products.is_empty());
+    }
+
+    -- End-to-end splice build produces updated exit code: 25 + 8 + 7 = 40.
+    let bin2 = join_paths(out_dir.as_str(), "bin2");
+    let req2 = SemanticRequest {
+        path: app.as_str(),
+        sysroot: "library",
+        cache_dir: cache_dir.as_str(),
+        output: bin2.as_str(),
+    }
+    let r2 = semantic.process(.build_cmd(.native_object), req2, opts).unwrap();
+    std.panic.assert_eq(r2.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin2.as_str()), 40i32);
+
+    remove_tree_flat(root.as_str());
+}
+
+test inc_bundle_private_summary_drift_retries_full_verification {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-inc-priv-drift-{}-{}", std.process.id(), stamp);
+    let app = std.fmt.format("{}/app", root.as_str());
+    let src_dir = std.fmt.format("{}/src", app.as_str());
+    let cache_dir = std.fmt.format("{}/cache", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", app.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"privdrift\", version: \"1.0.0\", entry: \"src/lib.fl\" }\n",
+        )
+        .unwrap();
+    let lib_path = std.fmt.format("{}/lib.fl", src_dir.as_str());
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "fn inspect(p: *u32) -> u32 { p.* }\n"
+            "pub fn run(p: *u32) -> u32 where outcomes read(p) { inspect(p) }\n"
+            "pub fn main() -> i32 { var n: u32 = 12u32; run(n.ref).as(i32) }\n",
+        )
+        .unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+
+    let out_bin = join_paths(out_dir.as_str(), "app_bin");
+    let req = SemanticRequest {
+        path: app.as_str(),
+        sysroot: "library",
+        cache_dir: cache_dir.as_str(),
+        output: out_bin.as_str(),
+    }
+
+    -- Build 1 succeeds and seals verified summaries into `.flinc`.
+    let r1 = semantic.process(.build_cmd(.native_object), req, opts).unwrap();
+    std.panic.assert_eq(r1.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(out_bin.as_str()), 12i32);
+
+    -- Build 2: edit ONLY private `inspect` to mutate `p.*` (summary drifts from read -> write).
+    -- Unchanged `run` MUST be re-verified and rejected with E7301!
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "fn inspect(p: *u32) -> u32 { p.* = 1u32; p.* }\n"
+            "pub fn run(p: *u32) -> u32 where outcomes read(p) { inspect(p) }\n"
+            "pub fn main() -> i32 { var n: u32 = 12u32; run(n.ref).as(i32) }\n",
+        )
+        .unwrap();
+    let r_bad = semantic.process(.build_cmd(.native_object), req, opts).unwrap();
+    std.panic.assert_eq(r_bad.exit_code, 1i32);
+    std.panic.assert(not r_bad.diagnostics.is_empty());
+    std.panic.assert_eq(r_bad.diagnostics[0usize].code.number.*, 7301u16);
+
+    -- Build 3: fix `inspect` back to read-only with a different return value -> succeeds!
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "fn inspect(p: *u32) -> u32 { p.* + 5u32 }\n"
+            "pub fn run(p: *u32) -> u32 where outcomes read(p) { inspect(p) }\n"
+            "pub fn main() -> i32 { var n: u32 = 12u32; run(n.ref).as(i32) }\n",
+        )
+        .unwrap();
+    let r_ok = semantic.process(.build_cmd(.native_object), req, opts).unwrap();
+    std.panic.assert_eq(r_ok.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(out_bin.as_str()), 17i32);
+
+    remove_tree_flat(root.as_str());
+}
+
+test prebuilt_readonly_sysroot_mounts_for_workspace_dep_projects {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-sys-wsdep-{}-{}", std.process.id(), stamp);
+    let sysroot_dir = std.fmt.format("{}/sysroot", root.as_str());
+    let dep_dir = std.fmt.format("{}/dep", root.as_str());
+    let dep_src = std.fmt.format("{}/src", dep_dir.as_str());
+    let app_dir = std.fmt.format("{}/app", root.as_str());
+    let app_src = std.fmt.format("{}/src", app_dir.as_str());
+    let cache1 = std.fmt.format("{}/cache1", root.as_str());
+    let cache2 = std.fmt.format("{}/cache2", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(dep_src.as_str()).unwrap();
+    std.fs.create_dir_all(app_src.as_str()).unwrap();
+    std.fs.create_dir_all(cache1.as_str()).unwrap();
+    std.fs.create_dir_all(cache2.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    write_mock_sysroot(sysroot_dir.as_str(), 23i32);
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", dep_dir.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"wsdep\", version: \"1.0.0\", entry: \"src/lib.fl\" }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/lib.fl", dep_src.as_str()).as_str(),
+            "pub fn dep_add(x: i32) -> i32 { x + 4i32 }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", app_dir.as_str()).as_str(),
+            "pub const PACKAGE = {\n"
+            "    name: \"wsapp\",\n"
+            "    version: \"1.0.0\",\n"
+            "    entry: \"src/lib.fl\",\n"
+            "    dependencies: { wsdep: { path: \"../dep\" } },\n"
+            "}\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/lib.fl", app_src.as_str()).as_str(),
+            "pub fn main() -> i32 { wsdep.dep_add(builtin.sys_magic()) }\n",
+        )
+        .unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+
+    let sys_prebuilt = semantic.sysroot_prebuilt_dir();
+    let bin1 = join_paths(out_dir.as_str(), "bin1");
+    let req1 = SemanticRequest {
+        path: app_dir.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: cache1.as_str(),
+        output: bin1.as_str(),
+    }
+
+    -- Build 1: project has workspace dep (`tier.upstream_count == 7 > sysroot_count == 6`).
+    -- MUST still publish 6-pkg sysroot into `sys_prebuilt`!
+    let r1 = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
+    std.panic.assert_eq(r1.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 27i32);
+
+    var m1 = SourceMap.new();
+    var s1 = StringPool.new();
+    let p1 = project.read_project(req1, opts, m1.ref, s1.ref).unwrap();
+    let key1 = p1.sysroot_key;
+    std.panic.assert_eq(p1.sysroot_count, 6usize);
+    std.panic.assert(p1.packages.len() == 8usize);
+    std.panic.assert(semantic.has_upstream_pair(sys_prebuilt.as_str(), key1));
+    std.panic.assert(not semantic.has_upstream_pair(cache1.as_str(), p1.upstream_key));
+
+    -- Build 2: fresh `--cache-dir` mounts `sys_prebuilt` directly with zero local upstream publish!
+    let bin2 = join_paths(out_dir.as_str(), "bin2");
+    let req2 = SemanticRequest {
+        path: app_dir.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: cache2.as_str(),
+        output: bin2.as_str(),
+    }
+    let r2 = semantic.process(.build_cmd(.native_object), req2, opts).unwrap();
+    std.panic.assert_eq(r2.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin2.as_str()), 27i32);
+    std.panic.assert(not semantic.has_upstream_pair(cache2.as_str(), key1));
+    std.panic.assert(not semantic.has_upstream_pair(cache2.as_str(), p1.upstream_key));
+
+    std.fs.remove_file(semantic.upstream_flimg_path(sys_prebuilt.as_str(), key1).as_str())! {
+        _ => {},
+    }
+    std.fs.remove_file(semantic.upstream_flres_path(sys_prebuilt.as_str(), key1).as_str())! {
+        _ => {},
     }
     remove_tree_flat(root.as_str());
 }

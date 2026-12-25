@@ -102,6 +102,7 @@ fn snapshot(
     .sources: ?*source_map.SourceMap = null,
     .full_debug: bool = false,
     .compute_digest: bool = true,
+    .skip_option_target_check: bool = false,
 ) -> &fc !DriverErr CodegenInfo {
     let total_decls = fc.decls.first_local().as(usize) + fc.decls.len();
     var decls = Vec<CodegenDecl>.with_capacity(if compute_digest { total_decls } else { units.len() });
@@ -307,7 +308,9 @@ fn snapshot(
 
     for i in 0usize..cases.len() {
         let row = cases.get(i).unwrap();
-        option_cases.check_targets(fc, units, row)!;
+        if not skip_option_target_check {
+            option_cases.check_targets(fc, units, row)!;
+        }
         if compute_digest {
             hash.write_u64(fc.pool.content_hash(row.subject));
         }

@@ -392,6 +392,7 @@ struct StructuredLowerOutput {
 struct SyntheticFlowUnit {
     bound_arm: ?SymId = null,
     arm_ctx: ?FlowValId = null,
+    owner_decl: ?DeclId = null,
     sym: SymId,
     graph: FlowGraph,
     import_syms: Vec<SymId>,
@@ -423,7 +424,7 @@ derive Clone, Copy for BoundCall;
 
 fn direct_operation(u: *IirUnit) -> ?u64 {
     return null while u.effect_row.*.term() == TermId.val_empty_effect_row
-        or u.behavior.has_capturing_effect.* or u.inst_count() > 128usize or unit_uses_ctx_intrinsics(u);
+        or u.behavior.has_capturing_effect.* or u.inst_count() > 256usize or unit_uses_ctx_intrinsics(u);
     var key: ?u64 = null;
     for i in 0usize..u.inst_count() {
         let id? = IirInstId.from_index(i) else { continue; }

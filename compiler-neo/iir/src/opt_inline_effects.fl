@@ -80,6 +80,69 @@ fn unwrap_effect_computation(
     cur
 }
 
+-- Match a single-arm non-resuming direct handler whose computation is an
+-- effect-free prefix block ending in a matching `effect_request`.
+fn match_block_direct_request(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    h: payloads.Handler,
+    prefix_out: *Vec<IirInstId, .A = A, .allocator = alloc>,
+) -> ?IirInstId where A :- Allocator, quote alloc: lift *A {
+    return null while h.stack_pool.is_some() or h.handlers.len() != 1usize or h.slots.len != 12u32;
+    let slot = unit.handler_slot(h, 0usize)?;
+    let arm = unit.handler_arm(h, slot, 0usize)?;
+    return null while slot.abi == .capturing
+        or slot.abi == .async_request
+        or slot.fallback.is_some()
+        or arm.guard.is_some();
+
+    var cur = h.computation;
+    for _ in 0usize..16usize {
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cur }
+        view match {
+            .effect_computation(c) => {
+                let start = c.slots.start_usize();
+                return null while c.slots.len != 2u32
+                    or unit.extra.get(start) != slot.operation.raw_u32()
+                    or unit.extra.get(start + 1usize) != slot.operation_arguments;
+                cur = c.computation;
+            },
+            .block(seq) if seq.has_result and seq.statements.len() >= 1usize => {
+                let n = seq.statements.len();
+                for si in 0usize..(n - 1usize) {
+                    let stmt = unit.input(seq.statements, si)?;
+                    var fuel = 128usize;
+                    return null while not expr_is_effect_free(unit, stmt, fuel.ref);
+                    prefix_out.try_push(stmt)! {
+                        _ => return null,
+                    }
+                }
+                cur = unit.input(seq.statements, n - 1usize)?;
+            },
+            .effect_request(req) => {
+                return null while req.operation != slot.operation
+                    or req.operation_arguments != slot.operation_arguments
+                    or req.abi != slot.abi
+                    or req.signature != slot.signature;
+                if req.arguments.is_empty() {
+                    return null while not unit.matches_nullary(arm.pattern);
+                    return arm.body;
+                }
+                return null while req.arguments.len() != 1usize;
+                let binding = unit.sole_binding(arm.pattern)?;
+                let res_view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: arm.body }
+                let .local(slot_id) = res_view else { return null; }
+                return null while slot_id != binding;
+                let original = unit.input(req.arguments, 0usize)?;
+                return null while unit.ty_of(original) != unit.ty_of(arm.body)
+                    or unit.env_of(original) != unit.env_of(arm.body);
+                return original;
+            },
+            _ => return null,
+        }
+    }
+    null
+}
+
 pub fn inline_effects(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool) -> usize
 where
     A :- Allocator,
@@ -106,7 +169,7 @@ where
                 }
                 if only_handler(unit, h) is target? do {
                     if unit.ty_of(target) == unit.ty_of(id) and unit.env_of(id) == unit.env_of(target) {
-                        var fuel = 64usize;
+                        var fuel = 128usize;
                         if expr_has_no_resume(unit, target, fuel.ref) {
                             let inputs = [target];
                             let meta = [1u32];
@@ -120,11 +183,35 @@ where
                     }
                 }
 
+                -- Direct single-arm handler whose computation is an effect-free
+                -- prefix block followed by a matching non-resuming `effect_request`.
+                var prefix = Vec<IirInstId, .A = A, .allocator = alloc>.new();
+                if match_block_direct_request(unit, h, prefix.ref) is tail_target? do {
+                    if
+                        unit.ty_of(tail_target) == unit.ty_of(id)
+                            and unit.env_of(id) == unit.env_of(tail_target)
+                    {
+                        var fuel = 128usize;
+                        if expr_has_no_resume(unit, tail_target, fuel.ref) {
+                            let pushed = prefix.try_push(tail_target);
+                            if pushed is _! do {
+                                let meta = [1u32];
+                                let packet = unit.try_encode(prefix.as_slice(), meta.as_slice())! {
+                                    _ => continue,
+                                }
+                                unit.rewrite(id, RawIirOp.block, packet);
+                                changed += 1usize;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
                 -- A handler wrapping an effect-free computation can never be invoked.
                 if h.stack_pool.is_none() {
                     let inner = unwrap_effect_computation(unit, h.computation);
                     if unit.ty_of(inner) == unit.ty_of(id) and unit.env_of(id) == unit.env_of(inner) {
-                        var fuel = 64usize;
+                        var fuel = 128usize;
                         if expr_is_effect_free(unit, inner, fuel.ref) {
                             let inputs = [inner];
                             let meta = [1u32];
@@ -254,12 +341,40 @@ test inline_non_leaf_only_handler_and_effect_free_handle {
     let h3_data = ir.encode([comp3, arm3].as_slice(), cap_slots.as_slice());
     let h3 = ir.append(RawIirOp.effect_handle, h3_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
 
-    let root_data = ir.encode([h1, h2, h3].as_slice(), [1u32].as_slice());
+    -- 4. Multi-statement effect-free prefix block ending in direct `effect_request`
+    let pre_lit = ir.append(RawIirOp.lit_u64, 9u64, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let pre_store_data = ir.encode([pre_lit].as_slice(), [0u32].as_slice());
+    let pre_store = ir.append(
+        RawIirOp.assign_local,
+        pre_store_data,
+        luna_pool.TypeId.from_term(pool.ref, TermId.ty_unit).unwrap(),
+        luna_pool.RuntimeEnvId.empty,
+        tests.origin(),
+    );
+    let req4_data = ir.encode(Slice<IirInstId>.empty(), direct.as_slice());
+    let req4 = ir.append(RawIirOp.effect_request, req4_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let blk4_data = ir.encode([pre_store, req4].as_slice(), [1u32].as_slice());
+    let blk4 = ir.append(RawIirOp.block, blk4_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let comp4_data = ir.encode([blk4].as_slice(), row.as_slice());
+    let comp4 =
+        ir
+            .append(
+                RawIirOp.effect_computation,
+                comp4_data,
+                computation_ty,
+                luna_pool.RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    let h4_data = ir.encode([comp4, non_leaf_arm].as_slice(), slots.as_slice());
+    let h4 = ir.append(RawIirOp.effect_handle, h4_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+
+    let root_data = ir.encode([h1, h2, h3, h4].as_slice(), [1u32].as_slice());
     ir.root = ir.append(RawIirOp.block, root_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
 
-    std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 2usize);
+    std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 3usize);
     std.panic.assert_eq(ir.op_of(h1), RawIirOp.block);
     std.panic.assert_eq(ir.op_of(h2), RawIirOp.block);
     std.panic.assert_eq(ir.op_of(h3), RawIirOp.effect_handle);
+    std.panic.assert_eq(ir.op_of(h4), RawIirOp.block);
     verify_iir.verify_iir_unit(ir.ref, pool.ref).unwrap();
 }

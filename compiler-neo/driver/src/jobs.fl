@@ -412,15 +412,62 @@ fn analyze(
     fuel: u64,
     discard: bool,
     .revision: ?*revisions.Revision = null,
+    .inc_ctx: ?*codegen_cache.IncrementalContext = null,
 ) -> !DriverErr void {
     let workers = requests.effective_workers(jobs)!;
     if workers == 1usize {
-        return analyze_inputs(fc, inputs, workers, null, fuel, discard, revision);
+        return analyze_inputs(fc, inputs, workers, null, fuel, discard, revision, inc_ctx);
     }
     var threads = ThreadPool<Job>.new(workers)! {
         _ => return error DriverErr.CompilationFailed,
     }
-    analyze_inputs(fc, inputs, workers, threads.ref, fuel, discard, revision)
+    analyze_inputs(fc, inputs, workers, threads.ref, fuel, discard, revision, inc_ctx)
+}
+
+-- Materialize skipped local declaration bodies in parallel when an incremental
+-- build falls back to full pipeline lowering.
+fn elaborate_skipped_bodies(
+    fc: *Fcu,
+    srcs: *pipeline_session.Sources,
+    decls: Slice<DeclId>,
+    jobs: u16,
+) -> !DriverErr void {
+    return while decls.is_empty();
+    let failed = Failures.new();
+    var group = TaskGroup<Job>.new();
+    var count = 0usize;
+    for i in 0usize..decls.len() {
+        let id = decls[i].*;
+        continue while fc.decls.body(id).is_some();
+        let input? = srcs.input(id) else { continue; }
+        var src = input;
+        src.synth_decls = fc.decls;
+        group
+            .push(
+                Job
+                    .unit(
+                        UnitJob {
+                            root: fc,
+                            source: src,
+                            decl: id,
+                            stage: .bodies,
+                            failed: failed.share(),
+                        },
+                    ),
+            );
+        count += 1usize;
+    }
+    return while count == 0usize;
+    let workers = requests.effective_workers(jobs)!.min(count);
+    let ok = if workers <= 1usize {
+        dispatch(null, group, count)
+    } else {
+        var threads = ThreadPool<Job>.new(workers)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        dispatch(threads.ref, group, count)
+    }
+    return error DriverErr.CompilationFailed while not ok or failed.any();
 }
 
 fn analyze_inputs(
@@ -431,6 +478,7 @@ fn analyze_inputs(
     fuel: u64,
     discard: bool,
     revision: ?*revisions.Revision,
+    inc_ctx: ?*codegen_cache.IncrementalContext,
 ) -> !DriverErr void {
     -- A signature may invoke a comptime method. Freeze the index after
     -- demanding its implementation heads and before submitting consumers.
@@ -472,6 +520,35 @@ fn analyze_inputs(
     var specs = Vec<Pending>.new();
     var contracts = Vec<Pending>.new();
 
+    -- Incremental body-edit fast path: prepare lookup tables for cryptographically
+    -- verified summaries sealed in `.flinc` so unchanged runtime functions skip
+    -- both BodyIr elaboration and verification.
+    var inc_skip_active = false;
+    var inc_pub_only = false;
+    var dirty_decls_set = std.collections.HashSet<DeclId>.new();
+    var verified_by_decl = std.collections.HashMap<DeclId, usize>.new();
+    if not refreshing {
+        if inc_ctx is ctx? do {
+            if ctx.bundle is bundle? do {
+                if ctx.plan is plan? do {
+                    if not plan.zero_changes.* and not bundle.ver_summaries.is_empty() {
+                        inc_skip_active = true;
+                        inc_pub_only = plan.pub_only.*;
+                        for di in 0usize..plan.dirty_decls.len() {
+                            let _ = dirty_decls_set.insert(plan.dirty_decls.get(di).unwrap());
+                        }
+                        for vi in 0usize..bundle.ver_summaries.len() {
+                            let _ = verified_by_decl.insert(bundle.ver_summaries[vi].decl_id.*, vi);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var skipped_decls = Vec<DeclId>.new();
+    var skipped_ver_idx = Vec<usize>.new();
+    var skipped_summaries = Vec<luna_fcu.FnVerificationSummary>.new();
+
     for i in 0usize..inputs.len() {
         continue while refreshing and not revision.unwrap().changed[i].*;
         let input = inputs[i].*;
@@ -496,6 +573,27 @@ fn analyze_inputs(
             if verify_units.exit_candidate(input, id) {
                 exits.push(job);
             }
+            if
+                inc_skip_active
+                    and owner.item_tag == .fn_def
+                    and not owner.modifiers.is_comptime
+                    and not owner.modifiers.is_spec
+                    and not owner.is_transparent_body
+                    and not dirty_decls_set.contains(id)
+            {
+                if verified_by_decl.get(id) is vidx? do {
+                    if inc_ctx is ctx_ref? do {
+                        if ctx_ref.bundle is bundle? do {
+                            if codegen_cache.reconstruct_verified_summary(fc, bundle.ver_summaries[vidx]) is sum? do {
+                                skipped_decls.push(id);
+                                skipped_ver_idx.push(vidx);
+                                skipped_summaries.push(sum);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if luna_verify.boundary(fc, id) {
                 interfaces.push(job);
             } else {
@@ -515,6 +613,32 @@ fn analyze_inputs(
     return error DriverErr.CompilationFailed while invalid_contract.any();
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
     verify_synthesized(fc, inputs)!;
+
+    if not skipped_decls.is_empty() {
+        if inc_ctx is ctx? do {
+            if ctx.bundle is bundle? do {
+                var records = Vec<luna_fcu.VerificationRecord>.with_capacity(skipped_decls.len());
+                for si in 0usize..skipped_decls.len() {
+                    let vidx = skipped_ver_idx.get(si).unwrap();
+                    let entry = bundle.ver_summaries[vidx];
+                    records
+                        .push(
+                            luna_fcu.VerificationRecord {
+                                decl: skipped_decls.get(si).unwrap(),
+                                summary: skipped_summaries.get(si).unwrap(),
+                                words: entry.words.as_slice(),
+                                effect_members: entry.effect_members.as_slice(),
+                            },
+                        );
+                }
+                return error DriverErr.CompilationFailed while not fc
+                    .decls
+                    .publish_verified(fc.pool, records.as_slice());
+                ctx.skipped_decls.extend_from_slice(skipped_decls.as_slice());
+                ctx.skipped_verify_count.* = skipped_decls.len();
+            }
+        }
+    }
     local
         .as_slice()
         .sort_unstable_by(
@@ -594,6 +718,35 @@ fn analyze_inputs(
         }
         checked! {
             _ => return error DriverErr.CompilationFailed,
+        }
+
+        -- If any edited private function's inferred verification summary hash
+        -- drifted from the sealed `.flinc` summary, unchanged callers must be
+        -- re-verified against the new summary; signal a clean full-verify retry.
+        if inc_skip_active and not inc_pub_only and not skipped_decls.is_empty() {
+            if inc_ctx is ctx? do {
+                if ctx.bundle is bundle? do {
+                    if ctx.plan is plan? do {
+                        for di in 0usize..plan.dirty_decls.len() {
+                            let d = plan.dirty_decls.get(di).unwrap();
+                            continue while luna_verify.boundary(fc, d);
+                            let vidx? = verified_by_decl.get(d) else {
+                                ctx.private_summary_drifted.* = true;
+                                return;
+                            }
+                            let saved_hash = bundle.ver_summaries[vidx].summary_hash.*;
+                            let fresh? = fc.decls.summary(d) else {
+                                ctx.private_summary_drifted.* = true;
+                                return;
+                            }
+                            if fresh.summary_hash != saved_hash {
+                                ctx.private_summary_drifted.* = true;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -218,37 +218,49 @@ where
     let output = native_build.destination(req, "")!;
     let t_rt = timings.mark_opt(prof);
     var products? = codegen_cache
-        .decode_bundle_products(bundle, fc.strings, compiled.replaced_keys.ref) else {
+        .decode_bundle_products(
+            bundle,
+            fc.strings,
+            compiled.replaced_keys.ref,
+            .skip_owner_decls = compiled.replaced_decls.ref,
+        ) else {
         return false;
     }
 
     var seen_extras = std.collections.HashSet<Digest128>.with_capacity(bundle.extras.len());
     for i in 0usize..bundle.extras.len() {
-        let _ = seen_extras.insert(bundle.extras.get(i).unwrap().atom_key_hash);
+        let ex = bundle.extras.get(i).unwrap();
+        if ex.kind == codegen_cache.INC_EXTRA_SYNTH and ex.owner_decl != u32.MAX {
+            if DeclId.new(ex.owner_decl) is od? do {
+                continue while compiled.replaced_decls.contains(od);
+            }
+        }
+        let _ = seen_extras.insert(ex.atom_key_hash);
     }
 
-    -- Encode dirty products into the updated bundle before moving them into hydration.
-    codegen_cache
-        .persist_spliced_bundle(
+    -- Encode ONLY the small dirty batch before moving products into hydration;
+    -- persist the coalesced bundle after hydration succeeds.
+    let encoded_batch? = codegen_cache
+        .encode_dirty_batch_for_persist(
             fc,
-            proj,
-            bundle,
-            inc_ctx.bundle_path.as_str(),
-            inc_ctx.header_digest.*,
-            inc_ctx.owners.as_slice(),
-            compiled.replaced_keys.ref,
-            compiled.dirty_units.as_slice(),
             compiled.dirty_products.ref,
-            compiled.dirty_syms.as_slice(),
-            compiled.dirty_takes_ctx.as_slice(),
-            compiled.dirty_max_frames.as_slice(),
+            compiled.dirty_synth_products.ref,
+            compiled.dirty_synth_owners.as_slice(),
             compiled.new_rodata.ref,
-        );
+            seen_extras.ref,
+        ) else {
+        return false;
+    }
 
     var dirty_prods = compiled.dirty_products;
     dirty_prods.reverse();
     while dirty_prods.pop() is dp? do {
         products.push(dp);
+    }
+    var dirty_synths = compiled.dirty_synth_products;
+    dirty_synths.reverse();
+    while dirty_synths.pop() is sp? do {
+        products.push(sp);
     }
     var new_ro = compiled.new_rodata;
     new_ro.reverse();
@@ -289,6 +301,27 @@ where
         .image_digest = image_digest,
     )!;
     timings.add_hydrate_us(prof, t_hyd);
+
+    let t_pers = timings.mark_opt(prof);
+    codegen_cache
+        .persist_spliced_bundle(
+            fc,
+            proj,
+            bundle,
+            inc_ctx.bundle_path.as_str(),
+            inc_ctx.header_digest.*,
+            inc_ctx.owners.as_slice(),
+            compiled.replaced_keys.ref,
+            compiled.replaced_decls.ref,
+            compiled.dirty_units.as_slice(),
+            compiled.dirty_syms.as_slice(),
+            compiled.dirty_takes_ctx.as_slice(),
+            compiled.dirty_max_frames.as_slice(),
+            encoded_batch.ref,
+            compiled.uses_effect_rt,
+            compiled.next_synth_serial,
+        );
+    timings.add_hotpatch_persist_us(prof, t_pers);
     true
 }
 
@@ -341,6 +374,17 @@ where
                 if spliced {
                     return 0i32;
                 }
+            }
+        }
+    }
+
+    -- If incremental splice bailed out after skipping unchanged declaration bodies,
+    -- materialize their BodyIr before falling back to full pipeline lowering.
+    if inc_ctx is ctx? do {
+        if not ctx.skipped_decls.is_empty() {
+            if bindings.pipeline.sources is srcs? do {
+                jobs.elaborate_skipped_bodies(fc, srcs, ctx.skipped_decls.as_slice(), opts.jobs)!;
+                ctx.skipped_decls.clear();
             }
         }
     }

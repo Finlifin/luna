@@ -18,11 +18,12 @@ use luna_base.{
     SymId,
     str_as_bytes,
 }
-use luna_fcu.{Fcu, compiler_abi_hash, publish_artifact}
+use luna_fcu.{Fcu, FnVerificationSummary, VerificationRecord, VerifyFlags, compiler_abi_hash, publish_artifact}
 use luna_hir.{FileHir, HirItemTag, HirOwnerRecord}
 use luna_hydrate.{decode_flprod_full, encode_flprod}
 use luna_iir.{ArtifactKind, EnvAbiKind, IirUnit, PhysicalCodegenKey}
 use luna_pipeline.{AtomKind, CguAtomKey, CguProduct}
+use luna_pool.{EffectRowId, ErrorRowId, RawTermTag, SemanticPool, TermId}
 use project.Project;
 use requests.{BackendKind, DriverCommand, DriverErr, SemanticRequest, SessionOptions}
 use std.collections.{HashMap, HashSet}
@@ -131,7 +132,7 @@ const INC_MAGIC_0: u8 = 70u8; -- 'F'
 const INC_MAGIC_1: u8 = 76u8; -- 'L'
 const INC_MAGIC_2: u8 = 73u8; -- 'I'
 const INC_MAGIC_3: u8 = 78u8; -- 'N'
-const INC_VERSION: u32 = 1u32;
+const INC_VERSION: u32 = 2u32;
 
 const INC_OWNER_PLAIN_FN: u8 = 1u8;
 const INC_OWNER_PUB: u8 = 2u8;
@@ -178,6 +179,7 @@ struct IncInstanceEntry {
 
 struct IncExtraEntry {
     kind: u8,
+    owner_decl: u32,
     atom_key_hash: Digest128,
     flprod_off: u32,
     flprod_len: u32,
@@ -185,17 +187,46 @@ struct IncExtraEntry {
 
 derive Clone, Copy, Eq for IncExtraEntry;
 
+struct IncVerifiedEntry {
+    decl_id: DeclId,
+    summary_hash: Digest128,
+    flags_bits: u32,
+    safety: u8,
+    purity: u8,
+    memory_effect: u8,
+    contract_boundary: u8,
+    stack_bytes: u32,
+    stack_bound_kind: u8,
+    range_lens: Array<u32, 7usize>,
+    words: Vec<u32>,
+    effect_members: Vec<u32>,
+}
+
 struct IncBundle {
     upstream_key: Digest256,
     project_key: Digest256,
     header_digest: Digest128,
     entry_sym_name: String,
+    uses_effect_rt: bool,
     uses_capturing_rt: bool,
+    next_synth_serial: u32,
     first_local: u32,
     owners: Vec<IncOwnerEntry>,
     instances: Vec<IncInstanceEntry>,
     extras: Vec<IncExtraEntry>,
-    payload: Vec<u8>,
+    ver_summaries: Vec<IncVerifiedEntry>,
+    raw_buf: Vec<u8>,
+    payload_off: usize,
+    payload_len: usize,
+}
+
+impl IncBundle {
+    fn payload_slice(*self) -> &self Slice<u8> {
+        let base = self.raw_buf.as_slice();
+        let off = self.payload_off.*;
+        let end = off + self.payload_len.*;
+        base.slice(off, end).unwrap()
+    }
 }
 
 struct DirtyPlan {
@@ -212,6 +243,9 @@ struct IncrementalContext {
     owners: Vec<IncOwnerEntry>,
     bundle: ?IncBundle,
     plan: ?DirtyPlan,
+    skipped_decls: Vec<DeclId> = Vec<DeclId>.new(),
+    skipped_verify_count: usize = 0usize,
+    private_summary_drifted: bool = false,
 }
 
 fn inc_push_u32(buf: *Vec<u8>, v: u32) {
@@ -607,8 +641,45 @@ fn diff_dirty_owners(
     }
 }
 
+fn inc_bundle_meta_capacity(bundle: *IncBundle) -> usize {
+    var cap = 160usize + bundle.entry_sym_name.len() + bundle.owners.len() * 41usize
+        + bundle.extras.len() * 29usize;
+    for i in 0usize..bundle.instances.len() {
+        cap += 120usize + bundle.instances[i].sym_name.len();
+    }
+    for i in 0usize..bundle.ver_summaries.len() {
+        let v = bundle.ver_summaries[i];
+        cap += 68usize + (v.words.len() + v.effect_members.len()) * 4usize;
+    }
+    cap
+}
+
+fn push_inc_verified(buf: *Vec<u8>, v: *IncVerifiedEntry) {
+    inc_push_u32(buf, v.decl_id.*.raw_u32());
+    inc_push_d128(buf, v.summary_hash.*);
+    inc_push_u32(buf, v.flags_bits.*);
+    buf.push(v.safety.*);
+    buf.push(v.purity.*);
+    buf.push(v.memory_effect.*);
+    buf.push(v.contract_boundary.*);
+    inc_push_u32(buf, v.stack_bytes.*);
+    buf.push(v.stack_bound_kind.*);
+    for ri in 0usize..7usize {
+        inc_push_u32(buf, v.range_lens[ri].*);
+    }
+    inc_push_u32(buf, v.words.len().as(u32));
+    for wi in 0usize..v.words.len() {
+        inc_push_u32(buf, v.words.get(wi).unwrap());
+    }
+    inc_push_u32(buf, v.effect_members.len().as(u32));
+    for mi in 0usize..v.effect_members.len() {
+        inc_push_u32(buf, v.effect_members.get(mi).unwrap());
+    }
+}
+
 fn serialize_inc_bundle(bundle: *IncBundle) -> Vec<u8> {
-    var out = Vec<u8>.with_capacity(256usize + bundle.payload.len());
+    let payload = bundle.payload_slice();
+    var out = Vec<u8>.with_capacity(inc_bundle_meta_capacity(bundle) + payload.len() + 32usize);
     out.push(INC_MAGIC_0);
     out.push(INC_MAGIC_1);
     out.push(INC_MAGIC_2);
@@ -618,12 +689,21 @@ fn serialize_inc_bundle(bundle: *IncBundle) -> Vec<u8> {
     inc_push_d256(out.ref, bundle.project_key.*);
     inc_push_d128(out.ref, bundle.header_digest.*);
     inc_push_str(out.ref, bundle.entry_sym_name.as_str());
-    out.push(bundle.uses_capturing_rt.*.select(1u8, 0u8));
+    var rt_flags = 0u8;
+    if bundle.uses_capturing_rt.* {
+        rt_flags = bit_or(rt_flags, 1u8);
+    }
+    if bundle.uses_effect_rt.* {
+        rt_flags = bit_or(rt_flags, 2u8);
+    }
+    out.push(rt_flags);
+    inc_push_u32(out.ref, bundle.next_synth_serial.*);
     inc_push_u32(out.ref, bundle.first_local.*);
     inc_push_u32(out.ref, bundle.owners.len().as(u32));
     inc_push_u32(out.ref, bundle.instances.len().as(u32));
     inc_push_u32(out.ref, bundle.extras.len().as(u32));
-    inc_push_u32(out.ref, bundle.payload.len().as(u32));
+    inc_push_u32(out.ref, bundle.ver_summaries.len().as(u32));
+    inc_push_u32(out.ref, payload.len().as(u32));
 
     for i in 0usize..bundle.owners.len() {
         let o = bundle.owners.get(i).unwrap();
@@ -655,18 +735,24 @@ fn serialize_inc_bundle(bundle: *IncBundle) -> Vec<u8> {
     for i in 0usize..bundle.extras.len() {
         let ex = bundle.extras.get(i).unwrap();
         out.push(ex.kind);
+        inc_push_u32(out.ref, ex.owner_decl);
         inc_push_d128(out.ref, ex.atom_key_hash);
         inc_push_u32(out.ref, ex.flprod_off);
         inc_push_u32(out.ref, ex.flprod_len);
     }
 
-    out.extend_from_slice(bundle.payload.as_slice());
+    for i in 0usize..bundle.ver_summaries.len() {
+        push_inc_verified(out.ref, bundle.ver_summaries[i]);
+    }
+
+    out.extend_from_slice(payload);
     let checksum = Digest128.fast_hash_bytes(out.as_slice());
     inc_push_d128(out.ref, checksum);
     out
 }
 
-fn deserialize_inc_bundle(raw: Slice<u8>) -> ?IncBundle {
+fn deserialize_inc_bundle_owned(raw_buf: Vec<u8>) -> ?IncBundle {
+    let raw = raw_buf.as_slice();
     return null while raw.len() < 128usize;
     let body_end = raw.len() - 16usize;
     let body = raw.slice(0usize, body_end)?;
@@ -687,11 +773,15 @@ fn deserialize_inc_bundle(raw: Slice<u8>) -> ?IncBundle {
     let project_key = inc_read_d256(cur.ref)?;
     let header_digest = inc_read_d128(cur.ref)?;
     let entry_sym_name = inc_read_str(cur.ref)?;
-    let uses_capturing_rt = inc_read_u8(cur.ref)? != 0u8;
+    let rt_flags = inc_read_u8(cur.ref)?;
+    let uses_capturing_rt = bit_and(rt_flags, 1u8) != 0u8;
+    let uses_effect_rt = bit_and(rt_flags, 2u8) != 0u8;
+    let next_synth_serial = inc_read_u32(cur.ref)?;
     let first_local = inc_read_u32(cur.ref)?;
     let n_owners = inc_read_u32(cur.ref)?.as(usize);
     let n_instances = inc_read_u32(cur.ref)?.as(usize);
     let n_extras = inc_read_u32(cur.ref)?.as(usize);
+    let n_verified = inc_read_u32(cur.ref)?.as(usize);
     let payload_len = inc_read_u32(cur.ref)?.as(usize);
 
     var owners = Vec<IncOwnerEntry>.with_capacity(n_owners);
@@ -755,6 +845,7 @@ fn deserialize_inc_bundle(raw: Slice<u8>) -> ?IncBundle {
     var extras = Vec<IncExtraEntry>.with_capacity(n_extras);
     for _ in 0usize..n_extras {
         let kind = inc_read_u8(cur.ref)?;
+        let owner_decl = inc_read_u32(cur.ref)?;
         let atom_key_hash = inc_read_d128(cur.ref)?;
         let flprod_off = inc_read_u32(cur.ref)?;
         let flprod_len = inc_read_u32(cur.ref)?;
@@ -764,6 +855,7 @@ fn deserialize_inc_bundle(raw: Slice<u8>) -> ?IncBundle {
             .push(
                 IncExtraEntry {
                     kind: kind,
+                    owner_decl: owner_decl,
                     atom_key_hash: atom_key_hash,
                     flprod_off: flprod_off,
                     flprod_len: flprod_len,
@@ -771,31 +863,76 @@ fn deserialize_inc_bundle(raw: Slice<u8>) -> ?IncBundle {
             );
     }
 
-    let payload_slice = cur.take(payload_len)! {
-        _ => return null,
+    var ver_summaries = Vec<IncVerifiedEntry>.with_capacity(n_verified);
+    for _ in 0usize..n_verified {
+        let decl_id = DeclId.new(inc_read_u32(cur.ref)?)?;
+        let summary_hash = inc_read_d128(cur.ref)?;
+        let flags_bits = inc_read_u32(cur.ref)?;
+        let safety = inc_read_u8(cur.ref)?;
+        let purity = inc_read_u8(cur.ref)?;
+        let memory_effect = inc_read_u8(cur.ref)?;
+        let contract_boundary = inc_read_u8(cur.ref)?;
+        let stack_bytes = inc_read_u32(cur.ref)?;
+        let stack_bound_kind = inc_read_u8(cur.ref)?;
+        var range_lens = Array<u32, 7usize>.from_repeat(0u32);
+        for ri in 0usize..7usize {
+            range_lens[ri].* = inc_read_u32(cur.ref)?;
+        }
+        let n_words = inc_read_u32(cur.ref)?.as(usize);
+        var words = Vec<u32>.with_capacity(n_words);
+        for _ in 0usize..n_words {
+            words.push(inc_read_u32(cur.ref)?);
+        }
+        let n_members = inc_read_u32(cur.ref)?.as(usize);
+        var effect_members = Vec<u32>.with_capacity(n_members);
+        for _ in 0usize..n_members {
+            effect_members.push(inc_read_u32(cur.ref)?);
+        }
+        ver_summaries
+            .push(
+                IncVerifiedEntry {
+                    decl_id: decl_id,
+                    summary_hash: summary_hash,
+                    flags_bits: flags_bits,
+                    safety: safety,
+                    purity: purity,
+                    memory_effect: memory_effect,
+                    contract_boundary: contract_boundary,
+                    stack_bytes: stack_bytes,
+                    stack_bound_kind: stack_bound_kind,
+                    range_lens: range_lens,
+                    words: words,
+                    effect_members: effect_members,
+                },
+            );
     }
-    return null while cur.remaining() != 0usize;
-    var payload = Vec<u8>.with_capacity(payload_len);
-    payload.extend_from_slice(payload_slice);
+
+    let payload_off = cur.ref.position();
+    return null while cur.ref.remaining() != payload_len;
 
     IncBundle {
         upstream_key: upstream_key,
         project_key: project_key,
         header_digest: header_digest,
         entry_sym_name: entry_sym_name,
+        uses_effect_rt: uses_effect_rt,
         uses_capturing_rt: uses_capturing_rt,
+        next_synth_serial: next_synth_serial,
         first_local: first_local,
         owners: owners,
         instances: instances,
         extras: extras,
-        payload: payload,
+        ver_summaries: ver_summaries,
+        raw_buf: raw_buf,
+        payload_off: payload_off,
+        payload_len: payload_len,
     }
 }
 
 fn load_inc_bundle(path: str) -> ?IncBundle {
     return null while path.is_empty();
     let raw = native_hotpatch.read_file_exact_bytes(path)?;
-    deserialize_inc_bundle(raw.as_slice())
+    deserialize_inc_bundle_owned(raw)
 }
 
 fn persist_inc_bundle(path: str, bundle: *IncBundle) {
@@ -805,6 +942,190 @@ fn persist_inc_bundle(path: str, bundle: *IncBundle) {
         .publish_file_atomic(path, encoded.as_slice(), false, .durability_fsync = false)! {
         _ => return,
     }
+}
+
+fn sig_term_at(pool: *SemanticPool, id: TermId, index: usize) -> ?TermId {
+    let raw = pool.extra_word(id, index)?;
+    let item = TermId.from_raw(raw)?;
+    return null while not pool.contains(item);
+    item
+}
+
+fn intern_sig_row(pool: *SemanticPool, tag: RawTermTag, items: *Vec<u32>) -> TermId {
+    items.set(0usize, (items.len() - 1usize).as(u32));
+    pool.intern(tag, 0u32, items.as_slice())
+}
+
+-- Extract the exact `(ErrorRowId, EffectRowId)` pair from a declaration's
+-- registered signature, mirroring `luna_verify.signatures.Signature.declared`.
+fn extract_sig_rows(fc: *Fcu, id: DeclId) -> ?Tuple<ErrorRowId, EffectRowId> {
+    let pool = fc.pool;
+    let found = fc.signature(id)! {
+        _ => return null,
+    }
+    let ty? = found else { return (ErrorRowId.EMPTY, EffectRowId.EMPTY); }
+    var t = ty.term();
+    var fn_term: ?TermId = null;
+    for _ in 0usize..128usize {
+        let tag = pool.tag_of(t);
+        if tag == RawTermTag.function {
+            fn_term = t;
+            break;
+        }
+        if tag == RawTermTag.contextual_closure {
+            t = sig_term_at(pool, t, 1usize)?;
+            continue;
+        }
+        if tag matches .nf_function_collected or .closure_qualified {
+            t = sig_term_at(pool, t, 0usize)?;
+            continue;
+        }
+        if
+            tag != RawTermTag.unsafe_function
+                and tag != RawTermTag.pure_function
+                and tag != RawTermTag.comptime_function
+                and tag != RawTermTag.nf_function
+        {
+            return (ErrorRowId.EMPTY, EffectRowId.EMPTY);
+        }
+        t = TermId.from_raw(pool.data_of(t))?;
+    }
+    let f? = fn_term else { return null; }
+    var cur = sig_term_at(pool, f, 0usize)?;
+    var errors = Vec<u32>.new();
+    var operations = Vec<Vec<u32>>.new();
+    errors.push(0u32);
+    var finished = false;
+    for _ in 0usize..128usize {
+        let tag = pool.tag_of(cur);
+        when {
+            tag == RawTermTag.error_qualified => {
+                for i in 2usize..pool.extra_slice(cur).len_usize() {
+                    errors.push(sig_term_at(pool, cur, i)?.raw_u32());
+                }
+            },
+            tag == RawTermTag.deferred_error_result => {
+                errors.push(sig_term_at(pool, cur, 0usize)?.raw_u32());
+                cur = sig_term_at(pool, cur, 1usize)?;
+                continue;
+            },
+            tag == RawTermTag.effect_qualified => {
+                var at = 2usize;
+                let end = pool.extra_slice(cur).len_usize();
+                while at < end {
+                    let n = pool.extra_word(cur, at + 1usize)?.as(usize);
+                    return null while n + 2usize > end - at;
+                    var operation = Vec<u32>.with_capacity(n + 2usize);
+                    for j in at..(at + 2usize + n) {
+                        operation.push(pool.extra_word(cur, j)?);
+                    }
+                    operations.push(operation);
+                    at += n + 2usize;
+                }
+            },
+            tag == RawTermTag.refinement
+                and pool.extra_slice(cur).len == 3u32
+                and pool.extra_word(cur, 1usize) == TermId.ty_reachability.raw_u32() => {},
+            else => {
+                finished = true;
+                break;
+            },
+        }
+        cur = sig_term_at(pool, cur, 0usize)?;
+    }
+    return null while not finished;
+
+    var err_row = ErrorRowId.EMPTY;
+    var eff_row = EffectRowId.EMPTY;
+    if errors.len() > 1usize {
+        let row = intern_sig_row(pool, RawTermTag.error_row, errors.ref);
+        err_row = ErrorRowId.from_term(pool, row)?;
+    }
+    if not operations.is_empty() {
+        var effects = Vec<u32>.with_capacity(operations.len() + 1usize);
+        effects.push(0u32);
+        for oi in 0usize..operations.len() {
+            let op = operations[oi];
+            effects.push(pool.intern(RawTermTag.nominal, 0u32, op.as_slice()).raw_u32());
+        }
+        let row = intern_sig_row(pool, RawTermTag.effect_row, effects.ref);
+        eff_row = EffectRowId.from_term(pool, row)?;
+    }
+    (err_row, eff_row)
+}
+
+fn reconstruct_verified_summary(fc: *Fcu, entry: *IncVerifiedEntry) -> ?FnVerificationSummary {
+    let (err_row, eff_row) = extract_sig_rows(fc, entry.decl_id.*)?;
+    var s = FnVerificationSummary.new(err_row, eff_row);
+    s.summary_hash = entry.summary_hash.*;
+    s.flags = VerifyFlags.from_bits(entry.flags_bits.*);
+    s.safety = entry.safety.*;
+    s.purity = entry.purity.*;
+    s.memory_effect = entry.memory_effect.*;
+    s.contract_boundary = entry.contract_boundary.*;
+    s.stack_bytes = entry.stack_bytes.*;
+    s.stack_bound_kind = entry.stack_bound_kind.*;
+    var cursor = 0u32;
+    let total_words = entry.words.len();
+    var spans = Array<ExtraSlice, 7usize>.from_repeat(ExtraSlice.EMPTY);
+    for ri in 0usize..7usize {
+        let len = entry.range_lens[ri].*;
+        let sp = ExtraSlice.new(cursor, len)?;
+        return null while sp.end_usize() > total_words;
+        spans[ri].* = sp;
+        cursor += len;
+    }
+    return null while cursor.as(usize) != total_words;
+    s.footprint = spans[0usize].*;
+    s.reachability = spans[1usize].*;
+    s.param_contracts = spans[2usize].*;
+    s.cleanup_sites = spans[3usize].*;
+    s.flow_elisions = spans[4usize].*;
+    s.text_regions = spans[5usize].*;
+    s.callsite_behaviors = spans[6usize].*;
+    let sealed = s.seal(fc.pool, entry.words.as_slice())! {
+        _ => return null,
+    }
+    return null while sealed.summary_hash != entry.summary_hash.*;
+    sealed
+}
+
+fn capture_verified_entry(fc: *Fcu, id: DeclId) -> ?IncVerifiedEntry {
+    let cert_opt = fc.certificate(id)! {
+        _ => return null,
+    }
+    let cert? = cert_opt else { return null; }
+    let s = cert.summary;
+    var lens = Array<u32, 7usize>.from_repeat(0u32);
+    for ri in 0usize..7usize {
+        lens[ri].* = s.range(ri).unwrap().len;
+    }
+    IncVerifiedEntry {
+        decl_id: id,
+        summary_hash: s.summary_hash,
+        flags_bits: s.flags.bits(),
+        safety: s.safety,
+        purity: s.purity,
+        memory_effect: s.memory_effect,
+        contract_boundary: s.contract_boundary,
+        stack_bytes: s.stack_bytes,
+        stack_bound_kind: s.stack_bound_kind,
+        range_lens: lens,
+        words: cert.words,
+        effect_members: cert.effect_members,
+    }
+}
+
+fn collect_local_verified_entries(fc: *Fcu) -> Vec<IncVerifiedEntry> {
+    var out = Vec<IncVerifiedEntry>.new();
+    let first = fc.decls.first_local();
+    for i in 0usize..fc.decls.len() {
+        let id = DeclId.new(first + i.as(u32)).unwrap();
+        if capture_verified_entry(fc, id) is entry? do {
+            out.push(entry);
+        }
+    }
+    out
 }
 
 fn compute_callee_sig_digest(
@@ -836,8 +1157,9 @@ fn decode_bundle_products(
     bundle: *IncBundle,
     strings: *StringPool,
     skip_keys: ?*HashSet<PhysicalCodegenKey>,
+    .skip_owner_decls: ?*HashSet<DeclId> = null,
 ) -> ?Vec<CguProduct> {
-    let payload = bundle.payload.as_slice();
+    let payload = bundle.payload_slice();
     var out = Vec<CguProduct>.with_capacity(bundle.instances.len() + bundle.extras.len() + 4usize);
     for i in 0usize..bundle.instances.len() {
         let inst = bundle.instances[i];
@@ -854,6 +1176,13 @@ fn decode_bundle_products(
     }
     for i in 0usize..bundle.extras.len() {
         let ex = bundle.extras.get(i).unwrap();
+        if ex.kind == INC_EXTRA_SYNTH and ex.owner_decl != u32.MAX {
+            if skip_owner_decls is skip_owners? do {
+                if DeclId.new(ex.owner_decl) is od? do {
+                    continue while skip_owners.contains(od);
+                }
+            }
+        }
         let off = ex.flprod_off.as(usize);
         let len = ex.flprod_len.as(usize);
         let slice = payload.slice(off, off + len)?;
@@ -1021,7 +1350,12 @@ fn persist_full_session_bundle(
     var extras = Vec<IncExtraEntry>.new();
     for i in n_low..products.len() {
         let prod = products.get_ref(i).unwrap();
+        var owner_decl = u32.MAX;
         let kind_opt: ?u8 = if i < n_low + n_synth {
+            let su = session.synth_helpers[i - n_low];
+            if su.owner_decl.* is od? do {
+                owner_decl = od.raw_u32();
+            }
             INC_EXTRA_SYNTH
         } else if prod.header.key.*.kind == AtomKind.data_unit {
             INC_EXTRA_RODATA
@@ -1040,6 +1374,7 @@ fn persist_full_session_bundle(
             .push(
                 IncExtraEntry {
                     kind: kind,
+                    owner_decl: owner_decl,
                     atom_key_hash: hash_atom_key(prod.header.key.*),
                     flprod_off: off.as(u32),
                     flprod_len: encoded.len().as(u32),
@@ -1054,21 +1389,111 @@ fn persist_full_session_bundle(
     }
     var owners_copy = Vec<IncOwnerEntry>.with_capacity(inc_ctx.owners.len());
     owners_copy.extend_from_slice(inc_ctx.owners.as_slice());
+    let ver_summaries = collect_local_verified_entries(fc);
+    let payload_len = payload.len();
     let bundle = IncBundle {
         upstream_key: proj.upstream_key.*,
         project_key: proj.key.*,
         header_digest: inc_ctx.header_digest.*,
         entry_sym_name: entry_name,
+        uses_effect_rt: session.uses_effect_rt.*,
         uses_capturing_rt: session.uses_capturing_rt.*,
+        next_synth_serial: session.next_synth_serial.*,
         first_local: fc.decls.first_local(),
         owners: owners_copy,
         instances: instances,
         extras: extras,
-        payload: payload,
+        ver_summaries: ver_summaries,
+        raw_buf: payload,
+        payload_off: 0usize,
+        payload_len: payload_len,
     }
     persist_inc_bundle(inc_ctx.bundle_path.as_str(), bundle.ref);
 }
 
+struct EncodedExtraBlob {
+    kind: u8,
+    owner_decl: u32,
+    atom_key_hash: Digest128,
+    bytes: Vec<u8>,
+}
+
+struct DirtyEncodedBatch {
+    unit_blobs: Vec<Vec<u8>>,
+    unit_is_entry: Vec<bool>,
+    extra_blobs: Vec<EncodedExtraBlob>,
+}
+
+fn encode_dirty_batch_for_persist(
+    fc: *Fcu,
+    dirty_products: *Vec<CguProduct>,
+    dirty_synth_products: *Vec<CguProduct>,
+    dirty_synth_owners: Slice<?DeclId>,
+    new_rodata: *Vec<CguProduct>,
+    seen_extras: *HashSet<Digest128>,
+) -> ?DirtyEncodedBatch {
+    var unit_blobs = Vec<Vec<u8>>.with_capacity(dirty_products.len());
+    var unit_is_entry = Vec<bool>.with_capacity(dirty_products.len());
+    for i in 0usize..dirty_products.len() {
+        let prod = dirty_products.get_ref(i).unwrap();
+        let enc = encode_flprod(prod, fc.strings)! {
+            _ => return null,
+        }
+        unit_blobs.push(enc);
+        unit_is_entry.push(prod.header.key.*.role matches .domain_entry(_));
+    }
+    var extra_blobs = Vec<EncodedExtraBlob>.with_capacity(dirty_synth_products.len() + new_rodata.len());
+    for i in 0usize..dirty_synth_products.len() {
+        let prod = dirty_synth_products.get_ref(i).unwrap();
+        let enc = encode_flprod(prod, fc.strings)! {
+            _ => return null,
+        }
+        let owner_decl = if i < dirty_synth_owners.len() {
+            if dirty_synth_owners[i].* is od? do {
+                od.raw_u32()
+            } else {
+                u32.MAX
+            }
+        } else {
+            u32.MAX
+        }
+        extra_blobs
+            .push(
+                EncodedExtraBlob {
+                    kind: INC_EXTRA_SYNTH,
+                    owner_decl: owner_decl,
+                    atom_key_hash: hash_atom_key(prod.header.key.*),
+                    bytes: enc,
+                },
+            );
+    }
+    for i in 0usize..new_rodata.len() {
+        let prod = new_rodata.get_ref(i).unwrap();
+        let kh = hash_atom_key(prod.header.key.*);
+        continue while seen_extras.contains(kh);
+        let enc = encode_flprod(prod, fc.strings)! {
+            _ => return null,
+        }
+        extra_blobs
+            .push(
+                EncodedExtraBlob {
+                    kind: INC_EXTRA_RODATA,
+                    owner_decl: u32.MAX,
+                    atom_key_hash: kh,
+                    bytes: enc,
+                },
+            );
+    }
+    DirtyEncodedBatch {
+        unit_blobs: unit_blobs,
+        unit_is_entry: unit_is_entry,
+        extra_blobs: extra_blobs,
+    }
+}
+
+-- Single-pass zero-double-copy incremental bundle persister:
+-- copies contiguous unchanged runs of `old_payload` directly into the output buffer
+-- and appends only the small freshly-encoded dirty product blobs.
 fn persist_spliced_bundle(
     fc: *Fcu,
     proj: *Project,
@@ -1077,17 +1502,17 @@ fn persist_spliced_bundle(
     header_digest: Digest128,
     cur_owners: Slice<IncOwnerEntry>,
     replaced_keys: *HashSet<PhysicalCodegenKey>,
+    replaced_decls: *HashSet<DeclId>,
     dirty_units: Slice<IirUnit>,
-    dirty_products: *Vec<CguProduct>,
     dirty_syms: Slice<SymId>,
     dirty_takes_ctx: Slice<bool>,
     dirty_max_frames: Slice<?u32>,
-    new_rodata: *Vec<CguProduct>,
+    encoded_batch: *DirtyEncodedBatch,
+    uses_effect_rt: bool,
+    next_synth_serial: u32,
 ) {
     return while bundle_path.is_empty();
-    let old_payload = old_bundle.payload.as_slice();
-    var payload = Vec<u8>.with_capacity(old_payload.len() + 4096usize);
-    var instances = Vec<IncInstanceEntry>.with_capacity(old_bundle.instances.len() + dirty_units.len());
+    let old_payload = old_bundle.payload_slice();
 
     var abi_by_key =
         HashMap<PhysicalCodegenKey, Digest128>
@@ -1107,44 +1532,165 @@ fn persist_spliced_bundle(
         let _ = body_by_decl.insert(o.decl_id, o.body_hash);
     }
 
-    -- Keep all unchanged cached instances verbatim (raw byte copy, zero re-encode!).
+    -- Plan payload byte ranges (coalesced spans from `old_payload`, followed by dirty blobs).
+    var copy_ranges = Vec<Tuple<usize, usize>>.new();
+    var payload_cursor = 0usize;
+
+    var kept_inst_idx = Vec<usize>.with_capacity(old_bundle.instances.len());
+    var kept_inst_off = Vec<u32>.with_capacity(old_bundle.instances.len());
     for i in 0usize..old_bundle.instances.len() {
         let inst = old_bundle.instances[i];
         continue while replaced_keys.contains(inst.physical_key.*);
         let old_off = inst.flprod_off.*.as(usize);
         let len = inst.flprod_len.*.as(usize);
-        let raw? = old_payload.slice(old_off, old_off + len) else { return; }
-        let new_off = payload.len();
-        return while new_off > u32.MAX.as(usize);
-        payload.extend_from_slice(raw);
-        instances
-            .push(
-                IncInstanceEntry {
-                    physical_key: inst.physical_key.*,
-                    sym_name: String.from_str(inst.sym_name.as_str()),
-                    abi_sig_hash: inst.abi_sig_hash.*,
-                    verified_hash: inst.verified_hash.*,
-                    owner_body_hash: inst.owner_body_hash.*,
-                    callee_sig_digest: inst.callee_sig_digest.*,
-                    flags: inst.flags.*,
-                    max_frame_bound: inst.max_frame_bound.*,
-                    flprod_off: new_off.as(u32),
-                    flprod_len: len.as(u32),
-                },
-            );
+        return while old_off + len > old_payload.len() or payload_cursor > u32.MAX.as(usize);
+        kept_inst_idx.push(i);
+        kept_inst_off.push(payload_cursor.as(u32));
+        if not copy_ranges.is_empty() {
+            let last_i = copy_ranges.len() - 1usize;
+            let (rs, re) = copy_ranges.get(last_i).unwrap();
+            if re == old_off {
+                copy_ranges.set(last_i, (rs, old_off + len));
+            } else {
+                copy_ranges.push((old_off, old_off + len));
+            }
+        } else {
+            copy_ranges.push((old_off, old_off + len));
+        }
+        payload_cursor += len;
     }
 
-    -- Append freshly compiled dirty & brand-new instances.
+    var kept_ex_idx = Vec<usize>.with_capacity(old_bundle.extras.len());
+    var kept_ex_off = Vec<u32>.with_capacity(old_bundle.extras.len());
+    for i in 0usize..old_bundle.extras.len() {
+        let ex = old_bundle.extras.get(i).unwrap();
+        if ex.kind == INC_EXTRA_SYNTH and ex.owner_decl != u32.MAX {
+            if DeclId.new(ex.owner_decl) is od? do {
+                continue while replaced_decls.contains(od);
+            }
+        }
+        let old_off = ex.flprod_off.as(usize);
+        let len = ex.flprod_len.as(usize);
+        return while old_off + len > old_payload.len() or payload_cursor > u32.MAX.as(usize);
+        kept_ex_idx.push(i);
+        kept_ex_off.push(payload_cursor.as(u32));
+        if not copy_ranges.is_empty() {
+            let last_i = copy_ranges.len() - 1usize;
+            let (rs, re) = copy_ranges.get(last_i).unwrap();
+            if re == old_off {
+                copy_ranges.set(last_i, (rs, old_off + len));
+            } else {
+                copy_ranges.push((old_off, old_off + len));
+            }
+        } else {
+            copy_ranges.push((old_off, old_off + len));
+        }
+        payload_cursor += len;
+    }
+
+    var dirty_inst_off = Vec<u32>.with_capacity(dirty_units.len());
+    for i in 0usize..dirty_units.len() {
+        let blen = encoded_batch.unit_blobs[i].len();
+        return while payload_cursor > u32.MAX.as(usize) or blen > u32.MAX.as(usize);
+        dirty_inst_off.push(payload_cursor.as(u32));
+        payload_cursor += blen;
+    }
+
+    var dirty_ex_off = Vec<u32>.with_capacity(encoded_batch.extra_blobs.len());
+    for i in 0usize..encoded_batch.extra_blobs.len() {
+        let blen = encoded_batch.extra_blobs[i].bytes.len();
+        return while payload_cursor > u32.MAX.as(usize) or blen > u32.MAX.as(usize);
+        dirty_ex_off.push(payload_cursor.as(u32));
+        payload_cursor += blen;
+    }
+    return while payload_cursor > u32.MAX.as(usize);
+
+    -- Refresh verified summaries for re-verified dirty decls while keeping unchanged ones.
+    var updated_verified = HashMap<DeclId, IncVerifiedEntry>.with_capacity(dirty_units.len());
+    for i in 0usize..dirty_units.len() {
+        let did = dirty_units[i].key.decl.*;
+        continue while updated_verified.contains_key(did);
+        if capture_verified_entry(fc, did) is entry? do {
+            let _ = updated_verified.insert(did, entry);
+        }
+    }
+    var kept_ver_indices = Vec<usize>.with_capacity(old_bundle.ver_summaries.len());
+    for i in 0usize..old_bundle.ver_summaries.len() {
+        let did = old_bundle.ver_summaries[i].decl_id.*;
+        continue while updated_verified.contains_key(did);
+        kept_ver_indices.push(i);
+    }
+    var new_ver_list = Vec<IncVerifiedEntry>.with_capacity(dirty_units.len());
+    for i in 0usize..dirty_units.len() {
+        let did = dirty_units[i].key.decl.*;
+        if updated_verified.remove(did) is entry? do {
+            new_ver_list.push(entry);
+        }
+    }
+
+    let n_inst_total = kept_inst_idx.len() + dirty_units.len();
+    let n_ex_total = kept_ex_idx.len() + encoded_batch.extra_blobs.len();
+    let n_ver_total = kept_ver_indices.len() + new_ver_list.len();
+
+    var est_meta = 256usize + old_bundle.entry_sym_name.len() + cur_owners.len() * 41usize
+        + n_inst_total * 160usize + n_ex_total * 29usize + n_ver_total * 128usize;
+    var out = Vec<u8>.with_capacity(est_meta + payload_cursor + 32usize);
+
+    out.push(INC_MAGIC_0);
+    out.push(INC_MAGIC_1);
+    out.push(INC_MAGIC_2);
+    out.push(INC_MAGIC_3);
+    inc_push_u32(out.ref, INC_VERSION);
+    inc_push_d256(out.ref, proj.upstream_key.*);
+    inc_push_d256(out.ref, proj.key.*);
+    inc_push_d128(out.ref, header_digest);
+    inc_push_str(out.ref, old_bundle.entry_sym_name.as_str());
+    var rt_flags = 0u8;
+    if old_bundle.uses_capturing_rt.* {
+        rt_flags = bit_or(rt_flags, 1u8);
+    }
+    if uses_effect_rt or old_bundle.uses_effect_rt.* {
+        rt_flags = bit_or(rt_flags, 2u8);
+    }
+    out.push(rt_flags);
+    inc_push_u32(out.ref, next_synth_serial);
+    inc_push_u32(out.ref, fc.decls.first_local());
+    inc_push_u32(out.ref, cur_owners.len().as(u32));
+    inc_push_u32(out.ref, n_inst_total.as(u32));
+    inc_push_u32(out.ref, n_ex_total.as(u32));
+    inc_push_u32(out.ref, n_ver_total.as(u32));
+    inc_push_u32(out.ref, payload_cursor.as(u32));
+
+    for i in 0usize..cur_owners.len() {
+        let o = cur_owners[i].*;
+        inc_push_u32(out.ref, o.decl_id.raw_u32());
+        inc_push_u32(out.ref, o.file_idx);
+        out.push(o.flags);
+        inc_push_d128(out.ref, o.header_hash);
+        inc_push_d128(out.ref, o.body_hash);
+    }
+
+    for ki in 0usize..kept_inst_idx.len() {
+        let inst = old_bundle.instances[kept_inst_idx.get(ki).unwrap()];
+        let pk = inst.physical_key.*;
+        inc_push_u32(out.ref, pk.decl.raw_u32());
+        inc_push_d128(out.ref, pk.erased_abi_args);
+        out.push(encode_env_abi(pk.env_abi_kind));
+        inc_push_d128(out.ref, pk.dispatch_hash);
+        inc_push_str(out.ref, inst.sym_name.as_str());
+        inc_push_d128(out.ref, inst.abi_sig_hash.*);
+        inc_push_d128(out.ref, inst.verified_hash.*);
+        inc_push_d128(out.ref, inst.owner_body_hash.*);
+        inc_push_d128(out.ref, inst.callee_sig_digest.*);
+        out.push(inst.flags.*);
+        inc_push_u32(out.ref, inst.max_frame_bound.*);
+        inc_push_u32(out.ref, kept_inst_off.get(ki).unwrap());
+        inc_push_u32(out.ref, inst.flprod_len.*);
+    }
+
     for i in 0usize..dirty_units.len() {
         let u = dirty_units[i];
-        let prod = dirty_products.get_ref(i).unwrap();
-        let encoded = encode_flprod(prod, fc.strings)! {
-            _ => return,
-        }
-        let off = payload.len();
-        return while off > u32.MAX.as(usize) or encoded.len() > u32.MAX.as(usize);
-        payload.extend_from_slice(encoded.as_slice());
-
+        let pk = u.physical_key.*;
         var flags = 0u8;
         if dirty_takes_ctx[i].* {
             flags = bit_or(flags, INC_INST_TAKES_CTX);
@@ -1152,7 +1698,7 @@ fn persist_spliced_bundle(
         if u.behavior.has_capturing_effect.* {
             flags = bit_or(flags, INC_INST_USES_CAPTURING);
         }
-        if prod.header.key.*.role matches .domain_entry(_) {
+        if encoded_batch.unit_is_entry.get(i).unwrap() {
             flags = bit_or(flags, INC_INST_IS_ENTRY);
         }
         if u.link_attrs.is_test.* {
@@ -1167,83 +1713,65 @@ fn persist_spliced_bundle(
             flags = bit_or(flags, INC_INST_HAS_DYN_DISPATCH);
         }
         let sym_str = fc.strings.get(dirty_syms[i].*).unwrap_or("");
-        let owner_bh = body_by_decl.get(u.physical_key.decl.*).unwrap_or(Digest128.ZERO);
+        let owner_bh = body_by_decl.get(pk.decl).unwrap_or(Digest128.ZERO);
         let callee_sig = compute_callee_sig_digest(u, abi_by_key.ref);
-        instances
-            .push(
-                IncInstanceEntry {
-                    physical_key: u.physical_key.*,
-                    sym_name: String.from_str(sym_str),
-                    abi_sig_hash: u.abi_sig_hash.*,
-                    verified_hash: u.verified_hash.*,
-                    owner_body_hash: owner_bh,
-                    callee_sig_digest: callee_sig,
-                    flags: flags,
-                    max_frame_bound: max_frame,
-                    flprod_off: off.as(u32),
-                    flprod_len: encoded.len().as(u32),
-                },
-            );
+        inc_push_u32(out.ref, pk.decl.raw_u32());
+        inc_push_d128(out.ref, pk.erased_abi_args);
+        out.push(encode_env_abi(pk.env_abi_kind));
+        inc_push_d128(out.ref, pk.dispatch_hash);
+        inc_push_str(out.ref, sym_str);
+        inc_push_d128(out.ref, u.abi_sig_hash.*);
+        inc_push_d128(out.ref, u.verified_hash.*);
+        inc_push_d128(out.ref, owner_bh);
+        inc_push_d128(out.ref, callee_sig);
+        out.push(flags);
+        inc_push_u32(out.ref, max_frame);
+        inc_push_u32(out.ref, dirty_inst_off.get(i).unwrap());
+        inc_push_u32(out.ref, encoded_batch.unit_blobs[i].len().as(u32));
     }
 
-    var extras = Vec<IncExtraEntry>.with_capacity(old_bundle.extras.len() + new_rodata.len());
-    var seen_extras = HashSet<Digest128>.with_capacity(old_bundle.extras.len() + new_rodata.len());
-    for i in 0usize..old_bundle.extras.len() {
-        let ex = old_bundle.extras.get(i).unwrap();
-        let old_off = ex.flprod_off.as(usize);
-        let len = ex.flprod_len.as(usize);
-        let raw? = old_payload.slice(old_off, old_off + len) else { return; }
-        let new_off = payload.len();
-        return while new_off > u32.MAX.as(usize);
-        payload.extend_from_slice(raw);
-        let _ = seen_extras.insert(ex.atom_key_hash);
-        extras
-            .push(
-                IncExtraEntry {
-                    kind: ex.kind,
-                    atom_key_hash: ex.atom_key_hash,
-                    flprod_off: new_off.as(u32),
-                    flprod_len: len.as(u32),
-                },
-            );
+    for ki in 0usize..kept_ex_idx.len() {
+        let ex = old_bundle.extras.get(kept_ex_idx.get(ki).unwrap()).unwrap();
+        out.push(ex.kind);
+        inc_push_u32(out.ref, ex.owner_decl);
+        inc_push_d128(out.ref, ex.atom_key_hash);
+        inc_push_u32(out.ref, kept_ex_off.get(ki).unwrap());
+        inc_push_u32(out.ref, ex.flprod_len);
     }
-    for i in 0usize..new_rodata.len() {
-        let prod = new_rodata.get_ref(i).unwrap();
-        let kh = hash_atom_key(prod.header.key.*);
-        continue while seen_extras.contains(kh);
-        let encoded = encode_flprod(prod, fc.strings)! {
-            _ => return,
-        }
-        let off = payload.len();
-        return while off > u32.MAX.as(usize) or encoded.len() > u32.MAX.as(usize);
-        payload.extend_from_slice(encoded.as_slice());
-        let _ = seen_extras.insert(kh);
-        extras
-            .push(
-                IncExtraEntry {
-                    kind: INC_EXTRA_RODATA,
-                    atom_key_hash: kh,
-                    flprod_off: off.as(u32),
-                    flprod_len: encoded.len().as(u32),
-                },
-            );
+    for i in 0usize..encoded_batch.extra_blobs.len() {
+        let ex = encoded_batch.extra_blobs[i];
+        out.push(ex.kind.*);
+        inc_push_u32(out.ref, ex.owner_decl.*);
+        inc_push_d128(out.ref, ex.atom_key_hash.*);
+        inc_push_u32(out.ref, dirty_ex_off.get(i).unwrap());
+        inc_push_u32(out.ref, ex.bytes.len().as(u32));
     }
 
-    var owners_copy = Vec<IncOwnerEntry>.with_capacity(cur_owners.len());
-    owners_copy.extend_from_slice(cur_owners);
-    let updated = IncBundle {
-        upstream_key: proj.upstream_key.*,
-        project_key: proj.key.*,
-        header_digest: header_digest,
-        entry_sym_name: String.from_str(old_bundle.entry_sym_name.as_str()),
-        uses_capturing_rt: old_bundle.uses_capturing_rt.*,
-        first_local: fc.decls.first_local(),
-        owners: owners_copy,
-        instances: instances,
-        extras: extras,
-        payload: payload,
+    for ki in 0usize..kept_ver_indices.len() {
+        push_inc_verified(out.ref, old_bundle.ver_summaries[kept_ver_indices.get(ki).unwrap()]);
     }
-    persist_inc_bundle(bundle_path, updated.ref);
+    for i in 0usize..new_ver_list.len() {
+        push_inc_verified(out.ref, new_ver_list[i]);
+    }
+
+    -- Bulk-copy coalesced unchanged payload spans, then append freshly compiled blobs.
+    for ri in 0usize..copy_ranges.len() {
+        let (rs, re) = copy_ranges.get(ri).unwrap();
+        out.extend_from_slice(old_payload.slice(rs, re).unwrap());
+    }
+    for i in 0usize..dirty_units.len() {
+        out.extend_from_slice(encoded_batch.unit_blobs[i].as_slice());
+    }
+    for i in 0usize..encoded_batch.extra_blobs.len() {
+        out.extend_from_slice(encoded_batch.extra_blobs[i].bytes.as_slice());
+    }
+
+    let checksum = Digest128.fast_hash_bytes(out.as_slice());
+    inc_push_d128(out.ref, checksum);
+    let _ = native_pipeline_hydrate
+        .publish_file_atomic(bundle_path, out.as_slice(), false, .durability_fsync = false)! {
+        _ => return,
+    }
 }
 
 test native_entries_require_a_matching_key_and_intact_payload {
