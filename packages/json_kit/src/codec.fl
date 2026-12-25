@@ -106,6 +106,7 @@ pub trait JsonDecode {
         val
     }
 
+    ^inline_always
     fn default_when_missing() -> !DeserializeErr Self {
         error DeserializeErr.MissingField
     }
@@ -743,6 +744,7 @@ where
         np
     }
 
+    ^inline_always
     fn default_when_missing() -> !DeserializeErr Self {
         null
     }

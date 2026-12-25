@@ -866,6 +866,7 @@ where
     writable without dropping an old value. Publish each bit only after
     writing its default, so the mask is also valid on failure.
 -}
+^inline_always
 pub fn fill_missing_fields_mask(dst: *T, seen: *u64) -> !DeserializeErr void
 where
     T: Type,
@@ -876,11 +877,12 @@ where
         meta.compilation.err("JSON field masks support at most 64 fields")
     } else {
         const attributes = meta.reflection.struct_field_attributes(T);
+        var mask = seen.*;
         inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             const bit = comptime_bit_u64(i);
             inline if Type.predicates.has_field(T, sym) {
-                if builtin.math.bit_and(seen.*, bit) == 0u64 {
+                if builtin.math.bit_and(mask, bit) == 0u64 {
                     const F = meta.structs.FieldType(T, sym);
                     let field = meta.structs.field_ptr(dst, sym);
                     inline if attr_is_skipped(member_attr_obj(attributes, i)) {
@@ -891,15 +893,21 @@ where
                         }
                     } else {
                         inline if F :- JsonDecode {
-                            field_write_missing(field)!;
+                            field_write_missing(field)! {
+                                err => {
+                                    seen.* = mask;
+                                    return error err;
+                                },
+                            }
                         } else {
                             meta.compilation.err("JSON field needs JsonDecode")
                         }
                     }
-                    seen.* = builtin.math.bit_or(seen.*, bit);
+                    mask = builtin.math.bit_or(mask, bit);
                 }
             }
         }
+        seen.* = mask;
     }
 }
 
@@ -2024,6 +2032,7 @@ where
     }
 }
 
+^inline_always
 pub fn field_write_default(out: *T)
 where
     T: Type,
@@ -2035,6 +2044,7 @@ where
     }
 }
 
+^inline_always
 pub fn field_write_missing(out: *T) -> !DeserializeErr void
 where
     T: Type,

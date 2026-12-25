@@ -2805,3 +2805,71 @@ test failed_defaults_leave_an_exact_initialized_field_mask {
     std.panic.assert(dst.hidden.* == 0u32);
     std.panic.assert(dst.value.* == 9u32);
 }
+
+struct SparseOptionalStrings
+where
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- Allocator,
+    quote .storage: lift *A = std.mem.DefaultAllocator.default,
+{
+    ^serialization.attrs.skip_if_null
+    empty: ?JsonString<.A = A, .allocator = storage>,
+    ^serialization.attrs.skip_if_null
+    max_inline: ?JsonString<.A = A, .allocator = storage>,
+    ^serialization.attrs.skip_if_null
+    spilled: ?JsonString<.A = A, .allocator = storage>,
+    ^serialization.attrs.skip_if_null
+    explicit_null: ?JsonString<.A = A, .allocator = storage>,
+    ^serialization.attrs.skip_if_null
+    omitted_a: ?JsonString<.A = A, .allocator = storage>,
+    ^serialization.attrs.skip_if_null
+    omitted_b: ?JsonString<.A = A, .allocator = storage>,
+}
+
+derive Serialize<.json>.use(without_allocation) for SparseOptionalStrings<.A = A, .storage = storage>
+where A :- Allocator, quote storage: lift *A;
+
+derive Deserialize<.json>.use(from_json) for SparseOptionalStrings<.A = A, .storage = storage>
+where A :- Allocator, quote storage: lift *A;
+
+test optional_json_string_uses_inline_niche_and_drops_cleanly {
+    std.panic.assert(Type.size_of(?JsonString) == Type.size_of(JsonString), .message = "default ?JsonString size");
+    var bytes = Array<u8, 128>.from_repeat(0u8);
+    let layout = Layout.array(u8, 128u64).unwrap();
+    var fixed = unsafe {
+        FixedBufferAllocator.from_raw_block(RawBlock.from_ptr(bytes.as_mut_ptr(), layout))
+    }
+    let wire = "{\"empty\":\"\",\"max_inline\":\"01234567890123456789012\",\"spilled\":\"0123456789012345678901234567\",\"explicit_null\":null}";
+    do {
+        let rec = from_json_str(
+            SparseOptionalStrings<.A = FixedBufferAllocator, .storage = fixed.ref>,
+            wire,
+        ).unwrap();
+        std.panic.assert(fixed.live_allocations() == 1usize, .message = "live after decode 1");
+        let roundtrip = to_json_string(rec.ref).unwrap();
+        std.panic.assert(
+            roundtrip.as_str()
+                == "{\"empty\":\"\",\"max_inline\":\"01234567890123456789012\",\"spilled\":\"0123456789012345678901234567\"}",
+            .message = "roundtrip mismatch",
+        );
+        let empty = rec.empty.unwrap();
+        std.panic.assert(empty.is_inline() and empty.as_str() == "", .message = "empty mismatch");
+        let max_inline = rec.max_inline.unwrap();
+        std.panic.assert(max_inline.is_inline() and max_inline.as_str() == "01234567890123456789012", .message = "max_inline mismatch");
+        let spilled = rec.spilled.unwrap();
+        std.panic.assert(not spilled.is_inline() and spilled.as_str() == "0123456789012345678901234567", .message = "spilled mismatch");
+        std.panic.assert(rec.explicit_null.is_none(), .message = "explicit_null");
+        std.panic.assert(rec.omitted_a.is_none(), .message = "omitted_a");
+        std.panic.assert(rec.omitted_b.is_none(), .message = "omitted_b");
+    }
+    std.panic.assert(fixed.live_allocations() == 0usize, .message = "live after unwrap drop");
+    do {
+        let whole = from_json_str(
+            SparseOptionalStrings<.A = FixedBufferAllocator, .storage = fixed.ref>,
+            wire,
+        ).unwrap();
+        std.panic.assert(fixed.live_allocations() == 1usize, .message = "live after decode 2");
+        let _ = whole;
+    }
+    std.panic.assert(fixed.live_allocations() == 0usize, .message = "live after whole drop");
+}

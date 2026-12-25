@@ -22,11 +22,15 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    words: Array<usize, 3>,
+    w0: usize,
+    w1: usize,
+    w2: usize,
 }
 
-const CAPACITY: usize = Type.size_of(Array<usize, 3>) - 1usize;
+const CAPACITY: usize = Type.size_of(usize) * 3usize - 1usize;
+const TAG_SHIFT: u32 = (Type.size_of(usize) - 1usize).as(u32) * 8u32;
 const CLEAN: u8 = 128u8;
+const NULL_NICHE: u8 = 254u8;
 const HEAP: u8 = 255u8;
 
 impl JsonString<.A = A, .allocator = alloc>
@@ -39,7 +43,7 @@ where
 
     ^inline_always
     fn tag(*self) -> u8 {
-        unsafe { self.words.read_padding(CAPACITY, u8, .aligned = false) }
+        self.w2.*.wrapping_shr(TAG_SHIFT).as(u8)
     }
 
     pub fn is_inline(*self) -> bool = self.tag() != HEAP;
@@ -50,16 +54,23 @@ where
 
     pub fn len(*self) -> usize {
         let tag = self.tag();
-        if tag == HEAP { self.words[1].* } else { Self.inline_len(tag) }
+        if tag == HEAP { self.w1.* } else { Self.inline_len(tag) }
     }
 
     pub fn as_str(*self) -> &self str {
+        inline if
+            Type.field_offset_of(Self, .w0) != 0usize
+                or Type.field_offset_of(Self, .w1) != Type.size_of(usize)
+                or Type.field_offset_of(Self, .w2) != Type.size_of(usize) * 2usize
+        {
+            meta.compilation.err("JsonString words must be contiguous in declaration order")
+        }
         let tag = self.tag();
         if tag == HEAP {
-            let addr = self.words[0].*;
-            return unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, addr), addr, self.words[1].*) }
+            let addr = self.w0.*;
+            return unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, addr), addr, self.w1.*) }
         }
-        let ptr = unsafe { self.words.cast_ptr(u8) }
+        let ptr = unsafe { self.cast_ptr(u8) }
         unsafe { builtin.mem.borrow_str<u8>(ptr, ptr.addr(), Self.inline_len(tag)) }
     }
 
@@ -68,9 +79,11 @@ where
     unsafe fn spill(len: usize) -> !AllocErr Self {
         let layout? = Layout.array(u8, len.as(u64)) else { return error AllocErr.InvalidLayout; }
         let block = alloc.allocate(layout)!;
-        var value = JsonString<.A = A, .allocator = alloc> { words: [block.address(), len, 0usize] }
-        value.words.ref.write_padding(CAPACITY, HEAP, .aligned = false);
-        value
+        JsonString<.A = A, .allocator = alloc> {
+            w0: block.address(),
+            w1: len,
+            w2: HEAP.as(usize).wrapping_shl(TAG_SHIFT),
+        }
     }
 
     -- src points to len bytes of valid UTF-8. Only a successful scan
@@ -79,12 +92,12 @@ where
     unsafe fn copy_text(src: *u8, len: usize, flags: u8) -> !AllocErr Self {
         if len > CAPACITY {
             let value = Self.spill(len)!;
-            builtin.mem.copy_bytes_nonoverlapping(value.words[0].*, src.addr(), len);
+            builtin.mem.copy_bytes_nonoverlapping(value.w0, src.addr(), len);
             return value;
         }
-        var value = JsonString<.A = A, .allocator = alloc> { words: [0usize, 0usize, 0usize] }
-        simd.bytes.copy_bytes_short_64(value.words.ref.addr(), src.addr(), len);
-        value.words.ref.write_padding(CAPACITY, len.as(u8) + flags, .aligned = false);
+        var value = JsonString<.A = A, .allocator = alloc> { w0: 0usize, w1: 0usize, w2: 0usize }
+        simd.bytes.copy_bytes_short_64(value.ref.addr(), src.addr(), len);
+        value.ref.write_padding(CAPACITY, len.as(u8) + flags, .aligned = false);
         value
     }
 
@@ -105,8 +118,29 @@ where
 {
     fn drop(*self) {
         return while self.is_inline();
-        let layout = Layout.array(u8, self.words[1].*.as(u64)).unwrap();
-        unsafe { alloc.deallocate(RawBlock.from_raw_parts(self.words[0].*, layout)); }
+        let layout = Layout.array(u8, self.w1.*.as(u64)).unwrap();
+        unsafe { alloc.deallocate(RawBlock.from_raw_parts(self.w0.*, layout)); }
+    }
+}
+
+unsafe impl OptionCase for JsonString<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    ^inline_always
+    pure fn option_case_is_some(*self) -> bool {
+        self.w2.*.wrapping_shr(TAG_SHIFT).as(u8) != NULL_NICHE
+    }
+
+    ^inline_always
+    unsafe fn option_case_null() -> Self {
+        JsonString<.A = A, .allocator = alloc> {
+            w0: 0usize,
+            w1: 0usize,
+            w2: NULL_NICHE.as(usize).wrapping_shl(TAG_SHIFT),
+        }
     }
 }
 
@@ -118,10 +152,10 @@ where
 {
     fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         let start = reader.position();
-        var value = JsonString<.A = A, .allocator = alloc> { words: [0usize, 0usize, 0usize] }
-        let len = unsafe { read_string_bounded(reader, value.words.ref.cast_ptr(u8), CAPACITY) }!;
+        var value = JsonString<.A = A, .allocator = alloc> { w0: 0usize, w1: 0usize, w2: 0usize }
+        let len = unsafe { read_string_bounded(reader, value.ref.cast_ptr(u8), CAPACITY) }!;
         if len <= CAPACITY {
-            unsafe { value.words.ref.write_padding(CAPACITY, len.as(u8), .aligned = false); }
+            unsafe { value.ref.write_padding(CAPACITY, len.as(u8), .aligned = false); }
             return value;
         }
         let owned = unsafe { Self.spill(len) }! {
@@ -131,7 +165,7 @@ where
             },
         }
         reader.set_position(start);
-        let dst = unsafe { builtin.mem.raw_ptr(u8, owned.words[0].*) }
+        let dst = unsafe { builtin.mem.raw_ptr(u8, owned.w0) }
         let actual = unsafe { read_string_bounded(reader, dst, len) }!;
         return error DeserializeErr.SyntaxError while actual != len;
         owned
@@ -150,11 +184,9 @@ where
                 let bytes = Mask<32usize>.first_n(len).select(raw, u8x32.splat(0u8));
                 let words = bytes.with(CAPACITY, len.as(u8) + CLEAN).unwrap().bitcast(u64, 4usize);
                 let value = JsonString<.A = A, .allocator = alloc> {
-                    words: [
-                        words.get(0usize).unwrap().as(usize),
-                        words.get(1usize).unwrap().as(usize),
-                        words.get(2usize).unwrap().as(usize),
-                    ],
+                    w0: words.get(0usize).unwrap().as(usize),
+                    w1: words.get(1usize).unwrap().as(usize),
+                    w2: words.get(2usize).unwrap().as(usize),
                 }
                 unsafe { out.write_ptr(value); }
                 return next;
@@ -183,7 +215,7 @@ where
             let tag = self.tag();
             if tag >= CLEAN and tag != HEAP {
                 let len = Self.inline_len(tag);
-                let src = unsafe { self.words.cast_ptr(u8) }
+                let src = unsafe { self.cast_ptr(u8) }
                 return while unsafe { out.try_write_clean_inline(src, len, CAPACITY + 1usize) };
             }
         }

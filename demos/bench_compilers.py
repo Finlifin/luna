@@ -79,6 +79,37 @@ APP_OUTPUT_PREFIXES: dict[str, tuple[str, ...]] = {
     "catalog": ("index-files.csv", "index-symbols.csv"),
 }
 
+
+@dataclass(frozen=True)
+class DeclaredAppDynDeps:
+    """Declared app-level OS/graphics/font dynamic-link contract for a demo app.
+
+    Pure Flurry binaries must never link `libLLVM`, C runtime startup (`crt*.o`
+    / `__libc_start_main`), ELF TLS (`STT_TLS` / `TPOFF`), or general `libc`
+    APIs. Apps that intentionally use `std.ffi.c.DynamicLink` (for example,
+    `folio` loading OS font discovery via `silver_text` -> `libfontconfig.so.1`)
+    require `PT_INTERP` and the dynamic-loader symbols (`dlopen`/`dlsym`/
+    `dlclose`, hosted in `libc.so.6` on glibc >= 2.34 or `libdl.so.2`) and
+    nothing else.
+    """
+
+    allowed_needed_libs: tuple[str, ...] = ()
+    allowed_undef_symbols: tuple[str, ...] = ()
+    allow_interp: bool = False
+    runtime_dlopen_libs: tuple[str, ...] = ()
+    reason: str = ""
+
+
+APP_DECLARED_DYN_DEPS: dict[str, DeclaredAppDynDeps] = {
+    "folio": DeclaredAppDynDeps(
+        allowed_needed_libs=("libc.so.6", "libdl.so.2", "libfontconfig.so.1"),
+        allowed_undef_symbols=("dlopen", "dlsym", "dlclose"),
+        allow_interp=True,
+        runtime_dlopen_libs=("libfontconfig.so.1", "libutf8proc.so.3"),
+        reason="silver_text DynamicLink OS font discovery (libfontconfig.so.1) and grapheme data (libutf8proc)",
+    ),
+}
+
 LUNA_SAFE_SUMMARY_RE = re.compile(
     r"\[luna-safe\]\s+exit=(?P<exit>-?\d+)\s+elapsed=(?P<elapsed>[0-9.]+)s\s+peak_rss=(?P<rss>\d+)\s+MiB"
 )
@@ -102,12 +133,16 @@ class ElfAudit:
     sha256: str
     size_bytes: int
     needed_libs: list[str] = field(default_factory=list)
+    undef_symbols: list[str] = field(default_factory=list)
     has_interp: bool = False
     has_libllvm: bool = False
     has_libc: bool = False
     crt_symbols: list[str] = field(default_factory=list)
     tls_symbols: list[str] = field(default_factory=list)
     tpoff_relocs: list[str] = field(default_factory=list)
+    classification: str = "fail"
+    declared_app_deps: list[str] = field(default_factory=list)
+    declared_app_deps_reason: str = ""
     passed: bool = False
     violations: list[str] = field(default_factory=list)
 
@@ -448,7 +483,12 @@ def collect_perf_stat(
 # ---------------------------------------------------------------------------
 
 
-def audit_elf_binary(binary: Path, *, pure_flurry: bool = True) -> ElfAudit:
+def audit_elf_binary(
+    binary: Path,
+    *,
+    pure_flurry: bool = True,
+    declared_deps: DeclaredAppDynDeps | None = None,
+) -> ElfAudit:
     if not binary.exists():
         return ElfAudit(
             binary=str(binary),
@@ -506,10 +546,16 @@ def audit_elf_binary(binary: Path, *, pure_flurry: bool = True) -> ElfAudit:
         if len(parts) < 8:
             continue
         sym_type = parts[3]
+        sym_bind = parts[4]
+        sym_ndx = parts[6]
         sym_name = parts[7]
         sym_tail = " ".join(parts[7:])
         if sym_type == "TLS":
             report.tls_symbols.append(sym_name)
+        if sym_ndx == "UND" and sym_bind in ("GLOBAL", "WEAK"):
+            base_sym = sym_name.split("@", 1)[0]
+            if base_sym and base_sym not in report.undef_symbols:
+                report.undef_symbols.append(base_sym)
         for marker in crt_markers:
             if marker in sym_tail and sym_name not in report.crt_symbols:
                 report.crt_symbols.append(sym_name)
@@ -522,12 +568,35 @@ def audit_elf_binary(binary: Path, *, pure_flurry: bool = True) -> ElfAudit:
     if report.has_libllvm:
         violations.append(f"forbidden libLLVM NEEDED dependency: {report.needed_libs}")
     if pure_flurry:
-        if report.has_libc or report.needed_libs:
-            violations.append(f"external NEEDED libraries present: {report.needed_libs}")
-        if report.has_interp:
-            violations.append("PT_INTERP dynamic loader segment present")
         if report.crt_symbols:
             violations.append(f"external CRT symbols present: {report.crt_symbols}")
+        if declared_deps is not None:
+            unexpected_libs = [
+                lib for lib in report.needed_libs if lib not in declared_deps.allowed_needed_libs
+            ]
+            unexpected_syms = [
+                sym for sym in report.undef_symbols if sym not in declared_deps.allowed_undef_symbols
+            ]
+            if unexpected_libs:
+                violations.append(f"undeclared external NEEDED libraries present: {unexpected_libs}")
+            if unexpected_syms:
+                violations.append(
+                    f"undeclared external undefined symbols present: {unexpected_syms}"
+                )
+            if report.has_interp and not declared_deps.allow_interp:
+                violations.append("PT_INTERP dynamic loader segment present")
+            if report.needed_libs or report.has_interp or report.undef_symbols:
+                report.declared_app_deps = list(
+                    declared_deps.runtime_dlopen_libs or report.needed_libs
+                )
+                report.declared_app_deps_reason = declared_deps.reason
+        else:
+            if report.has_libc or report.needed_libs:
+                violations.append(f"external NEEDED libraries present: {report.needed_libs}")
+            if report.has_interp:
+                violations.append("PT_INTERP dynamic loader segment present")
+            if report.undef_symbols:
+                violations.append(f"external undefined symbols present: {report.undef_symbols}")
     if report.tls_symbols:
         violations.append(f"ELF STT_TLS symbols present: {report.tls_symbols}")
     if report.tpoff_relocs:
@@ -535,6 +604,14 @@ def audit_elf_binary(binary: Path, *, pure_flurry: bool = True) -> ElfAudit:
 
     report.violations = violations
     report.passed = len(violations) == 0
+    if not report.passed:
+        report.classification = "fail"
+    elif not pure_flurry:
+        report.classification = "baseline-dynamic"
+    elif report.needed_libs or report.has_interp or report.undef_symbols:
+        report.classification = "app-dynlink"
+    else:
+        report.classification = "pure-static"
     return report
 
 
@@ -891,7 +968,11 @@ def mode_runtime_opt(apps: list[str], args: argparse.Namespace) -> dict[str, Any
                 audits["baseline"][app] = asdict(audit_elf_binary(bin_llvm / app, pure_flurry=False))
             if c_inv.returncode == 0:
                 audits["candidate"][app] = asdict(
-                    audit_elf_binary(bin_stage1 / app, pure_flurry=not args.allow_libc)
+                    audit_elf_binary(
+                        bin_stage1 / app,
+                        pure_flurry=not args.allow_libc,
+                        declared_deps=APP_DECLARED_DYN_DEPS.get(app),
+                    )
                 )
 
     if not build_ok:
@@ -1127,8 +1208,15 @@ def print_runtime_markdown(rt: dict[str, Any], perf_enabled: bool) -> None:
             for df in diff_files
         )
         eq_str = "PASS" if (rt["diff_qr"]["bit_exact"] or not app_diff_hit) else "DIFF"
-        zd_ok = rt["elf_audits"].get("candidate", {}).get(app, {}).get("passed", True)
-        zd_str = "PASS" if zd_ok else "FAIL"
+        cand_audit = rt["elf_audits"].get("candidate", {}).get(app, {})
+        zd_ok = cand_audit.get("passed", True)
+        zd_class = cand_audit.get("classification", "pure-static")
+        if not zd_ok:
+            zd_str = "FAIL"
+        elif zd_class == "app-dynlink":
+            zd_str = "PASS (app-dynlink)"
+        else:
+            zd_str = "PASS"
 
         line = (
             f"| `{app}` | {_fmt_ms(row['baseline_median_ms'])} "
@@ -1161,6 +1249,21 @@ def print_runtime_markdown(rt: dict[str, Any], perf_enabled: bool) -> None:
         f"- **Geometric-mean comprehensive speedup**: {_fmt_pct(rt.get('geomean_speedup_pct'))} "
         f"({_fmt_x(rt.get('geomean_speedup_x'))})"
     )
+    app_dynlink_notes: list[str] = []
+    for app, audit in rt.get("elf_audits", {}).get("candidate", {}).items():
+        if audit.get("passed") and audit.get("classification") == "app-dynlink":
+            needed = ", ".join(audit.get("needed_libs", [])) or "none"
+            undefs = ", ".join(audit.get("undef_symbols", [])) or "none"
+            declared = ", ".join(audit.get("declared_app_deps", [])) or "none"
+            reason = audit.get("declared_app_deps_reason", "")
+            app_dynlink_notes.append(
+                f"  - `{app}`: ELF `NEEDED=[{needed}]` (`UND=[{undefs}]`, zero `libLLVM`/CRT/TLS) "
+                f"for declared app-level dynamic libs `[{declared}]` ({reason})."
+            )
+    if app_dynlink_notes:
+        print("- **Zero-Deps app-level dynamic-link classification**:")
+        for note in app_dynlink_notes:
+            print(note)
     if not rt["diff_qr"]["bit_exact"]:
         print("\n#### Bit-for-Bit `diff -qr` Discrepancies (NON-EMPTY!)\n")
         for line in rt["diff_qr"].get("differences", []):
