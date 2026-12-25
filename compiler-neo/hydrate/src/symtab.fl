@@ -17,7 +17,7 @@ use errors.HydrateErr;
 use ids.{GlobalSymId, InputCguId}
 use luna_base.{Digest128, SymId, stable_hash64_str}
 use std.hash.{Hash, Hasher}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{AtomicOrdering, AtomicU32, AtomicU64, Send, Sync}
 
@@ -341,12 +341,7 @@ where
 
     pub fn try_intern_slot(*self, name: SymId, name_hash: u64) -> ![AllocErr, HydrateErr] GlobalSymId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.slots_view(), self.buckets.storage_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.slots_view(), self.buckets.storage_view()), alloc),
     {
         if self.lookup(name, name_hash) is existing? do {
             return existing;
@@ -376,12 +371,7 @@ where
     -}
     pub fn try_register(*self, rec: SymbolDefRecord) -> ![AllocErr, HydrateErr] GlobalSymId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.slots_view(), self.buckets.storage_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.slots_view(), self.buckets.storage_view()), alloc),
     {
         let id = self.try_intern_slot(rec.name, rec.name_text_hash)!;
         let slot = self.slots.get_ref(id.index()).unwrap();

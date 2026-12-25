@@ -63,8 +63,7 @@ fn put_spans(out: *Vec<u32>, spans: Slice<ItemRelSpan>) {
 
 pub fn append_hir_words(f: *FileHir, out: *Vec<u32>)
 where
-    outcomes
-        modify(f, out, .heap) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+    outcomes modify(f, out) and kill(out.buffer()) and heap_effect(),
 {
     out.push(node_word(f.root.*));
     out.push(sym_word(f.source_name.*));

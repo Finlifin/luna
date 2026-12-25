@@ -740,36 +740,21 @@ struct FailingAllocator {}
 unsafe impl std.mem.Allocator for FailingAllocator {
     fn allocate(*self, _layout: std.mem.Layout) -> !std.mem.AllocErr std.mem.RawBlock
     where
-        outcomes
-            modify(Self.alloc_state_view(self))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(Self.alloc_state_view(self)) and heap_effect(),
     {
         error std.mem.AllocErr.OutOfMemory
     }
 
     fn allocate_zeroed(*self, _layout: std.mem.Layout) -> !std.mem.AllocErr std.mem.RawBlock
     where
-        outcomes
-            modify(Self.alloc_state_view(self))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(Self.alloc_state_view(self)) and heap_effect(),
     {
         error std.mem.AllocErr.OutOfMemory
     }
 
     unsafe fn deallocate(*self, _block: std.mem.RawBlock)
     where
-        outcomes
-            modify(Self.alloc_state_view(self))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(Self.alloc_state_view(self)) and heap_effect(),
     {}
 
     unsafe fn reallocate(
@@ -778,12 +763,7 @@ unsafe impl std.mem.Allocator for FailingAllocator {
         _new_layout: std.mem.Layout,
     ) -> !std.mem.AllocErr std.mem.RawBlock
     where
-        outcomes
-            modify(Self.alloc_state_view(self))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(Self.alloc_state_view(self)) and heap_effect(),
     {
         error std.mem.AllocErr.OutOfMemory
     }

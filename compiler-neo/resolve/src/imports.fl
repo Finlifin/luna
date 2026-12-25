@@ -20,7 +20,7 @@ use luna_syntax.{AstId, AstTag, AstTree}
 use ordered_map.{OrderedMap, OrderedSet}
 use scopes.{BindingTarget, ExportSlotKey, ImportKind, ModuleTree, PathAnchor, ResolveErr, Slot}
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 
 struct Import {
@@ -242,11 +242,12 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
     ) -> !std.mem.DecideAllocErr(alloc) !ResolveErr ?BindingTarget
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(names, .heap)
-                and write(.heap)
-                and kill(self.negative_deps.buffer(), self.negative_deps.positions_view(), .heap)
-                and system(),
+            realloc_effect(
+                self,
+                union_view(self.negative_deps.buffer(), self.negative_deps.positions_view()),
+                alloc,
+            )
+                and read(names),
     {
         let slot? = luna_base
             .deliver_domain_alloc<alloc>(ResolveErr, self.walk(module, anchor, names))! else {

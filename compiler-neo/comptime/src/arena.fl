@@ -5,7 +5,7 @@
 -}
 use engine.{ComptimeErr, VmBudget}
 use luna_pool.TermId;
-use std.mem.{Allocator, DefaultAllocator}
+use std.mem.{Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use val.ComptimeVal;
 
@@ -188,12 +188,7 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         fields: Slice<ComptimeVal>,
     ) -> !ComptimeErr ComptimeVal
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(fields, .heap)
-                and write(.heap)
-                and kill(self.storage(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.storage(), alloc) and read(fields),
     {
         let value = self.allocate(kind, ty, aux, fields.len(), 0usize)!;
         let row = self.row(value)!;

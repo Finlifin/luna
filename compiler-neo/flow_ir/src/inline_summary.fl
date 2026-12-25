@@ -15,6 +15,7 @@ use luna_body_ir.pack2;
 use luna_iir.PhysicalCodegenKey;
 use luna_pool.TypeId;
 use ops.{FlowNodeFlags, FlowOpKind, purity_rank}
+use std.mem.alloc_effect;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -188,12 +189,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(graph) and alloc_effect(alloc),
 {
     var live_count: u32 = 0u32;
     var has_cap = false;
@@ -357,12 +353,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(graph) and alloc_effect(alloc),
 {
     deliver_alloc<alloc>(
         try_build_inline_summary(
@@ -692,12 +683,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(caller, callee, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(caller.all_views(), .heap)
-            and system(),
+    outcomes caller.mutate_outcomes(alloc) and modify(callee),
 {
     check_inline_gates(callee, cfg)!;
     return error FlowErr.InvalidSummary while not callee.has_body_slice.*;

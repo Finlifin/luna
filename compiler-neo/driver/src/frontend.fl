@@ -153,12 +153,7 @@ fn same_report(a: *CompilerDiag, b: *CompilerDiag) -> bool {
 
 fn finish_diagnostics(items: *Vec<CompilerDiag>, sources: *SourceMap)
 where
-    outcomes
-        modify(items)
-            and read(sources, .heap, .external)
-            and write(.heap, .external)
-            and kill(items.buffer(), .heap, .external)
-            and system(),
+    outcomes modify(items) and kill(items.buffer()) and read(sources) and io_effect(),
 {
     sort_diagnostics(items.as_slice(), sources);
     var kept = 0usize;

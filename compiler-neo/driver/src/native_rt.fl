@@ -721,6 +721,17 @@ impl RtSymIndex {
     fn needs(*self, sym: SymId) -> bool = not self.exported.contains(sym) and self.imported.contains(sym);
 }
 
+spec fn rt_pull_separated(
+    fc: MemoryView,
+    products: MemoryView,
+    pulled: MemoryView,
+    rt_idx: MemoryView,
+) -> bool {
+    separated(fc, union_view(products, pulled, rt_idx))
+        and separated(products, union_view(pulled, rt_idx))
+        and separated(pulled, rt_idx)
+}
+
 fn push_rt_cgu_indexed(
     fc: *Fcu,
     products: *Vec<CguProduct>,
@@ -734,12 +745,7 @@ fn push_rt_cgu_indexed(
     code_slice: Slice<u8>,
 ) -> !DriverErr void
 where
-    requires separated(fc, products),
-    requires separated(fc, pulled),
-    requires separated(fc, rt_idx),
-    requires separated(products, pulled),
-    requires separated(products, rt_idx),
-    requires separated(pulled, rt_idx),
+    requires rt_pull_separated(fc, products, pulled, rt_idx),
 {
     let prod =
         build_rt_code_cgu(
@@ -765,12 +771,7 @@ fn pull_osdc_and_core_rt_cgus(
     uses_capturing_continuations: bool,
 ) -> !DriverErr void
 where
-    requires separated(fc, products),
-    requires separated(fc, pulled),
-    requires separated(fc, rt_idx),
-    requires separated(products, pulled),
-    requires separated(products, rt_idx),
-    requires separated(pulled, rt_idx),
+    requires rt_pull_separated(fc, products, pulled, rt_idx),
 {
     let sw_sym = intern_rt_sym(fc, "flurry_ctx_switch")!;
     if uses_capturing_continuations or rt_idx.needs(sw_sym) {
@@ -915,12 +916,7 @@ fn pull_syscall_rt_cgus(
     rt_idx: *RtSymIndex,
 ) -> !DriverErr void
 where
-    requires separated(fc, products),
-    requires separated(fc, pulled),
-    requires separated(fc, rt_idx),
-    requires separated(products, pulled),
-    requires separated(products, rt_idx),
-    requires separated(pulled, rt_idx),
+    requires rt_pull_separated(fc, products, pulled, rt_idx),
 {
     let s_write = intern_rt_sym(fc, "flurry_sys_write")!;
     if rt_idx.needs(s_write) {
@@ -1141,12 +1137,7 @@ fn pull_mem_ops_rt_cgus(
     use_avx2: bool,
 ) -> !DriverErr void
 where
-    requires separated(fc, products),
-    requires separated(fc, pulled),
-    requires separated(fc, rt_idx),
-    requires separated(products, pulled),
-    requires separated(products, rt_idx),
-    requires separated(pulled, rt_idx),
+    requires rt_pull_separated(fc, products, pulled, rt_idx),
 {
     let memcpy_sym = intern_rt_sym(fc, "flurry_memcpy")!;
     if rt_idx.needs(memcpy_sym) {
@@ -1288,12 +1279,7 @@ fn pull_math_rt_cgus(
     rt_idx: *RtSymIndex,
 ) -> !DriverErr void
 where
-    requires separated(fc, products),
-    requires separated(fc, pulled),
-    requires separated(fc, rt_idx),
-    requires separated(products, pulled),
-    requires separated(products, rt_idx),
-    requires separated(pulled, rt_idx),
+    requires rt_pull_separated(fc, products, pulled, rt_idx),
 {
     let int128_sym = intern_rt_sym(fc, "flurry_int128")!;
     if rt_idx.needs(int128_sym) {

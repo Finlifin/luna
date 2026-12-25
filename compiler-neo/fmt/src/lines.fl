@@ -6,7 +6,7 @@
 use config.{FormatConfig, FormatErr, NewlineStyle}
 use pretty_print.{Doc, Docs}
 use spacing.{Binary, Gap}
-use std.mem.{AllocErr, Allocator}
+use std.mem.{AllocErr, Allocator, realloc_effect}
 use std.prelude.*;
 use unicode_kit.display_width;
 
@@ -66,6 +66,19 @@ where
 }
 
 impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    spec fn emit_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(
+            self,
+            union_view(
+                self.output.buffer(),
+                self.pending.storage_view(),
+                self.infix.storage_view(),
+                self.lists.storage_view(),
+                self.docs,
+            ),
+            allocator,
+        );
+
     fn new(style: FormatConfig, crlf: bool) -> Self {
         Self {
             output: String<.A = A, .allocator = alloc>.new(),
@@ -147,13 +160,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
 
     fn text(*self, value: str, gap: Gap) -> ![AllocErr, FormatErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(value, .heap)
-                and write(.heap)
-                and kill(self.output.buffer(), self.pending.storage_view(), .heap)
-                and kill(self.infix.storage_view(), self.lists.storage_view(), self.docs)
-                and system(),
+        outcomes self.emit_outcomes(alloc) and read(value),
     {
         if gap == Gap.line {
             self.finish("")!;
@@ -388,13 +395,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
 
     fn finish(*self, comment: str) -> ![AllocErr, FormatErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(comment, .heap)
-                and write(.heap)
-                and kill(self.output.buffer(), self.pending.storage_view(), .heap)
-                and kill(self.infix.storage_view(), self.lists.storage_view(), self.docs)
-                and system(),
+        outcomes self.emit_outcomes(alloc) and read(comment),
     {
         return while self.current.*.is_none();
         if comment.is_empty() {
@@ -435,13 +436,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
     -}
     fn literal(*self, text: str, gap: Gap) -> ![AllocErr, FormatErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and write(.heap)
-                and kill(self.output.buffer(), self.pending.storage_view(), .heap)
-                and kill(self.infix.storage_view(), self.lists.storage_view(), self.docs)
-                and system(),
+        outcomes self.emit_outcomes(alloc) and read(text),
     {
         let (first, rest)? = text.split_once("\n") else { return self.text(text, gap); }
         self.text(first, gap)!;
@@ -458,13 +453,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
 
     fn raw(*self, text: str) -> ![AllocErr, FormatErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and write(.heap)
-                and kill(self.output.buffer(), self.pending.storage_view(), .heap)
-                and kill(self.infix.storage_view(), self.lists.storage_view(), self.docs)
-                and system(),
+        outcomes self.emit_outcomes(alloc) and read(text),
     {
         self.finish("")!;
         self.drain()!;

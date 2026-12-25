@@ -11,7 +11,7 @@ use errors.ReflectErr;
 use ids.CguAtomId;
 use luna_base.{Blake3Hasher, Digest128, Digest256, deliver_domain_alloc}
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -125,12 +125,7 @@ impl FactFlightGuard {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes
-            modify(table)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(table) and heap_effect(),
     {
         let FactFlightGuard { atom_id, epoch } = self;
         table.commit_cert(atom_id, epoch, cert)
@@ -141,12 +136,7 @@ impl FactFlightGuard {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes
-            modify(table)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(table) and heap_effect(),
     {
         let FactFlightGuard { atom_id, epoch } = self;
         table.mark_failed(atom_id, epoch, err);
@@ -193,12 +183,7 @@ where
     -- Acquire a Linear single-flight guard; detects intra-stack causal reflection cycles immediately.
     pub fn try_begin_flight(*self, atom_id: CguAtomId) -> ![AllocErr, ReflectErr] FactFlightGuard
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.slots_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.slots_view(), alloc),
     {
         let key = atom_id.raw_u32();
         if self.slots.get_mut(key.ref) is slot? do {
@@ -208,23 +193,19 @@ where
             slot.state.* = .in_flight;
             return FactFlightGuard { atom_id: atom_id, epoch: next_epoch }
         }
-        let _ = self.slots.try_insert(key, FactSlot {
-            epoch: 1u32,
-            state: .in_flight,
-            cert: null,
-            certified_max_frame: null,
-        })!;
+        let _ =
+            self
+                .slots
+                .try_insert(
+                    key,
+                    FactSlot { epoch: 1u32, state: .in_flight, cert: null, certified_max_frame: null },
+                )!;
         FactFlightGuard { atom_id: atom_id, epoch: 1u32 }
     }
 
     pub fn begin_flight(*self, atom_id: CguAtomId) -> !DecideAllocErr(alloc) !ReflectErr FactFlightGuard
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.slots_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.slots_view(), alloc),
     {
         inline if std.mem.is_default_allocator(alloc) {
             self.try_begin_flight(atom_id)! {
@@ -239,7 +220,8 @@ where
     fn commit_cert(*self, atom_id: CguAtomId, epoch: u32, cert: CguMetricCert) -> !ReflectErr void {
         let key = atom_id.raw_u32();
         let slot? = self.slots.get_mut(key.ref) else { return error ReflectErr.MissingTargetAtom; }
-        return error ReflectErr.BackendFactsUnavailable while slot.epoch.* != epoch or slot.state.* != .in_flight;
+        return error ReflectErr.BackendFactsUnavailable while slot.epoch.* != epoch
+            or slot.state.* != .in_flight;
         if slot.certified_max_frame.* is prev_bound? do {
             if cert.frame_bytes > prev_bound {
                 slot.state.* = .failed(.CertifiedBoundViolated);

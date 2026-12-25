@@ -107,12 +107,7 @@ pub fn mark_byte_scans(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *Semant
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(unit, A.as(Allocator).alloc_state_view(alloc))
-            and read(pool, .heap, .external)
-            and write(.heap, .external)
-            and kill(unit.extra.buffer(), .heap)
-            and system(),
+    outcomes unit.opt_extra_outcomes(alloc) and read(pool),
 {
     var changed = 0usize;
     for i in 0usize..unit.inst_count() {

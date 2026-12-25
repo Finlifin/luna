@@ -18,7 +18,7 @@ use luna_base.{Blake3Hasher, Digest128, ExtraSlice, PurityTier, deliver_domain_a
 use luna_flow_ir.{FlowCmpKind, FlowOpKind, purity_min}
 use luna_pool.TypeId;
 use soa_kit.{SoaRecord, SoaVec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -341,7 +341,7 @@ impl EGraphTx {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes modify(eg) and read(.heap) and write(.heap) and kill(eg.undo_views(), .heap) and system(),
+        outcomes modify(eg) and kill(eg.undo_views()) and heap_effect(),
     {
         let EGraphTx { mark } = self;
         let _ = mark;
@@ -360,7 +360,7 @@ impl EGraphTx {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes modify(eg) and read(.heap) and write(.heap) and kill(eg.state_view(), .heap) and system(),
+        outcomes modify(eg) and kill(eg.state_view()) and heap_effect(),
     {
         let EGraphTx { mark } = self;
         if eg.tx_depth.* > 0u32 {
@@ -478,6 +478,12 @@ where
             self.hashcons_next.storage_view(),
         );
 
+    pub spec fn mutate_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, self.state_view(), allocator);
+
+    pub spec fn mutate_view_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
+        realloc_effect(self, killed, allocator);
+
     pub fn new() -> Self {
         Self {
             completed_iters: 0u16,
@@ -546,12 +552,7 @@ where
 
     fn try_build_slot_map(*self, vals: Slice<u16>) -> ![AllocErr, EGraphErr] SmallSlotMap
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(vals, .heap)
-                and write(.heap)
-                and kill(self.classes_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.classes_view()) and read(vals),
     {
         let n = vals.len();
         if n <= MAX_INLINE_SLOTS {
@@ -588,12 +589,7 @@ where
 
     fn try_identity_slot_map(*self, arity: usize) -> ![AllocErr, EGraphErr] SmallSlotMap
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.classes_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.classes_view()),
     {
         return SmallSlotMap.identity(arity.as(u8)) while arity <= MAX_INLINE_SLOTS;
         return error EGraphErr.SlotArityOverflow while arity >= SLOT_BOUND_U16.as(usize);
@@ -616,12 +612,7 @@ where
         b: SmallSlotMap,
     ) -> ![AllocErr, EGraphErr] SmallSlotMap
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.classes_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.classes_view()),
     {
         if a.extra.is_empty() and b.extra.is_empty() {
             let pruned = SmallSlotMap.intersect(a, b);
@@ -724,12 +715,7 @@ where
     -- 零分配原地重建 hashcons 桶表（供 EGraphTx.rollback 无错恢复调用）
     fn rebuild_hashcons_in_place(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.hashcons_views(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.hashcons_views()) and heap_effect(),
     {
         let cap = self.hashcons_buckets.len();
         return while cap == 0usize;
@@ -771,12 +757,7 @@ where
 
     fn try_rehash_hashcons(*self, target_cap: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.hashcons_views(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.hashcons_views()),
     {
         var buckets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
         for _ in 0usize..target_cap {
@@ -883,19 +864,7 @@ where
         cert: Digest128,
     ) -> ![AllocErr, EGraphErr] AppliedId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.classes_view(),
-                    self.nodes_view(),
-                    self.uf_view(),
-                    self.hashcons_view(),
-                    self.hashcons_next_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.core_views()),
     {
         -- 1. 收集所有自由槽位并按左到右次序规范化（<= 8 槽走零分配内联快路径；> 8 槽平滑冷溢出至 extra_slots！）
         if extra is ex? do {
@@ -1187,19 +1156,7 @@ where
         cert: Digest128,
     ) -> ![AllocErr, EGraphErr] AppliedId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.classes_view(),
-                    self.nodes_view(),
-                    self.uf_view(),
-                    self.hashcons_view(),
-                    self.hashcons_next_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.core_views()),
     {
         self
             .try_add_node_impl(
@@ -1235,19 +1192,7 @@ where
         cert: Digest128,
     ) -> ![AllocErr, EGraphErr] AppliedId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.classes_view(),
-                    self.nodes_view(),
-                    self.uf_view(),
-                    self.hashcons_view(),
-                    self.hashcons_next_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.core_views()),
     {
         self
             .try_add_node_impl(
@@ -1269,20 +1214,7 @@ where
 
     pub fn try_add_slot_var(*self, ty: TypeId, slot: u8) -> ![AllocErr, EGraphErr] AppliedId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.classes_view(),
-                    self.nodes_view(),
-                    self.uf_view(),
-                    self.class_undo_view(),
-                    self.hashcons_view(),
-                    self.hashcons_next_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, union_view(self.core_views(), self.class_undo_view())),
     {
         let base =
             self
@@ -1319,19 +1251,7 @@ where
 
     pub fn try_add_const(*self, ty: TypeId, val: u64) -> ![AllocErr, EGraphErr] AppliedId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.classes_view(),
-                    self.nodes_view(),
-                    self.uf_view(),
-                    self.hashcons_view(),
-                    self.hashcons_next_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.core_views()),
     {
         self
             .try_add_node(
@@ -1354,20 +1274,17 @@ where
     pub fn try_union_applied(*self, a: AppliedId, b: AppliedId) -> ![AllocErr, EGraphErr] EClassId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.classes_view(),
-                    self.nodes_view(),
-                    self.uf_view(),
-                    self.uf_undo_view(),
-                    self.class_undo_view(),
-                    self.node_undo_view(),
-                    self.pending_view(),
-                    .heap,
-                )
-                and system(),
+            self
+                .mutate_view_outcomes(
+                    alloc,
+                    union_view(
+                        self.classes_view(),
+                        self.nodes_view(),
+                        self.uf_view(),
+                        self.undo_views(),
+                        self.pending_view(),
+                    ),
+                ),
     {
         let ra = self.find(a.class_id);
         let rb = self.find(b.class_id);
@@ -1460,12 +1377,7 @@ where
     -- 重建阶段：O(N) 规范化全部节点引用并通过哈希表执行同余闭包（消除 O(N^2) 扫描）
     pub fn try_rebuild(*self) -> ![AllocErr, EGraphErr] u32
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         var merged: u32 = 0u32;
         var to_merge = Vec<Tuple<EClassId, EClassId>, .A = A, .allocator = alloc>.new();
@@ -1644,12 +1556,7 @@ where
         replacement: AppliedId,
     ) -> ![AllocErr, EGraphErr] AppliedId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.classes_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.classes_view()),
     {
         var out_vals = Vec<u16, .A = A, .allocator = alloc>.new();
         let bn = body.slots.len_usize();

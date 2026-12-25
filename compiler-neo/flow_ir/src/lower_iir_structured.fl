@@ -297,10 +297,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(cur_nodes, graph.ir_views()),
-    requires separated(region_memo, graph.ir_views()),
-    requires separated(local_env, graph.ir_views()),
-    requires separated(local_tys, graph.ir_views()),
+    requires separated(union_view(cur_nodes, region_memo, local_env, local_tys), graph.ir_views()),
 {
     let raw_op? = unit.op_of(inst_id) else { return error FlowErr.UnsupportedIirInst; }
     let ty? = unit.ty_of(inst_id) else { return error FlowErr.UnsupportedIirInst; }

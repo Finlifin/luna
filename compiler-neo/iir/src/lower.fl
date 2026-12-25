@@ -421,10 +421,9 @@ pub fn lower_body(
 where
     outcomes
         modify(fc, edges, verification)
-            and kill(fc.decls, fc.pool, fc.pool.bindings_view(), .heap, .external)
-            and read(body, summary, words, type_args, carried, overlay, edges, .heap, .external)
-            and write(.heap, .external)
-            and system(),
+            and kill(fc.decls, fc.pool, fc.pool.bindings_view())
+            and read(body, summary, words, type_args, carried, overlay, edges)
+            and io_effect(),
 {
     return error IirVerifyErr.InvalidControlTarget while key.decl != body.owner.*
         or key.decl != physical.decl;
@@ -454,7 +453,9 @@ where
             declared_result,
         )!;
     verify_iir_unit(ir.ref, fc.pool, .site = verification)!;
-    if not pending_discovery { ir.refresh_hash(fc.pool); }
+    if not pending_discovery {
+        ir.refresh_hash(fc.pool);
+    }
     ir
 }
 

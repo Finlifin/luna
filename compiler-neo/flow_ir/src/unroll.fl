@@ -22,6 +22,7 @@ use luna_base.{ExtraSlice, ItemRelSpan, PurityTier, deliver_domain_alloc}
 use luna_body_ir.pack2;
 use luna_pool.{RuntimeEnvId, TypeId}
 use ops.{FlowCmpKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind, purity_min}
+use std.mem.alloc_effect;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -130,11 +131,8 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(val_in, state_in, val_out_raw_tys, state_out, aux, .heap)
-            and write(.heap)
-            and kill(graph.extra_view(), .heap)
-            and system(),
+        graph.mutate_view_outcomes(alloc, graph.extra_view())
+            and read(val_in, state_in, val_out_raw_tys, state_out, aux),
 {
     let total =
         4usize + val_in.len() + state_in.len() + val_out_raw_tys.len() + state_out.len() + aux.len();
@@ -485,12 +483,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(graph) and alloc_effect(alloc),
 {
     var out = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
     let rrow? = graph.region_row(rid) else { return out; }
@@ -520,11 +513,8 @@ where
     quote alloc: lift *A,
     requires separated(region_nodes, graph.node_views()),
     outcomes
-        modify(graph, region_nodes, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.node_views(), region_nodes.buffer(), .heap)
-            and system(),
+        graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), region_nodes.buffer()))
+            and modify(region_nodes),
 {
     let owner_val = FlowValId.out_at(owner_nid.raw_u32()).ok_or(FlowErr.InvalidValId)!;
     return owner_val while out_idx == 0usize;
@@ -574,12 +564,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(remap_keys, remap_vals, .heap)
-            and write(.heap)
-            and kill(graph.node_views(), .heap)
-            and system(),
+    outcomes graph.mutate_view_outcomes(alloc, graph.node_views()) and read(remap_keys, remap_vals),
 {
     let hot? = graph.hot_row(src_nid) else { return error FlowErr.InvalidNodeId; }
     let cold =
@@ -655,11 +640,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(prefix_nodes, .heap)
-            and write(.heap)
-            and kill(graph.region_view(), graph.extra_view(), graph.undo_view(), .heap)
-            and system(),
+        graph
+            .mutate_view_outcomes(
+                alloc,
+                union_view(graph.region_view(), graph.extra_view(), graph.undo_view()),
+            )
+            and read(prefix_nodes),
 {
     let rrow? = graph.region_row(rid) else { return error FlowErr.InvalidRegionId; }
     var next_nodes =
@@ -701,11 +687,12 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.node_views()),
     outcomes
-        modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.hot_view(), graph.cold_view(), graph.env_view(), out_nodes.buffer(), .heap)
-            and system(),
+        graph
+            .mutate_view_outcomes(
+                alloc,
+                union_view(graph.hot_view(), graph.cold_view(), graph.env_view(), out_nodes.buffer()),
+            )
+            and modify(out_nodes),
 {
     let nid =
         graph
@@ -745,11 +732,8 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.node_views()),
     outcomes
-        modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.node_views(), out_nodes.buffer(), .heap)
-            and system(),
+        graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
+            and modify(out_nodes),
 {
     let vin = [lhs, rhs];
     let vout = [ty];
@@ -801,11 +785,8 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.node_views()),
     outcomes
-        modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.node_views(), out_nodes.buffer(), .heap)
-            and system(),
+        graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
+            and modify(out_nodes),
 {
     let vin = [lhs, rhs];
     let vout = [bool_ty];
@@ -855,11 +836,8 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.node_views()),
     outcomes
-        modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.node_views(), out_nodes.buffer(), .heap)
-            and system(),
+        graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
+            and modify(out_nodes),
 {
     let vin = [val];
     let vout = [bool_ty];
@@ -910,11 +888,8 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.node_views()),
     outcomes
-        modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.node_views(), out_nodes.buffer(), .heap)
-            and system(),
+        graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
+            and modify(out_nodes),
 {
     let vin = [lhs, rhs];
     let vout = [bool_ty];
@@ -1545,12 +1520,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     var report = UnrollReport.EMPTY;
     report.loops_scanned = 1u32;
@@ -1596,12 +1566,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<
         alloc>(FlowErr, try_unroll_counted_theta(graph, theta_nid, factor, .config = config))
@@ -1616,12 +1581,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     var report = UnrollReport.EMPTY;
     let init_nodes = graph.node_count();
@@ -1697,12 +1657,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_unroll_counted_loops(graph, .config = config))
 }

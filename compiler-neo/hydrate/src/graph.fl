@@ -20,7 +20,7 @@ use luna_base.{
     str_as_bytes,
 }
 use luna_pipeline.DomainId;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -123,24 +123,14 @@ where
 
     pub fn try_push_artifact(*self, art: ManifestArtifact) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.entries_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.entries_view(), alloc),
     {
         self.entries.try_push(art)
     }
 
     pub fn push_artifact(*self, art: ManifestArtifact) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.entries_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.entries_view(), alloc),
     {
         deliver_alloc<alloc>(self.try_push_artifact(art))
     }
@@ -196,12 +186,7 @@ where
 
     pub fn try_push_inputs(*self, deps: Slice<HydrationNodeId>) -> ![AllocErr, HydrateErr] ExtraSlice
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(deps, .heap)
-                and write(.heap)
-                and kill(self.extra_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.extra_view(), alloc) and read(deps),
     {
         let start = self.inputs_extra.len();
         self.inputs_extra.try_reserve(deps.len())!;
@@ -216,24 +201,14 @@ where
 
     pub fn push_inputs(*self, deps: Slice<HydrationNodeId>) -> !DecideAllocErr(alloc) !HydrateErr ExtraSlice
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(deps, .heap)
-                and write(.heap)
-                and kill(self.extra_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.extra_view(), alloc) and read(deps),
     {
         deliver_domain_alloc<alloc>(HydrateErr, self.try_push_inputs(deps))
     }
 
     pub fn try_add_node(*self, op: HydrationOp) -> ![AllocErr, HydrateErr] HydrationNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.nodes_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.nodes_view(), alloc),
     {
         let id? = HydrationNodeId.from_index(self.nodes.len()) else {
             return error HydrateErr.BudgetExhausted;
@@ -244,24 +219,14 @@ where
 
     pub fn add_node(*self, op: HydrationOp) -> !DecideAllocErr(alloc) !HydrateErr HydrationNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.nodes_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.nodes_view(), alloc),
     {
         deliver_domain_alloc<alloc>(HydrateErr, self.try_add_node(op))
     }
 
     pub fn try_add_emit(*self, slot: EmitSlot) -> ![AllocErr, HydrateErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.emits_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.emits_view(), alloc),
     {
         return error HydrateErr.HydrationGraphCycle while slot.node.index() >= self.nodes.len();
         self.emits.try_push(slot)!;
@@ -269,12 +234,7 @@ where
 
     pub fn add_emit(*self, slot: EmitSlot) -> !DecideAllocErr(alloc) !HydrateErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.emits_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.emits_view(), alloc),
     {
         deliver_domain_alloc<alloc>(HydrateErr, self.try_add_emit(slot))
     }

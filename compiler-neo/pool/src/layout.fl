@@ -6,7 +6,7 @@
 use luna_base.{DeclId, ExtraSlice, deliver_domain_alloc}
 use pool.SemanticPool;
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use term_ids.{RawTermTag, Sort, TermId, TypeRef}
 use worlds.{DiscreteNiche, LayoutErr, LayoutWorld, NicheKind, TypeLayout}
@@ -107,6 +107,12 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         }
     }
 
+    pub spec fn invalidate_view(*self) -> MemoryView =
+        union_view(self.cache.buffer(), self.widths.buffer(), self.discrete_niches.buffer());
+
+    pub spec fn layout_outcomes(*self) -> MemoryEffect =
+        modify(self) and kill(self.cache_view()) and io_effect();
+
     pub spec fn cache_view(*self) -> MemoryView =
         union_view(
             self.members.buffer(),
@@ -126,18 +132,8 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     pub fn register_option_case(*self, core: TermId, .present: bool = true) -> !DecideAllocErr(alloc) void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(
-                    self.option_cases.buffer(),
-                    self.cache.buffer(),
-                    self.widths.buffer(),
-                    self.discrete_niches.buffer(),
-                    .heap,
-                    .external,
-                )
-                and system(),
+            realloc_effect(self, union_view(self.option_cases.buffer(), self.invalidate_view()), alloc)
+                and io_effect(),
     {
         let _ = self.option_cases.insert(core, present)!;
         self.cache.clear();
@@ -218,19 +214,12 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     ) -> !DecideAllocErr(alloc) void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(
-                    self.defs.buffer(),
-                    self.members.buffer(),
-                    self.cache.buffer(),
-                    self.widths.buffer(),
-                    self.discrete_niches.buffer(),
-                    .heap,
-                    .external,
-                )
-                and system(),
+            realloc_effect(
+                self,
+                union_view(self.defs.buffer(), self.members.buffer(), self.invalidate_view()),
+                alloc,
+            )
+                and io_effect(),
     {
         let res =
             self
@@ -256,19 +245,12 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     ) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(
-                    self.defs.buffer(),
-                    self.members.buffer(),
-                    self.cache.buffer(),
-                    self.widths.buffer(),
-                    self.discrete_niches.buffer(),
-                    .heap,
-                    .external,
-                )
-                and system(),
+            realloc_effect(
+                self,
+                union_view(self.defs.buffer(), self.members.buffer(), self.invalidate_view()),
+                alloc,
+            )
+                and io_effect(),
     {
         let range = ExtraSlice.from_range(self.members.len(), fields.len()).ok_or(AllocErr.OutOfMemory)!;
         self.members.try_reserve(fields.len())!;
@@ -694,12 +676,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
     pub fn try_layout_of(*self, core: TermId) -> ![AllocErr, LayoutErr] TypeLayout
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.cache_view(), .heap, .external)
-                and system(),
+        outcomes self.layout_outcomes(),
     {
         self.missing.* = null;
         self.missing_case.* = null;
@@ -712,12 +689,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
     pub fn layout_of(*self, core: TermId) -> !DecideAllocErr(alloc) !LayoutErr TypeLayout
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.cache_view(), .heap, .external)
-                and system(),
+        outcomes self.layout_outcomes(),
     {
         deliver_domain_alloc<alloc>(LayoutErr, self.try_layout_of(core))
     }
@@ -726,12 +698,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 impl LayoutWorld for PoolLayoutWorld {
     fn layout_of(*self, core: TermId) -> !LayoutErr TypeLayout
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.cache_view(), .heap, .external)
-                and system(),
+        outcomes self.layout_outcomes(),
     {
         deliver_domain_alloc<DefaultAllocator.default>(LayoutErr, self.try_layout_of(core))
     }

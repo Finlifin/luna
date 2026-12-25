@@ -2,6 +2,7 @@ use inference.InferTermId;
 use inference.{InferTerm, InferenceArena, MetaId}
 use luna_base.ItemRelSpan;
 use pool.{CODE_EXPR_UNSAFE_BIT, SemanticPool}
+use std.mem.DefaultAllocator;
 use std.prelude.*;
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
 use views.TermView;
@@ -367,12 +368,7 @@ unsafe impl Send for InternBatch {}
 impl Task for InternBatch {
     fn run(self, worker: usize) -> Control
     where
-        outcomes
-            modify(self.target)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.target.intern_view(), .heap)
-                and system(),
+        outcomes self.target.intern_outcomes(DefaultAllocator.default),
     {
         var local = PoolLocal.new();
         for i in 0u32..128u32 {

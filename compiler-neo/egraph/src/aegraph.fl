@@ -16,7 +16,7 @@ use luna_flow_ir.{FlowCmpKind, FlowOpKind}
 use luna_pipeline.IsaFeatureMask;
 use luna_pool.{TermId, TypeId}
 use soa_kit.{SoaRecord, SoaVec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -393,6 +393,12 @@ where
             self.scope_marks.storage_view(),
         );
 
+    pub spec fn mutate_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, self.gvn_all_views(), allocator);
+
+    pub spec fn mutate_view_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
+        realloc_effect(self, killed, allocator);
+
     pub fn new(
         .max_nodes: u32 = DEFAULT_AE_MAX_NODES,
         .active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
@@ -432,12 +438,7 @@ where
     -- 作用域 GVN 栈（随区域/支配树前序进入与退出；pop_scope O(popped) LIFO 精确还原哈希桶头）
     pub fn try_push_scope(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.scope_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.scope_view()),
     {
         self.scope_marks.try_push(self.gvn_entries.len())
     }
@@ -446,10 +447,8 @@ where
     where
         outcomes
             modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.scope_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
-                and system(),
+                and kill(self.scope_view(), self.gvn_view(), self.gvn_buckets_view())
+                and heap_effect(),
     {
         if self.scope_marks.pop() is mark? do {
             let cap = self.gvn_buckets.len();
@@ -465,12 +464,7 @@ where
 
     fn try_rehash_gvn(*self, target_cap: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_view(), self.gvn_buckets_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, union_view(self.gvn_view(), self.gvn_buckets_view())),
     {
         var buckets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
         for _ in 0usize..target_cap {
@@ -649,12 +643,7 @@ where
 
     pub fn try_add_const(*self, ty: TypeId, val: u64) -> ![AllocErr, EGraphErr] AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         if self.lookup_gvn(.const_int, .none, ty, null, null, null, val) is hit? do {
             return hit;
@@ -664,12 +653,7 @@ where
 
     pub fn try_add_param(*self, ty: TypeId, slot: u64) -> ![AllocErr, EGraphErr] AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         if self.lookup_gvn(.stack_slot, .none, ty, null, null, null, slot) is hit? do {
             return hit;
@@ -693,12 +677,7 @@ where
         src: AeNodeId,
     ) -> ![AllocErr, EGraphErr] AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         self.try_add_unary_data(op, sub, ty, src, 0u64)
     }
@@ -712,12 +691,7 @@ where
         data: u64,
     ) -> ![AllocErr, EGraphErr] AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         if self.lookup_gvn(op, sub, ty, src, null, null, data) is existing? do {
             return existing;
@@ -962,12 +936,7 @@ where
 
     fn try_append_pure_opt(*self, sub: AeSubOp, ty: TypeId, lhs: AeNodeId, rhs: ?AeNodeId) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         var l = lhs;
         var r = rhs;
@@ -992,12 +961,7 @@ where
 
     fn try_add_const_opt(*self, ty: TypeId, val: u64) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         self.try_add_const(ty, val) match {
             id! => id,
@@ -1008,12 +972,7 @@ where
     -- 规则 A: 精确位宽常量折叠（wrapping 语义 + 按 ty 位宽掩码截断，仅无符号折叠 udiv/urem）
     fn try_fold_const_binary(*self, sub: AeSubOp, ty: TypeId, c_lhs: ?u64, c_rhs: ?u64) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let raw_a? = c_lhs else { return null; }
         let raw_b? = c_rhs else { return null; }
@@ -1040,12 +999,7 @@ where
 
     fn try_rewrite_mul_const(*self, ty: TypeId, x: AeNodeId, c_val: u64) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         if pow2_shift_u64(c_val) is sh_amt? do {
             let sh_c? = self.try_add_const_opt(ty, sh_amt.as(u64)) else { return null; }
@@ -1070,12 +1024,7 @@ where
         c_rhs: ?u64,
     ) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         if is_sub {
             when {
@@ -1161,12 +1110,7 @@ where
 
     fn try_rewrite_mul_reassoc(*self, ty: TypeId, side_id: AeNodeId, c2_raw: u64) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let ty_mask? = type_all_ones_mask(ty) else { return null; }
         let c2 = bit_and(c2_raw, ty_mask);
@@ -1231,12 +1175,7 @@ where
         c_rhs: ?u64,
     ) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         when {
             c_rhs == 0u64 or c_lhs == 0u64 => return self.try_add_const_opt(ty, 0u64),
@@ -1261,12 +1200,7 @@ where
 
     fn try_rewrite_udiv_urem(*self, sub: AeSubOp, ty: TypeId, lhs: AeNodeId, c_rhs: ?u64) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let is_udiv = sub.code() == AeSubOp.int_udiv.code();
         if c_rhs == 1u64 {
@@ -1293,12 +1227,7 @@ where
         all_ones: ?u64,
     ) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let cl? = cand_row.lhs else { return null; }
         if cand_row.sub_op.code() == AeSubOp.bit_not.code() {
@@ -1326,12 +1255,7 @@ where
         mask_c: u64,
     ) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let inner_x? = lr.lhs else { return null; }
         let inner_r? = lr.rhs else { return null; }
@@ -1361,12 +1285,7 @@ where
         c_rhs: ?u64,
     ) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let all_ones = type_all_ones_mask(ty);
         let rhs_all_ones = if c_rhs is rv? do { all_ones == rv } else { false }
@@ -1416,12 +1335,7 @@ where
         c_rhs: ?u64,
     ) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let all_ones = type_all_ones_mask(ty);
         let hit_all_ones = if all_ones is ao? do { c_rhs == ao or c_lhs == ao } else { false }
@@ -1509,12 +1423,7 @@ where
         c_rhs: ?u64,
     ) -> ?AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         when {
             lhs.raw_u32() == rhs.raw_u32() => return self.try_add_const_opt(ty, 0u64),
@@ -1571,12 +1480,7 @@ where
         rhs: AeNodeId,
     ) -> ![AllocErr, EGraphErr] AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         self.try_add_binary_data(op, sub, ty, lhs, rhs, 0u64)
     }
@@ -1591,12 +1495,7 @@ where
         data: u64,
     ) -> ![AllocErr, EGraphErr] AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         -- 0. 规范化操作数次序（仅对严格可交换整数/位运算与整数比较生效，绝不重排浮点！）
         var l = lhs;
@@ -1765,12 +1664,7 @@ where
         data: u64,
     ) -> ![AllocErr, EGraphErr] AeNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.gvn_all_views(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         if self.lookup_gvn(op, sub, ty, lhs, rhs, extra, data) is existing? do {
             return existing;

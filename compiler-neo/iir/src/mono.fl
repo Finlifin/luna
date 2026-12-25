@@ -308,10 +308,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
     where
         outcomes
             modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage(), .heap)
-                and system(),
+                and kill(self.storage())
+                and heap_effect()
+                and read(.external)
+                and write(.external),
     {
         let _ = self.skip_physical.insert(key, 1u8);
     }
@@ -320,10 +320,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
     where
         outcomes
             modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage(), .heap)
-                and system(),
+                and kill(self.storage())
+                and heap_effect()
+                and read(.external)
+                and write(.external),
     {
         self.skip_physical.try_reserve(cap)! {
             _ => {},
@@ -702,24 +702,20 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         .carriers: ?Slice<TypeRef> = null,
     ) -> !MonoErr Instance
     where
-        outcomes
-            modify(self, fc)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage(), fc.decls, fc.pool, .heap, .external)
-                and system(),
+        outcomes modify(self, fc) and kill(self.storage(), fc.decls, fc.pool) and io_effect(),
     {
         let loaded = fc.body_or_load(decl)! {
             _ => return error MonoErr.MissingBody,
         }
         let guard = loaded.ok_or(MonoErr.MissingBody)!;
         let empty = Vec<TypeRef>.new();
-        self.enqueue(
-            guard.view(),
-            arguments.unwrap_or(empty.as_slice()),
-            RuntimeEnvId.empty,
-            .carriers = carriers,
-        )
+        self
+            .enqueue(
+                guard.view(),
+                arguments.unwrap_or(empty.as_slice()),
+                RuntimeEnvId.empty,
+                .carriers = carriers,
+            )
     }
 }
 

@@ -385,12 +385,7 @@ impl SlidingMmapPool {
         length: usize,
     ) -> ![AllocErr, HydrateErr] usize
     where
-        outcomes
-            modify(self, file)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.windows.buffer(), .heap, .external)
-                and system(),
+        outcomes modify(self, file) and kill(self.windows.buffer()) and io_effect(),
     {
         if self.windows.len() >= self.max_windows.* {
             let _ = self.windows.remove(0usize);
@@ -426,12 +421,7 @@ impl SlidingMmapPool {
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.windows.sub_view(0usize, self.windows.length()), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.windows.live_view()) and heap_effect(),
     {
         self.windows.clear();
     }

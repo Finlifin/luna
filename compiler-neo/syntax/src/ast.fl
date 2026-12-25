@@ -14,7 +14,7 @@ use luna_base.{Digest128, ExtraSlice, FnModifiers, ItemRelSpan, SymId, Visibilit
 use luna_lex.{TokenId, TokenKind}
 use soa_kit.{SoaRecord, SoaVec}
 use source_map.{FileId, SourceMap}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -510,12 +510,7 @@ where
         last_tok: TokenId,
     ) -> !AllocErr AstId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.hot.buffer(), self.cold.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.hot.buffer(), self.cold.buffer()), alloc),
     {
         let idx = self.hot.len();
         return error AllocErr.OutOfMemory while idx >= u32.MAX.as(usize);
@@ -542,12 +537,7 @@ where
         last_tok: TokenId,
     ) -> !DecideAllocErr(alloc) AstId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.hot.buffer(), self.cold.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.hot.buffer(), self.cold.buffer()), alloc),
     {
         deliver_alloc<alloc>(self.try_push_node(tag, data, span, first_tok, last_tok))
     }

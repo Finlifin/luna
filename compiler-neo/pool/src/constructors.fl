@@ -65,12 +65,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) ?TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local),
     {
         return null while width == 0u16;
         let shape = IntegerShape { width: width, signed: signed }
@@ -231,12 +226,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         .local: ?*PoolLocal = null,
     ) -> ![AllocErr, PoolErr] TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(words, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local) and read(words),
     {
         if local is cursor? do {
             return error PoolErr.InvalidLane while cursor.pool_session.* != 0u64
@@ -286,12 +276,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) !PoolErr TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(words, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local) and read(words),
     {
         deliver_domain_alloc<alloc>(PoolErr, self.try_intern_checked(tag, data, words, .local = local))
     }
@@ -303,12 +288,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         .local: ?*PoolLocal = null,
     ) -> !AllocErr TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(errors, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local) and read(errors),
     {
         return result while errors.is_empty();
         var words = Vec<u32, .A = A, .allocator = alloc>.new();
@@ -372,12 +352,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(errors, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local) and read(errors),
     {
         deliver_alloc<alloc>(self.try_error_result(result, errors, .local = local))
     }
@@ -390,12 +365,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         .local: ?*PoolLocal = null,
     ) -> !AllocErr TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(args, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local) and read(args),
     {
         var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(args.len() + 4usize)!;
         words.try_push(result.raw_u32())!;
@@ -416,12 +386,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(args, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local) and read(args),
     {
         deliver_alloc<alloc>(self.try_effect_result(result, op, args, .local = local))
     }

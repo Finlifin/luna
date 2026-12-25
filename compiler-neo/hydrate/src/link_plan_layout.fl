@@ -364,7 +364,7 @@ fn assign_relative_section_offsets(
 
 fn push_dyn_entry(out: *Vec<u8>, tag: u64, val: u64) -> !AllocErr void
 where
-    outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+    outcomes modify(out) and kill(out.buffer()) and heap_effect(),
 {
     push_u64_le(out, tag)!;
     push_u64_le(out, val)!;

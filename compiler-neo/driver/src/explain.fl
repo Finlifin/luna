@@ -27,18 +27,17 @@ unsafe impl Send for Entry {}
 unsafe impl Sync for Entry {}
 
 impl AsCell for Entry {
-    spec fn as_cell(self) -> verification.MemoryView =
-        verification
-            .union_view(
-                self.stage,
-                self.name,
-                self.title,
-                self.summary,
-                self.details,
-                self.bad,
-                self.good,
-                self.related,
-            );
+    spec fn as_cell(self) -> MemoryView =
+        union_view(
+            self.stage,
+            self.name,
+            self.title,
+            self.summary,
+            self.details,
+            self.bad,
+            self.good,
+            self.related,
+        );
 }
 
 static ENTRIES: Array<Entry, 188> =

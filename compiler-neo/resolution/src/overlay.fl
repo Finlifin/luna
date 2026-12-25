@@ -11,7 +11,7 @@ use luna_body_ir.WitnessKind;
 use luna_fcu.{BLANKET, Fcu, FlimgErr, ImplEntry, ImplPhase, NAMED}
 use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, TermId, TypeRef}
 use protocols.{Protocol, Registration}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use two_phase.phase_of;
 
@@ -128,13 +128,7 @@ where
 
     pub fn rollback(*self, mark: OverlayMark)
     where
-        outcomes
-            modify(self)
-                and kill(self.state_view())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.state_view()) and heap_effect(),
     {
         while self.bindings.len() > mark.binding_len {
             let old = self.bindings.pop().unwrap();
@@ -154,24 +148,14 @@ where
 
     pub fn push_local_impl(*self, value: LocalImplEntry) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.state_view(), alloc),
     {
         self.local_impls.push(value)
     }
 
     pub fn mount_named_impl(*self, value: DeclId) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.state_view(), alloc),
     {
         self.mounted_named.push(value)
     }
@@ -184,12 +168,7 @@ where
         .args: Slice<TypeRef> = Slice<TypeRef>.empty(),
     ) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(args, .heap)
-                and write(.heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.state_view(), alloc) and read(args),
     {
         let range = ExtraSlice.new(self.arguments.len().as(u32), args.len().as(u32)).unwrap();
         self.assumptions.reserve(1usize)!;
@@ -200,12 +179,7 @@ where
 
     pub fn register(*self, key: Protocol, decl: DeclId) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.state_view(), alloc),
     {
         let slot = key.bucket();
         let index = self.bindings.len();
@@ -225,7 +199,7 @@ where
     }
 
     fn collect(*self, fcu: *Fcu, id: DeclId, head: ?TermId) -> !FlimgErr Candidates {
-        var output = Candidates {};
+        var output = Candidates {}
         let parallel = self.lookup(.comptime_trait(id));
         for layer in 0u8..4u8 {
             self.append_layer(fcu, id, parallel, head, layer, output.ref)!;
@@ -253,8 +227,12 @@ where
         let staged? = parallel else { return; }
         let split = output.len();
         self.candidates(fcu, staged, head, layer, output)!;
-        for i in first..split { output.set_phase(i, ImplPhase.runtime, null); }
-        for i in split..output.len() { output.set_phase(i, ImplPhase.compile_time, id); }
+        for i in first..split {
+            output.set_phase(i, ImplPhase.runtime, null);
+        }
+        for i in split..output.len() {
+            output.set_phase(i, ImplPhase.compile_time, id);
+        }
     }
 
     fn candidates(
@@ -495,24 +473,26 @@ test paired_candidates_preserve_order_across_layers_and_reuse {
     let staged = DeclId.new(11u32).unwrap();
     let sub = TypeRef.pure_core(TermId.ty_bool);
     for i in 0u32..3u32 {
-        world.push_local_impl(
-            LocalImplEntry {
-                local_id: i + 4u32,
-                trait_decl: if i == 1u32 { staged } else { iface },
+        world
+            .push_local_impl(
+                LocalImplEntry {
+                    local_id: i + 4u32,
+                    trait_decl: if i == 1u32 { staged } else { iface },
+                    subject: sub,
+                    phase: .runtime_phase,
+                },
+            );
+    }
+    world
+        .push_assumption(
+            CallerAssumption {
+                assumption_id: 9u32,
+                trait_decl: staged,
                 subject: sub,
                 phase: .runtime_phase,
             },
         );
-    }
-    world.push_assumption(
-        CallerAssumption {
-            assumption_id: 9u32,
-            trait_decl: staged,
-            subject: sub,
-            phase: .runtime_phase,
-        },
-    );
-    var choices = Candidates {};
+    var choices = Candidates {}
     world.append_layer(unit.ref, iface, staged, sub.core, 0u8, choices.ref).unwrap();
     std.panic.assert_eq(choices.len(), 3usize);
     std.panic.assert(choices.get(0usize).unwrap().kind matches .local_impl(6u32));

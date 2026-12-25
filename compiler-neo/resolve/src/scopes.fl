@@ -36,7 +36,7 @@ use preludes.Provider;
 use source_map.{FileId, SourceMap}
 use std.fs.File;
 use std.io.Reader;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
 use std.os.linux;
 use std.prelude.*;
 use std.sync.{Arc, OnceLock, Send, Sync}
@@ -484,11 +484,11 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     pub fn lookup(*self, module: ModuleId, name: SymId) -> !DecideAllocErr(alloc) !ResolveErr ?BindingTarget
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.negative_deps.buffer(), self.negative_deps.positions_view(), .heap)
-                and system(),
+            realloc_effect(
+                self,
+                union_view(self.negative_deps.buffer(), self.negative_deps.positions_view()),
+                alloc,
+            ),
     {
         deliver_domain_alloc<alloc>(ResolveErr, self.try_lookup(module, name))
     }
@@ -496,11 +496,11 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     pub fn try_lookup(*self, module: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?BindingTarget
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.negative_deps.buffer(), self.negative_deps.positions_view(), .heap)
-                and system(),
+            realloc_effect(
+                self,
+                union_view(self.negative_deps.buffer(), self.negative_deps.positions_view()),
+                alloc,
+            ),
     {
         let slot? = self.lexical(module, name)! else { return null; }
         slot.entry.target
@@ -835,7 +835,7 @@ impl FlresFileTable {
 
     fn intern_file(*self, fid: FileId, sources: *SourceMap, strings: *FlresStringTable) -> !FlresErr u32
     where
-        requires separated(self, strings) and separated(sources, strings) and separated(self, sources),
+        requires separated(self, union_view(strings, sources)) and separated(sources, strings),
     {
         let name? = sources.name(fid) else { return error FlresErr.InvalidRecord; }
         let path_sym = strings.intern_text(name);
@@ -866,12 +866,9 @@ fn write_diag_span(
 ) -> !FlresErr void
 where
     requires
-        separated(w, files)
-            and separated(w, strs)
-            and separated(w, sources)
-            and separated(files, strs)
-            and separated(sources, strs)
-            and separated(files, sources),
+        separated(w, union_view(files, strs, sources))
+            and separated(files, union_view(strs, sources))
+            and separated(sources, strs),
 {
     w.put_u32(files.intern_file(span.file, sources, strs)!);
     w.put_u32(span.start);
@@ -894,12 +891,9 @@ fn write_opt_diag_span(
 ) -> !FlresErr void
 where
     requires
-        separated(w, files)
-            and separated(w, strs)
-            and separated(w, sources)
-            and separated(files, strs)
-            and separated(sources, strs)
-            and separated(files, sources),
+        separated(w, union_view(files, strs, sources))
+            and separated(files, union_view(strs, sources))
+            and separated(sources, strs),
 {
     span match {
         s? => {
@@ -1361,12 +1355,7 @@ impl FlresMeta {
     -- digest must match the index already consumed by this session.
     pub fn load_templates(*self, path: str, jobs: u16) -> !FlresErr void
     where
-        outcomes
-            modify(self)
-                and read(path, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.template_words.buffer(), .heap, .external)
-                and system(),
+        outcomes modify(self) and read(path) and kill(self.template_words.buffer()) and io_effect(),
     {
         let range? = self.deferred_template.* else { return; }
         var file = File.open_str(path)! {
@@ -1399,12 +1388,7 @@ pub fn decode_flres(
     .defer_templates: bool = false,
 ) -> !FlresErr FlresBundle
 where
-    outcomes
-        modify(sources, strings)
-            and read(bytes, .heap, .external)
-            and write(.heap, .external)
-            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
-            and system(),
+    outcomes strings.intern_io_outcomes() and modify(sources) and read(bytes) and kill(sources.buffer()),
 {
     -- Verify the sealed index before allocating from untrusted counts.
     return error FlresErr.Truncated while bytes.len() < 120usize;
@@ -1825,12 +1809,7 @@ pub fn read_flres_file(
     .defer_templates: bool = false,
 ) -> !FlresErr FlresBundle
 where
-    outcomes
-        modify(sources, strings)
-            and read(path, .heap, .external)
-            and write(.heap, .external)
-            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
-            and system(),
+    outcomes strings.intern_io_outcomes() and modify(sources) and read(path) and kill(sources.buffer()),
 {
     -- Published cache files are immutable and replaced by rename.
     -- Size and read the same descriptor, reserving once for ordinary

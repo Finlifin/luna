@@ -18,7 +18,7 @@ use errors.EGraphErr;
 use ids.{EClassId, ENodeId}
 use luna_flow_ir.FlowOpKind;
 use slotted.{ENodeRow, SlottedEGraph}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -253,12 +253,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(chosen, roots, .heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(eg) and alloc_effect(alloc) and read(chosen, roots),
 {
     let n_cls = eg.class_count();
 
@@ -341,12 +336,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(chosen, .heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(eg) and alloc_effect(alloc) and read(chosen),
 {
     let single = [root];
     verify_effectful_extraction_multi(eg, chosen, single.as_slice())
@@ -370,18 +360,14 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    spec fn color_view(*self) -> MemoryView = self.color.sub_view(0usize, self.color.length());
+    spec fn color_view(*self) -> MemoryView = self.color.live_view();
 
     spec fn touched_view(*self) -> MemoryView = self.touched.storage_view();
 
     spec fn stack_view(*self) -> MemoryView = self.stack.storage_view();
 
     spec fn all_views(*self) -> MemoryView =
-        union_view(
-            self.color.sub_view(0usize, self.color.length()),
-            self.touched.storage_view(),
-            self.stack.storage_view(),
-        );
+        union_view(self.color.live_view(), self.touched.storage_view(), self.stack.storage_view());
 
     fn try_with_classes(n: usize) -> !AllocErr Self {
         var color = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!;
@@ -397,8 +383,7 @@ where
 
     fn reset(*self)
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.all_views(), .heap) and system(),
+        outcomes modify(self) and kill(self.all_views()) and heap_effect(),
     {
         for ti in 0usize..self.touched.len() {
             let idx = self.touched[ti].*.as(usize);
@@ -427,16 +412,14 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(eg, scratch, use_counts_out, reachable_order_out, A.as(Allocator).alloc_state_view(alloc))
-            and read(chosen, roots, .heap)
-            and write(.heap)
+        modify(eg, scratch, use_counts_out, reachable_order_out)
+            and alloc_effect(alloc)
+            and read(chosen, roots)
             and kill(
                 scratch.all_views(),
                 use_counts_out.storage_view(),
                 reachable_order_out.storage_view(),
-                .heap,
-            )
-            and system(),
+            ),
 {
     let n = eg.class_count();
     scratch.reset();
@@ -546,12 +529,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(eg) and alloc_effect(alloc),
 {
     let n = eg.class_count();
     var chosen = Vec<?ENodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
@@ -594,12 +572,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(roots, .heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(eg) and alloc_effect(alloc) and read(roots),
 {
     let n = eg.class_count();
     return error EGraphErr.InvalidClassId while roots.is_empty();
@@ -920,12 +893,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(eg) and alloc_effect(alloc),
 {
     let single = [root];
     try_extract_statewalk_dp_multi(eg, single.as_slice(), cfg)

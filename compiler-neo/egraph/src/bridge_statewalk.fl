@@ -55,7 +55,7 @@ use luna_pipeline.IsaFeatureMask;
 use luna_pool.TypeId;
 use slotted.{AppliedId, SlottedEGraph}
 use statewalk_dp.{StatewalkExtractorConfig, try_extract_statewalk_dp_multi}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, realloc_effect}
 use std.prelude.*;
 
 struct SwCandidate {
@@ -135,12 +135,7 @@ where
 
     fn try_rehash(*self, target_cap: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.facts.sub_view(0usize, self.facts.length()), self.buckets.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.facts.live_view(), self.buckets.buffer()), alloc),
     {
         var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
         for _ in 0usize..target_cap {
@@ -163,12 +158,7 @@ where
 
     fn try_push_fact(*self, fact: ActiveMemFact) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.all_views(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.all_views(), alloc),
     {
         let cap = self.buckets.len();
         if cap == 0usize {
@@ -226,8 +216,7 @@ where
 
     fn clobber_all(*self)
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.all_views(), .heap) and system(),
+        outcomes modify(self) and kill(self.all_views()) and heap_effect(),
     {
         let cap = self.buckets.len();
         for li in 0usize..self.live_indices.len() {
@@ -273,11 +262,9 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, eg, val_to_app, val_remap, A.as(Allocator).alloc_state_view(alloc))
-            and read(val_remap.buckets_view(), val_remap.entries_view(), .heap)
-            and write(.heap)
-            and kill(eg.core_views(), val_to_app.all_views(), .heap)
-            and system(),
+        eg.mutate_view_outcomes(alloc, union_view(eg.core_views(), val_to_app.all_views()))
+            and modify(graph, val_to_app, val_remap)
+            and read(val_remap.buckets_view(), val_remap.entries_view()),
 {
     let v = FlowValId.new(val_remap.resolve_transitive(raw_v.raw_u32())).unwrap_or(raw_v);
     if val_to_app.get(v.raw_u32()) is hit? do {
@@ -320,11 +307,13 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, eg, val_to_app, val_to_const, val_remap, A.as(Allocator).alloc_state_view(alloc))
-            and read(val_remap.buckets_view(), val_remap.entries_view(), .heap)
-            and write(.heap)
-            and kill(eg.core_views(), val_to_app.all_views(), val_to_const.data_views(), .heap)
-            and system(),
+        eg
+            .mutate_view_outcomes(
+                alloc,
+                union_view(eg.core_views(), val_to_app.all_views(), val_to_const.data_views()),
+            )
+            and modify(graph, val_to_app, val_to_const, val_remap)
+            and read(val_remap.buckets_view(), val_remap.entries_view()),
 {
     if hot.op.code() == FlowOpKind.const_int.code() and not hot.flags.is_packet {
         let app_c = eg.try_add_const(hot.result_ty, hot.data)!;
@@ -990,10 +979,9 @@ where
     quote alloc: lift *A,
     outcomes
         modify(graph, db, table)
-            and read(db.separated_view(), db.sep_buckets_view(), db.sep_next_view(), .heap)
-            and write(.heap)
-            and kill(table.all_views(), .heap)
-            and system(),
+            and read(db.separated_view(), db.sep_buckets_view(), db.sep_next_view())
+            and kill(table.all_views())
+            and heap_effect(),
 {
     let n_sin = pkt.state_in.len_usize();
     let n_sout = pkt.state_out.len_usize();
@@ -1132,11 +1120,13 @@ where
     quote alloc: lift *A,
     requires separated(pre_nodes, graph.node_views()),
     outcomes
-        modify(graph, pre_nodes, mat_memo, eg, cls_to_live_val, A.as(Allocator).alloc_state_view(alloc))
-            and read(chosen_nodes, cls_to_live_val.vals_view(), .heap)
-            and write(.heap)
-            and kill(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views(), .heap)
-            and system(),
+        graph
+            .mutate_view_outcomes(
+                alloc,
+                union_view(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views()),
+            )
+            and modify(pre_nodes, mat_memo, eg, cls_to_live_val)
+            and read(chosen_nodes, cls_to_live_val.vals_view()),
 {
     let root_c = eg.find(child_cls);
     if cls_to_live_val.get(root_c.index()) is live_raw? do {
@@ -1220,11 +1210,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(eg, live_after_sat, mat_memo, A.as(Allocator).alloc_state_view(alloc))
-            and read(mat_memo.entries_view(), .heap)
-            and write(.heap)
-            and kill(live_after_sat.data_views(), .heap)
-            and system(),
+        modify(eg, live_after_sat, mat_memo)
+            and alloc_effect(alloc)
+            and read(mat_memo.entries_view())
+            and kill(live_after_sat.data_views()),
 {
     for mi in 0usize..mat_memo.len() {
         if mat_memo.entry_at(mi) is (cls_raw, fv_raw)? do {
@@ -1311,12 +1300,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     var stats = FlowRewriteStats.ZERO;
     var val_remap = ScopedU32ToU32Map<.A = A, .allocator = alloc>.new();
@@ -2114,12 +2098,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
     let res = try_apply_statewalk_body(graph, budget, extract_cfg, active_features);
@@ -2145,12 +2124,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(
         EGraphErr,

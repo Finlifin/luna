@@ -6,7 +6,7 @@
 use ids.{CguAtomId, DomainId, HydrateGroupId}
 use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, ModuleId, PackageId, SymId}
 use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -274,12 +274,7 @@ where
         .uses_capturing_effect: bool = false,
     ) -> !AllocErr CguAtomId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.atoms_view(), self.buckets_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.atoms_view(), self.buckets_view()), alloc),
     {
         if self.find_by_key(key) is existing? do {
             return existing;
@@ -331,12 +326,7 @@ where
         .uses_capturing_effect: bool = false,
     ) -> !DecideAllocErr(alloc) CguAtomId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.atoms_view(), self.buckets_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.atoms_view(), self.buckets_view()), alloc),
     {
         deliver_alloc<alloc>(
             self
@@ -360,12 +350,7 @@ where
     -- so downstream parallel execution is 100% independent of discovery order.
     pub fn canonicalize(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.atoms_view(), self.buckets_view(), .heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.atoms_view(), self.buckets_view()) and io_effect(),
     {
         self.atoms.as_slice().sort_unstable_by(|a, b| a.key.cmp(b.key));
         for bi in 0usize..self.buckets.len() {

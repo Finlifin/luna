@@ -137,12 +137,7 @@ impl MetaSession {
 
     pub fn add_input(*self, value: ?PatternConstant) -> !ComptimeErr u32
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.inputs.buffer(), .heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.inputs.buffer()) and io_effect(),
     {
         let id = self.index(self.inputs.len())!;
         self.inputs.push(value);
@@ -151,12 +146,7 @@ impl MetaSession {
 
     pub fn add_binding(*self, t: TypeRef) -> !ComptimeErr u32
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.bindings.buffer(), .heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.bindings.buffer()) and io_effect(),
     {
         let id = self.index(self.bindings.len())!;
         self.bindings.push(t);
@@ -171,12 +161,7 @@ impl MetaSession {
 
     pub fn wrap(*self, code: CodeWitness) -> !ComptimeErr u32
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.fragments.buffer(), .heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.fragments.buffer()) and io_effect(),
     {
         return error ComptimeErr.InvalidQuote while code.is_pattern;
         let result = TypeRef.pure_core(code.result);

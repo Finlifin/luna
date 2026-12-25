@@ -23,7 +23,7 @@ use luna_base.{DeclId, ExtraSlice, StableHasher, SymId}
 use readonly.ReadonlyLane;
 use runtime_env.{OpenInstanceKey, RuntimeAtom}
 use slice_table.SliceTable;
-use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
 use std.sync.{AtomicU64, Mutex, RwLock}
@@ -88,8 +88,27 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     -- Insertion can grow a shard map or install new 16K slab chunks.
     -- Existing chunks and pages stay at stable addresses until drop.
-    pub spec fn intern_view(*self) -> MemoryView =
-        union_view(self.shards.sub_view(0usize, self.shards.length()), self.local'cell);
+    pub spec fn intern_view(*self) -> MemoryView = union_view(self.shards.live_view(), self.local'cell);
+
+    pub spec fn intern_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, self.intern_view(), allocator) and read(.external) and write(.external);
+
+    pub spec fn intern_local_outcomes(*self, allocator: *A, local: ?*PoolLocal) -> MemoryEffect =
+        self.intern_outcomes(allocator) and modify(local'reach);
+
+    pub spec fn bindings_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, self.bindings_view(), allocator) and io_effect();
+
+    pub spec fn mount_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, union_view(self.mounted_view(), self.intern_view()), allocator)
+            and io_effect();
+
+    pub spec fn write_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, union_view(self.bindings_view(), self.intern_view()), allocator)
+            and io_effect();
+
+    pub spec fn substitute_outcomes(*self, allocator: *A, local: ?*PoolLocal) -> MemoryEffect =
+        self.write_outcomes(allocator) and modify(local'reach);
 
     pub fn session_id(*self) -> u64 = self.session.*;
 
@@ -147,12 +166,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     pub fn mount_readonly_image(*self, incoming: ReadonlyLane) -> ![AllocErr, PoolErr] MountedHandle
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.mounted_view(), self.intern_view(), .heap, .external)
-                and system(),
+        outcomes self.mount_outcomes(alloc),
     {
         var image = incoming;
         for i in 0usize..image.imports.len() {
@@ -615,12 +629,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         .local: ?*PoolLocal = null,
     ) -> !AllocErr TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(words, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local) and read(words),
     {
         self.insert_term(tag, data, words, local)! {
             AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
@@ -671,12 +680,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(words, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local) and read(words),
     {
         deliver_alloc<alloc>(self.try_intern(tag, data, words, .local = local))
     }
@@ -689,12 +693,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         .local: ?*PoolLocal = null,
     ) -> !AllocErr TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local),
     {
         self.try_intern(tag, payload, Slice<u32>.empty(), .local = local)
     }
@@ -706,12 +705,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local),
     {
         deliver_alloc<alloc>(self.try_alloc_term(tag, payload, .local = local))
     }
@@ -724,12 +718,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         .local: ?*PoolLocal = null,
     ) -> !AllocErr TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(args, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local) and read(args),
     {
         if args.is_empty() {
             if tag == RawTermTag.nominal {
@@ -756,12 +745,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) TermId
     where
-        outcomes
-            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(args, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_local_outcomes(alloc, local) and read(args),
     {
         deliver_alloc<alloc>(self.try_application(tag, head, args, .local = local))
     }
@@ -812,12 +796,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     pub fn try_code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !AllocErr TermId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_outcomes(alloc),
     {
         return id while self.tag_of(id) != RawTermTag.contextual_code
             or self.code_expr_is_unsafe(id) == is_unsafe;
@@ -838,12 +817,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     pub fn code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !DecideAllocErr(alloc) TermId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.intern_view(), .heap)
-                and system(),
+        outcomes self.intern_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_code_expr_with_safety(id, is_unsafe))
     }

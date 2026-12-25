@@ -38,7 +38,7 @@ use magic_div.{
     verify_magic_u64_edges,
 }
 use slotted.{AppliedId, ENodeRow, SlottedEGraph, SmallSlotMap}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -213,6 +213,9 @@ where
             self.purity_slot.storage_view(),
         );
 
+    pub spec fn mutate_view_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
+        realloc_effect(self, killed, allocator);
+
     pub fn new() -> Self {
         Self {
             bit_ranges: Vec<BitRangeFact, .A = A, .allocator = alloc>.new(),
@@ -229,12 +232,7 @@ where
 
     pub fn try_assert_bit_range(*self, fact: BitRangeFact) -> ![AllocErr, EGraphErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.bit_range_views(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.bit_range_views()),
     {
         let idx = fact.class_id.index();
         if idx < self.bit_range_slot.len() {
@@ -285,12 +283,7 @@ where
 
     pub fn try_assert_pattern_domain(*self, fact: PatternDomainFact) -> ![AllocErr, EGraphErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.pattern_domain_views(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.pattern_domain_views()),
     {
         let idx = fact.class_id.index();
         if idx < self.pattern_domain_slot.len() {
@@ -325,11 +318,7 @@ where
     fn try_rehash_separated(*self, target_cap: usize) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.sep_buckets_view(), self.sep_next_view(), .heap)
-                and system(),
+            self.mutate_view_outcomes(alloc, union_view(self.sep_buckets_view(), self.sep_next_view())),
     {
         var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
         for _ in 0usize..target_cap {
@@ -348,12 +337,7 @@ where
 
     pub fn try_assert_separated(*self, a: u32, b: u32) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.separated_views(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.separated_views()),
     {
         let lo = if a < b { a } else { b }
         let hi = if a < b { b } else { a }
@@ -392,12 +376,7 @@ where
 
     pub fn try_assert_purity(*self, cid: EClassId, purity: PurityTier) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.purity_views(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.purity_views()),
     {
         let idx = cid.index();
         if idx < self.purity_slot.len() {
@@ -436,12 +415,7 @@ where
         eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, EGraphErr] void
     where
-        outcomes
-            modify(self, eg, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.domain_views(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.domain_views()) and modify(eg),
     {
         let n_cls = eg.class_count();
         var new_br = Vec<BitRangeFact, .A = A, .allocator = alloc>.new();
@@ -577,12 +551,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     eg.try_add_node(.int_binary, sub, ty, lhs, rhs, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO)
 }
@@ -677,12 +646,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     var m_val: u64 = 0u64;
     var sh_u8: u8 = 0u8;
@@ -754,12 +718,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     if bw == 32u32 {
         let d32 = rv.as(u32)'bitvec.as(i32);
@@ -847,12 +806,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     return 0u32 while eg.find(target.class_id).raw_u32() == pc.raw_u32();
     let _ = eg.try_union_applied(p_app, target)!;
@@ -869,12 +823,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     eg.try_add_node(.int_binary, sub, ty, lhs, null, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO)
 }
@@ -891,12 +840,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), db.bit_range_views(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     if class_const_val(eg, l_root) is raw_a? do {
         if type_all_ones_mask(ty) is ty_mask? do {
@@ -937,12 +881,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), db.bit_range_views(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     let raw_a? = eff_l else { return (false, 0u32); }
     let raw_b? = eff_r else { return (false, 0u32); }
@@ -984,12 +923,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     if pow2_shift_u64(c_val) is sh_amt? do {
         let sh_c = eg.try_add_const(ty, sh_amt.as(u64))!;
@@ -1020,12 +954,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
     let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
@@ -1065,12 +994,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
     let c2 = bit_and(c2_raw, ty_mask);
@@ -1131,12 +1055,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     let is_udiv = row.sub_op.code() == AeSubOp.int_udiv.code();
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
@@ -1187,12 +1106,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     let is_sdiv = row.sub_op.code() == AeSubOp.int_sdiv.code();
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
@@ -1233,12 +1147,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     let bit_len? = cont_low_mask_len(mask_c) else { return 0u32; }
     let bw? = bit_width_of_ty(ty) else { return 0u32; }
@@ -1276,12 +1185,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     let scrow? = eg.class_row(side_root) else { return 0u32; }
     var added: u32 = 0u32;
@@ -1329,12 +1233,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), db.bit_range_views(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     var added: u32 = 0u32;
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
@@ -1390,12 +1289,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     let bw? = bit_width_of_ty(ty) else { return 0u32; }
     let w64 = bw.as(u64);
@@ -1444,12 +1338,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
     let c2 = bit_and(c2_raw, ty_mask);
@@ -1536,12 +1425,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     let is_sub = row.sub_op.code() == AeSubOp.int_sub.code();
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
@@ -1587,12 +1471,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc),
 {
     let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
     let c2 = bit_and(c2_raw, ty_mask);
@@ -1689,12 +1568,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), db.bit_range_views(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     var added: u32 = 0u32;
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
@@ -1809,12 +1683,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), db.bit_range_views(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     let cc_raw = row.imm.as(u32);
     if l_root.raw_u32() == r_root.raw_u32() and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots) {
@@ -1851,12 +1720,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(eg.state_view(), db.domain_views(), .heap)
-            and system(),
+    outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.domain_views()),
 {
     var iters: u16 = 0u16;
     var rewrites: u32 = 0u32;

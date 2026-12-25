@@ -47,12 +47,7 @@ impl PackageSources {
 
     pub fn add_file(*self, relative: str, file: FileId) -> !ResolveErr void
     where
-        outcomes
-            modify(self)
-                and read(relative, .heap)
-                and write(.heap)
-                and kill(self.files.buffer(), .heap)
-                and system(),
+        outcomes modify(self) and read(relative) and kill(self.files.buffer()) and heap_effect(),
     {
         return error ResolveErr.InvalidPath while not relative.ends_with(".fl") or relative.contains("\0");
         for part in relative.split("/") {
@@ -63,12 +58,7 @@ impl PackageSources {
 
     pub fn add_dependency(*self, alias: SymId, target: PackageId, .fallback: bool = false)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.dependencies.buffer(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.dependencies.buffer()) and heap_effect(),
     {
         self.dependencies.push((alias, target, fallback));
     }
@@ -83,11 +73,10 @@ impl PackageSources {
     ) -> !ResolveErr Self
     where
         outcomes
-            modify(sources, snapshot, package, strings)
-                and read(snapshot.buffer(), .heap, .external)
-                and write(.heap, .external)
-                and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
-                and system(),
+            strings.intern_io_outcomes()
+                and modify(sources, snapshot, package)
+                and read(snapshot.buffer())
+                and kill(sources.buffer()),
     {
         let name = strings.intern(package.name.as_str())! {
             _ => return error ResolveErr.TooManyDeclarations,
@@ -125,10 +114,9 @@ impl PackageSources {
     where
         outcomes
             modify(sources, snapshot)
-                and read(entry, snapshot.buffer(), .heap, .external)
-                and write(.heap, .external)
-                and kill(sources.buffer(), .heap, .external)
-                and system(),
+                and read(entry, snapshot.buffer())
+                and kill(sources.buffer())
+                and io_effect(),
     {
         let contents = snapshot.text(entry)! {
             _ => return error ResolveErr.IoFailed,

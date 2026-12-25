@@ -14,7 +14,7 @@ use errors.RulePkgErr;
 use luna_base.{Digest128, Digest256, SymId, deliver_domain_alloc}
 use luna_pipeline.{IsaFeatureMask, PluginTrustTier, RulePkgId, SandboxLimits}
 use proof_cert.ProofCert;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -122,12 +122,7 @@ where
         sandbox_telemetry: ?SandboxRunTelemetry,
     ) -> ![AllocErr, RulePkgErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.packages_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.packages_view(), alloc),
     {
         if desc.tier matches .tier2_trusted_host {
             return error RulePkgErr.Tier2Unauthorized while not self.tier2_authorized.*;
@@ -152,12 +147,7 @@ where
         sandbox_telemetry: ?SandboxRunTelemetry,
     ) -> !DecideAllocErr(alloc) !RulePkgErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.packages_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.packages_view(), alloc),
     {
         deliver_domain_alloc<alloc>(RulePkgErr, self.try_load_package(desc, sandbox_telemetry))
     }
@@ -165,12 +155,7 @@ where
     -- 逐条校验并准入规则（拒绝无证规则、篡改证书、特性不匹配、破坏 constant-time 与重复名）
     pub fn try_admit_rule(*self, rule: DeclarativeRule) -> ![AllocErr, RulePkgErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.rules_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.rules_view(), alloc),
     {
         let cert? = rule.cert else { return error RulePkgErr.MissingProofCert; }
         cert.verify_integrity()!;
@@ -190,12 +175,7 @@ where
 
     pub fn admit_rule(*self, rule: DeclarativeRule) -> !DecideAllocErr(alloc) !RulePkgErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.rules_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.rules_view(), alloc),
     {
         deliver_domain_alloc<alloc>(RulePkgErr, self.try_admit_rule(rule))
     }

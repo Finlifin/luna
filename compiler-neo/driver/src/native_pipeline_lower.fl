@@ -682,14 +682,11 @@ fn run_inlining_rounds(
     features: PipelineIsaMask,
 ) -> !DriverErr Tuple<std.collections.HashMap<SymId, usize>, Vec<u32>>
 where
-    requires separated(fc, early),
-    requires separated(flows, early),
-    requires separated(fc, metas),
-    requires separated(fc, flows),
-    requires separated(fc, summaries),
-    requires separated(metas, flows),
-    requires separated(metas, summaries),
-    requires separated(flows, summaries),
+    requires separated(union_view(fc, flows), early),
+    requires
+        separated(fc, union_view(metas, flows, summaries))
+            and separated(metas, union_view(flows, summaries))
+            and separated(flows, summaries),
 {
     let flow_features = FlowIsaMask { bits: features.bits() }
 

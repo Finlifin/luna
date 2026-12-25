@@ -458,10 +458,7 @@ fn compile_mounted(
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
 ) -> !DriverErr MountAttempt
 where
-    requires separated(fc, project),
-    requires separated(fc, sources),
-    requires separated(fc, diags),
-    requires separated(fc, origins_out),
+    requires separated(fc, union_view(project, sources, diags, origins_out)),
 {
     let flres_path = upstream_flres_path(cache_dir, tier.key);
     let flimg_path = upstream_flimg_path(cache_dir, tier.key);

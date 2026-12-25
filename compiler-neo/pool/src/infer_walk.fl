@@ -89,24 +89,14 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
 
     pub fn resolve_deep(*self, root: InferTermId) -> !DecideAllocErr(alloc) !FreezeErr InferTermId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.state_view(), .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         deliver_domain_alloc<alloc>(FreezeErr, self.try_resolve_deep(root))
     }
 
     pub fn try_resolve_deep(*self, root: InferTermId) -> ![AllocErr, FreezeErr] InferTermId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.state_view(), .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let ids = self.order(root, false, null)!;
         var done = Vec<InferTermId, .A = A, .allocator = alloc>.try_with_capacity(self.terms.len())!;
@@ -279,17 +269,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
     where
         P :- Allocator,
         quote pa: lift *P,
-        outcomes
-            modify(
-                self,
-                pool,
-                A.as(Allocator).alloc_state_view(alloc),
-                P.as(Allocator).alloc_state_view(pa),
-            )
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.state_view(), pool.bindings_view(), pool.intern_view(), .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(alloc) and pool.write_outcomes(pa),
     {
         inline if std.mem.Id<alloc> == std.mem.Id<std.mem.DefaultAllocator.default> {
             deliver_domain_alloc<pa>(FreezeErr, self.try_unify_in(pool, left, right))
@@ -307,17 +287,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
     where
         P :- Allocator,
         quote pa: lift *P,
-        outcomes
-            modify(
-                self,
-                pool,
-                A.as(Allocator).alloc_state_view(alloc),
-                P.as(Allocator).alloc_state_view(pa),
-            )
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.state_view(), pool.bindings_view(), pool.intern_view(), .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(alloc) and pool.write_outcomes(pa),
     {
         let mark = self.checkpoint();
         let context: ?*SemanticPool<.A = P, .allocator = pa> = pool;
@@ -330,24 +300,14 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
 
     pub fn unify(*self, left: InferTermId, right: InferTermId) -> !DecideAllocErr(alloc) !FreezeErr bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.state_view(), .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         deliver_domain_alloc<alloc>(FreezeErr, self.try_unify(left, right))
     }
 
     pub fn try_unify(*self, left: InferTermId, right: InferTermId) -> ![AllocErr, FreezeErr] bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.state_view(), .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let mark = self.checkpoint();
         let absent: ?*SemanticPool<.A = A, .allocator = alloc> = null;

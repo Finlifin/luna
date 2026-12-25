@@ -30,12 +30,7 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
 
     fn publish_env(*self, atoms: Slice<RuntimeAtom>) -> !AllocErr RuntimeEnvId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.bindings_view(), .heap, .external)
-                and system(),
+        outcomes self.bindings_outcomes(alloc),
     {
         var hash = StableHasher.new();
         for i in 0usize..atoms.len() {
@@ -61,12 +56,7 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
 
     pub fn try_intern_env(*self, atoms: Slice<RuntimeAtom>) -> !AllocErr RuntimeEnvId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.bindings_view(), .heap, .external)
-                and system(),
+        outcomes self.bindings_outcomes(alloc),
     {
         return RuntimeEnvId.empty while atoms.is_empty();
         self.publish_env(atoms)
@@ -74,24 +64,14 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
 
     pub fn intern_env(*self, atoms: Slice<RuntimeAtom>) -> !DecideAllocErr(alloc) RuntimeEnvId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.bindings_view(), .heap, .external)
-                and system(),
+        outcomes self.bindings_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_intern_env(atoms))
     }
 
     pub fn try_compose_env(*self, sigma: RuntimeEnvId, theta: RuntimeEnvId) -> !AllocErr RuntimeEnvId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.bindings_view(), .heap, .external)
-                and system(),
+        outcomes self.bindings_outcomes(alloc),
     {
         return theta while sigma.is_empty();
         return sigma while theta.is_empty();
@@ -111,12 +91,7 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         theta: RuntimeEnvId,
     ) -> !DecideAllocErr(alloc) RuntimeEnvId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.bindings_view(), .heap, .external)
-                and system(),
+        outcomes self.bindings_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_compose_env(sigma, theta))
     }

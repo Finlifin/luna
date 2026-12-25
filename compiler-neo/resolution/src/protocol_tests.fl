@@ -202,8 +202,7 @@ test associated_chains_and_rigid_projection {
 
 fn bind(overlay: *ImplOverlay, key: Protocol, iface: DeclId, subject: TypeRef)
 where
-    outcomes
-        modify(overlay) and read(.heap) and write(.heap) and kill(overlay.state_view(), .heap) and system(),
+    outcomes modify(overlay) and kill(overlay.state_view()) and heap_effect(),
 {
     overlay.register(key, iface);
     overlay

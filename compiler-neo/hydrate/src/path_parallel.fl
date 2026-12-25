@@ -17,13 +17,13 @@ use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
 use link_plan_collect.{collect_link_graph, find_unresolved_symbols_in_headers}
 use link_plan_layout.layout_collected_link_graph;
 use luna_base.{Digest256, StringPool, SymId}
-use luna_pipeline.{CompactReloc, CguAtomKey, CguProduct, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI}
+use luna_pipeline.{CguAtomKey, CguProduct, CguProductHeader, CompactReloc, FLPROD_FLAG_HAS_TLS_CFFI}
 use native_icf.fold_native_functions;
-use product_format.decode_flprod_full;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
-use std.sync.Send;
+use product_format.decode_flprod_full;
 use std.mem.AllocErr;
 use std.prelude.*;
+use std.sync.Send;
 
 pub use link_plan_collect.{LinkConfig, find_unresolved_symbols_in_headers}
 pub use link_plan_layout.{GlobalLinkPlan, PlacedSection}
@@ -140,12 +140,7 @@ pub fn link_path_parallel_products(
     .native_icf: bool = false,
 ) -> ![AllocErr, HydrateErr] LinkedElfOutput
 where
-    outcomes
-        modify(strings)
-            and read(products, products'reach, config'reach, .heap, .external)
-            and write(.heap, .external)
-            and kill(strings.buffer(), strings.meta_view(), .heap, .external)
-            and system(),
+    outcomes strings.intern_io_outcomes() and read(products, products'reach, config'reach),
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
     let owned_cfg = LinkConfig {
@@ -212,12 +207,7 @@ pub fn link_path_parallel(
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] LinkedElfOutput
 where
-    outcomes
-        modify(strings)
-            and read(flprod_buffers, config'reach, .heap, .external)
-            and write(.heap, .external)
-            and kill(strings.buffer(), strings.meta_view(), .heap, .external)
-            and system(),
+    outcomes strings.intern_io_outcomes() and read(flprod_buffers, config'reach),
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
     let base_vaddr = config.base_vaddr;
@@ -288,7 +278,12 @@ struct Write {
 impl Write {
     fn emit(*self, image: Slice<u8>, plan: *GlobalLinkPlan) -> !HydrateErr void {
         emit_cgu_sections_and_relocs(
-            image, plan, self.index.*, self.is_flurry.*, self.sections.as_slice(), self.relocs.*,
+            image,
+            plan,
+            self.index.*,
+            self.is_flurry.*,
+            self.sections.as_slice(),
+            self.relocs.*,
         )
     }
 }
@@ -311,7 +306,9 @@ unsafe impl Send for Writer {}
 impl Task for Writer {
     fn run(self, worker: usize) -> Control {
         let work = self.batch.work.*[self.index];
-        work.emit(self.batch.image.*, self.batch.plan.*)! { e => work.failure.* = e, }
+        work.emit(self.batch.image.*, self.batch.plan.*)! {
+            e => work.failure.* = e,
+        }
         Control.proceed
     }
 }
@@ -353,12 +350,7 @@ fn write_products(
     jobs: usize,
 ) -> ![AllocErr, HydrateErr] void
 where
-    outcomes
-        modify(image)
-            and read(products, products'reach, order, plan, plan'reach, .heap, .external)
-            and write(.heap, .external)
-            and kill(.heap, .external)
-            and system(),
+    outcomes modify(image) and read(products, products'reach, order, plan, plan'reach) and io_effect(),
 {
     let n = products.len();
     let workers = jobs.min(n);
@@ -374,7 +366,8 @@ where
         let is_flurry = builtin.math.bit_and(prod_wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
         prod.payload match {
             .native_sections { sections, relocs, debug_bytes: _ } => {
-                return error HydrateErr.CorruptProductFormat while sections.len() != prod.header.section_tocs.len();
+                return error HydrateErr.CorruptProductFormat while sections.len()
+                    != prod.header.section_tocs.len();
                 var sec_ptrs = Vec<*Vec<u8>>.try_with_capacity(sections.len())!;
                 var cost = relocs.len();
                 for s in 0usize..sections.len() {

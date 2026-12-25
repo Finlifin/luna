@@ -20,15 +20,7 @@ use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, DiskHandle, SymId, st
 use luna_body_ir.{PatId, RawPatOp}
 use luna_fcu.Fcu;
 use luna_hydrate.{R_X86_64_64, compute_canonical_section_hash}
-use luna_iir.{
-    CodegenInfo,
-    EnvAbiKind,
-    IirInstId,
-    IirInstView,
-    IirUnit,
-    PhysicalCodegenKey,
-    RawIirOp,
-}
+use luna_iir.{CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey, RawIirOp}
 use luna_pipeline.{
     AtomKind,
     CguAtomKey,
@@ -300,11 +292,15 @@ impl FrozenCollector {
             continue while repr.leaf_count(self.fc.*.pool) != count;
             let size = 1usize.wrapping_shl(repr.width);
             var words = Vec<u32>.with_capacity(size);
-            for _ in 0usize..size { words.push(u32.MAX); }
+            for _ in 0usize..size {
+                words.push(u32.MAX);
+            }
             for k in 0usize..count {
                 let leaf = repr.leaf(self.fc.*.pool, k).ok_or(DriverErr.CompilationFailed)!;
                 for raw in 0usize..size {
-                    if leaf.accepts(raw.as(u128)) { words.set(raw, k.as(u32)); }
+                    if leaf.accepts(raw.as(u128)) {
+                        words.set(raw, k.as(u32));
+                    }
                 }
             }
             var bytes = Vec<u8>.with_capacity(size * 4usize);
@@ -315,7 +311,10 @@ impl FrozenCollector {
                 bytes.push(word'bitvec[16..24].as(u8));
                 bytes.push(word'bitvec[24..32].as(u8));
             }
-            let symbol = self.table.intern_ro_blob(self.fc.*, "__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 4u32)!;
+            let symbol =
+                self
+                    .table
+                    .intern_ro_blob(self.fc.*, "__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 4u32)!;
             self.table.tag_tables.push((repr, symbol));
         }
     }
@@ -330,7 +329,10 @@ impl FrozenCollector {
             bytes.extend_from_slice(str_as_bytes(text));
         }
         bytes.push(0u8);
-        let ro_sym = self.table.intern_ro_blob(self.fc.*, "__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 1u32)!;
+        let ro_sym =
+            self
+                .table
+                .intern_ro_blob(self.fc.*, "__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 1u32)!;
         self.table.str_syms.push((lit_sym, ro_sym));
         ro_sym
     }
@@ -438,7 +440,10 @@ impl FrozenCollector {
         }
         let out_bytes = enc.bytes;
         let out_relocs = enc.relocs;
-        let ro_sym = self.table.intern_ro_blob(self.fc.*, "__flurry_const_", out_bytes, out_relocs, raw_align.max(8u32))!;
+        let ro_sym =
+            self
+                .table
+                .intern_ro_blob(self.fc.*, "__flurry_const_", out_bytes, out_relocs, raw_align.max(8u32))!;
         self.table.static_syms.push((decl, ro_sym));
         ro_sym
     }
@@ -593,7 +598,8 @@ impl FrozenImageEncoder {
                     _ => return error DriverErr.CompilationFailed,
                 }
                 continue while width == 0u32;
-                return error DriverErr.CompilationFailed while offset + width.as(u64) > (u32.MAX - base).as(u64);
+                return error DriverErr.CompilationFailed while offset + width.as(u64)
+                    > (u32.MAX - base).as(u64);
                 self.encode_image(child, field_ty, base + offset.as(u32), depth + 1u32, .bits = width)!;
                 continue;
             }
@@ -603,7 +609,14 @@ impl FrozenImageEncoder {
         }
     }
 
-    fn encode_image(*self, term: TermId, ty: TermId, bit_at: u32, depth: u32, .bits: ?u32 = null) -> !DriverErr void {
+    fn encode_image(
+        *self,
+        term: TermId,
+        ty: TermId,
+        bit_at: u32,
+        depth: u32,
+        .bits: ?u32 = null,
+    ) -> !DriverErr void {
         return while depth > 256u32 or not self.col.*.fc.*.pool.contains(term);
         let tag = self.col.*.fc.*.pool.tag_of(term);
         let data = self.col.*.fc.*.pool.data_of(term);
@@ -786,8 +799,10 @@ impl RodataTable {
             for j in 0usize..self.entries.len() {
                 let entry = self.entries.get_ref(j)?;
                 continue while entry.sym.* != sym;
-                return null while entry.is_mutable.* or not entry.relocs.is_empty()
-                    or offset >= entry.bytes.len() or entry.bytes.len() - offset < 4usize;
+                return null while entry.is_mutable.*
+                    or not entry.relocs.is_empty()
+                    or offset >= entry.bytes.len()
+                    or entry.bytes.len() - offset < 4usize;
                 var result = 0u32;
                 for k in 0usize..4usize {
                     let b = entry.bytes.get(offset + k)?.as(u32);
@@ -831,12 +846,12 @@ impl RodataTable {
         .tag_tables: bool = false,
     ) -> !DriverErr Self
     where
-        requires separated(fc, info),
-        requires separated(fc, layouts),
-        requires separated(info, layouts),
+        requires separated(fc, union_view(info, layouts)) and separated(info, layouts),
     {
         var col = FrozenCollector { table: Self.new(), fc: fc, info: info, layouts: layouts }
-        if tag_tables { col.ref.collect_tag_tables()!; }
+        if tag_tables {
+            col.ref.collect_tag_tables()!;
+        }
         for ui in 0usize..units.len() {
             let u = units[ui];
             for si in 0usize..u.statics.len() {
@@ -861,6 +876,7 @@ impl RodataTable {
                     }
                 }
             }
+
             -- Match decisions consume pattern constants without a literal
             -- instruction. Freeze them before workers lower comparisons.
             for i in 0usize..u.pattern_count() {

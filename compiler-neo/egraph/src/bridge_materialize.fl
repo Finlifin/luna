@@ -27,7 +27,7 @@ use luna_flow_ir.{
 }
 use luna_pool.{RuntimeEnvId, TermId, TypeId}
 use slotted.AppliedId;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -252,12 +252,7 @@ where
 
     fn try_push_scope(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.scope_marks.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.scope_marks.buffer(), alloc),
     {
         self.scope_marks.try_push(self.undo.len())
     }
@@ -266,20 +261,17 @@ where
     where
         outcomes
             modify(self)
-                and read(.heap)
-                and write(.heap)
                 and kill(
-                    self.vals.sub_view(0usize, self.vals.length()),
-                    self.undo.sub_view(0usize, self.undo.length()),
+                    self.vals.live_view(),
+                    self.undo.live_view(),
                     self
                         .scope_marks
                         .sub_view(
                             self.scope_marks.length().saturating_sub(1usize),
                             self.scope_marks.length(),
                         ),
-                    .heap,
                 )
-                and system(),
+                and heap_effect(),
     {
         if self.scope_marks.pop() is mark? do {
             while self.undo.len() > mark {
@@ -295,11 +287,11 @@ where
     fn try_set(*self, idx: usize, val: u32) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer(), .heap)
-                and system(),
+            realloc_effect(
+                self,
+                union_view(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer()),
+                alloc,
+            ),
     {
         if idx >= self.vals.len() {
             let need = idx + 1usize - self.vals.len();
@@ -319,11 +311,11 @@ where
     fn try_set_if_absent(*self, idx: usize, val: u32) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer(), .heap)
-                and system(),
+            realloc_effect(
+                self,
+                union_view(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer()),
+                alloc,
+            ),
     {
         return while self.get(idx).is_some();
         self.try_set(idx, val)
@@ -422,12 +414,7 @@ where
 
     fn try_rehash(*self, target_cap: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buckets.buffer(), self.entries.sub_view(0usize, self.entries.length()), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.buckets.buffer(), self.entries.live_view()), alloc),
     {
         var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
         for _ in 0usize..target_cap {
@@ -446,12 +433,7 @@ where
 
     fn try_insert(*self, key: u32, val: u32) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buckets_view(), self.entries_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.buckets_view(), self.entries_view()), alloc),
     {
         let cap = self.buckets.len();
         if cap == 0usize {
@@ -468,12 +450,7 @@ where
 
     fn try_push_scope(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.scope_marks.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.scope_marks.buffer(), alloc),
     {
         self.scope_marks.try_push(self.entries.len())
     }
@@ -482,20 +459,17 @@ where
     where
         outcomes
             modify(self)
-                and read(.heap)
-                and write(.heap)
                 and kill(
-                    self.buckets.sub_view(0usize, self.buckets.length()),
-                    self.entries.sub_view(0usize, self.entries.length()),
+                    self.buckets.live_view(),
+                    self.entries.live_view(),
                     self
                         .scope_marks
                         .sub_view(
                             self.scope_marks.length().saturating_sub(1usize),
                             self.scope_marks.length(),
                         ),
-                    .heap,
                 )
-                and system(),
+                and heap_effect(),
     {
         if self.scope_marks.pop() is mark? do {
             let cap = self.buckets.len();
@@ -574,12 +548,7 @@ where
 
     fn try_rehash(*self, target_cap: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buckets.buffer(), self.entries.sub_view(0usize, self.entries.length()), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.buckets.buffer(), self.entries.live_view()), alloc),
     {
         var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
         for _ in 0usize..target_cap {
@@ -598,12 +567,7 @@ where
 
     fn try_insert(*self, key: u32, val: u64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buckets_view(), self.entries_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.buckets_view(), self.entries_view()), alloc),
     {
         let cap = self.buckets.len();
         if cap == 0usize {
@@ -620,12 +584,7 @@ where
 
     fn try_push_scope(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.scope_marks.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.scope_marks.buffer(), alloc),
     {
         self.scope_marks.try_push(self.entries.len())
     }
@@ -634,20 +593,17 @@ where
     where
         outcomes
             modify(self)
-                and read(.heap)
-                and write(.heap)
                 and kill(
-                    self.buckets.sub_view(0usize, self.buckets.length()),
-                    self.entries.sub_view(0usize, self.entries.length()),
+                    self.buckets.live_view(),
+                    self.entries.live_view(),
                     self
                         .scope_marks
                         .sub_view(
                             self.scope_marks.length().saturating_sub(1usize),
                             self.scope_marks.length(),
                         ),
-                    .heap,
                 )
-                and system(),
+                and heap_effect(),
     {
         if self.scope_marks.pop() is mark? do {
             let cap = self.buckets.len();
@@ -726,12 +682,7 @@ where
 
     fn try_rehash(*self, target_cap: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buckets.buffer(), self.entries.sub_view(0usize, self.entries.length()), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.buckets.buffer(), self.entries.live_view()), alloc),
     {
         var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
         for _ in 0usize..target_cap {
@@ -750,12 +701,7 @@ where
 
     fn try_insert(*self, key: u32, val: AeNodeId) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buckets_view(), self.entries_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.buckets_view(), self.entries_view()), alloc),
     {
         let cap = self.buckets.len();
         if cap == 0usize {
@@ -772,12 +718,7 @@ where
 
     fn try_push_scope(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.scope_marks.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.scope_marks.buffer(), alloc),
     {
         self.scope_marks.try_push(self.entries.len())
     }
@@ -786,20 +727,17 @@ where
     where
         outcomes
             modify(self)
-                and read(.heap)
-                and write(.heap)
                 and kill(
-                    self.buckets.sub_view(0usize, self.buckets.length()),
-                    self.entries.sub_view(0usize, self.entries.length()),
+                    self.buckets.live_view(),
+                    self.entries.live_view(),
                     self
                         .scope_marks
                         .sub_view(
                             self.scope_marks.length().saturating_sub(1usize),
                             self.scope_marks.length(),
                         ),
-                    .heap,
                 )
-                and system(),
+                and heap_effect(),
     {
         if self.scope_marks.pop() is mark? do {
             let cap = self.buckets.len();
@@ -867,12 +805,7 @@ where
 
     fn try_rehash(*self, target_cap: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buckets.buffer(), self.entries.sub_view(0usize, self.entries.length()), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.buckets.buffer(), self.entries.live_view()), alloc),
     {
         var nb = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
         for _ in 0usize..target_cap {
@@ -891,12 +824,7 @@ where
 
     fn try_insert(*self, key: u32, val: AppliedId) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buckets_view(), self.entries_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.buckets_view(), self.entries_view()), alloc),
     {
         let cap = self.buckets.len();
         if cap == 0usize {
@@ -949,12 +877,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.extra_view(), graph.undo_view(), .heap)
-            and system(),
+    outcomes graph.mutate_view_outcomes(alloc, union_view(graph.extra_view(), graph.undo_view())),
 {
     let start = hot.data'bitvec[0..32].as(u32).as(usize);
     let len = hot.data'bitvec[32..64].as(u32).as(usize);
@@ -1005,11 +928,12 @@ where
     quote alloc: lift *A,
     requires separated(pre_nodes, graph.node_views()),
     outcomes
-        modify(graph, pre_nodes, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.hot_view(), graph.cold_view(), graph.env_view(), pre_nodes.buffer(), .heap)
-            and system(),
+        graph
+            .mutate_view_outcomes(
+                alloc,
+                union_view(graph.hot_view(), graph.cold_view(), graph.env_view(), pre_nodes.buffer()),
+            )
+            and modify(pre_nodes),
 {
     let nid =
         graph
@@ -1048,11 +972,8 @@ where
     quote alloc: lift *A,
     requires separated(pre_nodes, graph.node_views()),
     outcomes
-        modify(graph, pre_nodes, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.node_views(), pre_nodes.buffer(), .heap)
-            and system(),
+        graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), pre_nodes.buffer()))
+            and modify(pre_nodes),
 {
     let aux = [aux0, OverflowMode.wrapping.code()];
     let out_tys = [ty];
@@ -1112,12 +1033,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.extra_view(), graph.undo_view(), .heap)
-            and system(),
+    outcomes graph.mutate_view_outcomes(alloc, union_view(graph.extra_view(), graph.undo_view())),
 {
     let start = hot.data'bitvec[0..32].as(u32).as(usize);
     let len = hot.data'bitvec[32..64].as(u32).as(usize);
@@ -1178,12 +1094,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.extra_view(), graph.undo_view(), .heap)
-            and system(),
+    outcomes graph.mutate_view_outcomes(alloc, union_view(graph.extra_view(), graph.undo_view())),
 {
     let start = hot.data'bitvec[0..32].as(u32).as(usize);
     let len = hot.data'bitvec[32..64].as(u32).as(usize);
@@ -1233,11 +1144,9 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, val_remap, A.as(Allocator).alloc_state_view(alloc))
-            and read(val_remap.buckets_view(), val_remap.entries_view(), .heap)
-            and write(.heap)
-            and kill(graph.extra_view(), graph.undo_view(), .heap)
-            and system(),
+        graph.mutate_view_outcomes(alloc, union_view(graph.extra_view(), graph.undo_view()))
+            and modify(val_remap)
+            and read(val_remap.buckets_view(), val_remap.entries_view()),
 {
     return while val_remap.is_empty();
 

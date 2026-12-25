@@ -87,11 +87,7 @@ pub fn bucket_for_llvm(
     .single_module: bool = false,
 ) -> &units CguPlan
 where
-    outcomes
-        read(pool, .heap, .external)
-            and write(.heap, .external)
-            and kill(units.buffer(), .heap, .external)
-            and system(),
+    outcomes read(pool) and kill(units.buffer()) and io_effect(),
 {
     var sorted = units;
     sorted.as_slice().sort_unstable_by(|a, b| compare_units(b, a));
@@ -141,11 +137,7 @@ pub fn re_bucket_atomic_plan(
     .single_module: bool = false,
 ) -> &atomic_plan CguPlan
 where
-    outcomes
-        read(pool, .heap, .external)
-            and write(.heap, .external)
-            and kill(atomic_plan.groups.buffer(), .heap, .external)
-            and system(),
+    outcomes read(pool) and kill(atomic_plan.groups.buffer()) and io_effect(),
 {
     var runs = Vec<Vec<IirUnit>>.new();
     var src = atomic_plan.groups;

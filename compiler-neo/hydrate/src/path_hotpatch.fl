@@ -304,10 +304,9 @@ impl HotpatchState {
     where
         outcomes
             modify(self, image)
-                and read(patch, .heap)
-                and write(.heap)
-                and kill(self.free_list.storage_view(), self.entries.at_view(patch.cgu_idx), .heap)
-                and system(),
+                and read(patch)
+                and kill(self.free_list.storage_view(), self.entries.at_view(patch.cgu_idx))
+                and heap_effect(),
     {
         let total_cgus = self.entries.len();
         if total_cgus >= 10usize and dirty_batch_count * 100usize > total_cgus * HOTPATCH_MAX_DIRTY_PCT {
@@ -819,10 +818,9 @@ pub fn patch_elf_file_in_place(
 where
     outcomes
         modify(state)
-            and read(elf_path, patch, .heap)
-            and write(.heap)
-            and kill(state.free_list.storage_view(), state.entries.at_view(patch.cgu_idx), .heap)
-            and system(),
+            and read(elf_path, patch)
+            and kill(state.free_list.storage_view(), state.entries.at_view(patch.cgu_idx))
+            and heap_effect(),
 {
     let total_cgus = state.entries.len();
     if total_cgus >= 10usize and dirty_batch_count * 100usize > total_cgus * HOTPATCH_MAX_DIRTY_PCT {

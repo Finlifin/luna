@@ -18,7 +18,7 @@ use luna_pool.{EffectRowId, ErrorRowId, RuntimeEnvId, TermId, TypeId, TypeRef}
 use payloads.{InstList, Operands}
 use soa_kit.{SoaRecord, SoaVec}
 use std.hash.{Hash, Hasher}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -741,16 +741,25 @@ where
         }
     }
 
+    pub spec fn callees_view(*self) -> MemoryView =
+        union_view(self.callees.buffer(), self.callee_sites.buffer());
+
+    pub spec fn inst_view(*self) -> MemoryView =
+        union_view(self.hot.buffer(), self.envs.buffer(), self.spans.buffer());
+
+    pub spec fn opt_extra_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, self.extra.buffer(), allocator) and read(.external) and write(.external);
+
+    pub spec fn opt_callees_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, union_view(self.extra.buffer(), self.callees_view()), allocator)
+            and read(.external)
+            and write(.external);
+
     -- Emission order may differ from the source arena order. Preserve
     -- the exact selected physical instance for each call or destructor.
     pub fn try_bind_callee(*self, id: IirInstId, key: PhysicalCodegenKey) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.callees.buffer(), self.callee_sites.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.callees_view(), alloc),
     {
         self.callees.try_reserve(1usize)!;
         self.callee_sites.try_reserve(1usize)!;
@@ -760,12 +769,7 @@ where
 
     pub fn bind_callee(*self, id: IirInstId, key: PhysicalCodegenKey) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.callees.buffer(), self.callee_sites.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.callees_view(), alloc),
     {
         deliver_alloc<alloc>(self.try_bind_callee(id, key))
     }
@@ -830,12 +834,7 @@ where
         span: ItemRelSpan,
     ) -> !AllocErr IirInstId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.hot.buffer(), self.envs.buffer(), self.spans.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.inst_view(), alloc),
     {
         let i = self.inst_count();
         let new_id = IirInstId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
@@ -862,12 +861,7 @@ where
         span: ItemRelSpan,
     ) -> !DecideAllocErr(alloc) IirInstId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.hot.buffer(), self.envs.buffer(), self.spans.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.inst_view(), alloc),
     {
         deliver_alloc<alloc>(self.try_append(op, data, ty, env, span))
     }
@@ -907,12 +901,7 @@ where
 
     fn try_encode(*self, inputs: Slice<IirInstId>, aux: Slice<u32>) -> !AllocErr u64
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(inputs, aux, .heap)
-                and write(.heap)
-                and kill(self.extra.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.extra.buffer(), alloc) and read(inputs, aux),
     {
         let start = self.extra.len();
         let count = 1usize + inputs.len() + aux.len();
@@ -930,12 +919,7 @@ where
 
     pub fn encode(*self, inputs: Slice<IirInstId>, aux: Slice<u32>) -> !DecideAllocErr(alloc) u64
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(inputs, aux, .heap)
-                and write(.heap)
-                and kill(self.extra.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.extra.buffer(), alloc) and read(inputs, aux),
     {
         deliver_alloc<alloc>(self.try_encode(inputs, aux))
     }

@@ -818,11 +818,9 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.node_views()),
     outcomes
-        modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
-            and read(val_in, .heap)
-            and write(.heap)
-            and kill(graph.node_views(), out_nodes.buffer(), .heap)
-            and system(),
+        graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
+            and modify(out_nodes)
+            and read(val_in),
 {
     let vout = [result_ty];
     let aux = [sub_code, lane_bits, lanes, imm_u32];
@@ -878,11 +876,9 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.node_views()),
     outcomes
-        modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
-            and read(val_in, state_in, state_out, .heap)
-            and write(.heap)
-            and kill(graph.node_views(), out_nodes.buffer(), .heap)
-            and system(),
+        graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
+            and modify(out_nodes)
+            and read(val_in, state_in, state_out),
 {
     let vout = [result_ty];
     let aux = [mode.code(), width_bytes, disp'bitvec.as(u32)];
@@ -933,11 +929,8 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.node_views()),
     outcomes
-        modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.node_views(), out_nodes.buffer(), .heap)
-            and system(),
+        graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out_nodes.buffer()))
+            and modify(out_nodes),
 {
     let vin = [base_val, idx_val];
     let vout = [ptr_ty];
@@ -3983,12 +3976,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     var report = VectorizeReport.EMPTY;
     report.loops_scanned = 1u32;
@@ -4034,12 +4022,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<
         alloc>(FlowErr, try_vectorize_loop(graph, theta_nid, width_bytes, .config = config))
@@ -4054,12 +4037,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     var report = VectorizeReport.EMPTY;
     let init_nodes = graph.node_count();
@@ -4150,12 +4128,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_auto_vectorize_loops(graph, .config = config))
 }
@@ -4362,12 +4335,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     var report = VectorizeReport.EMPTY;
     let init_nodes = graph.node_count();
@@ -4477,12 +4445,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_auto_vectorize_scan_loops(graph))
 }

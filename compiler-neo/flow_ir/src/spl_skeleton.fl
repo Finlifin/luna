@@ -15,7 +15,15 @@ use luna_base.ExtraSlice;
 use luna_pool.TermId;
 use ops.{EarlyExitKind, FlowAtomicOp, FlowOpKind, RegionKind, SimdMemMode, SimdSubOp}
 use soa_kit.{SoaRecord, SoaVec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{
+    AllocErr,
+    Allocator,
+    DecideAllocErr,
+    DefaultAllocator,
+    alloc_effect,
+    deliver_alloc,
+    realloc_effect,
+}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -289,12 +297,7 @@ where
         anchor: ?FlowNodeId,
     ) -> !AllocErr SplNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.all_views(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.all_views(), alloc),
     {
         let vs = self.try_alloc_vertex()!;
         let vt = self.try_alloc_vertex()!;
@@ -337,12 +340,7 @@ where
         anchor: ?FlowNodeId,
     ) -> !DecideAllocErr(alloc) SplNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.all_views(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.all_views(), alloc),
     {
         deliver_alloc<alloc>(self.try_push_atom(kind, loop_depth, is_cold, anchor))
     }
@@ -354,12 +352,7 @@ where
         loop_depth: u16,
     ) -> ![AllocErr, SplErr] SplNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.all_views(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.all_views(), alloc),
     {
         let n = self.hot.len();
         return error SplErr.InvalidPostOrder while lhs.index() >= n or rhs.index() >= n;
@@ -406,12 +399,7 @@ where
         anchor: ?FlowNodeId,
     ) -> ![AllocErr, SplErr] SplNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.all_views(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.all_views(), alloc),
     {
         let n = self.hot.len();
         return error SplErr.InvalidPostOrder while lhs.index() >= n or rhs.index() >= n;
@@ -456,12 +444,7 @@ where
         anchor: ?FlowNodeId,
     ) -> ![AllocErr, SplErr] SplNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.all_views(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.all_views(), alloc),
     {
         let n = self.hot.len();
         return error SplErr.InvalidPostOrder while body.index() >= n;
@@ -1152,12 +1135,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(graph) and alloc_effect(alloc),
 {
     var ctx = SplProjectCtx<.A = A, .allocator = alloc> {
         skel: SplSkeleton<.A = A, .allocator = alloc>.new(),
@@ -1185,12 +1163,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(graph) and alloc_effect(alloc),
 {
     let proj = try_project_flow_to_spl_with_defs(graph)!;
     proj.skel
@@ -1245,7 +1218,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub spec fn words_view(*self) -> MemoryView = self.words.sub_view(0usize, self.words.length());
+    pub spec fn words_view(*self) -> MemoryView = self.words.live_view();
 
     pub fn try_new(rows: usize, n_vars: usize) -> !AllocErr Self {
         let stride = if n_vars == 0usize { 1usize } else { (n_vars + 63usize) / 64usize }
@@ -1259,8 +1232,7 @@ where
 
     pub fn set_word(*self, row: usize, w_idx: usize, val: u64)
     where
-        outcomes
-            modify(self) and kill(self.words_view(), .heap) and read(.heap) and write(.heap) and system(),
+        outcomes modify(self) and kill(self.words_view()) and heap_effect(),
     {
         self.words.set(row * self.stride.* + w_idx, val);
     }
@@ -1271,8 +1243,7 @@ where
 
     pub fn set_bit(*self, row: usize, bit: usize)
     where
-        outcomes
-            modify(self) and kill(self.words_view(), .heap) and read(.heap) and write(.heap) and system(),
+        outcomes modify(self) and kill(self.words_view()) and heap_effect(),
     {
         let w = bit / 64usize;
         let b = (bit % 64usize).as(u32);

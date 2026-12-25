@@ -145,7 +145,7 @@ pub fn write_u64_le_at(buf: Slice<u8>, off: usize, v: u64) -> !ElfErr void {
 
 pub fn push_u16_le(out: *Vec<u8>, v: u16) -> !AllocErr void
 where
-    outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+    outcomes modify(out) and kill(out.buffer()) and heap_effect(),
 {
     let b = v.to_le_bytes();
     out.try_push(b[0].*)!;
@@ -154,7 +154,7 @@ where
 
 pub fn push_u32_le(out: *Vec<u8>, v: u32) -> !AllocErr void
 where
-    outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+    outcomes modify(out) and kill(out.buffer()) and heap_effect(),
 {
     let b = v.to_le_bytes();
     for i in 0usize..4usize {
@@ -164,7 +164,7 @@ where
 
 pub fn push_u64_le(out: *Vec<u8>, v: u64) -> !AllocErr void
 where
-    outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+    outcomes modify(out) and kill(out.buffer()) and heap_effect(),
 {
     let b = v.to_le_bytes();
     for i in 0usize..8usize {

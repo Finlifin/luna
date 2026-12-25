@@ -1156,10 +1156,7 @@ fn run_callback(
 ) -> !DriverErr void
 where
     quote fc: *Fcu,
-    requires separated(fc, unit),
-    requires separated(fc, session),
-    requires separated(sources, unit),
-    requires separated(sources, session),
+    requires separated(union_view(fc, sources), union_view(unit, session)),
 {
     sources.ensure_hydrated(fc, job.callback)!;
     var input = sources.input(job.callback).ok_or(DriverErr.CompilationFailed)!;
@@ -1230,8 +1227,7 @@ impl Plan {
     where
         quote fc: *Fcu,
         quote unit: *IirUnit,
-        requires separated(fc, unit),
-        requires separated(self, unit),
+        requires separated(union_view(fc, self), unit),
     {
         let d = unit.key.decl.*;
         for i in 0usize..self.jobs.len() {
@@ -1284,10 +1280,10 @@ fn text(fc: *Fcu, value: str) -> !DriverErr SymId
 where
     outcomes
         modify(fc)
-            and read(value, .heap, .external)
-            and write(.heap, .external)
-            and kill(fc.strings.buffer(), fc.strings.meta_view(), .heap)
-            and system(),
+            and read(value, .external)
+            and write(.external)
+            and kill(fc.strings.buffer(), fc.strings.meta_view())
+            and heap_effect(),
 {
     fc.strings.intern_generated(value)! {
         _ => error DriverErr.CompilationFailed,
@@ -1304,10 +1300,9 @@ where
     requires repeatable(describe),
     outcomes
         modify(fc)
-            and read(unit, .heap, .external)
-            and write(.heap, .external)
-            and kill(fc.strings.buffer(), fc.strings.meta_view(), fc.decls, fc.pool, .heap, .external)
-            and system(),
+            and read(unit)
+            and kill(fc.strings.buffer(), fc.strings.meta_view(), fc.decls, fc.pool)
+            and io_effect(),
 {
     luna_iir.verify_iir_unit(unit, fc.pool)! {
         _ => return error DriverErr.CompilationFailed,

@@ -18,7 +18,7 @@ use evaluate.evaluate;
 use graph.{Graph, Node}
 use luna_base.{BuildMode, PackageId, deliver_domain_alloc}
 use paths.parent;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, alloc_effect}
 use std.prelude.*;
 
 pub enum ManifestErr {
@@ -188,7 +188,7 @@ where
 
 spec fn cycle_path_view(path: ?*String) -> MemoryView {
     path match {
-        report? => union_view(report.buffer(), report.sub_view(0usize, report.length())),
+        report? => union_view(report.buffer(), report.live_view()),
         null => empty_view(),
     }
 }
@@ -209,11 +209,11 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
     outcomes
-        modify(cycle_path, A.as(Allocator).alloc_state_view(allocator))
-            and read(input_path, sysroot, member, .heap, .external)
-            and write(.heap, .external)
-            and kill(cycle_path_view(cycle_path), .heap, .external)
-            and system(),
+        modify(cycle_path)
+            and alloc_effect(allocator)
+            and read(input_path, sysroot, member)
+            and kill(cycle_path_view(cycle_path))
+            and io_effect(),
 {
     var graph = Graph.new();
     graph.manifest_only = manifest_only;

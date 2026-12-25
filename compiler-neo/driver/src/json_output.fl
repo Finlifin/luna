@@ -3,13 +3,7 @@ use std.prelude.*;
 -- Escape the JSON control range, retaining Unicode scalar values.
 pub fn json_quote(out: *String, value: str)
 where
-    outcomes
-        modify(out)
-            and kill(out.buffer())
-            and read(value, .heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(out) and kill(out.buffer()) and read(value) and heap_effect(),
 {
     out.push_char('"');
     for c in value.chars() {

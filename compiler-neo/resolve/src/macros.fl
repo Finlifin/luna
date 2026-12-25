@@ -123,10 +123,9 @@ impl MacroExpander {
     where
         outcomes
             modify(self, budget, registry)
-                and read(input, definition, context, caller_path, .heap, .external)
-                and write(.heap, .external)
-                and kill(.heap)
-                and system(),
+                and read(input, definition, context, caller_path, .external)
+                and write(.external)
+                and heap_effect(),
     {
         return error MacroErr.ExpansionDepthExceeded while depth >= 64usize;
         var local = MacroBudget {}

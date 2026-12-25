@@ -631,12 +631,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
     let res = try_number_body(graph);
@@ -668,12 +663,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_eliminate_local_redundancies(graph))
 }

@@ -13,7 +13,7 @@ use luna_base.{DeclId, ExtraSlice, StagePhase}
 use luna_fcu.ImplRequirement;
 use luna_pool.{SemanticPool, TermId, TypeRef}
 use overlay.WaitKey;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 
 pub enum PtcUnknownReason {
@@ -141,14 +141,11 @@ where
                     self.args.sub_view(mark.arg_len, self.args.length()),
                     self.guards.sub_view(mark.guard_len, self.guards.length()),
                     self.active.uf.checkpoint_view(),
-                    self.active.facts.sub_view(0usize, self.active.facts.length()),
-                    self.active.graph.terms.sub_view(0usize, self.active.graph.terms.length()),
+                    self.active.facts.live_view(),
+                    self.active.graph.terms.live_view(),
                     self.active.graph.ids.buffer(),
                 )
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+                and heap_effect(),
     {
         if self.assumptions.len() != mark.prop_len or self.args.len() != mark.arg_len {
             self.active.invalidate();
@@ -168,12 +165,7 @@ where
         .generation: u64 = 0u64,
     ) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.assumptions.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.assumptions.buffer(), alloc),
     {
         self
             .assumptions
@@ -182,12 +174,7 @@ where
 
     pub fn arguments(*self, items: Slice<TypeRef>) -> !DecideAllocErr(alloc) ExtraSlice
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(items, .heap)
-                and write(.heap)
-                and kill(self.args.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.args.buffer(), alloc) and read(items),
     {
         let r = ExtraSlice.new(self.args.len().as(u32), items.len().as(u32)).unwrap();
         self.args.extend_from_slice(items)!;
@@ -204,11 +191,12 @@ where
     ) -> !DecideAllocErr(alloc) bool
     where
         outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
-                and read(tree, .heap, .external)
-                and write(.heap)
-                and kill(self.guards.buffer(), self.proof_view(), .heap)
-                and system(),
+            realloc_effect(
+                union_view(self, pool),
+                union_view(self.guards.buffer(), self.proof_view()),
+                alloc,
+            )
+                and read(tree, .external),
     {
         return false while tree.is_empty();
         let first = tree[0usize].*;
@@ -265,6 +253,7 @@ where
         let left = i + 1usize;
         let right = left + a.as(usize);
         return false while a == 0u32 or b == 0u32 or right + b.as(usize) > end;
+
         -- Both subtrees must occupy exactly one prefix expression.
         let left_item? = self.guards.get(left) else { return false; }
         let right_item? = self.guards.get(right) else { return false; }
@@ -286,12 +275,7 @@ where
     -- of sibling requirements. The caller owns the enclosing checkpoint.
     fn single_alternative(*self, pool: *SemanticPool, start: usize, end: usize) -> ?PtcProp
     where
-        outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.proof_view(), .heap)
-                and system(),
+        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
     {
         return null while end - start > 127usize;
         var pending: ?PtcProp = null;
@@ -319,12 +303,7 @@ where
     -- in the guard store or reuse it after the supporting facts expire.
     pub fn next_guard_implication(*self, pool: *SemanticPool, start: usize) -> ?Tuple<usize, PtcProp>
     where
-        outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.proof_view(), .heap)
-                and system(),
+        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
     {
         var at = 0usize;
         while at < self.guards.len() {
@@ -334,7 +313,9 @@ where
             let .either(a, b) = item else { continue; }
             at += a.as(usize) + b.as(usize);
             continue while root < start;
-            if self.single_alternative(pool, root, at) is prop? do { return (at, prop); }
+            if self.single_alternative(pool, root, at) is prop? do {
+                return (at, prop);
+            }
         }
         null
     }
@@ -344,12 +325,7 @@ where
     -- current scope. Never inspect a normal-form definition.
     pub fn projected_type(*self, pool: *SemanticPool, projection: TermId) -> ?TermId
     where
-        outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.proof_view(), .heap)
-                and system(),
+        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
     {
         return null while not (pool.tag_of(projection) matches .associated_type or .associated_type_call);
         for i in 0usize..self.assumptions.len() {
@@ -368,12 +344,7 @@ where
     -- Callers must not retain it after rolling back the supporting facts.
     pub fn proven_constructor(*self, pool: *SemanticPool, term: TermId) -> ?TermId
     where
-        outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.proof_view(), .heap)
-                and system(),
+        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
     {
         let proof = self.prove_in(.ty_eq(term, term), pool, 65536u32);
         return null while not (proof.outcome matches .proved(_));
@@ -417,12 +388,7 @@ where
     -- `is_float` = 22) is proven in the active scope for `term`.
     pub fn proven_type_pred(*self, pool: *SemanticPool, term: TermId, code: u32) -> bool
     where
-        outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.proof_view(), .heap)
-                and system(),
+        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
     {
         var at = 0usize;
         while at < self.guards.len() {
@@ -448,11 +414,8 @@ where
     pub fn prove(*self, prop: PtcProp, .pool: ?*SemanticPool = null, .fuel: u32 = 65536u32) -> PtcOutcome
     where
         outcomes
-            modify(self, pool'cell, pool'reach, A.as(Allocator).alloc_state_view(alloc))
-                and read(pool, .heap)
-                and write(.heap)
-                and kill(self.proof_view(), .heap)
-                and system(),
+            realloc_effect(union_view(self, pool'cell, pool'reach), self.proof_view(), alloc)
+                and read(pool),
     {
         self.prove_in(prop, pool, fuel).outcome
     }

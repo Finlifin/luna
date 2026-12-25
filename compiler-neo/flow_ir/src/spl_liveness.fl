@@ -28,6 +28,7 @@ pub use spl_skeleton.{
     try_project_flow_to_spl,
     try_project_flow_to_spl_with_defs,
 }
+use std.mem.alloc_effect;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
@@ -74,12 +75,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(skel, A.as(Allocator).alloc_state_view(alloc))
-            and read(gen_def, var_classes, .heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(skel) and alloc_effect(alloc) and read(gen_def, var_classes),
 {
     let n = skel.node_count();
     let vcount = skel.vertex_count.*.as(usize);
@@ -383,12 +379,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(skel, A.as(Allocator).alloc_state_view(alloc))
-            and read(gen_def, var_classes, .heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(skel) and alloc_effect(alloc) and read(gen_def, var_classes),
 {
     deliver_domain_alloc<alloc>(SplErr, try_run_spl_liveness(skel, gen_def, var_classes))
 }
@@ -401,12 +392,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(graph) and alloc_effect(alloc),
 {
     let proj = try_project_flow_to_spl_with_defs(graph)!;
     try_run_spl_liveness(proj.skel.ref, proj.gen_def.as_slice(), proj.var_classes.as_slice())
@@ -419,12 +405,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes modify(graph) and alloc_effect(alloc),
 {
     deliver_domain_alloc<alloc>(SplErr, try_analyze_flow_liveness(graph))
 }

@@ -796,12 +796,7 @@ pub fn decode_flprod_region0(
     strings: *StringPool,
 ) -> ![AllocErr, ProductErr] DecodedRegion0
 where
-    outcomes
-        modify(strings)
-            and read(region0_buf, .heap)
-            and write(.heap)
-            and kill(strings.buffer(), strings.meta_view(), .heap)
-            and system(),
+    outcomes strings.intern_outcomes() and read(region0_buf),
 {
     let wire = decode_flprod_header(region0_buf)!;
     let r0_len = wire.region0_bytes.as(usize);
@@ -1088,12 +1083,7 @@ pub fn flprod_region2_slice(full_buf: Slice<u8>, wire: FlprodHeader) -> &full_bu
 -}
 pub fn decode_flprod_full(full_buf: Slice<u8>, strings: *StringPool) -> ![AllocErr, ProductErr] CguProduct
 where
-    outcomes
-        modify(strings)
-            and read(full_buf, .heap)
-            and write(.heap)
-            and kill(strings.buffer(), strings.meta_view(), .heap)
-            and system(),
+    outcomes strings.intern_outcomes() and read(full_buf),
 {
     let r0 = decode_flprod_region0(full_buf, strings)!;
     let wire = r0.header.wire;

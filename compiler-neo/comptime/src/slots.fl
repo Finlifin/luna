@@ -1,7 +1,7 @@
 use arena.ComptimeArena;
 use engine.ComptimeErr;
 use luna_pool.{RawTermTag, SemanticPool, TermId}
-use std.mem.{Allocator, DefaultAllocator}
+use std.mem.{Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use val.ComptimeVal;
 
@@ -33,12 +33,7 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 
     pub fn push(*self, val: ?ComptimeVal, ty: TermId, depth: u16) -> !ComptimeErr u32
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and write(.heap)
-                and kill(self.cells.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.cells.buffer(), alloc),
     {
         let n = self.len();
         return error ComptimeErr.CallDepthExceeded while n >= u32.MAX.as(usize);
@@ -115,11 +110,9 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     ) -> !ComptimeErr void
     where
         outcomes
-            modify(self, arena, pool, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(path, .heap, .external)
-                and write(.heap, .external)
-                and kill(arena.storage(), .heap, .external)
-                and system(),
+            realloc_effect(union_view(self, arena, pool), arena.storage(), alloc)
+                and verification.read(path)
+                and io_effect(),
     {
         return error ComptimeErr.RefPathDepthExceeded while path.len() > max_depth.as(usize);
         return error ComptimeErr.EscapingReference while value.as_slot_ref().is_some();

@@ -148,16 +148,23 @@ fn linux_cpu_profile(info: str) -> TargetCpuProfile {
         let (line, next) = rest.split_once("\n").unwrap_or((rest, ""));
         rest = next;
         let (name, flags)? = line.split_once(":") else { continue; }
-        if name.trim() == "processor" { cores += 1usize; }
+        if name.trim() == "processor" {
+            cores += 1usize;
+        }
         continue while name.trim() != "flags";
         lists += 1usize;
         let padded = std.fmt.format(" {} ", flags);
         let text = padded.as_str();
-        return .baseline while not text.contains(" avx2 ") or not text.contains(" fma ")
-            or not text.contains(" bmi1 ") or not text.contains(" bmi2 ")
-            or not text.contains(" pclmulqdq ") or not text.contains(" popcnt ")
-            or not text.contains(" ssse3 ") or not text.contains(" sse4_1 ")
-            or not text.contains(" sse4_2 ") or not text.contains(" abm ");
+        return .baseline while not text.contains(" avx2 ")
+            or not text.contains(" fma ")
+            or not text.contains(" bmi1 ")
+            or not text.contains(" bmi2 ")
+            or not text.contains(" pclmulqdq ")
+            or not text.contains(" popcnt ")
+            or not text.contains(" ssse3 ")
+            or not text.contains(" sse4_1 ")
+            or not text.contains(" sse4_2 ")
+            or not text.contains(" abm ");
         wide = wide and text.contains(" avx512f ");
     }
     return .baseline while lists == 0usize or lists != cores;
@@ -165,12 +172,15 @@ fn linux_cpu_profile(info: str) -> TargetCpuProfile {
 }
 
 fn resolve_cpu(options: SessionOptions) -> SessionOptions {
-    return options while options.target_cpu != .native_cpu or options.target.arch != .x86_64
+    return options while options.target_cpu != .native_cpu
+        or options.target.arch != .x86_64
         or options.backend == .wasm;
     var opts = options;
     opts.target_cpu = .baseline;
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let data = std.fs.read_to_string("/proc/cpuinfo")! { _ => return opts, }
+        let data = std.fs.read_to_string("/proc/cpuinfo")! {
+            _ => return opts,
+        }
         opts.target_cpu = linux_cpu_profile(data.as_str());
     }
     opts
@@ -185,6 +195,7 @@ test native_cpu_intersects_usable_features {
     std.panic.assert_eq(linux_cpu_profile("processor : 0\nflags : avx512f"), TargetCpuProfile.baseline);
     std.panic.assert_eq(linux_cpu_profile(""), TargetCpuProfile.baseline);
 }
+
 fn target_feature_mask(opts: SessionOptions) -> ?X86IsaMask {
     return null while opts.target.arch != .x86_64 or opts.backend == .wasm;
     x86_features_for(opts.target_cpu)
@@ -193,19 +204,45 @@ fn target_feature_mask(opts: SessionOptions) -> ?X86IsaMask {
 fn target_feature_names(mask: ?X86IsaMask) -> Vec<str> {
     var names = Vec<str>.new();
     let isa? = mask else { return names; }
-    if isa.sse2 { names.push("sse2"); }
-    if isa.ssse3 { names.push("ssse3"); }
-    if isa.sse41 { names.push("sse4_1"); }
-    if isa.sse42 { names.push("sse4_2"); }
-    if isa.popcnt { names.push("popcnt"); }
-    if isa.pclmul { names.push("pclmulqdq"); }
-    if isa.avx { names.push("avx"); }
-    if isa.avx2 { names.push("avx2"); }
-    if isa.bmi1 { names.push("bmi1"); }
-    if isa.bmi2 { names.push("bmi2"); }
-    if isa.lzcnt { names.push("lzcnt"); }
-    if isa.fma { names.push("fma"); }
-    if isa.avx512f { names.push("avx512f"); }
+    if isa.sse2 {
+        names.push("sse2");
+    }
+    if isa.ssse3 {
+        names.push("ssse3");
+    }
+    if isa.sse41 {
+        names.push("sse4_1");
+    }
+    if isa.sse42 {
+        names.push("sse4_2");
+    }
+    if isa.popcnt {
+        names.push("popcnt");
+    }
+    if isa.pclmul {
+        names.push("pclmulqdq");
+    }
+    if isa.avx {
+        names.push("avx");
+    }
+    if isa.avx2 {
+        names.push("avx2");
+    }
+    if isa.bmi1 {
+        names.push("bmi1");
+    }
+    if isa.bmi2 {
+        names.push("bmi2");
+    }
+    if isa.lzcnt {
+        names.push("lzcnt");
+    }
+    if isa.fma {
+        names.push("fma");
+    }
+    if isa.avx512f {
+        names.push("avx512f");
+    }
     names
 }
 
@@ -308,6 +345,7 @@ fn expr_tag_of(hir: *FileHir, id: HirNodeId) -> ?HirExprTag {
 
 fn package_for_attrs(input: UnitInput) -> ?PackageId {
     let root = input.attrs_root?;
+
     -- Mounted sysroots hydrate referenced modules on demand. The
     -- package root itself may have no live declarations in this view.
     if input.module_names is modules? do {
@@ -465,9 +503,7 @@ fn apply_official_key(
     val: AttrScalar,
 ) -> !DriverErr void
 where
-    requires separated(fc, plan),
-    requires separated(fc, inline_hint),
-    requires separated(fc, groups),
+    requires separated(fc, union_view(plan, inline_hint, groups)),
 {
     when {
         key_name == "__flurry_pipeline_profile" => {
@@ -543,7 +579,9 @@ where
         },
         key_name == "__flurry_cold" => {
             if val is .flag(enabled) do {
-                if enabled { inline_hint.* = .cold; }
+                if enabled {
+                    inline_hint.* = .cold;
+                }
             }
         },
         key_name == "__flurry_inline_always" => {
@@ -587,9 +625,7 @@ fn apply_official_constructor(
     groups: *HydrateGroupTable,
 ) -> !DriverErr void
 where
-    requires separated(fc, plan),
-    requires separated(fc, inline_hint),
-    requires separated(fc, groups),
+    requires separated(fc, union_view(plan, inline_hint, groups)),
 {
     let source? = call_input.for_decl(attrs_decl) else { return; }
     let owner? = source.owner(attrs_decl) else { return; }
@@ -637,9 +673,7 @@ fn scan_owner_attrs(
     groups: *HydrateGroupTable,
 ) -> !DriverErr void
 where
-    requires separated(fc, plan),
-    requires separated(fc, inline_hint),
-    requires separated(fc, groups),
+    requires separated(fc, union_view(plan, inline_hint, groups)),
 {
     let owner? = input.owner(decl) else { return; }
     let hir = input.hir;
@@ -723,9 +757,7 @@ fn resolve_item_attrs(
     groups: *HydrateGroupTable,
 ) -> !DriverErr ResolvedItemAttrs
 where
-    requires separated(fc, groups),
-    requires separated(fc, bindings),
-    requires separated(bindings, groups),
+    requires separated(fc, union_view(groups, bindings)) and separated(bindings, groups),
 {
     var merged_plan = AugmentPlan.new();
     merged_plan.profile = profile_for_options(backend, opts);
@@ -814,7 +846,11 @@ fn check_mounted_call_policy(fixture: str, source: str) {
     var opts = SessionOptions.default_options();
     opts.backend = .max_opt;
     opts.opt_level = 3u8;
-    let req = requests.SemanticRequest { path: path.as_str(), sysroot: "library", cache_dir: cache.as_str() }
+    let req = requests.SemanticRequest {
+        path: path.as_str(),
+        sysroot: "library",
+        cache_dir: cache.as_str(),
+    }
     let result = semantic.process(.dump_cmd(.flow_ir), req, opts).unwrap();
     semantic.cleanup_upstream_fixture(root.as_str());
     std.panic.assert_eq(result.exit_code, 0i32);
@@ -822,7 +858,9 @@ fn check_mounted_call_policy(fixture: str, source: str) {
     let body = if tail.split_once("(flow-graph ") is pair? do {
         let (head, _) = pair;
         head
-    } else { tail }
+    } else {
+        tail
+    }
     std.panic.assert(body.contains("(op apply_direct)"));
 }
 

@@ -73,12 +73,7 @@ fn original(
 
 pub fn restore_expansion_diagnostics(diags: *Vec<CompilerDiag>, records: Slice<ExpansionRecord>)
 where
-    outcomes
-        modify(diags)
-            and read(records, .heap)
-            and write(.heap)
-            and kill(diags.sub_view(0usize, diags.length()), .heap)
-            and system(),
+    outcomes modify(diags) and read(records) and kill(diags.live_view()) and heap_effect(),
 {
     return while records.is_empty();
     for i in 0usize..diags.len() {

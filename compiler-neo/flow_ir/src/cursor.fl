@@ -15,7 +15,7 @@ use inline_summary.FrameBudget;
 use luna_base.{ItemRelSpan, PurityTier}
 use nesting.NestingTree;
 use ops.{FlowNodeFlags, FlowOpKind, purity_rank}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -94,12 +94,7 @@ where
 
     pub fn try_record_remap(*self, old_id: FlowNodeId, new_id: FlowNodeId) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.pairs_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.pairs_view(), alloc),
     {
         let mapped: ?FlowNodeId = new_id;
         self.pairs.try_push((old_id, mapped))
@@ -107,12 +102,7 @@ where
 
     pub fn try_record_deleted(*self, old_id: FlowNodeId) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.pairs_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.pairs_view(), alloc),
     {
         self.pairs.try_push((old_id, null))
     }

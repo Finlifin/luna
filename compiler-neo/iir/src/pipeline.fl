@@ -333,12 +333,7 @@ pub fn run_iir_opt_passes_tracked(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(unit, A.as(Allocator).alloc_state_view(alloc))
-            and read(pool, .heap, .external)
-            and write(.heap, .external)
-            and kill(unit.extra.buffer(), unit.callees.buffer(), unit.callee_sites.buffer(), .heap)
-            and system(),
+    outcomes unit.opt_callees_outcomes(alloc) and read(pool),
 {
     return 0usize while opt_level == 0u8;
 
@@ -382,12 +377,7 @@ pub fn run_iir_opt_passes(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(unit, A.as(Allocator).alloc_state_view(alloc))
-            and read(pool, .heap, .external)
-            and write(.heap, .external)
-            and kill(unit.extra.buffer(), unit.callees.buffer(), unit.callee_sites.buffer(), .heap)
-            and system(),
+    outcomes unit.opt_callees_outcomes(alloc) and read(pool),
 {
     let _ = run_iir_opt_passes_tracked(unit, pool, opt_level, .pending_discovery = pending_discovery);
 }

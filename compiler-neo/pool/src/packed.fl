@@ -13,12 +13,7 @@ use worlds.{LayoutErr, TypeLayout}
 impl:packed_layout PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn try_bit_width(*self, core: TermId) -> ![AllocErr, LayoutErr] u32
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.cache_view(), .heap, .external)
-                and system(),
+        outcomes self.layout_outcomes(),
     {
         self.missing.* = null;
         let pool = self.pool.*;

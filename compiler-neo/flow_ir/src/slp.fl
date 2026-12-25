@@ -1687,12 +1687,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     var report = SlpReport.EMPTY;
     report.regions_scanned = 1u32;
@@ -1741,12 +1736,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_slp_vectorize_region(graph, region, .config = config))
 }
@@ -1760,12 +1750,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     var total = SlpReport.EMPTY;
     let init_regs = graph.region_count();
@@ -1791,12 +1776,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_slp_vectorize_graph(graph, .config = config))
 }

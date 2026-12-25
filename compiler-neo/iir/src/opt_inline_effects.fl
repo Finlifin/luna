@@ -147,12 +147,7 @@ pub fn inline_effects(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *Semanti
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(unit, A.as(Allocator).alloc_state_view(alloc))
-            and read(pool, .heap, .external)
-            and write(.heap, .external)
-            and kill(unit.extra.buffer(), unit.callees.buffer(), unit.callee_sites.buffer(), .heap)
-            and system(),
+    outcomes unit.opt_callees_outcomes(alloc) and read(pool),
 {
     var changed = 0usize;
     for i in 0usize..unit.inst_count() {
@@ -344,15 +339,18 @@ test inline_non_leaf_only_handler_and_effect_free_handle {
     -- 4. Multi-statement effect-free prefix block ending in direct `effect_request`
     let pre_lit = ir.append(RawIirOp.lit_u64, 9u64, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
     let pre_store_data = ir.encode([pre_lit].as_slice(), [0u32].as_slice());
-    let pre_store = ir.append(
-        RawIirOp.assign_local,
-        pre_store_data,
-        luna_pool.TypeId.from_term(pool.ref, TermId.ty_unit).unwrap(),
-        luna_pool.RuntimeEnvId.empty,
-        tests.origin(),
-    );
+    let pre_store =
+        ir
+            .append(
+                RawIirOp.assign_local,
+                pre_store_data,
+                luna_pool.TypeId.from_term(pool.ref, TermId.ty_unit).unwrap(),
+                luna_pool.RuntimeEnvId.empty,
+                tests.origin(),
+            );
     let req4_data = ir.encode(Slice<IirInstId>.empty(), direct.as_slice());
-    let req4 = ir.append(RawIirOp.effect_request, req4_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let req4 =
+        ir.append(RawIirOp.effect_request, req4_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
     let blk4_data = ir.encode([pre_store, req4].as_slice(), [1u32].as_slice());
     let blk4 = ir.append(RawIirOp.block, blk4_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
     let comp4_data = ir.encode([blk4].as_slice(), row.as_slice());

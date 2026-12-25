@@ -68,12 +68,7 @@ pub fn import_elf64_object(
     strings: *StringPool,
 ) -> ![AllocErr, CffiImportErr] ExternalObjUnit
 where
-    outcomes
-        modify(strings)
-            and read(data, .heap)
-            and write(.heap)
-            and kill(strings.buffer(), strings.meta_view(), .heap)
-            and system(),
+    outcomes strings.intern_outcomes() and read(data),
 {
     let obj = ObjectFile.parse(data)! {
         _ => return error CffiImportErr.InvalidObject,
@@ -158,12 +153,7 @@ pub fn import_static_archive(
     strings: *StringPool,
 ) -> ![AllocErr, CffiImportErr] Vec<ExternalObjUnit>
 where
-    outcomes
-        modify(strings)
-            and read(archive_bytes, needed_symbols, .heap)
-            and write(.heap)
-            and kill(strings.buffer(), strings.meta_view(), .heap)
-            and system(),
+    outcomes strings.intern_outcomes() and read(archive_bytes, needed_symbols),
 {
     let ar = Archive.parse(archive_bytes)! {
         _ => return error CffiImportErr.InvalidArchive,
@@ -254,12 +244,7 @@ pub fn import_shared_library(
     strings: *StringPool,
 ) -> ![AllocErr, CffiImportErr] SharedLibraryImport
 where
-    outcomes
-        modify(strings)
-            and read(so_bytes, soname, .heap)
-            and write(.heap)
-            and kill(strings.buffer(), strings.meta_view(), .heap)
-            and system(),
+    outcomes strings.intern_outcomes() and read(so_bytes, soname),
 {
     return error CffiImportErr.InvalidSharedLibrary while so_bytes.len() < 64usize;
     return error CffiImportErr.InvalidSharedLibrary while so_bytes[0usize].* != 0x7Fu8

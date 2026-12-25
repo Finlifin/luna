@@ -8,7 +8,7 @@ use encoding.data_is_term;
 use inference.{FreezeErr, InferTerm, InferTermId, InferenceArena}
 use luna_base.ExtraSlice;
 use pool.SemanticPool;
-use std.mem.{AllocErr, Allocator}
+use std.mem.{AllocErr, Allocator, alloc_effect}
 use std.prelude.*;
 use term_ids.{RawTermTag, TermId, TypeRef}
 
@@ -115,17 +115,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
     where
         P :- Allocator,
         quote pa: lift *P,
-        outcomes
-            modify(
-                self,
-                pool,
-                A.as(Allocator).alloc_state_view(alloc),
-                P.as(Allocator).alloc_state_view(pa),
-            )
-                and read(args, .heap, .external)
-                and write(.heap, .external)
-                and kill(pool.bindings_view(), pool.intern_view(), .heap, .external)
-                and system(),
+        outcomes modify(self) and alloc_effect(alloc) and pool.write_outcomes(pa) and read(args),
     {
         return error FreezeErr.InvalidReference while not pool.contains(formal.core)
             or not pool.has_env(formal.env);

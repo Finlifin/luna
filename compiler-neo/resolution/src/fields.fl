@@ -139,11 +139,7 @@ pub fn resource_fields(
 ) -> !ResourceErr Vec<TypeRef>
 where
     outcomes
-        modify(fc, local'reach)
-            and kill(fc.pool.bindings_view(), fc.pool.intern_view(), .heap, .external)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and system(),
+        modify(fc, local'reach) and kill(fc.pool.bindings_view(), fc.pool.intern_view()) and io_effect(),
 {
     let tag = fc.pool.tag_of(ty.core);
     if

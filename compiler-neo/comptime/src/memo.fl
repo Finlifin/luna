@@ -248,11 +248,9 @@ where
     quote fcu: *Fcu,
     outcomes
         modify(cache, pt, fcu, body, budget.max_steps)
-            and read(budget)
-            and read(args, deps, .heap, .external)
-            and write(.heap, .external)
-            and kill(pt.scratch(), cache.entries, .heap, .external)
-            and system(),
+            and read(budget, args, deps)
+            and kill(pt.scratch(), cache.entries)
+            and io_effect(),
 {
     for i in 0usize..deps.len() {
         pt.observe(deps[i].*);

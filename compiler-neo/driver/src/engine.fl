@@ -60,13 +60,7 @@ where
 
     pub fn set_overlay(*self, path: str, text: str) -> !DriverErr void
     where
-        outcomes
-            modify(self)
-                and kill(self.fs)
-                and read(path, text, .heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.fs) and read(path, text) and io_effect(),
     {
         let full = project.absolute(path)!;
         let existed = self.fs.clear_overlay(full.as_str());
@@ -85,13 +79,7 @@ where
 
     pub fn clear_overlay(*self, path: str) -> bool
     where
-        outcomes
-            modify(self)
-                and kill(self.fs)
-                and read(path, .heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.fs) and read(path) and io_effect(),
     {
         let full = project.absolute(path)! {
             _ => return false,

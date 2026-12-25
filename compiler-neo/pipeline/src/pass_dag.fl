@@ -21,7 +21,7 @@ use luna_base.{
     spend_fuel,
 }
 use soa_kit.{SoaRecord, SoaVec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use target_spec.{IsaFeatureMask, TargetLayoutSpec}
@@ -217,11 +217,7 @@ where
     ) -> ![AllocErr, PipelineErr] PassId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(deps, .heap)
-                and write(.heap)
-                and kill(self.nodes_view(), self.extra_view(), .heap)
-                and system(),
+            realloc_effect(self, union_view(self.nodes_view(), self.extra_view()), alloc) and read(deps),
     {
         if anchor is a? do {
             let expected = anchor_stage(a);
@@ -270,11 +266,7 @@ where
     ) -> !DecideAllocErr(alloc) !PipelineErr PassId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(deps, .heap)
-                and write(.heap)
-                and kill(self.nodes_view(), self.extra_view(), .heap)
-                and system(),
+            realloc_effect(self, union_view(self.nodes_view(), self.extra_view()), alloc) and read(deps),
     {
         deliver_domain_alloc<alloc>(
             PipelineErr,

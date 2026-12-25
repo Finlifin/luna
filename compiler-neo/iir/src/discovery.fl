@@ -413,18 +413,9 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     where
         outcomes
             modify(self, ir, fc)
-                and read(body, edges, .heap, .external)
-                and write(.heap, .external)
-                and kill(
-                    self.storage(),
-                    ir.callees.buffer(),
-                    ir.callee_sites.buffer(),
-                    fc.decls,
-                    fc.pool,
-                    .heap,
-                    .external,
-                )
-                and system(),
+                and read(body, edges)
+                and kill(self.storage(), ir.callees_view(), fc.decls, fc.pool)
+                and io_effect(),
     {
         let n_refs = edges.refs.len();
         if n_refs > 0usize {
@@ -547,18 +538,9 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     where
         outcomes
             modify(self, unit, fc)
-                and read(body, .heap, .external)
-                and write(.heap, .external)
-                and kill(
-                    self.storage(),
-                    unit.callees.buffer(),
-                    unit.callee_sites.buffer(),
-                    fc.decls,
-                    fc.pool,
-                    .heap,
-                    .external,
-                )
-                and system(),
+                and read(body)
+                and kill(self.storage(), unit.callees_view(), fc.decls, fc.pool)
+                and io_effect(),
     {
         return error MonoErr.InvalidArgument while parent.key.decl != body.owner.*;
         for i in 0usize..unit.instance_drops.len() {
@@ -591,10 +573,9 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     where
         outcomes
             modify(self, fc)
-                and read(body, cert, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage(), fc.decls, fc.pool, .heap, .external)
-                and system(),
+                and read(body, cert)
+                and kill(self.storage(), fc.decls, fc.pool)
+                and io_effect(),
     {
         return error MonoErr.InvalidArgument while parent.key.decl != body.owner.*;
         var out = Discovered { keys: Vec<PhysicalCodegenKey>.new(), indices: Vec<u32>.new() }

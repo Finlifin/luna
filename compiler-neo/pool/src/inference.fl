@@ -8,7 +8,7 @@
 use builtin.fmt.{ByteWriter, Debug}
 use luna_base.{ExtraSlice, ItemRelSpan}
 use std.hash.{Hash, Hasher}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use term_ids.{RuntimeEnvId, Sort, TermId, TypeRef}
 
@@ -209,6 +209,9 @@ where
         )
     }
 
+    pub spec fn mutate_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, self.state_view(), allocator) and io_effect();
+
     pub fn meta_count(*self) -> usize = self.metas.len();
 
     pub fn checkpoint(*self) -> InferMark {
@@ -222,13 +225,7 @@ where
 
     pub fn rollback(*self, mark: InferMark)
     where
-        outcomes
-            modify(self)
-                and kill(self.state_view())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.state_view()) and heap_effect(),
     {
         while self.undo_log.len() > mark.undo_len {
             let entry? = self.undo_log.pop() else { break; }
@@ -256,12 +253,7 @@ where
 
     pub fn try_fresh_meta(*self, sort: Sort, origin: ItemRelSpan) -> !AllocErr MetaId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.metas.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.metas.buffer(), alloc),
     {
         let idx = self.metas.len();
         let id? = MetaId.from_index(idx) else { return error AllocErr.OutOfMemory; }
@@ -271,24 +263,14 @@ where
 
     pub fn fresh_meta(*self, sort: Sort, origin: ItemRelSpan) -> !DecideAllocErr(alloc) MetaId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.metas.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.metas.buffer(), alloc),
     {
         deliver_alloc<alloc>(self.try_fresh_meta(sort, origin))
     }
 
     pub fn try_intern_term(*self, term: InferTerm) -> !AllocErr InferTermId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.terms.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.terms.buffer(), alloc),
     {
         let idx = self.terms.len();
         let id? = InferTermId.from_index(idx) else { return error AllocErr.OutOfMemory; }
@@ -299,11 +281,11 @@ where
     pub fn try_assign(*self, meta: MetaId, val: InferTermId) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.undo_log.buffer(), self.metas.at_view(meta.index()), .heap)
-                and system(),
+            realloc_effect(
+                self,
+                union_view(self.undo_log.buffer(), self.metas.at_view(meta.index())),
+                alloc,
+            ),
     {
         let cur? = self.metas.get(meta.index()) else { return; }
         self
@@ -336,12 +318,7 @@ where
         args: Slice<InferTermId>,
     ) -> !AllocErr InferTermId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.state_view(), .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let r = ExtraSlice.from_range(self.args.len(), args.len()).ok_or(AllocErr.OutOfMemory)!;
         self.terms.try_reserve(1usize)!;

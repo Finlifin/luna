@@ -278,8 +278,7 @@ impl Builder {
     where
         quote map: *SourceMap,
         quote file: FileId,
-        requires separated(self, map),
-        requires separated(self, tree),
+        requires separated(self, union_view(map, tree)),
     {
         self.register_ast(tree, module, .standalone = standalone)#
     }
@@ -293,8 +292,7 @@ impl Builder {
     where
         quote map: *SourceMap,
         quote file: FileId,
-        requires separated(self, map),
-        requires separated(self, tree),
+        requires separated(self, union_view(map, tree)),
     {
         var remaining = self.index_items(tree)! {
             .ParseFailed => {
@@ -693,12 +691,7 @@ pub fn build_package_set_base(
     .macro_registry: MacroRegistry = MacroRegistry.new(),
 ) -> #emit_diag !ResolveErr PackageSetBase
 where
-    outcomes
-        modify(sources, strings, packages)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
-            and system(),
+    outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
 {
     let built =
         build_package_set_internal(
@@ -722,12 +715,7 @@ pub fn build_package_set_base_with_asts(
     .macro_registry: MacroRegistry = MacroRegistry.new(),
 ) -> #emit_diag !ResolveErr PackageSetBaseWithAsts
 where
-    outcomes
-        modify(sources, strings, packages)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
-            and system(),
+    outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
 {
     build_package_set_internal(packages, sources, strings, recover, macro_limits, macro_registry, true)#
 }
@@ -741,16 +729,19 @@ pub fn extend_package_set(
     .macro_registry: MacroRegistry = MacroRegistry.new(),
 ) -> #emit_diag !ResolveErr ResolvedPackageSet
 where
-    outcomes
-        modify(base, sources, strings, packages)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
-            and system(),
+    outcomes strings.intern_io_outcomes() and modify(base, sources, packages) and kill(sources.buffer()),
 {
-    let extended = extend_package_set_internal(
-        copy_base(base), base.next_decl_raw.*, packages, sources, strings, macro_limits, macro_registry, false,
-    )#!;
+    let extended =
+        extend_package_set_internal(
+            copy_base(base),
+            base.next_decl_raw.*,
+            packages,
+            sources,
+            strings,
+            macro_limits,
+            macro_registry,
+            false,
+        )#!;
     extended.scope
 }
 
@@ -770,16 +761,18 @@ pub fn extend_package_set_owned(
     .macro_registry: MacroRegistry = MacroRegistry.new(),
 ) -> #emit_diag &base !ResolveErr ResolvedPackageSetWithAsts
 where
-    outcomes
-        modify(sources, strings, packages)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(sources.buffer(), strings.buffer(), strings.meta_view(), .heap, .external)
-            and system(),
+    outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
 {
     let boundary = base.next_decl_raw;
     extend_package_set_internal(
-        base.tree, boundary, packages, sources, strings, macro_limits, macro_registry, true,
+        base.tree,
+        boundary,
+        packages,
+        sources,
+        strings,
+        macro_limits,
+        macro_registry,
+        true,
     )#
 }
 
@@ -821,12 +814,7 @@ pub fn resolve_file(
 where
     quote map: *SourceMap,
     quote file: FileId,
-    outcomes
-        modify(ast, strings, map)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(.heap, .external)
-            and system(),
+    outcomes modify(ast, strings, map) and io_effect(),
 {
     return error ResolveErr.InvalidPath while strings.get(name).is_none();
     var builder = Builder.new(ModuleTree.new());

@@ -48,7 +48,7 @@ use luna_flow_ir.{
 }
 use luna_pipeline.IsaFeatureMask;
 use luna_pool.TypeId;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect}
 use std.prelude.*;
 
 struct OwnerChildIndex
@@ -183,11 +183,13 @@ where
     quote alloc: lift *A,
     requires separated(pre_nodes, graph.node_views()),
     outcomes
-        modify(graph, pre_nodes, mat_memo, ae, ae_to_live_val, A.as(Allocator).alloc_state_view(alloc))
-            and read(ae_to_live_val.vals_view(), .heap)
-            and write(.heap)
-            and kill(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views(), .heap)
-            and system(),
+        graph
+            .mutate_view_outcomes(
+                alloc,
+                union_view(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views()),
+            )
+            and modify(pre_nodes, mat_memo, ae, ae_to_live_val)
+            and read(ae_to_live_val.vals_view()),
 {
     let rep = ae.best_of(child).unwrap_or(child);
     if ae_to_live_val.get(rep.index()) is live_raw? do {
@@ -271,11 +273,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, ae, val_to_ae, ae_to_live_val, val_remap, A.as(Allocator).alloc_state_view(alloc))
-            and read(val_remap.buckets_view(), val_remap.entries_view(), .heap)
-            and write(.heap)
-            and kill(ae.gvn_all_views(), val_to_ae.data_views(), ae_to_live_val.data_views(), .heap)
-            and system(),
+        ae.mutate_outcomes(alloc)
+            and modify(graph, val_to_ae, ae_to_live_val, val_remap)
+            and read(val_remap.buckets_view(), val_remap.entries_view())
+            and kill(val_to_ae.data_views(), ae_to_live_val.data_views()),
 {
     let v = FlowValId.new(val_remap.resolve_transitive(raw_v.raw_u32())).unwrap_or(raw_v);
     if val_to_ae.get(v.raw_u32()) is hit? do {
@@ -298,11 +299,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(ae_to_live_val, mat_memo, A.as(Allocator).alloc_state_view(alloc))
-            and read(mat_memo.entries_view(), .heap)
-            and write(.heap)
-            and kill(ae_to_live_val.data_views(), .heap)
-            and system(),
+        modify(ae_to_live_val, mat_memo)
+            and alloc_effect(alloc)
+            and read(mat_memo.entries_view())
+            and kill(ae_to_live_val.data_views()),
 {
     for mi in 0usize..mat_memo.len() {
         if mat_memo.entry_at(mi) is (m_ae_raw, m_fv_raw)? do {
@@ -332,26 +332,15 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(
-            graph,
-            ae,
-            ae_to_live_val,
-            val_to_const,
-            val_remap,
-            stats,
-            A.as(Allocator).alloc_state_view(alloc),
-        )
-            and read(.heap)
-            and write(.heap)
+        modify(graph, ae, ae_to_live_val, val_to_const, val_remap, stats)
+            and alloc_effect(alloc)
             and kill(
                 graph.hot_view(),
                 graph.undo_view(),
                 ae_to_live_val.data_views(),
                 val_to_const.data_views(),
                 val_remap.data_views(),
-                .heap,
-            )
-            and system(),
+            ),
 {
     let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
     let best_row? = ae.row(best_id) else { return false; }
@@ -433,31 +422,17 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(
-            graph,
-            visited,
-            ae,
-            val_to_ae,
-            ae_to_live_val,
-            val_to_const,
-            val_remap,
-            stats,
-            children,
-            A.as(Allocator).alloc_state_view(alloc),
-        )
-            and read(children.all_views(), .heap)
-            and write(.heap)
+        graph.mutate_outcomes(alloc)
+            and modify(visited, ae, val_to_ae, ae_to_live_val, val_to_const, val_remap, stats, children)
+            and read(children.all_views())
             and kill(
-                graph.all_views(),
-                visited.sub_view(0usize, visited.length()),
+                visited.live_view(),
                 ae.all_views(),
                 val_to_ae.all_views(),
                 ae_to_live_val.all_views(),
                 val_to_const.all_views(),
                 val_remap.data_views(),
-                .heap,
-            )
-            and system(),
+            ),
 {
     let ridx = rid.index();
     return while ridx >= visited.len() or visited.get(ridx).unwrap_or(true);
@@ -569,30 +544,16 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(
-            graph,
-            ae,
-            val_to_ae,
-            ae_to_live_val,
-            val_to_const,
-            val_remap,
-            rebuilt_nodes,
-            stats,
-            A.as(Allocator).alloc_state_view(alloc),
-        )
-            and read(.heap)
-            and write(.heap)
+        graph.mutate_outcomes(alloc)
+            and modify(ae, val_to_ae, ae_to_live_val, val_to_const, val_remap, rebuilt_nodes, stats)
             and kill(
-                graph.all_views(),
                 ae.all_views(),
                 val_to_ae.all_views(),
                 ae_to_live_val.all_views(),
                 val_to_const.all_views(),
                 val_remap.data_views(),
                 rebuilt_nodes.storage_view(),
-                .heap,
-            )
-            and system(),
+            ),
 {
     let out_val = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
     var list_changed = false;
@@ -1408,12 +1369,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     var stats = FlowRewriteStats.ZERO;
     let n_regs = graph.region_count();
@@ -1497,12 +1453,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
     let res = try_apply_aegraph_body(graph, max_nodes, active_features);
@@ -1527,12 +1478,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<
         alloc>(

@@ -7,7 +7,7 @@
 use errors.PipelineErr;
 use ids.{DomainId, HydrateGroupId, RulePkgId}
 use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, StringPool, SymId, deliver_domain_alloc}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -229,12 +229,7 @@ where
 
     pub fn try_push_rule(*self, rule: RuleBinding) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.rules_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.rules_view(), alloc),
     {
         for i in 0usize..self.rules.len() {
             let cur = self.rules.get(i).unwrap();
@@ -245,24 +240,14 @@ where
 
     pub fn push_rule(*self, rule: RuleBinding) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.rules_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.rules_view(), alloc),
     {
         deliver_alloc<alloc>(self.try_push_rule(rule))
     }
 
     pub fn try_push_pass(*self, pass: AnchoredPass) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.passes_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.passes_view(), alloc),
     {
         for i in 0usize..self.passes.len() {
             let cur = self.passes.get(i).unwrap();
@@ -273,24 +258,14 @@ where
 
     pub fn push_pass(*self, pass: AnchoredPass) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.passes_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.passes_view(), alloc),
     {
         deliver_alloc<alloc>(self.try_push_pass(pass))
     }
 
     pub fn try_push_schedule(*self, sched: ScheduleBinding) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.schedules_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.schedules_view(), alloc),
     {
         for i in 0usize..self.schedules.len() {
             let cur = self.schedules.get(i).unwrap();
@@ -301,12 +276,7 @@ where
 
     pub fn push_schedule(*self, sched: ScheduleBinding) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.schedules_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.schedules_view(), alloc),
     {
         deliver_alloc<alloc>(self.try_push_schedule(sched))
     }

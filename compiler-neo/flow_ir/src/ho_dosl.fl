@@ -123,12 +123,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, unit, A.as(Allocator).alloc_state_view(alloc))
-            and read(summary_extra, .heap)
-            and write(.heap)
-            and kill(graph.state_view(), .heap)
-            and system(),
+    outcomes graph.mutate_view_outcomes(alloc, graph.state_view()) and modify(unit) and read(summary_extra),
 {
     let fn_purity = purity_from_summary(summary, unit);
     let flags = if summary is s? do { s.flags } else { VerifyFlags.EMPTY }
@@ -215,12 +210,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, unit, A.as(Allocator).alloc_state_view(alloc))
-            and read(summary_extra, .heap)
-            and write(.heap)
-            and kill(graph.state_view(), .heap)
-            and system(),
+    outcomes graph.mutate_view_outcomes(alloc, graph.state_view()) and modify(unit) and read(summary_extra),
 {
     deliver_alloc<alloc>(try_build_state_partition(graph, unit, summary, summary_extra))
 }
@@ -234,12 +224,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, plan, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.state_view(), .heap)
-            and system(),
+    outcomes graph.mutate_view_outcomes(alloc, graph.state_view()) and modify(plan),
 {
     if plan.volatile_chain.* is v? do {
         return v;
@@ -1111,12 +1096,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
     let res = try_refine_ho_dosl_body(graph);
@@ -1148,12 +1128,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(graph.all_views(), .heap)
-            and system(),
+    outcomes graph.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_refine_ho_dosl_chains(graph))
 }

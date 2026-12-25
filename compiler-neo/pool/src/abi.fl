@@ -8,7 +8,7 @@ use encoding.{Word, data_is_decl, data_is_symbol, data_is_term}
 use luna_base.{Blake3Hasher, DeclId, Digest128, GlobalRuntimeId, SymId, deliver_domain_alloc}
 use pool.SemanticPool;
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use term_ids.{RawTermTag, TermId, TypeRef}
 use worlds.{TypeIdErr, TypeIdWorld}
@@ -39,6 +39,13 @@ fn feed(h: *Blake3Hasher, digest: Digest128) {
 fn key(domain: u32, value: u32) -> u64 = domain.as(u64) * 4_294_967_296u64 + value.as(u64);
 
 impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    spec fn bind_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, union_view(self.names.buffer(), self.cache.buffer()), allocator)
+            and io_effect();
+
+    spec fn cache_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, self.cache.buffer(), allocator) and io_effect();
+
     pub fn new(pool: *SemanticPool<.A = A, .allocator = alloc>) -> &pool Self {
         Self {
             pool: pool,
@@ -56,36 +63,21 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
     pub fn bind_decl(*self, id: DeclId, digest: Digest128) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.names.buffer(), self.cache.buffer(), .heap, .external)
-                and system(),
+        outcomes self.bind_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.bind(0u32, id.raw_u32(), digest))
     }
 
     pub fn bind_global(*self, id: GlobalRuntimeId, digest: Digest128) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.names.buffer(), self.cache.buffer(), .heap, .external)
-                and system(),
+        outcomes self.bind_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.bind(1u32, id.raw_u32(), digest))
     }
 
     pub fn bind_symbol(*self, id: SymId, digest: Digest128) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.names.buffer(), self.cache.buffer(), .heap, .external)
-                and system(),
+        outcomes self.bind_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.bind(2u32, id.raw_u32(), digest))
     }
@@ -140,12 +132,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
     pub fn try_abi_type_id(*self, ty: TypeRef) -> ![AllocErr, TypeIdErr] Digest128
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.cache.buffer(), .heap, .external)
-                and system(),
+        outcomes self.cache_outcomes(alloc),
     {
         return error TypeIdErr.NonGlobalRuntimeOrigin while ty.has_runtime_env();
         let p = self.pool.*;
@@ -183,12 +170,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
     pub fn abi_type_id(*self, ty: TypeRef) -> !DecideAllocErr(alloc) !TypeIdErr Digest128
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.cache.buffer(), .heap, .external)
-                and system(),
+        outcomes self.cache_outcomes(alloc),
     {
         deliver_domain_alloc<alloc>(TypeIdErr, self.try_abi_type_id(ty))
     }
@@ -197,12 +179,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 impl TypeIdWorld for PoolTypeIdWorld {
     fn abi_type_id(*self, ty: TypeRef) -> !TypeIdErr Digest128
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.cache.buffer(), .heap, .external)
-                and system(),
+        outcomes self.cache_outcomes(DefaultAllocator.default),
     {
         deliver_domain_alloc<DefaultAllocator.default>(TypeIdErr, self.try_abi_type_id(ty))
     }

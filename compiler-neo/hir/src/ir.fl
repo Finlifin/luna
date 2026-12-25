@@ -25,7 +25,7 @@ use luna_base.{
 }
 use soa_kit.{SoaRecord, SoaVec}
 use source_map.FileId;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -343,6 +343,7 @@ pub struct HirOwnerRecord {
     pub name: SymId,
     pub module: ModuleId,
     pub lexical_parent: ?DeclId,
+
     -- Cloned strategy bodies keep definition-site field visibility in
     -- addition to the application module that owns the generated impl.
     pub template_module: ?ModuleId = null,
@@ -558,12 +559,7 @@ where
 
     pub fn try_push_expr(*self, tag: HirExprTag, data: u64, span: ItemRelSpan) -> !AllocErr HirExprId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.exprs.buffer(), self.expr_spans.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.exprs.buffer(), self.expr_spans.buffer()), alloc),
     {
         let idx = self.exprs.len();
         let id? = HirExprId.from_index(idx) else { return error AllocErr.OutOfMemory; }
@@ -584,12 +580,7 @@ where
         span: ItemRelSpan,
     ) -> !DecideAllocErr(alloc) HirExprId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.exprs.buffer(), self.expr_spans.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.exprs.buffer(), self.expr_spans.buffer()), alloc),
     {
         deliver_alloc<alloc>(self.try_push_expr(tag, data, span))
     }

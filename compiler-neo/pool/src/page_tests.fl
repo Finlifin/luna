@@ -7,7 +7,7 @@ use luna_base.SymId;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use pool.SemanticPool;
 use readonly.ReadonlyLane;
-use std.mem.ArenaAllocator;
+use std.mem.{ArenaAllocator, DefaultAllocator}
 use std.prelude.*;
 use std.sync.Send;
 use storage.PoolLocal;
@@ -60,12 +60,7 @@ unsafe impl Send for ChunkJob {}
 impl Task for ChunkJob {
     fn run(self, worker: usize) -> Control
     where
-        outcomes
-            modify(self.target)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.target.intern_view(), .heap)
-                and system(),
+        outcomes self.target.intern_outcomes(DefaultAllocator.default),
     {
         var local = PoolLocal.new();
         for i in 0u32..257u32 {
@@ -121,12 +116,7 @@ unsafe impl Send for MountJob {}
 impl Task for MountJob {
     fn run(self, worker: usize) -> Control
     where
-        outcomes
-            modify(self.target)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.target.intern_view(), self.target.mounted_view(), .external, .heap)
-                and system(),
+        outcomes self.target.mount_outcomes(DefaultAllocator.default),
     {
         let pool = self.target;
         let symbol = SymId.new(18u32).unwrap();

@@ -17,7 +17,7 @@ use atom.CguAtomKey;
 use builtin.fmt.{ByteWriter, Debug}
 use ids.HydrateGroupId;
 use luna_base.{Digest128, Digest256, DiskHandle, SymId}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -500,12 +500,7 @@ where
 
     pub fn try_add_contract(*self, contract: HydrationContract) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.contracts.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.contracts.buffer(), alloc),
     {
         self.contracts.try_push(contract)!;
         var header = self.wire.*;
@@ -515,12 +510,7 @@ where
 
     pub fn add_contract(*self, contract: HydrationContract) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.contracts.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.contracts.buffer(), alloc),
     {
         deliver_alloc<alloc>(self.try_add_contract(contract))
     }

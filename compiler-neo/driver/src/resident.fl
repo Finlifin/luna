@@ -163,12 +163,7 @@ fn publish(
     digest: Digest128,
 ) -> !DriverErr void
 where
-    outcomes
-        modify(world)
-            and read(inputs, .heap, .external)
-            and write(.heap, .external)
-            and kill(.heap, .external)
-            and system(),
+    outcomes modify(world) and read(inputs) and io_effect(),
 {
     var pt = PerThread<world>.new(0u16);
     let _ = pt

@@ -1,7 +1,7 @@
 use arena.{ArenaObjKind, ComptimeArena}
 use engine.ComptimeErr;
 use luna_pool.{PoolLocal, RawTermTag, SemanticPool, TermId}
-use std.mem.Allocator;
+use std.mem.{Allocator, realloc_effect}
 use std.prelude.*;
 use val.ComptimeVal;
 
@@ -283,12 +283,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
 
     pub fn thaw_from_term(*self, pool: *SemanticPool, term: TermId, ty: TermId) -> !ComptimeErr ComptimeVal
     where
-        outcomes
-            modify(self, pool, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage(), .heap, .external)
-                and system(),
+        outcomes realloc_effect(union_view(self, pool), self.storage(), alloc) and io_effect(),
     {
         var audit = audit.Boundary<A, alloc>.new(pool, self);
         audit.term(term, 0usize)!;
@@ -324,12 +319,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         .local: ?*PoolLocal = null,
     ) -> !ComptimeErr TermId
     where
-        outcomes
-            modify(self, pool, local'reach)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and system(),
+        outcomes modify(self, pool, local'reach) and io_effect(),
     {
         var boundary = audit.Boundary<A, alloc>.new(pool, self, .local = local);
         boundary.term(ty, 0usize)!;

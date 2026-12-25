@@ -17,7 +17,7 @@
 use errors.{BaseErr, deliver_domain_alloc}
 use hash.stable_hash64_str;
 use ids.SymId;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.Mutex;
 
@@ -74,6 +74,18 @@ where
 
     pub spec fn meta_view(*self) -> MemoryView {
         union_view(self.entries.buffer(), self.buckets.storage_view(), self.generated.buffer())
+    }
+
+    pub spec fn intern_view(*self) -> MemoryView {
+        union_view(self.buffer(), self.meta_view())
+    }
+
+    pub spec fn intern_outcomes(*self) -> MemoryEffect {
+        modify(self) and kill(self.intern_view()) and heap_effect()
+    }
+
+    pub spec fn intern_io_outcomes(*self) -> MemoryEffect {
+        modify(self) and kill(self.intern_view()) and io_effect()
     }
 
     pub fn try_new() -> !AllocErr Self {
@@ -212,24 +224,14 @@ where
     -- append to the stable tail to keep all dense IDs valid.
     pub fn intern_generated(*self, text: str) -> !DecideAllocErr(alloc) !BaseErr SymId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and write(.heap)
-                and kill(self.meta_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.meta_view(), alloc) and read(text),
     {
         deliver_domain_alloc<alloc>(BaseErr, self.try_generated(text))
     }
 
     fn try_generated(*self, text: str) -> ![AllocErr, BaseErr] SymId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and write(.heap)
-                and kill(self.meta_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.meta_view(), alloc) and read(text),
     {
         let guard = self.gate.lock();
         if self.find(text) is existing? do {
@@ -251,12 +253,7 @@ where
 
     pub fn try_intern(*self, text: str) -> ![AllocErr, BaseErr] SymId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and write(.heap)
-                and kill(self.insertion_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.insertion_view(), alloc) and read(text),
     {
         return self.try_generated(text) while not self.generated.is_empty();
         if self.find(text) is existing? do {
@@ -289,12 +286,7 @@ where
 
     pub fn intern(*self, text: str) -> !DecideAllocErr(alloc) !BaseErr SymId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and write(.heap)
-                and kill(self.insertion_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.insertion_view(), alloc) and read(text),
     {
         deliver_domain_alloc<alloc>(BaseErr, self.try_intern(text))
     }

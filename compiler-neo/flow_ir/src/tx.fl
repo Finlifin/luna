@@ -48,12 +48,7 @@ impl FlowTx {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes
-            modify(graph)
-                and kill(graph.undo_log.sub_view(0usize, graph.undo_log.length()), .heap)
-                and read(.heap)
-                and write(.heap)
-                and system(),
+        outcomes modify(graph) and kill(graph.undo_log.live_view()) and heap_effect(),
     {
         -- 显式解构履行 Linear 线性消费义务（E7409）
         let FlowTx { mark } = self;
@@ -66,12 +61,7 @@ impl FlowTx {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes
-            modify(graph, A.as(Allocator).alloc_state_view(alloc))
-                and kill(graph.all_views(), .heap)
-                and read(.heap)
-                and write(.heap)
-                and system(),
+        outcomes graph.mutate_outcomes(alloc),
     {
         -- 显式解构履行 Linear 线性消费义务（E7409）
         let FlowTx { mark } = self;

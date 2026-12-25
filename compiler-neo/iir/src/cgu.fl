@@ -179,11 +179,7 @@ impl CguPlan {
         .single_module: bool = false,
     ) -> &units Self
     where
-        outcomes
-            read(pool, .heap, .external)
-                and write(.heap, .external)
-                and kill(units.buffer(), .heap, .external)
-                and system(),
+        outcomes read(pool) and kill(units.buffer()) and io_effect(),
     {
         var sorted = units;
         sorted.as_slice().sort_unstable_by(|a, b| compare_units(b, a));

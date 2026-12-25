@@ -723,6 +723,24 @@ impl CloneRegionResult {
     pure fn failed() -> Self = Self { ok: false, root_exit: null, last_val: null }
 }
 
+spec fn inline_graphs_separated(pool: MemoryView, caller: MemoryView, callee: MemoryView) -> bool {
+    separated(caller, callee) and separated(pool, union_view(caller, callee))
+}
+
+spec fn clone_scratch_separated(
+    pool: MemoryView,
+    caller: MemoryView,
+    callee: MemoryView,
+    arg_map: MemoryView,
+    val_map: MemoryView,
+    hoisted_root_nids: MemoryView,
+    scratch: MemoryView,
+) -> bool {
+    inline_graphs_separated(pool, caller, callee)
+        and separated(arg_map, val_map)
+        and separated(scratch, union_view(caller, callee, pool, arg_map, val_map, hoisted_root_nids))
+}
+
 fn clone_child_region_for_splice(
     pool: *SemanticPool,
     caller: *FlowGraph,
@@ -739,10 +757,7 @@ fn clone_child_region_for_splice(
     depth: u32,
 ) -> !DriverErr ?FlowRegionId
 where
-    requires separated(caller, callee),
-    requires separated(pool, caller),
-    requires separated(pool, callee),
-    requires separated(arg_map, val_map),
+    requires inline_graphs_separated(pool, caller, callee) and separated(arg_map, val_map),
 {
     return null while depth >= 32u32;
     let src_row? = callee.region_row(src_child_rid) else { return null; }
@@ -861,16 +876,7 @@ fn clone_child_region_at_aux_slot(
     depth: u32,
 ) -> !DriverErr bool
 where
-    requires separated(caller, callee),
-    requires separated(pool, caller),
-    requires separated(pool, callee),
-    requires separated(arg_map, val_map),
-    requires separated(caller, scratch),
-    requires separated(callee, scratch),
-    requires separated(pool, scratch),
-    requires separated(arg_map, scratch),
-    requires separated(val_map, scratch),
-    requires separated(hoisted_root_nids, scratch),
+    requires clone_scratch_separated(pool, caller, callee, arg_map, val_map, hoisted_root_nids, scratch),
 {
     let raw = scratch.aux.get(slot_i).unwrap();
     let crid? = FlowRegionId.new(raw) else { return false; }
@@ -913,16 +919,7 @@ fn clone_owned_regions_for_op(
     depth: u32,
 ) -> !DriverErr bool
 where
-    requires separated(caller, callee),
-    requires separated(pool, caller),
-    requires separated(pool, callee),
-    requires separated(arg_map, val_map),
-    requires separated(caller, scratch),
-    requires separated(callee, scratch),
-    requires separated(pool, scratch),
-    requires separated(arg_map, scratch),
-    requires separated(val_map, scratch),
-    requires separated(hoisted_root_nids, scratch),
+    requires clone_scratch_separated(pool, caller, callee, arg_map, val_map, hoisted_root_nids, scratch),
 {
     op match {
         .gamma_branch => {
@@ -1055,16 +1052,7 @@ fn clone_packet_node_data(
     depth: u32,
 ) -> !DriverErr ?u64
 where
-    requires separated(caller, callee),
-    requires separated(pool, caller),
-    requires separated(pool, callee),
-    requires separated(arg_map, val_map),
-    requires separated(caller, scratch),
-    requires separated(callee, scratch),
-    requires separated(pool, scratch),
-    requires separated(arg_map, scratch),
-    requires separated(val_map, scratch),
-    requires separated(hoisted_root_nids, scratch),
+    requires clone_scratch_separated(pool, caller, callee, arg_map, val_map, hoisted_root_nids, scratch),
 {
     let pkt? = callee.decode_packet(src_nid) else { return null; }
     scratch.clear_packet();
@@ -1149,11 +1137,10 @@ fn clone_callee_region_recursive(
     depth: u32,
 ) -> !DriverErr CloneRegionResult
 where
-    requires separated(caller, callee),
-    requires separated(pool, caller),
-    requires separated(pool, callee),
-    requires separated(arg_map, val_map),
-    requires separated(hoisted_root_nids, out_cloned_nids),
+    requires
+        inline_graphs_separated(pool, caller, callee)
+            and separated(arg_map, val_map)
+            and separated(hoisted_root_nids, out_cloned_nids),
 {
     return CloneRegionResult.failed() while depth >= 32u32;
     let src_row? = callee.region_row(src_rid) else { return CloneRegionResult.failed(); }
@@ -1296,9 +1283,7 @@ fn splice_callee_graph_inside_tx(
     copy_bytes: u32,
 ) -> !DriverErr bool
 where
-    requires separated(caller, callee),
-    requires separated(pool, caller),
-    requires separated(pool, callee),
+    requires inline_graphs_separated(pool, caller, callee),
 {
     let caller_root? = caller.root_region.* else { return false; }
     let src_root? = callee.root_region.* else { return false; }
@@ -3306,9 +3291,7 @@ fn try_splice_callee_graph(
     .private_effect: bool = false,
 ) -> !DriverErr bool
 where
-    requires separated(caller, callee_graph),
-    requires separated(pool, caller),
-    requires separated(pool, callee_graph),
+    requires inline_graphs_separated(pool, caller, callee_graph),
 {
     return false while not is_hot_inline_profitable(callee_summary, gate_cfg, call_in_loop);
     let fold_cap = if private_effect { 2048usize } else { 512usize }
@@ -3368,9 +3351,7 @@ fn splice_single_exit(
     .private_effect: bool = false,
 ) -> !DriverErr bool
 where
-    requires separated(caller, callee_graph),
-    requires separated(pool, caller),
-    requires separated(pool, callee_graph),
+    requires inline_graphs_separated(pool, caller, callee_graph),
 {
     let apply_hot? = caller.hot_row(apply_nid) else { return false; }
     return false while apply_hot.flags.is_dead or apply_hot.op != .apply_direct;
@@ -3732,9 +3713,7 @@ fn inline_private_effect(
     .ceiling: ?u32 = null,
 ) -> !DriverErr ?Digest128
 where
-    requires separated(caller, callee),
-    requires separated(pool, caller),
-    requires separated(pool, callee),
+    requires inline_graphs_separated(pool, caller, callee),
 {
     let delta = callee.call_facts.local_frame_est_bytes.*;
     let summary =
@@ -3881,9 +3860,7 @@ fn try_specialized_call(
     pending: *Vec<SymId>,
 ) -> !DriverErr bool
 where
-    requires separated(caller, source),
-    requires separated(pool, caller),
-    requires separated(pool, source),
+    requires inline_graphs_separated(pool, caller, source),
 {
     return false while source.region_count() <= 1usize
         or summary.is_recursive.*
@@ -4064,11 +4041,8 @@ fn run_cross_cgu_inlining_round(
     .allow_wrapper: bool = true,
 ) -> !DriverErr InlineRoundResult
 where
-    requires separated(caller, early),
-    requires separated(pool, early),
-    requires separated(caller, callee_graphs),
-    requires separated(pool, caller),
-    requires separated(pool, callee_graphs),
+    requires
+        separated(union_view(caller, pool), early) and inline_graphs_separated(pool, caller, callee_graphs),
 {
     let profile = caller_plan.profile.*.unwrap_or(.debug);
     return InlineRoundResult { inlined: 0u32, frame_est: caller_frame_est } while profile == .debug;

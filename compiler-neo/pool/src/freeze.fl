@@ -6,7 +6,7 @@ use inference.{FreezeErr, InferTerm, InferTermId, InferenceArena}
 use luna_base.deliver_domain_alloc;
 use pool.SemanticPool;
 use runtime_env.RuntimeAtomKind;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, alloc_effect}
 use std.prelude.*;
 use storage.PoolLocal;
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TypeRef}
@@ -38,24 +38,11 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
     where
         P :- Allocator,
         quote pa: lift *P,
-        outcomes
-            modify(
-                self,
-                pool,
-                local'reach,
-                A.as(Allocator).alloc_state_view(alloc),
-                P.as(Allocator).alloc_state_view(pa),
-            )
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(pool.bindings_view(), pool.intern_view(), .heap, .external)
-                and system(),
+        outcomes modify(self) and alloc_effect(alloc) and pool.substitute_outcomes(pa, local),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
-            deliver_domain_alloc<pa>(
-                FreezeErr,
-                self.try_freeze_to_type_ref(pool, root, allowed_scope, .local = local),
-            )
+            deliver_domain_alloc<
+                pa>(FreezeErr, self.try_freeze_to_type_ref(pool, root, allowed_scope, .local = local))
         } else {
             self.try_freeze_to_type_ref(pool, root, allowed_scope, .local = local)
         }
@@ -71,18 +58,7 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
     where
         P :- Allocator,
         quote pa: lift *P,
-        outcomes
-            modify(
-                self,
-                pool,
-                local'reach,
-                A.as(Allocator).alloc_state_view(alloc),
-                P.as(Allocator).alloc_state_view(pa),
-            )
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(pool.bindings_view(), pool.intern_view(), .heap, .external)
-                and system(),
+        outcomes modify(self) and alloc_effect(alloc) and pool.substitute_outcomes(pa, local),
     {
         let order = self.order(root, true, null)!;
         for i in 0usize..order.len() {
@@ -111,11 +87,12 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
             let ty = self.term(id).unwrap() match {
                 .frozen(
                     t,
-                ) => if t.has_runtime_env() {
-                    pool.try_instantiate(t, inputs.as_slice(), .local = local)!
-                } else {
-                    t
-                },
+                ) =>
+                    if t.has_runtime_env() {
+                        pool.try_instantiate(t, inputs.as_slice(), .local = local)!
+                    } else {
+                        t
+                    },
                 .meta(m) => {
                     let solved = self.solution(m).unwrap();
                     let ty = result.get(solved.index()).unwrap().unwrap();
@@ -130,7 +107,12 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
                         inputs.try_push(result.get(arg.index()).unwrap().unwrap())!;
                     }
 
-                    pool.try_instantiate(TypeRef.with_env(core_template, env), inputs.as_slice(), .local = local)!
+                    pool
+                        .try_instantiate(
+                            TypeRef.with_env(core_template, env),
+                            inputs.as_slice(),
+                            .local = local,
+                        )!
                 },
             }
 

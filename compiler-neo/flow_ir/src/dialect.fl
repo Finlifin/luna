@@ -14,7 +14,7 @@ use ids.{DialectOpId, FlowNodeId}
 use luna_base.{Digest128, PurityTier, SymId}
 use luna_pool.TypeId;
 use ops.{FlowOpKind, purity_rank}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -81,12 +81,7 @@ where
 
     pub fn try_register_spec(*self, op_spec: DialectOpSpec) -> ![AllocErr, FlowErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.specs_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.specs_view(), alloc),
     {
         -- dialect == 0 保留给核心 FlowIR，禁止第三方抢占
         return error FlowErr.DialectVerificationFailed while op_spec.op_id.dialect_u16() == 0u16;

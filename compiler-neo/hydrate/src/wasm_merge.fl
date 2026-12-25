@@ -23,7 +23,7 @@ pub const WASM_SEC_DATA: u8 = 11u8;
 
 pub fn write_uleb128(out: *Vec<u8>, value: u32) -> !AllocErr void
 where
-    outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+    outcomes modify(out) and kill(out.buffer()) and heap_effect(),
 {
     var v = value;
     while true {

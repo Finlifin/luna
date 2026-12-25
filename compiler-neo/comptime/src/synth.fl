@@ -27,16 +27,14 @@ impl StagedSynthDefs {
 
     pub fn rollback(*self, mark: usize)
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+        outcomes modify(self) and kill(self.state_view()) and heap_effect(),
     {
         self.entries.truncate(mark);
     }
 
     pub fn stage(*self, op: ComptimeSideEffect, limit: u32) -> !ComptimeErr u32
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.state_view(), .heap) and system(),
+        outcomes modify(self) and kill(self.state_view()) and heap_effect(),
     {
         let key = op match {
             .stage_synth_struct {

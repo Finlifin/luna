@@ -17,7 +17,7 @@ use luna_iir.{IirInstId, PhysicalCodegenKey}
 use luna_pool.{RuntimeEnvId, TermId, TypeId}
 use ops.{FlowNodeFlags, FlowOpKind, FlowPacket, RegionKind, StateChainKind}
 use soa_kit.{SoaRecord, SoaVec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
@@ -149,6 +149,12 @@ where
             self.undo_log.storage_view(),
             self.envs.storage_view(),
         );
+
+    pub spec fn mutate_outcomes(*self, allocator: *A) -> MemoryEffect =
+        realloc_effect(self, self.all_views(), allocator);
+
+    pub spec fn mutate_view_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
+        realloc_effect(self, killed, allocator);
 
     pub fn try_new(physical_key: PhysicalCodegenKey, symbol: SymId) -> !AllocErr Self {
         var chains = Vec<StateChainKind, .A = A, .allocator = alloc>.try_with_capacity(4usize)!;
@@ -344,12 +350,7 @@ where
 
     pub fn try_push_state_chain(*self, kind: StateChainKind) -> !AllocErr StateChainId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.state_view()),
     {
         let idx = self.state_chains.len();
         let id = StateChainId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
@@ -359,24 +360,14 @@ where
 
     pub fn push_state_chain(*self, kind: StateChainKind) -> !DecideAllocErr(alloc) StateChainId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.state_view()),
     {
         deliver_alloc<alloc>(self.try_push_state_chain(kind))
     }
 
     pub fn try_push_extra_words(*self, words: Slice<u32>) -> !AllocErr ExtraSlice
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(words, .heap)
-                and write(.heap)
-                and kill(self.extra_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.extra_view()) and read(words),
     {
         let start = self.extra.len();
         let count = words.len();
@@ -390,12 +381,7 @@ where
 
     pub fn push_extra_words(*self, words: Slice<u32>) -> !DecideAllocErr(alloc) ExtraSlice
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(words, .heap)
-                and write(.heap)
-                and kill(self.extra_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.extra_view()) and read(words),
     {
         deliver_alloc<alloc>(self.try_push_extra_words(words))
     }
@@ -411,11 +397,8 @@ where
     ) -> !AllocErr u64
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(val_in, state_in, val_out_tys, state_out, aux, .heap)
-                and write(.heap)
-                and kill(self.extra_view(), .heap)
-                and system(),
+            self.mutate_view_outcomes(alloc, self.extra_view())
+                and read(val_in, state_in, val_out_tys, state_out, aux),
     {
         let start = self.extra.len();
         let total =
@@ -454,11 +437,8 @@ where
     ) -> !DecideAllocErr(alloc) u64
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(val_in, state_in, val_out_tys, state_out, aux, .heap)
-                and write(.heap)
-                and kill(self.extra_view(), .heap)
-                and system(),
+            self.mutate_view_outcomes(alloc, self.extra_view())
+                and read(val_in, state_in, val_out_tys, state_out, aux),
     {
         deliver_alloc<alloc>(self.try_encode_packet(val_in, state_in, val_out_tys, state_out, aux))
     }
@@ -584,11 +564,11 @@ where
     ) -> !AllocErr FlowNodeId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.hot_view(), self.cold_view(), self.envs.buffer(), .heap)
-                and system(),
+            self
+                .mutate_view_outcomes(
+                    alloc,
+                    union_view(self.hot_view(), self.cold_view(), self.envs.buffer()),
+                ),
     {
         let idx = self.hot.len();
         let new_id = FlowNodeId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
@@ -614,23 +594,18 @@ where
     ) -> !DecideAllocErr(alloc) FlowNodeId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.hot_view(), self.cold_view(), self.envs.buffer(), .heap)
-                and system(),
+            self
+                .mutate_view_outcomes(
+                    alloc,
+                    union_view(self.hot_view(), self.cold_view(), self.envs.buffer()),
+                ),
     {
         deliver_alloc<alloc>(self.try_append_node(hot, cold, env))
     }
 
     pub fn try_append_region(*self, row: FlowRegionRow) -> !AllocErr FlowRegionId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.region_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.region_view()),
     {
         let idx = self.regions.len();
         let id = FlowRegionId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
@@ -640,12 +615,7 @@ where
 
     pub fn append_region(*self, row: FlowRegionRow) -> !DecideAllocErr(alloc) FlowRegionId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.region_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.region_view()),
     {
         deliver_alloc<alloc>(self.try_append_region(row))
     }
@@ -653,12 +623,7 @@ where
     -- 记录 undo_log 的事务安全原地更新
     pub fn try_update_hot_row(*self, id: FlowNodeId, next: FlowNodeHotRow) -> ![AllocErr, FlowErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.undo_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.undo_view()),
     {
         let prev? = self.hot_row(id) else { return error FlowErr.InvalidNodeId; }
         self.undo_log.try_push(FlowUndoEntry.hot_row { index: id.index(), prev: prev })!;
@@ -667,12 +632,7 @@ where
 
     pub fn try_update_cold_row(*self, id: FlowNodeId, next: FlowNodeColdRow) -> ![AllocErr, FlowErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.undo_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.undo_view()),
     {
         let prev? = self.cold_row(id) else { return error FlowErr.InvalidNodeId; }
         self.undo_log.try_push(FlowUndoEntry.cold_row { index: id.index(), prev: prev })!;
@@ -681,12 +641,7 @@ where
 
     pub fn try_update_region_row(*self, id: FlowRegionId, next: FlowRegionRow) -> ![AllocErr, FlowErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.undo_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.undo_view()),
     {
         let prev? = self.region_row(id) else { return error FlowErr.InvalidRegionId; }
         self.undo_log.try_push(FlowUndoEntry.region_row { index: id.index(), prev: prev })!;

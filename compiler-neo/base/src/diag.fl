@@ -16,7 +16,7 @@ use builtin.fmt.ByteWriter;
 use diagnostic.{Code, Color, ColorMode, Config, IndexType, Kind, Label, Location, Report}
 use source_map.SourceMap;
 use span.DiagSpan;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum Severity {
@@ -141,12 +141,7 @@ where
 
     pub fn try_add_label(*self, span: DiagSpan, message: str, .is_primary: bool = false) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.labels.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.labels.buffer(), alloc),
     {
         let msg = String<.A = A, .allocator = alloc>.try_from_str(message)!;
         self
@@ -158,12 +153,7 @@ where
 
     pub fn try_add_note(*self, note: str) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.notes.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.notes.buffer(), alloc),
     {
         let text = String<.A = A, .allocator = alloc>.try_from_str(note)!;
         self.notes.try_push(text)
@@ -177,12 +167,7 @@ where
         .applicability: str = "machine-applicable",
     ) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.suggestions.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.suggestions.buffer(), alloc),
     {
         let fix = DiagSuggestion<.A = A, .allocator = alloc> {
             span: span,
@@ -195,12 +180,7 @@ where
 
     pub fn try_add_help(*self, help: str) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.helps.buffer(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.helps.buffer(), alloc),
     {
         let text = String<.A = A, .allocator = alloc>.try_from_str(help)!;
         self.helps.try_push(text)
@@ -273,12 +253,7 @@ where
     quote alloc: lift *A,
     D :- Allocator,
     quote diag_alloc: lift *D,
-    outcomes
-        modify(items)
-            and read(sources, .heap, .external)
-            and write(.heap, .external)
-            and kill(items.ref.*, .heap, .external)
-            and system(),
+    outcomes modify(items) and read(sources) and kill(items.ref.*) and io_effect(),
 {
     items
         .sort_by(

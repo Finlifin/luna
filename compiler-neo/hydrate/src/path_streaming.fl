@@ -37,8 +37,8 @@ use path_parallel.{
     LinkConfig,
     LinkedElfOutput,
     compute_global_link_plan,
-    plan_direct_products,
     emit_cgu_sections_and_relocs,
+    plan_direct_products,
     relocate_section_slice_in_place,
     sort_indices_by_cgu_key,
     write_got_entries,
@@ -50,7 +50,7 @@ use product_format.{
     decode_flprod_region1,
     flprod_region2_slice,
 }
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
 use std.os.linux;
 use std.prelude.*;
 use std.sync.{AtomicOrdering, AtomicUsize, Send, Sync}
@@ -147,12 +147,7 @@ where
 
     pub fn try_ensure_window(*self, needed: usize, max_chunk_bytes: usize) -> ![AllocErr, HydrateErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buf_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.buf_view(), alloc),
     {
         return error HydrateErr.BudgetExhausted while needed > max_chunk_bytes;
         if needed > self.buf.capacity() {
@@ -168,24 +163,14 @@ where
         max_chunk_bytes: usize,
     ) -> !DecideAllocErr(alloc) !HydrateErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buf_view(), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.buf_view(), alloc),
     {
         deliver_domain_alloc<alloc>(HydrateErr, self.try_ensure_window(needed, max_chunk_bytes))
     }
 
     pub fn reset(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buf.sub_view(0usize, self.buf.length()), .heap)
-                and system(),
+        outcomes realloc_effect(self, self.buf.live_view(), alloc),
     {
         self.buf.clear();
         self.cursor.* = 0usize;
@@ -238,12 +223,7 @@ pub fn link_path_streaming(
     cfg: StreamingLinkConfig,
 ) -> ![AllocErr, HydrateErr] StreamingLinkOutput
 where
-    outcomes
-        modify(strings)
-            and read(flprod_sources, flprod_sources'reach, cfg'reach, .heap)
-            and write(.heap)
-            and kill(strings.buffer(), strings.meta_view(), .heap)
-            and system(),
+    outcomes strings.intern_outcomes() and read(flprod_sources, flprod_sources'reach, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let link_base_vaddr = cfg.link.base_vaddr;
@@ -488,7 +468,8 @@ where
 -- Resident products already own validated section descriptors, relocations
 -- and debug fragments. Only a section being relocated needs writable bytes.
 fn native_scratch(product: *CguProduct) -> !HydrateErr usize
-where outcomes read(product, product'reach, .heap) and system(),
+where
+    outcomes read(product, product'reach, .heap) and system(),
 {
     let .native_sections { sections, ... } = product.payload else {
         return error HydrateErr.CorruptProductFormat;
@@ -512,9 +493,9 @@ fn write_native(
 where
     outcomes
         read(plan, plan'reach, product, product'reach)
-            and modify(arena, .heap)
-            and kill(arena.buf.storage_view(), .heap)
-            and system(),
+            and modify(arena)
+            and kill(arena.buf.storage_view())
+            and heap_effect(),
 {
     let .native_sections { sections, relocs, ... } = product.payload else {
         return error HydrateErr.CorruptProductFormat;
@@ -524,16 +505,21 @@ where
     return error HydrateErr.CorruptProductFormat while sections.len() != product.header.section_tocs.len();
     for i in 0usize..sections.len() {
         let placed = plan.placed_sections.get(first + i).ok_or(HydrateErr.CorruptProductFormat)!;
-        continue while not placed.alive or placed.leader_sec.index() != first + i or placed.kind == .bss_zero;
+        continue while not placed.alive
+            or placed.leader_sec.index() != first + i
+            or placed.kind == .bss_zero;
         let src = sections.get_ref(i).unwrap().bytes.as_slice();
         return error HydrateErr.CorruptProductFormat while src.len() > placed.byte_len.as(usize);
         arena.reset();
+
         -- The window reservation covers every section before this call.
         return error HydrateErr.BudgetExhausted while src.len() > arena.buf.capacity();
         arena.buf.extend_from_slice(src);
         let bytes = arena.buf.as_slice();
         relocate_section_slice_in_place(bytes, plan, index, i.as(u32), flurry, relocs.as_slice())!;
-        pwrite_all_at(fd, placed.file_off, bytes)! { _ => return error HydrateErr.IoFailed, }
+        pwrite_all_at(fd, placed.file_off, bytes)! {
+            _ => return error HydrateErr.IoFailed,
+        }
     }
     for i in 0usize..relocs.len() {
         verify_zero_flurry_tls(flurry, "", relocs.get(i).unwrap().kind)!;
@@ -550,11 +536,8 @@ pub fn link_path_streaming_to_file(
 ) -> ![AllocErr, HydrateErr] StreamingLinkFileOutput
 where
     outcomes
-        modify(strings)
-            and read(flprod_sources, flprod_sources'reach, products, products'reach, out_path, cfg'reach, .heap)
-            and write(.heap)
-            and kill(strings.buffer(), strings.meta_view(), .heap)
-            and system(),
+        strings.intern_outcomes()
+            and read(flprod_sources, flprod_sources'reach, products, products'reach, out_path, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let out_path_copy = String.try_from_str(out_path)!;
@@ -938,11 +921,7 @@ fn emit_pack_cgu_to_fd(
     sorted_i: usize,
 ) -> ![AllocErr, HydrateErr] void
 where
-    outcomes
-        read(plan, plan'reach, pack_path, r0, r0'reach, .heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes read(plan, plan'reach, pack_path, r0, r0'reach) and heap_effect(),
 {
     let wire = r0.header.wire.*;
     let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
@@ -1005,12 +984,7 @@ pub fn link_path_streaming_from_packs(
     cfg: StreamingLinkConfig,
 ) -> ![AllocErr, HydrateErr] StreamingLinkFileOutput
 where
-    outcomes
-        modify(strings)
-            and read(pack_paths, pack_paths'reach, out_path, cfg'reach, .heap)
-            and write(.heap)
-            and kill(strings.buffer(), strings.meta_view(), .heap)
-            and system(),
+    outcomes strings.intern_outcomes() and read(pack_paths, pack_paths'reach, out_path, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let out_path_copy = String.try_from_str(out_path)!;

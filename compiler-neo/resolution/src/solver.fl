@@ -222,13 +222,15 @@ where
     quote pa: lift *PA,
     outcomes
         modify(pt, inf, ptc, fcu, builder'cell)
-            and read(overlay, trait_args, delivery'cell, .heap, .external)
-            and write(.heap, .external)
+            and read(overlay, trait_args, delivery'cell)
             and kill(
-                inf.state_view(), ptc.state_view(), fcu.pool.bindings_view(),
-                fcu.pool.intern_view(), builder'cell, .heap, .external,
+                inf.state_view(),
+                ptc.state_view(),
+                fcu.pool.bindings_view(),
+                fcu.pool.intern_view(),
+                builder'cell,
             )
-            and system(),
+            and io_effect(),
 {
     return .budget_exceeded while fuel == 0u32;
     let frozen = inf.try_freeze_to_type_ref(fcu.pool, subject, u32.MAX, .local = pt.pool_local);
@@ -278,9 +280,8 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    match_inherent_with_normalizer<.N = NoNormalizer>(
-        pt, subject, entry, phase, world, inf, ptc, null, .fuel = fuel,
-    )
+    match_inherent_with_normalizer<
+        .N = NoNormalizer>(pt, subject, entry, phase, world, inf, ptc, null, .fuel = fuel)
 }
 
 pub fn match_inherent_with_normalizer(
@@ -473,19 +474,17 @@ where
     quote pa: lift *PA,
     outcomes
         modify(pt, inf, ptc, fcu)
-            and read(world, .heap, .external)
-            and write(.heap, .external)
-            and kill(inf.state_view(), ptc.state_view(), .heap, .external)
-            and system(),
+            and read(world)
+            and kill(inf.state_view(), ptc.state_view())
+            and io_effect(),
 {
-    var probe = Search<OA, oa, IA, ia, PA, pa> {
-        unit: fcu,
-        world: world,
-        inf: inf,
-        ptc: ptc,
-        fuel: fuel,
-        local: pt.pool_local,
-    }
+    var probe = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa> { unit: fcu, world: world, inf: inf, ptc: ptc, fuel: fuel, local: pt.pool_local }
     let choices = world.collect(fcu, iface, subject.core)! {
         err => return .failed(.invalid_image(err)),
     }
