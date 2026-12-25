@@ -13566,6 +13566,54 @@ fn is_non_provenance_primitive(pool: &semantic_pool::SemanticPool, ty: TermId) -
     )
 }
 
+fn sig_path_is_inline_non_pointer(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    root_ty: Option<TermId>,
+    path: &[u32],
+) -> bool {
+    let mut cur = match root_ty {
+        Some(ty) => ty,
+        None => return false,
+    };
+    // Peel outer receiver pointer/lift wrappers (`*Self`, `lift *Self`).
+    loop {
+        match pt.fcu.pool.view(cur) {
+            TermData::Pointer(inner) | TermData::Lift(inner) => cur = inner,
+            _ => break,
+        }
+    }
+    for &field_idx in path {
+        let (decl, arg_vec) = match pt.fcu.pool.view(cur) {
+            TermData::Nominal { decl, args } => {
+                (decl, args.into_iter().collect::<SmallVec<[TermId; 4]>>())
+            }
+            _ => return false,
+        };
+        let Ok(hdr) = pt.ensure_nominal_header(decl, exec).copied() else {
+            return false;
+        };
+        let fields = comptime_vm::decode_nominal_fields(&pt.fcu.pool, hdr.fields);
+        let Some(field) = fields.get(field_idx as usize) else {
+            return false;
+        };
+        let fty = if arg_vec.is_empty() {
+            field.ty
+        } else {
+            semantic_pool::subst_term(&pt.fcu.pool, pt.tid, field.ty, 0, &arg_vec)
+        };
+        let mut unwrapped = fty;
+        while let TermData::Lift(inner) = pt.fcu.pool.view(unwrapped) {
+            unwrapped = inner;
+        }
+        if matches!(pt.fcu.pool.view(unwrapped), TermData::Pointer(_)) {
+            return false;
+        }
+        cur = unwrapped;
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_sig_return_reach_target_env(
     exec: &FcuElabExecutor,
@@ -13720,6 +13768,7 @@ fn collect_sig_return_reach_target_env(
             let bindings = build_spec_child_bindings(spec_sig, &param_args);
             let child_env = env.child(&spec_file, bindings);
             active_decls.push(decl);
+            let mut child_out = Vec::new();
             collect_sig_return_reach_target_env(
                 exec,
                 pt,
@@ -13727,9 +13776,50 @@ fn collect_sig_return_reach_target_env(
                 spec_file.body(*body_id).value,
                 single_target && param_args.len() <= 1,
                 active_decls,
-                out,
+                &mut child_out,
             );
             active_decls.pop();
+            let collapse_to_whole_slot =
+                if env.parent.is_none() && param_args.len() == 1 && !child_out.is_empty() {
+                    env_root_param(env, param_args[0].1).and_then(|recv_slot| {
+                        let mut all_plain_inline_subfields = true;
+                        let mut saw_non_empty_path = false;
+                        for g in SignatureGuarantee::decode(&child_out) {
+                            match g {
+                                SignatureGuarantee::Reach(s, path) if s == recv_slot => {
+                                    if !path.is_empty() {
+                                        saw_non_empty_path = true;
+                                        if !sig_path_is_inline_non_pointer(
+                                            exec,
+                                            pt,
+                                            env.root_domains.get(recv_slot as usize).copied(),
+                                            path,
+                                        ) {
+                                            all_plain_inline_subfields = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    all_plain_inline_subfields = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_plain_inline_subfields && saw_non_empty_path {
+                            Some(recv_slot)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+            if let Some(recv_slot) = collapse_to_whole_slot {
+                SignatureGuarantee::Reach(recv_slot, &[]).encode(out);
+            } else {
+                out.extend_from_slice(&child_out);
+            }
             return;
         }
         // Unexpandable multi-arg view call: conservatively collect reach from ALL non-scalar
