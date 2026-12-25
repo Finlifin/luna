@@ -10,7 +10,7 @@
 use copy_prop.{compact_block_insts_in_place, compact_ssa_params}
 use edit_index.{edit_range, index_edits}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, VReg}
-use ir.{MachFunc, MachInstHotRow, MachOperand, OperandRole, RegTargetConfig}
+use ir.{MachFunc, MachInstHotRow, MachOperand, OperandRole, RegClass, RegTargetConfig}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -446,11 +446,178 @@ where
     removed
 }
 
--- A spill at the end of an instruction and the first reload before
--- its successor share a physical register lifetime. Forward the value
--- across this gap even if the allocator recorded the edits out of order.
--- Retire the write only if no one else observes the logical spill slot.
-fn forward_spill_edits(func: *MachFunc<.A = A, .allocator = alloc>, index: Slice<usize>) -> bool
+const NO_SPILL_SLOT: u32 = u32.MAX;
+
+pure fn is_forwardable_spill_class(cls: RegClass) -> bool =
+    cls matches .gpr64 or .vec128 or .vec256;
+
+fn is_eligible_spill_slot(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    si: usize,
+    cls: RegClass,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    let slot? = func.spill_slots.get(si) else { return false; }
+    slot.kind == .spill and slot.size_bytes == cls.byte_size()
+}
+
+fn invalidate_slot_equivalences(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    reg_slot: *Array<u32, 73usize>,
+    slot_idx: usize,
+) where A :- Allocator, quote alloc: lift *A {
+    let target_off = if func.spill_slots.get(slot_idx) is s? do { s.rbp_offset } else { 0i32 }
+    for p in 0usize..73usize {
+        let cur = reg_slot[p].*;
+        continue while cur == NO_SPILL_SLOT;
+        if cur.as(usize) == slot_idx {
+            reg_slot[p].* = NO_SPILL_SLOT;
+        } else if target_off != 0i32 {
+            if func.spill_slots.get(cur.as(usize)) is other? do {
+                if other.rbp_offset == target_off {
+                    reg_slot[p].* = NO_SPILL_SLOT;
+                }
+            }
+        }
+    }
+}
+
+fn invalidate_scratch_pregs(reg_slot: *Array<u32, 73usize>, target: RegTargetConfig) {
+    if target.gpr_scratch is p? do { reg_slot[p.flat_index()].* = NO_SPILL_SLOT; }
+    if target.gpr_scratch2 is p? do { reg_slot[p.flat_index()].* = NO_SPILL_SLOT; }
+    if target.vec_scratch is p? do { reg_slot[p.flat_index()].* = NO_SPILL_SLOT; }
+    if target.vec_scratch2 is p? do { reg_slot[p.flat_index()].* = NO_SPILL_SLOT; }
+}
+
+fn process_spill_edit(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    ei: usize,
+    reg_slot: *Array<u32, 73usize>,
+    reg_cls: *Array<RegClass, 73usize>,
+    reg_preg: *Array<?PReg, 73usize>,
+    candidate_stores: *Vec<bool>,
+    forwarded_slots: *Vec<bool>,
+) -> bool where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(
+                func,
+                A.as(Allocator).alloc_state_view(alloc),
+                reg_slot,
+                reg_cls,
+                reg_preg,
+                candidate_stores,
+                forwarded_slots,
+                .heap,
+            )
+            and kill(
+                func.state_view(),
+                candidate_stores.sub_view(0usize, candidate_stores.length()),
+                forwarded_slots.sub_view(0usize, forwarded_slots.length()),
+                .heap,
+            )
+            and system(),
+{
+    var ed = func.edits.get(ei).unwrap();
+    return false while ed.src == ed.dst;
+
+    -- Case 1: spill store `reg -> stack(s)`
+    if ed.src.as_reg() is sp? and ed.dst.as_stack_slot() is si_u32? do {
+        let si = si_u32.as(usize);
+        invalidate_slot_equivalences(func, reg_slot, si);
+        if
+            is_forwardable_spill_class(ed.reg_class)
+                and sp.bank_bits().as(usize) == ed.reg_class.bank_index()
+                and is_eligible_spill_slot(func, si, ed.reg_class)
+        {
+            let pf = sp.flat_index();
+            reg_slot[pf].* = si_u32;
+            reg_cls[pf].* = ed.reg_class;
+            reg_preg[pf].* = sp;
+            candidate_stores.set(ei, true);
+        }
+        return false;
+    }
+
+    -- Case 2: spill reload `stack(s) -> reg(dp)`
+    if ed.src.as_stack_slot() is si_u32? and ed.dst.as_reg() is dp? do {
+        let si = si_u32.as(usize);
+        let df = dp.flat_index();
+        if
+            is_forwardable_spill_class(ed.reg_class)
+                and dp.bank_bits().as(usize) == ed.reg_class.bank_index()
+                and is_eligible_spill_slot(func, si, ed.reg_class)
+        {
+            -- Fast path: `dp` already holds `stack(s)` -> elide reload completely!
+            if reg_slot[df].* == si_u32 and reg_cls[df].* == ed.reg_class {
+                ed.src = PhysLoc.from_reg(dp);
+                func.edits.set(ei, ed);
+                forwarded_slots.set(si, true);
+                return true;
+            }
+            -- Forward from any other live physical register currently holding `stack(s)`.
+            for pf in 0usize..73usize {
+                if reg_slot[pf].* == si_u32 and reg_cls[pf].* == ed.reg_class {
+                    if reg_preg[pf].* is sp? do {
+                        ed.src = PhysLoc.from_reg(sp);
+                        func.edits.set(ei, ed);
+                        reg_slot[df].* = si_u32;
+                        reg_cls[df].* = ed.reg_class;
+                        reg_preg[df].* = dp;
+                        forwarded_slots.set(si, true);
+                        return true;
+                    }
+                }
+            }
+            -- Real reload: record `dp` now holds `stack(s)` for later same-block reloads.
+            reg_slot[df].* = si_u32;
+            reg_cls[df].* = ed.reg_class;
+            reg_preg[df].* = dp;
+            return false;
+        }
+        reg_slot[df].* = NO_SPILL_SLOT;
+        return false;
+    }
+
+    -- Case 3: register-to-register edit `reg(sp) -> reg(dp)`
+    if ed.src.as_reg() is sp? and ed.dst.as_reg() is dp? do {
+        let sf = sp.flat_index();
+        let df = dp.flat_index();
+        if
+            reg_slot[sf].* != NO_SPILL_SLOT
+                and reg_cls[sf].* == ed.reg_class
+                and dp.bank_bits().as(usize) == ed.reg_class.bank_index()
+        {
+            reg_slot[df].* = reg_slot[sf].*;
+            reg_cls[df].* = reg_cls[sf].*;
+            reg_preg[df].* = dp;
+        } else {
+            reg_slot[df].* = NO_SPILL_SLOT;
+        }
+        return false;
+    }
+
+    -- Case 4: any other edit (remat, stack-to-stack, narrow/non-eligible stack)
+    if ed.dst.as_reg() is dp? do {
+        reg_slot[dp.flat_index()].* = NO_SPILL_SLOT;
+    }
+    if ed.dst.as_stack_slot() is si_u32? do {
+        invalidate_slot_equivalences(func, reg_slot, si_u32.as(usize));
+    }
+    false
+}
+
+-- Track live intra-block `(spill_slot <-> PReg)` equivalences across
+-- non-aliasing edits and non-clobbering instructions. Forward `stack(s) -> dst`
+-- into a direct register move (or a no-op when `src == dst`), and retire
+-- dead spill stores whose slot has zero remaining observers anywhere in the
+-- function. Invalidates target scratch registers across real instructions so
+-- implicit machine-level scratch clobbers never violate hardware soundness.
+fn forward_spill_edits(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    index: Slice<usize>,
+    target: RegTargetConfig,
+) -> bool
 where
     A :- Allocator,
     quote alloc: lift *A,
@@ -461,65 +628,155 @@ where
             and system(),
 {
     let count = func.spill_slot_count();
-    return false while count == 0usize or index.is_empty();
-    let none = func.edits.len();
-    var stores = Vec<usize>.with_capacity(count);
+    let n_edits = func.edits.len();
+    return false while count == 0usize or index.is_empty() or n_edits == 0usize;
+
+    var exposed = Vec<bool>.with_capacity(count);
+    var forwarded_slots = Vec<bool>.with_capacity(count);
     for _ in 0usize..count {
-        stores.push(none);
+        exposed.push(false);
+        forwarded_slots.push(false);
     }
+    for i in 0usize..func.operands.len() {
+        let op = func.operands.get(i).unwrap();
+        if op.role == .mem_slot and op.payload.as(usize) < count {
+            exposed.set(op.payload.as(usize), true);
+        }
+    }
+
+    var candidate_stores = Vec<bool>.with_capacity(n_edits);
+    for _ in 0usize..n_edits {
+        candidate_stores.push(false);
+    }
+
     var changed = false;
     for bi in 0usize..func.block_count() {
         let block = MachBlockId.from_index(bi).unwrap();
-        var last = none;
-        for pos in 0usize..func.block_inst_slice(block).len() {
+        let n_insts = func.block_inst_slice(block).len();
+        var reg_slot = Array<u32, 73usize>.from_repeat(NO_SPILL_SLOT);
+        var reg_cls = Array<RegClass, 73usize>.from_repeat(RegClass.gpr64);
+        var reg_preg = Array<?PReg, 73usize>.from_repeat(null);
+
+        for pos in 0usize..n_insts {
             let (begin, end) = edit_range(index, bi, pos);
-            let prior = last;
-            last = none;
-            var first = none;
+
+            -- 1. Pre-instruction edits (reloads, split copies, parmovs) in exact execution order.
             for k in begin..end {
                 let ei = index[k].*;
-                let edit = func.edits.get(ei).unwrap();
-                if not edit.before_inst {
-                    last = ei;
-                } else if first == none {
-                    first = ei;
+                continue while not func.edits.get(ei).unwrap().before_inst;
+                if
+                    process_spill_edit(
+                        func,
+                        ei,
+                        reg_slot.ref,
+                        reg_cls.ref,
+                        reg_preg.ref,
+                        candidate_stores.ref,
+                        forwarded_slots.ref,
+                    )
+                {
+                    changed = true;
                 }
             }
-            continue while prior == none or first == none;
-            let store = func.edits.get(prior).unwrap();
-            var load = func.edits.get(first).unwrap();
-            continue while store.dst != load.src
-                or not store.src.is_reg()
-                or not load.dst.is_reg()
-                or store.reg_class != load.reg_class
-                or not (store.reg_class matches .gpr64 or .vec128 or .vec256);
-            let si? = store.dst.as_stack_slot() else { continue; }
-            let slot? = func.spill_slots.get(si.as(usize)) else { continue; }
-            continue while slot.kind != .spill or slot.size_bytes != store.reg_class.byte_size();
-            let inst = func.block_inst_slice(block)[pos - 1usize].*;
-            continue while func.inst_row(inst).unwrap().flags.is_terminator;
-            load.src = store.src;
-            func.edits.set(first, load);
-            stores.set(si.as(usize), prior);
-            changed = true;
+
+            -- 2. Instruction execution: invalidate modified/clobbered registers, scratch registers,
+            --    caller-saved registers across calls, and any written/referenced stack slots.
+            let iid = func.block_inst_slice(block)[pos].*;
+            let row = func.inst_row(iid).unwrap();
+            if row.flags.is_terminator or row.flags.has_side_effect {
+                reg_slot = Array<u32, 73usize>.from_repeat(NO_SPILL_SLOT);
+            } else {
+                invalidate_scratch_pregs(reg_slot.ref, target);
+                if row.flags.is_call {
+                    for hw in 0u8..32u8 {
+                        let bit = 1u32.wrapping_shl(hw.as(u32));
+                        if builtin.math.bit_and(target.gpr_caller_saved_mask, bit) != 0u32 {
+                            if PReg.gp(hw) is p? do {
+                                reg_slot[p.flat_index()].* = NO_SPILL_SLOT;
+                            }
+                        }
+                        if builtin.math.bit_and(target.vec_caller_saved_mask, bit) != 0u32 {
+                            if PReg.vec_reg(hw) is p? do {
+                                reg_slot[p.flat_index()].* = NO_SPILL_SLOT;
+                            }
+                        }
+                    }
+                    for hw in 0u8..8u8 {
+                        if PReg.kmask_reg(hw) is p? do {
+                            reg_slot[p.flat_index()].* = NO_SPILL_SLOT;
+                        }
+                    }
+                }
+                let ops = func.inst_operands(iid);
+                for oi in 0usize..ops.len() {
+                    let op = ops[oi].*;
+                    if op.role == .clobber_preg {
+                        if op.as_fixed_preg() is cp? do {
+                            reg_slot[cp.flat_index()].* = NO_SPILL_SLOT;
+                        }
+                    } else if op.is_def() {
+                        if op.as_fixed_preg() is fp? do {
+                            reg_slot[fp.flat_index()].* = NO_SPILL_SLOT;
+                        }
+                        if op.as_vreg() is dv? do {
+                            if func.assigned_loc(dv) is dloc? do {
+                                if dloc.as_reg() is dp? do {
+                                    reg_slot[dp.flat_index()].* = NO_SPILL_SLOT;
+                                } else if dloc.as_stack_slot() is si_u32? do {
+                                    invalidate_slot_equivalences(func, reg_slot.ref, si_u32.as(usize));
+                                }
+                            }
+                        }
+                    } else if op.role == .mem_slot {
+                        invalidate_slot_equivalences(func, reg_slot.ref, op.payload.as(usize));
+                    }
+                }
+            }
+
+            -- 3. Post-instruction edits (def spills, call restores) in exact execution order.
+            for k in begin..end {
+                let ei = index[k].*;
+                continue while func.edits.get(ei).unwrap().before_inst;
+                if
+                    process_spill_edit(
+                        func,
+                        ei,
+                        reg_slot.ref,
+                        reg_cls.ref,
+                        reg_preg.ref,
+                        candidate_stores.ref,
+                        forwarded_slots.ref,
+                    )
+                {
+                    changed = true;
+                }
+            }
         }
     }
     return false while not changed;
 
-    -- Include even implicit uses (e.g. a block argument already in its
-    -- destination slot needs no edge copy). Direct memory operands may
-    -- expose the slot's address and therefore also prevent deletion.
+    -- Mark every stack slot still observed anywhere in the function:
+    -- remaining edit sources, edge copy sources, edge arguments, block parameters,
+    -- direct operand uses, and explicit `.mem_slot` references.
+    var observed = Vec<bool>.with_capacity(count);
+    for si in 0usize..count {
+        observed.push(exposed.get(si).unwrap());
+    }
     for i in 0usize..func.edits.len() {
-        if func.edits.get(i).unwrap().src.as_stack_slot() is si? do {
+        let ed = func.edits.get(i).unwrap();
+        continue while ed.src == ed.dst;
+        if ed.src.as_stack_slot() is si? do {
             if si.as(usize) < count {
-                stores.set(si.as(usize), none);
+                observed.set(si.as(usize), true);
             }
         }
     }
     for i in 0usize..func.edge_copies.len() {
-        if func.edge_copies.get(i).unwrap().src.as_stack_slot() is si? do {
+        let ec = func.edge_copies.get(i).unwrap();
+        continue while ec.src == ec.dst;
+        if ec.src.as_stack_slot() is si? do {
             if si.as(usize) < count {
-                stores.set(si.as(usize), none);
+                observed.set(si.as(usize), true);
             }
         }
     }
@@ -527,26 +784,35 @@ where
         let v = func.edge_args.get(i).unwrap();
         if func.assigned_loc(v) is loc? and loc.as_stack_slot() is si? do {
             if si.as(usize) < count {
-                stores.set(si.as(usize), none);
+                observed.set(si.as(usize), true);
+            }
+        }
+    }
+    for bi in 0usize..func.block_count() {
+        let params = func.block_param_slice(MachBlockId.from_index(bi).unwrap());
+        for pi in 0usize..params.len() {
+            if func.assigned_loc(params[pi].*) is loc? and loc.as_stack_slot() is si? do {
+                if si.as(usize) < count {
+                    observed.set(si.as(usize), true);
+                }
             }
         }
     }
     for i in 0usize..func.operands.len() {
         let op = func.operands.get(i).unwrap();
-        if op.role == .mem_slot and op.payload.as(usize) < count {
-            stores.set(op.payload.as(usize), none);
-        }
         continue while not op.is_use();
         if op.as_vreg() is v? and func.assigned_loc(v) is loc? and loc.as_stack_slot() is si? do {
             if si.as(usize) < count {
-                stores.set(si.as(usize), none);
+                observed.set(si.as(usize), true);
             }
         }
     }
-    for si in 0usize..count {
-        let ei = stores.get(si).unwrap();
-        continue while ei == none;
+    for ei in 0usize..n_edits {
+        continue while not candidate_stores.get(ei).unwrap();
         var ed = func.edits.get(ei).unwrap();
+        let si? = ed.dst.as_stack_slot() else { continue; }
+        let idx = si.as(usize);
+        continue while idx >= count or not forwarded_slots.get(idx).unwrap() or observed.get(idx).unwrap();
         ed.dst = ed.src;
         func.edits.set(ei, ed);
     }
@@ -581,7 +847,7 @@ where
     return total_removed while n_blocks == 0usize;
 
     let index = index_edits(func);
-    let forwarded = forward_spill_edits(func, index.as_slice());
+    let forwarded = forward_spill_edits(func, index.as_slice(), target);
     let vreg_uses = count_vreg_uses(func);
     let rflags_live_out = compute_rflags_live_out(func);
     var insts = Vec<MachInstId>.new();

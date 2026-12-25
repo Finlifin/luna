@@ -103,3 +103,41 @@ test direct_spill_requires_a_proven_local_overwrite {
         }
     }
 }
+
+test reload_state_preserves_disjoint_spills_across_intervening_slot_writes {
+    -- mode 0: disjoint spill slots -> `mov %rdx, slot0; mov %rsi, slot1; mov slot0, %rdx` elides the reload!
+    -- mode 1: overlapping live range disabled -> force same `rbp_offset` via disjoint `live_start/live_end`
+    --         so frame coloring aliases slot0 and slot1 -> reload MUST be emitted!
+    for aliased in [false, true] {
+        var f = MachFunc.new(SymId.empty);
+        let b0 = f.add_block().unwrap();
+        let s0 = f.add_spill_slot(SpillSlotDesc {
+            kind: .spill, size_bytes: 8u32, align_bytes: 8u32,
+            live_start: 0u32, live_end: if aliased { 1u32 } else { 10u32 },
+        }).unwrap();
+        let s1 = f.add_spill_slot(SpillSlotDesc {
+            kind: .spill, size_bytes: 8u32, align_bytes: 8u32,
+            live_start: if aliased { 2u32 } else { 0u32 }, live_end: 10u32,
+        }).unwrap();
+        let rdx = PhysLoc.from_reg(PReg.gp(2u8).unwrap());
+        let rsi = PhysLoc.from_reg(PReg.gp(6u8).unwrap());
+        let st0 = PhysLoc.from_stack(s0.raw_u32()).unwrap();
+        let st1 = PhysLoc.from_stack(s1.raw_u32()).unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+        f.set_block_contents(b0, [ret].as_slice(), Slice<VReg>.empty(), Slice<MachBlockId>.empty(), Slice<MachBlockId>.empty(), Slice<VReg>.empty()).unwrap();
+        f.try_record_edit(EditMove { block: b0, pos_in_block: 0u32, before_inst: true, src: rdx, dst: st0, reg_class: .gpr64 }).unwrap();
+        f.try_record_edit(EditMove { block: b0, pos_in_block: 0u32, before_inst: true, src: rsi, dst: st1, reg_class: .gpr64 }).unwrap();
+        f.try_record_edit(EditMove { block: b0, pos_in_block: 0u32, before_inst: true, src: st0, dst: rdx, reg_class: .gpr64 }).unwrap();
+
+        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary,
+        }).unwrap();
+        std.panic.assert_eq(f.spill_slots[0usize].rbp_offset.* == f.spill_slots[1usize].rbp_offset.*, aliased);
+        let head = out.product.header.bb_layout.get(b0.index()).unwrap();
+        -- Disjoint: two 4B stores + 4B epilogue (`mov rsp, rbp; pop rbp; ret` = 5B) = 13B.
+        -- Aliased:  two 4B stores + 4B reload + 5B epilogue = 17B.
+        std.panic.assert_eq(head.byte_len, if aliased { 17u32 } else { 13u32 });
+    }
+}

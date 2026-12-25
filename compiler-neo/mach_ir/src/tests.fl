@@ -3343,7 +3343,11 @@ test post_ra_spill_forwarding_respects_other_readers_and_clobbers {
         }).unwrap();
         let stack = PhysLoc.from_stack(slot.raw_u32()).unwrap();
         let i = f.push_inst(1u16, Slice<MachOperand>.empty()).unwrap();
-        let j = f.push_inst(2u16, Slice<MachOperand>.empty()).unwrap();
+        let j = if mode == 1usize {
+            f.push_inst(2u16, [MachOperand.clobber(PReg.gp(0u8).unwrap(), .gpr64)].as_slice()).unwrap()
+        } else {
+            f.push_inst(2u16, Slice<MachOperand>.empty()).unwrap()
+        }
         let k = if mode == 4usize {
             f.push_inst(3u16, [MachOperand.slot_ref(slot, .gpr64)].as_slice()).unwrap()
         } else {
@@ -3388,6 +3392,110 @@ test post_ra_spill_forwarding_respects_other_readers_and_clobbers {
         std.panic.assert_eq(saved, mode != 0usize and mode != 5usize);
         std.panic.assert_eq(reloaded, mode == 2usize or mode == 6usize);
         std.panic.assert_eq(copied, mode == 5usize);
+    }
+}
+
+test post_ra_multi_edit_and_multi_inst_spill_forwarding_passes_verifier {
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let rdx_p = PReg.gp(2u8).unwrap();
+    let rsi_p = PReg.gp(6u8).unwrap();
+    let r8_p = PReg.gp(8u8).unwrap();
+    let rbx_p = PReg.gp(3u8).unwrap();
+    let r11_p = target.gpr_scratch.unwrap();
+    let rdx = PhysLoc.from_reg(rdx_p);
+    let rsi = PhysLoc.from_reg(rsi_p);
+    let r8 = PhysLoc.from_reg(r8_p);
+    let rbx = PhysLoc.from_reg(rbx_p);
+    let r11 = PhysLoc.from_reg(r11_p);
+
+    -- Mode 0: `mov %rdx, slot0; mov %rsi, slot1; mov slot0, %rdx` -> elides reload & deletes dead `slot0` store!
+    -- Mode 1: `store rbx -> slot0; call (clobbers caller-saved, preserves rbx); reload slot0 -> r8` -> forwards `rbx -> r8` & deletes dead store!
+    -- Mode 2: `store rdx -> slot0; call (clobbers caller-saved rdx); reload slot0 -> r8` -> CANNOT forward, keeps store & reload!
+    -- Mode 3: `store r11 -> slot0; inst (implicitly may clobber scratch r11); reload slot0 -> r8` -> CANNOT forward across inst!
+    -- Mode 4: `store rdx -> slot0; store rsi -> slot2 (same rbp_offset alias!); reload slot0 -> rdx` -> CANNOT forward!
+    for mode in 0usize..5usize {
+        var f = MachFunc.new(luna_base.SymId.empty);
+        let b = f.add_block().unwrap();
+        let s0 = f.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill, rbp_offset: -16i32 }).unwrap();
+        let s1 = f.add_spill_slot(SpillSlotDesc {
+            size_bytes: 8u32,
+            align_bytes: 8u32,
+            kind: .spill,
+            rbp_offset: if mode == 4usize { -16i32 } else { -24i32 },
+        }).unwrap();
+        let st0 = PhysLoc.from_stack(s0.raw_u32()).unwrap();
+        let st1 = PhysLoc.from_stack(s1.raw_u32()).unwrap();
+
+        let v_in0 = f.new_vreg(.gpr64).unwrap();
+        let v_in1 = f.new_vreg(.gpr64).unwrap();
+        let v_use0 = f.new_vreg(.gpr64).unwrap();
+        let v_use1 = f.new_vreg(.gpr64).unwrap();
+        let src_reg = when {
+            mode == 1usize => rbx,
+            mode == 3usize => r11,
+            else => rdx,
+        }
+        let reload_dst = if mode == 0usize or mode == 4usize { rdx } else { r8 }
+        f.assign_vreg(v_in0, src_reg).unwrap();
+        f.assign_vreg(v_in1, rsi).unwrap();
+        f.assign_vreg(v_use0, reload_dst).unwrap();
+        f.assign_vreg(v_use1, rsi).unwrap();
+        f.set_vreg_orig_alias(v_use0, v_in0);
+        f.set_vreg_orig_alias(v_use1, v_in1);
+
+        let i0 = f.push_inst(1u16, [MachOperand.use_reg(v_in0, .gpr64)].as_slice()).unwrap();
+        var mid_flags = MachInstFlags.empty();
+        if mode == 1usize or mode == 2usize {
+            mid_flags.is_call = true;
+        }
+        let i1 = f.push_inst(2u16, Slice<MachOperand>.empty(), .flags = mid_flags).unwrap();
+        let i2 = f.push_inst(
+            3u16,
+            [MachOperand.use_reg(v_use0, .gpr64), MachOperand.use_reg(v_use1, .gpr64)].as_slice(),
+        ).unwrap();
+        let empty_b = Slice<MachBlockId>.empty();
+        f.set_block_contents(b, [i0, i1, i2].as_slice(), [v_in0, v_in1].as_slice(), empty_b, empty_b, Slice<VReg>.empty()).unwrap();
+
+        -- Post-i0: store `src_reg -> st0`, followed by intervening store `rsi -> st1` in modes 0 and 4.
+        f.try_record_edit(EditMove {
+            block: b, pos_in_block: 0u32, before_inst: false, src: src_reg, dst: st0, reg_class: .gpr64,
+        }).unwrap();
+        if mode == 0usize or mode == 4usize {
+            f.try_record_edit(EditMove {
+                block: b, pos_in_block: 0u32, before_inst: false, src: rsi, dst: st1, reg_class: .gpr64,
+            }).unwrap();
+        }
+        -- Pre-i2: reload `st0 -> reload_dst` (in mode 0/4 `st1` stays unused, in mode 4 `st1` aliases `st0`).
+        f.try_record_edit(EditMove {
+            block: b, pos_in_block: 2u32, before_inst: true, src: st0, dst: reload_dst, reg_class: .gpr64,
+        }).unwrap();
+        -- Restore `rsi` from `st1` after `i1` only in modes 1/2 where `i1` is a call clobbering `rsi`.
+        if mode == 1usize or mode == 2usize {
+            f.try_record_edit(EditMove {
+                block: b, pos_in_block: 0u32, before_inst: false, src: rsi, dst: st1, reg_class: .gpr64,
+            }).unwrap();
+            f.try_record_edit(EditMove {
+                block: b, pos_in_block: 2u32, before_inst: true, src: st1, dst: rsi, reg_class: .gpr64,
+            }).unwrap();
+        }
+
+        verify_allocation(f.ref, target).unwrap();
+        let _ = elide_redundant_post_ra_moves(f.ref, .target = target);
+        verify_allocation(f.ref, target).unwrap();
+
+        var has_st0_store = false;
+        var has_st0_reload = false;
+        var has_rbx_to_r8 = false;
+        for ei in 0usize..f.edits.len() {
+            let ed = f.edits.get(ei).unwrap();
+            if ed.dst == st0 { has_st0_store = true; }
+            if ed.src == st0 { has_st0_reload = true; }
+            if ed.src == rbx and ed.dst == r8 { has_rbx_to_r8 = true; }
+        }
+        let should_forward = mode == 0usize or mode == 1usize;
+        std.panic.assert_eq(has_st0_store, not should_forward);
+        std.panic.assert_eq(has_st0_reload, not should_forward);
+        std.panic.assert_eq(has_rbx_to_r8, mode == 1usize);
     }
 }
 

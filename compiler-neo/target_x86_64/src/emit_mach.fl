@@ -1226,10 +1226,10 @@ where
 
 -- Register contents proven equal to spill slots or rematerialized constants
 -- in this block. Keep the allocator's edits intact for verification. A slot
--- write clears every old equality because frame coloring may alias slots.
+-- write clears only overlapping frame offsets using final `rbp_offset` layout.
 struct ReloadState {
     known: u32 = 0u32,
-    values: Array<u32, 16usize> = Array<u32, 16usize>.from_repeat(0u32),
+    values: Array<PhysLoc, 16usize> = Array<PhysLoc, 16usize>.from_repeat(PhysLoc.from_reg(PReg.gp(0u8).unwrap())),
 }
 
 impl ReloadState {
@@ -1244,13 +1244,56 @@ impl ReloadState {
 
     fn remember(*self, hw: u8, value: PhysLoc) {
         return while hw >= 16u8 or hw == 5u8 or hw == 4u8;
-        self.values[hw.as(usize)].* = value.raw_u32();
+        self.values[hw.as(usize)].* = value;
         self.known.* = builtin.math.bit_or(self.known.*, 1u32.wrapping_shl(hw.as(u32)));
     }
 
-    fn edit_source(*self, edit: EditMove) -> PhysLoc {
-        if edit.dst.as_stack_slot().is_some() {
-            self.known.* = 0u32;
+    fn invalidate_overlapping_slot(
+        *self,
+        func: *MachFunc<.A = FA, .allocator = fa>,
+        dst_slot: u32,
+        write_bytes: u32,
+    ) where FA: Type, requires FA :- Allocator, quote fa: lift *FA {
+        let dst_desc = func.spill_slots.get(dst_slot.as(usize));
+        var mask = self.known.*;
+        while mask != 0u32 {
+            let reg = mask.trailing_zeros().as(u8);
+            mask = builtin.math.bit_and(mask, mask - 1u32);
+            let cur = self.values[reg.as(usize)].*;
+            let cur_slot? = cur.as_stack_slot() else { continue; }
+            if cur_slot == dst_slot {
+                self.forget(reg);
+                continue;
+            }
+            let d_info? = dst_desc else {
+                self.forget(reg);
+                continue;
+            }
+            let c_info? = func.spill_slots.get(cur_slot.as(usize)) else {
+                self.forget(reg);
+                continue;
+            }
+            if d_info.rbp_offset == 0i32 or c_info.rbp_offset == 0i32 {
+                self.forget(reg);
+                continue;
+            }
+            let d_lo = d_info.rbp_offset.as(i64);
+            let d_hi = d_lo + d_info.size_bytes.max(write_bytes).as(i64);
+            let c_lo = c_info.rbp_offset.as(i64);
+            let c_hi = c_lo + c_info.size_bytes.max(8u32).as(i64);
+            if c_lo < d_hi and d_lo < c_hi {
+                self.forget(reg);
+            }
+        }
+    }
+
+    fn edit_source(
+        *self,
+        func: *MachFunc<.A = FA, .allocator = fa>,
+        edit: EditMove,
+    ) -> PhysLoc where FA: Type, requires FA :- Allocator, quote fa: lift *FA {
+        if edit.dst.as_stack_slot() is dst_slot? do {
+            self.invalidate_overlapping_slot(func, dst_slot, edit.reg_class.byte_size());
             if edit.src.as_reg() is src? do {
                 if edit.reg_class == .gpr64 and src.bank_bits() == 0u8 {
                     self.remember(src.hw_index(), edit.dst);
@@ -1267,7 +1310,7 @@ impl ReloadState {
         }
         let bit = 1u32.wrapping_shl(hw.as(u32));
         var mask = self.known.*;
-        if builtin.math.bit_and(mask, bit) != 0u32 and self.values[hw.as(usize)].* == edit.src.raw_u32() {
+        if builtin.math.bit_and(mask, bit) != 0u32 and self.values[hw.as(usize)].* == edit.src {
             return edit.dst;
         }
         self.forget(hw);
@@ -1277,7 +1320,7 @@ impl ReloadState {
         return edit.src while edit.src.is_remat();
         while mask != 0u32 {
             let reg = mask.trailing_zeros().as(u8);
-            if self.values[reg.as(usize)].* == edit.src.raw_u32() {
+            if self.values[reg.as(usize)].* == edit.src {
                 return PhysLoc.from_reg(PReg.gp(reg).unwrap());
             }
             mask = builtin.math.bit_and(mask, mask - 1u32);
@@ -1446,7 +1489,7 @@ where
                 reloads.known = 0u32;
                 ed.src
             } else {
-                reloads.edit_source(ed)
+                reloads.edit_source(func, ed)
             }
             continue while src == ed.dst;
             scratch = ScalarScratch {}
@@ -1477,7 +1520,7 @@ where
                     -- Emit the allocator store at its original position.
                     -- The removed scratch definition has no live uses.
                     scratch = ScalarScratch {}
-                    let src = reloads.edit_source(store);
+                    let src = reloads.edit_source(func, store);
                     try_emit_phys_move(func, code, src, store.dst, store.reg_class)!;
                     continue;
                 }
@@ -1584,7 +1627,7 @@ where
                 }
                 ed.src
             } else {
-                reloads.edit_source(ed)
+                reloads.edit_source(func, ed)
             }
             continue while src == ed.dst;
             scratch = ScalarScratch {}
@@ -2087,7 +2130,7 @@ where
         let toc1 = SectionToc {
             kind: SectionKind.text_cold,
             align_log2: cold_align_log2,
-            icf_flags: SECTION_FLAG_EXECUTABLE,
+            icf_flags: (SECTION_FLAG_EXECUTABLE'bitvec or SECTION_FLAG_ICF_ELIGIBLE'bitvec).as(u8),
             _pad0: 0u8,
             name_str_off: 0u32,
             payload_rel_off: sec0_len.as(u32),

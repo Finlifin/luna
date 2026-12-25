@@ -416,11 +416,19 @@ pub fn compute_function_ext_tsp_order(
         chain_alive.try_push(true)!;
     }
 
+    var max_out_weight = Vec<u32>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        max_out_weight.try_push(0u32)!;
+    }
+
     for i in 0usize..agg.len() {
         let e = agg.get(i).unwrap();
         let u = e.from.as(usize);
         let v = e.to.as(usize);
         let w = e.weight.as(u64);
+        if e.weight > max_out_weight.get(u).unwrap() {
+            max_out_weight.set(u, e.weight);
+        }
         let nu = node_weight.get(u).unwrap().saturating_add(w);
         let nv = node_weight.get(v).unwrap().saturating_add(w);
         node_weight.set(u, nu);
@@ -455,6 +463,25 @@ pub fn compute_function_ext_tsp_order(
         let combined = bytes_u.saturating_add(bytes_v);
         continue while combined > EXT_TSP_MAX_CLUSTER_BYTES
             and bytes_u > 0u64 and bytes_v > 0u64;
+
+        -- C3 / Propeller anti-pollution guard: do not drag a cold setup cluster into a
+        -- hot cluster over a minor edge (`w * 16 < max_out_weight[u]`) when `cv`'s density
+        -- is more than 8x lower than `cu`'s density. Density sorting in step 3 places
+        -- separate hot clusters contiguously before cold setup clusters.
+        if e.weight.as(u64).saturating_mul(16u64) < max_out_weight.get(u).unwrap().as(u64) {
+            let du = bytes_u.max(1u64);
+            let dv = bytes_v.max(1u64);
+            let wu = chain_weight.get(cu).unwrap();
+            let wv = chain_weight.get(cv).unwrap();
+            let shift = if du > 0xFFFF_FFFFu64 or dv > 0xFFFF_FFFFu64 or wu > 0xFFFF_FFFFu64 or wv > 0xFFFF_FFFFu64 {
+                32u32
+            } else {
+                0u32
+            }
+            let lhs = wv.wrapping_shr(shift).saturating_mul(du.wrapping_shr(shift)).saturating_mul(8u64);
+            let rhs = wu.wrapping_shr(shift).saturating_mul(dv.wrapping_shr(shift));
+            continue while lhs < rhs;
+        }
 
         let u_entry = chain_has_entry.get(cu).unwrap();
         let v_entry = chain_has_entry.get(cv).unwrap();

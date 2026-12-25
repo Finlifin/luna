@@ -25,6 +25,7 @@ use luna_pipeline.{
     ProductPayload,
     ProductPayloadKind,
     SECTION_FLAG_EXECUTABLE,
+    SECTION_FLAG_ICF_ELIGIBLE,
     SectionBlob,
     SectionKind,
     SectionToc,
@@ -775,4 +776,303 @@ test ipra_end_to_end_elides_caller_save_restore_pair_and_guards_rt_primitives {
     let t2 = out_rt.layout.text_file_off.as(usize);
     std.panic.assert_eq(out_rt.bytes.get(t2).unwrap(), 0x4Cu8);
     std.panic.assert_eq(out_rt.bytes.get(t2 + 14usize).unwrap(), 0x4Cu8);
+}
+
+fn build_two_sec_cgu(
+    strings: *StringPool,
+    decl_raw: u32,
+    name: str,
+    hot_code: Slice<u8>,
+    cold_code: Slice<u8>,
+    imports: Slice<str>,
+    relocs: Slice<CompactReloc>,
+    sec0_reloc_count: u32,
+    sec1_reloc_count: u32,
+    .ipra: IpraFnSummary = IpraFnSummary.empty(),
+    .patches: Slice<PatchPointEntry> = Slice<PatchPointEntry>.empty(),
+) -> CguProduct {
+    let sym = strings.intern(name).unwrap();
+    let sec_hot = strings.intern(".text").unwrap();
+    -- Mimic `emit_mach.fl`: subsection 1 retains owning function name to verify
+    -- multi-section ICF does not reject cold subsections by function name.
+    let sec_cold = sym;
+    let flags = (SECTION_FLAG_EXECUTABLE'bitvec or SECTION_FLAG_ICF_ELIGIBLE'bitvec).as(u8);
+    let r0 = relocs.slice(0usize, sec0_reloc_count.as(usize)).unwrap();
+    let r1 = relocs.slice(sec0_reloc_count.as(usize), (sec0_reloc_count + sec1_reloc_count).as(usize)).unwrap();
+    let d0 = compute_canonical_section_hash(.text_hot, 4u8, flags, hot_code, r0);
+    let d1 = compute_canonical_section_hash(.text_cold, 0u8, flags, cold_code, r1);
+    let toc0 = SectionToc {
+        kind: .text_hot,
+        align_log2: 4u8,
+        icf_flags: flags,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: hot_code.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: sec0_reloc_count,
+        canonical_content_hash: d0,
+    }
+    let toc1 = SectionToc {
+        kind: .text_cold,
+        align_log2: 0u8,
+        icf_flags: flags,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: hot_code.len().as(u32),
+        byte_len: cold_code.len().as(u32),
+        reloc_start: sec0_reloc_count,
+        reloc_count: sec1_reloc_count,
+        canonical_content_hash: d1,
+    }
+    var hdr = CguProductHeader.new(make_key(decl_raw), HydrateGroupId.primary, .native_sections);
+    hdr.wire.region1_offset = FLPROD_PAGE_ALIGN;
+    hdr.wire.region1_bytes = (hot_code.len() + cold_code.len()).as(u64);
+    hdr.wire.cgu_digest = d0;
+    hdr.wire.section_count = 2u32;
+    hdr.wire.export_count = 1u32;
+    hdr.wire.import_count = imports.len().as(u32);
+    var eff_ipra = ipra;
+    eff_ipra.abi_flags = builtin.math.bit_or(eff_ipra.abi_flags, IPRA_FLAG_FLURRY_FAST);
+    hdr.ipra = eff_ipra;
+    hdr.section_tocs.push(toc0);
+    hdr.section_tocs.push(toc1);
+    hdr.section_names.push(sec_hot);
+    hdr.section_names.push(sec_cold);
+    hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: sym,
+                section_idx: 0u32,
+                visibility: .global_export,
+                offset: 0u32,
+                size: hot_code.len().as(u32),
+                align: 16u32,
+            },
+        );
+    for i in 0usize..imports.len() {
+        hdr
+            .imports
+            .push(
+                ImportedRef {
+                    symbol: strings.intern(imports[i].*).unwrap(),
+                    expected_interface: null,
+                    is_extern_c: false,
+                    is_weak_extern: false,
+                },
+            );
+    }
+    for i in 0usize..patches.len() {
+        hdr.patch_points.push(patches[i].*);
+    }
+    var b0 = Vec<u8>.new();
+    b0.extend_from_slice(hot_code);
+    var b1 = Vec<u8>.new();
+    b1.extend_from_slice(cold_code);
+    var secs = Vec<SectionBlob>.new();
+    secs.push(SectionBlob { toc: toc0, bytes: b0 });
+    secs.push(SectionBlob { toc: toc1, bytes: b1 });
+    var rvec = Vec<CompactReloc>.new();
+    rvec.extend_from_slice(relocs);
+    CguProduct {
+        header: hdr,
+        payload: ProductPayload.native_sections {
+            sections: secs,
+            relocs: rvec,
+            debug_bytes: Vec<u8>.new(),
+        },
+    }
+}
+
+test native_icf_folds_multi_section_hot_cold_pairs_and_shared_cold_stubs_with_ipra {
+    var strings = StringPool.new();
+
+    -- `_start` directly calls `f`, `g`, `h`, and `k` (all 2-section hot+cold functions).
+    let start_code =
+        [
+            0xE8u8, 0u8, 0u8, 0u8, 0u8,
+            0xE8u8, 0u8, 0u8, 0u8, 0u8,
+            0xE8u8, 0u8, 0u8, 0u8, 0u8,
+            0xE8u8, 0u8, 0u8, 0u8, 0u8,
+            0xC3u8,
+        ];
+    let start_relocs =
+        [
+            CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32, _pad0: 0u8, offset: 1u32, target: DiskHandle.imported_at(0u32).unwrap(), addend: -4i32 },
+            CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32, _pad0: 0u8, offset: 6u32, target: DiskHandle.imported_at(1u32).unwrap(), addend: -4i32 },
+            CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32, _pad0: 0u8, offset: 11u32, target: DiskHandle.imported_at(2u32).unwrap(), addend: -4i32 },
+            CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32, _pad0: 0u8, offset: 16u32, target: DiskHandle.imported_at(3u32).unwrap(), addend: -4i32 },
+        ];
+    var start_ipra = IpraFnSummary.empty();
+    start_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    let p_start = build_single_sec_cgu(
+        strings.ref, 400u32, "_start", .text_hot, start_code.as_slice(),
+        ["fn_f", "fn_g", "fn_h", "fn_k"].as_slice(), start_relocs.as_slice(),
+        start_ipra, Slice<BbLayoutEntry>.empty(), Slice<BbEdgeSummary>.empty(), Slice<PatchPointEntry>.empty(),
+    );
+
+    -- `fn_f` and `fn_g`: identical 2-section `(hot, cold)` pairs with bidirectional
+    -- local PC32 branches (hot `jz -> cold`, cold `jmp -> hot+6`). Both hot AND cold must fold!
+    let hot_rejoin = [0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8];
+    let cold_rejoin = [0x90u8, 0x90u8, 0xE9u8, 0u8, 0u8, 0u8, 0u8];
+    let rejoin_relocs =
+        [
+            CompactReloc { section_idx: 0u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 2u32, target: DiskHandle.local_at(1u32).unwrap(), addend: -4i32 },
+            CompactReloc { section_idx: 1u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 3u32, target: DiskHandle.local_at(0u32).unwrap(), addend: 2i32 },
+        ];
+    let p_f = build_two_sec_cgu(
+        strings.ref, 401u32, "fn_f", hot_rejoin.as_slice(), cold_rejoin.as_slice(),
+        Slice<str>.empty(), rejoin_relocs.as_slice(), 1u32, 1u32,
+    );
+    let p_g = build_two_sec_cgu(
+        strings.ref, 402u32, "fn_g", hot_rejoin.as_slice(), cold_rejoin.as_slice(),
+        Slice<str>.empty(), rejoin_relocs.as_slice(), 1u32, 1u32,
+    );
+
+    -- `fn_h` and `fn_k`: DIFFERENT hot bodies, IDENTICAL self-contained cold trap stubs (`ud2`).
+    -- Their hot sections MUST stay distinct, while their `.text.cold` stubs MUST fold together!
+    let hot_h = [0xB8u8, 0x01u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8];
+    let hot_k = [0xB8u8, 0x02u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8];
+    let cold_trap = [0x90u8, 0x90u8, 0x0Fu8, 0x0Bu8];
+    let trap_relocs =
+        [
+            CompactReloc { section_idx: 0u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 7u32, target: DiskHandle.local_at(1u32).unwrap(), addend: -4i32 },
+        ];
+    let p_h = build_two_sec_cgu(
+        strings.ref, 403u32, "fn_h", hot_h.as_slice(), cold_trap.as_slice(),
+        Slice<str>.empty(), trap_relocs.as_slice(), 1u32, 0u32,
+    );
+    let p_k = build_two_sec_cgu(
+        strings.ref, 404u32, "fn_k", hot_k.as_slice(), cold_trap.as_slice(),
+        Slice<str>.empty(), trap_relocs.as_slice(), 1u32, 0u32,
+    );
+
+    let cfg = LinkConfig.default_exec();
+    let out = link_path_parallel_products(
+        [p_start.ref, p_f.ref, p_g.ref, p_h.ref, p_k.ref].as_slice(),
+        strings.ref,
+        cfg,
+        .native_icf = true,
+    )! {
+        _ => std.panic.panic("multi-section native_icf failed"),
+    }
+    -- 3 folded sections total: fn_g.hot -> fn_f.hot, fn_g.cold -> fn_f.cold, fn_k.cold -> fn_h.cold!
+    std.panic.assert_eq(out.icf_folded_count, 3usize);
+    std.panic.assert_eq(out.layout.text_cold_size, (cold_rejoin.len() + cold_trap.len()).as(u64));
+
+    -- Verify `_start` calls `fn_f` and `fn_g` at the exact same address, and `fn_h` != `fn_k`.
+    let img = out.bytes.as_slice();
+    let base = out.layout.text_file_off.as(usize);
+    let f_tgt = read_i32_le(img, base + 1usize) + 5i32;
+    let g_tgt = read_i32_le(img, base + 6usize) + 10i32;
+    let h_tgt = read_i32_le(img, base + 11usize) + 15i32;
+    let k_tgt = read_i32_le(img, base + 16usize) + 20i32;
+    std.panic.assert_eq(f_tgt, g_tgt);
+    std.panic.assert(h_tgt != k_tgt);
+
+    -- Negative check: `fn_h2` and `fn_k2` have DIFFERENT hot bodies and identical cold bytes
+    -- that jump BACK to their own hot section -> their cold sections MUST NOT fold!
+    let hot_h2 = [0xB8u8, 0x03u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8];
+    let hot_k2 = [0xB8u8, 0x04u8, 0u8, 0u8, 0u8, 0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8];
+    let back_relocs =
+        [
+            CompactReloc { section_idx: 0u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 7u32, target: DiskHandle.local_at(1u32).unwrap(), addend: -4i32 },
+            CompactReloc { section_idx: 1u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 3u32, target: DiskHandle.local_at(0u32).unwrap(), addend: 7i32 },
+        ];
+    let p_h2 = build_two_sec_cgu(
+        strings.ref, 405u32, "fn_h", hot_h2.as_slice(), cold_rejoin.as_slice(),
+        Slice<str>.empty(), back_relocs.as_slice(), 1u32, 1u32,
+    );
+    let p_k2 = build_two_sec_cgu(
+        strings.ref, 406u32, "fn_k", hot_k2.as_slice(), cold_rejoin.as_slice(),
+        Slice<str>.empty(), back_relocs.as_slice(), 1u32, 1u32,
+    );
+    let out_neg = link_path_parallel_products(
+        [p_start.ref, p_f.ref, p_g.ref, p_h2.ref, p_k2.ref].as_slice(),
+        strings.ref,
+        cfg,
+        .native_icf = true,
+    )! {
+        _ => std.panic.panic("multi-section negative icf failed"),
+    }
+    -- Only `fn_g.hot` + `fn_g.cold` fold (2 total); `fn_h2.cold` and `fn_k2.cold` stay distinct!
+    std.panic.assert_eq(out_neg.icf_folded_count, 2usize);
+
+    -- IPRA coexistence: when `fn_h` receives an IPRA call-split patch in section 0,
+    -- ONLY `fn_h.hot` is pinned; `fn_f`/`fn_g` AND `fn_h.cold`/`fn_k.cold` STILL fold!
+    let leaf_code = [0xB8u8, 0x2Au8, 0u8, 0u8, 0u8, 0xC3u8];
+    var leaf_ipra = IpraFnSummary.empty();
+    leaf_ipra.gpr_clobber_mask = 0x0001u16;
+    leaf_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    let p_leaf = build_single_sec_cgu(
+        strings.ref, 407u32, "tiny_leaf", .text_hot, leaf_code.as_slice(),
+        Slice<str>.empty(), Slice<CompactReloc>.empty(), leaf_ipra,
+        Slice<BbLayoutEntry>.empty(), Slice<BbEdgeSummary>.empty(), Slice<PatchPointEntry>.empty(),
+    );
+    -- `fn_h_ipra`: 4B r8 save + call tiny_leaf + 4B r8 restore + jz cold + ret
+    let hot_h_ipra = [
+        0x4Cu8, 0x89u8, 0x45u8, 0xF8u8,
+        0xE8u8, 0u8, 0u8, 0u8, 0u8,
+        0x4Cu8, 0x8Bu8, 0x45u8, 0xF8u8,
+        0x0Fu8, 0x84u8, 0u8, 0u8, 0u8, 0u8,
+        0xC3u8,
+    ];
+    let h_ipra_relocs = [
+        CompactReloc { section_idx: 0u32, kind: R_X86_64_PLT32, _pad0: 0u8, offset: 5u32, target: DiskHandle.imported_at(0u32).unwrap(), addend: -4i32 },
+        CompactReloc { section_idx: 0u32, kind: R_X86_64_PC32, _pad0: 0u8, offset: 15u32, target: DiskHandle.local_at(1u32).unwrap(), addend: -4i32 },
+    ];
+    let h_patches = [
+        PatchPointEntry { section_idx: 0u32, reg_id: 8u8, patch_kind: 0u8, offset: 0u32, byte_len: 4u16, frame_delta_bytes: 8u16, _pad0: 0u16 },
+        PatchPointEntry { section_idx: 0u32, reg_id: 8u8, patch_kind: 0u8, offset: 9u32, byte_len: 4u16, frame_delta_bytes: 0u16, _pad0: 0u16 },
+    ];
+    var h_ipra = IpraFnSummary.empty();
+    h_ipra.gpr_clobber_mask = 0x0101u16;
+    h_ipra.actual_frame_bytes = 32u32;
+    let p_h_ipra = build_two_sec_cgu(
+        strings.ref, 408u32, "fn_h", hot_h_ipra.as_slice(), cold_trap.as_slice(),
+        ["tiny_leaf"].as_slice(), h_ipra_relocs.as_slice(), 2u32, 0u32,
+        .ipra = h_ipra, .patches = h_patches.as_slice(),
+    );
+    let out_ipra = link_path_parallel_products(
+        [p_start.ref, p_f.ref, p_g.ref, p_h_ipra.ref, p_k.ref, p_leaf.ref].as_slice(),
+        strings.ref,
+        cfg,
+        .native_icf = true,
+    )! {
+        _ => std.panic.panic("multi-section icf + ipra failed"),
+    }
+    std.panic.assert_eq(out_ipra.ipra_saved_bytes, 8u64);
+    std.panic.assert_eq(out_ipra.icf_folded_count, 3usize);
+}
+
+test ext_tsp_anti_pollution_keeps_multiple_hot_clusters_before_cold_setup {
+    -- Entry (0) calls hot chain A (2 -> 3, weight 4096) AND cold setup (1 -> 4, weight 4).
+    -- A second independent hot cluster B (5 -> 6, weight 4096) must be placed IMMEDIATELY
+    -- after [0, 2, 3] and BEFORE cold setup [1, 4], proving cold edges do not pollute [0, 2, 3].
+    let blocks = [
+        LayoutBlock { id: 0u32, byte_len: 32u32, exec_weight: 4u32, is_cold: false, is_entry: true },
+        LayoutBlock { id: 1u32, byte_len: 512u32, exec_weight: 2u32, is_cold: false, is_entry: false },
+        LayoutBlock { id: 2u32, byte_len: 64u32, exec_weight: 64u32, is_cold: false, is_entry: false },
+        LayoutBlock { id: 3u32, byte_len: 64u32, exec_weight: 64u32, is_cold: false, is_entry: false },
+        LayoutBlock { id: 4u32, byte_len: 512u32, exec_weight: 2u32, is_cold: false, is_entry: false },
+        LayoutBlock { id: 5u32, byte_len: 64u32, exec_weight: 64u32, is_cold: false, is_entry: false },
+        LayoutBlock { id: 6u32, byte_len: 64u32, exec_weight: 64u32, is_cold: false, is_entry: false },
+    ];
+    let edges = [
+        LayoutEdge { from: 0u32, to: 1u32, weight: 4u32 },
+        LayoutEdge { from: 0u32, to: 2u32, weight: 4096u32 },
+        LayoutEdge { from: 2u32, to: 3u32, weight: 4096u32 },
+        LayoutEdge { from: 1u32, to: 4u32, weight: 4u32 },
+        LayoutEdge { from: 5u32, to: 6u32, weight: 4096u32 },
+    ];
+    let order = compute_function_ext_tsp_order(blocks.as_slice(), edges.as_slice()).unwrap();
+    std.panic.assert_eq(order.len(), 7usize);
+    std.panic.assert_eq(order.get(0usize).unwrap(), 0u32);
+    std.panic.assert_eq(order.get(1usize).unwrap(), 2u32);
+    std.panic.assert_eq(order.get(2usize).unwrap(), 3u32);
+    std.panic.assert_eq(order.get(3usize).unwrap(), 5u32);
+    std.panic.assert_eq(order.get(4usize).unwrap(), 6u32);
+    std.panic.assert_eq(order.get(5usize).unwrap(), 1u32);
+    std.panic.assert_eq(order.get(6usize).unwrap(), 4u32);
 }

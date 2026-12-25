@@ -209,6 +209,8 @@ where
     var local_id = LocalVRegMap.with_hint(n * 2usize);
     var rem_uses = Vec<u32>.with_capacity(n * 2usize);
     var def_step = Vec<?u32>.with_capacity(n * 2usize);
+    var def_in_block = Vec<bool>.with_capacity(n * 2usize);
+    var vreg_bank = Vec<usize>.with_capacity(n * 2usize);
 
     for i in 0usize..n {
         let ops = func.inst_operands(insts[i].*);
@@ -223,7 +225,12 @@ where
                     local_id.set(raw, nid.as(u16));
                     rem_uses.push(0u32);
                     def_step.push(null);
+                    def_in_block.push(false);
+                    vreg_bank.push(op.reg_class.bank_index());
                     nid
+                }
+                if op.is_def() {
+                    def_in_block.set(idx, true);
                 }
                 if op.is_use() {
                     rem_uses.set(idx, rem_uses.get(idx).unwrap() + 1u32);
@@ -248,7 +255,17 @@ where
     -- even in blocks that later receive RA `EditMove`s (where Post-RA preserves Pre-RA order).
     let fuse_target = collect_macro_fuse_targets(ddg.ref, n);
 
+    -- Seed live register counts with values live-in to `block` (used here without a local def)
+    -- so pressure throttling engages accurately before hoisting independent prologue loads.
     var live_cnt = Array<usize, 4usize>.from_repeat(0usize);
+    for lid in 0usize..rem_uses.len() {
+        if rem_uses.get(lid).unwrap() > 0u32 and not def_in_block.get(lid).unwrap() {
+            let bk = vreg_bank.get(lid).unwrap();
+            if bk < 4usize {
+                live_cnt[bk].* += 1usize;
+            }
+        }
+    }
     var peak_excess = Array<u32, 4usize>.from_repeat(0u32);
     var slil = 0u32;
     var makespan = 0u32;

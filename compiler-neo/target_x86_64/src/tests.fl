@@ -14123,6 +14123,110 @@ test frame_forwarding_keeps_stores_observed_in_successors {
     std.panic.assert_eq(f.block_inst_slice(first)[0usize].*, store);
 }
 
+test frame_forwarding_handles_packed_vmovss_and_vmovsd_and_rejects_partial_or_cross_bank {
+    -- Positive 1: packed 3x f32 (`vmovss` at offsets 0, 4, 8 in a 16B local slot, like `relief` `shade`)
+    -- must ALL forward without off=4 evicting off=0, eliminate all 3 dead stores, and emit clean x86 bytes!
+    var f0 = MachFunc.new(SymId.empty);
+    let b0 = f0.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
+    let slot0 = f0.add_spill_slot(
+        SpillSlotDesc { size_bytes: 16u32, align_bytes: 8u32, kind: .local_var },
+    ).unwrap();
+    let x0 = f0.new_vreg(.vec128).unwrap();
+    let x1 = f0.new_vreg(.vec128).unwrap();
+    let x2 = f0.new_vreg(.vec128).unwrap();
+    let d0 = f0.new_vreg(.vec128).unwrap();
+    let d1 = f0.new_vreg(.vec128).unwrap();
+    let d2 = f0.new_vreg(.vec128).unwrap();
+    let frame0 = MachOperand.slot_ref(slot0, .gpr64);
+    var wf0 = MachInstFlags.empty();
+    wf0.has_mem_write = true;
+    var rf0 = MachInstFlags.empty();
+    rf0.has_mem_read = true;
+    let s0 = f0.push_inst(X86MachOp.mov_mr32.code(), [frame0, MachOperand.use_reg(x0, .vec128), MachOperand.imm_i32(0i32)].as_slice(), .flags = wf0).unwrap();
+    let s1 = f0.push_inst(X86MachOp.mov_mr32.code(), [frame0, MachOperand.use_reg(x1, .vec128), MachOperand.imm_i32(4i32)].as_slice(), .flags = wf0).unwrap();
+    let s2 = f0.push_inst(X86MachOp.mov_mr32.code(), [frame0, MachOperand.use_reg(x2, .vec128), MachOperand.imm_i32(8i32)].as_slice(), .flags = wf0).unwrap();
+    let l0 = f0.push_inst(X86MachOp.mov_rm32.code(), [MachOperand.def_reg(d0, .vec128), frame0, MachOperand.imm_i32(0i32)].as_slice(), .flags = rf0).unwrap();
+    let l1 = f0.push_inst(X86MachOp.mov_rm32.code(), [MachOperand.def_reg(d1, .vec128), frame0, MachOperand.imm_i32(4i32)].as_slice(), .flags = rf0).unwrap();
+    let l2 = f0.push_inst(X86MachOp.mov_rm32.code(), [MachOperand.def_reg(d2, .vec128), frame0, MachOperand.imm_i32(8i32)].as_slice(), .flags = rf0).unwrap();
+    var tf0 = MachInstFlags.empty();
+    tf0.is_terminator = true;
+    let ret0 = f0.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = tf0).unwrap();
+    let empty_b0 = Slice<MachBlockId>.empty();
+    f0.set_block_contents(b0, [s0, s1, s2, l0, l1, l2, ret0].as_slice(), [x0, x1, x2].as_slice(), empty_b0, empty_b0, Slice<VReg>.empty()).unwrap();
+
+    try_fold_frame_bases(f0.ref, .forward = true).unwrap();
+    -- All 3 stores deleted and all 3 loads rewritten to `.vec128` copies!
+    std.panic.assert_eq(f0.block_inst_slice(b0).len(), 4usize);
+    for li in [l0, l1, l2] {
+        let row = f0.inst_row(li).unwrap();
+        std.panic.assert(not row.flags.has_mem_read);
+        std.panic.assert(row.flags.is_copy);
+        std.panic.assert_eq(row.opcode, X86MachOp.mov_rr64.code());
+    }
+    std.panic.assert_eq(f0.inst_operands(l0)[1usize].*.as_vreg().unwrap(), x0);
+    std.panic.assert_eq(f0.inst_operands(l1)[1usize].*.as_vreg().unwrap(), x1);
+    std.panic.assert_eq(f0.inst_operands(l2)[1usize].*.as_vreg().unwrap(), x2);
+
+    -- Verify full RA + verifier + x86 emission on forwarded `.vec128` copies!
+    let target0 = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_chordal(f0.ref, target0).unwrap();
+    verify_allocation(f0.ref, target0).unwrap();
+    let _ = emit_mach_func_x86(f0.ref, EmitMachConfig {
+        key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary, target: target0,
+    }).unwrap();
+
+    -- Positive 2 + Negative cases for `vmovsd` (8B) and `vmovss` (4B):
+    --   mode 0: clean `vmovsd` 8B roundtrip -> forwards & deletes store
+    --   mode 1: partial 4B overwrite at off+4 invalidates 8B `vmovsd` at off+0 -> rejected!
+    --   mode 2: partial 1B overwrite at off+1 invalidates 4B `vmovss` at off+0 -> rejected!
+    --   mode 3: width mismatch (8B `vmovsd` store -> 4B `vmovss` load) -> rejected!
+    --   mode 4: cross-bank mismatch (GPR64 store -> `vec128` `vmovsd` load) -> rejected!
+    --   mode 5: escaped slot address via `lea_disp` used in another inst -> rejected!
+    for mode in 0usize..6usize {
+        var f = MachFunc.new(SymId.empty);
+        let b0 = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
+        let slot = f.add_spill_slot(
+            SpillSlotDesc { size_bytes: 16u32, align_bytes: 8u32, kind: .local_var },
+        ).unwrap();
+        let frame = MachOperand.slot_ref(slot, .gpr64);
+        let src_cls = if mode == 4usize { RegClass.gpr64 } else { RegClass.vec128 }
+        let v_src = f.new_vreg(src_cls).unwrap();
+        let v_dst = f.new_vreg(.vec128).unwrap();
+        let v_addr = f.new_vreg(.gpr64).unwrap();
+        let v_sink = f.new_vreg(.gpr64).unwrap();
+        var wf = MachInstFlags.empty();
+        wf.has_mem_write = true;
+        var rf = MachInstFlags.empty();
+        rf.has_mem_read = true;
+        let st_op = if mode == 2usize { X86MachOp.mov_mr32 } else { X86MachOp.mov_mr64 }
+        let ld_op = if mode == 2usize or mode == 3usize { X86MachOp.mov_rm32 } else { X86MachOp.mov_rm64 }
+        var body = Vec<MachInstId>.new();
+        if mode == 5usize {
+            body.push(f.push_inst(X86MachOp.lea_disp.code(), [MachOperand.def_reg(v_addr, .gpr64), frame].as_slice()).unwrap());
+            body.push(f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_sink, .gpr64), MachOperand.use_reg(v_addr, .gpr64)].as_slice()).unwrap());
+        }
+        let st = f.push_inst(st_op.code(), [frame, MachOperand.use_reg(v_src, src_cls), MachOperand.imm_i32(0i32)].as_slice(), .flags = wf).unwrap();
+        body.push(st);
+        if mode == 1usize {
+            body.push(f.push_inst(X86MachOp.mov_mi32.code(), [frame, MachOperand.imm_i32(1i32), MachOperand.imm_i32(4i32)].as_slice(), .flags = wf).unwrap());
+        } else if mode == 2usize {
+            body.push(f.push_inst(X86MachOp.mov_mi8.code(), [frame, MachOperand.imm_i32(1i32), MachOperand.imm_i32(1i32)].as_slice(), .flags = wf).unwrap());
+        }
+        let ld = f.push_inst(ld_op.code(), [MachOperand.def_reg(v_dst, .vec128), frame, MachOperand.imm_i32(0i32)].as_slice(), .flags = rf).unwrap();
+        body.push(ld);
+        let empty_b = Slice<MachBlockId>.empty();
+        f.set_block_contents(b0, body.as_slice(), [v_src].as_slice(), empty_b, empty_b, Slice<VReg>.empty()).unwrap();
+        try_fold_frame_bases(f.ref, .forward = true).unwrap();
+        let ld_row = f.inst_row(ld).unwrap();
+        std.panic.assert_eq(ld_row.flags.has_mem_read, mode != 0usize);
+        if mode == 0usize {
+            std.panic.assert_eq(ld_row.opcode, X86MachOp.mov_rr64.code());
+            std.panic.assert(ld_row.flags.is_copy);
+            std.panic.assert_eq(f.block_inst_slice(b0).len(), 1usize);
+        }
+    }
+}
+
 test folded_frame_references_preserve_displacement_and_address_uses {
     var f = MachFunc.new(SymId.empty);
     let block = f.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();

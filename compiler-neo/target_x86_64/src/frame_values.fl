@@ -6,7 +6,7 @@
 -}
 use isel.X86MachOp;
 use luna_base.ExtraSlice;
-use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachOperand, SpillSlotId}
+use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachOperand, RegClass, SpillSlotId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -211,16 +211,34 @@ fn fold_redundant_extensions(
     }
 }
 
+pure fn range_overlaps(off_a: u32, w_a: u32, off_b: u32, w_b: u32) -> bool =
+    off_a.as(u64) < off_b.as(u64) + w_b.as(u64) and off_b.as(u64) < off_a.as(u64) + w_a.as(u64);
+
 -- GPR32 writes zero-extend, while a 64-bit memory immediate sign-extends.
 -- Keep a negative wide literal in memory unless it is read back narrowly.
+-- Scalar float (`vec128`, 4B `vmovss` / 8B `vmovsd`) forwards only on exact
+-- width match from a `vec128` store (or a zero immediate via `vpxor_zero_x`).
 fn replacement(
     func: *MachFunc<.A = A, .allocator = alloc>,
     src: MachOperand,
-    width: u32,
+    dst_class: RegClass,
+    store_width: u32,
+    load_width: u32,
 ) -> ?Tuple<X86MachOp, MachOperand> where A :- Allocator, quote alloc: lift *A {
+    if dst_class == .vec128 {
+        return null while load_width != 4u32 and load_width != 8u32;
+        if src.role == .imm32 {
+            return null while src.payload != 0u32 or store_width < load_width;
+            return (X86MachOp.vpxor_zero_x, src);
+        }
+        return null while src.role != .use_vreg or src.reg_class != .vec128 or src.is_kill()
+            or store_width != load_width;
+        return (X86MachOp.mov_rr64, src);
+    }
+    return null while dst_class != .gpr64 or store_width < load_width;
     if src.role == .imm32 {
-        return null while width == 8u32 and src.payload > 0x7FFF_FFFFu32;
-        let mask = width match {
+        return null while load_width == 8u32 and src.payload > 0x7FFF_FFFFu32;
+        let mask = load_width match {
             1u32 => 255u32,
             2u32 => 65535u32,
             _ => u32.MAX,
@@ -229,8 +247,8 @@ fn replacement(
         return (X86MachOp.mov_ri32, MachOperand.imm_i32(value'bitvec.as(i32)));
     }
     return null while src.role != .use_vreg or src.reg_class != .gpr64 or src.is_kill();
-    return (X86MachOp.mov_rr64, src) while width < 8u32 and zero_extended(func, src, width);
-    let op = width match {
+    return (X86MachOp.mov_rr64, src) while load_width < 8u32 and zero_extended(func, src, load_width);
+    let op = load_width match {
         1u32 => X86MachOp.movzx_r64_r8,
         2u32 => X86MachOp.movzx_r64_r16,
         4u32 => X86MachOp.mov_rr32,
@@ -243,7 +261,7 @@ fn replacement(
 -- result. On a table miss, walk a short distance in control-flow order,
 -- starting at the load itself so a collision cannot hide a newer store.
 -- Only eligible locals reach this path, with no address escapes and no
--- accesses spanning two words. Stop even on partial writes to this word.
+-- accesses spanning two words. Stop on any overlapping write, even partial.
 fn preceding_store(
     func: *MachFunc<.A = A, .allocator = alloc>,
     block: usize,
@@ -251,6 +269,7 @@ fn preceding_store(
     slot: u32,
     offset: u32,
     width: u32,
+    dst_class: RegClass,
 ) -> ?Tuple<X86MachOp, MachOperand> where A :- Allocator, quote alloc: lift *A {
     var bi = block;
     var pos = before;
@@ -267,9 +286,10 @@ fn preceding_store(
             let mem = func.operands[base].*;
             continue while mem.role != .mem_slot or mem.payload != slot;
             let off = func.operands[base + 2usize].payload.*;
-            continue while off / 8u32 != offset / 8u32;
-            return null while off != offset or width_of(X86MachOp.from_code(row.opcode)?) < width;
-            return replacement(func, func.operands[base + 1usize].*, width);
+            let sw = width_of(X86MachOp.from_code(row.opcode)?);
+            continue while not range_overlaps(off, sw, offset, width);
+            return null while off != offset or sw < width;
+            return replacement(func, func.operands[base + 1usize].*, dst_class, sw, width);
         }
         bi = unique_predecessor(func, bi)?;
         return null while bi == block;
@@ -361,10 +381,10 @@ fn try_forward_frame_values(
     }
     return while not any_eligible;
 
-    -- Direct-mapped entries bound the pass independently of frame size.
-    -- A collision forgets the previous value. A partial overwrite replaces
-    -- the entire entry, so a subsequent wider load cannot see stale bytes.
-    var words = Array<?Word, 32usize>.from_repeat(null);
+    -- Direct-mapped 4-byte half-word entries (paired `[lo, hi]` per 8-byte word)
+    -- allow packed 32-bit fields (`off = 0, 4, 8`) to coexist while invalidating
+    -- the sibling half on any overlapping write so wider loads never see stale bytes.
+    var words = Array<?Word, 64usize>.from_repeat(null);
     for bi in 0usize..func.block_count() {
         let predecessor = unique_predecessor(func, bi);
         let range = func.blocks[bi].insts.*;
@@ -378,52 +398,72 @@ fn try_forward_frame_values(
             continue while base.role != .mem_slot or not locals[base.payload.as(usize)].eligible.*;
             let width = width_of(X86MachOp.from_code(row.opcode).unwrap());
             let off = func.operands[start + 2usize].payload.*;
-            let index = (base.payload.as(usize) * 7usize + off.as(usize) / 8usize) % words.len();
+            let word_pair = (base.payload.as(usize) * 7usize + off.as(usize) / 8usize) % 32usize;
+            let lo_idx = word_pair * 2usize;
+            let hi_idx = lo_idx + 1usize;
+            let rel_lo = off % 8u32;
+            let rel_hi = rel_lo + width;
             if not read {
-                words[index]
-                    .* = Word {
+                let entry = Word {
                     block: bi,
                     slot: base.payload,
                     offset: off,
                     width: width,
                     src: func.operands[start + 1usize].*,
                 }
+                if rel_lo >= 4u32 {
+                    words[hi_idx].* = entry;
+                    if words[lo_idx].* is prev? do {
+                        if prev.slot == base.payload and range_overlaps(prev.offset, prev.width, off, width) {
+                            words[lo_idx].* = null;
+                        }
+                    }
+                } else {
+                    words[lo_idx].* = entry;
+                    if rel_hi > 4u32 {
+                        words[hi_idx].* = null;
+                    } else if words[hi_idx].* is prev? do {
+                        if prev.slot == base.payload and range_overlaps(prev.offset, prev.width, off, width) {
+                            words[hi_idx].* = null;
+                        }
+                    }
+                }
                 continue;
             }
             let dst = func.operands[start].*;
-            var rewrite = if words[index].* is prior? do {
+            let dst_ok = dst.role == .def_vreg and (dst.reg_class == .gpr64 or dst.reg_class == .vec128);
+            let bucket = if rel_lo >= 4u32 { hi_idx } else { lo_idx }
+            var rewrite = if words[bucket].* is prior? do {
                 if
-                    (prior.block == bi or predecessor == prior.block)
+                    dst_ok
+                        and (prior.block == bi or predecessor == prior.block)
                         and prior.slot == base.payload
                         and prior.offset == off
                         and prior.width >= width
-                        and dst.role == .def_vreg
-                        and dst.reg_class == .gpr64
                 {
-                    replacement(func, prior.src, width)
+                    replacement(func, prior.src, dst.reg_class, prior.width, width)
                 } else {
                     null
                 }
             } else {
                 null
             }
-            if
-                rewrite.is_none()
-                    and predecessor.is_some()
-                    and dst.role == .def_vreg
-                    and dst.reg_class == .gpr64
-            {
-                rewrite = preceding_store(func, bi, pos, base.payload, off, width);
+            if rewrite.is_none() and predecessor.is_some() and dst_ok {
+                rewrite = preceding_store(func, bi, pos, base.payload, off, width, dst.reg_class);
             }
             if rewrite is pair? do {
                 let (op, src) = pair;
                 row.opcode = op.code();
-                row.operands = ExtraSlice.new(start.as(u32), 2u32).unwrap();
                 row.mem_chain = 0u16;
                 row.flags = MachInstFlags.empty();
-                row.flags.is_copy = op == .mov_rr64;
-                row.flags.is_remat = op == .mov_ri32;
-                func.operands.set(start + 1usize, src);
+                if op == .vpxor_zero_x {
+                    row.operands = ExtraSlice.new(start.as(u32), 1u32).unwrap();
+                } else {
+                    row.operands = ExtraSlice.new(start.as(u32), 2u32).unwrap();
+                    row.flags.is_copy = op == .mov_rr64;
+                    row.flags.is_remat = op == .mov_ri32;
+                    func.operands.set(start + 1usize, src);
+                }
                 let _ = func.hot.set(id.index(), row);
             } else {
                 locals[base.payload.as(usize)].read.* = true;

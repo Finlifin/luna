@@ -423,6 +423,14 @@ where
 {
     op match {
         .mov_rr64 => {
+            if ops[0usize].*.reg_class == RegClass.vec128 {
+                let dst = resolve_operand_ymm(func, ops[0usize].*)!.as_xmm();
+                let src = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
+                if dst != src {
+                    code.try_vmovdqu_xx(dst, src)!;
+                }
+                return true;
+            }
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let src = resolve_operand_gpr(func, ops[1usize].*)!;
             if dst != src {

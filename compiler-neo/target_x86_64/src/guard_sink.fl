@@ -86,7 +86,7 @@ where
             heads.set(site.as(usize), moves.len().as(u32));
         }
     }
-    return false while moves.is_empty();
+    return try_sink_single_arm_loads(func)! while moves.is_empty();
     growth += moves.len();
     return error X86CodegenErr.MachIrFailure while func.block_insts.len() + growth > u32.MAX.as(usize);
     func.block_insts.try_reserve(growth)!;
@@ -122,7 +122,187 @@ where
         b.insts = ExtraSlice.new(start.as(u32), (last - start).as(u32)).unwrap();
         func.blocks.set(bi, b);
     }
+    let _ = try_sink_single_arm_loads(func)!;
     true
+}
+
+pure fn is_sinkable_scalar_load(op: X86MachOp) -> bool =
+    op matches .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16;
+
+-- Sink pure read-only base-pointer field loads (e.g. prologue `[rbx + off]`
+-- frame unpacks) into a single-predecessor successor when no store, call, or
+-- side effect intervenes in the defining block and every use resides under
+-- that single guarded successor. Preserves exact memory semantics and SSA
+-- dominance while eliminating live-across prologue spill pressure.
+fn try_sink_single_arm_loads(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    return false while func.block_count() < 2usize or not func.ssa_valid.*
+        or not func.edits.is_empty() or not func.edge_copies.is_empty() or not func.vreg_assigned.is_empty();
+
+    var has_candidate = false;
+    for bi in 0usize..func.block_count() {
+        let b = func.blocks.get(bi).unwrap();
+        continue while b.succs.is_empty();
+        for k in b.insts.start_usize()..b.insts.end_usize() {
+            let inst = func.block_insts.get(k).unwrap();
+            let row = func.inst_row(inst).unwrap();
+            if row.flags.has_mem_read and not row.flags.has_mem_write and not row.flags.has_side_effect {
+                if X86MachOp.from_code(row.opcode) is op? do {
+                    if is_sinkable_scalar_load(op) {
+                        has_candidate = true;
+                        break;
+                    }
+                }
+            }
+        }
+        break while has_candidate;
+    }
+    return false while not has_candidate;
+
+    var homes = Vec<?MachBlockId, .A = A, .allocator = alloc>.try_with_capacity(func.inst_count())!;
+    var heads = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(func.vreg_count())!;
+    var users = Vec<Tuple<MachInstId, u32>, .A = A, .allocator = alloc>.new();
+    for _ in 0usize..func.inst_count() { homes.try_push(null)!; }
+    for _ in 0usize..func.vreg_count() { heads.try_push(0u32)!; }
+
+    for bi in 0usize..func.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let b = func.blocks.get(bi).unwrap();
+        for k in b.edge_args.start_usize()..b.edge_args.end_usize() {
+            let reg = func.edge_args.get(k).unwrap();
+            heads.set(reg.index(), u32.MAX);
+        }
+        for k in b.insts.start_usize()..b.insts.end_usize() {
+            let inst = func.block_insts.get(k).unwrap();
+            homes.set(inst.index(), bid);
+            let ops = func.inst_operands(inst);
+            for j in 0usize..ops.len() {
+                let operand = ops[j].*;
+                continue while not operand.is_use();
+                let v? = operand.as_vreg() else { continue; }
+                if operand.is_kill() {
+                    heads.set(v.index(), u32.MAX);
+                    continue;
+                }
+                let prev = heads.get(v.index()).unwrap();
+                continue while prev == u32.MAX;
+                users.try_push((inst, prev))!;
+                heads.set(v.index(), users.len().as(u32));
+            }
+        }
+    }
+
+    var changed = false;
+    var succ_moved = Vec<usize, .A = A, .allocator = alloc>.new();
+    for bi in 0usize..func.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        var b = func.blocks.get(bi).unwrap();
+        let n_succ = b.succs.len_usize();
+        continue while n_succ == 0usize;
+
+        succ_moved.clear();
+        for _ in 0usize..n_succ { succ_moved.try_push(0usize)!; }
+        var total_moved = 0usize;
+
+        var pos = b.insts.end_usize();
+        while pos > b.insts.start_usize() {
+            pos -= 1usize;
+            let inst = func.block_insts.get(pos).unwrap();
+            let row = func.inst_row(inst).unwrap();
+            -- Any store, call, or side effect after an earlier load could modify memory.
+            break while row.flags.is_call or row.flags.has_side_effect or row.flags.has_mem_write;
+            continue while not row.flags.has_mem_read or row.flags.is_terminator
+                or row.flags.defs_flags or row.flags.uses_flags;
+            let op? = X86MachOp.from_code(row.opcode) else { continue; }
+            continue while not is_sinkable_scalar_load(op);
+            let ops = func.inst_operands(inst);
+            continue while (ops.len() != 2usize and ops.len() != 3usize)
+                or ops[0usize].*.role != .def_vreg
+                or (ops[1usize].*.role != .use_vreg and ops[1usize].*.role != .mem_slot)
+                or (ops.len() == 3usize and ops[2usize].*.role != .imm32);
+            let out? = ops[0usize].*.as_vreg() else { continue; }
+            var link = heads.get(out.index()).unwrap();
+            continue while link == 0u32 or link == u32.MAX;
+
+            var target: ?MachBlockId = null;
+            while link != 0u32 {
+                let (user, prev) = users.get(link.as(usize) - 1usize).unwrap();
+                let site? = homes.get(user.index()).unwrap() else { break; }
+                let edge? = guarded_successor(func, bid, site) else { break; }
+                break while target.is_some() and target != edge;
+                target = edge;
+                link = prev;
+            }
+            continue while link != 0u32;
+            let dst? = target else { continue; }
+            let dst_b = func.blocks.get(dst.index()).unwrap();
+            continue while dst_b.is_loop_header or dst_b.loop_depth > b.loop_depth
+                or dst_b.exec_weight > b.exec_weight or (b.is_cold and not dst_b.is_cold);
+
+            var found_si = n_succ;
+            let succs = func.block_succ_slice(bid);
+            for si in 0usize..n_succ {
+                if succs[si].* == dst {
+                    found_si = si;
+                    break;
+                }
+            }
+            continue while found_si == n_succ;
+            homes.set(inst.index(), dst);
+            succ_moved.set(found_si, succ_moved.get(found_si).unwrap() + 1usize);
+            total_moved += 1usize;
+        }
+        continue while total_moved == 0usize;
+
+        var growth = total_moved;
+        for si in 0usize..n_succ {
+            continue while succ_moved.get(si).unwrap() == 0usize;
+            let dst = func.block_succ_slice(bid)[si].*;
+            growth += func.blocks.get(dst.index()).unwrap().insts.len_usize();
+        }
+        return error X86CodegenErr.MachIrFailure while func.block_insts.len() + growth > u32.MAX.as(usize);
+        func.block_insts.try_reserve(growth)!;
+
+        for si in 0usize..n_succ {
+            continue while succ_moved.get(si).unwrap() == 0usize;
+            let dst = func.block_succ_slice(bid)[si].*;
+            var d = func.blocks.get(dst.index()).unwrap();
+            let start = func.block_insts.len();
+            for k in b.insts.start_usize()..b.insts.end_usize() {
+                let inst = func.block_insts.get(k).unwrap();
+                if homes.get(inst.index()).unwrap() == dst {
+                    func.block_insts.try_push(inst)!;
+                }
+            }
+            for k in d.insts.start_usize()..d.insts.end_usize() {
+                let inst = func.block_insts.get(k).unwrap();
+                func.block_insts.try_push(inst)!;
+            }
+            d.insts = ExtraSlice.new(start.as(u32), (func.block_insts.len() - start).as(u32)).unwrap();
+            func.blocks.set(dst.index(), d);
+        }
+        var write = b.insts.start_usize();
+        for k in b.insts.start_usize()..b.insts.end_usize() {
+            let inst = func.block_insts.get(k).unwrap();
+            continue while homes.get(inst.index()).unwrap() != bid;
+            func.block_insts.set(write, inst);
+            write += 1usize;
+        }
+        b.insts.len -= total_moved.as(u32);
+        func.blocks.set(bi, b);
+        changed = true;
+    }
+    changed
 }
 
 -- A private successor dominates its own single-predecessor descendants.
@@ -414,6 +594,77 @@ test guarded_arithmetic_requires_a_private_use_path {
         if moved {
             std.panic.assert_eq(f.block_inst_slice(entry)[0usize].*, guard);
             std.panic.assert_eq(f.block_inst_slice(hit)[2usize].*, check);
+        }
+    }
+}
+
+test single_arm_base_pointer_loads_sink_only_without_intervening_writes {
+    -- mode 0: clean chain `p = [base+0x28]; v = [p+0]` used only in `hit` -> BOTH sink into `hit`!
+    -- mode 1: intervening store in `entry` after `p` -> CANNOT sink!
+    -- mode 2: `v` used in BOTH `hit` and `miss` -> CANNOT sink!
+    for mode in 0usize..3usize {
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block().unwrap();
+        let hit = f.add_block().unwrap();
+        let miss = f.add_block().unwrap();
+        let base = f.new_vreg(.gpr64).unwrap();
+        let ptr = f.new_vreg(.gpr64).unwrap();
+        let val = f.new_vreg(.gpr64).unwrap();
+        var rf = MachInstFlags.empty();
+        rf.has_mem_read = true;
+        var wf = MachInstFlags.empty();
+        wf.has_mem_write = true;
+        let ld_ptr = f.push_inst(X86MachOp.mov_rm64.code(), [
+            MachOperand.def_reg(ptr, .gpr64), MachOperand.use_reg(base, .gpr64), MachOperand.imm_i32(40i32),
+        ].as_slice(), .flags = rf).unwrap();
+        let ld_val = f.push_inst(X86MachOp.mov_rm64.code(), [
+            MachOperand.def_reg(val, .gpr64), MachOperand.use_reg(ptr, .gpr64), MachOperand.imm_i32(0i32),
+        ].as_slice(), .flags = rf).unwrap();
+        var cmp_f = MachInstFlags.empty();
+        cmp_f.defs_flags = true;
+        let guard = f.push_inst(X86MachOp.test_rr64.code(), [
+            MachOperand.use_reg(base, .gpr64), MachOperand.use_reg(base, .gpr64),
+        ].as_slice(), .flags = cmp_f).unwrap();
+        var end = MachInstFlags.empty();
+        end.is_terminator = true;
+        let jump = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(miss)].as_slice(), .flags = end).unwrap();
+        end.uses_flags = true;
+        let branch = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(hit)].as_slice(), .flags = end).unwrap();
+        let use_hit = f.push_inst(X86MachOp.test_rr64.code(), [
+            MachOperand.use_reg(val, .gpr64), MachOperand.use_reg(val, .gpr64),
+        ].as_slice(), .flags = cmp_f).unwrap();
+
+        var head = Vec<MachInstId>.new();
+        head.push(ld_ptr);
+        head.push(ld_val);
+        if mode == 1usize {
+            head.push(f.push_inst(X86MachOp.mov_mr64.code(), [
+                MachOperand.use_reg(base, .gpr64), MachOperand.use_reg(base, .gpr64), MachOperand.imm_i32(0i32),
+            ].as_slice(), .flags = wf).unwrap());
+        }
+        head.push(guard);
+        head.push(branch);
+        head.push(jump);
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(entry, head.as_slice(), [base].as_slice(), [hit, miss].as_slice(), blocks, regs).unwrap();
+        f.set_block_contents(hit, [use_hit].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+        var miss_body = Vec<MachInstId>.new();
+        if mode == 2usize {
+            miss_body.push(f.push_inst(X86MachOp.test_rr64.code(), [
+                MachOperand.use_reg(val, .gpr64), MachOperand.use_reg(val, .gpr64),
+            ].as_slice(), .flags = cmp_f).unwrap());
+        }
+        f.set_block_contents(miss, miss_body.as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+
+        let moved = try_sink_frame_addresses(f.ref)! { _ => std.panic.panic("load sink failed"), }
+        std.panic.assert_eq(moved, mode == 0usize);
+        if mode == 0usize {
+            std.panic.assert_eq(f.block_inst_slice(entry).len(), 3usize);
+            std.panic.assert_eq(f.block_inst_slice(hit).len(), 3usize);
+            std.panic.assert_eq(f.block_inst_slice(hit)[0usize].*, ld_ptr);
+            std.panic.assert_eq(f.block_inst_slice(hit)[1usize].*, ld_val);
+            std.panic.assert_eq(f.block_inst_slice(hit)[2usize].*, use_hit);
         }
     }
 }
