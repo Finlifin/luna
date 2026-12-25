@@ -1,0 +1,218 @@
+use builtin.math.{bit_and, bit_or}
+use errors.{Limits, ReplayErr}
+use meta.ComptimeEq;
+use std.collections.HashMap;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+
+{-
+    Single-domain Matching mu-Logic formula DAG node.
+    Set and singleton (element) variables occupy separate de Bruijn index spaces.
+-}
+pub enum Formula {
+    atom(u32),
+    set_var(u32),
+    element(u32),
+    implies(usize, usize),
+    either(usize, usize),
+    neg(usize),
+    prev(usize),
+    least(usize),
+    every(usize),
+}
+
+derive Clone, Copy, Eq, Hash, Debug for Formula;
+
+comptime impl ComptimeEq for Formula {
+    pure comptime fn eq(self, other: Self) -> bool {
+        self match {
+            .atom(a) => other matches .atom(b) if a == b,
+            .set_var(a) => other matches .set_var(b) if a == b,
+            .element(a) => other matches .element(b) if a == b,
+            .implies(a1, a2) => other matches .implies(b1, b2) if a1 == b1 and a2 == b2,
+            .either(a1, a2) => other matches .either(b1, b2) if a1 == b1 and a2 == b2,
+            .neg(a) => other matches .neg(b) if a == b,
+            .prev(a) => other matches .prev(b) if a == b,
+            .least(a) => other matches .least(b) if a == b,
+            .every(a) => other matches .every(b) if a == b,
+        }
+    }
+}
+
+struct Info {
+    pos: u64 = 0u64,
+    negs: u64 = 0u64,
+    elements: u64 = 0u64,
+    depth: usize = 1usize,
+}
+
+derive Clone, Copy for Info;
+
+impl Info {
+    pure fn closed(self) -> bool = self.pos == 0u64 and self.negs == 0u64 and self.elements == 0u64;
+
+    pure fn flipped(self) -> Self {
+        Self { pos: self.negs, negs: self.pos, elements: self.elements, depth: self.depth }
+    }
+
+    pure fn combine(self, other: Self) -> Self {
+        Self {
+            pos: bit_or(self.pos, other.pos),
+            negs: bit_or(self.negs, other.negs),
+            elements: bit_or(self.elements, other.elements),
+            depth: self.depth.max(other.depth) + 1usize,
+        }
+    }
+}
+
+pure fn bit(i: u32) -> !ReplayErr u64 {
+    return error ReplayErr.Budget while i >= 64u32;
+    1u64.wrapping_shl(i)
+}
+
+struct Graph
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    terms: Vec<Formula, .A = A, .allocator = allocator>,
+    info: Vec<Info, .A = A, .allocator = allocator>,
+    fuel: usize,
+}
+
+impl Graph<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new(fuel: usize) -> Self {
+        Self { terms: Vec<Formula, .A = A, .allocator = alloc>.new(), info: Vec<Info, .A = A, .allocator = alloc>.new(), fuel: fuel }
+    }
+
+    fn at(*self, i: usize) -> !ReplayErr Formula = self.terms.get(i).ok_or(ReplayErr.BadReference);
+
+    fn data(*self, i: usize) -> !ReplayErr Info = self.info.get(i).ok_or(ReplayErr.BadReference);
+
+    fn closed(*self, i: usize) -> !ReplayErr void {
+        let free = self.data(i)!;
+        return error ReplayErr.OpenPattern while not free.closed();
+    }
+
+    fn analyze(*self, term: Formula) -> !ReplayErr Info {
+        term match {
+            .atom(_) => Info {},
+            .set_var(i) => Info { pos: bit(i)! },
+            .element(i) => Info { elements: bit(i)! },
+            .implies(a, b) => self.data(a)!.flipped().combine(self.data(b)!),
+            .either(a, b) => self.data(a)!.combine(self.data(b)!),
+            .neg(a) => self.data(a)!.flipped().combine(Info {}),
+            .prev(a) => self.data(a)!.combine(Info {}),
+            .least(a) => {
+                let t = self.data(a)!;
+                return error ReplayErr.NegativeRecursion while bit_and(t.negs, 1u64) != 0u64;
+                Info { pos: t.pos.wrapping_shr(1u32), negs: t.negs.wrapping_shr(1u32), elements: t.elements, depth: t.depth + 1usize }
+            },
+            .every(a) => {
+                let t = self.data(a)!;
+                Info { pos: t.pos, negs: t.negs, elements: t.elements.wrapping_shr(1u32), depth: t.depth + 1usize }
+            },
+        }
+    }
+
+    fn load(*self, formulas: Slice<Formula>, limits: Limits) -> ![AllocErr, ReplayErr] void {
+        return error ReplayErr.Budget while formulas.len() > limits.nodes;
+        var seen = HashMap<Formula, usize, .A = A, .allocator = alloc>.new();
+        self.terms.try_reserve(formulas.len())!;
+        self.info.try_reserve(formulas.len())!;
+        for i in 0usize..formulas.len() {
+            let term = formulas[i].*;
+            let t = self.analyze(term)!;
+            return error ReplayErr.Budget while t.depth > limits.depth;
+            return error ReplayErr.InvalidEncoding while (seen.try_insert(term, i)!) matches _?;
+            self.terms.try_push(term)!;
+            self.info.try_push(t)!;
+        }
+    }
+
+    -- Check result = source[arg / set #0]. The argument is closed and
+    -- source has no other free set variable. No environment is discarded.
+    fn substitution(*self, source: usize, arg: usize, result: usize) -> ![AllocErr, ReplayErr] void {
+        self.closed(arg)!;
+        let t = self.data(source)!;
+        return error ReplayErr.OpenPattern while bit_or(t.pos, t.negs) > 1u64;
+        var todo = Vec<Pair, .A = A, .allocator = alloc>.new();
+        var seen = HashMap<Key, usize, .A = A, .allocator = alloc>.new();
+        todo.try_push(Pair { input: source, output: result, level: 0u32 })!;
+        while todo.pop() is p? do {
+            return error ReplayErr.Budget while self.fuel.* == 0usize;
+            self.fuel.* -= 1usize;
+            let key = Key { input: p.input, level: p.level }
+            if seen.get(key) is prior? do {
+                return error ReplayErr.WrongGoal while prior != p.output;
+                continue;
+            }
+            let _ = seen.try_insert(key, p.output)!;
+            let info = self.data(p.input)!;
+            if p.level >= 64u32 or bit_and(bit_or(info.pos, info.negs), bit(p.level)!) == 0u64 {
+                return error ReplayErr.WrongGoal while p.input != p.output;
+                continue;
+            }
+            let out = self.at(p.output)!;
+            self.at(p.input)! match {
+                .set_var(i) => {
+                    return error ReplayErr.WrongGoal while i != p.level or p.output != arg;
+                },
+                .prev(a) => {
+                    let .prev(b) = out else { return error ReplayErr.WrongGoal; }
+                    todo.try_push(p.child(a, b))!;
+                },
+                .neg(a) => {
+                    let .neg(b) = out else { return error ReplayErr.WrongGoal; }
+                    todo.try_push(p.child(a, b))!;
+                },
+                .least(a) => {
+                    let .least(b) = out else { return error ReplayErr.WrongGoal; }
+                    todo.try_push(Pair { input: a, output: b, level: p.level + 1u32 })!;
+                },
+                .every(a) => {
+                    let .every(b) = out else { return error ReplayErr.WrongGoal; }
+                    todo.try_push(p.child(a, b))!;
+                },
+                .implies(a, b) => {
+                    let .implies(c, d) = out else { return error ReplayErr.WrongGoal; }
+                    todo.try_push(p.child(a, c))!;
+                    todo.try_push(p.child(b, d))!;
+                },
+                .either(a, b) => {
+                    let .either(c, d) = out else { return error ReplayErr.WrongGoal; }
+                    todo.try_push(p.child(a, c))!;
+                    todo.try_push(p.child(b, d))!;
+                },
+                _ => return error ReplayErr.WrongGoal,
+            }
+        }
+    }
+}
+
+struct Key {
+    input: usize,
+    level: u32,
+}
+
+derive Clone, Copy, Eq, Hash for Key;
+
+struct Pair {
+    input: usize,
+    output: usize,
+    level: u32,
+}
+
+derive Clone, Copy for Pair;
+
+impl Pair {
+    pure fn child(self, a: usize, b: usize) -> Self {
+        Self { input: a, output: b, level: self.level }
+    }
+}

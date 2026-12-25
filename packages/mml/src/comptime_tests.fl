@@ -1,0 +1,170 @@
+use calculus.Formula;
+use comptime_dsl.{CtTheory, ct_check_import, ct_derive_global, ct_export_v1_proof, ct_export_v1_task, require_derived, require_replayed_v1}
+use deduction.Line;
+use errors.ReplayErr;
+use kernel.replay;
+use meta.{ComptimeEq, List}
+use std.panic.{assert, assert_eq}
+use std.prelude.*;
+use wire.{V1Fact, V1Node, V1Step}
+
+pure comptime fn is_replay_err(res: !ReplayErr T, expected: ReplayErr) -> bool where T {
+    res match {
+        _! => false,
+        error actual => actual.as(ComptimeEq).eq(expected),
+    }
+}
+
+comptime fn ct_prove_reachability() -> usize {
+    var t = CtTheory.new();
+    let target = t.atom(0u32);
+    let region = t.atom(1u32);
+    let x = t.open_set();
+    let vx = t.use_set(x)! {
+        _ => return 999usize,
+    }
+    let px = t.prev(vx);
+    let body = t.either(target, px);
+    let reaches = t.close_least(x, body)! {
+        _ => return 999usize,
+    }
+    let pre_region = t.prev(region);
+    let f_seed = t.implies(target, region);
+    let f_step = t.implies(pre_region, region);
+    let unfolded = t.either(target, pre_region);
+    let pre_fp = t.implies(unfolded, region);
+    let goal = t.implies(reaches, region);
+    let formulas = t.formulas()! {
+        _ => return 999usize,
+    }
+
+    let steps: List<Line> =
+        [
+            Line { conclusion: f_seed, rule: .fact(1usize) },
+            Line { conclusion: f_step, rule: .fact(0usize) },
+            Line { conclusion: unfolded, rule: .assume },
+            Line { conclusion: region, rule: .cases(2usize, 0usize, 1usize) },
+            Line { conclusion: pre_fp, rule: .discharge(3usize) },
+            Line { conclusion: goal, rule: .park(4usize) },
+        ];
+    let seq = require_derived(formulas, [f_step, f_seed], goal, steps);
+    seq.used_assumptions.len().as(usize)
+}
+
+comptime fn ct_verify_binder_hygiene() -> bool {
+    var t = CtTheory.new();
+    let x = t.open_set();
+    let body_x = t.use_set(x)! {
+        _ => return false,
+    }
+    let _ = t.close_least(x, body_x)! {
+        _ => return false,
+    }
+
+    -- Using a closed binder inside a sibling scope at the same depth must fail.
+    let y = t.open_set();
+    if not is_replay_err(t.use_set(x), ReplayErr.LocalScope) {
+        return false;
+    }
+
+    -- Nested binders compute distinct de Bruijn indices automatically (y -> 1, z -> 0).
+    let z = t.open_set();
+    let vy = t.use_set(y)! {
+        _ => return false,
+    }
+    let vz = t.use_set(z)! {
+        _ => return false,
+    }
+    let pair = t.either(vy, vz);
+    let inner = t.close_least(z, pair)! {
+        _ => return false,
+    }
+    let _ = t.close_least(y, inner)! {
+        _ => return false,
+    }
+    let formulas = t.formulas()! {
+        _ => return false,
+    }
+
+    -- Inner `vy` must have been encoded as `.set_var(1)` and `vz` as `.set_var(0)`.
+    if not formulas[vy.as(Integer)].as(ComptimeEq).eq(Formula.set_var(1u32)) {
+        return false;
+    }
+    if not formulas[vz.as(Integer)].as(ComptimeEq).eq(Formula.set_var(0u32)) {
+        return false;
+    }
+
+    -- Unclosed binder must prevent `formulas()` extraction.
+    var open_t = CtTheory.new();
+    let _ = open_t.open_elem();
+    if not is_replay_err(open_t.formulas(), ReplayErr.LocalScope) {
+        return false;
+    }
+
+    -- Negative recursion must be rejected by `ct_derive_global`.
+    let bad: List<Formula> = [.atom(0u32), .set_var(0u32), .neg(1usize), .least(2usize)];
+    let empty_u: List<usize> = [];
+    let empty_l: List<Line> = [];
+    if not is_replay_err(ct_derive_global(bad, empty_u, 0usize, empty_l), ReplayErr.NegativeRecursion) {
+        return false;
+    }
+
+    -- Comptime theorem import check must reject tampered signatures.
+    let props: List<Formula> = [.atom(7u32), .atom(8u32), .implies(0usize, 1usize)];
+    let steps: List<Line> =
+        [
+            Line { conclusion: 0usize, rule: .fact(1usize) },
+            Line { conclusion: 2usize, rule: .fact(0usize) },
+            Line { conclusion: 1usize, rule: .apply(1usize, 0usize) },
+        ];
+    let ok_imp =
+        ct_check_import([11u8, 22u8], props, [2usize, 0usize], 1usize, 1u32, [11u8, 22u8], props, [2usize, 0usize], 1usize, steps, [0usize, 1usize]);
+    if not (ok_imp matches _!) {
+        return false;
+    }
+    let bad_imp =
+        ct_check_import([11u8, 22u8], props, [2usize, 0usize], 1usize, 1u32, [22u8, 11u8], props, [2usize, 0usize], 1usize, steps, [0usize, 1usize]);
+    is_replay_err(bad_imp, ReplayErr.TaskMismatch)
+}
+
+const CT_TASK_BYTES: List<u8> = comptime {
+    ct_export_v1_task(
+        [.atom(9u32), .atom(8u32), .bound, .prev(2u32), .join(0u32, 3u32), .prev(1u32)],
+        [V1Fact { lhs: 5u32, rhs: 1u32 }, V1Fact { lhs: 0u32, rhs: 1u32 }],
+        4u32,
+        1u32,
+    )
+}
+
+const CT_PROOF_BYTES: List<u8> = comptime { ct_export_v1_proof(CT_TASK_BYTES, [.fact(1u32), .fact(0u32), .merge(0u32, 1u32), .park(2u32)]) }
+
+const CT_TASK_LEN: usize = comptime { CT_TASK_BYTES.len().as(usize) }
+const CT_PROOF_LEN: usize = comptime { CT_PROOF_BYTES.len().as(usize) }
+
+test comptime_scoped_dsl_and_cross_stage_certificate_replay {
+    let used_count = comptime { ct_prove_reachability() }
+    assert_eq(used_count, 2usize);
+
+    let hygiene_ok = comptime { ct_verify_binder_hygiene() }
+    assert(hygiene_ok);
+
+    let ct_v1_deps = comptime {
+        let j = require_replayed_v1(CT_TASK_BYTES, CT_PROOF_BYTES);
+        j.used_assumptions.len().as(usize)
+    }
+    assert_eq(ct_v1_deps, 2usize);
+
+    -- Materialize the comptime-baked MMT1/MMP1 byte streams and replay natively without a VM.
+    var task_buf = Array<u8, CT_TASK_LEN>.from_repeat(0u8);
+    inline for i in 0usize..CT_TASK_LEN {
+        task_buf[i].* = comptime { CT_TASK_BYTES[i.as(Integer)] }
+    }
+    var proof_buf = Array<u8, CT_PROOF_LEN>.from_repeat(0u8);
+    inline for i in 0usize..CT_PROOF_LEN {
+        proof_buf[i].* = comptime { CT_PROOF_BYTES[i.as(Integer)] }
+    }
+    let rt_checked = replay(task_buf.as_slice(), proof_buf.as_slice()).unwrap();
+    assert_eq(rt_checked.body, 4u32);
+    assert_eq(rt_checked.upper, 1u32);
+    assert_eq(rt_checked.assumptions().len(), 2usize);
+}

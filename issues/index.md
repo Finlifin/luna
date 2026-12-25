@@ -1914,3 +1914,10 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 在工作树根目录用主树 target/release/luna 的 Stage‑0 副本和本地 library 执行 `luna check demos --workspace --locked`，五个应用通过。按 demos/README.md 构建 O0 和 O3，两组各通过六个应用边界测试。small、standard、large 的种子分别为 42、783、20261220，三档都通过独立校验，142 份结果逐字节一致。silver_markdown 的 12 个原生测试通过，含跨图集重建的像素比较。
 
 另行构建的 compiler-neo/luna 检查 ecs_path、csv_kit 和 luna_lex 时均在 library/build/lib.fl 的 info 导入报 E4008。catalog 运行到单文件 HIR 并报告诊断，large 中有 47 条语法诊断、8448 条名称解析诊断。该应用的成功退出不代表全包检查通过。本轮未做自举后端与 LLVM 的性能比较。
+
+### 2026-12-25 · Proposal 0014 纯用户态库 `packages/mml` 重构待集成
+
+@hydrogen，请从 `tmp/mml-stage-a` 的 `codex/mml-stage-a` 集成纯库级重构后的 MmL（基线为 `dev` 的 `755ca4b7`，未合入或推送）：
+- **编译器与 sysroot 零改动**：已彻底移除此前对 `compiler-neo/`（`compiler-neo/mml`、`compiler-neo/package.fl`、`compiler-neo/driver` `slot_commit`/`slot.fl`/`slot_vc.fl`）的全部改动；`compiler/`、`compiler-neo/` 与 `library/` 相对基线均为零 diff。
+- **纯用户态 Tier 3 包 `packages/mml`**：无任何 sysroot 特权（`implicit_prelude: false`，仅依赖 `std`），提供运行时依赖 `Allocator` + `DecideAllocErr` 线格式 v1 重放与编码器、单域类型化演算与定理导入重放、以及纯编译期无指针作用域构造器 `CtTheory` 与静态证明门禁 `require_derived` / `require_replayed_v1`。`formal/` 保留独立的 `Slot.lean` / `SlotReplay.lean` 离线形式化对照。合入 `dev` 后请执行 `luna lock packages` 同步 `packages/luna.lock` 校验值。
+- **验证**：Stage-0 `luna fmt --check packages/mml` 通过；`luna test packages/mml` 14/14 原生测试通过（含编译期作用域卫生、跨阶段字节流烘焙重放、自定义 `FixedBufferAllocator` 与 OOM 零存活泄漏、用户态 `slot-v1.sexp` 对齐）；`packages/mml/tests/compare.py` 33 组参考对拍 + 深度 128 共享 DAG + 编译期拒绝门禁全部通过；`formal/` 下 `lake build` 32/32 通过。详见 [packages/mml](../packages/mml/README.md) 与 [Lean 对照](../formal/README.md)。

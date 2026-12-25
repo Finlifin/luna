@@ -1,0 +1,80 @@
+use calculus.Formula;
+use deduction.{Line, Sequent, try_derive_global}
+use errors.{Limits, ReplayErr, deliver_replay_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+-- Identity is supplied by the consumer's import resolution. Symbols are
+-- dense IDs in this versioned signature, never resolved by display name.
+pub struct GlobalTask {
+    pub signature: Slice<u8>,
+    pub formulas: Slice<Formula>,
+    pub premises: Slice<usize>,
+    pub goal: usize,
+}
+
+derive Clone, Copy for GlobalTask;
+
+pub struct TheoremArtifact {
+    pub version: u32,
+    pub task: GlobalTask,
+    pub steps: Slice<Line>,
+    pub dependencies: Slice<usize>,
+}
+
+derive Clone, Copy for TheoremArtifact;
+
+impl GlobalTask {
+    -- Imports support exact identity and inlined derivations in this version.
+    pub fn try_check_import(
+        self,
+        artifact: TheoremArtifact,
+        .limits: Limits = Limits {},
+    ) -> ![AllocErr, ReplayErr] Sequent<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        return error ReplayErr.Version while artifact.version != 1u32;
+        let saved = artifact.task;
+        return error ReplayErr.Budget while self.signature.len() > limits.bytes
+            or self.formulas.len() > limits.nodes
+            or self.premises.len() > limits.facts;
+        return error ReplayErr.TaskMismatch while self.signature.is_empty()
+            or self.goal != saved.goal
+            or self.signature.len() != saved.signature.len()
+            or self.formulas.len() != saved.formulas.len()
+            or self.premises.len() != saved.premises.len();
+        for i in 0usize..self.signature.len() {
+            return error ReplayErr.TaskMismatch while self.signature[i].* != saved.signature[i].*;
+        }
+        for i in 0usize..self.formulas.len() {
+            let expected = self.formulas.get(i).unwrap();
+            let actual = saved.formulas.get(i).unwrap();
+            return error ReplayErr.TaskMismatch while expected != actual;
+        }
+        for i in 0usize..self.premises.len() {
+            return error ReplayErr.TaskMismatch while self.premises[i].* != saved.premises[i].*;
+        }
+        let result = try_derive_global<.A = A, .allocator = allocator>(self.formulas, self.premises, self.goal, artifact.steps, .limits = limits)!;
+        return error ReplayErr.TaskMismatch while artifact.dependencies.len() != result.used_assumptions.len();
+        for i in 0usize..artifact.dependencies.len() {
+            return error ReplayErr.TaskMismatch while artifact.dependencies[i].* != result.used_assumptions.get(i).unwrap();
+        }
+        result
+    }
+
+    pub fn check_import(
+        self,
+        artifact: TheoremArtifact,
+        .limits: Limits = Limits {},
+    ) -> !DecideAllocErr(allocator) !ReplayErr Sequent<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_replay_alloc<allocator>(self.try_check_import<.A = A, .allocator = allocator>(artifact, .limits = limits))
+    }
+}

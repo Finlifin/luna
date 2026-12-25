@@ -1,0 +1,152 @@
+use errors.ReplayErr;
+use std.collections.HashMap;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use wire.Reader;
+
+enum Form {
+    atom(u32),
+    bound,
+    prev(usize),
+    join(usize, usize),
+}
+
+derive Clone, Copy, Eq, Hash for Form;
+
+struct Node {
+    id: usize,
+    depth: usize,
+    open_var: bool,
+}
+
+derive Clone, Copy for Node;
+
+-- IDs are local to a single replay. Only structurally equal forms share an ID.
+struct Arena
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    ids: HashMap<Form, usize, .A = A, .allocator = allocator>,
+    nodes: Vec<Node, .A = A, .allocator = allocator>,
+    forms: Vec<Form, .A = A, .allocator = allocator>,
+    max_depth: usize,
+    max_nodes: usize,
+}
+
+impl Arena<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new(max_depth: usize, max_nodes: usize) -> Self {
+        Self {
+            ids: HashMap<Form, usize, .A = A, .allocator = alloc>.new(),
+            nodes: Vec<Node, .A = A, .allocator = alloc>.new(),
+            forms: Vec<Form, .A = A, .allocator = alloc>.new(),
+            max_depth: max_depth,
+            max_nodes: max_nodes,
+        }
+    }
+
+    fn intern(*self, form: Form, depth: usize, open_var: bool) -> ![AllocErr, ReplayErr] Node {
+        return error ReplayErr.Budget while depth > self.max_depth.*;
+        if self.ids.get(form) is id? do {
+            return self.nodes.get(id).unwrap();
+        }
+        let id = self.nodes.len();
+        return error ReplayErr.Budget while id >= self.max_nodes.*;
+        let node = Node { id: id, depth: depth, open_var: open_var }
+        self.nodes.try_push(node)!;
+        self.forms.try_push(form)!;
+        let _ = self.ids.try_insert(form, id)!;
+        node
+    }
+
+    fn join(*self, a: Node, b: Node) -> ![AllocErr, ReplayErr] Node {
+        self.intern(.join(a.id, b.id), a.depth.max(b.depth) + 1usize, a.open_var or b.open_var)
+    }
+
+    fn prev(*self, a: Node) -> ![AllocErr, ReplayErr] Node {
+        self.intern(.prev(a.id), a.depth + 1usize, a.open_var)
+    }
+
+    fn decode(*self, input: *Reader) -> ![AllocErr, ReplayErr] void {
+        let tag = input.word()!;
+        let a = input.word()!;
+        let b = input.word()!;
+        return error ReplayErr.InvalidEncoding while tag != 3u32 and b != 0u32;
+        let index = self.nodes.len();
+        let item = tag match {
+            0u32 => self.intern(.atom(a), 1usize, false)!,
+            1u32 if a == 0u32 => self.intern(.bound, 1usize, true)!,
+            2u32 => {
+                let child = self.nodes.get(a.as(usize)).ok_or(ReplayErr.BadReference)!;
+                self.prev(child)!
+            },
+            3u32 => {
+                let left = self.nodes.get(a.as(usize)).ok_or(ReplayErr.BadReference)!;
+                let right = self.nodes.get(b.as(usize)).ok_or(ReplayErr.BadReference)!;
+                self.join(left, right)!
+            },
+            _ => return error ReplayErr.InvalidEncoding,
+        }
+
+        -- The wire graph must already share equal nodes.
+        return error ReplayErr.InvalidEncoding while item.id != index;
+    }
+
+    fn closed(*self, index: usize) -> !ReplayErr Node {
+        let node = self.nodes.get(index).ok_or(ReplayErr.BadReference)!;
+        return error ReplayErr.OpenPattern while node.open_var;
+        node
+    }
+
+    -- One outer binder, one substitution environment. Increasing input IDs
+    -- guarantee that both children have already been substituted.
+    fn plug(*self, body: Node, arg: Node, fuel: usize) -> ![AllocErr, ReplayErr] Node {
+        return body while not body.open_var;
+        return error ReplayErr.Budget while body.id >= fuel;
+
+        -- Ignore unrelated open subgraphs when generating substituted nodes.
+        var needed = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(body.id + 1usize)!;
+        for _ in 0usize..body.id + 1usize {
+            needed.try_push(false)!;
+        }
+        needed.set(body.id, true);
+        var next = body.id + 1usize;
+        while next > 0usize {
+            next -= 1usize;
+            continue while not needed.get(next).unwrap();
+            self.forms.get(next).unwrap() match {
+                .prev(a) => {
+                    needed.set(a, true);
+                },
+                .join(a, b) => {
+                    needed.set(a, true);
+                    needed.set(b, true);
+                },
+                _ => {},
+            }
+        }
+        var memo = Vec<Node, .A = A, .allocator = alloc>.try_with_capacity(body.id + 1usize)!;
+        for i in 0usize..body.id + 1usize {
+            let original = self.nodes.get(i).unwrap();
+            if not needed.get(i).unwrap() or not original.open_var {
+                memo.try_push(original)!;
+                continue;
+            }
+            let form = self.forms.get(i).unwrap();
+            let result = form match {
+                .atom(_) => original,
+                .bound => arg,
+                .prev(a) => self.prev(memo.get(a).unwrap())!,
+                .join(a, b) => self.join(memo.get(a).unwrap(), memo.get(b).unwrap())!,
+            }
+            memo.try_push(result)!;
+        }
+        memo.get(body.id).unwrap()
+    }
+}
