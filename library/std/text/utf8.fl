@@ -1,4 +1,5 @@
 use attrs.compilation.inline_always;
+use builtin.iterator.emit_item;
 use builtin.text.Utf8Err;
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use simd.backend.native_lanes;

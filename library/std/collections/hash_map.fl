@@ -1,4 +1,5 @@
 use builtin.fmt.{ByteWriter, Debug}
+use builtin.iterator.emit_item;
 use builtin.mem.{checked_stride_of as elem_stride, drop as retire_value, drop_in_place, stride_of as elem_stride_fast}
 use collections.swiss_group.{
     CTRL_DELETED,

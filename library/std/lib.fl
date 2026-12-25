@@ -1,165 +1,15 @@
 {- Runtime host facilities. std.prelude is imported explicitly. -}
-pub use builtin.{
-    Add,
-    AddAssign,
-    Any,
-    Array,
-    ArrayIter,
-    AsMut,
-    AsRef,
-    BitIndexIter,
-    BitVec,
-    BitVecUtil,
-    Bound,
-    BuildHasher,
-    CallDescription,
-    ChainIterator,
-    Clone,
-    ConcatPatternView,
-    Context,
-    Continuation,
-    ConversionErr,
-    Copy,
-    Default,
-    Deref,
-    DerefMut,
-    Div,
-    DivAssign,
-    Drop,
-    EnumerateIterator,
-    Eq,
-    ErrorResultOps,
-    ExtendedVariadicCollector,
-    FilterIterator,
-    FilterMapIterator,
-    FlatMapIterator,
-    FlattenIterator,
-    Float,
-    From,
-    FromIterator,
-    Gt,
-    HandleCapturingEffect,
-    HandleEffect,
-    HandleError,
-    Hash,
-    Hasher,
-    ImplicitPassing,
-    Implies,
-    Index,
-    InfallibleErr,
-    InspectIterator,
-    Integer,
-    IntersperseWithIterator,
-    Into,
-    IntoIterator,
-    Iterator,
-    Linear,
-    ListPatternView,
-    ListPatternViewEndless,
-    LiteralInto,
-    Lt,
-    MapIterator,
-    MapPatternView,
-    MapWhileIterator,
-    Mul,
-    MulAssign,
-    Neg,
-    NoReturn,
-    Not,
-    Once,
-    OptionalOps,
-    Ord,
-    Order,
-    Range,
-    RangeBounds,
-    RangeEnd,
-    RangeFrom,
-    RangeFull,
-    RangeInclusive,
-    RangePatternView,
-    RangeTo,
-    RangeToInclusive,
-    Reference,
-    Rem,
-    RemAssign,
-    RevBitIndexIter,
-    ScanIterator,
-    SignedIntForWidth,
-    SignedInteger,
-    SkipIterator,
-    SkipWhileIterator,
-    Slice,
-    SpaceApply,
-    Splice,
-    StableConcatPatternView,
-    StableListPatternView,
-    StableListPatternViewEndless,
-    StableMapPatternView,
-    StableRangePatternView,
-    StableStructPatternView,
-    StableVariantPatternView,
-    StepByIterator,
-    StructPatternView,
-    Sub,
-    SubAssign,
-    Symbol,
-    TakeIterator,
-    TakeWhileIterator,
-    TextBytes,
-    TotalFloat,
-    TotalOrd,
-    TryFrom,
-    TryInto,
-    TryVariadicCollector,
-    Tuple,
-    Type,
-    UnsignedIntForWidth,
-    UnsignedInteger,
-    VariadicArrayBuffer,
-    VariadicCollector,
-    VariantPatternView,
-    atomics,
-    bf16,
-    bool,
-    capabilities,
-    char,
-    compiler,
-    control,
-    convert,
-    deriving,
-    emit_item,
-    f16,
-    f32,
-    f64,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    math,
-    splice_auto,
-    staging,
-    str,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-    void,
-}
-use cmp.cmp as cmp_mod;
-use collections.{binary_heap, hash_map, hash_set, slice as slice_mod, vec, vec_deque}
-use fmt.arguments;
-use fmt.parse;
+use collections.{slice as slice_mod, vec}
+use fmt.{arguments, parse}
 use hal.fd as hal_fd;
-use mem.{allocator, arc as arc_mod, arena, boxed, cursor, layout, page, pool, rc as rc_mod, scratch, slab}
+use io.{errors as io_errors, reader as io_reader, writer as io_writer}
+use mem.{allocator, arc as arc_mod, boxed, shared_ref}
 use panic.{assertions as panic_assertions, hook as panic_hook}
+use path.path as path_mod;
 use platform.{linux as linux_impl, linux_net as linux_net_impl, unix as unix_impl}
 use process.process as process_mod;
 use string.{cow as string_cow, string as string_mod}
-use sync.{atomics as sync_atomics, channel as sync_channel_impl, locks as sync_locks, marker as sync_marker, thread as sync_thread}
+use sync.{marker as sync_marker, thread as sync_thread}
 
 pub mod asm;
 
@@ -469,166 +319,6 @@ pub mod panic;
 
 pub mod cmp;
 
-pub mod default {
-    pub use builtin.Default;
-    pub use cmp_mod.default;
-}
-
-pub mod clone {
-    pub use builtin.Clone;
-}
-
-pub mod marker {
-    pub use builtin.mem.{TypeMarker, make_type_marker}
-    pub use builtin.{Copy, Linear, Once}
-    pub use sync_marker.{Send, Sync}
-}
-
-pub mod ops {
-    pub use builtin.{
-        Add,
-        AddAssign,
-        Bound,
-        Deref,
-        DerefMut,
-        Div,
-        DivAssign,
-        Drop,
-        Gt,
-        Implies,
-        Index,
-        Lt,
-        Mul,
-        MulAssign,
-        Neg,
-        Not,
-        Range,
-        RangeBounds,
-        RangeEnd,
-        RangeFrom,
-        RangeFull,
-        RangeInclusive,
-        RangeTo,
-        RangeToInclusive,
-        Reference,
-        Rem,
-        RemAssign,
-        SpaceApply,
-        Sub,
-        SubAssign,
-    }
-}
-
-pub mod iter {
-    pub use builtin.iterator.{
-        ChainIterator,
-        ClonedIterator,
-        CopiedIterator,
-        CycleIterator,
-        DoubleEndedIterator,
-        EmptyIter,
-        EnumerateIterator,
-        ExactSizeIterator,
-        Extend,
-        FilterIterator,
-        FilterMapIterator,
-        FlatMapIterator,
-        FlattenIterator,
-        FromFnIter,
-        FromIterator,
-        FusedIterator,
-        InspectIterator,
-        IntersperseIterator,
-        IntersperseWithIterator,
-        IntoIterator,
-        Iterator,
-        MapIterator,
-        MapWhileIterator,
-        OnceIter,
-        OnceWithIter,
-        PeekableIterator,
-        Product,
-        RepeatIter,
-        RepeatNIter,
-        RepeatWithIter,
-        RevIterator,
-        ScanIterator,
-        SkipIterator,
-        SkipWhileIterator,
-        SliceIter,
-        StepByIterator,
-        StepIterator,
-        SuccessorsIter,
-        Sum,
-        TakeIterator,
-        TakeWhileIterator,
-        ZipIterator,
-        emit_item,
-        empty,
-        from_fn,
-        once,
-        once_with,
-        repeat,
-        repeat_n,
-        repeat_with,
-        slice_iter,
-        successors,
-        zip,
-    }
-}
-
-pub mod ptr {
-    pub use builtin.mem.{
-        NonNull,
-        compare_bytes,
-        copy,
-        copy_bytes,
-        copy_bytes_nonoverlapping,
-        copy_nonoverlapping,
-        drop_in_place,
-        null_ptr,
-        ptr_add,
-        ptr_addr,
-        ptr_align_offset,
-        ptr_byte_add,
-        ptr_byte_offset,
-        ptr_byte_offset_from,
-        ptr_byte_sub,
-        ptr_cast,
-        ptr_is_aligned,
-        ptr_is_null,
-        ptr_map_addr,
-        ptr_offset,
-        ptr_offset_from,
-        ptr_sub,
-        ptr_with_addr,
-        ptr_without_provenance,
-        ptr_wrapping_add,
-        ptr_wrapping_byte_offset,
-        ptr_wrapping_offset,
-        ptr_wrapping_sub,
-        read,
-        read_unaligned,
-        replace,
-        set_bytes,
-        swap,
-        volatile_read,
-        volatile_write,
-        write,
-        write_bytes,
-        write_unaligned,
-    }
-}
-
-pub mod slice {
-    pub use builtin.mem.{BinarySearch, ChunksExactIter, ChunksIter, RChunksExactIter, RChunksIter, SliceCopyLenErr, SliceIter, WindowsIter}
-    pub use slice_mod.{Slice, SliceBounds}
-}
-
-pub mod array {
-    pub use builtin.mem.{Array, ArrayIter, VariadicArrayBuffer}
-}
-
 pub mod hint;
 
 pub mod mem;
@@ -663,6 +353,9 @@ pub mod thread {
         spawn,
         spawn_unchecked,
         spawn_with,
+        try_spawn,
+        try_spawn_unchecked,
+        try_spawn_with,
         yield_now,
     }
 }
@@ -671,13 +364,10 @@ pub mod runtime;
 
 pub mod ffi;
 
-pub mod rc {
-    pub use rc_mod.{Rc, RcRef}
-}
-
 pub mod net;
 
 pub mod prelude {
+    pub use allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, deliver_domain_alloc, is_default_allocator}
     pub use arc_mod.{Arc, ArcRef}
     pub use arguments.{
         comptime_format,
@@ -690,15 +380,25 @@ pub mod prelude {
         print_value,
         println,
         println_value,
+        try_eprint,
+        try_eprintln,
         try_format,
         try_format_debug,
         try_format_into,
+        try_print,
+        try_print_value,
+        try_println,
+        try_println_value,
         write_fmt,
     }
     pub use boxed.Box;
+    pub use builtin.TryClone;
     pub use builtin.fmt.{ByteWriter, Debug, Display, Formatter}
     pub use builtin.iterator.{DoubleEndedIterator, ExactSizeIterator, Extend, FusedIterator, Product, Sum}
     pub use builtin.prelude.{ErrorResultUnwrap, FromStr, OptionalUnwrap}
+    pub use io_errors.IoErr;
+    pub use io_reader.{BufRead, Reader}
+    pub use io_writer.Write;
     pub use meta.{ComptimeDebug, ComptimeDisplay}
     pub use panic_assertions.{
         assert,
@@ -714,8 +414,11 @@ pub mod prelude {
     }
     pub use panic_hook.{panic, todo, unimplemented, unreachable}
     pub use parse.FormatErr;
+    pub use path_mod.{AsPath, Path, PathBuf}
     pub use process_mod.abort;
+    pub use shared_ref.SharedRef;
     pub use slice_mod.{Slice, SliceBounds}
+    pub use string_cow.CowStr;
     pub use string_mod.String;
     pub use sync_marker.{Send, Sync}
     pub use vec.Vec;

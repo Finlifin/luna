@@ -1,4 +1,5 @@
 use builtin.OptionCase;
+use builtin.iterator.emit_item;
 use builtin.text.Utf8Err;
 use collections.slice.Slice;
 use collections.vec.Vec;

@@ -7,6 +7,7 @@
     yielding each set lane index via `tzcnt` + `blsr`.
 -}
 use builtin.fmt.{ByteWriter, Debug}
+use builtin.iterator.emit_item;
 use simd.backend.{has_bmi1, is_simd_lane, is_valid_lane_count}
 use simd.vec.Simd;
 use simd.x86;
