@@ -47,7 +47,7 @@ pub fn aarch64_post_ra_desc(raw_op: u16) -> SchedInstDesc {
             port_mask: ARM64_PIPE_INT_MUL,
         },
         -- Loads (4 cycles L1 hit on ARM64; 5 cycles for 128-bit Q loads)
-        .ldr_m64 or .ldr_m32 or .ldrh_m16 or .ldrb_m8 or .ldr_slot64 => SchedInstDesc {
+        .ldr_m64 or .ldr_m32 or .ldrh_m16 or .ldrb_m8 or .ldr_slot64 or .ldr_stack_param => SchedInstDesc {
             latency: 4u8,
             uops: 1u8,
             port_mask: ARM64_PIPE_LOAD,

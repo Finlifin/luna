@@ -532,12 +532,17 @@ impl:calls FlowLowerer {
         let single_ty = [val_ty];
         let vout = if is_void_or_unit_term(val_term) { Slice<TypeId>.empty() } else { single_ty.as_slice() }
         let aux = [ret_abi];
+        let call_flags = if ret_abi == FLOW_RET_ABI_SRET {
+            FlowNodeFlags.STATEFUL_PACKET.with_explicit_sret(true)
+        } else {
+            FlowNodeFlags.STATEFUL_PACKET
+        }
         let (_, fv) =
             self
                 .emit_packet(
                     rid,
                     .apply_indirect,
-                    FlowNodeFlags.STATEFUL_PACKET,
+                    call_flags,
                     val_ty,
                     vin.as_slice(),
                     st.as_slice(),

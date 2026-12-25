@@ -1469,6 +1469,7 @@ where
             .self_sym_raw = self_imp_idx,
             .frame_est_bytes = frame,
             .fc = fc,
+            .target = opts.target,
         )!;
         lowered
             .push(
@@ -1506,7 +1507,14 @@ where
         if backend == .max_opt and synth_prof == .max_opt and not su.is_rt_helper.* {
             native_finite.fold_byte_selections(fc, su.graph, su.import_syms, rodata.ref)!;
         }
-        optimize_flow_midend(su.graph, default_plan.ref, synth_prof, req_features, ptr_bytes)!;
+        optimize_flow_midend(
+            su.graph,
+            default_plan.ref,
+            synth_prof,
+            req_features,
+            ptr_bytes,
+            .target = opts.target,
+        )!;
     }
 
     if backend == .max_opt and opts.opt_level >= 3u8 {
@@ -1661,7 +1669,7 @@ where
 
     let profile = plan.profile.unwrap_or(.debug);
     pre_inline_clean_flow(low.graph.ref, profile, ptr_bytes)!;
-    optimize_flow_midend(low.graph.ref, plan.ref, profile, req_features, ptr_bytes)!;
+    optimize_flow_midend(low.graph.ref, plan.ref, profile, req_features, ptr_bytes, .target = opts.target)!;
 
     var prod? = target_backend.compile_leaf_tpde_for_target(u, low.graph.ref, atom_key, plan.ref, opts) else {
         return null;
@@ -2183,6 +2191,7 @@ where
             .self_sym_raw = self_imp_idx,
             .frame_est_bytes = low.call_facts.local_frame_est_bytes,
             .fc = fc,
+            .target = opts.target,
         )!;
         let tctx = native_lower.unit_takes_exec_ctx(fc.pool, u);
         dirty_syms.push(sym);
@@ -2231,6 +2240,7 @@ where
                 req_features,
                 ptr_bytes,
                 .fc = fc,
+                .target = opts.target,
             )!;
         }
     }

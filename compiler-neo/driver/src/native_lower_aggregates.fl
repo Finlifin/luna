@@ -2697,6 +2697,7 @@ impl:aggregates FlowLowerer {
         if has_sret {
             let sv = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
             child.sret_arg = sv;
+            child.graph.set_sret_param(sv, .bytes = ret_bytes);
             child_args.push(sv);
         }
         var env_arg_opt: ?FlowValId = null;

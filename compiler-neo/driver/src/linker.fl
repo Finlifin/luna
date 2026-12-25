@@ -49,8 +49,22 @@ impl Drop for Scratch {
 
 fn exit_code(status: ExitStatus) -> i32 = status.code().unwrap_or(128i32 + status.signal().unwrap_or(0i32));
 
-fn driver_name(req: SemanticRequest, thin: bool) -> !DriverErr String {
+fn driver_name(req: SemanticRequest, target: luna_base.TargetSpec, thin: bool) -> !DriverErr String {
     return String.from_str(req.linker) while not req.linker.is_empty();
+    if target.arch == .aarch64 and not thin {
+        inline if not build.target.is_arch(.aarch64) {
+            let cross = ["aarch64-linux-gnu-gcc", "aarch64-linux-gnu-cc"];
+            for i in 0usize..cross.as_slice().len() {
+                let name = cross[i].*;
+                var probe = Command.new(name);
+                let _ = probe.arg("--version");
+                let report = probe.output()! {
+                    _ => continue,
+                }
+                return String.from_str(name) while report.status.success();
+            }
+        }
+    }
     let choices = ["cc", "clang", "gcc"];
     for i in 0usize..choices.as_slice().len() {
         let name = choices[i].*;
@@ -73,7 +87,7 @@ fn link(
     folder: str,
     log: *String,
 ) -> !DriverErr String {
-    let program = driver_name(req, thin)! {
+    let program = driver_name(req, target, thin)! {
         _ => {
             log.push_str("luna: no compiler driver for native linking\n");
 

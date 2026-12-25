@@ -18,6 +18,7 @@ use luna_flow_ir.{
     FlowScalarConvKind,
     OverflowMode,
 }
+use luna_pool.{TermId, TypeId}
 use regs.{CondCode, FloatWidth, Gpr64, RegWidth, Shift12, Vec128}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -25,6 +26,18 @@ use tpde_ctx.{TpdeCtx, map_enc, preg_to_gpr}
 
 pure fn reg_width_of_bits(bits: u32) -> RegWidth =
     if bits <= 32u32 and bits > 0u32 { RegWidth.w32 } else { RegWidth.w64 }
+
+fn infer_int_width_and_signed(ty_opt: ?TypeId) -> Tuple<u32, bool> {
+    let ty? = ty_opt else { return (64u32, true); }
+    let t = ty.term();
+    when {
+        t == TermId.ty_u32 => (32u32, false),
+        t == TermId.ty_i32 => (32u32, true),
+        t == TermId.ty_u8 or t == TermId.ty_u16 or t == TermId.ty_u64 or t == TermId.ty_usize or t == TermId.ty_bool =>
+            (64u32, false),
+        else => (64u32, true),
+    }
+}
 
 impl:arith TpdeCtx<A, alloc>
 where
@@ -140,8 +153,9 @@ where
         let bin_op? = FlowIntBinOp.from_code(op_raw) else { return error Aarch64CodegenErr.UnsupportedFlowOp; }
         let ovf_raw = graph.packet_aux(pkt, 1usize).unwrap_or(OverflowMode.wrapping.code());
         let ovf = OverflowMode.decode(ovf_raw).unwrap_or(OverflowMode.wrapping);
-        let width_bits = graph.packet_aux(pkt, 2usize).unwrap_or(64u32);
-        let is_signed = graph.packet_aux(pkt, 3usize).unwrap_or(1u32) != 0u32;
+        let (inf_bits, inf_signed) = infer_int_width_and_signed(graph.result_ty_of(nid));
+        let width_bits = graph.packet_aux(pkt, 2usize).unwrap_or(inf_bits);
+        let is_signed = if graph.packet_aux(pkt, 3usize) is s_aux? do { s_aux != 0u32 } else { inf_signed }
         let rw = reg_width_of_bits(width_bits);
 
         if bin_op matches .bit_blsr or .bit_blsi or .bit_popcnt or .bit_tzcnt or .bit_lzcnt {
@@ -463,8 +477,9 @@ where
         let rhs_v? = graph.packet_val_in(pkt, 1usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let cmp_raw = graph.packet_aux(pkt, 0usize).unwrap_or(FlowCmpKind.eq.code());
         let cmp = FlowCmpKind.from_code(cmp_raw).unwrap_or(FlowCmpKind.eq);
-        let is_float = graph.packet_aux(pkt, 1usize).unwrap_or(0u32) != 0u32;
-        let bits = graph.packet_aux(pkt, 2usize).unwrap_or(64u32);
+        let aux1 = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        let is_float = aux1 != 0u32;
+        let bits = if aux1 == 32u32 or aux1 == 64u32 { aux1 } else { graph.packet_aux(pkt, 2usize).unwrap_or(64u32) }
 
         let l_g = self.try_load_val(self.val_slot_of(lhs_v))!;
         let r_g = self.try_load_val(self.val_slot_of(rhs_v)) match {
@@ -501,8 +516,8 @@ where
 
     fn try_emit_bool_bin_body(*self, op: u32, dst: Gpr64, lr: Gpr64, rr: Gpr64) -> ![AllocErr, Aarch64CodegenErr] void {
         op match {
-            0u32 => self.code.try_and_reg(RegWidth.w64, dst.as_zr(), lr.as_zr(), rr.as_zr())!,
-            1u32 => self.code.try_orr_reg(RegWidth.w64, dst.as_zr(), lr.as_zr(), rr.as_zr())!,
+            1u32 => self.code.try_and_reg(RegWidth.w64, dst.as_zr(), lr.as_zr(), rr.as_zr())!,
+            2u32 => self.code.try_orr_reg(RegWidth.w64, dst.as_zr(), lr.as_zr(), rr.as_zr())!,
             _ => self.code.try_eor_reg(RegWidth.w64, dst.as_zr(), lr.as_zr(), rr.as_zr())!,
         }
     }
@@ -524,7 +539,7 @@ where
         let l_g = self.try_load_val(self.val_slot_of(lhs_v))!;
         let lr = preg_to_gpr(l_g.preg).unwrap();
 
-        if op == 2u32 or pkt.val_in.len_usize() == 1usize {
+        if op == 0u32 or pkt.val_in.len_usize() == 1usize {
             let dst = self.try_acquire_gpr() match {
                 r! => r,
                 error e => {

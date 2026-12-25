@@ -46,6 +46,7 @@ use luna_mach_ir.{
     compute_ipra_summary,
     edit_range,
     try_index_edits,
+    tpde_align_up_u32,
 }
 use luna_pipeline.{
     BbLayoutEntry,
@@ -343,6 +344,7 @@ fn try_emit_mach_inst(
     block_labels: Slice<LabelId>,
     epilogue_label: LabelId,
     features: IsaFeatureMask,
+    total_frame_bytes: u32,
 ) -> ![AllocErr, Aarch64CodegenErr] void
 where
     FA :- Allocator,
@@ -631,6 +633,13 @@ where
             }
             map_enc(code.try_str_any_off(wb, v.as_zr(), b.as_sp(), disp))!;
         },
+        .ldr_stack_param => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let stack_idx = ops[1usize].*.payload;
+            let base = if total_frame_bytes > 0u32 { Gpr64.fp.as_sp() } else { GprOrSp.sp }
+            let off = total_frame_bytes.as(i32) + (stack_idx * 8u32).as(i32);
+            map_enc(code.try_ldr_any_off(8u32, d, base, off))!;
+        },
         .ptr_elem => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
             let b = resolve_op_gpr(func, ops[1usize].*)!;
@@ -721,21 +730,63 @@ where
                     code.try_fcvt_d_to_s(Vec128.v30, Vec128.v30)!;
                     code.try_fmov_fp_to_gp(FloatWidth.f32, d.as_zr(), Vec128.v30)!;
                 },
+                .i64_to_f32 => {
+                    code.try_scvtf(RegWidth.w64, FloatWidth.f32, Vec128.v30, s.as_zr())!;
+                    code.try_fmov_fp_to_gp(FloatWidth.f32, d.as_zr(), Vec128.v30)!;
+                },
                 .i64_to_f64 => {
                     code.try_scvtf(RegWidth.w64, FloatWidth.f64, Vec128.v30, s.as_zr())!;
                     code.try_fmov_fp_to_gp(FloatWidth.f64, d.as_zr(), Vec128.v30)!;
+                },
+                .f32_to_i64 => {
+                    code.try_fmov_gp_to_fp(FloatWidth.f32, Vec128.v30, s.as_zr())!;
+                    code.try_fcvtzs(RegWidth.w64, FloatWidth.f32, d.as_zr(), Vec128.v30)!;
                 },
                 .f64_to_i64 => {
                     code.try_fmov_gp_to_fp(FloatWidth.f64, Vec128.v30, s.as_zr())!;
                     code.try_fcvtzs(RegWidth.w64, FloatWidth.f64, d.as_zr(), Vec128.v30)!;
                 },
+                .u64_to_f32 => {
+                    code.try_ucvtf(RegWidth.w64, FloatWidth.f32, Vec128.v30, s.as_zr())!;
+                    code.try_fmov_fp_to_gp(FloatWidth.f32, d.as_zr(), Vec128.v30)!;
+                },
                 .u64_to_f64 => {
                     code.try_ucvtf(RegWidth.w64, FloatWidth.f64, Vec128.v30, s.as_zr())!;
                     code.try_fmov_fp_to_gp(FloatWidth.f64, d.as_zr(), Vec128.v30)!;
                 },
+                .f32_to_u64 => {
+                    code.try_fmov_gp_to_fp(FloatWidth.f32, Vec128.v30, s.as_zr())!;
+                    code.try_fcvtzu(RegWidth.w64, FloatWidth.f32, d.as_zr(), Vec128.v30)!;
+                },
                 .f64_to_u64 => {
                     code.try_fmov_gp_to_fp(FloatWidth.f64, Vec128.v30, s.as_zr())!;
                     code.try_fcvtzu(RegWidth.w64, FloatWidth.f64, d.as_zr(), Vec128.v30)!;
+                },
+                .f32_to_u8_sat or .f32_to_u16_sat or .f32_to_u32_sat => {
+                    code.try_fmov_gp_to_fp(FloatWidth.f32, Vec128.v30, s.as_zr())!;
+                    code.try_fcvtzu(RegWidth.w32, FloatWidth.f32, d.as_zr(), Vec128.v30)!;
+                    if conv == .f32_to_u8_sat {
+                        code.try_mov_imm64(Gpr64.x16, 255u64)!;
+                        code.try_cmp_reg(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr())!;
+                        code.try_csel(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr(), d.as_zr(), CondCode.hi)!;
+                    } else if conv == .f32_to_u16_sat {
+                        code.try_mov_imm64(Gpr64.x16, 65535u64)!;
+                        code.try_cmp_reg(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr())!;
+                        code.try_csel(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr(), d.as_zr(), CondCode.hi)!;
+                    }
+                },
+                .f64_to_u8_sat or .f64_to_u16_sat or .f64_to_u32_sat => {
+                    code.try_fmov_gp_to_fp(FloatWidth.f64, Vec128.v30, s.as_zr())!;
+                    code.try_fcvtzu(RegWidth.w32, FloatWidth.f64, d.as_zr(), Vec128.v30)!;
+                    if conv == .f64_to_u8_sat {
+                        code.try_mov_imm64(Gpr64.x16, 255u64)!;
+                        code.try_cmp_reg(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr())!;
+                        code.try_csel(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr(), d.as_zr(), CondCode.hi)!;
+                    } else if conv == .f64_to_u16_sat {
+                        code.try_mov_imm64(Gpr64.x16, 65535u64)!;
+                        code.try_cmp_reg(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr())!;
+                        code.try_csel(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr(), d.as_zr(), CondCode.hi)!;
+                    }
                 },
                 _ => code.try_mov_reg(RegWidth.w64, d.as_zr(), s.as_zr())!,
             }
@@ -893,7 +944,30 @@ where
         },
         .bl_sym => {
             let sym = MachSymId.new(ops[1usize].*.payload).unwrap();
+            -- Count and push any outgoing stack arguments (`.use_vreg` operands after fixed reg args).
+            var n_stack_args = 0usize;
+            for oi in 2usize..ops.len() {
+                if ops[oi].*.role == .use_vreg {
+                    n_stack_args += 1usize;
+                }
+            }
+            var stack_bytes = 0u32;
+            if n_stack_args > 0usize {
+                stack_bytes = tpde_align_up_u32((n_stack_args * 8usize).as(u32), 16u32);
+                map_enc(code.try_sub_sp_imm(stack_bytes))!;
+                var sk = 0usize;
+                for oi in 2usize..ops.len() {
+                    if ops[oi].*.role == .use_vreg {
+                        let r = resolve_op_gpr(func, ops[oi].*)!;
+                        map_enc(code.try_str_any_off(8u32, r.as_zr(), GprOrSp.sp, (sk * 8usize).as(i32)))!;
+                        sk += 1usize;
+                    }
+                }
+            }
             map_enc(code.try_bl_sym(sym))!;
+            if stack_bytes > 0u32 {
+                map_enc(code.try_add_sp_imm(stack_bytes))!;
+            }
         },
         .blr => {
             let tgt = resolve_op_gpr(func, ops[1usize].*)!;
@@ -913,7 +987,23 @@ where
         .b_cond => {
             let cc = CondCode.from_u8(ops[0usize].*.payload.as(u8)).unwrap_or(CondCode.eq);
             let tgt_b = ops[1usize].*.as_block().unwrap();
-            map_enc(code.try_b_cond_label(cc, block_labels[tgt_b.index()].*))!;
+            var has_ec = false;
+            for i in 0usize..func.edge_copies.len() {
+                let ec = func.edge_copies.get(i).unwrap();
+                if ec.from_block == cur_bid and ec.to_block == tgt_b {
+                    has_ec = true;
+                    break;
+                }
+            }
+            if has_ec {
+                let skip_lbl = map_enc(code.try_alloc_label())!;
+                map_enc(code.try_b_cond_label(cc.invert(), skip_lbl))!;
+                try_emit_edge_copies_for(func, code, cur_bid, tgt_b)!;
+                map_enc(code.try_b_label(block_labels[tgt_b.index()].*))!;
+                map_enc_only(code.bind_label(skip_lbl))!;
+            } else {
+                map_enc(code.try_b_cond_label(cc, block_labels[tgt_b.index()].*))!;
+            }
         },
         .cbz or .cbnz => {
             let r = resolve_op_gpr(func, ops[0usize].*)!;
@@ -1051,6 +1141,7 @@ where
                 block_labels.as_slice(),
                 epilogue_label,
                 config.features,
+                total,
             )!;
             for ei in eb..ee {
                 let ed = func.edits.get(edit_idx.get(ei).unwrap()).unwrap();

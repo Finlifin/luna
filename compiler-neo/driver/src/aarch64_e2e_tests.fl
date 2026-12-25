@@ -1,0 +1,475 @@
+{-
+    `luna_driver.aarch64_e2e_tests` — Phase D2 End-to-End 3-Way AArch64 Differential
+    Verification Suite (`TPDE (-O0) == max-opt (-O3, neoverse_v2) == backend_llvm`).
+
+    Compiles real self-contained Flurry programs through `luna_driver` targeting
+    `aarch64-unknown-linux-gnu` across ALL THREE backends and executes the resulting
+    AArch64 ELF64 binaries under `/usr/bin/qemu-aarch64` to verify bit-exact exit codes
+    and stdout bytes.
+-}
+use engine.DriverEngine;
+use linker.Scratch;
+use luna_base.TargetSpec;
+use requests.{BackendKind, DriverCommand, HydrateMode, SemanticRequest, SessionOptions, TargetCpuProfile}
+use std.path.join_paths;
+use std.prelude.*;
+use std.process.Command;
+
+const MINIMAL_SYSROOT: str = "compiler-neo/driver/fixtures/wave5/sysroot";
+
+struct QemuRunResult {
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn read_u16_le(bytes: Slice<u8>, off: usize) -> u16 {
+    let b0 = bytes[off].*.as(u16);
+    let b1 = bytes[off + 1usize].*.as(u16);
+    builtin.math.bit_or(b0, b1.wrapping_shl(8u32))
+}
+
+fn assert_is_aarch64_elf64(path: str) {
+    let bytes = std.fs.read_str(path) match {
+        b! => b,
+        error _ => std.panic.panic("assert_is_aarch64_elf64: failed to read {}", path),
+    }
+    let sl = bytes.as_slice();
+    if sl.len() < 64usize {
+        std.panic.panic("assert_is_aarch64_elf64: file {} too short ({} bytes)", path, sl.len());
+    }
+    -- ELF magic "\x7fELF", ELFCLASS64 (2), ELFDATA2LSB (1), e_machine @ +18 = EM_AARCH64 (183)
+    if sl[0usize].* != 0x7Fu8 or sl[1usize].* != 0x45u8 or sl[2usize].* != 0x4Cu8 or sl[3usize].* != 0x46u8 {
+        std.panic.panic("assert_is_aarch64_elf64: bad ELF magic in {}", path);
+    }
+    if sl[4usize].* != 2u8 or sl[5usize].* != 1u8 {
+        std.panic.panic("assert_is_aarch64_elf64: not ELF64-LE in {}", path);
+    }
+    let mach = read_u16_le(sl, 18usize);
+    if mach != 183u16 {
+        std.panic.panic("assert_is_aarch64_elf64: expected EM_AARCH64 (183), got {} in {}", mach, path);
+    }
+}
+
+fn run_qemu_aarch64(bin_path: str, .sysroot_dir: str = "") -> QemuRunResult {
+    var cmd = Command.new("/usr/bin/timeout");
+    let _ = cmd.arg("5").arg("/usr/bin/qemu-aarch64");
+    if not sysroot_dir.is_empty() {
+        let _ = cmd.arg("-L").arg(sysroot_dir);
+    }
+    let _ = cmd.arg(bin_path);
+    let out = cmd.output().unwrap();
+    let code = linker.exit_code(out.status);
+    let stdout_s = out.stdout_str().unwrap_or("");
+    let stderr_s = out.stderr_str().unwrap_or("");
+    QemuRunResult {
+        exit_code: code,
+        stdout: String.from_str(stdout_s),
+        stderr: String.from_str(stderr_s),
+    }
+}
+
+fn build_aarch64_binary(
+    tag: str,
+    source: str,
+    backend: BackendKind,
+    opt_level: u8,
+    cpu: TargetCpuProfile,
+    out_path: str,
+    .hydrate_mode: HydrateMode = HydrateMode.parallel,
+    .hydrate_budget: u64 = 0u64,
+    .sysroot: str = "",
+) {
+    let src_path = std.fmt.format("/tmp/luna-arm64-e2e-{}-{}.fl", tag, std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.jobs = 1u16;
+    opts.backend = backend;
+    opts.opt_level = opt_level;
+    opts.target = TargetSpec.aarch64_linux_gnu();
+    opts.target_cpu = cpu;
+    opts.hydrate_mode = hydrate_mode;
+    opts.hydrate_mem_budget = hydrate_budget;
+    var drv = DriverEngine.new(opts);
+    drv.set_overlay(src_path.as_str(), source).unwrap();
+    let req = SemanticRequest {
+        path: src_path.as_str(),
+        output: out_path,
+        sysroot: sysroot,
+    }
+    let reply = drv.execute_semantic(.build_cmd(.native_object), req) match {
+        r! => r,
+        error e => std.panic.panic(
+            "aarch64 build error for {} ({}): err={}",
+            tag,
+            backend'tag_name,
+            e'tag_name,
+        ),
+    }
+    if not reply.diagnostics.is_empty() or reply.exit_code != 0i32 {
+        var diag_buf = String.new();
+        for d in reply.diagnostics.as_slice() {
+            let code_s = d.code.format_code();
+            let line = std.fmt.format("[{}] {}; ", code_s.as_str(), d.message.as_str());
+            diag_buf.push_str(line.as_str());
+        }
+        std.panic.panic(
+            "aarch64 build failed for {} ({}): exit={}, diags={}, payload={}",
+            tag,
+            backend'tag_name,
+            reply.exit_code,
+            diag_buf.as_str(),
+            reply.payload.as_str(),
+        );
+    }
+    assert_is_aarch64_elf64(out_path);
+}
+
+fn assert_3way_aarch64_exit(tag: str, source: str, expected_exit: i32, .sysroot: str = "") {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let bin_tpde = join_paths(scratch.path.as_str(), "tpde_arm64");
+    let bin_opt = join_paths(scratch.path.as_str(), "maxopt_arm64");
+    let bin_llvm = join_paths(scratch.path.as_str(), "llvm_arm64");
+
+    -- 1. Track-1 Native TPDE (-O0, baseline ARMv8-A)
+    build_aarch64_binary(
+        tag, source, BackendKind.tpde, 0u8, TargetCpuProfile.armv8_a, bin_tpde.as_str(), .sysroot = sysroot,
+    );
+    let r_tpde = run_qemu_aarch64(bin_tpde.as_str());
+
+    -- 2. Track-2 Native max-opt (-O3, Neoverse V2)
+    build_aarch64_binary(
+        tag, source, BackendKind.max_opt, 3u8, TargetCpuProfile.neoverse_v2, bin_opt.as_str(), .sysroot = sysroot,
+    );
+    let r_opt = run_qemu_aarch64(bin_opt.as_str());
+
+    -- 3. Oracle backend_llvm (-O2, AArch64 Linux GNU)
+    build_aarch64_binary(
+        tag, source, BackendKind.llvm, 2u8, TargetCpuProfile.armv8_a, bin_llvm.as_str(), .sysroot = sysroot,
+    );
+    let r_llvm = run_qemu_aarch64(bin_llvm.as_str(), .sysroot_dir = "/usr/aarch64-linux-gnu");
+
+    if
+        r_tpde.exit_code != expected_exit
+            or r_opt.exit_code != expected_exit
+            or r_llvm.exit_code != expected_exit
+            or r_tpde.stdout.as_str() != r_opt.stdout.as_str()
+            or r_opt.stdout.as_str() != r_llvm.stdout.as_str()
+    {
+        std.panic.panic(
+            "3-way mismatch for {}: expected={}, tpde={} (stderr={}), max_opt={} (stderr={}), llvm={} (stderr={})",
+            tag,
+            expected_exit,
+            r_tpde.exit_code,
+            r_tpde.stderr.as_str(),
+            r_opt.exit_code,
+            r_opt.stderr.as_str(),
+            r_llvm.exit_code,
+            r_llvm.stderr.as_str(),
+        );
+    }
+}
+
+test aarch64_e2e_3way_recursion_and_loops {
+    let source =
+        "fn fib(n: i64) -> i64 {\n"
+        "    if n <= 1i64 { return n; }\n"
+        "    fib(n - 1i64) + fib(n - 2i64)\n"
+        "}\n"
+        "fn gcd(a0: i64, b0: i64) -> i64 {\n"
+        "    var a = a0;\n"
+        "    var b = b0;\n"
+        "    while b != 0i64 {\n"
+        "        let t = a % b;\n"
+        "        a = b;\n"
+        "        b = t;\n"
+        "    }\n"
+        "    a\n"
+        "}\n"
+        "fn collatz_steps(n0: i64) -> i64 {\n"
+        "    var n = n0;\n"
+        "    var steps = 0i64;\n"
+        "    while n > 1i64 {\n"
+        "        if (n % 2i64) == 0i64 {\n"
+        "            n = n / 2i64;\n"
+        "        } else {\n"
+        "            n = n * 3i64 + 1i64;\n"
+        "        }\n"
+        "        steps = steps + 1i64;\n"
+        "    }\n"
+        "    steps\n"
+        "}\n"
+        "fn sum_to(n: i64) -> i64 {\n"
+        "    var acc = 0i64;\n"
+        "    var i = 1i64;\n"
+        "    while i <= n {\n"
+        "        acc = acc + i;\n"
+        "        i = i + 1i64;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    -- fib(10)=55, gcd(84,36)=12, collatz(27)=111, sum_to(10)=55\n"
+        "    let total = fib(10i64) + gcd(84i64, 36i64) + collatz_steps(27i64) - sum_to(10i64);\n"
+        "    -- 55 + 12 + 111 - 55 = 123\n"
+        "    total.as(i32)\n"
+        "}\n";
+    assert_3way_aarch64_exit("rec-loops", source, 123i32);
+
+    -- Also verify Path 2 (parallel) == Path 3 (streaming) bit-exact AArch64 ELF64 hydration!
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let bin_p2 = join_paths(scratch.path.as_str(), "p2_arm64");
+    let bin_p3 = join_paths(scratch.path.as_str(), "p3_arm64");
+    build_aarch64_binary(
+        "rec-p2", source, BackendKind.max_opt, 3u8, TargetCpuProfile.neoverse_v2, bin_p2.as_str(),
+        .hydrate_mode = HydrateMode.parallel,
+    );
+    build_aarch64_binary(
+        "rec-p3", source, BackendKind.max_opt, 3u8, TargetCpuProfile.neoverse_v2, bin_p3.as_str(),
+        .hydrate_mode = HydrateMode.streaming, .hydrate_budget = 1_048_576u64,
+    );
+    let b2 = std.fs.read_str(bin_p2.as_str()).unwrap();
+    let b3 = std.fs.read_str(bin_p3.as_str()).unwrap();
+    std.panic.assert_eq(b2.as_slice(), b3.as_slice());
+}
+
+test aarch64_e2e_3way_structs_and_sret {
+    let source =
+        "struct SmallPair { lo: i32, hi: i32 }\n"
+        "struct BigFive { a: i64, b: i64, c: i64, d: i64, e: i64 }\n"
+        "pub fn make_small(x: i32, y: i32) -> SmallPair {\n"
+        "    if x < -1000i32 { return make_small(0i32, y); }\n"
+        "    SmallPair { lo: x, hi: y }\n"
+        "}\n"
+        "-- 40B return (> 32B): exercises AAPCS64 sret in x8 WITHOUT shifting x0..x4!\n"
+        "pub fn make_five(x0: i64, x1: i64, x2: i64, x3: i64, x4: i64) -> BigFive {\n"
+        "    if x0 < -1000i64 { return make_five(0i64, x1, x2, x3, x4); }\n"
+        "    BigFive { a: x0 + 1i64, b: x1 + 2i64, c: x2 + 3i64, d: x3 + 4i64, e: x4 + 5i64 }\n"
+        "}\n"
+        "pub fn combine_five(q: BigFive, scale: i64) -> BigFive {\n"
+        "    let qa = q.a;\n"
+        "    let qb = q.b;\n"
+        "    let qc = q.c;\n"
+        "    let qd = q.d;\n"
+        "    let qe = q.e;\n"
+        "    if scale < 0i64 {\n"
+        "        return combine_five(BigFive { a: qa, b: qb, c: qc, d: qd, e: qe }, 1i64);\n"
+        "    }\n"
+        "    BigFive {\n"
+        "        a: qa * scale,\n"
+        "        b: qb + qc,\n"
+        "        c: qd - qa,\n"
+        "        d: qe + 1i64,\n"
+        "        e: qa + qb + qc + qd + qe,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let p = make_small(11i32, 7i32);\n"
+        "    let q1 = make_five(3i64, 5i64, 7i64, 11i64, 2i64);\n"
+        "    -- q1 = {4, 7, 10, 15, 7}, sum(q1) = 43\n"
+        "    let q2 = combine_five(q1, 2i64);\n"
+        "    -- q2 = {8, 17, 11, 8, 43}, sum(q2) = 87; p.lo + p.hi = 18; total = 105\n"
+        "    let s = q2.a + q2.b + q2.c + q2.d + q2.e;\n"
+        "    s.as(i32) + p.lo + p.hi\n"
+        "}\n";
+    assert_3way_aarch64_exit("structs-sret", source, 105i32);
+}
+
+test aarch64_e2e_3way_checked_arith_and_div_rem {
+    let source =
+        "fn signed_ops(a: i64, b: i64) -> i64 {\n"
+        "    let s = a + b;\n"
+        "    let d = a - b;\n"
+        "    let p = (d * 3i64) / 5i64;\n"
+        "    let r = (s % 7i64) + (a / -3i64);\n"
+        "    p + r\n"
+        "}\n"
+        "fn unsigned_ops(x: u64, y: u64) -> u64 {\n"
+        "    let d = x - y;\n"
+        "    let q = x / y;\n"
+        "    let r = x % y;\n"
+        "    (d + q + r) % 97u64\n"
+        "}\n"
+        "fn narrow32_ops(a: i32, b: i32, u: u32, v: u32) -> i32 {\n"
+        "    let s = (a - b) + (a / 3i32);\n"
+        "    let w = (u - v) + (u / v) + (u % v);\n"
+        "    s + w.as(i32)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    -- signed_ops(42, 17): s=59, d=25, p=15, r=3 + (-14) = -11 => 4\n"
+        "    -- unsigned_ops(100, 7): d=93, q=14, r=2 => 109 % 97 = 12\n"
+        "    -- narrow32_ops(20, 5, 30, 4): s=15+6=21, w=26+7+2=35 => 56\n"
+        "    -- total = 4 + 12 + 56 = 72\n"
+        "    (signed_ops(42i64, 17i64) + unsigned_ops(100u64, 7u64).as(i64)).as(i32)\n"
+        "        + narrow32_ops(20i32, 5i32, 30u32, 4u32)\n"
+        "}\n";
+    assert_3way_aarch64_exit("checked-arith", source, 72i32);
+}
+
+test aarch64_e2e_3way_bitwise_shift_branch_match {
+    let source =
+        "enum Mode { zero, add_k, sub_k, xor_k, slice_k }\n"
+        "fn bit_xor_u64(x: u64, k: u64) -> u64 {\n"
+        "    let o = (x'bitvec or k'bitvec).as(u64);\n"
+        "    let a = (x'bitvec and k'bitvec).as(u64);\n"
+        "    o - a\n"
+        "}\n"
+        "fn apply_mode(m: Mode, x: u64, k: u64) -> u64 {\n"
+        "    m match {\n"
+        "        .zero => 0u64,\n"
+        "        .add_k => x + k,\n"
+        "        .sub_k => if x >= k { x - k } else { k - x },\n"
+        "        .xor_k => bit_xor_u64(x, k),\n"
+        "        .slice_k => {\n"
+        "            let hi = (x'bitvec[0..8].as(u8).as(u64) * 4u64);\n"
+        "            let lo = k'bitvec[1..9].as(u8).as(u64);\n"
+        "            (hi'bitvec or lo'bitvec).as(u64)\n"
+        "        },\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = apply_mode(.add_k, 10u64, 5u64);    -- 15\n"
+        "    let b = apply_mode(.sub_k, 4u64, 13u64);    -- 9\n"
+        "    let c = apply_mode(.xor_k, 0x3Cu64, 0x15u64); -- 0x29 = 41\n"
+        "    let d = apply_mode(.slice_k, 6u64, 10u64);  -- (24 | 5) = 29\n"
+        "    let z = apply_mode(.zero, 99u64, 88u64);    -- 0\n"
+        "    let ok = (a > b) and not (z != 0u64);\n"
+        "    let bonus = if ok { 7u64 } else { 0u64 };\n"
+        "    -- 15 + 9 + 41 + 29 + 7 = 101\n"
+        "    (a + b + c + d + z + bonus).as(i32)\n"
+        "}\n";
+    assert_3way_aarch64_exit("bitwise-match", source, 101i32);
+}
+
+test aarch64_e2e_3way_floating_point {
+    let source =
+        "fn eval_f64(a: f64, b: f64) -> i64 {\n"
+        "    let s = (a + b) * 2.5f64 - (a / 2.0f64);\n"
+        "    let bonus = if s > 15.0f64 { 10i64 } else { 0i64 };\n"
+        "    s.as(i64) + bonus\n"
+        "}\n"
+        "fn eval_f32(x: f32, y: f32) -> i64 {\n"
+        "    let v = (x * y) + (y / 2.0f32) - 1.5f32;\n"
+        "    let extra = if v >= 10.0f32 { 5i64 } else { 1i64 };\n"
+        "    v.as(i64) + extra\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    -- eval_f64(6.0, 2.0): s = 8*2.5 - 3 = 17.0 -> 17 + 10 = 27\n"
+        "    -- eval_f32(3.0, 4.0): v = 12 + 2 - 1.5 = 12.5 -> 12 + 5 = 17\n"
+        "    -- total = 44\n"
+        "    (eval_f64(6.0f64, 2.0f64) + eval_f32(3.0f32, 4.0f32)).as(i32)\n"
+        "}\n";
+    assert_3way_aarch64_exit("fp-arith", source, 44i32);
+}
+
+test aarch64_e2e_3way_many_params_stack_spill {
+    let source =
+        "pub fn weighted_sum12(\n"
+        "    a0: i64, a1: i64, a2: i64, a3: i64,\n"
+        "    a4: i64, a5: i64, a6: i64, a7: i64,\n"
+        "    a8: i64, a9: i64, a10: i64, a11: i64,\n"
+        ") -> i64 {\n"
+        "    if a0 < 0i64 {\n"
+        "        return weighted_sum12(0i64, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);\n"
+        "    }\n"
+        "    let lo = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;\n"
+        "    let hi = a8 * 2i64 + a9 * 3i64 + a10 * 4i64 + a11 * 5i64;\n"
+        "    lo + hi\n"
+        "}\n"
+        "pub fn relay_sum(k: i64) -> i64 {\n"
+        "    if k < 0i64 { return relay_sum(0i64); }\n"
+        "    weighted_sum12(\n"
+        "        k, k + 1i64, k + 2i64, k + 3i64,\n"
+        "        k + 4i64, k + 5i64, k + 6i64, k + 7i64,\n"
+        "        k + 8i64, k + 9i64, k + 10i64, k + 11i64,\n"
+        "    )\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    -- k=1: lo = 1+2+3+4+5+6+7+8 = 36\n"
+        "    -- hi = 9*2 + 10*3 + 11*4 + 12*5 = 18 + 30 + 44 + 60 = 152\n"
+        "    -- total = 188\n"
+        "    relay_sum(1i64).as(i32)\n"
+        "}\n";
+    assert_3way_aarch64_exit("many-params12", source, 188i32);
+}
+
+test aarch64_e2e_3way_syscalls_stdout_and_dumps {
+    let native_src =
+        "use builtin.Array;\n"
+        "^attrs.abi(.c)\n"
+        "fn flurry_sys_write(fd: i32, ptr: *u8, len: usize) -> isize;\n"
+        "static msg: Array<u8, 12> = [104u8, 101u8, 108u8, 108u8, 111u8, 45u8, 97u8, 114u8, 109u8, 54u8, 52u8, 10u8];\n"
+        "const msg_ptr: *Array<u8, 12> = msg.ref;\n"
+        "pub fn main() -> i32\n"
+        "where\n"
+        "    outcomes read(msg'cell) and write(msg'cell) and connect(msg'cell, .external) and system(),\n"
+        "{\n"
+        "    let n = flurry_sys_write(1i32, msg_ptr.*[0].ref, 12usize);\n"
+        "    (n + 30isize).as(i32)\n"
+        "}\n";
+    let llvm_src =
+        "use builtin.Array;\n"
+        "^attrs.abi(.c)\n"
+        "fn puts(s: *u8) -> i32;\n"
+        "static msg: Array<u8, 12> = [104u8, 101u8, 108u8, 108u8, 111u8, 45u8, 97u8, 114u8, 109u8, 54u8, 52u8, 0u8];\n"
+        "const msg_ptr: *Array<u8, 12> = msg.ref;\n"
+        "pub fn main() -> i32\n"
+        "where\n"
+        "    outcomes read(msg'cell) and write(msg'cell) and connect(msg'cell, .external) and system(),\n"
+        "{\n"
+        "    let rc = puts(msg_ptr.*[0].ref);\n"
+        "    if rc >= 0i32 { 42i32 } else { 1i32 }\n"
+        "}\n";
+
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let bin_tpde = join_paths(scratch.path.as_str(), "sys_tpde");
+    let bin_opt = join_paths(scratch.path.as_str(), "sys_opt");
+    let bin_llvm = join_paths(scratch.path.as_str(), "sys_llvm");
+
+    build_aarch64_binary(
+        "sys-tpde", native_src, BackendKind.tpde, 0u8, TargetCpuProfile.armv8_a, bin_tpde.as_str(),
+        .sysroot = MINIMAL_SYSROOT,
+    );
+    build_aarch64_binary(
+        "sys-opt", native_src, BackendKind.max_opt, 3u8, TargetCpuProfile.neoverse_v2, bin_opt.as_str(),
+        .sysroot = MINIMAL_SYSROOT,
+    );
+    build_aarch64_binary(
+        "sys-llvm", llvm_src, BackendKind.llvm, 2u8, TargetCpuProfile.armv8_a, bin_llvm.as_str(),
+        .sysroot = MINIMAL_SYSROOT,
+    );
+
+    let r_tpde = run_qemu_aarch64(bin_tpde.as_str());
+    let r_opt = run_qemu_aarch64(bin_opt.as_str());
+    let r_llvm = run_qemu_aarch64(bin_llvm.as_str(), .sysroot_dir = "/usr/aarch64-linux-gnu");
+
+    -- "hello-arm64\n" is 12 bytes => exit code 12 + 30 = 42!
+    std.panic.assert_eq(r_tpde.exit_code, 42i32);
+    std.panic.assert_eq(r_opt.exit_code, 42i32);
+    std.panic.assert_eq(r_llvm.exit_code, 42i32);
+    std.panic.assert_eq(r_tpde.stdout.as_str(), "hello-arm64\n");
+    std.panic.assert_eq(r_opt.stdout.as_str(), "hello-arm64\n");
+    std.panic.assert_eq(r_llvm.stdout.as_str(), "hello-arm64\n");
+
+    -- Verify `--emit=mach-ir` and `--emit=flprod` dumps use real AArch64 mnemonics (never stub!)
+    let dump_path = std.fmt.format("/tmp/luna-arm64-dump-{}.fl", std.process.id());
+    var dump_opts = SessionOptions.default_options();
+    dump_opts.no_cache = true;
+    dump_opts.backend = BackendKind.max_opt;
+    dump_opts.opt_level = 3u8;
+    dump_opts.target = TargetSpec.aarch64_linux_gnu();
+    dump_opts.target_cpu = TargetCpuProfile.neoverse_v2;
+    var drv = DriverEngine.new(dump_opts);
+    drv.set_overlay(dump_path.as_str(), "pub fn main() -> i32 { 20i32 + 22i32 }").unwrap();
+    let mach_dump = drv.execute_semantic(.dump_cmd(.mach_ir), SemanticRequest { path: dump_path.as_str() }).unwrap();
+    std.panic.assert_eq(mach_dump.exit_code, 0i32);
+    std.panic.assert(not mach_dump.payload.as_str().contains("aarch64.op"));
+    std.panic.assert(mach_dump.payload.as_str().contains("ret"));
+
+    let flprod_dump = drv.execute_semantic(.dump_cmd(.flprod), SemanticRequest { path: dump_path.as_str() }).unwrap();
+    std.panic.assert_eq(flprod_dump.exit_code, 0i32);
+    std.panic.assert(flprod_dump.payload.as_str().contains("flprod-bundle"));
+}

@@ -54,6 +54,7 @@ use tests;
 
 use project;
 
+use aarch64_e2e_tests;
 use acceptance;
 use codegen_cache;
 use native_attrs;

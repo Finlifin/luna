@@ -11,7 +11,7 @@
       validated by `verify_flow_graph` prior to `tx.commit` (rolling back cleanly on failure).
     - All `try_*` calls handle their error rows explicitly (zero discarded errors).
 -}
-use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, SymId}
+use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, SymId, TargetSpec}
 use luna_egraph.{
     SaturationBudget,
     StatewalkExtractorConfig,
@@ -46,6 +46,7 @@ use luna_flow_ir.{
     SccpConfig,
     SlpConfig,
     StateChainId,
+    TargetArch,
     TcoConfig,
     UnrollConfig,
     VectorizeConfig,
@@ -4267,6 +4268,7 @@ fn optimize_flow_midend(
     .self_sym_raw: ?u32 = null,
     .frame_est_bytes: u32 = 0u32,
     .fc: ?*Fcu = null,
+    .target: TargetSpec = TargetSpec.host_x86_64_linux(),
 ) -> !DriverErr void {
     return while profile == .debug;
     let decl = graph.physical_key.*.decl;
@@ -4315,7 +4317,7 @@ fn optimize_flow_midend(
             },
         }
     } else {
-        var ext_cfg = StatewalkExtractorConfig.DEFAULT;
+        var ext_cfg = StatewalkExtractorConfig.for_target(target);
         ext_cfg.certified_frame_headroom = plan.max_frame_bytes.*;
         ext_cfg.prefer_code_size = profile == .release_small;
         let _stats = apply_statewalk_extraction_to_flow(
@@ -4382,7 +4384,7 @@ fn optimize_flow_midend(
         }
         let _hoist = hoist_loop_invariants_with_lospre(
             graph,
-            LospreConfig.X86_64_DEFAULT,
+            LospreConfig.for_target(target),
             post_live.peak_gpr,
             .includes_free_vars = true,
         )! {
@@ -4391,7 +4393,7 @@ fn optimize_flow_midend(
                 return error fail_midend(fc, decl, "max-opt licm", dmsg.as_str());
             },
         }
-        let _pre = eliminate_partial_redundancies_with_lospre(graph, PreConfig.DEFAULT)! {
+        let _pre = eliminate_partial_redundancies_with_lospre(graph, PreConfig.for_target(target))! {
             e => {
                 let dmsg =
                     std.fmt.format("eliminate_partial_redundancies_with_lospre failed: {}", e'tag_name);
@@ -4408,13 +4410,15 @@ fn optimize_flow_midend(
             invariants: _hoist.total_hoisted(),
         }
         if active_features.avx2 {
+            let flow_feats = FlowIsaMask { bits: active_features.bits() }
+            let vec_cfg = VectorizeConfig.for_target(target, flow_feats);
             let _scan = auto_vectorize_scan_loops(graph)! {
                 e => {
                     let dmsg = std.fmt.format("auto_vectorize_scan_loops failed: {}", e'tag_name);
                     return error fail_midend(fc, decl, "max-opt scan_vec", dmsg.as_str());
                 },
             }
-            let _vloop = auto_vectorize_loops(graph, .config = VectorizeConfig.DEFAULT)! {
+            let _vloop = auto_vectorize_loops(graph, .config = vec_cfg)! {
                 e => {
                     let dmsg = std.fmt.format("auto_vectorize_loops failed: {}", e'tag_name);
                     return error fail_midend(fc, decl, "max-opt loop_vec", dmsg.as_str());
@@ -4457,7 +4461,7 @@ fn optimize_flow_midend(
         }
         if graph.region_count() > 1usize {
             counters.reduced =
-                reduce_loop_strides(graph)! {
+                reduce_loop_strides(graph, .arch = TargetArch.from_target_spec(target))! {
                     e => return error fail_midend(fc, decl, "max-opt stride", e'tag_name),
                 }
                     .as(u32);

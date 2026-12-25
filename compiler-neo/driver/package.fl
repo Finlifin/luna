@@ -32,6 +32,7 @@ pub const PACKAGE = {
         luna_egraph: { path: "../egraph" },
         luna_mach_ir: { path: "../mach_ir" },
         luna_target_x86_64: { path: "../target_x86_64" },
+        luna_target_aarch64: { path: "../target_aarch64" },
         luna_target_wasm: { path: "../target_wasm" },
         flurry_rt: { path: "../flurry_rt" },
         luna_hydrate: { path: "../hydrate" },

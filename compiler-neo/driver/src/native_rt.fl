@@ -16,9 +16,16 @@
 use builtin.math.bit_and;
 use flurry_rt.{
     RT_PRIMITIVE_SPECS,
+    RtTargetArch,
+    START_STUB_AARCH64_CALL_RELOC_OFF,
     START_STUB_CALL_RELOC_OFF,
+    flurry_certified_slab_acquire_aarch64_bytes,
+    flurry_certified_slab_release_aarch64_bytes,
+    flurry_ctx_seed_aarch64_bytes,
     flurry_ctx_seed_x86_64_bytes,
+    flurry_ctx_switch_aarch64_bytes,
     flurry_ctx_switch_x86_64_bytes,
+    flurry_ctx_trampoline_aarch64_bytes,
     flurry_ctx_trampoline_x86_64_bytes,
     flurry_f32_atan2_x86_64_bytes,
     flurry_f32_cbrt_x86_64_bytes,
@@ -40,25 +47,45 @@ use flurry_rt.{
     flurry_memmove_baseline_x86_64_bytes,
     flurry_memset_avx2_x86_64_bytes,
     flurry_memset_baseline_x86_64_bytes,
+    flurry_osdc_drop_noop_aarch64_bytes,
     flurry_osdc_drop_noop_x86_64_bytes,
+    flurry_osdc_unwind_aarch64_bytes,
     flurry_osdc_unwind_x86_64_bytes,
+    flurry_runtime_abort_aarch64_bytes,
     flurry_runtime_abort_x86_64_bytes,
+    flurry_stack_probe_aarch64_bytes,
     flurry_stack_probe_x86_64_bytes,
+    flurry_start_stub_aarch64_bytes,
     flurry_start_stub_bytes,
+    flurry_sys_exit_group_aarch64_bytes,
     flurry_sys_exit_group_x86_64_bytes,
+    flurry_sys_gettid_aarch64_bytes,
     flurry_sys_gettid_x86_64_bytes,
+    flurry_sys_mmap_aarch64_bytes,
     flurry_sys_mmap_x86_64_bytes,
+    flurry_sys_mprotect_aarch64_bytes,
     flurry_sys_mprotect_x86_64_bytes,
+    flurry_sys_munmap_aarch64_bytes,
     flurry_sys_munmap_x86_64_bytes,
+    flurry_sys_write_aarch64_bytes,
     flurry_sys_write_x86_64_bytes,
+    flurry_syscall0_aarch64_bytes,
     flurry_syscall0_x86_64_bytes,
+    flurry_syscall1_aarch64_bytes,
     flurry_syscall1_x86_64_bytes,
+    flurry_syscall2_aarch64_bytes,
     flurry_syscall2_x86_64_bytes,
+    flurry_syscall3_aarch64_bytes,
     flurry_syscall3_x86_64_bytes,
+    flurry_syscall4_aarch64_bytes,
     flurry_syscall4_x86_64_bytes,
+    flurry_syscall5_aarch64_bytes,
     flurry_syscall5_x86_64_bytes,
+    flurry_syscall6_aarch64_bytes,
     flurry_syscall6_x86_64_bytes,
+    rt_primitive_min_frame_bytes,
 }
+use luna_target_aarch64.{CodeBuffer as Aarch64CodeBuffer, CondCode as Aarch64Cond, Gpr64 as Aarch64Gpr, RegWidth as Aarch64RegWidth, Shift12 as Aarch64Shift12}
 use luna_base.{DeclId, Digest128, DiskHandle, SymId, TargetSpec, str_as_bytes}
 use luna_fcu.Fcu;
 use luna_hydrate.{compute_canonical_section_hash, make_compact_reloc}
@@ -494,15 +521,19 @@ fn build_rt_start_cgu(
     entry_sym: SymId,
     .target: TargetSpec = TargetSpec.host_x86_64_linux(),
 ) -> !DriverErr CguProduct {
-    let stub = flurry_start_stub_bytes();
     let (call_rel_kind, call_rel_addend) = target_backend.start_call_reloc_spec(target);
+    let call_off = if target.arch == .aarch64 {
+        START_STUB_AARCH64_CALL_RELOC_OFF
+    } else {
+        START_STUB_CALL_RELOC_OFF
+    }
     var relocs = Vec<CompactReloc>.new();
     relocs
         .push(
             make_compact_reloc(
                 0u32,
                 call_rel_kind,
-                START_STUB_CALL_RELOC_OFF,
+                call_off,
                 DiskHandle.imported_at(0u32).unwrap(),
                 call_rel_addend,
             ),
@@ -517,6 +548,20 @@ fn build_rt_start_cgu(
                 is_weak_extern: false,
             },
         );
+    if target.arch == .aarch64 {
+        let stub = flurry_start_stub_aarch64_bytes();
+        return build_rt_code_cgu(
+            fc,
+            "_start",
+            0x7FFF_FFFEu32,
+            SectionKind.text_hot,
+            0u32,
+            stub.as_slice(),
+            relocs,
+            imports,
+        );
+    }
+    let stub = flurry_start_stub_bytes();
     build_rt_code_cgu(
         fc,
         "_start",
@@ -1532,6 +1577,362 @@ where
     pull_syscall_rt_cgus(fc, products, pulled.ref, rt_idx.ref)!;
     pull_mem_ops_rt_cgus(fc, products, pulled.ref, rt_idx.ref, use_avx2)!;
     pull_math_rt_cgus(fc, products, pulled.ref, rt_idx.ref)!;
+    pulled
+}
+
+-- Compact zero-libc AArch64 `flurry_memcpy`/`flurry_memmove`/`flurry_memset`/`flurry_memcmp`
+-- CGU helpers encoded directly via `luna_target_aarch64.CodeBuffer` (zero magic hex constants).
+fn build_aarch64_memcpy_bytes() -> !DriverErr Vec<u8> {
+    var cb = Aarch64CodeBuffer.try_with_capacity(64usize)! { _ => return error DriverErr.CompilationFailed, }
+    let loop_l = cb.try_alloc_label()! { _ => return error DriverErr.CompilationFailed, }
+    let done_l = cb.try_alloc_label()! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_mov_reg(Aarch64RegWidth.w64, Aarch64Gpr.x9.as_zr(), Aarch64Gpr.x0.as_zr())! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_cbz_label(Aarch64RegWidth.w64, Aarch64Gpr.x2.as_zr(), done_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.bind_label(loop_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_ldr_any_off(1u32, Aarch64Gpr.x10, Aarch64Gpr.x1.as_sp(), 0i32)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_str_any_off(1u32, Aarch64Gpr.x10.as_zr(), Aarch64Gpr.x9.as_sp(), 0i32)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_add_imm(Aarch64RegWidth.w64, Aarch64Gpr.x1.as_sp(), Aarch64Gpr.x1.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_add_imm(Aarch64RegWidth.w64, Aarch64Gpr.x9.as_sp(), Aarch64Gpr.x9.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_subs_imm(Aarch64RegWidth.w64, Aarch64Gpr.x2.as_zr(), Aarch64Gpr.x2.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_b_cond_label(Aarch64Cond.ne, loop_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.bind_label(done_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_ret()! { _ => return error DriverErr.CompilationFailed, }
+    let res = cb.try_finish()! { _ => return error DriverErr.CompilationFailed, }
+    var out = Vec<u8>.with_capacity(res.as_bytes().len());
+    out.extend_from_slice(res.as_bytes());
+    out
+}
+
+fn build_aarch64_memmove_bytes() -> !DriverErr Vec<u8> {
+    var cb = Aarch64CodeBuffer.try_with_capacity(96usize)! { _ => return error DriverErr.CompilationFailed, }
+    let fwd_l = cb.try_alloc_label()! { _ => return error DriverErr.CompilationFailed, }
+    let bwd_l = cb.try_alloc_label()! { _ => return error DriverErr.CompilationFailed, }
+    let done_l = cb.try_alloc_label()! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_cbz_label(Aarch64RegWidth.w64, Aarch64Gpr.x2.as_zr(), done_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_cmp_reg(Aarch64RegWidth.w64, Aarch64Gpr.x0.as_zr(), Aarch64Gpr.x1.as_zr())! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_b_cond_label(Aarch64Cond.eq, done_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_b_cond_label(Aarch64Cond.hi, bwd_l)! { _ => return error DriverErr.CompilationFailed, }
+    -- Forward copy: dst < src
+    cb.try_mov_reg(Aarch64RegWidth.w64, Aarch64Gpr.x9.as_zr(), Aarch64Gpr.x0.as_zr())! { _ => return error DriverErr.CompilationFailed, }
+    cb.bind_label(fwd_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_ldr_any_off(1u32, Aarch64Gpr.x10, Aarch64Gpr.x1.as_sp(), 0i32)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_str_any_off(1u32, Aarch64Gpr.x10.as_zr(), Aarch64Gpr.x9.as_sp(), 0i32)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_add_imm(Aarch64RegWidth.w64, Aarch64Gpr.x1.as_sp(), Aarch64Gpr.x1.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_add_imm(Aarch64RegWidth.w64, Aarch64Gpr.x9.as_sp(), Aarch64Gpr.x9.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_subs_imm(Aarch64RegWidth.w64, Aarch64Gpr.x2.as_zr(), Aarch64Gpr.x2.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_b_cond_label(Aarch64Cond.ne, fwd_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_ret()! { _ => return error DriverErr.CompilationFailed, }
+    -- Backward copy: dst > src
+    cb.bind_label(bwd_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_subs_imm(Aarch64RegWidth.w64, Aarch64Gpr.x2.as_zr(), Aarch64Gpr.x2.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_add_reg(Aarch64RegWidth.w64, Aarch64Gpr.x9.as_zr(), Aarch64Gpr.x1.as_zr(), Aarch64Gpr.x2.as_zr())! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_add_reg(Aarch64RegWidth.w64, Aarch64Gpr.x11.as_zr(), Aarch64Gpr.x0.as_zr(), Aarch64Gpr.x2.as_zr())! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_ldr_any_off(1u32, Aarch64Gpr.x10, Aarch64Gpr.x9.as_sp(), 0i32)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_str_any_off(1u32, Aarch64Gpr.x10.as_zr(), Aarch64Gpr.x11.as_sp(), 0i32)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_cbnz_label(Aarch64RegWidth.w64, Aarch64Gpr.x2.as_zr(), bwd_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.bind_label(done_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_ret()! { _ => return error DriverErr.CompilationFailed, }
+    let res = cb.try_finish()! { _ => return error DriverErr.CompilationFailed, }
+    var out = Vec<u8>.with_capacity(res.as_bytes().len());
+    out.extend_from_slice(res.as_bytes());
+    out
+}
+
+fn build_aarch64_memset_bytes() -> !DriverErr Vec<u8> {
+    var cb = Aarch64CodeBuffer.try_with_capacity(64usize)! { _ => return error DriverErr.CompilationFailed, }
+    let loop_l = cb.try_alloc_label()! { _ => return error DriverErr.CompilationFailed, }
+    let done_l = cb.try_alloc_label()! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_mov_reg(Aarch64RegWidth.w64, Aarch64Gpr.x9.as_zr(), Aarch64Gpr.x0.as_zr())! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_cbz_label(Aarch64RegWidth.w64, Aarch64Gpr.x2.as_zr(), done_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.bind_label(loop_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_str_any_off(1u32, Aarch64Gpr.x1.as_zr(), Aarch64Gpr.x9.as_sp(), 0i32)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_add_imm(Aarch64RegWidth.w64, Aarch64Gpr.x9.as_sp(), Aarch64Gpr.x9.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_subs_imm(Aarch64RegWidth.w64, Aarch64Gpr.x2.as_zr(), Aarch64Gpr.x2.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_b_cond_label(Aarch64Cond.ne, loop_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.bind_label(done_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_ret()! { _ => return error DriverErr.CompilationFailed, }
+    let res = cb.try_finish()! { _ => return error DriverErr.CompilationFailed, }
+    var out = Vec<u8>.with_capacity(res.as_bytes().len());
+    out.extend_from_slice(res.as_bytes());
+    out
+}
+
+fn build_aarch64_memcmp_bytes() -> !DriverErr Vec<u8> {
+    var cb = Aarch64CodeBuffer.try_with_capacity(80usize)! { _ => return error DriverErr.CompilationFailed, }
+    let loop_l = cb.try_alloc_label()! { _ => return error DriverErr.CompilationFailed, }
+    let diff_l = cb.try_alloc_label()! { _ => return error DriverErr.CompilationFailed, }
+    let eq_l = cb.try_alloc_label()! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_cbz_label(Aarch64RegWidth.w64, Aarch64Gpr.x2.as_zr(), eq_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.bind_label(loop_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_ldr_any_off(1u32, Aarch64Gpr.x9, Aarch64Gpr.x0.as_sp(), 0i32)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_ldr_any_off(1u32, Aarch64Gpr.x10, Aarch64Gpr.x1.as_sp(), 0i32)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_cmp_reg(Aarch64RegWidth.w64, Aarch64Gpr.x9.as_zr(), Aarch64Gpr.x10.as_zr())! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_b_cond_label(Aarch64Cond.ne, diff_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_add_imm(Aarch64RegWidth.w64, Aarch64Gpr.x0.as_sp(), Aarch64Gpr.x0.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_add_imm(Aarch64RegWidth.w64, Aarch64Gpr.x1.as_sp(), Aarch64Gpr.x1.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_subs_imm(Aarch64RegWidth.w64, Aarch64Gpr.x2.as_zr(), Aarch64Gpr.x2.as_sp(), 1u16, Aarch64Shift12.lsl0)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_b_cond_label(Aarch64Cond.ne, loop_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.bind_label(eq_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_mov_imm64(Aarch64Gpr.x0, 0u64)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_ret()! { _ => return error DriverErr.CompilationFailed, }
+    cb.bind_label(diff_l)! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_sub_reg(Aarch64RegWidth.w64, Aarch64Gpr.x0.as_zr(), Aarch64Gpr.x9.as_zr(), Aarch64Gpr.x10.as_zr())! { _ => return error DriverErr.CompilationFailed, }
+    cb.try_ret()! { _ => return error DriverErr.CompilationFailed, }
+    let res = cb.try_finish()! { _ => return error DriverErr.CompilationFailed, }
+    var out = Vec<u8>.with_capacity(res.as_bytes().len());
+    out.extend_from_slice(res.as_bytes());
+    out
+}
+
+fn pull_osdc_and_core_rt_cgus_aarch64(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    pulled: *Vec<PulledRtSummary>,
+    rt_idx: *RtSymIndex,
+    uses_capturing_continuations: bool,
+) -> !DriverErr void
+where
+    requires rt_pull_separated(fc, products, pulled, rt_idx),
+{
+    let sw_sym = intern_rt_sym(fc, "flurry_ctx_switch")!;
+    if uses_capturing_continuations or rt_idx.needs(sw_sym) {
+        if not rt_idx.has_exported(sw_sym) {
+            let sw_bytes = flurry_ctx_switch_aarch64_bytes();
+            push_rt_cgu_indexed(
+                fc, products, pulled, rt_idx, sw_sym, "flurry_ctx_switch",
+                0x7FFF_FFFDu32, SectionKind.text_hot,
+                rt_primitive_min_frame_bytes("flurry_ctx_switch", RtTargetArch.aarch64),
+                sw_bytes.as_slice(),
+            )!;
+        }
+        let tr_sym = intern_rt_sym(fc, "flurry_ctx_trampoline")!;
+        if not rt_idx.has_exported(tr_sym) {
+            let tr_bytes = flurry_ctx_trampoline_aarch64_bytes();
+            push_rt_cgu_indexed(
+                fc, products, pulled, rt_idx, tr_sym, "flurry_ctx_trampoline",
+                0x7FFF_FFFCu32, SectionKind.text_hot, 0u32, tr_bytes.as_slice(),
+            )!;
+        }
+        let seed_sym = intern_rt_sym(fc, "flurry_ctx_seed")!;
+        if not rt_idx.has_exported(seed_sym) {
+            let seed_bytes = flurry_ctx_seed_aarch64_bytes();
+            push_rt_cgu_indexed(
+                fc, products, pulled, rt_idx, seed_sym, "flurry_ctx_seed",
+                0x7FFF_FFE7u32, SectionKind.text_hot, 0u32, seed_bytes.as_slice(),
+            )!;
+        }
+    } else {
+        let seed_sym = intern_rt_sym(fc, "flurry_ctx_seed")!;
+        if rt_idx.needs(seed_sym) {
+            let seed_bytes = flurry_ctx_seed_aarch64_bytes();
+            push_rt_cgu_indexed(
+                fc, products, pulled, rt_idx, seed_sym, "flurry_ctx_seed",
+                0x7FFF_FFE7u32, SectionKind.text_hot,
+                rt_primitive_min_frame_bytes("flurry_ctx_seed", RtTargetArch.aarch64),
+                seed_bytes.as_slice(),
+            )!;
+        }
+    }
+    let noop_sym = intern_rt_sym(fc, "flurry_osdc_drop_noop")!;
+    if rt_idx.needs(noop_sym) {
+        let b = flurry_osdc_drop_noop_aarch64_bytes();
+        push_rt_cgu_indexed(
+            fc, products, pulled, rt_idx, noop_sym, "flurry_osdc_drop_noop",
+            0x7FFF_FFE6u32, SectionKind.text_cold,
+            rt_primitive_min_frame_bytes("flurry_osdc_drop_noop", RtTargetArch.aarch64),
+            b.as_slice(),
+        )!;
+    }
+    let unwind_sym = intern_rt_sym(fc, "flurry_osdc_unwind")!;
+    if uses_capturing_continuations or rt_idx.needs(unwind_sym) {
+        if not rt_idx.has_exported(unwind_sym) {
+            let b = flurry_osdc_unwind_aarch64_bytes();
+            push_rt_cgu_indexed(
+                fc, products, pulled, rt_idx, unwind_sym, "flurry_osdc_unwind",
+                0x7FFF_FFE5u32, SectionKind.text_cold,
+                rt_primitive_min_frame_bytes("flurry_osdc_unwind", RtTargetArch.aarch64),
+                b.as_slice(),
+            )!;
+        }
+    }
+    let slab_acq_sym = intern_rt_sym(fc, "flurry_certified_slab_acquire")!;
+    if rt_idx.needs(slab_acq_sym) {
+        let b = flurry_certified_slab_acquire_aarch64_bytes();
+        push_rt_cgu_indexed(
+            fc, products, pulled, rt_idx, slab_acq_sym, "flurry_certified_slab_acquire",
+            0x7FFF_FFD7u32, SectionKind.text_hot, 0u32, b.as_slice(),
+        )!;
+    }
+    let slab_rel_sym = intern_rt_sym(fc, "flurry_certified_slab_release")!;
+    if rt_idx.needs(slab_rel_sym) {
+        let b = flurry_certified_slab_release_aarch64_bytes();
+        push_rt_cgu_indexed(
+            fc, products, pulled, rt_idx, slab_rel_sym, "flurry_certified_slab_release",
+            0x7FFF_FFD6u32, SectionKind.text_hot, 0u32, b.as_slice(),
+        )!;
+    }
+    let abort_sym = intern_rt_sym(fc, "flurry_runtime_abort")!;
+    if rt_idx.needs(abort_sym) {
+        let b = flurry_runtime_abort_aarch64_bytes();
+        push_rt_cgu_indexed(
+            fc, products, pulled, rt_idx, abort_sym, "flurry_runtime_abort",
+            0x7FFF_FFFBu32, SectionKind.text_cold,
+            rt_primitive_min_frame_bytes("flurry_runtime_abort", RtTargetArch.aarch64),
+            b.as_slice(),
+        )!;
+    }
+    let probe_sym = intern_rt_sym(fc, "flurry_stack_probe")!;
+    if rt_idx.needs(probe_sym) {
+        let b = flurry_stack_probe_aarch64_bytes();
+        push_rt_cgu_indexed(
+            fc, products, pulled, rt_idx, probe_sym, "flurry_stack_probe",
+            0x7FFF_FFFAu32, SectionKind.text_normal,
+            rt_primitive_min_frame_bytes("flurry_stack_probe", RtTargetArch.aarch64),
+            b.as_slice(),
+        )!;
+    }
+}
+
+fn pull_syscall_rt_cgus_aarch64(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    pulled: *Vec<PulledRtSummary>,
+    rt_idx: *RtSymIndex,
+) -> !DriverErr void
+where
+    requires rt_pull_separated(fc, products, pulled, rt_idx),
+{
+    let s_write = intern_rt_sym(fc, "flurry_sys_write")!;
+    if rt_idx.needs(s_write) {
+        let b = flurry_sys_write_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_write, "flurry_sys_write", 0x7FFF_FFF5u32, .text_normal, 0u32, b.as_slice())!;
+    }
+    let s_mmap = intern_rt_sym(fc, "flurry_sys_mmap")!;
+    if rt_idx.needs(s_mmap) {
+        let b = flurry_sys_mmap_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_mmap, "flurry_sys_mmap", 0x7FFF_FFF4u32, .text_normal, 0u32, b.as_slice())!;
+    }
+    let s_munmap = intern_rt_sym(fc, "flurry_sys_munmap")!;
+    if rt_idx.needs(s_munmap) {
+        let b = flurry_sys_munmap_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_munmap, "flurry_sys_munmap", 0x7FFF_FFF3u32, .text_normal, 0u32, b.as_slice())!;
+    }
+    let s_mprot = intern_rt_sym(fc, "flurry_sys_mprotect")!;
+    if rt_idx.needs(s_mprot) {
+        let b = flurry_sys_mprotect_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_mprot, "flurry_sys_mprotect", 0x7FFF_FFF2u32, .text_normal, 0u32, b.as_slice())!;
+    }
+    let s_exit = intern_rt_sym(fc, "flurry_sys_exit_group")!;
+    if rt_idx.needs(s_exit) {
+        let b = flurry_sys_exit_group_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_exit, "flurry_sys_exit_group", 0x7FFF_FFF1u32, .text_cold, 0u32, b.as_slice())!;
+    }
+    let s_gettid = intern_rt_sym(fc, "flurry_sys_gettid")!;
+    if rt_idx.needs(s_gettid) {
+        let b = flurry_sys_gettid_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_gettid, "flurry_sys_gettid", 0x7FFF_FFF0u32, .text_normal, 0u32, b.as_slice())!;
+    }
+    let s_sc0 = intern_rt_sym(fc, "flurry_syscall0")!;
+    if rt_idx.needs(s_sc0) {
+        let b = flurry_syscall0_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_sc0, "flurry_syscall0", 0x7FFF_FFEFu32, .text_normal, 0u32, b.as_slice())!;
+    }
+    let s_sc1 = intern_rt_sym(fc, "flurry_syscall1")!;
+    if rt_idx.needs(s_sc1) {
+        let b = flurry_syscall1_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_sc1, "flurry_syscall1", 0x7FFF_FFEEu32, .text_normal, 0u32, b.as_slice())!;
+    }
+    let s_sc2 = intern_rt_sym(fc, "flurry_syscall2")!;
+    if rt_idx.needs(s_sc2) {
+        let b = flurry_syscall2_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_sc2, "flurry_syscall2", 0x7FFF_FFEDu32, .text_normal, 0u32, b.as_slice())!;
+    }
+    let s_sc3 = intern_rt_sym(fc, "flurry_syscall3")!;
+    if rt_idx.needs(s_sc3) {
+        let b = flurry_syscall3_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_sc3, "flurry_syscall3", 0x7FFF_FFECu32, .text_normal, 0u32, b.as_slice())!;
+    }
+    let s_sc4 = intern_rt_sym(fc, "flurry_syscall4")!;
+    if rt_idx.needs(s_sc4) {
+        let b = flurry_syscall4_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_sc4, "flurry_syscall4", 0x7FFF_FFEBu32, .text_normal, 0u32, b.as_slice())!;
+    }
+    let s_sc5 = intern_rt_sym(fc, "flurry_syscall5")!;
+    if rt_idx.needs(s_sc5) {
+        let b = flurry_syscall5_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_sc5, "flurry_syscall5", 0x7FFF_FFEAu32, .text_normal, 0u32, b.as_slice())!;
+    }
+    let s_sc6 = intern_rt_sym(fc, "flurry_syscall6")!;
+    if rt_idx.needs(s_sc6) {
+        let b = flurry_syscall6_aarch64_bytes();
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_sc6, "flurry_syscall6", 0x7FFF_FFE9u32, .text_normal, 0u32, b.as_slice())!;
+    }
+}
+
+fn pull_mem_ops_rt_cgus_aarch64(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    pulled: *Vec<PulledRtSummary>,
+    rt_idx: *RtSymIndex,
+) -> !DriverErr void
+where
+    requires rt_pull_separated(fc, products, pulled, rt_idx),
+{
+    let memcpy_sym = intern_rt_sym(fc, "flurry_memcpy")!;
+    if rt_idx.needs(memcpy_sym) {
+        let b = build_aarch64_memcpy_bytes()!;
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, memcpy_sym, "flurry_memcpy", 0x7FFF_FFF9u32, SectionKind.text_hot, 0u32, b.as_slice())!;
+    }
+    let memmove_sym = intern_rt_sym(fc, "flurry_memmove")!;
+    if rt_idx.needs(memmove_sym) {
+        let b = build_aarch64_memmove_bytes()!;
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, memmove_sym, "flurry_memmove", 0x7FFF_FFF8u32, SectionKind.text_hot, 0u32, b.as_slice())!;
+    }
+    let memset_sym = intern_rt_sym(fc, "flurry_memset")!;
+    if rt_idx.needs(memset_sym) {
+        let b = build_aarch64_memset_bytes()!;
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, memset_sym, "flurry_memset", 0x7FFF_FFF7u32, SectionKind.text_hot, 0u32, b.as_slice())!;
+    }
+    let memcmp_sym = intern_rt_sym(fc, "flurry_memcmp")!;
+    if rt_idx.needs(memcmp_sym) {
+        let b = build_aarch64_memcmp_bytes()!;
+        push_rt_cgu_indexed(fc, products, pulled, rt_idx, memcmp_sym, "flurry_memcmp", 0x7FFF_FFF6u32, SectionKind.text_hot, 0u32, b.as_slice())!;
+    }
+}
+
+{-
+    Demand-pull strictly the AArch64 `flurry_rt` atomic CGUs required by compiled user CGUs
+    (plus `_start` with `R_AARCH64_CALL26` when building an executable and OSDC switch
+    primitives when capturing continuations are active).
+-}
+fn pull_required_rt_cgus_aarch64(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    entry_sym: ?SymId,
+    uses_capturing_continuations: bool,
+) -> !DriverErr Vec<PulledRtSummary>
+where
+    requires separated(fc, products),
+{
+    var pulled = Vec<PulledRtSummary>.new();
+    var rt_idx = RtSymIndex.from_products(products);
+    if entry_sym is sym? do {
+        let start_sym = intern_rt_sym(fc, "_start")!;
+        if not rt_idx.has_exported(start_sym) {
+            let start_prod = build_rt_start_cgu(fc, sym, .target = TargetSpec.aarch64_linux_gnu())!;
+            rt_idx.record_product(start_prod.ref);
+            products.push(start_prod);
+            pulled.push(
+                PulledRtSummary {
+                    sym: start_sym,
+                    frame_bytes: rt_primitive_min_frame_bytes("_start", RtTargetArch.aarch64),
+                },
+            );
+        }
+    }
+    pull_osdc_and_core_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref, uses_capturing_continuations)!;
+    pull_syscall_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref)!;
+    pull_mem_ops_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref)!;
     pulled
 }
 

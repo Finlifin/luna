@@ -35,19 +35,33 @@ use luna_pipeline.{
     SectionKind,
     TargetLayoutSpec,
 }
+use luna_target_aarch64.{
+    aarch64_opcode_mnemonic,
+    compute_canonical_section_digest as aarch64_compute_canonical_section_digest,
+}
 use luna_target_x86_64.{compute_canonical_section_digest, x86_opcode_mnemonic}
-use native_attrs.{pipeline_features_for_target, x86_features_for}
+use native_attrs.{aarch64_features_for, pipeline_features_for_target, x86_features_for}
 use native_lower.SyntheticFlowUnit;
 use native_pipeline_codegen.{
     Emission,
+    compile_aarch64_products,
+    compile_aarch64_synth_unit,
+    compile_flow_to_allocated_mach_aarch64,
     compile_flow_to_allocated_mach_x86,
+    compile_leaf_tpde_aarch64,
     compile_leaf_tpde_x86,
     compile_x86_products,
     compile_x86_synth_unit,
+    emit_user_aarch64,
     emit_user_x86,
 }
 use native_pipeline_lower.{LoweredFlowUnit, LoweredSession}
-use native_rt.{PulledRtSummary, SymSet, pull_required_rt_cgus_x86_64}
+use native_rt.{
+    PulledRtSummary,
+    SymSet,
+    pull_required_rt_cgus_aarch64,
+    pull_required_rt_cgus_x86_64,
+}
 use requests.{BackendKind, DriverErr, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
 
@@ -71,20 +85,17 @@ pub pure fn select_track(backend: BackendKind, target: TargetSpec) -> TargetBack
 
 pub pure fn native_codegen_supported(target: TargetSpec) -> bool {
     target.arch match {
-        .x86_64 or .wasm32 => true,
-        -- Phase D plug-in seam: flip to `true` once `luna_target_aarch64` lands.
+        .x86_64 or .aarch64 or .wasm32 => true,
         _ => false,
     }
 }
-
-pub fn aarch64_opcode_mnemonic_stub(_opcode: u16) -> str = "aarch64.op";
 
 pub fn wasm_opcode_mnemonic_stub(_opcode: u16) -> str = "wasm.op";
 
 pub fn isa_mnemonic_for_target(target: TargetSpec, opcode: u16) -> str {
     target.arch match {
         .x86_64 => x86_opcode_mnemonic(opcode),
-        .aarch64 => aarch64_opcode_mnemonic_stub(opcode),
+        .aarch64 => aarch64_opcode_mnemonic(opcode),
         _ => wasm_opcode_mnemonic_stub(opcode),
     }
 }
@@ -92,7 +103,7 @@ pub fn isa_mnemonic_for_target(target: TargetSpec, opcode: u16) -> str {
 pub fn mach_isa_mnemonic_fn(target: TargetSpec) -> fn(u16) -> str {
     target.arch match {
         .x86_64 => x86_opcode_mnemonic,
-        .aarch64 => aarch64_opcode_mnemonic_stub,
+        .aarch64 => aarch64_opcode_mnemonic,
         _ => wasm_opcode_mnemonic_stub,
     }
 }
@@ -155,7 +166,13 @@ pub pure fn microarch_for_target(target: TargetSpec, cpu: TargetCpuProfile) -> M
                 .x86_64_v3 or .native_cpu or .x86_64_v3_avx512f => .zen4_5,
                 _ => .generic_x86_64,
             },
-        -- Phase B2/D seam: route to ARM64 microarch profiles once `MicroArchProfile` adds them.
+        .aarch64 =>
+            cpu match {
+                .neoverse_n1 => .neoverse_n1,
+                .neoverse_v2 => .neoverse_v2,
+                .apple_m1 => .apple_m1,
+                _ => .generic_aarch64,
+            },
         _ => .generic_x86_64,
     }
 }
@@ -170,6 +187,7 @@ pub fn compute_section_digest_for_target(
 ) -> Digest256 {
     target.arch match {
         .x86_64 => compute_canonical_section_digest(bytes, relocs),
+        .aarch64 => aarch64_compute_canonical_section_digest(bytes, relocs),
         _ => compute_canonical_section_hash(kind, align_log2, icf_flags, bytes, relocs),
     }
 }
@@ -216,7 +234,7 @@ fn compile_flow_to_allocated_mach_for_target(
 ) -> !DriverErr MachFunc {
     opts.target.arch match {
         .x86_64 => compile_flow_to_allocated_mach_x86(unit, flow, plan, opts, .fc = fc),
-        .aarch64 => error fail_aarch64_native_seam(fc, unit.key.decl.*, "AArch64 MachIR lowering"),
+        .aarch64 => compile_flow_to_allocated_mach_aarch64(unit, flow, plan, opts, .fc = fc),
         _ => error fail_unsupported_mach_target(fc, unit.key.decl.*, "MachIR lowering", opts.target),
     }
 }
@@ -233,7 +251,10 @@ fn emit_user_for_target(
             let x86_feats = x86_features_for(opts.target_cpu);
             emit_user_x86(fc, u, item, backend, opts, x86_feats)
         },
-        .aarch64 => error fail_aarch64_native_seam(fc, u.key.decl.*, "AArch64 native codegen"),
+        .aarch64 => {
+            let aarch64_feats = aarch64_features_for(opts.target_cpu);
+            emit_user_aarch64(fc, u, item, backend, opts, aarch64_feats)
+        },
         _ => error fail_unsupported_mach_target(fc, u.key.decl.*, "native codegen", opts.target),
     }
 }
@@ -252,7 +273,10 @@ fn compile_synth_unit_for_target(
             let x86_feats = x86_features_for(opts.target_cpu);
             compile_x86_synth_unit(fc, su, diag_decl, backend, opts, x86_feats, feat_superset, extern_c)
         },
-        .aarch64 => error fail_aarch64_native_seam(fc, diag_decl, "AArch64 synth codegen"),
+        .aarch64 => {
+            let aarch64_feats = aarch64_features_for(opts.target_cpu);
+            compile_aarch64_synth_unit(fc, su, diag_decl, backend, opts, aarch64_feats, feat_superset, extern_c)
+        },
         _ => error fail_unsupported_mach_target(fc, diag_decl, "synth codegen", opts.target),
     }
 }
@@ -274,7 +298,7 @@ where
         .x86_64 =>
             compile_x86_products(fc, session, atom_set, facts, backend, opts, entry_sym, .prof = prof),
         .aarch64 =>
-            error fail_aarch64_native_seam(fc, first_session_decl(session), "AArch64 native codegen"),
+            compile_aarch64_products(fc, session, atom_set, facts, backend, opts, entry_sym, .prof = prof),
         _ =>
             error fail_unsupported_mach_target(fc, first_session_decl(session), "native codegen", opts.target),
     }
@@ -289,7 +313,7 @@ fn compile_leaf_tpde_for_target(
 ) -> ?CguProduct {
     opts.target.arch match {
         .x86_64 => compile_leaf_tpde_x86(unit, flow, atom_key, plan, opts),
-        -- Phase D plug-in seam: route to `luna_target_aarch64.compile_flow_tpde_aarch64`.
+        .aarch64 => compile_leaf_tpde_aarch64(unit, flow, atom_key, plan, opts),
         _ => null,
     }
 }
@@ -315,9 +339,13 @@ where
                 x86_feats.avx2,
             )
         },
-        -- Phase D plug-in seam: dispatch to AArch64 `flurry_rt` stubs once Phase B3/D lands.
         .aarch64 =>
-            error fail_aarch64_native_seam(fc, DeclId.new(0u32).unwrap(), "AArch64 flurry_rt synthesis"),
+            pull_required_rt_cgus_aarch64(
+                fc,
+                products,
+                entry_sym,
+                uses_capturing_continuations,
+            ),
         _ => Vec<PulledRtSummary>.new(),
     }
 }
@@ -395,9 +423,16 @@ test target_backend_features_mnemonics_and_reloc_specs {
     );
 
     std.panic.assert_eq(isa_mnemonic_for_target(x86, 0u16), x86_opcode_mnemonic(0u16));
-    std.panic.assert_eq(isa_mnemonic_for_target(arm, 0u16), "aarch64.op");
+    std.panic.assert_eq(isa_mnemonic_for_target(arm, 0u16), aarch64_opcode_mnemonic(0u16));
     std.panic.assert_eq(isa_mnemonic_for_target(wasm, 0u16), "wasm.op");
-    std.panic.assert_eq(mach_isa_mnemonic_fn(arm)(7u16), "aarch64.op");
+    std.panic.assert_eq(mach_isa_mnemonic_fn(arm)(10u16), aarch64_opcode_mnemonic(10u16));
+
+    std.panic.assert_eq(microarch_for_target(arm, .armv8_a), MicroArchProfile.generic_aarch64);
+    std.panic.assert_eq(microarch_for_target(arm, .armv8_2_a), MicroArchProfile.generic_aarch64);
+    std.panic.assert_eq(microarch_for_target(arm, .armv8_4_a), MicroArchProfile.generic_aarch64);
+    std.panic.assert_eq(microarch_for_target(arm, .neoverse_n1), MicroArchProfile.neoverse_n1);
+    std.panic.assert_eq(microarch_for_target(arm, .neoverse_v2), MicroArchProfile.neoverse_v2);
+    std.panic.assert_eq(microarch_for_target(arm, .apple_m1), MicroArchProfile.apple_m1);
 
     std.panic.assert_eq(data_abs64_reloc_kind(x86), R_X86_64_64.as(u32));
     std.panic.assert_eq(data_abs64_reloc_kind(arm), R_AARCH64_ABS64);
@@ -409,7 +444,7 @@ test target_backend_features_mnemonics_and_reloc_specs {
     std.panic.assert_eq(select_track(.tpde, x86), TargetBackendTrack.x86_64_native);
     std.panic.assert_eq(select_track(.wasm, wasm), TargetBackendTrack.wasm32_native);
     std.panic.assert(native_codegen_supported(x86));
-    std.panic.assert(not native_codegen_supported(arm));
+    std.panic.assert(native_codegen_supported(arm));
 }
 
 test target_backend_llvm_emits_aarch64_linux_and_darwin_ir {

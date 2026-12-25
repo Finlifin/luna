@@ -742,7 +742,7 @@ impl:state FlowLowerer {
                     .emit_packet(
                         rid,
                         .apply_direct,
-                        FlowNodeFlags.STATEFUL_PACKET,
+                        FlowNodeFlags.STATEFUL_PACKET.with_explicit_sret(true),
                         ty,
                         full_args.as_slice(),
                         st.as_slice(),

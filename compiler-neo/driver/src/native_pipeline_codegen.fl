@@ -40,6 +40,20 @@ use luna_pipeline.{
     EntryRole,
     HydrateGroupId,
 }
+use luna_target_aarch64.{
+    CallingConv as Aarch64CallingConv,
+    EmitMachConfig as Aarch64EmitMachConfig,
+    IsaFeatureMask as Aarch64IsaMask,
+    IselConfig as Aarch64IselConfig,
+    TpdeConfig as Aarch64TpdeConfig,
+    aarch64_macro_fuse_hook,
+    aarch64_post_ra_desc,
+    aarch64_pre_ra_latency,
+    compile_flow_tpde_aarch64,
+    emit_mach_func_aarch64,
+    lower_flow_to_mach_aarch64,
+    mark_immediate_remats as aarch64_mark_immediate_remats,
+}
 use luna_target_wasm.{WasmLowerConfig, lower_flow_to_wasm}
 use luna_target_x86_64.{
     CallingConv,
@@ -57,7 +71,7 @@ use luna_target_x86_64.{
     try_sink_frame_addresses,
     try_sink_guarded_arithmetic,
 }
-use native_attrs.x86_features_for;
+use native_attrs.{aarch64_features_for, x86_features_for}
 use native_lower.SyntheticFlowUnit;
 use native_pipeline_lower.{LoweredFlowUnit, LoweredSession}
 use native_rt.{
@@ -467,9 +481,19 @@ unsafe impl Send for EmitJob {}
 
 impl Task for EmitJob {
     fn run(self, worker: usize) -> Control {
-        let features = x86_features_for(self.opts.target_cpu);
-        let result = emit_user_x86(null, self.unit, self.item, self.backend, self.opts, features)! {
-            _ => return Control.proceed,
+        let result = self.opts.target.arch match {
+            .aarch64 => {
+                let features = aarch64_features_for(self.opts.target_cpu);
+                emit_user_aarch64(null, self.unit, self.item, self.backend, self.opts, features)! {
+                    _ => return Control.proceed,
+                }
+            },
+            _ => {
+                let features = x86_features_for(self.opts.target_cpu);
+                emit_user_x86(null, self.unit, self.item, self.backend, self.opts, features)! {
+                    _ => return Control.proceed,
+                }
+            },
         }
         self.output.* = result;
         Control.proceed
@@ -648,8 +672,460 @@ fn compile_x86_synth_unit(
         feat_superset,
         extern_c,
         .compact_imports = true,
+        .target = opts.target,
     )!;
     (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.layout.total_frame_bytes })
+}
+
+-- ── AArch64 Native Codegen (Track-1 TPDE & Track-2 max-opt) ──────────────────
+
+fn aarch64_calling_conv_for(unit: *IirUnit, target: luna_base.TargetSpec) -> Aarch64CallingConv {
+    unit.link_attrs.call_conv.* match {
+        .c_abi or .sysv64 =>
+            if target.os == .macos { Aarch64CallingConv.darwin_aapcs64 } else { Aarch64CallingConv.aapcs64 },
+        .cold_cc => Aarch64CallingConv.cold_cc,
+        _ => Aarch64CallingConv.flurry_fast,
+    }
+}
+
+fn compile_flow_to_allocated_mach_aarch64(
+    unit: *IirUnit,
+    flow: *FlowGraph,
+    plan: *AugmentPlan,
+    opts: SessionOptions,
+    .fc: ?*Fcu = null,
+) -> !DriverErr MachFunc {
+    let decl = unit.key.decl.*;
+    let cc = aarch64_calling_conv_for(unit, opts.target);
+    let isel_cfg = Aarch64IselConfig {
+        call_conv: cc,
+        features: aarch64_features_for(opts.target_cpu),
+        certified_max_frame: plan.max_frame_bytes.*,
+    }
+    var mfunc = lower_flow_to_mach_aarch64(flow, isel_cfg)! {
+        e => {
+            let dmsg = std.fmt.format("lower_flow_to_mach_aarch64 failed: {}", e'tag_name);
+            return error fail_mach_stage(fc, decl, "AArch64 max-opt isel", dmsg.as_str());
+        },
+    }
+
+    let reg_target = if cc == .aapcs64 or cc == .darwin_aapcs64 {
+        RegTargetConfig.aarch64_aapcs64()
+    } else {
+        RegTargetConfig.aarch64_flurry_fast()
+    }
+
+    let _cprop = propagate_ssa_mach_copies(mfunc.ref)! {
+        e => {
+            let dmsg = std.fmt.format("propagate_ssa_mach_copies failed: {}", e'tag_name);
+            return error fail_mach_stage(fc, decl, "AArch64 max-opt copy_prop", dmsg.as_str());
+        },
+    }
+    let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
+    aarch64_mark_immediate_remats(mfunc.ref);
+
+    var scratch = BlockOrderScratch.new();
+    for bi in 0usize..mfunc.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+        let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, aarch64_pre_ra_latency)! {
+            e => {
+                let dmsg = std.fmt.format("schedule_pre_ra failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "AArch64 max-opt pre_ra_sched", dmsg.as_str());
+            },
+        }
+        apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
+            e => {
+                let dmsg = std.fmt.format("apply_block_order failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "AArch64 max-opt apply_order", dmsg.as_str());
+            },
+        }
+    }
+
+    let uarch = microarch_for_target(opts.target, opts.target_cpu);
+    let verify_ra = timings.verify_ra_enabled();
+    let ra_mode = plan.joint_ra_sched.*.unwrap_or(.auto_select);
+    if ra_mode == .ssa_chordal {
+        let _ch = allocate_chordal(mfunc.ref, reg_target)! {
+            e => {
+                let dmsg = std.fmt.format("allocate_chordal failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "AArch64 max-opt chordal_ra", dmsg.as_str());
+            },
+        }
+        if verify_ra {
+            verify_allocation(mfunc.ref, reg_target)! {
+                e => {
+                    let detail = format_verify_err(e);
+                    let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", detail.as_str());
+                    return error fail_mach_stage(fc, decl, "AArch64 max-opt verify_ra_pre", dmsg.as_str());
+                },
+            }
+        }
+    } else {
+        let _hyb = allocate_hybrid_3tier(
+            mfunc.ref,
+            reg_target,
+            uarch,
+            aarch64_post_ra_desc,
+            .spl_cfg = SplDpConfig {},
+            .auto_select = ra_mode == .auto_select,
+            .verify = false,
+        )! {
+            e => {
+                let dmsg = std.fmt.format("allocate_hybrid_3tier failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "AArch64 max-opt hybrid_ra", dmsg.as_str());
+            },
+        }
+        if verify_ra {
+            verify_allocation(mfunc.ref, reg_target)! {
+                e => {
+                    let detail = format_verify_err(e);
+                    let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", detail.as_str());
+                    return error fail_mach_stage(fc, decl, "AArch64 max-opt verify_ra_pre", dmsg.as_str());
+                },
+            }
+        }
+    }
+
+    for bi in 0usize..mfunc.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+        let post = schedule_post_ra(
+            mfunc.ref,
+            bid,
+            uarch,
+            aarch64_post_ra_desc,
+            .target = reg_target,
+            .macro_fuse_hook = aarch64_macro_fuse_hook,
+        )! {
+            e => {
+                let dmsg = std.fmt.format("schedule_post_ra failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "AArch64 max-opt post_ra_sched", dmsg.as_str());
+            },
+        }
+        apply_post_ra_schedule(mfunc.ref, bid, post.ref);
+    }
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    if verify_ra {
+        verify_allocation(mfunc.ref, reg_target)! {
+            e => {
+                let detail = format_verify_err(e);
+                let dmsg = std.fmt.format("verify_allocation post-sched failed: {}", detail.as_str());
+                return error fail_mach_stage(fc, decl, "AArch64 max-opt verify_ra_post", dmsg.as_str());
+            },
+        }
+    }
+    mfunc
+}
+
+fn compile_leaf_tpde_aarch64(
+    unit: *IirUnit,
+    flow: *FlowGraph,
+    atom_key: CguAtomKey,
+    plan: *AugmentPlan,
+    opts: SessionOptions,
+) -> ?CguProduct {
+    let feats = aarch64_features_for(opts.target_cpu);
+    let tcfg = Aarch64TpdeConfig {
+        key: atom_key,
+        hydrate_group: plan.hydrate_group.*,
+        call_conv: aarch64_calling_conv_for(unit, opts.target),
+        certified_max_frame: plan.max_frame_bytes.*,
+        interface_hash: unit.abi_sig_hash.*,
+        is_address_taken: false,
+        features: feats,
+    }
+    let out = compile_flow_tpde_aarch64(flow, tcfg)! {
+        _ => return null,
+    }
+    out.product
+}
+
+fn emit_user_aarch64(
+    fc: ?*Fcu,
+    u: *IirUnit,
+    item: *LoweredFlowUnit,
+    backend: BackendKind,
+    opts: SessionOptions,
+    aarch64_feats: Aarch64IsaMask,
+) -> !DriverErr Emission {
+    let decl = u.key.decl.*;
+    let cc = aarch64_calling_conv_for(u, opts.target);
+    let link = u.link_attrs.*;
+    let pinned = link.no_mangle or link.export_c or link.is_weak or link.is_test
+        or link.is_variadic or link.call_conv != .flurry_fast
+        or item.plan.is_naked.* or not item.plan.multiversion.is_empty();
+    if backend == .tpde {
+        let tcfg = Aarch64TpdeConfig {
+            key: item.atom_key.*,
+            hydrate_group: item.plan.hydrate_group.*,
+            call_conv: cc,
+            certified_max_frame: item.plan.max_frame_bytes.*,
+            interface_hash: u.abi_sig_hash.*,
+            is_address_taken: pinned,
+            features: aarch64_feats,
+        }
+        let out = compile_flow_tpde_aarch64(item.flow, tcfg)! {
+            e => {
+                let dmsg = std.fmt.format("AArch64 TPDE emission failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "AArch64 TPDE code generation", dmsg.as_str());
+            },
+        }
+        return Emission {
+            product: out.product,
+            frame_bytes: out.frame_bytes,
+            code_bytes: out.code_bytes.as(u32),
+        }
+    }
+
+    let mfunc = compile_flow_to_allocated_mach_aarch64(u, item.flow, item.plan, opts, .fc = fc)!;
+    let reg_target = if cc == .aapcs64 or cc == .darwin_aapcs64 {
+        RegTargetConfig.aarch64_aapcs64()
+    } else {
+        RegTargetConfig.aarch64_flurry_fast()
+    }
+    let ecfg = Aarch64EmitMachConfig {
+        key: item.atom_key.*,
+        hydrate_group: item.plan.hydrate_group.*,
+        target: reg_target,
+        features: aarch64_feats,
+        interface_hash: u.abi_sig_hash.*,
+        is_address_taken: pinned,
+    }
+    let out = emit_mach_func_aarch64(mfunc.ref, ecfg)! {
+        e => {
+            let dmsg = std.fmt.format("AArch64 MachIR emission failed: {}", e'tag_name);
+            return error fail_mach_stage(fc, decl, "AArch64 max-opt code generation", dmsg.as_str());
+        },
+    }
+    Emission {
+        product: out.product,
+        frame_bytes: out.layout.total_frame_bytes,
+        code_bytes: out.code_bytes.as(u32),
+    }
+}
+
+fn compile_aarch64_synth_unit(
+    fc: *Fcu,
+    su: *SyntheticFlowUnit,
+    diag_decl: luna_base.DeclId,
+    backend: BackendKind,
+    opts: SessionOptions,
+    aarch64_feats: Aarch64IsaMask,
+    feat_superset: u64,
+    extern_c: *SymSet,
+) -> !DriverErr Tuple<CguProduct, PulledRtSummary> {
+    let key = CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: if su.is_rt_helper.* { EntryRole.rt_primitive } else { EntryRole.normal_fn },
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: su.graph.physical_key.*,
+    }
+    let cc = if su.is_rt_helper.* { Aarch64CallingConv.aapcs64 } else { Aarch64CallingConv.flurry_fast }
+    let raw_decl = su.graph.physical_key.*.decl;
+    let decl = if fc.decls.source(raw_decl).is_some() { raw_decl } else { diag_decl }
+    let sname = fc.strings.get(su.sym.*).unwrap_or("<synth>");
+    if backend == .tpde {
+        let tcfg = Aarch64TpdeConfig {
+            key: key,
+            hydrate_group: HydrateGroupId.primary,
+            call_conv: cc,
+            certified_max_frame: null,
+            interface_hash: Digest128.ZERO,
+            is_address_taken: true,
+            features: aarch64_feats,
+        }
+        let out = compile_flow_tpde_aarch64(su.graph, tcfg)! {
+            e => {
+                let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
+                return error codegen.failure(fc, decl, "AArch64 synth TPDE", dmsg.as_str());
+            },
+        }
+        var prod = out.product;
+        finalize_user_product_pre_seal(
+            fc, prod.ref, null, null, false, su.import_syms.as_slice(),
+            feat_superset, extern_c, .target = opts.target,
+        )!;
+        return (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.frame_bytes });
+    }
+    let isel_cfg = Aarch64IselConfig { call_conv: cc, features: aarch64_feats, certified_max_frame: null }
+    var mfunc = lower_flow_to_mach_aarch64(su.graph, isel_cfg)! {
+        e => {
+            let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
+            return error codegen.failure(fc, decl, "AArch64 synth isel", dmsg.as_str());
+        },
+    }
+    let reg_target = if su.is_rt_helper.* {
+        RegTargetConfig.aarch64_aapcs64()
+    } else {
+        RegTargetConfig.aarch64_flurry_fast()
+    }
+    let _cprop = propagate_ssa_mach_copies(mfunc.ref)! {
+        _ => return error codegen.failure(fc, decl, "AArch64 synth copy_prop", sname),
+    }
+    let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
+    aarch64_mark_immediate_remats(mfunc.ref);
+    var scratch = BlockOrderScratch.new();
+    for bi in 0usize..mfunc.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+        let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, aarch64_pre_ra_latency)! {
+            _ => return error codegen.failure(fc, decl, "AArch64 synth pre_ra_sched", sname),
+        }
+        apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
+            _ => return error codegen.failure(fc, decl, "AArch64 synth apply_order", sname),
+        }
+    }
+    let uarch = microarch_for_target(opts.target, opts.target_cpu);
+    let verify_ra = timings.verify_ra_enabled();
+    let _hyb = allocate_hybrid_3tier(
+        mfunc.ref, reg_target, uarch, aarch64_post_ra_desc,
+        .spl_cfg = SplDpConfig {}, .auto_select = true, .verify = verify_ra,
+    )! {
+        e => {
+            let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
+            return error codegen.failure(fc, decl, "AArch64 synth hybrid_ra", dmsg.as_str());
+        },
+    }
+    for bi in 0usize..mfunc.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+        let post = schedule_post_ra(
+            mfunc.ref, bid, uarch, aarch64_post_ra_desc,
+            .target = reg_target, .macro_fuse_hook = aarch64_macro_fuse_hook,
+        )! {
+            _ => return error codegen.failure(fc, decl, "AArch64 synth post_ra_sched", sname),
+        }
+        apply_post_ra_schedule(mfunc.ref, bid, post.ref);
+    }
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    if verify_ra {
+        verify_allocation(mfunc.ref, reg_target)! {
+            _ => return error codegen.failure(fc, decl, "AArch64 synth verify_ra_post", sname),
+        }
+    }
+    let ecfg = Aarch64EmitMachConfig {
+        key: key,
+        hydrate_group: HydrateGroupId.primary,
+        target: reg_target,
+        features: aarch64_feats,
+        interface_hash: Digest128.ZERO,
+        is_address_taken: true,
+    }
+    let out = emit_mach_func_aarch64(mfunc.ref, ecfg)! {
+        _ => return error codegen.failure(fc, decl, "AArch64 synth emit_mach", sname),
+    }
+    var prod = out.product;
+    finalize_user_product_pre_seal(
+        fc, prod.ref, null, null, false, su.import_syms.as_slice(),
+        feat_superset, extern_c, .compact_imports = true, .target = opts.target,
+    )!;
+    (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.layout.total_frame_bytes })
+}
+
+fn compile_aarch64_products(
+    fc: *Fcu,
+    session: *LoweredSession,
+    atom_set: *AtomicCguSet,
+    facts: *CguFactsTable,
+    backend: BackendKind,
+    opts: SessionOptions,
+    entry_sym: ?SymId,
+    .prof: ?*timings.PhaseTimings = null,
+) -> !DriverErr Vec<CguProduct>
+where
+    requires separated(fc, session),
+{
+    let t_cg = timings.mark_opt(prof);
+    var products =
+        Vec<CguProduct>.with_capacity(session.lowered.len() + session.synth_helpers.len() + 4usize);
+    var user_metas = Vec<CompiledUserMeta>.with_capacity(session.lowered.len());
+    var synth_rt = Vec<PulledRtSummary>.with_capacity(session.synth_helpers.len());
+    let aarch64_feats = aarch64_features_for(opts.target_cpu);
+    let feat_superset = aarch64_feats.to_u64();
+
+    session.emissions.* = Vec<?Emission>.with_capacity(session.lowered.len());
+    for _ in 0usize..session.lowered.len() {
+        session.emissions.push(null);
+    }
+    emit_batch(session, backend, opts)!;
+    var names = SymSet.with_capacity(session.lowered.len());
+    for i in 0usize..session.lowered.len() {
+        let syms = session.lowered[i].import_syms.as_slice();
+        for k in 0usize..syms.len() { names.ref.insert(syms[k].*); }
+    }
+    for i in 0usize..session.synth_helpers.len() {
+        let syms = session.synth_helpers[i].import_syms.as_slice();
+        for k in 0usize..syms.len() { names.ref.insert(syms[k].*); }
+    }
+    let extern_c = resolve_extern_c_imports(fc, names.ref);
+    for i in 0usize..session.lowered.len() {
+        let item = session.lowered[i];
+        let u = session.units[item.unit_idx.*];
+        let raw = if session.emissions[i].take() is emitted? do {
+            emitted
+        } else {
+            emit_user_aarch64(fc, u, item, backend, opts, aarch64_feats)!
+        }
+        var prod = raw.product;
+        finalize_user_product_pre_seal(
+            fc,
+            prod.ref,
+            item.plan.section.*,
+            item.plan.align_section.*,
+            item.plan.is_naked.*,
+            item.import_syms.as_slice(),
+            feat_superset,
+            extern_c.ref,
+            .compact_imports = backend != .tpde,
+            .cold_hint = item.inline_hint.* == .cold or u.link_attrs.is_cold.* or u.link_attrs.call_conv.* == .cold_cc,
+            .target = opts.target,
+        )!;
+        user_metas.push(build_compiled_user_meta(
+            item, u.key.decl.*, raw.frame_bytes, raw.code_bytes, prod.header.wire.cgu_digest,
+        ));
+        products.push(prod);
+    }
+
+    let fallback_decl = if not session.units.is_empty() {
+        session.units[0usize].key.decl.*
+    } else {
+        luna_base.DeclId.new(0u32).unwrap()
+    }
+    for si in 0usize..session.synth_helpers.len() {
+        let su = session.synth_helpers[si];
+        let (sprod, ssum) =
+            compile_aarch64_synth_unit(fc, su, fallback_decl, backend, opts, aarch64_feats, feat_superset, extern_c.ref)!;
+        synth_rt.push(ssum);
+        products.push(sprod);
+    }
+
+    var ro_vec = session.rodata.emit_products(fc, DomainId.HOST_NATIVE, .target = opts.target)!;
+    ro_vec.reverse();
+    while ro_vec.pop() is rp? do {
+        products.push(rp);
+    }
+
+    timings.add_codegen_user_us(prof, t_cg);
+
+    let t_rt = timings.mark_opt(prof);
+    var pulled_rt =
+        pull_rt_cgus_for_target(
+            fc,
+            products.ref,
+            entry_sym,
+            atom_set.uses_capturing_continuations() or session.uses_capturing_rt.*,
+            opts,
+        )!;
+    for si in 0usize..synth_rt.len() {
+        pulled_rt.push(synth_rt.get(si).unwrap());
+    }
+
+    certify_user_closure_bounds(fc, user_metas.ref, pulled_rt.as_slice(), facts)!;
+    timings.add_codegen_rt_cert_us(prof, t_rt);
+    timings.set_products(prof, products.len());
+    products
 }
 
 fn compile_x86_products(

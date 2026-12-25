@@ -28,6 +28,7 @@ use luna_pipeline.{
     validate_section_name,
 }
 use luna_pool.{RawTermTag, TermId}
+use luna_target_aarch64.IsaFeatureMask as Aarch64IsaMask;
 use luna_target_x86_64.IsaFeatureMask as X86IsaMask;
 use requests.{BackendKind, DriverErr, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
@@ -152,6 +153,18 @@ pure fn x86_features_for(cpu: TargetCpuProfile) -> X86IsaMask {
             isa.avx512f = true;
             isa
         },
+    }
+}
+
+pure fn aarch64_features_for(cpu: TargetCpuProfile) -> Aarch64IsaMask {
+    cpu match {
+        .armv8_2_a or .armv8_4_a or .neoverse_n1 or .apple_m1 => Aarch64IsaMask.armv8_2_lse(),
+        .neoverse_v2 => {
+            var isa = Aarch64IsaMask.armv8_2_lse();
+            isa.sve = true;
+            isa
+        },
+        _ => Aarch64IsaMask.baseline_aarch64(),
     }
 }
 

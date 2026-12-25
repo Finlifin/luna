@@ -1643,6 +1643,7 @@ impl FlowLowerer {
         if has_sret {
             let sv = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
             self.sret_arg.* = sv;
+            self.graph.set_sret_param(sv, .bytes = fn_ret_bytes);
             root_args.push(sv);
         }
         let param_base = root_args.len();

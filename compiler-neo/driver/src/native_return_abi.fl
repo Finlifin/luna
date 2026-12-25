@@ -169,6 +169,9 @@ fn rewrite_packet(
     let span = g.push_extra_words(words.as_slice());
     var hot = g.hot_row(id).unwrap();
     hot.data = pack2(span.start(), span.len());
+    if hot.op == .apply_direct {
+        hot.flags = hot.flags.with_explicit_sret(false);
+    }
     g.try_update_hot_row(id, hot)! { _ => return error DriverErr.CompilationFailed, }
 }
 
@@ -182,6 +185,7 @@ fn rewrite(
             var row = g.region_row(rid).unwrap();
             row.args = ExtraSlice.new(row.args.start() + 1u32, row.args.len() - 1u32).unwrap();
             g.try_update_region_row(rid, row)! { _ => return error DriverErr.CompilationFailed, }
+            g.set_sret_param(null);
             changed = true;
         }
     }

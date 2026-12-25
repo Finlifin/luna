@@ -489,7 +489,19 @@ where
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let ret_abi = graph.packet_aux(pkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR);
         if ret_abi == FLOW_RET_ABI_SRET {
-            -- On AAPCS64, callee writes to `[x8]` and does NOT return `sret` in `x0`.
+            -- On AAPCS64, copy `val_in[0]` into caller's `sret` (`val_in[1]`) and do NOT return `sret` in `x0`.
+            if pkt.val_in.len_usize() >= 2usize {
+                let copy_bytes = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                if copy_bytes > 0u32 {
+                    let src_v = graph.packet_val_in(pkt, 0usize).unwrap();
+                    let dst_v = graph.packet_val_in(pkt, 1usize).unwrap();
+                    self.try_materialize_slot_into(self.val_slot_of(src_v), Gpr64.x9)!;
+                    self.try_materialize_slot_into(self.val_slot_of(dst_v), Gpr64.x10)!;
+                    self.regs.gpr.mark_used_hw(9u8);
+                    self.regs.gpr.mark_used_hw(10u8);
+                    self.try_emit_multiword_copy(Gpr64.x10, 0i32, Gpr64.x9, 0i32, copy_bytes)!;
+                }
+            }
             map_enc(self.code.try_b_label(self.epilogue_label.*))!;
             return;
         }
