@@ -1,25 +1,16 @@
 use List;
 use builtin.fmt.{ByteWriter, Debug}
-use builtin.mem.{ManuallyDrop, read_unaligned}
-use builtin.{Integer, Symbol, Type, bool, str, usize, void}
+use builtin.{Integer, Symbol, Type, bool, str, void}
+use compilation;
 use enums as enums;
-use reflection.structure.{
-    enum_variant_field_names,
-    enum_variant_field_types,
-    enum_variant_paths,
-    enum_variant_shapes,
-    short_name_from_type_name,
-    struct_field_names,
-    type_name,
-}
-use structs as structs;
+use reflection.structure.{VariantKind, short_name_from_type_name, type_name}
 
 pure comptime fn struct_field_prefix(type_name_str: str, index: Integer, field: Symbol) -> str {
     let lead = if index == 0 { type_name_str ++ " { " } else { ", " }
     lead ++ field'tag_name ++ ": "
 }
 
-pure comptime fn enum_variant_header(type_name_str: str, path: List<Symbol>, has_fields: bool, shape: Symbol) -> str {
+pure comptime fn enum_variant_header(type_name_str: str, path: List<Symbol>, has_fields: bool, kind: VariantKind) -> str {
     var out = type_name_str;
     var i: Integer = 0;
     while i < path.len() {
@@ -27,7 +18,7 @@ pure comptime fn enum_variant_header(type_name_str: str, path: List<Symbol>, has
         i = i + 1;
     }
     if has_fields {
-        if shape == .named {
+        if kind == VariantKind.named {
             out = out ++ " { ";
         } else {
             out = out ++ "(";
@@ -61,52 +52,49 @@ where
         const full_type_name: str = type_name(Self);
         const short_type_name: str = short_name_from_type_name(full_type_name);
         inline if Type.predicates.is_struct(Self) {
-            const names = struct_field_names(Self);
-            inline if names.len() == 0 {
+            const fields = Self.fields(.include_private = true);
+            inline if fields.len() == 0 {
                 const empty_str: str = short_type_name ++ " {}";
                 output.write_str(empty_str)
             } else {
-                inline for i in 0..names.len() {
-                    const sym: Symbol = names[i];
-                    inline if Type.predicates.has_field(Self, sym) {
-                        const prefix: str = struct_field_prefix(short_type_name, i, sym);
-                        output.write_str(prefix)!;
-                        const fty = structs.FieldType(Self, sym);
-                        inline if Type.align_of(fty) > Type.align_of(Self) {
-                            let md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(self, sym)) });
-                            unsafe { md.as_ptr() }.as(Debug).write_debug(output)!;
-                        } else {
-                            structs.field_ptr(self, sym).as(Debug).write_debug(output)!;
-                        }
+                inline for i in 0..fields.len() {
+                    const f = fields.get(i) match {
+                        x? => x,
+                        null => compilation.err("field index out of bounds"),
                     }
+                    const prefix: str = struct_field_prefix(short_type_name, i, f.name());
+                    output.write_str(prefix)!;
+                    (f.with_ref(self) do |fp| fp.as(Debug).write_debug(output))!;
                 }
                 output.write_str(" }")
             }
         } else {
-            const v_paths = enum_variant_paths(Self);
-            const v_shapes = enum_variant_shapes(Self);
-            const vf_names = enum_variant_field_names(Self);
-            const vf_types = enum_variant_field_types(Self);
+            const variants = Self.variants();
             let lv = enums.enum_variant_index(self);
-            inline for v in 0..vf_types.len() {
-                const v_u: usize = v.as(usize);
-                if lv == v_u {
-                    const field_count = vf_types[v].len();
-                    const v_shape: Symbol = v_shapes[v];
-                    const header: str = enum_variant_header(short_type_name, v_paths[v], field_count > 0, v_shape);
+            inline for vi in 0..variants.len() {
+                const v = variants.get(vi) match {
+                    x? => x,
+                    null => compilation.err("variant index out of bounds"),
+                }
+                if lv == v.index() {
+                    const vfields = v.fields();
+                    const field_count = vfields.len();
+                    const header: str = enum_variant_header(short_type_name, v.path(), field_count > 0, v.kind());
                     inline if field_count == 0 {
                         return output.write_str(header);
                     } else {
                         output.write_str(header)!;
-                        const f_names = vf_names[v];
-                        const is_named_struct: bool = v_shape == .named;
-                        inline for f in 0..field_count {
-                            const f_u: usize = f.as(usize);
-                            const f_prefix: str = enum_field_prefix(f, is_named_struct, f_names.get(f));
+                        const is_named_struct: bool = v.kind() == VariantKind.named;
+                        inline for fi in 0..field_count {
+                            const vf = vfields.get(fi) match {
+                                x? => x,
+                                null => compilation.err("variant field index out of bounds"),
+                            }
+                            const f_prefix: str = enum_field_prefix(fi, is_named_struct, vf.name());
                             inline if f_prefix != "" {
                                 output.write_str(f_prefix)!;
                             }
-                            enums.enum_variant_field_ptr(Self, self, v_u, f_u) match {
+                            vf.ptr(self) match {
                                 fp? => fp.as(Debug).write_debug(output)!,
                                 null => {},
                             }

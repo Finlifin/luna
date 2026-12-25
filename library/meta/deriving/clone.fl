@@ -1,9 +1,7 @@
-use bindings;
-use builtin.{Symbol, Type, usize}
+use builtin.Type;
 use data.object.Object;
 use data.resources.ComptimeClone;
 use enums as enums;
-use reflection.structure.{enum_variant_field_types, struct_field_names}
 use structs as structs;
 
 ^attrs.derivation.default
@@ -13,39 +11,34 @@ where
 {
     pure comptime fn clone(self) -> Self {
         if Type.predicates.is_struct(Self) {
-            const names = struct_field_names(Self);
+            const fields = Self.fields(.include_private = true);
             var acc: Object = {}
-            for i in 0..names.len() {
-                const sym: Symbol = names[i];
-                if Type.predicates.has_field(Self, sym) {
-                    const fty = structs.FieldType(Self, sym);
-                    let cloned = structs.field_value(self, sym).as(ComptimeClone).clone();
-                    acc = acc.append<fty>(cloned, .key = sym);
-                }
+            for i in 0..fields.len() {
+                const f = fields[i];
+                const fty = f.Type();
+                let val = f.get(self);
+                let cloned = fty.as(ComptimeClone).clone(val);
+                acc = acc.appended<fty>(cloned, .key = f.name());
             }
             structs.comptime_construct_struct(Self, acc)
         } else {
-            const vf_types = enum_variant_field_types(Self);
-            let v_idx = enums.comptime_enum_variant_index(self);
+            const variants = Self.variants();
             let fvals = enums.comptime_enum_variant_field_values(self);
-            for v in 0..vf_types.len() {
-                if v_idx == v {
-                    const v_usize: usize = v.as(usize);
+            for vi in 0..variants.len() {
+                const v = variants[vi];
+                if v.comptime_is_active(self) {
                     var acc: Object = {}
-                    const field_count = vf_types[v].len();
-                    if field_count > 0 {
-                        for f in 0..field_count {
-                            const f_usize: usize = f.as(usize);
-                            const fty = enums.VariantFieldType(Self, v_usize, f_usize);
-                            fvals.value(f, fty) match {
-                                fv? => {
-                                    acc = acc.append<fty>(fv.as(ComptimeClone).clone());
-                                },
-                                null => {},
-                            }
+                    const vfields = v.fields();
+                    for fi in 0..vfields.len() {
+                        const fty = vfields[fi].Type();
+                        fvals.value(fi, fty) match {
+                            fv? => {
+                                acc = acc.appended<fty>(fv.as(ComptimeClone).clone());
+                            },
+                            null => {},
                         }
                     }
-                    return enums.comptime_construct_enum(Self, v_usize, acc);
+                    return v.comptime_construct(acc);
                 }
             }
             while true {}

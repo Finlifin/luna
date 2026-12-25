@@ -1,8 +1,6 @@
-use builtin.mem.{ManuallyDrop, read_unaligned}
-use builtin.{Eq, Ord, Order, Symbol, Type, usize}
+use builtin.{Eq, Ord, Order, Type}
+use compilation;
 use enums as enums;
-use reflection.structure.{enum_variant_field_types, struct_field_names}
-use structs as structs;
 
 ^attrs.derivation.default
 pub derive fn by_fields for Ord
@@ -12,30 +10,22 @@ where
 {
     fn cmp(*self, other: *Self) -> Order {
         inline if Type.predicates.is_struct(Self) {
-            const names = struct_field_names(Self);
-            inline for i in 0..names.len() {
-                const sym: Symbol = names[i];
-                inline if Type.predicates.has_field(Self, sym) {
-                    const fty = structs.FieldType(Self, sym);
-                    let ord = inline if Type.align_of(fty) > Type.align_of(Self) {
-                        let lhs_md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(self, sym)) });
-                        let rhs_md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(other, sym)) });
-                        unsafe { lhs_md.as_ptr() }.as(Ord).cmp(unsafe { rhs_md.as_ptr() })
-                    } else {
-                        let lhs = structs.field_ptr(self, sym);
-                        let rhs = structs.field_ptr(other, sym);
-                        lhs.as(Ord).cmp(rhs)
-                    }
-                    ord match {
-                        .less => return .less,
-                        .greater => return .greater,
-                        .equal => {},
-                    }
+            const fields = Self.fields(.include_private = true);
+            inline for i in 0..fields.len() {
+                const f = fields.get(i) match {
+                    x? => x,
+                    null => compilation.err("field index out of bounds"),
+                }
+                let ord = f.with_ref(self) do |lhs| { f.with_ref(other) do |rhs| { lhs.as(Ord).cmp(rhs) } }
+                ord match {
+                    .less => return .less,
+                    .greater => return .greater,
+                    .equal => {},
                 }
             }
             .equal
         } else {
-            const vf_types = enum_variant_field_types(Self);
+            const variants = Self.variants();
             let lv = enums.enum_variant_index(self);
             let rv = enums.enum_variant_index(other);
             if lv < rv {
@@ -44,15 +34,21 @@ where
             if lv > rv {
                 return .greater;
             }
-            inline for v in 0..vf_types.len() {
-                const field_count = vf_types[v].len();
-                inline if field_count > 0 {
-                    const v_u: usize = v.as(usize);
-                    if lv == v_u {
-                        inline for f in 0..field_count {
-                            const f_u: usize = f.as(usize);
-                            let lopt = enums.enum_variant_field_ptr(Self, self, v_u, f_u);
-                            let ropt = enums.enum_variant_field_ptr(Self, other, v_u, f_u);
+            inline for vi in 0..variants.len() {
+                const v = variants.get(vi) match {
+                    x? => x,
+                    null => compilation.err("variant index out of bounds"),
+                }
+                const vfields = v.fields();
+                inline if vfields.len() > 0 {
+                    if lv == v.index() {
+                        inline for fi in 0..vfields.len() {
+                            const vf = vfields.get(fi) match {
+                                x? => x,
+                                null => compilation.err("variant field index out of bounds"),
+                            }
+                            let lopt = vf.ptr(self);
+                            let ropt = vf.ptr(other);
                             lopt match {
                                 lp? =>
                                     ropt match {

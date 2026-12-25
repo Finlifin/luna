@@ -1,6 +1,6 @@
-use builtin.{Any, Default, Symbol, Tuple, Type}
-use reflection.structure.struct_field_names;
-use structs as structs;
+use builtin.{Default, Type}
+use compilation;
+use reflection.struct_init.StructInit;
 
 ^attrs.derivation.default
 pub derive fn by_fields for Default
@@ -8,20 +8,19 @@ where
     requires Type.predicates.is_struct(Self),
 {
     fn default() -> Self {
-        const code: < |- Any > = do {
-            const names = struct_field_names(Self);
-            var acc: < |- Any > = '(Tuple<>.default());
-            inline for i in 0..names.len() {
-                const sym: Symbol = names[i];
-                inline if Type.predicates.has_field(Self, sym) {
-                    const fty = structs.FieldType(Self, sym);
-                    let prev: < |- Any > = acc;
-                    acc = '(~<prev>.append(fty.as(Default).default()));
-                }
+        const fields = Self.fields(.include_private = true);
+        var builder = StructInit<Self>.new();
+        inline for i in 0..fields.len() {
+            const f = fields.get(i) match {
+                x? => x,
+                null => compilation.err("field index out of bounds"),
             }
-            let final_acc: < |- Any > = acc;
-            '(structs.construct_struct(Self, ~<final_acc>))
+            const fty = f.Type();
+            builder.put(f, fty.as(Default).default());
         }
-        ~<code>
+        builder.finish() match {
+            val? => val,
+            null => while true {},
+        }
     }
 }

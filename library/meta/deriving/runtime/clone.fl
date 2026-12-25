@@ -1,8 +1,8 @@
-use builtin.mem.{ManuallyDrop, read_unaligned}
-use builtin.{Any, Clone, Default, Symbol, Tuple, Type, usize}
+use builtin.mem.ManuallyDrop;
+use builtin.{Any, Clone, Default, Tuple, Type, usize}
+use compilation;
 use enums as enums;
-use reflection.structure.{enum_variant_field_types, struct_field_names}
-use structs as structs;
+use reflection.struct_init.StructInit;
 
 ^attrs.derivation.default
 pub derive fn by_fields for Clone
@@ -11,35 +11,42 @@ where
 {
     spec fn clone_view(*self) -> MemoryView {
         inline if Type.predicates.is_struct(Self) {
-            const names = struct_field_names(Self);
+            const fields = Self.fields(.include_private = true);
             var acc: MemoryView = empty_view();
-            inline for i in 0..names.len() {
-                const sym: Symbol = names[i];
-                inline if Type.predicates.has_field(Self, sym) {
-                    const fty = structs.FieldType(Self, sym);
-                    acc = union_view(acc, fty.as(Clone).clone_view(structs.field_ptr(self, sym)));
+            inline for i in 0..fields.len() {
+                const f = fields.get(i) match {
+                    x? => x,
+                    null => compilation.err("field index out of bounds"),
+                }
+                const fty = f.Type();
+                inline if not (Self.is_byte_packed() and Type.align_of(fty) > 1usize) {
+                    acc = union_view(acc, fty.as(Clone).clone_view(f.ptr(self)));
                 }
             }
             acc
         } else {
-            const vf_types = enum_variant_field_types(Self);
+            const variants = Self.variants();
             var acc: MemoryView = empty_view();
-            inline for v in 0..vf_types.len() {
-                const v_u: usize = v.as(usize);
-                const field_count = vf_types[v].len();
-                inline if field_count > 0 {
-                    inline for f in 0..field_count {
-                        const f_u: usize = f.as(usize);
-                        const fty = enums.VariantFieldType(Self, v_u, f_u);
-                        acc =
-                            union_view(
-                                acc,
-                                enums.observe_variant_field_ptr(Self, self, v_u, f_u) match {
-                                    fp? => fty.as(Clone).clone_view(fp),
-                                    null => empty_view(),
-                                },
-                            );
+            inline for vi in 0..variants.len() {
+                const v = variants.get(vi) match {
+                    x? => x,
+                    null => compilation.err("variant index out of bounds"),
+                }
+                const vfields = v.fields();
+                inline for fi in 0..vfields.len() {
+                    const vf = vfields.get(fi) match {
+                        x? => x,
+                        null => compilation.err("variant field index out of bounds"),
                     }
+                    const fty = vf.Type();
+                    acc =
+                        union_view(
+                            acc,
+                            vf.observe_ptr(self) match {
+                                fp? => fty.as(Clone).clone_view(fp),
+                                null => empty_view(),
+                            },
+                        );
                 }
             }
             acc
@@ -48,94 +55,58 @@ where
 
     fn clone(*self) -> Self {
         inline if Type.predicates.is_struct(Self) {
-            const names = struct_field_names(Self);
-            const has_unaligned: bool = do {
-                var found = false;
-                for i in 0..names.len() {
-                    let sym: Symbol = names[i];
-                    if Type.predicates.has_field(Self, sym) {
-                        let fty = structs.FieldType(Self, sym);
-                        if Type.align_of(fty) > Type.align_of(Self) {
-                            found = true;
-                        }
-                    }
+            const fields = Self.fields(.include_private = true);
+            var builder = StructInit<Self>.new();
+            inline for i in 0..fields.len() {
+                const f = fields.get(i) match {
+                    x? => x,
+                    null => compilation.err("field index out of bounds"),
                 }
-                found
+                const fty = f.Type();
+                let cloned = inline if Self.is_byte_packed() and Type.align_of(fty) > 1usize {
+                    let md = ManuallyDrop<fty>.new(f.read_unaligned(self));
+                    fty.as(Clone).clone(unsafe { md.as_ptr() })
+                } else {
+                    fty.as(Clone).clone(f.ptr(self))
+                }
+                builder.put(f, cloned);
             }
-            inline if has_unaligned {
-                const code: unsafe < src: *Self |- Any > = do {
-                    var acc: unsafe < src: *Self |- Any > = '(unsafe { Tuple<>.default() });
-                    inline for i in 0..names.len() {
-                        const sym: Symbol = names[i];
-                        inline if Type.predicates.has_field(Self, sym) {
-                            const fty = structs.FieldType(Self, sym);
-                            let prev: unsafe < src: *Self |- Any > = acc;
-                            inline if Type.align_of(fty) > Type.align_of(Self) {
-                                acc =
-                                    '(
-                                        (unsafe { ~[src = src]<prev> })
-                                            .append(
-                                                do {
-                                                    let md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(src, sym)) });
-                                                    fty.as(Clone).clone(unsafe { md.as_ptr() })
-                                                },
-                                            )
-                                    );
-                            } else {
-                                acc = '((unsafe { ~[src = src]<prev> }).append(fty.as(Clone).clone(structs.field_ptr(src, sym))));
-                            }
-                        }
-                    }
-                    let final_acc: unsafe < src: *Self |- Any > = acc;
-                    '(structs.construct_struct(Self, unsafe { ~[src = src]<final_acc> }))
-                }
-                let src_ptr = self;
-                unsafe { ~[src = src_ptr]<code> }
-            } else {
-                const code: < src: *Self |- Any > = do {
-                    var acc: < src: *Self |- Any > = '(Tuple<>.default());
-                    inline for i in 0..names.len() {
-                        const sym: Symbol = names[i];
-                        inline if Type.predicates.has_field(Self, sym) {
-                            const fty = structs.FieldType(Self, sym);
-                            let prev: < src: *Self |- Any > = acc;
-                            acc = '(~[src = src]<prev>.append(fty.as(Clone).clone(structs.field_ptr(src, sym))));
-                        }
-                    }
-                    let final_acc: < src: *Self |- Any > = acc;
-                    '(structs.construct_struct(Self, ~[src = src]<final_acc>))
-                }
-                let src_ptr = self;
-                ~[src = src_ptr]<code>
+            builder.finish() match {
+                val? => val,
+                null => while true {},
             }
         } else {
-            const vf_types = enum_variant_field_types(Self);
+            const variants = Self.variants();
             let lv = enums.enum_variant_index(self);
-            inline for v in 0..vf_types.len() {
-                const v_u: usize = v.as(usize);
-                if lv == v_u {
+            inline for vi in 0..variants.len() {
+                const v = variants.get(vi) match {
+                    x? => x,
+                    null => compilation.err("variant index out of bounds"),
+                }
+                if lv == v.index() {
                     const build_variant: < src: *Self |- Any > = do {
                         var acc: < src: *Self |- Any > = '(Tuple<>.default());
-                        const field_count = vf_types[v].len();
-                        inline if field_count > 0 {
-                            inline for f in 0..field_count {
-                                const f_u: usize = f.as(usize);
-                                const fty = enums.VariantFieldType(Self, v_u, f_u);
-                                let prev: < src: *Self |- Any > = acc;
-                                acc =
-                                    '(
-                                        ~[src = src]<prev>
-                                            .append(
-                                                (enums.enum_variant_field_ptr(Self, src, v_u, f_u) match {
-                                                    fp? => fty.as(Clone).clone(fp),
-                                                    null => while true {},
-                                                }),
-                                            )
-                                    );
+                        const vfields = v.fields();
+                        inline for fi in 0..vfields.len() {
+                            const vf = vfields.get(fi) match {
+                                x? => x,
+                                null => compilation.err("variant field index out of bounds"),
                             }
+                            const fty = vf.Type();
+                            let prev: < src: *Self |- Any > = acc;
+                            acc =
+                                '(
+                                    ~[src = src]<prev>
+                                        .append(
+                                            (vf.ptr(src) match {
+                                                fp? => fty.as(Clone).clone(fp),
+                                                null => while true {},
+                                            }),
+                                        )
+                                );
                         }
                         let final_acc: < src: *Self |- Any > = acc;
-                        '(enums.construct_enum(Self, v_u, ~[src = src]<final_acc>))
+                        '(v.construct(~[src = src]<final_acc>))
                     }
                     let src_ptr = self;
                     return ~[src = src_ptr]<build_variant>;
