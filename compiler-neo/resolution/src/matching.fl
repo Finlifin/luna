@@ -81,7 +81,7 @@ where
     fn projected(*self, subject: TypeRef) -> !TrialErr TypeRef {
         return subject while not subject.has_runtime_env();
         let empty = Vec<TypeRef>.new();
-        self.unit.*.pool.try_instantiate(subject, empty.as_slice())! {
+        self.unit.*.pool.try_instantiate(subject, empty.as_slice(), .local = self.local.*)! {
             _ => return error TrialErr.Allocation,
         }
     }

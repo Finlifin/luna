@@ -258,7 +258,8 @@ where
         pt.observe(deps[i].*);
     }
     var observed = Vec<Observation>.new();
-    let answer = compute(cache, fcu.pool, body, args, budget, revision, deps, observed.ref)#;
+    let answer =
+        compute(cache, fcu.pool, body, args, budget, revision, deps, observed.ref, .local = pt.pool_local)#;
     for i in 0usize..observed.len() {
         pt.observe(observed.get(i).unwrap());
     }
@@ -274,6 +275,7 @@ fn compute(
     revision: Digest128,
     deps: Slice<Observation>,
     observed: *Vec<Observation>,
+    .local: ?*luna_pool.PoolLocal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
     let root? = body.root.* else { return error ComptimeErr.InvalidBody; }
     let ty? = body.ty_of(root) else { return error ComptimeErr.InvalidBody; }
@@ -318,7 +320,7 @@ fn compute(
         code = compile_body_to_bc(body)!;
     }
 
-    var vm = Vm.new(pool, budget.*, .workspace = cache);
+    var vm = Vm.new(pool, budget.*, .workspace = cache, .local = local);
     let output = if compiled {
         tier1.run(vm.ref, code.ref, argv.as_slice())#
     } else {

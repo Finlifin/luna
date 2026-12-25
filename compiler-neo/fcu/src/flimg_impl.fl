@@ -5,7 +5,7 @@
 use flimg.FlimgErr;
 use flimg_reader.{MappedFlimg, uint}
 use flimg_swiss.{Swiss, impl_hash}
-use flimg_terms.{TermPlan, decode_term}
+use flimg_terms.{TermPlan, decode_term_in}
 use flimg_writer.Section;
 use impl_index.{BLANKET, FrozenImplIndex, Head, ImplEntry, ImplPhase, ImplRequirement, NAMED}
 use luna_base.{DeclId, ExtraSlice, SymId}
@@ -252,7 +252,7 @@ impl:impl_access MappedFlimg {
         let key = head.bucket(owner, inherent);
         var word = key.head;
         if head.decl is decl? do {
-            let disk? = pool.disk_decl(self.lane.*, decl) else { return ExtraSlice.EMPTY; }
+            let disk? = pool.disk_decl_in(self.image_idx.*, decl) else { return ExtraSlice.EMPTY; }
             word = disk;
         }
         let range? = self.impl_bucket(key.owner, word, .family = key.family)! else {
@@ -269,7 +269,7 @@ impl:impl_access MappedFlimg {
         head: u32,
     ) -> !FlimgErr ExtraSlice where A :- Allocator, quote a: lift *A {
         return ExtraSlice.EMPTY while head > 255u32 and head != BLANKET and head != NAMED;
-        let key? = pool.disk_decl(self.lane.*, id) else { return ExtraSlice.EMPTY; }
+        let key? = pool.disk_decl_in(self.image_idx.*, id) else { return ExtraSlice.EMPTY; }
         let r = self.impl_bucket(key, head)!;
         r.unwrap_or(ExtraSlice.EMPTY)
     }
@@ -288,6 +288,7 @@ impl:impl_access MappedFlimg {
         let layout = self.slabs()!;
         return error FlimgErr.InvalidHandle while index >= layout.entries;
         let data = self.view(.impl_swiss_table, layout.rows + index * 64usize, 64usize)!;
+        let idx = self.image_idx.*;
         let lane = self.lane.*;
         let phase: ImplPhase = get(data, 3usize) match {
             0u32 => .runtime,
@@ -300,9 +301,9 @@ impl:impl_access MappedFlimg {
         return error FlimgErr.InvalidRecord while flags > 3u32;
 
         ImplEntry {
-            impl_decl: pool.mapped_decl(lane, get(data, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
-            trait_decl: pool.mapped_decl(lane, get(data, 1usize)).ok_or(FlimgErr.InvalidHandle)!,
-            subject: decode_term(pool, lane, get(data, 2usize))!,
+            impl_decl: pool.mapped_decl_in(idx, get(data, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
+            trait_decl: pool.mapped_decl_in(idx, get(data, 1usize)).ok_or(FlimgErr.InvalidHandle)!,
+            subject: decode_term_in(pool, idx, get(data, 2usize))!,
             phase: phase,
             priority: get(data, 4usize),
             precision: get(data, 5usize),
@@ -313,7 +314,7 @@ impl:impl_access MappedFlimg {
             name: if get(data, 13usize) == u32.MAX {
                 null
             } else {
-                pool.mapped_symbol(lane, get(data, 13usize)).ok_or(FlimgErr.InvalidHandle)!
+                pool.mapped_symbol_in(idx, get(data, 13usize)).ok_or(FlimgErr.InvalidHandle)!
             },
             inherent: (flags % 2u32) == 1u32,
             negative: (flags / 2u32) == 1u32,
@@ -329,7 +330,7 @@ impl:impl_access MappedFlimg {
         let layout = self.slabs()!;
         return error FlimgErr.InvalidHandle while index >= layout.params;
         let value = self.word(.impl_swiss_table, layout.terms + 4usize * index)!;
-        decode_term(pool, self.lane.*, value)
+        decode_term_in(pool, self.image_idx.*, value)
     }
 
     pub fn impl_requirement(
@@ -340,7 +341,7 @@ impl:impl_access MappedFlimg {
         let layout = self.slabs()!;
         return error FlimgErr.InvalidHandle while index >= layout.constraints;
         let data = self.view(.impl_swiss_table, layout.reqs + 12usize * index, 12usize)!;
-        let lane = self.lane.*;
+        let idx = self.image_idx.*;
         let right = get(data, 2usize);
 
         if get(data, 0usize) == 4u32 {
@@ -353,19 +354,19 @@ impl:impl_access MappedFlimg {
             return ImplRequirement.either(count, right);
         }
 
-        let left = decode_term(pool, lane, get(data, 1usize))!;
+        let left = decode_term_in(pool, idx, get(data, 1usize))!;
         get(data, 0usize) match {
-            0u32 => .equal(left, decode_term(pool, lane, right)!),
-            1u32 => .unequal(left, decode_term(pool, lane, right)!),
+            0u32 => .equal(left, decode_term_in(pool, idx, right)!),
+            1u32 => .unequal(left, decode_term_in(pool, idx, right)!),
             5u32 => .test_type(left, right),
             3u32 => {
-                let head = decode_term(pool, lane, right)!;
+                let head = decode_term_in(pool, idx, right)!;
                 return error FlimgErr.InvalidRecord while pool.tag_of(head) != luna_pool.RawTermTag.nominal
                     or pool.extra_word(head, 1usize).unwrap_or(0u32) == 0u32;
                 .applied(left, head)
             },
 
-            2u32 => .satisfies(left, pool.mapped_decl(lane, right).ok_or(FlimgErr.InvalidHandle)!),
+            2u32 => .satisfies(left, pool.mapped_decl_in(idx, right).ok_or(FlimgErr.InvalidHandle)!),
             _ => return error FlimgErr.InvalidRecord,
         }
     }

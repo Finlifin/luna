@@ -144,13 +144,17 @@ impl RowChunk<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 }
 
-struct L2Table {
-    chunks: Array<AtomicUsize, DIR_L2_LEN>,
+struct L2Table where A :- Allocator, quote alloc: lift *A {
+    chunks: Vec<AtomicUsize, .A = A, .allocator = alloc>,
 }
 
-impl L2Table {
-    fn new() -> Self {
-        Self { chunks: Array<AtomicUsize, DIR_L2_LEN>.from_fn(|_i| AtomicUsize.new(0usize)) }
+impl L2Table<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn try_new() -> !AllocErr Self {
+        var chunks = Vec<AtomicUsize, .A = A, .allocator = alloc>.try_with_capacity(DIR_L2_LEN)!;
+        for _ in 0usize..DIR_L2_LEN {
+            chunks.try_push(AtomicUsize.new(0usize))!;
+        }
+        Self { chunks: chunks }
     }
 }
 
@@ -195,7 +199,7 @@ impl Drop for LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
         for l1 in 0usize..DIR_L1_LEN {
             let l2_addr = self.dir_l1[l1].swap(0usize, .acq_rel);
             continue while l2_addr == 0usize;
-            let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, l2_addr) }
+            let l2_table = unsafe { builtin.mem.raw_ptr(L2Table<A, alloc>, l2_addr) }
             for l2 in 0usize..DIR_L2_LEN {
                 let chunk_addr = l2_table.chunks[l2].swap(0usize, .acq_rel);
                 continue while chunk_addr == 0usize;
@@ -205,7 +209,7 @@ impl Drop for LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 }
                 builtin.mem.drop(chunk_box);
             }
-            let l2_box = unsafe { Box<L2Table, .A = A, .allocator = alloc>.from_raw(l2_table) }
+            let l2_box = unsafe { Box<L2Table<A, alloc>, .A = A, .allocator = alloc>.from_raw(l2_table) }
             builtin.mem.drop(l2_box);
         }
     }
@@ -227,7 +231,7 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
         return null while l1_idx >= DIR_L1_LEN;
         let l2_addr = self.dir_l1[l1_idx].load(.acquire);
         return null while l2_addr == 0usize;
-        let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, l2_addr) }
+        let l2_table = unsafe { builtin.mem.raw_ptr(L2Table<A, alloc>, l2_addr) }
         let l2_idx = builtin.math.bit_and(chunk_id.as(usize), DIR_L2_MASK);
         let chunk_addr = l2_table.chunks[l2_idx].load(.acquire);
         return null while chunk_addr == 0usize;
@@ -312,20 +316,21 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
-    fn ensure_l2(*self, l1_idx: usize) -> !AllocErr *L2Table {
+    fn ensure_l2(*self, l1_idx: usize) -> !AllocErr *L2Table<A, alloc> {
         let existing = self.dir_l1[l1_idx].load(.acquire);
         if existing != 0usize {
-            return unsafe { builtin.mem.raw_ptr(L2Table, existing) }
+            return unsafe { builtin.mem.raw_ptr(L2Table<A, alloc>, existing) }
         }
-        let fresh = Box<L2Table, .A = A, .allocator = alloc>.try_new(L2Table.new())!;
+        let table = L2Table<A, alloc>.try_new()!;
+        let fresh = Box<L2Table<A, alloc>, .A = A, .allocator = alloc>.try_new(table)!;
         let ptr = fresh.into_raw();
         let addr = unsafe { builtin.mem.ptr_addr(ptr) }
         self.dir_l1[l1_idx].compare_exchange(0usize, addr, .acq_rel, .acquire) match {
             _! => ptr,
             error err => {
-                let redundant = unsafe { Box<L2Table, .A = A, .allocator = alloc>.from_raw(ptr) }
+                let redundant = unsafe { Box<L2Table<A, alloc>, .A = A, .allocator = alloc>.from_raw(ptr) }
                 builtin.mem.drop(redundant);
-                unsafe { builtin.mem.raw_ptr(L2Table, err.current()) }
+                unsafe { builtin.mem.raw_ptr(L2Table<A, alloc>, err.current()) }
             },
         }
     }
@@ -496,13 +501,17 @@ impl Shard<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 }
 
-struct MountU32L2Table {
-    entries: Array<AtomicU32, MOUNT_DIR_L2_LEN>,
+struct MountU32L2Table where A :- Allocator, quote alloc: lift *A {
+    entries: Vec<AtomicU32, .A = A, .allocator = alloc>,
 }
 
-impl MountU32L2Table {
-    fn new() -> Self {
-        Self { entries: Array<AtomicU32, MOUNT_DIR_L2_LEN>.from_fn(|_i| AtomicU32.new(u32.MAX)) }
+impl MountU32L2Table<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn try_new() -> !AllocErr Self {
+        var entries = Vec<AtomicU32, .A = A, .allocator = alloc>.try_with_capacity(MOUNT_DIR_L2_LEN)!;
+        for _ in 0usize..MOUNT_DIR_L2_LEN {
+            entries.try_push(AtomicU32.new(u32.MAX))!;
+        }
+        Self { entries: entries }
     }
 }
 
@@ -527,7 +536,7 @@ impl Drop for MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A 
         for l1 in 0usize..MOUNT_L1_LEN {
             let l2_addr = self.img_l1[l1].swap(0usize, .acq_rel);
             if l2_addr != 0usize {
-                let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, l2_addr) }
+                let l2_table = unsafe { builtin.mem.raw_ptr(L2Table<A, alloc>, l2_addr) }
                 for l2 in 0usize..MOUNT_L2_LEN {
                     let img_addr = l2_table.chunks[l2].swap(0usize, .acq_rel);
                     continue while img_addr == 0usize;
@@ -535,27 +544,33 @@ impl Drop for MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A 
                     let img_box = unsafe { Box<ReadonlyLane, .A = A, .allocator = alloc>.from_raw(img_ptr) }
                     builtin.mem.drop(img_box);
                 }
-                let l2_box = unsafe { Box<L2Table, .A = A, .allocator = alloc>.from_raw(l2_table) }
+                let l2_box = unsafe { Box<L2Table<A, alloc>, .A = A, .allocator = alloc>.from_raw(l2_table) }
                 builtin.mem.drop(l2_box);
             }
             let anc_addr = self.anchored_l1[l1].swap(0usize, .acq_rel);
             if anc_addr != 0usize {
-                let anc_ptr = unsafe { builtin.mem.raw_ptr(MountU32L2Table, anc_addr) }
-                let anc_box = unsafe { Box<MountU32L2Table, .A = A, .allocator = alloc>.from_raw(anc_ptr) }
+                let anc_ptr = unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, anc_addr) }
+                let anc_box = unsafe {
+                    Box<MountU32L2Table<A, alloc>, .A = A, .allocator = alloc>.from_raw(anc_ptr)
+                }
                 builtin.mem.drop(anc_box);
             }
             let uni_addr = self.unindexed_l1[l1].swap(0usize, .acq_rel);
             if uni_addr != 0usize {
-                let uni_ptr = unsafe { builtin.mem.raw_ptr(MountU32L2Table, uni_addr) }
-                let uni_box = unsafe { Box<MountU32L2Table, .A = A, .allocator = alloc>.from_raw(uni_ptr) }
+                let uni_ptr = unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, uni_addr) }
+                let uni_box = unsafe {
+                    Box<MountU32L2Table<A, alloc>, .A = A, .allocator = alloc>.from_raw(uni_ptr)
+                }
                 builtin.mem.drop(uni_box);
             }
         }
         for l1 in 0usize..MOUNT_DIR_L1_LEN {
             let dir_addr = self.dir_l1[l1].swap(0usize, .acq_rel);
             continue while dir_addr == 0usize;
-            let dir_ptr = unsafe { builtin.mem.raw_ptr(MountU32L2Table, dir_addr) }
-            let dir_box = unsafe { Box<MountU32L2Table, .A = A, .allocator = alloc>.from_raw(dir_ptr) }
+            let dir_ptr = unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, dir_addr) }
+            let dir_box = unsafe {
+                Box<MountU32L2Table<A, alloc>, .A = A, .allocator = alloc>.from_raw(dir_ptr)
+            }
             builtin.mem.drop(dir_box);
         }
     }
@@ -586,7 +601,7 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let l1 = idx.wrapping_shr(MOUNT_L2_SHIFT);
         let l2_addr = self.img_l1[l1].load(.acquire);
         return null while l2_addr == 0usize;
-        let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, l2_addr) }
+        let l2_table = unsafe { builtin.mem.raw_ptr(L2Table<A, alloc>, l2_addr) }
         let img_addr = l2_table.chunks[builtin.math.bit_and(idx, MOUNT_L2_MASK)].load(.acquire);
         return null while img_addr == 0usize;
         unsafe { builtin.mem.raw_ptr(ReadonlyLane, img_addr) }
@@ -598,7 +613,7 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let l1 = block.wrapping_shr(MOUNT_DIR_L2_SHIFT);
         let l2_addr = self.dir_l1[l1].load(.acquire);
         return u32.MAX while l2_addr == 0usize;
-        let l2_table = unsafe { builtin.mem.raw_ptr(MountU32L2Table, l2_addr) }
+        let l2_table = unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, l2_addr) }
         l2_table.entries[builtin.math.bit_and(block, MOUNT_DIR_L2_MASK)].load(.acquire)
     }
 
@@ -606,7 +621,7 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn anchored_at(*self, pos: usize) -> usize {
         let l1 = pos.wrapping_shr(MOUNT_L2_SHIFT);
         let l2_addr = self.anchored_l1[l1].load(.acquire);
-        let l2_table = unsafe { builtin.mem.raw_ptr(MountU32L2Table, l2_addr) }
+        let l2_table = unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, l2_addr) }
         l2_table.entries[builtin.math.bit_and(pos, MOUNT_L2_MASK)].load(.acquire).as(usize)
     }
 
@@ -614,7 +629,7 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn unindexed_at(*self, pos: usize) -> usize {
         let l1 = pos.wrapping_shr(MOUNT_L2_SHIFT);
         let l2_addr = self.unindexed_l1[l1].load(.acquire);
-        let l2_table = unsafe { builtin.mem.raw_ptr(MountU32L2Table, l2_addr) }
+        let l2_table = unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, l2_addr) }
         l2_table.entries[builtin.math.bit_and(pos, MOUNT_L2_MASK)].load(.acquire).as(usize)
     }
 
@@ -680,24 +695,26 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
         null
     }
 
-    fn ensure_img_l2(*self, idx: usize) -> !AllocErr *L2Table {
+    fn ensure_img_l2(*self, idx: usize) -> !AllocErr *L2Table<A, alloc> {
         let l1 = idx.wrapping_shr(MOUNT_L2_SHIFT);
         let existing = self.img_l1[l1].load(.acquire);
         if existing != 0usize {
-            return unsafe { builtin.mem.raw_ptr(L2Table, existing) }
+            return unsafe { builtin.mem.raw_ptr(L2Table<A, alloc>, existing) }
         }
-        let fresh = Box<L2Table, .A = A, .allocator = alloc>.try_new(L2Table.new())!;
+        let table = L2Table<A, alloc>.try_new()!;
+        let fresh = Box<L2Table<A, alloc>, .A = A, .allocator = alloc>.try_new(table)!;
         let ptr = fresh.into_raw();
         self.img_l1[l1].store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
         ptr
     }
 
-    fn ensure_u32_l2(slot: *AtomicUsize) -> !AllocErr *MountU32L2Table {
+    fn ensure_u32_l2(slot: *AtomicUsize) -> !AllocErr *MountU32L2Table<A, alloc> {
         let existing = slot.load(.acquire);
         if existing != 0usize {
-            return unsafe { builtin.mem.raw_ptr(MountU32L2Table, existing) }
+            return unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, existing) }
         }
-        let fresh = Box<MountU32L2Table, .A = A, .allocator = alloc>.try_new(MountU32L2Table.new())!;
+        let table = MountU32L2Table<A, alloc>.try_new()!;
+        let fresh = Box<MountU32L2Table<A, alloc>, .A = A, .allocator = alloc>.try_new(table)!;
         let ptr = fresh.into_raw();
         slot.store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
         ptr
@@ -751,7 +768,7 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
     ) {
         let ptr = boxed.into_raw();
         let l1 = idx.as(usize).wrapping_shr(MOUNT_L2_SHIFT);
-        let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, self.img_l1[l1].load(.relaxed)) }
+        let l2_table = unsafe { builtin.mem.raw_ptr(L2Table<A, alloc>, self.img_l1[l1].load(.relaxed)) }
         l2_table
             .chunks[builtin.math.bit_and(idx.as(usize), MOUNT_L2_MASK)]
             .store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
@@ -763,7 +780,8 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 (term_end - 1u32 - TermId.MOUNTED_SPACE_BASE).wrapping_shr(MOUNT_DIR_SHIFT).as(usize);
             for b in first_block..=last_block {
                 let dl1 = b.wrapping_shr(MOUNT_DIR_L2_SHIFT);
-                let dl2 = unsafe { builtin.mem.raw_ptr(MountU32L2Table, self.dir_l1[dl1].load(.relaxed)) }
+                let dl2 =
+                    unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, self.dir_l1[dl1].load(.relaxed)) }
                 let slot = dl2.entries[builtin.math.bit_and(b, MOUNT_DIR_L2_MASK)];
                 if slot.load(.relaxed) == u32.MAX {
                     slot.store(idx, .release);
@@ -779,14 +797,16 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
             let pos = self.anchored_count.load(.relaxed).as(usize);
             let al1 = pos.wrapping_shr(MOUNT_L2_SHIFT);
-            let al2 = unsafe { builtin.mem.raw_ptr(MountU32L2Table, self.anchored_l1[al1].load(.relaxed)) }
+            let al2 =
+                unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, self.anchored_l1[al1].load(.relaxed)) }
             al2.entries[builtin.math.bit_and(pos, MOUNT_L2_MASK)].store(idx, .release);
         }
 
         if is_unindexed {
             let pos = self.unindexed_count.load(.relaxed).as(usize);
             let ul1 = pos.wrapping_shr(MOUNT_L2_SHIFT);
-            let ul2 = unsafe { builtin.mem.raw_ptr(MountU32L2Table, self.unindexed_l1[ul1].load(.relaxed)) }
+            let ul2 =
+                unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, self.unindexed_l1[ul1].load(.relaxed)) }
             ul2.entries[builtin.math.bit_and(pos, MOUNT_L2_MASK)].store(idx, .release);
         }
 

@@ -40,9 +40,9 @@ test upstream_ranges_skip_empty_images_and_stop_at_local_declarations {
     let one = DeclId.new(1u32).unwrap();
     std.panic.assert(fc.upstream(one).is_none());
     fc.mount_upstream_flimg(c.as_str(), last).unwrap();
-    std.panic.assert_eq(fc.upstream(zero).unwrap().lane.*, 128u8);
-    std.panic.assert_eq(fc.upstream(one).unwrap().lane.*, 130u8);
-    std.panic.assert_eq(fc.upstream(DeclId.new(2u32).unwrap()).unwrap().lane.*, 130u8);
+    std.panic.assert_eq(fc.upstream(zero).unwrap().lane.*, 128u32);
+    std.panic.assert_eq(fc.upstream(one).unwrap().lane.*, 130u32);
+    std.panic.assert_eq(fc.upstream(DeclId.new(2u32).unwrap()).unwrap().lane.*, 130u32);
     let local = fc.ref.decls.add();
     std.panic.assert_eq(local.raw_u32(), 3u32);
     std.panic.assert(fc.upstream(local).is_none());
@@ -73,7 +73,7 @@ test vector_binding_relocates_once_and_refuses_duplicate_registration {
     std.panic.assert_eq(fc.ref.decls.first_local(), 3u32);
     let decoy = fc.ref.decls.add();
     std.panic.assert(fc.upstream(decoy).is_none());
-    std.panic.assert_eq(fc.upstream(storage).unwrap().lane.*, 129u8);
+    std.panic.assert_eq(fc.upstream(storage).unwrap().lane.*, 129u32);
     std.panic.assert(not fc.ref.decls.set_fields(decoy, Slice<TermId>.empty(), .kind = .vector));
 
     std.fs.remove_file(a.as_str()).unwrap();
@@ -121,7 +121,7 @@ fn save(path: str, field: str) -> !FlimgErr Digest256 {
     source.export_flimg(PackageId.new(0u16).unwrap(), path)
 }
 
-fn check_name(fc: *Fcu, lane: u8, text: str) -> !FlimgErr TermId {
+fn check_name(fc: *Fcu, lane: u32, text: str) -> !FlimgErr TermId {
     let symbol = fc.strings.lookup(text).unwrap();
     let image = fc.image(lane).unwrap();
     std.panic.assert_eq(image.section(.string_pool).entry_count, 2u64);
@@ -154,8 +154,8 @@ test scoped_symbols_are_interned_by_utf8_content {
     let _ = fc.ref.strings.intern("列").unwrap();
     fc.mount_upstream_flimg(a.as_str(), key_a).unwrap();
     fc.mount_upstream_flimg(b.as_str(), key_b).unwrap();
-    let x = check_name(fc.ref, 128u8, "x").unwrap();
-    let y = check_name(fc.ref, 129u8, "列").unwrap();
+    let x = check_name(fc.ref, 128u32, "x").unwrap();
+    let y = check_name(fc.ref, 129u32, "列").unwrap();
     std.panic.assert(x != y);
     std.panic.assert_eq(fc.ref.pool.local_term_count(), 64usize);
     std.panic.assert(fc.ref.strings.lookup("not exported").is_none());
@@ -165,7 +165,7 @@ test scoped_symbols_are_interned_by_utf8_content {
 
 fn check_heads(
     fc: *Fcu,
-    lane: u8,
+    lane: u32,
     iface: DeclId,
     first: TermId,
     second: TermId,
@@ -190,7 +190,7 @@ fn check_heads(
 fn extend_image(path: str, key: Digest256, output: str) -> !FlimgErr Digest256 {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     fc.mount_upstream_flimg(path, key)!;
-    let upstream = fc.image(128u8).unwrap().lookup_export(0u32, "Box")!.unwrap();
+    let upstream = fc.image(128u32).unwrap().lookup_export(0u32, "Box")!.unwrap();
     let iface = fc.ref.decls.add();
     let local = fc.ref.decls.add();
     let entry = fc.ref.decls.add();
@@ -216,7 +216,7 @@ fn extend_image(path: str, key: Digest256, output: str) -> !FlimgErr Digest256 {
     }
 
     fc.impl_index = index.freeze();
-    check_heads(fc.ref, 0u8, iface, first, second, nf)!;
+    check_heads(fc.ref, 0u32, iface, first, second, nf)!;
     std.panic.assert(fc.ref.decls.set_fields(iface, heads.as_slice()));
 
     let atoms =
@@ -261,7 +261,7 @@ test nominal_keys_and_environment_imports_survive_lane_changes {
     let first = fc.field_type(iface, 0usize).unwrap();
     let second = fc.field_type(iface, 1usize).unwrap();
     let nf = fc.field_type(iface, 2usize).unwrap();
-    check_heads(fc.ref, 130u8, iface, first, second, nf).unwrap();
+    check_heads(fc.ref, 130u32, iface, first, second, nf).unwrap();
     -- Warm reads must keep relocated fields and reject a past-end member
     -- even when the containing metadata page is already populated.
     std.panic.assert_eq(fc.field_type(iface, 0usize), first);
@@ -269,13 +269,13 @@ test nominal_keys_and_environment_imports_survive_lane_changes {
     std.panic.assert_eq(fc.field_type(iface, 2usize), nf);
     std.panic.assert(fc.field_type(iface, 3usize).is_none());
     std.panic.assert(fc.associated(iface, 0usize) matches error FlimgErr.InvalidHandle);
-    let index = fc.mapped_candidates(130u8).unwrap();
+    let index = fc.mapped_candidates(130u32).unwrap();
     std.panic.assert_eq(index.positive_count(), 1usize);
     std.panic.assert_eq(index.positive_trait(0usize), iface);
     var anon_count = 0usize;
     var pos = index.first_anonymous(iface);
     while pos < 6usize {
-        let row = fc.impl_entry(130u8, pos).unwrap();
+        let row = fc.impl_entry(130u32, pos).unwrap();
         let (a, b) = index.impl_range(row.impl_decl).unwrap();
         std.panic.assert(a <= pos and pos < b);
         std.panic.assert(not row.inherent and row.trait_decl == iface);
@@ -289,7 +289,7 @@ test nominal_keys_and_environment_imports_survive_lane_changes {
     var count = 0usize;
     var at = index.first_subject(owner);
     while at < 6usize {
-        let entry = fc.impl_entry(130u8, at).unwrap();
+        let entry = fc.impl_entry(130u32, at).unwrap();
         std.panic.assert(entry.subject == second or entry.subject == nf);
         count += 1usize;
         let next = index.after_subject(at);
@@ -297,7 +297,7 @@ test nominal_keys_and_environment_imports_survive_lane_changes {
         at = next;
     }
     std.panic.assert_eq(count, 4usize);
-    let body = fc.image(130u8).unwrap().body(2u32).unwrap().unwrap();
+    let body = fc.image(130u32).unwrap().body(2u32).unwrap().unwrap();
     std
         .panic
         .assert_eq(body.local_name(fc.ref.pool, 0usize).unwrap(), fc.ref.strings.lookup("arg").unwrap());
@@ -345,9 +345,9 @@ test negative_impl_flag_survives_flimg_and_rejects_opposite_polarity_overlap {
     }
     var reader = Fcu.new(TargetSpec.host_x86_64_linux());
     reader.mount_upstream_flimg(path.as_str(), key).unwrap();
-    let mounted = reader.impl_entry(128u8, 0usize).unwrap();
+    let mounted = reader.impl_entry(128u32, 0usize).unwrap();
     std.panic.assert(mounted.negative);
-    std.panic.assert_eq(reader.mapped_candidates(128u8).unwrap().positive_count(), 0usize);
+    std.panic.assert_eq(reader.mapped_candidates(128u32).unwrap().positive_count(), 0usize);
     std.panic.assert(not mounted.inherent);
     std.fs.remove_file(path.as_str()).unwrap();
 }
@@ -444,7 +444,7 @@ test parallel_publication_keeps_ordered_slabs {
         let packed = fc.certificate(id).unwrap().unwrap();
         std.panic.assert_eq(packed.summary.summary_hash, cert.summary_hash);
         std.panic.assert_eq(packed.words.get(packed.summary.cleanup_sites.start_usize()), i);
-        let image = fc.image(128u8).unwrap();
+        let image = fc.image(128u32).unwrap();
         std.panic.assert_eq(image.summary_extra(cert.cleanup_sites).unwrap().get(0usize), i.as(u8));
         std.panic.assert_eq(image.layout_offset(i, 0usize).unwrap(), i.as(u64));
         std.panic.assert_eq(fc.associated(id, 0usize).unwrap(), DeclId.new(63u32 - i).unwrap());

@@ -13,7 +13,7 @@ use engine.{
 use luna_base.{DeclId, ItemRelSpan, SymId}
 use luna_body_ir.{ConstantExpr, RawOp}
 use luna_pool.TypeRef;
-use luna_pool.{RawTermTag, SemanticPool, TermId}
+use luna_pool.{PoolLocal, RawTermTag, SemanticPool, TermId}
 use slots.ComptimeSlots;
 use std.prelude.*;
 use val.ComptimeVal;
@@ -31,6 +31,7 @@ derive Clone, Copy for Frame;
 
 struct Vm {
     pool: *SemanticPool,
+    pool_local: ?*PoolLocal = null,
     arena: ComptimeArena,
     slots: ComptimeSlots,
     budget: VmBudget,
@@ -69,7 +70,12 @@ struct Vm {
 }
 
 impl Vm {
-    fn new(pool: *SemanticPool, budget: VmBudget, .workspace: ?*memo.ComptimeMemo = null) -> Self {
+    fn new(
+        pool: *SemanticPool,
+        budget: VmBudget,
+        .workspace: ?*memo.ComptimeMemo = null,
+        .local: ?*PoolLocal = null,
+    ) -> Self {
         let arena = if workspace is cache? do {
             cache.acquire(budget.max_arena_bytes)
         } else {
@@ -77,6 +83,7 @@ impl Vm {
         }
         Self {
             pool: pool,
+            pool_local: local,
             arena: arena,
             slots: ComptimeSlots.new(),
             budget: budget,
@@ -124,7 +131,7 @@ impl Vm {
     ) -> !ComptimeErr TermId {
         let nominated = self.ref.nominate(result, ty, generated);
         var arena = self.arena;
-        let value = arena.freeze_result(self.pool, nominated, ty);
+        let value = arena.freeze_result(self.pool, nominated, ty, .local = self.pool_local);
         if workspace is cache? do {
             cache.recycle(arena);
         }
@@ -228,7 +235,7 @@ impl Vm {
         for j in 0usize..tail.len() / 2usize {
             let v = self.get(f, tail[j * 2usize].*)!;
             let domain = TermId.from_raw(tail[j * 2usize + 1usize].*).ok_or(ComptimeErr.InvalidBody)!;
-            let value = self.arena.freeze_to_term(pool, v, domain)!;
+            let value = self.arena.freeze_to_term(pool, v, domain, .local = self.pool_local.*)!;
             return error ComptimeErr.InvalidValue while domain == TermId.ty_type
                 and pool.sort(value) != .ty;
             args.push(value);
@@ -240,7 +247,7 @@ impl Vm {
             RawTermTag.normal_form_type
         }
 
-        let term = pool.application(kind, head, args.as_slice());
+        let term = pool.application(kind, head, args.as_slice(), .local = self.pool_local.*);
         if i.y != 0u32 and i.op != RawOp.apply_normal_form.code() {
             self.replayable.* = false;
 
@@ -262,7 +269,8 @@ impl Vm {
         let pool = self.pool.*;
         return error ComptimeErr.InvalidBody while DeclId.new(decl).is_none();
         if tail.is_empty() {
-            return ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.val_fn_nullary, decl));
+            return ComptimeVal
+                .from_term_id(pool.alloc_term(RawTermTag.val_fn_nullary, decl, .local = self.pool_local.*));
         }
         var words = Vec<u32>.new();
         words.push(decl);
@@ -271,7 +279,7 @@ impl Vm {
             let term = TermId.from_raw(tail[j].*).ok_or(ComptimeErr.InvalidBody)!;
             words.push(self.resolve_operand(f, term, 0u32)#!.raw_u32());
         }
-        ComptimeVal.from_term_id(pool.intern(RawTermTag.val_fn, 0u32, words.as_slice()))
+        ComptimeVal.from_term_id(pool.intern(RawTermTag.val_fn, 0u32, words.as_slice(), .local = self.pool_local.*))
     }
 
     fn instance_of(*self, f: Frame, i: Inst) -> !ComptimeErr ?TermId {
@@ -301,13 +309,14 @@ impl Vm {
         -- The lexical impl and the method both number their first
         -- parameter zero. Instantiate each at its own binder depth.
         let actual = if f.impl_prefix == 0usize {
-            pool.subst_term(term, args.as_slice())
+            pool.subst_term(term, args.as_slice(), .local = self.pool_local.*)
         } else {
             let all = args.as_slice();
             let parent = all.slice(0usize, f.impl_prefix).ok_or(ComptimeErr.InvalidBody)!;
             let local = all.slice(f.impl_prefix, n).ok_or(ComptimeErr.InvalidBody)!;
-            let inner = pool.try_instantiate(TypeRef.pure_core(term), parent, .under = 1u32).unwrap();
-            pool.try_instantiate(inner, local).unwrap()
+            let inner =
+                pool.try_instantiate(TypeRef.pure_core(term), parent, .under = 1u32, .local = self.pool_local.*).unwrap();
+            pool.try_instantiate(inner, local, .local = self.pool_local.*).unwrap()
         }
         return error ComptimeErr.EscapingReference while actual.has_runtime_env();
         actual.core
@@ -340,10 +349,10 @@ impl Vm {
         if sort == 0u32 {
             if value.as_abstract_param() is site? do {
                 return error ComptimeErr.InvalidValue while site >= 0x8000_0000u32;
-                return pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32 + site);
+                return pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32 + site, .local = self.pool_local.*);
             }
         }
-        let frozen = self.arena.freeze_to_term(pool, value, cell.ty)!;
+        let frozen = self.arena.freeze_to_term(pool, value, cell.ty, .local = self.pool_local.*)!;
         let expected = if sort == 0u32 { luna_pool.Sort.ty } else { luna_pool.Sort.comptime_val }
         return error ComptimeErr.InvalidValue while pool.sort(frozen) != expected;
         frozen
@@ -377,9 +386,9 @@ impl Vm {
             }
             if value.as_abstract_param() is site? do {
                 return term while site >= 0x8000_0000u32;
-                return pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32 + site);
+                return pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32 + site, .local = self.pool_local.*);
             }
-            let frozen = self.arena.freeze_to_term(pool, value, cell.ty)! {
+            let frozen = self.arena.freeze_to_term(pool, value, cell.ty, .local = self.pool_local.*)! {
                 _ => return term,
             }
             return term while pool.sort(frozen) != luna_pool.Sort.ty;
@@ -389,7 +398,7 @@ impl Vm {
             let inner? = TermId.from_raw(pool.data_of(term)) else { return term; }
             let closed = self.resolve_type_value(f, inner, depth + 1u32);
             return term while closed == inner;
-            return pool.alloc_term(tag, closed.raw_u32());
+            return pool.alloc_term(tag, closed.raw_u32(), .local = self.pool_local.*);
         }
         let count = pool.extra_slice(term).len_usize();
         return term while count == 0usize;
@@ -407,7 +416,7 @@ impl Vm {
             }
         }
         return term while not changed;
-        pool.intern(tag, pool.data_of(term), words.as_slice())
+        pool.intern(tag, pool.data_of(term), words.as_slice(), .local = self.pool_local.*)
     }
 
     fn has_staged_placeholder(*self, id: TermId, depth: u32) -> bool {
@@ -453,7 +462,7 @@ impl Vm {
             let closed = self.resolve_operand(f, inner, depth + 1u32)#!;
             return term while closed == inner;
 
-            return pool.alloc_term(tag, closed.raw_u32());
+            return pool.alloc_term(tag, closed.raw_u32(), .local = self.pool_local.*);
         }
         let count = pool.extra_slice(term).len_usize();
         return term while count == 0usize;
@@ -475,7 +484,7 @@ impl Vm {
 
         if tag != RawTermTag.comptime_call {
             return term while not changed;
-            return pool.intern(tag, 0u32, words.as_slice());
+            return pool.intern(tag, 0u32, words.as_slice(), .local = self.pool_local.*);
         }
 
         return error ComptimeErr.InvalidBody while count < 4usize;
@@ -495,7 +504,7 @@ impl Vm {
                 bindings.push(words.get(4usize + i).unwrap());
             }
 
-            instance = pool.intern(RawTermTag.val_fn, 0u32, bindings.as_slice());
+            instance = pool.intern(RawTermTag.val_fn, 0u32, bindings.as_slice(), .local = self.pool_local.*);
         }
         var values = Vec<ComptimeVal>.new();
 
@@ -506,7 +515,7 @@ impl Vm {
         }
 
         let value = self.external(decl, values.as_slice(), .instance = instance)#!;
-        let answer = self.arena.freeze_to_term(pool, value, domain)!;
+        let answer = self.arena.freeze_to_term(pool, value, domain, .local = self.pool_local.*)!;
         return error ComptimeErr.InvalidValue while domain == TermId.ty_type and pool.sort(answer) != .ty;
         answer
     }

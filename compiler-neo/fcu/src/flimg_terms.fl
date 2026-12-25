@@ -530,18 +530,6 @@ fn decode_term_in(
     }
 }
 
-fn decode_term(
-    pool: *SemanticPool<.A = A, .allocator = a>,
-    lane: u8,
-    raw: u32,
-) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
-    pool.try_mapped_term(lane, raw)! {
-        .ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
-        .InvalidLane or .InvalidReference => return error FlimgErr.InvalidHandle,
-        _ => return error FlimgErr.InvalidTerm,
-    }
-}
-
 -- FLIM5 term-section tail. The first 16 control bytes are mirrored so
 -- any group can be probed without an unaligned typed pointer or overrun.
 struct TermTable {

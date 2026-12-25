@@ -138,7 +138,7 @@ fn publish_declarations(dir: str) -> !FlimgErr void {
     current.mount_upstream_flimg(path.as_str(), key)!;
     std.panic.assert_eq(current.mounted_image_count(), 1usize);
 
-    let img = current.image(128u8).unwrap();
+    let img = current.image(128u32).unwrap();
     let owner? = img.lookup_export(0u32, "Payload")! else { return error FlimgErr.InvalidHandle; }
     let child = current.associated(owner, 0usize)!;
     std.panic.assert_eq(child, DeclId.new(1u32).unwrap());

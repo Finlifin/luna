@@ -524,7 +524,7 @@ test synth_conflicts_do_not_publish_partial_keys_or_a_body {
     let id = fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
     var hot = fcu.Fcu.new(target);
     hot.mount_upstream_flimg(path.as_str(), id).unwrap();
-    let image = hot.image(128u8).unwrap();
+    let image = hot.image(128u32).unwrap();
     std.panic.assert_eq(image.synth_count().unwrap(), 2usize);
     std.panic.assert_eq(image.synth_key(0usize).unwrap(), earlier);
     std.panic.assert_eq(image.synth_key(1usize).unwrap(), k);
@@ -556,7 +556,7 @@ test synth_packet_follows_relocated_fields_and_rejects_conflicting_replay {
     var client = fcu.Fcu.new(target);
     let _ = client.ref.strings.intern("shift symbols").unwrap();
     client.mount_upstream_flimg(path.as_str(), digest).unwrap();
-    let image = client.image(128u8).unwrap();
+    let image = client.image(128u32).unwrap();
     let loaded = image.synth_definition(client.ref.pool, 0usize).unwrap();
     let term = loaded.packet.unwrap();
     std.panic.assert(term.is_mounted());

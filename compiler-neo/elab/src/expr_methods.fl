@@ -76,7 +76,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return false while row.item_tag != .impl_trait_def;
 
         let decl = input.decl(item.index()).ok_or(ElabErr.InvalidDeclaration)!;
-        var binder = Binder.open(fc, input, decl)!;
+        var binder = Binder.open(fc, input, decl, .local = self.pt.*.pool_local)!;
         var aux = ImplIndexBuilder.new();
         let entry = infra_impls.entry_for(binder.ref, aux.ref)!;
 
@@ -247,7 +247,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn member_binder(*self, id: DeclId) -> !ElabErr bool {
         if self.input.*.for_decl(id) is file? do {
-            var signature = Binder.open(fc, file, id)!;
+            var signature = Binder.open(fc, file, id, .local = self.pt.*.pool_local)!;
             return signature.ref.has_method_frame();
         }
         let saved = fc.signature(id)! {
@@ -368,7 +368,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     -- A trait default can mention Self. Bind it at each candidate receiver,
     -- including every automatic dereference step, before asking resolution.
     fn trait_arguments(*self, iface: DeclId, t: TypeRef, explicit: ?HirNodeId) -> !ElabErr ?Vec<TypeRef> {
-        var caller = Binder.open(fc, self.input.*, self.source_owner())!;
+        var caller = Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
         caller.evidence = self.unit.*;
         if self.input.default_owner.*.is_none() {
             caller.alias_args = sigs.unit_alias_args(self.unit.*);
@@ -801,7 +801,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
     fn is_proven_tuple(*self, t: TypeRef) -> !ElabErr bool {
         return false while luna_pool.all_closed(fc.pool, [t.core].as_slice());
-        var binder = Binder.open(fc, self.input.*, self.source_owner())!;
+        var binder = Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
         if infra_inherent.evidence(binder.ref, t.core, null)! is known? do {
             return true while known matches .category(.product);
         }
@@ -874,7 +874,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             site: self.site.*,
         }
         for k in 0usize..fc.mounted_image_count() + 1usize {
-            let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+            let lane = luna_fcu.impl_source_lane(k);
             let group = fc.inherent_bucket_for(lane, t.core)! {
                 _ => return error ElabErr.InvalidCall,
             }
@@ -885,7 +885,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
 
                 let id? = self.method_id(entry.impl_decl, name, .constant = constant) else { continue; }
-                if lane != 0u8 {
+                if lane != 0u32 {
                     let row = fc.metadata(id)! {
                         _ => return error ElabErr.InvalidDeclaration,
                     }
@@ -944,9 +944,16 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if (picked matches null) and (self.is_proven_tuple(t)!) {
             if ingest.builtin_binding(fc, self.input.*, "Tuple") is tuple_decl? do {
                 let tuple_key =
-                    fc.pool.application(RawTermTag.normal_form_type, tuple_decl, Slice<TermId>.empty());
+                    fc
+                        .pool
+                        .application(
+                            RawTermTag.normal_form_type,
+                            tuple_decl,
+                            Slice<TermId>.empty(),
+                            .local = self.pt.*.pool_local,
+                        );
                 for k in 0usize..fc.mounted_image_count() + 1usize {
-                    let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+                    let lane = luna_fcu.impl_source_lane(k);
                     let group = fc.inherent_bucket_for(lane, tuple_key)! {
                         _ => return error ElabErr.InvalidCall,
                     }
@@ -964,7 +971,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         let id? = self.method_id(entry.impl_decl, name, .constant = constant) else {
                             continue;
                         }
-                        if lane != 0u8 {
+                        if lane != 0u32 {
                             let row = fc.metadata(id)! {
                                 _ => return error ElabErr.InvalidDeclaration,
                             }
@@ -1022,9 +1029,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             let arg_term = sort match {
                                 .ty => TermId.ty_any,
                                 .comptime_val =>
-                                    fc.pool.alloc_term(RawTermTag.rigid_value, t.core.raw_u32()),
+                                    fc.pool.alloc_term(
+                                        RawTermTag.rigid_value,
+                                        t.core.raw_u32(),
+                                        .local = self.pt.*.pool_local,
+                                    ),
                                 .runtime_val =>
-                                    fc.pool.alloc_term(RawTermTag.rigid_runtime, t.core.raw_u32()),
+                                    fc.pool.alloc_term(
+                                        RawTermTag.rigid_runtime,
+                                        t.core.raw_u32(),
+                                        .local = self.pt.*.pool_local,
+                                    ),
                             }
                             inputs.push(ty(arg_term));
                         }
@@ -1093,7 +1108,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let parent = member.parent.*;
         let inputs = member.inputs.as_slice();
         if self.input.*.for_decl(parent) is scope? do {
-            var owner = Binder.open(fc, scope, parent)!;
+            var owner = Binder.open(fc, scope, parent, .local = self.pt.*.pool_local)!;
             owner.evidence = self.unit.*;
             requirements.check(self.pt.*, self.unit.*, owner.ref, owner.owner.node, inputs)!;
         }
@@ -1117,7 +1132,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let replacement: ?TermId = if fc.pool.tag_of(first) == RawTermTag.pointer {
             let pointee = TermId.from_raw(fc.pool.data_of(first)).ok_or(ElabErr.InvalidType)!;
             if fc.pool.tag_of(pointee) == RawTermTag.normal_form_type {
-                fc.pool.alloc_term(RawTermTag.pointer, expected_self.raw_u32())
+                fc.pool.alloc_term(RawTermTag.pointer, expected_self.raw_u32(), .local = self.pt.*.pool_local)
             } else {
                 null
             }
@@ -1132,7 +1147,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             words.push(fc.pool.extra_word(fn_core, i).unwrap());
         }
         words.set(2usize, next_first.raw_u32());
-        let rebuilt = fc.pool.intern(RawTermTag.function, 0u32, words.as_slice());
+        let rebuilt = fc.pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
         TypeRef.with_env(infra_methods.wrap_signature(fc, specialized.core, rebuilt)!, specialized.env)
     }
 
@@ -1354,7 +1369,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     or self.checking_inline.*
                     or not luna_pool.all_closed(fc.pool, [t.core].as_slice()));
         if self.phase() == .comptime_phase or static_member {
-            var binder = Binder.open(fc, self.input.*, self.source_owner())!;
+            var binder = Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
 
             if infra_inherent.tentative(binder.ref, t.core, name)! is id? do {
                 let file = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
@@ -1363,7 +1378,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     file
                         .relocate(row.lexical_parent.ok_or(ElabErr.InvalidDeclaration)!)
                         .ok_or(ElabErr.InvalidDeclaration)!;
-                var head = Binder.open(fc, file, parent)!;
+                var head = Binder.open(fc, file, parent, .local = self.pt.*.pool_local)!;
                 head.evidence = self.unit.*;
 
                 let proof? = infra_inherent.evidence(binder.ref, t.core, null)! else { return null; }

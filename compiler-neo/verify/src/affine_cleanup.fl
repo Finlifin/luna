@@ -787,7 +787,7 @@ impl Shape {
 
             -- Use the exact subject selected during classification for
             -- both field expansion and the installed Drop witness.
-            let members = owned.Members.of(fc, info.representation)!;
+            let members = owned.Members.of(fc, info.representation, .local = pt.pool_local)!;
 
             -- An unresolved array can use one conservative open obligation.
             -- Never erase an already-known destructor and its contract.

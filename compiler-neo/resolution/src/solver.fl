@@ -145,7 +145,7 @@ where
         IA,
         ia,
         PA,
-        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, local: pt.pool_local }
 
     let query = Query { subject: subject, trait_decl: trait_decl, args: trait_args, phase: phase }
     let request = Selection { query: query, body: builder, sources: delivery }
@@ -184,7 +184,15 @@ where
         ia,
         PA,
         pa,
-        .N = N> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, normalizer: normalizer }
+        .N = N> {
+        unit: fcu,
+        world: overlay,
+        inf: inf,
+        ptc: ptc,
+        fuel: fuel,
+        local: pt.pool_local,
+        normalizer: normalizer,
+    }
 
     let query = Query { subject: subject, trait_decl: trait_decl, args: trait_args, phase: phase }
     let request = Selection { query: query, body: builder, sources: delivery }
@@ -213,7 +221,7 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
     outcomes
-        modify(inf, ptc, fcu, builder'cell)
+        modify(pt, inf, ptc, fcu, builder'cell)
             and read(overlay, trait_args, delivery'cell, .heap, .external)
             and write(.heap, .external)
             and kill(
@@ -223,14 +231,14 @@ where
             and system(),
 {
     return .budget_exceeded while fuel == 0u32;
-    let frozen = inf.try_freeze_to_type_ref(fcu.pool, subject, u32.MAX);
+    let frozen = inf.try_freeze_to_type_ref(fcu.pool, subject, u32.MAX, .local = pt.pool_local);
     var search = Search<
         OA,
         oa,
         IA,
         ia,
         PA,
-        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, local: pt.pool_local }
 
     let ty = frozen! {
         FreezeErr.UnresolvedMeta(id) => return search.inspect_open(subject, trait_decl, trait_args, id),
@@ -305,7 +313,15 @@ where
         ia,
         PA,
         pa,
-        .N = N> { unit: fcu, world: world, inf: inf, ptc: ptc, fuel: fuel, normalizer: normalizer }
+        .N = N> {
+        unit: fcu,
+        world: world,
+        inf: inf,
+        ptc: ptc,
+        fuel: fuel,
+        local: pt.pool_local,
+        normalizer: normalizer,
+    }
     let candidate = overlay.Candidate {
         entry: entry,
         kind: .frozen_impl(entry.impl_decl),
@@ -414,7 +430,7 @@ where
             err => return error search.TrialErr.InvalidImage(err),
         }
 
-        arguments.push(fc.pool.subst_term(formal, inputs.as_slice()));
+        arguments.push(fc.pool.subst_term(formal, inputs.as_slice(), .local = probe.local.*));
     }
     arguments
 }
@@ -456,13 +472,20 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
     outcomes
-        modify(inf, ptc, fcu)
+        modify(pt, inf, ptc, fcu)
             and read(world, .heap, .external)
             and write(.heap, .external)
             and kill(inf.state_view(), ptc.state_view(), .heap, .external)
             and system(),
 {
-    var probe = Search<OA, oa, IA, ia, PA, pa> { unit: fcu, world: world, inf: inf, ptc: ptc, fuel: fuel }
+    var probe = Search<OA, oa, IA, ia, PA, pa> {
+        unit: fcu,
+        world: world,
+        inf: inf,
+        ptc: ptc,
+        fuel: fuel,
+        local: pt.pool_local,
+    }
     let choices = world.collect(fcu, iface, subject.core)! {
         err => return .failed(.invalid_image(err)),
     }

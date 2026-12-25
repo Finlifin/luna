@@ -5,7 +5,7 @@
 -}
 use luna_base.DeclId;
 use luna_fcu.Fcu;
-use luna_pool.{RawTermTag, TermId, TypeRef}
+use luna_pool.{PoolLocal, RawTermTag, TermId, TypeRef}
 use passes.VerifyErr;
 use std.prelude.*;
 
@@ -23,7 +23,7 @@ impl Members {
 
     fn len(*self) -> usize = self.repeat.*.unwrap_or(self.fields.len());
 
-    fn of(fc: *Fcu, value: TypeRef) -> !VerifyErr Self {
+    fn of(fc: *Fcu, value: TypeRef, .local: ?*PoolLocal = null) -> !VerifyErr Self {
         let p = fc.pool;
 
         -- A callback guarantee adds no capture or storage projection.
@@ -32,7 +32,9 @@ impl Members {
         if (tag matches .optional or .lift_op) {
             let item = TermId.from_raw(p.data_of(t.core)).ok_or(VerifyErr.MissingWitness)!;
             var fields = Vec<TypeRef>.new();
-            fields.push(p.try_instantiate(TypeRef.with_env(item, t.env), Slice<TypeRef>.empty()).unwrap());
+            fields.push(
+                p.try_instantiate(TypeRef.with_env(item, t.env), Slice<TypeRef>.empty(), .local = local).unwrap(),
+            );
 
             return Self { fields: fields }
         }
@@ -53,7 +55,13 @@ impl Members {
                 let item = TermId.from_raw(raw).ok_or(VerifyErr.MissingWitness)!;
                 fields
                     .push(
-                        p.try_instantiate(TypeRef.with_env(item, t.env), Slice<TypeRef>.empty()).unwrap(),
+                        p
+                            .try_instantiate(
+                                TypeRef.with_env(item, t.env),
+                                Slice<TypeRef>.empty(),
+                                .local = local,
+                            )
+                            .unwrap(),
                     );
             }
 
@@ -68,13 +76,19 @@ impl Members {
                 let item = TermId.from_raw(raw).ok_or(VerifyErr.MissingWitness)!;
                 fields
                     .push(
-                        p.try_instantiate(TypeRef.with_env(item, t.env), Slice<TypeRef>.empty()).unwrap(),
+                        p
+                            .try_instantiate(
+                                TypeRef.with_env(item, t.env),
+                                Slice<TypeRef>.empty(),
+                                .local = local,
+                            )
+                            .unwrap(),
                     );
             }
 
             return Self { fields: fields }
         }
-        let fields = luna_resolution.resource_fields(fc, t, .all_layouts = true)! {
+        let fields = luna_resolution.resource_fields(fc, t, .all_layouts = true, .local = local)! {
             _ => return error VerifyErr.MissingWitness,
         }
 

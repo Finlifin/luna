@@ -212,7 +212,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return t while level < depth;
 
             if consume and level > depth {
-                return fc.pool.try_bound(level - 1u32, index, sort).unwrap();
+                return fc.pool.try_bound(level - 1u32, index, sort, .local = self.pt.*.pool_local).unwrap();
             }
 
             if positions is bindings? do {
@@ -228,7 +228,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             return error ElabErr.UnresolvedMandatoryObligation while level == depth;
-            return fc.pool.try_bound(level - 1u32, index, sort).unwrap();
+            return fc.pool.try_bound(level - 1u32, index, sort, .local = self.pt.*.pool_local).unwrap();
         }
 
         if data_is_term(tag) {
@@ -244,7 +244,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     )!;
             return t while sub.raw_u32() == raw;
 
-            return fc.pool.alloc_term(tag, sub.raw_u32());
+            return fc.pool.alloc_term(tag, sub.raw_u32(), .local = self.pt.*.pool_local);
         }
         let next = if tag == RawTermTag.function { depth + 1u32 } else { depth }
         var words = Vec<u32>.new();
@@ -280,9 +280,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             for i in 2usize..words.len() {
                 errors.push(TermId.from_raw(words.get(i).unwrap()).unwrap());
             }
-            return fc.pool.error_result(success, errors.as_slice());
+            return fc.pool.error_result(success, errors.as_slice(), .local = self.pt.*.pool_local);
         }
-        fc.pool.intern(tag, 0u32, words.as_slice())
+        fc.pool.intern(tag, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
     }
 
     -- A signature can depend on ordinary comptime values as well as
@@ -460,7 +460,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(raw);
         }
         return sig while not changed;
-        fc.pool.intern(RawTermTag.function, 0u32, words.as_slice())
+        fc.pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
     }
 
     -- Inspect the result before inferring from context, then walk the
@@ -480,7 +480,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             return term while probe or changed.raw_u32() == raw;
-            return fc.pool.alloc_term(tag, changed.raw_u32());
+            return fc.pool.alloc_term(tag, changed.raw_u32(), .local = self.pt.*.pool_local);
         }
 
         let n = fc.pool.extra_slice(term).len_usize();
@@ -510,9 +510,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             for i in 2usize..words.len() {
                 errors.push(TermId.from_raw(words.get(i).unwrap()).unwrap());
             }
-            fc.pool.error_result(success, errors.as_slice())
+            fc.pool.error_result(success, errors.as_slice(), .local = self.pt.*.pool_local)
         } else {
-            fc.pool.intern(tag, 0u32, words.as_slice())
+            fc.pool.intern(tag, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
         }
         return self.invoke_type(updated)! while tag == RawTermTag.comptime_call;
         return null while term == updated;
@@ -535,7 +535,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         return result while not projected;
 
-        var scope = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        var scope = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
         var inputs = Vec<TypeRef>.new();
         var slots = Vec<TermId>.new();
         inputs.push(self.component(result, self.signature_term(result.core, 0usize)!));
@@ -546,20 +546,21 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             } else {
                 member
             }
-            slots.push(pool.try_bound(0u32, inputs.len().as(u32), 0u32).unwrap());
+            slots.push(pool.try_bound(0u32, inputs.len().as(u32), 0u32, .local = self.pt.*.pool_local).unwrap());
             inputs.push(actual);
         }
 
         -- Merge independently numbered environments, then sort and
         -- deduplicate the concrete error labels rather than their slots.
-        let success = pool.try_bound(0u32, 0u32, 0u32).unwrap();
-        let row_shape = pool.error_result(success, slots.as_slice());
-        let merged = pool.subst_term(row_shape, inputs.as_slice());
+        let success = pool.try_bound(0u32, 0u32, 0u32, .local = self.pt.*.pool_local).unwrap();
+        let row_shape = pool.error_result(success, slots.as_slice(), .local = self.pt.*.pool_local);
+        let merged = pool.subst_term(row_shape, inputs.as_slice(), .local = self.pt.*.pool_local);
         var errors = Vec<TermId>.new();
         for i in 2usize..count {
             errors.push(self.signature_term(merged.core, i)!);
         }
-        let core = pool.error_result(self.signature_term(merged.core, 0usize)!, errors.as_slice());
+        let core =
+            pool.error_result(self.signature_term(merged.core, 0usize)!, errors.as_slice(), .local = self.pt.*.pool_local);
         self.component(merged, core)
     }
 
@@ -570,7 +571,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     fc>(self.input.*, self.unit.*, value, 0u32, .owner = self.source_owner())!;
         let reduced? = self.type_calls(normalized.core, 0u32, false)! else { return normalized; }
         let out = self.component(normalized, reduced);
-        sigs.normalize_instance_type<fc>(self.input.*, self.unit.*, out, 0u32, .owner = self.source_owner())
+        sigs
+            .normalize_instance_type<
+                fc>(self.input.*, self.unit.*, out, 0u32, .owner = self.source_owner(), .local = self.pt.*.pool_local)
     }
 
     -- A field projection substitutes the actual arguments into a declared
@@ -665,7 +668,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         let frame = TypeCall { parent: source.type_calls, term: t }
         source.type_calls = frame.ref;
-        var b = sigs.Binder.open(fc, source.for_decl(d).unwrap(), d)!;
+        var b = sigs.Binder.open(fc, source.for_decl(d).unwrap(), d, .local = self.pt.*.pool_local)!;
         b.evidence = u;
         var parent_inputs = Vec<TypeRef>.new();
         var receiver: ?TypeRef = null;
@@ -748,6 +751,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         fc.pool,
                         metas[index.as(usize)].*,
                         self.unit.*.body.body.locals_slice().len().as(u32),
+                        .local = self.pt.*.pool_local,
                     )! {
                     _ => return null,
                 }
@@ -1247,6 +1251,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     fc.pool,
                     metas[i].*,
                     self.unit.*.body.body.locals_slice().len().as(u32),
+                    .local = self.pt.*.pool_local,
                 )! {
                 _ => return error ElabErr.UnresolvedMandatoryObligation,
             }
@@ -2128,7 +2133,7 @@ impl:closed_guards Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase:
 
         let h = file.hir;
         var goals = Vec<HirNodeId>.new();
-        var binder = sigs.Binder.open(fc, file, decl)!;
+        var binder = sigs.Binder.open(fc, file, decl, .local = self.pt.*.pool_local)!;
         var impl_frame: ?luna_body_ir.ImplFrame = null;
         if binder.ref.parent() is outer_id? do {
             if file.owner(outer_id) is outer? do {
@@ -2194,7 +2199,7 @@ impl:closed_guards Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase:
             }
         }
         return while goals.is_empty();
-        sigs.bind_parameters<fc>(file, checked.ref)!;
+        sigs.bind_parameters<fc>(file, checked.ref, .local = self.pt.*.pool_local)!;
         var state = Expressions<fc, exprs.RuntimeOwner> {
             pt: self.pt.*,
             input: file,

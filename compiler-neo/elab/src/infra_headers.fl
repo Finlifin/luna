@@ -7,7 +7,7 @@ use input.UnitInput;
 use luna_base.{CompilerDiag, DeclId, DiagCode, emit_diag}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.{HirNodeId, HirOwnerRecord}
-use luna_pool.{NominalKind, RawTermTag, TermId}
+use luna_pool.{NominalKind, PoolLocal, RawTermTag, TermId}
 use sigs.Binder;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -16,7 +16,12 @@ fn diagnostic(input: UnitInput, node: HirNodeId, code: DiagCode, message: str) -
     emit_diag(CompilerDiag.new(code, .error_sev, input.span(node), message))#;
 }
 
-fn members(fc: *Fcu, input: UnitInput, decl: DeclId) -> !ElabErr void {
+fn members(
+    fc: *Fcu,
+    input: UnitInput,
+    decl: DeclId,
+    .local: ?*PoolLocal = null,
+) -> !ElabErr void {
     let owner = input.owner(decl).unwrap();
     if owner.item_tag == .trait_def and owner.modifiers.is_comptime {
         let existing = fc.decls.metadata(decl);
@@ -42,7 +47,7 @@ fn members(fc: *Fcu, input: UnitInput, decl: DeclId) -> !ElabErr void {
         continue while item.item_tag != .assoc_decl;
         var staged = owner.modifiers.is_comptime;
         if not staged and not item.attrs.is_empty() {
-            var child = Binder.open(fc, input, slot)!;
+            var child = Binder.open(fc, input, slot, .local = local)!;
             staged = infra_attrs.read(child.ref)!.phase;
         }
         if staged {
@@ -503,6 +508,7 @@ fn header(
     decl: DeclId,
     failure: *?sigs.TypeFailure,
     calls: *infra_invocations.Invocations,
+    .local: ?*PoolLocal = null,
 ) -> #ElabEnv !ElabErr TermId {
     let fc = ElabEnv.fcu()#;
     let worker = ElabEnv.pt()#;
@@ -512,7 +518,7 @@ fn header(
 
     let target = ElabEnv.target()#;
     return error ElabErr.InvalidType while target.pointer_bytes() == 0u8;
-    var binder = Binder.open(fc, input, decl)!;
+    var binder = Binder.open(fc, input, decl, .local = local)!;
     binder.failure = failure;
     binder.invocations = calls;
 
@@ -558,19 +564,19 @@ fn header(
             let nominal = fields(binder.ref, attrs.layout, encoding)!;
             return error ElabErr.InvalidDeclaration while attrs.intrinsic_enum
                 and not fc.decls.mark_intrinsic_enum(decl);
-            members(fc, input, decl)!;
+            members(fc, input, decl, .local = local)!;
             nominal
         },
 
         .trait_def => {
             let nominal = binder.nominal(decl)!;
-            members(fc, input, decl)!;
+            members(fc, input, decl, .local = local)!;
             nominal
         },
 
         .impl_def or .impl_trait_def => {
             let subject = binder.subject()!;
-            members(fc, input, decl)!;
+            members(fc, input, decl, .local = local)!;
             subject
         },
 
@@ -593,7 +599,7 @@ pub fn elaborate_decl_sig(
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
 
     if owner.item_tag == .const_def or owner.item_tag == .static_def {
-        var binder = Binder.open(fc, input, decl)!;
+        var binder = Binder.open(fc, input, decl, .local = pt.pool_local)!;
         if binder.expression(owner.node, 0usize).is_none() {
             if ingest.compiler_symbol(input, decl) is key? do {
                 let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
@@ -625,7 +631,7 @@ pub fn elaborate_decl_sig(
     var calls = infra_invocations.Invocations.new();
     while true {
         var failure: ?sigs.TypeFailure = null;
-        let result = header(input, decl, failure.ref, calls.ref)# {
+        let result = header(input, decl, failure.ref, calls.ref, .local = pt.pool_local)# {
             ElabEnv.fcu() => fc,
             ElabEnv.pt() => worker,
             ElabEnv.target() => fc.target.*,

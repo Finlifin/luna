@@ -54,7 +54,16 @@ where
     quote body: *BodyIr,
 {
     let limit = budget.max_synth_defs.*;
-    eval_generator(fc.pool, body, args, budget, .root = root, .implicit_site = site, .allow_data = allow_data)# {
+    eval_generator(
+        fc.pool,
+        body,
+        args,
+        budget,
+        .root = root,
+        .implicit_site = site,
+        .allow_data = allow_data,
+        .local = pt.pool_local,
+    )# {
         comptime_host_observe(req, k) => {
             let response = host.observe<fc, pt, unit, body>(req, input, .sources = sources);
             resume response;

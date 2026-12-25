@@ -173,7 +173,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             scope.carriers.push(formal_carrier);
         }
 
-        var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        var binder = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
         binder.runtime_scope = scope.ref;
         binder.alias_scope = scope.ref;
         binder.pattern_owner = pattern_owner;
@@ -200,7 +200,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             if DeclId.new(atom.payload_a) is d? do {
                                 if self.signature(d) is gsig! do {
                                     TypeRef
-                                        .pure_core(fc.pool.alloc_term(RawTermTag.pointer, gsig.raw_u32()))
+                                        .pure_core(
+                                            fc.pool.alloc_term(
+                                                RawTermTag.pointer,
+                                                gsig.raw_u32(),
+                                                .local = self.pt.*.pool_local,
+                                            ),
+                                        )
                                 } else {
                                     TypeRef.pure_core(TermId.ty_any)
                                 }
@@ -220,7 +226,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let core = binder.resolve(id)!;
         let env = fc.pool.intern_env(scope.atoms.as_slice());
-        fc.pool.try_instantiate(TypeRef.with_env(core, env), Slice<TypeRef>.empty()).unwrap()
+        fc.pool.try_instantiate(TypeRef.with_env(core, env), Slice<TypeRef>.empty(), .local = self.pt.*.pool_local).unwrap()
     }
 
     -- The method binder owns local clause arguments. Specialize only its
@@ -234,7 +240,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         previous: Slice<RuntimeAtom>,
         invocation: ?expr_methods.Invocation,
     ) -> !ElabErr TypeRef {
-        var binder = sigs.Binder.open(fc, input, decl)!;
+        var binder = sigs.Binder.open(fc, input, decl, .local = self.pt.*.pool_local)!;
         let core = binder.ref.resolve(id)!;
         let domain = TypeRef.with_env(core, fc.pool.intern_env(previous));
         let invoke? = invocation else { return domain; }
@@ -244,7 +250,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let level = binder.ref.has_method_frame().select(1u32, 0u32);
         fc
             .pool
-            .try_instantiate(domain, inputs.as_slice(), .receiver = (parent, receiver), .under = level)
+            .try_instantiate(
+                domain,
+                inputs.as_slice(),
+                .receiver = (parent, receiver),
+                .under = level,
+                .local = self.pt.*.pool_local,
+            )
             .unwrap()
     }
 
@@ -302,7 +314,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             delivery = .from_local_addr(local.raw_u32());
                             atom.payload_b = 1u32;
 
-                            let ptr = fc.pool.alloc_term(RawTermTag.pointer, info.ty.core.raw_u32());
+                            let ptr =
+                                fc.pool.alloc_term(
+                                    RawTermTag.pointer,
+                                    info.ty.core.raw_u32(),
+                                    .local = self.pt.*.pool_local,
+                                );
                             self
                                 .emit(
                                     n,
@@ -411,10 +428,10 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let .expr(e) = hir.element(source).unwrap() else { return error ElabErr.InvalidType; }
             let actual = if hir.expr_tag(e) == .refer {
                 let base = self.signature(storage)!;
-                fc.pool.alloc_term(RawTermTag.pointer, base.raw_u32())
+                fc.pool.alloc_term(RawTermTag.pointer, base.raw_u32(), .local = self.pt.*.pool_local)
             } else if hir.expr_tag(e) == .projection {
                 let owner = if defaulted { decl } else { self.source_owner() }
-                var binder = sigs.Binder.open(fc, scope, owner)!;
+                var binder = sigs.Binder.open(fc, scope, owner, .local = self.pt.*.pool_local)!;
                 self.signature(binder.global_member(source)!)!
             } else {
                 -- Folding a named address retains the identity of its storage,
@@ -541,7 +558,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     -- introduce its own generics, so neither the ordinal nor the type
     -- can be interpreted in the method's frame alone.
     fn inherited_delivery(*self, n: HirNode, atom: RuntimeAtom) -> !ElabErr ExprId {
-        var current = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        var current = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
         let parent = current.parent().ok_or(ElabErr.InvalidCall)!;
         var scope = current.nested(parent)!;
         scope.frames = current.outer_frames();
@@ -597,7 +614,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             },
             a.kind == .local_slot and a.payload_b == 1u32 => {
                 source = .from_local_addr(a.payload_a);
-                let ptr = fc.pool.alloc_term(RawTermTag.pointer, t.core.raw_u32());
+                let ptr = fc.pool.alloc_term(RawTermTag.pointer, t.core.raw_u32(), .local = self.pt.*.pool_local);
                 self.emit(n, RawOp.address_of, read.raw_u32().as(u64), TypeRef.with_env(ptr, t.env))
             },
             else => read,

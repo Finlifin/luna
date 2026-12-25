@@ -4,6 +4,7 @@ use pool.SemanticPool;
 use runtime_env.{OpenInstanceKey, RuntimeAtom, RuntimeAtomKind}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
+use storage.PoolLocal;
 use term_ids.{RawTermTag, RuntimeEnvId, TermId, TypeRef}
 
 -- The third word of a reachability refinement is a path relative
@@ -25,23 +26,28 @@ fn reach_path(
 struct Rewrite where A :- Allocator, quote alloc: lift *A {
     atoms: Vec<RuntimeAtom, .A = A, .allocator = alloc>,
     abstract_rigid: bool,
+    local: ?*PoolLocal = null,
 }
 
 impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
-    fn new(open: bool) -> Self =
-        Self { atoms: Vec<RuntimeAtom, .A = A, .allocator = alloc>.new(), abstract_rigid: open }
+    fn new(open: bool, .local: ?*PoolLocal = null) -> Self =
+        Self {
+            atoms: Vec<RuntimeAtom, .A = A, .allocator = alloc>.new(),
+            abstract_rigid: open,
+            local: local,
+        }
 
     fn atom(*self, pool: *SemanticPool<.A = A, .allocator = alloc>, a: RuntimeAtom) -> !AllocErr TermId {
         if a.kind == RuntimeAtomKind.global_singleton {
-            return pool.try_alloc_term(RawTermTag.runtime_global, a.payload_a);
+            return pool.try_alloc_term(RawTermTag.runtime_global, a.payload_a, .local = self.local.*);
         }
         for i in 0usize..self.atoms.len() {
-            return pool.try_runtime_hole(i.as(u16)) while self.atoms.get(i) == a;
+            return pool.try_runtime_hole(i.as(u16), .local = self.local.*) while self.atoms.get(i) == a;
         }
         let i = self.atoms.len();
         return error AllocErr.OutOfMemory while i > 65_535usize;
         self.atoms.try_push(a)!;
-        pool.try_runtime_hole(i.as(u16))
+        pool.try_runtime_hole(i.as(u16), .local = self.local.*)
     }
 
     fn run(
@@ -61,7 +67,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         if tag == RawTermTag.hole and data / 65_536u32 == 2u32 {
             let a? = pool.env_atom(ty.env, data'bitvec[0..16].as(usize)) else { return id; }
             if a.inherited_slot() is index? do {
-                return pool.try_bound(a.payload_b - 1u32, index, 2u32);
+                return pool.try_bound(a.payload_b - 1u32, index, 2u32, .local = self.local.*);
             }
             return self.atom(pool, a);
         }
@@ -76,7 +82,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let (owner, replacement)? = receiver else { return id; }
             return id while data != owner.raw_u32();
 
-            let shifted = pool.shift_bound(replacement.core, depth, 0u32)!;
+            let shifted = pool.shift_bound(replacement.core, depth, 0u32, .local = self.local.*)!;
             return self.run(pool, TypeRef.with_env(shifted, replacement.env), Slice<TypeRef>.empty(), 0u32);
         }
 
@@ -88,11 +94,11 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 return id while index.as(usize) >= args.len();
                 let replacement = args[index.as(usize)].*;
                 let empty = args.slice(0usize, 0usize).unwrap();
-                let shifted = pool.shift_bound(replacement.core, depth, 0u32)!;
+                let shifted = pool.shift_bound(replacement.core, depth, 0u32, .local = self.local.*)!;
 
                 return self.run(pool, TypeRef.with_env(shifted, replacement.env), empty, 0u32);
             }
-            return pool.try_bound(level - 1u32, index, sort);
+            return pool.try_bound(level - 1u32, index, sort, .local = self.local.*);
         }
 
         if data_is_term(tag) {
@@ -100,7 +106,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let inner = self.run(pool, sub, args, depth, .receiver = receiver, .path = path)!;
             return id while inner.raw_u32() == data;
 
-            return pool.try_alloc_term(tag, inner.raw_u32());
+            return pool.try_alloc_term(tag, inner.raw_u32(), .local = self.local.*);
         }
         let n = pool.extra_slice(id).len_usize();
         return id while n == 0usize;
@@ -151,35 +157,35 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             for i in 2usize..words.len() {
                 errors.try_push(TermId.from_raw(words.get(i).unwrap()).unwrap())!;
             }
-            return pool.try_error_result(result, errors.as_slice());
+            return pool.try_error_result(result, errors.as_slice(), .local = self.local.*);
         }
-        pool.try_intern(tag, 0u32, words.as_slice())
+        pool.try_intern(tag, 0u32, words.as_slice(), .local = self.local.*)
     }
 }
 
 impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    pub fn try_runtime_hole(*self, index: u16) -> !AllocErr TermId
+    pub fn try_runtime_hole(*self, index: u16, .local: ?*PoolLocal = null) -> !AllocErr TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
                 and system(),
     {
-        self.try_alloc_term(RawTermTag.hole, 131_072u32 + index.as(u32))
+        self.try_alloc_term(RawTermTag.hole, 131_072u32 + index.as(u32), .local = local)
     }
 
-    pub fn runtime_hole(*self, index: u16) -> !DecideAllocErr(alloc) TermId
+    pub fn runtime_hole(*self, index: u16, .local: ?*PoolLocal = null) -> !DecideAllocErr(alloc) TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_runtime_hole(index))
+        deliver_alloc<alloc>(self.try_runtime_hole(index, .local = local))
     }
 
     pub fn bound_parts(*self, id: TermId) -> Tuple<u32, u32, u32> {
@@ -194,10 +200,10 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         (d'bitvec[14..30].as(u32), d'bitvec[0..14].as(u32), d'bitvec[30..32].as(u32))
     }
 
-    pub fn try_bound(*self, depth: u32, index: u32, sort: u32) -> !AllocErr TermId
+    pub fn try_bound(*self, depth: u32, index: u32, sort: u32, .local: ?*PoolLocal = null) -> !AllocErr TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
@@ -205,38 +211,56 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
     {
         if depth < 65_536u32 and index < 16_384u32 {
             return self
-                .try_alloc_term(RawTermTag.bound, sort * 1_073_741_824u32 + depth * 16_384u32 + index);
+                .try_alloc_term(
+                    RawTermTag.bound,
+                    sort * 1_073_741_824u32 + depth * 16_384u32 + index,
+                    .local = local,
+                );
         }
         let words = [depth, index, sort];
-        self.try_intern(RawTermTag.bound_large, 0u32, words.as_slice())
+        self.try_intern(RawTermTag.bound_large, 0u32, words.as_slice(), .local = local)
     }
 
     -- An argument entering a nested function type must skip its binders.
-    pub fn try_lift_under_binders(*self, id: TermId, amount: u32) -> !AllocErr TermId
+    pub fn try_lift_under_binders(*self, id: TermId, amount: u32, .local: ?*PoolLocal = null) -> !AllocErr TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
                 and system(),
     {
-        self.shift_bound(id, amount, 0u32)
+        self.shift_bound(id, amount, 0u32, .local = local)
     }
 
-    fn shift_bound(*self, id: TermId, amount: u32, depth: u32, .path: bool = false) -> !AllocErr TermId {
+    fn shift_bound(
+        *self,
+        id: TermId,
+        amount: u32,
+        depth: u32,
+        .path: bool = false,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr TermId {
         return id while amount == 0u32;
         let tag = self.tag_of(id);
         if (tag matches .bound or .bound_large) {
             let (level, index, sort) = self.bound_parts(id);
             return id while level < depth or (path and sort == 2u32);
             let next? = level.checked_add(amount) else { return error AllocErr.OutOfMemory; }
-            return self.try_bound(next, index, sort);
+            return self.try_bound(next, index, sort, .local = local);
         }
         if data_is_term(tag) {
             let inner =
-                self.shift_bound(TermId.from_raw(self.data_of(id)).unwrap(), amount, depth, .path = path)!;
-            return self.try_alloc_term(tag, inner.raw_u32());
+                self
+                    .shift_bound(
+                        TermId.from_raw(self.data_of(id)).unwrap(),
+                        amount,
+                        depth,
+                        .path = path,
+                        .local = local,
+                    )!;
+            return self.try_alloc_term(tag, inner.raw_u32(), .local = local);
         }
         let n = self.extra_slice(id).len_usize();
         return id while n == 0usize;
@@ -255,12 +279,13 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
                             amount,
                             inner_depth,
                             .path = nested_path,
+                            .local = local,
                         )!
                         .raw_u32();
             }
             words.try_push(word)!;
         }
-        self.try_intern(tag, 0u32, words.as_slice())
+        self.try_intern(tag, 0u32, words.as_slice(), .local = local)
     }
 
     -- Import a type into a binder that already owns runtime slots. The
@@ -268,18 +293,21 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
     -- term has been built. Reuse the ordinary rewrite for atom identity,
     -- global folding and inherited binders.
     pub fn try_rebase_runtime(
-        *self, ty: TypeRef, prefix: Slice<RuntimeAtom>,
+        *self,
+        ty: TypeRef,
+        prefix: Slice<RuntimeAtom>,
+        .local: ?*PoolLocal = null,
     ) -> !AllocErr TypeRef
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
         return error AllocErr.InvalidLayout while prefix.len() > 65_536usize;
-        var map = Rewrite<A, alloc>.new(false);
+        var map = Rewrite<A, alloc>.new(false, .local = local);
         map.atoms.try_extend_from_slice(prefix)!;
         let core = map.run(self, ty, Slice<TypeRef>.empty(), 0u32)!;
         TypeRef.with_env(core, self.try_intern_env(map.atoms.as_slice())!)
@@ -294,16 +322,17 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         .receiver: ?Tuple<DeclId, TypeRef> = null,
         .under: u32 = 0u32,
         .open_function: bool = false,
+        .local: ?*PoolLocal = null,
     ) -> !AllocErr TypeRef
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
-        var map = Rewrite<A, alloc>.new(false);
+        var map = Rewrite<A, alloc>.new(false, .local = local);
 
         -- An outer callable without its own generic frame uses the caller's
         -- slots. Nested function types still introduce their own binder.
@@ -311,22 +340,32 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         TypeRef.with_env(core, self.try_intern_env(map.atoms.as_slice())!)
     }
 
-    pub fn subst_term(*self, core: TermId, args: Slice<TypeRef>) -> !DecideAllocErr(alloc) TypeRef
+    pub fn subst_term(
+        *self,
+        core: TermId,
+        args: Slice<TypeRef>,
+        .local: ?*PoolLocal = null,
+    ) -> !DecideAllocErr(alloc) TypeRef
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_instantiate(TypeRef.pure_core(core), args))
+        deliver_alloc<alloc>(self.try_instantiate(TypeRef.pure_core(core), args, .local = local))
     }
 
-    pub fn try_subst_type_ref(*self, ty: TypeRef, theta: RuntimeEnvId) -> !AllocErr TypeRef
+    pub fn try_subst_type_ref(
+        *self,
+        ty: TypeRef,
+        theta: RuntimeEnvId,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr TypeRef
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.bindings_view(), self.intern_view(), .heap, .external)
@@ -346,22 +385,27 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             }
             if a.kind == RuntimeAtomKind.global_singleton or duplicate {
                 let empty = Vec<TypeRef, .A = A, .allocator = alloc>.new();
-                return self.try_instantiate(sub, empty.as_slice());
+                return self.try_instantiate(sub, empty.as_slice(), .local = local);
             }
         }
         sub
     }
 
-    pub fn subst_type_ref(*self, ty: TypeRef, theta: RuntimeEnvId) -> !DecideAllocErr(alloc) TypeRef
+    pub fn subst_type_ref(
+        *self,
+        ty: TypeRef,
+        theta: RuntimeEnvId,
+        .local: ?*PoolLocal = null,
+    ) -> !DecideAllocErr(alloc) TypeRef
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_subst_type_ref(ty, theta))
+        deliver_alloc<alloc>(self.try_subst_type_ref(ty, theta, .local = local))
     }
 
     pub fn try_canonicalize_open_key(
@@ -371,16 +415,17 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         ordinary: Slice<?TypeRef>,
         signature: TypeRef,
         domains: Slice<TypeRef>,
+        .local: ?*PoolLocal = null,
     ) -> !AllocErr Tuple<OpenInstanceKey, RuntimeEnvId>
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
-        var map = Rewrite<A, alloc>.new(true);
+        var map = Rewrite<A, alloc>.new(true, .local = local);
         let empty = decl.slice(0usize, 0usize).unwrap();
         var words = Vec<u32, .A = A, .allocator = alloc>.new();
 
@@ -424,16 +469,19 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         ordinary: Slice<?TypeRef>,
         signature: TypeRef,
         domains: Slice<TypeRef>,
+        .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) Tuple<OpenInstanceKey, RuntimeEnvId>
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.bindings_view(), self.intern_view(), .heap, .external)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_canonicalize_open_key(owner, decl, ordinary, signature, domains))
+        deliver_alloc<alloc>(
+            self.try_canonicalize_open_key(owner, decl, ordinary, signature, domains, .local = local),
+        )
     }
 }
 

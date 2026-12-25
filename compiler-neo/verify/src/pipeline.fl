@@ -542,7 +542,7 @@ fn find_impl_entry(
     }
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
-        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+        let lane = luna_fcu.impl_source_lane(k);
         for pass in 0usize..3usize {
             let bucket = when {
                 pass
@@ -609,7 +609,7 @@ fn check_impl_subst_read_only(
                 .either(_, _) => return false,
                 .satisfies(subj_t, req_trait) => {
                     continue while req_trait != trait_decl;
-                    let elem = fc.pool.subst_term(subj_t, subst);
+                    let elem = fc.pool.subst_term(subj_t, subst, .local = pt.pool_local);
                     return false while not trait_method_is_read_only(
                         pt,
                         overlay,
@@ -633,9 +633,9 @@ fn check_impl_subst_read_only(
                     for k in 0usize..n.as(usize) {
                         let w? = fc.pool.extra_word(head_t, 2usize + k) else { return false; }
                         let arg_t? = luna_pool.TermId.from_raw(w) else { return false; }
-                        req_args.push(fc.pool.subst_term(arg_t, subst));
+                        req_args.push(fc.pool.subst_term(arg_t, subst, .local = pt.pool_local));
                     }
-                    let elem = fc.pool.subst_term(subj_t, subst);
+                    let elem = fc.pool.subst_term(subj_t, subst, .local = pt.pool_local);
                     return false while not trait_method_is_read_only(
                         pt,
                         overlay,
@@ -1053,8 +1053,8 @@ fn default_trait_site_is_read_only(
     true
 }
 
-fn is_impl_decl(fc: *Fcu, lane: u8, cand: DeclId) -> bool {
-    return fc.impl_index.unique_row(cand).is_some() while lane == 0u8;
+fn is_impl_decl(fc: *Fcu, lane: u32, cand: DeclId) -> bool {
+    return fc.impl_index.unique_row(cand).is_some() while lane == 0u32;
     if fc.mapped_candidates(lane) is rows! do {
         return rows.impl_range(cand).is_some();
     }
@@ -1133,7 +1133,7 @@ fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
         (img.lane.*, base, base.saturating_add(clamped))
     } else if fc.decls.local_index(member).is_some() {
         let base = fc.decls.first_local();
-        (0u8, base, base.saturating_add(fc.decls.len().as(u32)))
+        (0u32, base, base.saturating_add(fc.decls.len().as(u32)))
     } else {
         return null;
     }

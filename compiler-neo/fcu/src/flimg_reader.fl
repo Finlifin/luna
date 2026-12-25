@@ -29,7 +29,7 @@ use std.sync.{AtomicU64, OnceLock}
 pub struct MappedFlimg {
     pub header: FlimgHeader,
     mapping: MappedBytes,
-    pub lane: u8 = 255u8,
+    pub lane: u32 = u32.MAX,
     pub image_idx: u32 = u32.MAX,
     pub term_base: u32 = 0u32,
     pub decl_base: u32 = 0u32,

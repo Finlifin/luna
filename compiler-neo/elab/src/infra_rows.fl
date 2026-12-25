@@ -55,7 +55,7 @@ impl:rows Binder {
                 _ => return error ElabErr.BudgetExhausted,
             }
         }
-        pool.try_bound(self.frames.*, index, sort)! {
+        pool.try_bound(self.frames.*, index, sort, .local = self.pool_local.*)! {
             _ => return error ElabErr.BudgetExhausted,
         }
     }
@@ -91,7 +91,10 @@ impl:rows Binder {
                     continue while bound.slot != idx;
                     let n = bound.value;
                     if n >= i32.MIN.as(i128) and n <= i32.MAX.as(i128) {
-                        return self.fc.*.pool.alloc_term(RawTermTag.val_int, n.as(i32)'bitvec.as(u32));
+                        return self
+                            .fc.*
+                            .pool
+                            .alloc_term(RawTermTag.val_int, n.as(i32)'bitvec.as(u32), .local = self.pool_local.*);
                     }
                     return literals.wide_integer(self.fc.*, n.unsigned_abs(), n < 0i128);
                 }
@@ -126,7 +129,7 @@ impl:rows Binder {
             if self.quote_captures.* is captures? do {
                 captures.include(pos, idx);
             }
-            return self.fc.*.pool.try_bound(self.frames.*, slot, sort)! {
+            return self.fc.*.pool.try_bound(self.frames.*, slot, sort, .local = self.pool_local.*)! {
                 _ => return error ElabErr.BudgetExhausted,
             }
         }
@@ -180,9 +183,10 @@ impl:rows Binder {
             }
         }
         let pair = [row.raw_u32(), inner.raw_u32()];
-        let term = pool.intern(RawTermTag.deferred_error_result, 0u32, pair.as_slice());
+        let term =
+            pool.intern(RawTermTag.deferred_error_result, 0u32, pair.as_slice(), .local = self.pool_local.*);
         return term while known.is_empty();
-        pool.error_result(term, known.as_slice())
+        pool.error_result(term, known.as_slice(), .local = self.pool_local.*)
     }
 
     fn recipe(
@@ -287,7 +291,11 @@ impl:rows Binder {
                                 .ok_or(ElabErr.InvalidType)!;
                         return literals
                             .wide_integer(fc, result.as(u128), false) while result > i32.MAX.as(u64);
-                        return fc.pool.alloc_term(RawTermTag.val_int, result.as(u32));
+                        return fc.pool.alloc_term(
+                            RawTermTag.val_int,
+                            result.as(u32),
+                            .local = self.pool_local.*,
+                        );
                     }
                 }
 
@@ -457,17 +465,18 @@ impl:rows Binder {
                         parent_inputs.as_slice(),
                         .receiver = (parent, subject),
                         .under = level,
+                        .local = self.pool_local.*,
                     )
                     .unwrap();
             if level == 0u32 or method_subst.is_empty() {
                 outer.core
             } else {
-                fc.pool.try_instantiate(outer, method_subst.as_slice()).unwrap().core
+                fc.pool.try_instantiate(outer, method_subst.as_slice(), .local = self.pool_local.*).unwrap().core
             }
         } else if method_subst.is_empty() {
             raw_domain
         } else {
-            fc.pool.subst_term(raw_domain, method_subst.as_slice()).core
+            fc.pool.subst_term(raw_domain, method_subst.as_slice(), .local = self.pool_local.*).core
         }
 
         return error ElabErr.InvalidType while is_view and domain != TermId.ty_memory_view;
@@ -509,7 +518,7 @@ impl:rows Binder {
         for j in 0usize..args.len() {
             words.push(args.get(j).unwrap().raw_u32());
         }
-        fc.pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice())
+        fc.pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice(), .local = self.pool_local.*)
     }
 }
 

@@ -5,7 +5,7 @@
 -}
 use flimg.FlimgErr;
 use flimg_reader.{MappedFlimg, uint}
-use flimg_terms.{TermPlan, decode_term}
+use flimg_terms.{TermPlan, decode_term_in}
 use flimg_writer.Section;
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyIr, BodyWordSink}
@@ -192,7 +192,7 @@ impl BodySection {
 pub struct MappedBody {
     pub words: ReadView,
     dictionary: ReadView,
-    lane: u8,
+    image_idx: u32,
 }
 
 derive Clone, Copy for MappedBody;
@@ -213,7 +213,7 @@ impl MappedBody {
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: usize,
     ) -> !FlimgErr SymId where A :- Allocator, quote a: lift *A {
-        pool.mapped_symbol(self.lane, self.word(index)!).ok_or(FlimgErr.InvalidHandle)
+        pool.mapped_symbol_in(self.image_idx, self.word(index)!).ok_or(FlimgErr.InvalidHandle)
     }
 
     pub fn local_name(
@@ -271,7 +271,7 @@ impl MappedBody {
             let x = uint(self.dictionary, offset + 4usize, 4usize).as(u32);
             let y = uint(self.dictionary, offset + 8usize, 4usize).as(u32);
             let payload = if kind == RuntimeAtomKind.rigid_param {
-                pool.mapped_decl(self.lane, x).ok_or(FlimgErr.InvalidHandle)!.raw_u32()
+                pool.mapped_decl_in(self.image_idx, x).ok_or(FlimgErr.InvalidHandle)!.raw_u32()
             } else {
                 x
             }
@@ -297,7 +297,7 @@ impl MappedBody {
         let n = self.expr_count()!;
         return error FlimgErr.InvalidHandle while index >= n;
         let raw = self.word(32usize + 3usize * n + index)!;
-        let core = decode_term(pool, self.lane, raw)!;
+        let core = decode_term_in(pool, self.image_idx, raw)!;
         let k = self.word(7usize)!;
         return TypeRef.pure_core(core) while k == 0u32;
         return error FlimgErr.InvalidRecord while k.as(usize) != n;
@@ -323,7 +323,7 @@ impl:body_access MappedFlimg {
         let data = self.view(.body_index_and_ir, offset.as(usize), len)!;
         let words = data.slice(0usize, stream).ok_or(FlimgErr.InvalidRecord)!;
         let envs = data.slice(stream, len).ok_or(FlimgErr.InvalidRecord)!;
-        let result = MappedBody { words: words, dictionary: envs, lane: self.lane.* }
+        let result = MappedBody { words: words, dictionary: envs, image_idx: self.image_idx.* }
         let magic = result.word(0usize)!;
         let owner = result.word(1usize)!;
         return error FlimgErr.InvalidRecord while magic != 0x42495234u32 or owner != index;

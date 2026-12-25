@@ -669,7 +669,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         let resolved = unit.body.body.instance_type(
                             fc.pool, ty(declared), unit.subst.as_slice(),
                         ).ok_or(ElabErr.InvalidType)!;
-                        let expected = sigs.normalize_instance_type<fc>(self.input.*, unit, resolved, 0u32)!;
+                        let expected =
+                            sigs
+                                .normalize_instance_type<
+                                    fc>(self.input.*, unit, resolved, 0u32, .local = self.pt.*.pool_local)!;
                         let local = unit.body.body.locals_slice()
                             .get(slot.local.index()).ok_or(ElabErr.InvalidType)!;
                         return error ElabErr.InvalidType while slot.ty != expected.core or local.ty != expected;
@@ -1167,7 +1170,7 @@ pub fn elaborate_contract(
     .abstract_scalars: bool = false,
 ) -> #emit_diag !ElabErr void where quote fc: *Fcu {
     let owner = input.owner(unit.owner.*).ok_or(ElabErr.InvalidDeclaration)!;
-    sigs.bind_parameters<fc>(input, unit)!;
+    sigs.bind_parameters<fc>(input, unit, .local = pt.pool_local)!;
     var state = Expressions<fc, RuntimeOwner> {
         pt: pt,
         input: input,

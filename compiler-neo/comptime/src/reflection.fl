@@ -255,7 +255,7 @@ impl:reflection Vm {
             let fn_term = if mut_input.is_arena_handle() {
                 let obj = self.arena.row(mut_input)!;
                 return error ComptimeErr.InvalidValue while obj.kind != ArenaObjKind.FUNCTION;
-                self.pool.*.alloc_term(RawTermTag.val_fn_nullary, obj.aux)
+                self.pool.*.alloc_term(RawTermTag.val_fn_nullary, obj.aux, .local = self.pool_local.*)
             } else {
                 let id? = mut_input.as_term_id() else { return error ComptimeErr.InvalidValue; }
                 let pool = self.pool.*;
@@ -563,7 +563,7 @@ impl:reflection Vm {
         let pool = self.pool.*;
         if v.as_abstract_param() is site? do {
             return error ComptimeErr.InvalidValue while site >= 0x8000_0000u32;
-            return pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32 + site);
+            return pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32 + site, .local = self.pool_local.*);
         }
         let id? = v.as_term_id() else { return error ComptimeErr.InvalidValue; }
         return error ComptimeErr.InvalidValue while not pool.contains(id) or pool.sort(id) != .ty;
@@ -615,11 +615,11 @@ impl:reflection Vm {
         }
 
         let pool = self.pool.*;
-        let bare = pool.intern_checked(RawTermTag.function, 0u32, words.as_slice())! {
+        let bare = pool.intern_checked(RawTermTag.function, 0u32, words.as_slice(), .local = self.pool_local.*)! {
             _ => return error ComptimeErr.InvalidValue,
         }
         let result = if is_unsafe {
-            pool.alloc_term(RawTermTag.unsafe_function, bare.raw_u32())
+            pool.alloc_term(RawTermTag.unsafe_function, bare.raw_u32(), .local = self.pool_local.*)
         } else {
             bare
         }
@@ -635,7 +635,7 @@ impl:reflection Vm {
         return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.OPTIONAL
             or row.count != 1usize;
         let sym = self.index_of(self.arena.field(opt, 0usize)!)!;
-        self.pool.*.alloc_term(RawTermTag.val_symbol, sym)
+        self.pool.*.alloc_term(RawTermTag.val_symbol, sym, .local = self.pool_local.*)
     }
 
     fn impl_opt_str(*self, v: ComptimeVal) -> !ComptimeErr TermId {
@@ -647,7 +647,7 @@ impl:reflection Vm {
         return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.OPTIONAL
             or row.count != 1usize;
         let sym = self.index_of(self.arena.field(opt, 0usize)!)!;
-        self.pool.*.alloc_term(RawTermTag.val_str, sym)
+        self.pool.*.alloc_term(RawTermTag.val_str, sym, .local = self.pool_local.*)
     }
 
     fn impl_opt_type(*self, v: ComptimeVal) -> !ComptimeErr TermId {
@@ -669,7 +669,7 @@ impl:reflection Vm {
         for k in 0usize..items.len() {
             words.push(items[k].*.raw_u32());
         }
-        self.pool.*.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+        self.pool.*.intern(RawTermTag.val_nominal, 0u32, words.as_slice(), .local = self.pool_local.*)
     }
 
     fn build_impl(
@@ -697,7 +697,7 @@ impl:reflection Vm {
                 }
             }
             return ComptimeVal.null_of(out_ty) while not valid or site >= 0x8000_0000u32;
-            pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32 + site)
+            pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32 + site, .local = self.pool_local.*)
         } else {
             let t? = target_val.as_term_id() else { return ComptimeVal.null_of(out_ty); }
             return ComptimeVal.null_of(out_ty) while not pool.contains(t) or pool.sort(t) != .ty;
@@ -763,7 +763,7 @@ impl:reflection Vm {
                     or psrow.count != 4usize;
                 let pn = self.index_of(self.arena.field(pv, 0usize)!)!;
                 let pt = self.impl_type_term(self.arena.field(pv, 1usize)!)!;
-                pnames.push(pool.alloc_term(RawTermTag.val_symbol, pn));
+                pnames.push(pool.alloc_term(RawTermTag.val_symbol, pn, .local = self.pool_local.*));
                 ptypes.push(pt);
             }
 
@@ -784,7 +784,7 @@ impl:reflection Vm {
             for b in 0usize..tb_count {
                 let bn = self.index_of(self.arena.field(tbn_list, b)!)!;
                 let bv = self.impl_type_term(self.arena.field(tbv_list, b)!)!;
-                tb_names.push(pool.alloc_term(RawTermTag.val_symbol, bn));
+                tb_names.push(pool.alloc_term(RawTermTag.val_symbol, bn, .local = self.pool_local.*));
                 tb_vals.push(bv);
             }
 
@@ -797,8 +797,8 @@ impl:reflection Vm {
                     + is_variadic.select(32u32, 0u32);
             let fields =
                 [
-                    pool.alloc_term(RawTermTag.val_symbol, m_name),
-                    pool.alloc_term(RawTermTag.val_int, flags),
+                    pool.alloc_term(RawTermTag.val_symbol, m_name, .local = self.pool_local.*),
+                    pool.alloc_term(RawTermTag.val_int, flags, .local = self.pool_local.*),
                     abi_term,
                     ret_ty,
                     err_row,

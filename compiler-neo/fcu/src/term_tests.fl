@@ -119,7 +119,7 @@ fn open_image(pool: *SemanticPool, images: Slice<MappedFlimg>, path: str) -> !Fl
     }
     image.image_idx = handle.image_id;
     image.term_base = handle.term_base;
-    image.lane = if handle.image_id < 127u32 { 128u8 + handle.image_id.as(u8) } else { 255u8 }
+    image.lane = impl_index.MOUNTED_LANE_BASE + handle.image_id;
     image
 }
 
@@ -185,12 +185,12 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
         std.panic.assert(other matches null);
 
         let t = body.expr_type(pool.ref, 1usize)!;
-        std.panic.assert_eq(t.core, pool.mapped_term(img.lane, first).unwrap());
+        std.panic.assert_eq(t.core, pool.mapped_term_in(img.image_idx, first).unwrap());
         std.panic.assert_eq(pool.env_atom(t.env, 0usize), RuntimeAtom.local_slot(73u32));
         std.panic.assert_eq(t.env.raw_u32(), 2u32);
         images.push(img);
 
-        let upstream = pool.mapped_term(128u8, first).unwrap();
+        let upstream = pool.mapped_term_in(0u32, first).unwrap();
         std.panic.assert_eq(pool.tag_of(upstream), RawTermTag.optional);
         let ptr = TermId.from_raw(pool.data_of(upstream)).unwrap();
         std.panic.assert_eq(pool.data_of(ptr), TermId.ty_i32.raw_u32());
@@ -293,7 +293,7 @@ test mapped_signature_checks_large_anchored_payload_only_on_demand {
     }
     var consumer = Fcu.new(target);
     consumer.mount_upstream_flimg(path.as_str(), key).unwrap();
-    let image = consumer.image(128u8).unwrap();
+    let image = consumer.image(128u32).unwrap();
     let terms = image.section(.term_section);
     let first = image.section(.import_table).offset;
     let offset = terms.offset + 65536u64;
@@ -307,11 +307,11 @@ test mapped_signature_checks_large_anchored_payload_only_on_demand {
     publish_image(path.as_str(), corrupted.ref).unwrap();
     var changed = Fcu.new(target);
     changed.mount_upstream_flimg(path.as_str(), key).unwrap();
-    std.panic.assert(not changed.image(128u8).unwrap().is_verified(chunk));
+    std.panic.assert(not changed.image(128u32).unwrap().is_verified(chunk));
     std.panic.assert(changed.signature(owner) matches error FlimgErr.ChunkChecksumMismatch);
-    std.panic.assert(not changed.image(128u8).unwrap().is_verified(chunk));
+    std.panic.assert(not changed.image(128u32).unwrap().is_verified(chunk));
     let ty = consumer.signature(owner).unwrap().unwrap().term();
-    std.panic.assert(consumer.image(128u8).unwrap().is_verified(chunk));
+    std.panic.assert(consumer.image(128u32).unwrap().is_verified(chunk));
     std.panic.assert_eq(consumer.ref.pool.extra_word(ty, 49999usize), TermId.ty_u32.raw_u32());
     std.panic.assert_eq(consumer.ref.pool.local_term_count(), 64usize);
     std.fs.remove_file(path.as_str()).unwrap();

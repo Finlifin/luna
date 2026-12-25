@@ -15,7 +15,7 @@ use flimg_reader.MappedFlimg;
 use impl_index.FrozenImplIndex;
 use luna_base.StringPool;
 use luna_base.{CompilerDiag, TargetSpec}
-use luna_pool.SemanticPool;
+use luna_pool.{PoolLocal, SemanticPool}
 use std.mem.{Allocator, Box, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use std.sync.Mutex;
@@ -147,13 +147,16 @@ impl PathBlock {
     }
 }
 
--- Each worker owns one stack. Nested calls push independent edge marks.
+-- Each worker owns one stack and one exclusive lock-free pool slab cursor.
+-- Nested calls push independent edge marks. `PoolLocal` is affine (non-Copy)
+-- so it cannot be aliased across threads.
 pub struct PerThread where quote fcu: *Fcu {
     pub tid: u16,
     pub active_unit: ?AnalUnit,
     stack: Box<PathBlock>,
     depth: usize,
     observed: Vec<Observation>,
+    pub pool_local: PoolLocal,
 
     impl use engine.queries;
 }
@@ -166,6 +169,7 @@ impl PerThread<fcu> where quote fcu: *Fcu {
             stack: Box<PathBlock>.new(PathBlock.new()),
             depth: 0usize,
             observed: Vec<Observation>.new(),
+            pool_local: PoolLocal.new(),
         }
     }
 }

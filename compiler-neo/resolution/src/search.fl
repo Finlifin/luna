@@ -6,7 +6,7 @@
 use luna_base.{DeclId, ExtraSlice, StagePhase}
 use luna_body_ir.{BodyErr, BodyIrBuilder, BodyWitnessRecord, RuntimeDelivery}
 use luna_fcu.{Fcu, FlimgErr, ImplEntry, ImplRequirement}
-use luna_pool.{InferenceArena, TypeRef}
+use luna_pool.{InferenceArena, PoolLocal, TypeRef}
 use overlay.{Candidate, Candidates, ImplOverlay, WaitKey, abstract_head}
 use precision.Shape;
 use ptc.PtcSolver;
@@ -51,6 +51,7 @@ where
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     fuel: u32,
+    local: ?*PoolLocal = null,
     normalizer: ?*N = null,
 
     -- Counterexample candidate for resource case analysis, never evidence.

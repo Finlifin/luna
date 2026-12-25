@@ -99,7 +99,7 @@ where
     -- into the enclosing conjunction. Both share the original fuel.
     fn branch(
         *self,
-        lane: u8,
+        lane: u32,
         start: usize,
         end: usize,
         inputs: Slice<TypeRef>,
@@ -117,7 +117,7 @@ where
     -- Compare the substituted clause against complete caller facts,
     -- never a subtree of a disjunction. A non-identical obligation still
     -- goes through ordinary proof search with its own trial checkpoints.
-    fn caller_guard(*self, lane: u8, start: usize, stop: usize, inputs: Slice<TypeRef>) -> !TrialErr bool {
+    fn caller_guard(*self, lane: u32, start: usize, stop: usize, inputs: Slice<TypeRef>) -> !TrialErr bool {
         let pool = self.unit.*.pool;
         let facts = self.ptc.*.guards;
         var at = 0usize;
@@ -139,13 +139,13 @@ where
                 let instantiated: ImplRequirement = clause match {
                     .either(_, _) => clause,
                     .test_type(t, axis) => {
-                        let x = pool.subst_term(t, inputs);
+                        let x = pool.subst_term(t, inputs, .local = self.local.*);
                         return false while x.has_runtime_env();
                         .test_type(x.core, axis)
                     },
                     .equal(a, b) or .unequal(a, b) => {
-                        let x = pool.subst_term(a, inputs);
-                        let y = pool.subst_term(b, inputs);
+                        let x = pool.subst_term(a, inputs, .local = self.local.*);
+                        let y = pool.subst_term(b, inputs, .local = self.local.*);
                         return false while x.has_runtime_env() or y.has_runtime_env();
                         if clause matches .equal(_, _) {
                             ImplRequirement.equal(x.core, y.core)
@@ -173,7 +173,7 @@ where
 
     fn conjunction(
         *self,
-        lane: u8,
+        lane: u32,
         start: usize,
         end: usize,
         inputs: Slice<TypeRef>,
@@ -464,16 +464,19 @@ where
                     ...,
                 } => return .blocked { wait_key: wait_key, observed_gen: observed_gen },
 
-                .no_matching_impl => return associated.preserve(self.unit.*, current.ref),
+                .no_matching_impl =>
+                    return associated.preserve(self.unit.*, current.ref, .local = self.local.*),
                 .budget_exceeded => return .budget_exceeded,
                 _ => return .selection_failed(pick.outcome),
             }
 
             let e? = pick.entry else { return .not_found; }
-            return associated.preserve(self.unit.*, current.ref) while current.index >= e.assoc_types.len_usize();
+            return associated
+                .preserve(self.unit.*, current.ref, .local = self.local.*) while current.index
+                >= e.assoc_types.len_usize();
             if associated.witness_layer(record.kind) is winner_layer? do {
                 if self.has_specialization_override(query, e, winner_layer) {
-                    return associated.preserve(self.unit.*, current.ref);
+                    return associated.preserve(self.unit.*, current.ref, .local = self.local.*);
                 }
             }
             let slot = e.assoc_types.start_usize() + current.index;
@@ -486,7 +489,7 @@ where
             }
 
             return .not_found while vacant;
-            let result = self.unit.*.pool.subst_term(term, pick.inputs.as_slice());
+            let result = self.unit.*.pool.subst_term(term, pick.inputs.as_slice(), .local = self.local.*);
             return .normalized(
                 result,
             ) while self.unit.*.pool.tag_of(result.core) != luna_pool.RawTermTag.associated_type;
@@ -496,7 +499,9 @@ where
             }
 
             path.push(result);
-            let next? = associated.decode(self.unit.*, result) else { return .not_found; }
+            let next? = associated.decode(self.unit.*, result, .local = self.local.*) else {
+                return .not_found;
+            }
             current = next;
         }
         solver.AssocOutcome.budget_exceeded
@@ -526,7 +531,7 @@ where
             .failure(
                 .no_matching_impl,
             ) while not (tag matches .nominal or .nominal_nullary or .normal_form_type);
-        let repr = fields.representation(unit, query.subject)! {
+        let repr = fields.representation(unit, query.subject, .local = self.local.*)! {
             .BudgetExceeded => return search.Choice.failure(.budget_exceeded),
             _ => return search.Choice.failure(.no_matching_impl),
         }
@@ -608,7 +613,7 @@ where
             let member? = DeclId.new(pool.extra_word(id, 1usize).unwrap()) else {
                 return .rigid_projection(current);
             }
-            let subject? = associated.project(pool, current, 2usize) else {
+            let subject? = associated.project(pool, current, 2usize, .local = self.local.*) else {
                 return .rigid_projection(current);
             }
             let iface_argc = pool.extra_word(id, 3usize).unwrap().as(usize);
@@ -632,14 +637,14 @@ where
 
             var iface_args = Vec<TypeRef>.new();
             for i in 0usize..iface_argc {
-                let arg? = associated.project(pool, current, 5usize + i) else {
+                let arg? = associated.project(pool, current, 5usize + i, .local = self.local.*) else {
                     return .rigid_projection(current);
                 }
                 iface_args.push(arg);
             }
             var call_args = Vec<TypeRef>.new();
             for i in 0usize..call_argc {
-                let arg? = associated.project(pool, current, 5usize + iface_argc + i) else {
+                let arg? = associated.project(pool, current, 5usize + iface_argc + i, .local = self.local.*) else {
                     return .rigid_projection(current);
                 }
                 call_args.push(arg);
@@ -683,7 +688,7 @@ where
                 err => return .selection_failed(.invalid_image(err)),
             }
             return .rigid_projection(current) while vacant;
-            let resolved_fn = selected_pool.subst_term(term, pick.inputs.as_slice());
+            let resolved_fn = selected_pool.subst_term(term, pick.inputs.as_slice(), .local = self.local.*);
             let fn_tag = selected_pool.tag_of(resolved_fn.core);
             return .rigid_projection(
                 current,
@@ -715,7 +720,7 @@ where
             if fn_tag == luna_pool.RawTermTag.val_fn {
                 let cap_count = selected_pool.extra_word(resolved_fn.core, 1usize).unwrap().as(usize);
                 for i in 0usize..cap_count {
-                    let cap? = associated.project(selected_pool, resolved_fn, 2usize + i) else {
+                    let cap? = associated.project(selected_pool, resolved_fn, 2usize + i, .local = self.local.*) else {
                         return .rigid_projection(current);
                     }
                     captures.push(cap);
@@ -729,22 +734,22 @@ where
                 if captures.is_empty() {
                     TypeRef.pure_core(body)
                 } else {
-                    selected_pool.subst_term(body, captures.as_slice())
+                    selected_pool.subst_term(body, captures.as_slice(), .local = self.local.*)
                 }
             } else if captures.is_empty() {
-                selected_pool.subst_term(body, call_args.as_slice())
+                selected_pool.subst_term(body, call_args.as_slice(), .local = self.local.*)
             } else {
                 var lifted = Vec<TypeRef>.new();
                 for i in 0usize..call_args.len() {
                     let arg = call_args.get(i).unwrap();
                     return .rigid_projection(current) while arg.has_runtime_env();
-                    let t = selected_pool.try_lift_under_binders(arg.core, 1u32)! {
+                    let t = selected_pool.try_lift_under_binders(arg.core, 1u32, .local = self.local.*)! {
                         _ => return .selection_failed(.allocation_failed),
                     }
                     lifted.push(TypeRef.pure_core(t));
                 }
-                let body_type = selected_pool.subst_term(body, lifted.as_slice());
-                selected_pool.subst_term(body_type.core, captures.as_slice())
+                let body_type = selected_pool.subst_term(body, lifted.as_slice(), .local = self.local.*);
+                selected_pool.subst_term(body_type.core, captures.as_slice(), .local = self.local.*)
             }
             current = next;
         }
@@ -758,7 +763,7 @@ where
         let resolved = if unit.pool.tag_of(value.core) == luna_pool.RawTermTag.associated_type_call {
             self.normalize_associated_call(value, depth)
         } else {
-            let projection? = associated.decode(unit, value) else {
+            let projection? = associated.decode(unit, value, .local = self.local.*) else {
                 return .selection_failed(.invalid_image(.InvalidRecord));
             }
             self.normalize_in(projection, null, depth)
@@ -797,7 +802,7 @@ where
             let inner = TermId.from_raw(pool.data_of(current)).unwrap();
             let next = self.normalize_comptime_calls(inner, depth + 1u32)!;
             if next != inner {
-                current = pool.try_alloc_term(tag, next.raw_u32())! {
+                current = pool.try_alloc_term(tag, next.raw_u32(), .local = self.local.*)! {
                     _ => return error TrialErr.Allocation,
                 }
             }
@@ -820,7 +825,7 @@ where
                     words.push(w);
                 }
                 if changed {
-                    current = pool.try_intern(tag, 0u32, words.as_slice())! {
+                    current = pool.try_intern(tag, 0u32, words.as_slice(), .local = self.local.*)! {
                         _ => return error TrialErr.Allocation,
                     }
                 }
@@ -861,7 +866,7 @@ where
     -- before testing the candidate's type, equality or trait predicate.
     fn requirement_term(*self, term: TermId, inputs: Slice<TypeRef>, depth: u32) -> !TrialErr TypeRef {
         let unit = self.unit.*;
-        var value = unit.pool.subst_term(term, inputs);
+        var value = unit.pool.subst_term(term, inputs, .local = self.local.*);
         if self.normalizer.*.is_some() {
             let reduced = self.normalize_comptime_calls(value.core, 0u32)!;
             if reduced != value.core {

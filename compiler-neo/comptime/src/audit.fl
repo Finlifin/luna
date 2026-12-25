@@ -5,7 +5,7 @@
 -}
 use arena.{ArenaObjKind, ComptimeArena}
 use engine.ComptimeErr;
-use luna_pool.{RawTermTag, SemanticPool, TermId, data_is_term}
+use luna_pool.{PoolLocal, RawTermTag, SemanticPool, TermId, data_is_term}
 use std.collections.{HashMap, HashSet}
 use std.mem.Allocator;
 use std.prelude.*;
@@ -14,6 +14,7 @@ use val.ComptimeVal;
 struct Boundary where A :- Allocator, quote alloc: lift *A {
     arena: *ComptimeArena<.A = A, .allocator = alloc>,
     pool: *SemanticPool,
+    local: ?*PoolLocal = null,
     seen: HashSet<TermId>,
     valid: HashSet<ComptimeVal>,
     saved: HashMap<ComptimeVal, TermId>,
@@ -23,10 +24,12 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn new(
         pool: *SemanticPool,
         arena: *ComptimeArena<.A = A, .allocator = alloc>,
-    ) -> &union_view(pool, arena) Self {
+        .local: ?*PoolLocal = null,
+    ) -> &union_view(pool, arena, local'reach) Self {
         Self {
             pool: pool,
             arena: arena,
+            local: local,
             seen: HashSet<TermId>.new(),
             valid: HashSet<ComptimeVal>.new(),
             saved: HashMap<ComptimeVal, TermId>.new(),
@@ -128,18 +131,18 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let domain = value.null_type().unwrap_or(ty);
             return error ComptimeErr.InvalidValue while self.pool.*.tag_of(domain) != RawTermTag.optional;
 
-            return self.pool.*.alloc_term(RawTermTag.val_opt_none, domain.raw_u32());
+            return self.pool.*.alloc_term(RawTermTag.val_opt_none, domain.raw_u32(), .local = self.local.*);
         }
         if value.as_char() is ch? do {
-            return self.pool.*.alloc_term(RawTermTag.val_char, ch);
+            return self.pool.*.alloc_term(RawTermTag.val_char, ch, .local = self.local.*);
         }
 
         if value.as_f64_bits() is bits? do {
-            return self.arena.*.freeze_double(self.pool.*, bits);
+            return self.arena.*.freeze_double(self.pool.*, bits, .local = self.local.*);
         }
 
         if self.arena.*.int_value(value) is n? do {
-            return self.arena.*.freeze_int(self.pool.*, n);
+            return self.arena.*.freeze_int(self.pool.*, n, .local = self.local.*);
         }
 
         if value.narrow_kind() is k? do {
@@ -150,7 +153,7 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 _ => return error ComptimeErr.InvalidValue,
             }
 
-            return self.pool.*.alloc_term(tag, value.raw32());
+            return self.pool.*.alloc_term(tag, value.raw32(), .local = self.local.*);
         }
         return error ComptimeErr.EscapingReference while not value.is_arena_handle();
 
@@ -169,12 +172,17 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let child = self.arena.*.field(value, 0usize)!;
             let frozen = self.freeze(child, obj.ty, depth + 1usize)!;
             let fields = [TermId.ty_any.raw_u32(), 0u32, 2u32, obj.ty.raw_u32(), frozen.raw_u32()];
-            return self.pool.*.intern(RawTermTag.val_nominal, 0u32, fields.as_slice());
+            return self.pool.*.intern(RawTermTag.val_nominal, 0u32, fields.as_slice(), .local = self.local.*);
         }
         let mut_ty = obj.ty;
         var words = Vec<u32>.new();
         let tag = obj.kind.raw match {
-            7u8 => return self.arena.*.freeze_double(self.pool.*, self.arena.*.bits64(value)!),
+            7u8 =>
+                return self.arena.*.freeze_double(
+                    self.pool.*,
+                    self.arena.*.bits64(value)!,
+                    .local = self.local.*,
+                ),
             5u8 or 6u8 or 8u8 or 9u8 or 19u8 => {
                 words.push(obj.aux);
 
@@ -189,9 +197,9 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 }
             },
 
-            10u8 => return self.pool.*.alloc_term(RawTermTag.val_str, obj.aux),
-            25u8 => return self.pool.*.alloc_term(RawTermTag.val_symbol, obj.aux),
-            26u8 => return self.pool.*.alloc_term(RawTermTag.val_fn_nullary, obj.aux),
+            10u8 => return self.pool.*.alloc_term(RawTermTag.val_str, obj.aux, .local = self.local.*),
+            25u8 => return self.pool.*.alloc_term(RawTermTag.val_symbol, obj.aux, .local = self.local.*),
+            26u8 => return self.pool.*.alloc_term(RawTermTag.val_fn_nullary, obj.aux, .local = self.local.*),
             11u8..=13u8 or 15u8 => {
                 words.push(mut_ty.raw_u32());
                 words.push(obj.aux);
@@ -250,10 +258,10 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             for i in 0usize..obj.width {
                 extra.push(self.arena.*.data.get(obj.words + i).unwrap());
             }
-            let bits = self.pool.*.intern(RawTermTag.val_bitvec, 0u32, extra.as_slice());
+            let bits = self.pool.*.intern(RawTermTag.val_bitvec, 0u32, extra.as_slice(), .local = self.local.*);
             words.push(bits.raw_u32());
         }
-        let result = self.pool.*.intern(tag, 0u32, words.as_slice());
+        let result = self.pool.*.intern(tag, 0u32, words.as_slice(), .local = self.local.*);
         let _ = self.saved.try_insert(value, result)! {
             _ => return error ComptimeErr.AllocationFailed,
         }

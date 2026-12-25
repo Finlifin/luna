@@ -470,34 +470,6 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         image.disk_decl(live.raw_u32())
     }
 
-    -- Legacy u8-lane shims for downstream readers not yet migrated to `image_id: u32`.
-    pub fn mapped_term(*self, lane: u8, disk: u32) -> ?TermId = self.try_mapped_term(lane, disk).ok();
-
-    pub fn try_mapped_term(*self, lane: u8, disk: u32) -> !PoolErr TermId {
-        return error PoolErr.InvalidLane while lane < 128u8 or lane == 255u8;
-        self.try_mapped_term_in((lane - 128u8).as(u32), disk)
-    }
-
-    pub fn mapped_decl(*self, lane: u8, disk: u32) -> ?DeclId {
-        return null while lane < 128u8 or lane == 255u8;
-        self.mapped_decl_in((lane - 128u8).as(u32), disk)
-    }
-
-    pub fn mapped_symbol(*self, lane: u8, disk: u32) -> ?SymId {
-        return null while lane < 128u8 or lane == 255u8;
-        self.mapped_symbol_in((lane - 128u8).as(u32), disk)
-    }
-
-    pub fn disk_symbol(*self, lane: u8, live: SymId) -> ?u32 {
-        return null while lane < 128u8 or lane == 255u8;
-        self.disk_symbol_in((lane - 128u8).as(u32), live)
-    }
-
-    pub fn disk_decl(*self, lane: u8, live: DeclId) -> ?u32 {
-        return null while lane < 128u8 or lane == 255u8;
-        self.disk_decl_in((lane - 128u8).as(u32), live)
-    }
-
     -- O(log M) / single-image anchored dedup: structural prefix terms already
     -- hit the unified shard table in O(1). Anchored rows belong to the unique
     -- mounted image owning `max(max_decl_image, max_mounted_term_image)`.
@@ -710,34 +682,50 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     }
 
     ^attrs.compilation.inline_always
-    pub fn try_alloc_term(*self, tag: RawTermTag, payload: u32) -> !AllocErr TermId
+    pub fn try_alloc_term(
+        *self,
+        tag: RawTermTag,
+        payload: u32,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
                 and system(),
     {
-        self.try_intern(tag, payload, Slice<u32>.empty())
+        self.try_intern(tag, payload, Slice<u32>.empty(), .local = local)
     }
 
-    pub fn alloc_term(*self, tag: RawTermTag, payload: u32) -> !DecideAllocErr(alloc) TermId
+    pub fn alloc_term(
+        *self,
+        tag: RawTermTag,
+        payload: u32,
+        .local: ?*PoolLocal = null,
+    ) -> !DecideAllocErr(alloc) TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_alloc_term(tag, payload))
+        deliver_alloc<alloc>(self.try_alloc_term(tag, payload, .local = local))
     }
 
-    pub fn try_application(*self, tag: RawTermTag, head: DeclId, args: Slice<TermId>) -> !AllocErr TermId
+    pub fn try_application(
+        *self,
+        tag: RawTermTag,
+        head: DeclId,
+        args: Slice<TermId>,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(args, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
@@ -745,10 +733,10 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     {
         if args.is_empty() {
             if tag == RawTermTag.nominal {
-                return self.try_alloc_term(RawTermTag.nominal_nullary, head.raw_u32());
+                return self.try_alloc_term(RawTermTag.nominal_nullary, head.raw_u32(), .local = local);
             }
             if tag == RawTermTag.trait_object {
-                return self.try_alloc_term(RawTermTag.trait_object_nullary, head.raw_u32());
+                return self.try_alloc_term(RawTermTag.trait_object_nullary, head.raw_u32(), .local = local);
             }
         }
         let mut_words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(args.len() + 2usize)!;
@@ -757,7 +745,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         for i in 0usize..args.len() {
             mut_words.try_push(args[i].*.raw_u32())!;
         }
-        self.try_intern(tag, 0u32, mut_words.as_slice())
+        self.try_intern(tag, 0u32, mut_words.as_slice(), .local = local)
     }
 
     pub fn application(
@@ -765,16 +753,17 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         tag: RawTermTag,
         head: DeclId,
         args: Slice<TermId>,
+        .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(args, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_application(tag, head, args))
+        deliver_alloc<alloc>(self.try_application(tag, head, args, .local = local))
     }
 
     pub fn code_expr_is_unsafe(*self, id: TermId) -> bool {

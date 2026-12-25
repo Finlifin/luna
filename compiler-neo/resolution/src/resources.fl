@@ -277,13 +277,15 @@ where
         let raw? = pool.extra_word(subject.core, index) else { return error ResourceErr.MissingLayout; }
         let id? = TermId.from_raw(raw) else { return error ResourceErr.MissingLayout; }
         let empty = Vec<TypeRef>.new();
-        pool.try_instantiate(TypeRef.with_env(id, subject.env), empty.as_slice()).unwrap()
+        pool
+            .try_instantiate(TypeRef.with_env(id, subject.env), empty.as_slice(), .local = self.search.local.*)
+            .unwrap()
     }
 
     fn owned_fields(*self, subject: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr Aggregate
     where requires separated(drops, self.search.ptc.*.state_view())
     {
-        let repr = fields.representation(self.search.unit.*, subject)!;
+        let repr = fields.representation(self.search.unit.*, subject, .local = self.search.local.*)!;
         var acc = Aggregate { owns: not repr.unresolved, unresolved_layout: repr.unresolved }
         for i in 0usize..repr.owned.len() {
             let item = repr.owned.get(i).unwrap();
@@ -630,7 +632,7 @@ where
         IA,
         ia,
         PA,
-        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, local: pt.pool_local }
     var classifier = Classifier<OA, oa, IA, ia, PA, pa> {
         search: search,
         path: Vec<TypeRef>.new(),

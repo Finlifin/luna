@@ -250,7 +250,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         let end = base.checked_add(count.as(u32)).ok_or(FlimgErr.ImageTooLarge)!;
         let next_idx = self.mounted_images.len().as(u32);
         img.image_idx = next_idx;
-        img.lane = if next_idx < 127u32 { 128u8 + next_idx.as(u8) } else { 255u8 }
+        img.lane = impl_index.MOUNTED_LANE_BASE + next_idx;
         img.decl_base = base;
         img.decl_end = end;
         img.prepare_headers(self.pool.session_id(), count.as(usize))!;
@@ -276,6 +276,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             _ => return error FlimgErr.InvalidTerm,
         }
         img.image_idx = handle.image_id;
+        img.lane = impl_index.MOUNTED_LANE_BASE + handle.image_id;
         img.term_base = handle.term_base;
 
         self.mounted_images.try_push(img)! {

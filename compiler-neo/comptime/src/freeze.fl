@@ -1,6 +1,6 @@
 use arena.{ArenaObjKind, ComptimeArena}
 use engine.ComptimeErr;
-use luna_pool.{RawTermTag, SemanticPool, TermId}
+use luna_pool.{PoolLocal, RawTermTag, SemanticPool, TermId}
 use std.mem.Allocator;
 use std.prelude.*;
 use val.ComptimeVal;
@@ -11,8 +11,9 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         pool: *SemanticPool,
         value: !ComptimeErr ComptimeVal,
         ty: TermId,
+        .local: ?*PoolLocal = null,
     ) -> !ComptimeErr TermId {
-        self.freeze_to_term(pool, value!, ty)
+        self.freeze_to_term(pool, value!, ty, .local = local)
     }
 
     fn checked(*self, pool: *SemanticPool, term: TermId) -> !ComptimeErr TermId {
@@ -294,9 +295,9 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
         self.thaw(pool, term, ty)
     }
 
-    fn freeze_int(*self, pool: *SemanticPool, n: i128) -> TermId {
+    fn freeze_int(*self, pool: *SemanticPool, n: i128, .local: ?*PoolLocal = null) -> TermId {
         if n >= i32.MIN.as(i128) and n <= i32.MAX.as(i128) {
-            return pool.alloc_term(RawTermTag.val_int, n'bitvec[0..32].as(u32));
+            return pool.alloc_term(RawTermTag.val_int, n'bitvec[0..32].as(u32), .local = local);
         }
         let mag = n.unsigned_abs();
         var words = Vec<u32>.new();
@@ -307,24 +308,30 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
             bits = bits.wrapping_shr(32u32);
         }
         words[0usize].* = (words.len() - 1usize).as(u32) + if n < 0i128 { 0x80000000u32 } else { 0u32 }
-        pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
+        pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice(), .local = local)
     }
 
-    fn freeze_double(*self, pool: *SemanticPool, bits: u64) -> TermId {
+    fn freeze_double(*self, pool: *SemanticPool, bits: u64, .local: ?*PoolLocal = null) -> TermId {
         let words = [bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
-        pool.intern(RawTermTag.val_f64, 0u32, words.as_slice())
+        pool.intern(RawTermTag.val_f64, 0u32, words.as_slice(), .local = local)
     }
 
-    pub fn freeze_to_term(*self, pool: *SemanticPool, value: ComptimeVal, ty: TermId) -> !ComptimeErr TermId
+    pub fn freeze_to_term(
+        *self,
+        pool: *SemanticPool,
+        value: ComptimeVal,
+        ty: TermId,
+        .local: ?*PoolLocal = null,
+    ) -> !ComptimeErr TermId
     where
         outcomes
-            modify(self, pool)
+            modify(self, pool, local'reach)
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(.heap, .external)
                 and system(),
     {
-        var boundary = audit.Boundary<A, alloc>.new(pool, self);
+        var boundary = audit.Boundary<A, alloc>.new(pool, self, .local = local);
         boundary.term(ty, 0usize)!;
         boundary.inspect(value, 0usize)!;
         boundary.freeze(value, ty, 0usize)

@@ -6,7 +6,7 @@ use input.UnitInput;
 use luna_base.{DeclId, SymId}
 use luna_fcu.Fcu;
 use luna_hir.{HirNodeId, HirOwnerRecord}
-use luna_pool.{RawTermTag, TermId}
+use luna_pool.{PoolLocal, RawTermTag, TermId}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -221,6 +221,7 @@ derive Clone, Copy for CallableParam;
 
 struct Binder {
     fc: *Fcu,
+    pool_local: ?*PoolLocal = null,
     input: UnitInput,
     decl: DeclId,
     owner: HirOwnerRecord,
@@ -255,10 +256,11 @@ struct Binder {
 }
 
 impl Binder {
-    fn open(fc: *Fcu, input: UnitInput, decl: DeclId) -> !ElabErr Self {
+    fn open(fc: *Fcu, input: UnitInput, decl: DeclId, .local: ?*PoolLocal = null) -> !ElabErr Self {
         let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
         Self {
             fc: fc,
+            pool_local: local,
             input: input,
             decl: decl,
             owner: owner,
@@ -557,9 +559,14 @@ fn contains_associated_type(pool: *luna_pool.SemanticPool, term: TermId, depth: 
     false
 }
 
-fn component_ref(pool: *luna_pool.SemanticPool, parent: TypeRef, child: TermId) -> TypeRef {
+fn component_ref(
+    pool: *luna_pool.SemanticPool,
+    parent: TypeRef,
+    child: TermId,
+    .local: ?*PoolLocal = null,
+) -> TypeRef {
     return TypeRef.pure_core(child) while not parent.has_runtime_env();
-    pool.try_instantiate(TypeRef.with_env(child, parent.env), Slice<TypeRef>.empty()).unwrap()
+    pool.try_instantiate(TypeRef.with_env(child, parent.env), Slice<TypeRef>.empty(), .local = local).unwrap()
 }
 
 fn append_error_members(pool: *luna_pool.SemanticPool, out: *Vec<TermId>, term: TermId) {
@@ -587,6 +594,7 @@ fn normalize_instance_type(
     ty: TypeRef,
     depth: u32,
     .owner: ?DeclId = null,
+    .local: ?*PoolLocal = null,
 ) -> !ElabErr TypeRef where quote fc: *Fcu {
     let pool = fc.pool;
     return ty while not contains_associated_type(pool, ty.core, 0u32);
@@ -597,7 +605,7 @@ fn normalize_instance_type(
     -- binder for all projections in this instance.
     let target = owner.unwrap_or(unit.owner.*);
     let owner_input = input.for_decl(target).unwrap_or(input);
-    var scope = Binder.open(fc, owner_input, target)!;
+    var scope = Binder.open(fc, owner_input, target, .local = local)!;
     normalize_associated(scope.ref, unit, ty, depth)
 }
 
@@ -619,19 +627,20 @@ fn normalize_associated(
     depth: u32,
 ) -> !ElabErr TypeRef {
     let pool = scope.fc.*.pool;
+    let local = scope.pool_local.*;
     let tag = pool.tag_of(ty.core);
     if luna_pool.data_is_term(tag) {
         let child_raw = TermId.from_raw(pool.data_of(ty.core)).ok_or(ElabErr.InvalidType)!;
-        let child = component_ref(pool, ty, child_raw);
+        let child = component_ref(pool, ty, child_raw, .local = local);
         let next = normalize_component(scope, unit, child, depth + 1u32)!;
         return ty while next == child;
-        return TypeRef.with_env(pool.alloc_term(tag, next.core.raw_u32()), next.env);
+        return TypeRef.with_env(pool.alloc_term(tag, next.core.raw_u32(), .local = local), next.env);
     }
 
     let n = pool.extra_slice(ty.core).len_usize();
     if tag == RawTermTag.error_qualified and n >= 3usize {
         let raw_ok = TermId.from_raw(pool.extra_word(ty.core, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
-        let ok_in = component_ref(pool, ty, raw_ok);
+        let ok_in = component_ref(pool, ty, raw_ok, .local = local);
         let ok_out = normalize_component(scope, unit, ok_in, depth + 1u32)!;
 
         var changed = ok_out != ok_in;
@@ -641,7 +650,7 @@ fn normalize_associated(
 
         for i in 2usize..n {
             let raw_err = TermId.from_raw(pool.extra_word(ty.core, i).unwrap()).ok_or(ElabErr.InvalidType)!;
-            let err_in = component_ref(pool, ty, raw_err);
+            let err_in = component_ref(pool, ty, raw_err, .local = local);
             let err_out = normalize_component(scope, unit, err_in, depth + 1u32)!;
             changed = changed or err_out != err_in;
             any_env = any_env or err_out.has_runtime_env();
@@ -656,15 +665,16 @@ fn normalize_associated(
                 append_error_members(pool, errors.ref, inputs.get(i).unwrap().core);
             }
             return ok_out while errors.is_empty();
-            return TypeRef.pure_core(pool.error_result(ok_out.core, errors.as_slice()));
+            return TypeRef.pure_core(pool.error_result(ok_out.core, errors.as_slice(), .local = local));
         }
 
         var slots = Vec<TermId>.new();
         for i in 1usize..inputs.len() {
-            slots.push(pool.try_bound(0u32, i.as(u32), 0u32).unwrap());
+            slots.push(pool.try_bound(0u32, i.as(u32), 0u32, .local = local).unwrap());
         }
-        let row_shape = pool.error_result(pool.try_bound(0u32, 0u32, 0u32).unwrap(), slots.as_slice());
-        let merged = pool.subst_term(row_shape, inputs.as_slice());
+        let row_shape =
+            pool.error_result(pool.try_bound(0u32, 0u32, 0u32, .local = local).unwrap(), slots.as_slice(), .local = local);
+        let merged = pool.subst_term(row_shape, inputs.as_slice(), .local = local);
         let merged_ok =
             TermId.from_raw(pool.extra_word(merged.core, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
         var errors = Vec<TermId>.new();
@@ -673,9 +683,9 @@ fn normalize_associated(
                 TermId.from_raw(pool.extra_word(merged.core, i).unwrap()).ok_or(ElabErr.InvalidType)!;
             append_error_members(pool, errors.ref, err_term);
         }
-        return component_ref(pool, merged, merged_ok) while errors.is_empty();
-        let core = pool.error_result(merged_ok, errors.as_slice());
-        return component_ref(pool, merged, core);
+        return component_ref(pool, merged, merged_ok, .local = local) while errors.is_empty();
+        let core = pool.error_result(merged_ok, errors.as_slice(), .local = local);
+        return component_ref(pool, merged, core, .local = local);
     }
 
     var current = ty;
@@ -689,7 +699,7 @@ fn normalize_associated(
             let raw = pool.extra_word(ty.core, i).unwrap();
             if pool.extra_is_term(ty.core, i) {
                 let child_raw = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
-                let child = component_ref(pool, ty, child_raw);
+                let child = component_ref(pool, ty, child_raw, .local = local);
                 let next = normalize_component(scope, unit, child, depth + 1u32)!;
                 changed = changed or next != child;
                 any_env = any_env or next.has_runtime_env();
@@ -709,7 +719,9 @@ fn normalize_associated(
                 {
                     current = TypeRef.pure_core(TermId.from_raw(words.get(1usize).unwrap()).unwrap());
                 } else {
-                    current = TypeRef.pure_core(pool.intern(tag, pool.data_of(ty.core), words.as_slice()));
+                    current =
+                        TypeRef
+                            .pure_core(pool.intern(tag, pool.data_of(ty.core), words.as_slice(), .local = local));
                 }
             } else {
                 var shape_words = Vec<u32>.new();
@@ -721,16 +733,21 @@ fn normalize_associated(
                             .comptime_val => 1u32,
                             .runtime_val => 2u32,
                         }
-                        shape_words.push(pool.try_bound(0u32, slot, sort).unwrap().raw_u32());
+                        shape_words.push(pool.try_bound(0u32, slot, sort, .local = local).unwrap().raw_u32());
                         slot += 1u32;
                     } else {
                         shape_words.push(pool.extra_word(ty.core, i).unwrap());
                     }
                 }
-                let shape = pool.intern(tag, pool.data_of(ty.core), shape_words.as_slice());
+                let shape = pool.intern(tag, pool.data_of(ty.core), shape_words.as_slice(), .local = local);
                 current =
                     pool
-                        .try_instantiate(TypeRef.pure_core(shape), inputs.as_slice(), .open_function = true)
+                        .try_instantiate(
+                            TypeRef.pure_core(shape),
+                            inputs.as_slice(),
+                            .open_function = true,
+                            .local = local,
+                        )
                         .unwrap();
             }
         }
@@ -754,10 +771,13 @@ fn normalize_associated(
 }
 
 fn bind_parameters(
-    input: UnitInput, unit: *UnitElab, .carriers: ?Slice<TypeRef> = null,
+    input: UnitInput,
+    unit: *UnitElab,
+    .carriers: ?Slice<TypeRef> = null,
+    .local: ?*PoolLocal = null,
 ) -> !ElabErr void where quote fc: *Fcu {
     let decl = unit.owner.*;
-    var binder = Binder.open(fc, input, decl)!;
+    var binder = Binder.open(fc, input, decl, .local = local)!;
     let item = binder.owner;
     let hir = input.hir;
     let root = hir.node(item.node).unwrap();
@@ -860,7 +880,7 @@ fn bind_parameters(
         .* = if unit.subst.is_empty() {
         raw_result
     } else {
-        normalize_instance_type<fc>(input, unit, raw_result, 0u32)!
+        normalize_instance_type<fc>(input, unit, raw_result, 0u32, .local = local)!
     }
     for i in 0usize..root.children.len_usize() {
         let id = hir.child(item.node, i).unwrap();
@@ -893,7 +913,7 @@ fn bind_parameters(
         let original = if unit.subst.is_empty() {
             substituted
         } else {
-            normalize_instance_type<fc>(input, unit, substituted, 0u32)!
+            normalize_instance_type<fc>(input, unit, substituted, 0u32, .local = local)!
         }
         let ty = parameter_storage(fc, unit, original);
         let local = unit
@@ -954,7 +974,7 @@ fn bind_parameters(
         let node = hir.node(id).unwrap();
         continue while not (node.element matches .clause(.clause_parameter)) or not has(node.flags, 1u16);
 
-        var param_binder = Binder.open(fc, input, decl)!;
+        var param_binder = Binder.open(fc, input, decl, .local = local)!;
         let formal = param_binder.parameter(id)!;
 
         -- Lift marks the quote boundary. A runtime read observes its carrier.
@@ -973,7 +993,7 @@ fn bind_parameters(
         let carrier = if unit.subst.is_empty() {
             raw_carrier
         } else {
-            normalize_instance_type<fc>(input, unit, raw_carrier, 0u32)!
+            normalize_instance_type<fc>(input, unit, raw_carrier, 0u32, .local = local)!
         }
         let local = unit
             .body

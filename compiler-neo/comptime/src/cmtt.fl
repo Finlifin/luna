@@ -596,8 +596,10 @@ pub fn eval_code(
     budget: *VmBudget,
     .root: ?ExprId = null,
     .implicit_site: ?Tuple<SymId, u32> = null,
+    .local: ?*luna_pool.PoolLocal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr CodeWitness {
-    let result = eval_generator(pool, body, args, budget, .root = root, .implicit_site = implicit_site)#!;
+    let result =
+        eval_generator(pool, body, args, budget, .root = root, .implicit_site = implicit_site, .local = local)#!;
     let .fragment(code) = result else { return error ComptimeErr.InvalidQuote; }
     code
 }
@@ -610,8 +612,9 @@ pub fn eval_generator(
     .allow_data: bool = false,
     .root: ?ExprId = null,
     .implicit_site: ?Tuple<SymId, u32> = null,
+    .local: ?*luna_pool.PoolLocal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr GeneratorValue {
-    var vm = Vm.new(pool, budget.*);
+    var vm = Vm.new(pool, budget.*, .local = local);
 
     -- Nested comptime calls share the generator's site. A different
     -- generator gets a fresh VM and cannot observe this invocation.

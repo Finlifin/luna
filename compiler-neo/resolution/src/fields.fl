@@ -4,7 +4,7 @@
 -}
 use luna_base.DeclId;
 use luna_fcu.Fcu;
-use luna_pool.{NominalKind, RawTermTag, TermId, TypeRef}
+use luna_pool.{NominalKind, PoolLocal, RawTermTag, TermId, TypeRef}
 use resources.ResourceErr;
 use std.prelude.*;
 
@@ -18,7 +18,7 @@ struct Representation {
 -- counterpart stores [signature, count, ...captures]. The signature
 -- participates in identity but is never an owned field. Normalize each
 -- projected environment independently of unused neighboring holes.
-fn closure_fields(fc: *Fcu, subject: TypeRef) -> !ResourceErr Representation {
+fn closure_fields(fc: *Fcu, subject: TypeRef, .local: ?*PoolLocal = null) -> !ResourceErr Representation {
     let pool = fc.pool;
     var context = subject.core;
     let tag = pool.tag_of(context);
@@ -48,7 +48,11 @@ fn closure_fields(fc: *Fcu, subject: TypeRef) -> !ResourceErr Representation {
             owned
                 .push(
                     pool
-                        .try_instantiate(TypeRef.with_env(item, subject.env), Slice<TypeRef>.empty())
+                        .try_instantiate(
+                            TypeRef.with_env(item, subject.env),
+                            Slice<TypeRef>.empty(),
+                            .local = local,
+                        )
                         .unwrap(),
                 );
         }
@@ -56,11 +60,11 @@ fn closure_fields(fc: *Fcu, subject: TypeRef) -> !ResourceErr Representation {
     Representation { kind: .structure, unresolved: false, owned: owned }
 }
 
-fn representation(fc: *Fcu, subject: TypeRef) -> !ResourceErr Representation {
+fn representation(fc: *Fcu, subject: TypeRef, .local: ?*PoolLocal = null) -> !ResourceErr Representation {
     let pool = fc.pool;
     let tag = pool.tag_of(subject.core);
     if (tag matches .contextual_closure or .closure_qualified or .closure_context_value) {
-        return closure_fields(fc, subject);
+        return closure_fields(fc, subject, .local = local);
     }
 
     let n = pool.extra_slice(subject.core).len_usize();
@@ -82,7 +86,10 @@ fn representation(fc: *Fcu, subject: TypeRef) -> !ResourceErr Representation {
     for i in 2usize..n.max(2usize) {
         let core =
             TermId.from_raw(pool.extra_word(subject.core, i).unwrap()).ok_or(ResourceErr.MissingLayout)!;
-        let arg = pool.try_instantiate(TypeRef.with_env(core, subject.env), empty.as_slice()).unwrap();
+        let arg =
+            pool
+                .try_instantiate(TypeRef.with_env(core, subject.env), empty.as_slice(), .local = local)
+                .unwrap();
         inputs.push(arg);
         continue while meta.kind != .product;
 
@@ -92,7 +99,7 @@ fn representation(fc: *Fcu, subject: TypeRef) -> !ResourceErr Representation {
 
         for j in 0usize..items.len() {
             let item = TypeRef.with_env(items.get(j).unwrap(), arg.env);
-            owned.push(pool.try_instantiate(item, empty.as_slice()).unwrap());
+            owned.push(pool.try_instantiate(item, empty.as_slice(), .local = local).unwrap());
         }
     }
 
@@ -116,7 +123,7 @@ fn representation(fc: *Fcu, subject: TypeRef) -> !ResourceErr Representation {
 
     for i in 0usize..meta.fields.len_usize() {
         let field = fc.field_type(decl, i).ok_or(ResourceErr.MissingLayout)!;
-        owned.push(pool.subst_term(field, inputs.as_slice()));
+        owned.push(pool.subst_term(field, inputs.as_slice(), .local = local));
     }
     Representation { kind: meta.kind, unresolved: false, owned: owned }
 }
@@ -128,11 +135,12 @@ pub fn resource_fields(
     ty: TypeRef,
     .all_layouts: bool = false,
     .require_resolved: bool = false,
+    .local: ?*PoolLocal = null,
 ) -> !ResourceErr Vec<TypeRef>
 where
     outcomes
-        modify(fc)
-            and kill(fc.pool.bindings_view(), .heap, .external)
+        modify(fc, local'reach)
+            and kill(fc.pool.bindings_view(), fc.pool.intern_view(), .heap, .external)
             and read(.heap, .external)
             and write(.heap, .external)
             and system(),
@@ -148,7 +156,7 @@ where
     {
         return Vec<TypeRef>.new();
     }
-    let rep = representation(fc, ty)!;
+    let rep = representation(fc, ty, .local = local)!;
 
     -- Emptiness is evidence only when representation is known.
     return error ResourceErr.MissingLayout while require_resolved and rep.unresolved;

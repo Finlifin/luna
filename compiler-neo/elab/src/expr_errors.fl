@@ -282,7 +282,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.TypeMismatch while not owner.modifiers.is_pure
                 or not owner.modifiers.is_comptime;
             let body = owner.body.ok_or(ElabErr.TypeMismatch)!;
-            var binder = sigs.Binder.open(fc, source, decl)!;
+            var binder = sigs.Binder.open(fc, source, decl, .local = self.pt.*.pool_local)!;
             let actuals = self.recipe_inputs(recipe)!;
             binder.alias_args = actuals.as_slice();
             return self.row_alternatives(members, binder.ref, body, recipe, 0u32);
@@ -324,7 +324,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let owner = source.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
             return false while not owner.modifiers.is_pure or not owner.modifiers.is_comptime;
             let body? = owner.body else { return false; }
-            var binder = sigs.Binder.open(fc, source, decl)!;
+            var binder = sigs.Binder.open(fc, source, decl, .local = self.pt.*.pool_local)!;
             let actuals = self.recipe_inputs(recipe)!;
             binder.alias_args = actuals.as_slice();
             return self.guaranteed_in(binder.ref, body, recipe, member, 0u32);
@@ -373,7 +373,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let inner = TermId.from_raw(pool.data_of(term)).ok_or(ElabErr.InvalidType)!;
             let mapped = self.subst_holes(inner, repls, depth + 1u32)!;
             return term while mapped == inner;
-            return pool.alloc_term(tag, mapped.raw_u32());
+            return pool.alloc_term(tag, mapped.raw_u32(), .local = self.pt.*.pool_local);
         }
         let count = pool.extra_slice(term).len_usize();
         return term while count == 0usize;
@@ -391,7 +391,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         return term while not changed;
-        pool.intern(tag, 0u32, words.as_slice())
+        pool.intern(tag, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
     }
 
     fn body_subst_type(
@@ -435,7 +435,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 } else {
                     let single = [atom];
                     let one_env = pool.intern_env(single.as_slice());
-                    repls.push(TypeRef.with_env(pool.runtime_hole(0u16), one_env));
+                    repls.push(TypeRef.with_env(pool.runtime_hole(0u16, .local = self.pt.*.pool_local), one_env));
                 }
             }
             var cores = Vec<TermId>.new();
@@ -444,7 +444,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             cur = TypeRef.with_env(mapped_core, merged_env);
         }
         return cur while luna_pool.all_closed(pool, [cur.core].as_slice());
-        let inst = pool.try_instantiate(cur, actuals)! {
+        let inst = pool.try_instantiate(cur, actuals, .local = self.pt.*.pool_local)! {
             _ => return null,
         }
         inst
@@ -511,7 +511,16 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..n {
             let atom? = pool.env_atom(t.env, i) else { return t; }
             if atom.kind == .global_singleton {
-                repls.push(TypeRef.pure_core(pool.alloc_term(RawTermTag.runtime_global, atom.payload_a)));
+                repls.push(
+                    TypeRef
+                        .pure_core(
+                            pool.alloc_term(
+                                RawTermTag.runtime_global,
+                                atom.payload_a,
+                                .local = self.pt.*.pool_local,
+                            ),
+                        ),
+                );
             } else {
                 let single = [atom];
                 let one_env = pool.intern_env(single.as_slice());
@@ -647,7 +656,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let value = luna_body_ir.BodyExprView<.body = body> { id: leaf }
             if value is .local_read(slot) do {
                 let origin = self.quote_local(slot, true).ok()?;
-                actuals.push(ty(fc.pool.runtime_hole(atoms.len().as(u16))));
+                actuals.push(ty(fc.pool.runtime_hole(atoms.len().as(u16), .local = self.pt.*.pool_local)));
                 atoms.push(origin);
             } else {
                 let .constant(.term(term)) = value else { return null; }
@@ -683,7 +692,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             return null while count != arguments.len_usize();
 
-            var binder = sigs.Binder.open(fc, source, decl).ok()?;
+            var binder = sigs.Binder.open(fc, source, decl, .local = self.pt.*.pool_local).ok()?;
             binder.alias_args = actuals.as_slice();
             return self
                 .type_comparison(
@@ -769,7 +778,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let owner = source.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
             return null while not owner.modifiers.is_pure or not owner.modifiers.is_comptime;
             let body? = owner.body else { return null; }
-            var b = sigs.Binder.open(fc, source, decl)!;
+            var b = sigs.Binder.open(fc, source, decl, .local = self.pt.*.pool_local)!;
 
             -- Check preconditions on the caller's substituted values before
             -- interpreting a body. Never bypass a `requires` clause on open
@@ -795,7 +804,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return null while not luna_pool.closed_identity(pool, item, .env = recipe.env);
                 members.push(item);
             }
-            return pool.error_result(success, members.as_slice());
+            return pool.error_result(success, members.as_slice(), .local = self.pt.*.pool_local);
         }
 
         return null while not sigs.is_pure_comptime_decl(fc, decl);
@@ -804,7 +813,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- before publishing the reduced row.
         let where_count = pool.extra_word(recipe.core, 2usize).ok_or(ElabErr.InvalidType)!.as(usize);
         let members? = self.body_selected_row(decl, args.as_slice(), where_count)! else { return null; }
-        pool.error_result(success, members.as_slice())
+        pool.error_result(success, members.as_slice(), .local = self.pt.*.pool_local)
     }
 
     -- Keep the original hole numbering until every enclosing qualifier
@@ -830,7 +839,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             -- A nested row may become concrete while this one remains
             -- open. Expose known labels in the usual signature order.
-            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
             return binder.deferred_errors(recipe.core, inner);
         }
         return core while old == inner;
@@ -840,14 +849,14 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             for i in 2usize..count {
                 known.push(self.signature_term(core, i)!);
             }
-            return pool.error_result(inner, known.as_slice());
+            return pool.error_result(inner, known.as_slice(), .local = self.pt.*.pool_local);
         }
         var words = Vec<u32>.new();
         for i in 0usize..count {
             words.push(pool.extra_word(core, i).unwrap());
         }
         words.set(index, inner.raw_u32());
-        pool.intern(tag, 0u32, words.as_slice())
+        pool.intern(tag, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
     }
 
     fn guaranteed_in(
@@ -1507,7 +1516,12 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     self.recipe_members(recipe, members.ref)!;
                     inner = self.signature_term(inner, 1usize)!;
                 },
-                _ => return TypeRef.with_env(pool.error_result(inner, members.as_slice()), source.env),
+                _ =>
+                    return TypeRef
+                        .with_env(
+                            pool.error_result(inner, members.as_slice(), .local = self.pt.*.pool_local),
+                            source.env,
+                        ),
             }
         }
         error ElabErr.BudgetExhausted

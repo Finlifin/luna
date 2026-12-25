@@ -45,8 +45,11 @@ pub use impl_index.{
     ImplIndexBuilder,
     ImplPhase,
     ImplRequirement,
+    MOUNTED_LANE_BASE,
     NAMED,
+    impl_source_lane,
 }
+pub use queries.ImplLane;
 use concurrency_tests;
 use relocation_tests;
 

@@ -105,7 +105,7 @@ impl:object_ops Vm {
         if op == .object_key or op == .object_entry_type or lookup {
             -- With a positional Type parameter the caller supplies the
             -- concrete domain at execution time, even for a generic body.
-            let option = pool.alloc_term(RawTermTag.optional, domain.raw_u32());
+            let option = pool.alloc_term(RawTermTag.optional, domain.raw_u32(), .local = self.pool_local.*);
 
             if op == .object_entry_type {
                 return error ComptimeErr.InvalidBody while out != TermId.ty_type;

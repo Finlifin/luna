@@ -38,7 +38,7 @@ impl:target_ops Vm {
         return self
             .pool
             .*
-            .integer_type(bytes.as(u16) * 8u16, dest == TermId.ty_isize)
+            .integer_type(bytes.as(u16) * 8u16, dest == TermId.ty_isize, .local = self.pool_local.*)
             .ok_or(ComptimeErr.InvalidValue)!;
     }
 

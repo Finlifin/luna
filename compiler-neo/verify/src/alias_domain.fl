@@ -337,15 +337,15 @@ fn collect_open_trait_bounds(
     var seen = std.collections.HashSet<DeclId>.new();
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
-        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
-        let count = if lane == 0u8 {
+        let lane = luna_fcu.impl_source_lane(k);
+        let count = if lane == 0u32 {
             fc.impl_index.positive_trait_count()
         } else {
             let index = fc.mapped_candidates(lane)! { _ => continue, }
             index.positive_count()
         }
         for i in 0usize..count {
-            let tr = if lane == 0u8 {
+            let tr = if lane == 0u32 {
                 fc.impl_index.positive_trait(i).unwrap()
             } else {
                 fc.mapped_candidates(lane).unwrap().positive_trait(i).unwrap()
@@ -370,7 +370,7 @@ fn collect_open_trait_bounds(
 fn trait_has_blanket_impl(fc: *luna_fcu.Fcu, trait_decl: DeclId) -> bool {
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
-        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+        let lane = luna_fcu.impl_source_lane(k);
         let bucket = fc.impl_bucket(lane, trait_decl, luna_fcu.BLANKET)! {
             _ => return true,
         }
@@ -391,7 +391,7 @@ fn nominal_has_drop_impl(fc: *luna_fcu.Fcu, drop_trait: DeclId, core: TermId) ->
     let decl? = luna_resolution.nominal_head(fc, core) else { return false; }
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
-        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+        let lane = luna_fcu.impl_source_lane(k);
         let bucket = fc.impl_bucket_for(lane, drop_trait, core)! {
             _ => return false,
         }
@@ -409,7 +409,7 @@ fn nominal_has_drop_impl(fc: *luna_fcu.Fcu, drop_trait: DeclId, core: TermId) ->
 fn closed_type_has_direct_impl(fc: *luna_fcu.Fcu, trait_decl: DeclId, core: TermId) -> bool {
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
-        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+        let lane = luna_fcu.impl_source_lane(k);
         let bucket = fc.impl_bucket_for(lane, trait_decl, core)! {
             _ => return true,
         }
@@ -1093,14 +1093,14 @@ fn impl_member_projects_quote_via_trait(
 -- Both indexes preserve row order. Always recheck the exact nominal
 -- head because the index also contains other declaration-backed heads.
 struct SubjectRows {
-    lane: u8,
+    lane: u32,
     row: usize,
     end: usize,
 }
 
 impl SubjectRows {
-    fn new(fc: *luna_fcu.Fcu, lane: u8, decl: DeclId) -> !luna_fcu.FlimgErr Self {
-        let row = if lane == 0u8 {
+    fn new(fc: *luna_fcu.Fcu, lane: u32, decl: DeclId) -> !luna_fcu.FlimgErr Self {
+        let row = if lane == 0u32 {
             fc.impl_index.first_subject_row(decl)
         } else {
             fc.mapped_candidates(lane)!.first_subject(decl)
@@ -1111,7 +1111,7 @@ impl SubjectRows {
     fn next(*self, fc: *luna_fcu.Fcu) -> ?usize {
         let i = self.row.*;
         return null while i >= self.end.*;
-        self.row.* = if self.lane.* == 0u8 {
+        self.row.* = if self.lane.* == 0u32 {
             fc.impl_index.next_subject_row(i)
         } else {
             fc.mapped_candidates(self.lane.*).unwrap().after_subject(i)
@@ -1130,7 +1130,7 @@ fn decl_impl_proves_quote_handle(fc: *luna_fcu.Fcu, decl: DeclId, arg_idx: usize
     let pool = fc.pool;
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
-        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+        let lane = luna_fcu.impl_source_lane(k);
         var rows = SubjectRows.new(fc, lane, decl)! {
             _ => continue,
         }
@@ -2992,7 +2992,7 @@ fn default_allocations(
     let decl? = luna_resolution.nominal_head(fc, owner) else { return paths; }
     return paths while not nominal_has_drop_impl(fc, dt, owner);
     for k in 0usize..1usize + fc.mounted_image_count() {
-        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+        let lane = luna_fcu.impl_source_lane(k);
         var rows = SubjectRows.new(fc, lane, decl)! { _ => return error passes.VerifyErr.CfgMalformed, }
         while rows.next(fc) is i? do {
             let entry = fc.impl_entry(lane, i)! { _ => return error passes.VerifyErr.CfgMalformed, }
@@ -3086,7 +3086,7 @@ fn nominal_has_memory_view_spec(fc: *luna_fcu.Fcu, raw_ty: TermId, env: Slice<Te
         return true while meta.has_quote_params;
         let total_lanes = 1usize + fc.mounted_image_count();
         for k in 0usize..total_lanes {
-            let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+            let lane = luna_fcu.impl_source_lane(k);
             var rows = SubjectRows.new(fc, lane, decl)! {
                 _ => return true,
             }
@@ -3124,7 +3124,7 @@ fn decl_has_direct_memory_view_spec(
 ) -> bool {
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
-        let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+        let lane = luna_fcu.impl_source_lane(k);
         var rows = SubjectRows.new(fc, lane, decl)! {
             _ => return true,
         }

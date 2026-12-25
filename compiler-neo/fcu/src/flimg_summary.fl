@@ -5,7 +5,7 @@
 -}
 use flimg.FlimgErr;
 use flimg_reader.{MappedFlimg, digest, uint}
-use flimg_terms.{TermPlan, decode_term}
+use flimg_terms.{TermPlan, decode_term_in}
 use flimg_writer.Section;
 use luna_base.ExtraSlice;
 use luna_pool.{EffectRowId, ErrorRowId, SemanticPool}
@@ -82,8 +82,8 @@ impl:summary_access MappedFlimg {
         let effects = uint(data, 36usize, 4usize).as(u32);
         return null while errors == u32.MAX and effects == u32.MAX;
 
-        let er = decode_term(pool, self.lane.*, errors)!;
-        let ef = decode_term(pool, self.lane.*, effects)!;
+        let er = decode_term_in(pool, self.image_idx.*, errors)!;
+        let ef = decode_term_in(pool, self.image_idx.*, effects)!;
         let err_row? = ErrorRowId.from_term(pool, er) else { return error FlimgErr.InvalidRecord; }
         let eff_row? = EffectRowId.from_term(pool, ef) else { return error FlimgErr.InvalidRecord; }
         FnVerificationSummary {

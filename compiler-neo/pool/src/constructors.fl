@@ -58,10 +58,15 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         tag != RawTermTag.trait_object_nullary and tag != RawTermTag.trait_object
     }
 
-    pub fn integer_type(*self, width: u16, signed: bool) -> !DecideAllocErr(alloc) ?TermId
+    pub fn integer_type(
+        *self,
+        width: u16,
+        signed: bool,
+        .local: ?*PoolLocal = null,
+    ) -> !DecideAllocErr(alloc) ?TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
@@ -73,7 +78,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             return native;
         }
         let payload = signed.select(131072u32, 65536u32) + width.as(u32);
-        self.alloc_term(RawTermTag.primitive, payload)!
+        self.alloc_term(RawTermTag.primitive, payload, .local = local)!
     }
 
     pub fn integer_shape(*self, id: TermId) -> ?IntegerShape {
@@ -291,10 +296,15 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         deliver_domain_alloc<alloc>(PoolErr, self.try_intern_checked(tag, data, words, .local = local))
     }
 
-    pub fn try_error_result(*self, result: TermId, errors: Slice<TermId>) -> !AllocErr TermId
+    pub fn try_error_result(
+        *self,
+        result: TermId,
+        errors: Slice<TermId>,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(errors, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
@@ -352,25 +362,36 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
 
         words.truncate(end);
         words.set(1usize, (end - 2usize).as(u32));
-        self.try_intern(RawTermTag.error_qualified, 0u32, words.as_slice())
+        self.try_intern(RawTermTag.error_qualified, 0u32, words.as_slice(), .local = local)
     }
 
-    pub fn error_result(*self, result: TermId, errors: Slice<TermId>) -> !DecideAllocErr(alloc) TermId
+    pub fn error_result(
+        *self,
+        result: TermId,
+        errors: Slice<TermId>,
+        .local: ?*PoolLocal = null,
+    ) -> !DecideAllocErr(alloc) TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(errors, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_error_result(result, errors))
+        deliver_alloc<alloc>(self.try_error_result(result, errors, .local = local))
     }
 
-    pub fn try_effect_result(*self, result: TermId, op: DeclId, args: Slice<TermId>) -> !AllocErr TermId
+    pub fn try_effect_result(
+        *self,
+        result: TermId,
+        op: DeclId,
+        args: Slice<TermId>,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(args, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
@@ -384,7 +405,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         for i in 0usize..args.len() {
             words.try_push(args[i].*.raw_u32())!;
         }
-        self.try_intern(RawTermTag.effect_qualified, 0u32, words.as_slice())
+        self.try_intern(RawTermTag.effect_qualified, 0u32, words.as_slice(), .local = local)
     }
 
     pub fn effect_result(
@@ -392,16 +413,17 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         result: TermId,
         op: DeclId,
         args: Slice<TermId>,
+        .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(args, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_effect_result(result, op, args))
+        deliver_alloc<alloc>(self.try_effect_result(result, op, args, .local = local))
     }
 }
 

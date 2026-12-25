@@ -56,7 +56,7 @@ fn member_for(fc: *Fcu, implementation: DeclId, iface: DeclId, member: DeclId) -
 -- HIR declaration keys are not dense offsets. Use the parent recorded
 -- during registration, then check its actual associated member table.
 -- Imported and synthetic declarations can lack local source information.
-fn owner_lane(fc: *Fcu, member: DeclId) -> !VerifyErr Tuple<u8, usize, usize> {
+fn owner_lane(fc: *Fcu, member: DeclId) -> !VerifyErr Tuple<u32, usize, usize> {
     if fc.upstream(member) is img? do {
         let lane = img.lane.*;
         let count = fc.impl_count(lane)! {
@@ -82,12 +82,12 @@ fn owner_lane(fc: *Fcu, member: DeclId) -> !VerifyErr Tuple<u8, usize, usize> {
         return (lane, 0usize, count);
     }
     if fc.decls.source(member) is source? do {
-        let owner? = source.trait_impl else { return (0u8, 0usize, 0usize); }
+        let owner? = source.trait_impl else { return (0u32, 0usize, 0usize); }
         if fc.impl_index.unique_row(owner) is row? do {
-            return (0u8, row, row + 1usize);
+            return (0u32, row, row + 1usize);
         }
     }
-    (0u8, 0usize, fc.impl_index.len())
+    (0u32, 0usize, fc.impl_index.len())
 }
 
 pub fn requirement(fc: *Fcu, member: DeclId) -> !VerifyErr ?DeclId {

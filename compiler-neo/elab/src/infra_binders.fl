@@ -41,7 +41,7 @@ impl:binders Binder {
         return error ElabErr.InvalidType while node.name.is_some();
         let inner = self.receiver()!;
         if has(node.flags, 512u16) {
-            self.fc.*.pool.alloc_term(RawTermTag.pointer, inner.raw_u32())
+            self.fc.*.pool.alloc_term(RawTermTag.pointer, inner.raw_u32(), .local = self.pool_local.*)
         } else {
             inner
         }
@@ -157,26 +157,31 @@ impl:binders Binder {
             }
         }
 
-        var sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+        var sig = pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = self.pool_local.*);
         if flags.is_comptime {
-            sig = pool.alloc_term(RawTermTag.comptime_function, sig.raw_u32());
+            sig = pool.alloc_term(RawTermTag.comptime_function, sig.raw_u32(), .local = self.pool_local.*);
         }
 
         if flags.is_unsafe {
-            sig = pool.alloc_term(RawTermTag.unsafe_function, sig.raw_u32());
+            sig = pool.alloc_term(RawTermTag.unsafe_function, sig.raw_u32(), .local = self.pool_local.*);
         }
 
         if flags.is_pure {
-            sig = pool.alloc_term(RawTermTag.pure_function, sig.raw_u32());
+            sig = pool.alloc_term(RawTermTag.pure_function, sig.raw_u32(), .local = self.pool_local.*);
         }
 
         if nf {
             if collector is slot? do {
                 let wrapper = [sig.raw_u32(), slot];
 
-                return pool.intern(RawTermTag.nf_function_collected, 0u32, wrapper.as_slice());
+                return pool.intern(
+                    RawTermTag.nf_function_collected,
+                    0u32,
+                    wrapper.as_slice(),
+                    .local = self.pool_local.*,
+                );
             }
-            sig = pool.alloc_term(RawTermTag.nf_function, sig.raw_u32());
+            sig = pool.alloc_term(RawTermTag.nf_function, sig.raw_u32(), .local = self.pool_local.*);
         }
         sig
     }
@@ -218,7 +223,7 @@ impl:binders Binder {
                     .ok_or(ElabErr.UnresolvedMandatoryObligation)!;
             declaration.ref.resolve(annotation)!
         }
-        fc.pool.alloc_term(RawTermTag.pointer, pointee.raw_u32())
+        fc.pool.alloc_term(RawTermTag.pointer, pointee.raw_u32(), .local = self.pool_local.*)
     }
 
     fn actuals(
@@ -376,6 +381,7 @@ impl:binders Binder {
                                     TypeRef.pure_core(collection),
                                     substitutions.as_slice(),
                                     .receiver = receiver,
+                                    .local = self.pool_local.*,
                                 )
                                 .unwrap()
                                 .core;
@@ -389,7 +395,7 @@ impl:binders Binder {
                             at += 1usize;
                         }
 
-                        fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+                        fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice(), .local = self.pool_local.*)
                     },
                     not has(parameter.flags, 128u16) and at < args.len() => {
                         address = address_at(addresses, false, at);
@@ -407,6 +413,7 @@ impl:binders Binder {
                                 TypeRef.pure_core(value),
                                 substitutions.as_slice(),
                                 .receiver = receiver,
+                                .local = self.pool_local.*,
                             )
                             .unwrap()
                             .core
@@ -435,6 +442,7 @@ impl:binders Binder {
                                 TypeRef.pure_core(binder.parameter(edge)!),
                                 substitutions.as_slice(),
                                 .receiver = receiver,
+                                .local = self.pool_local.*,
                             )
                             .unwrap()
                             .core;
@@ -463,9 +471,17 @@ impl:binders Binder {
                         let expected_ty =
                             fc
                                 .pool
-                                .try_instantiate(TypeRef.with_env(raw, live_env), Slice<TypeRef>.empty())
+                                .try_instantiate(
+                                    TypeRef.with_env(raw, live_env),
+                                    Slice<TypeRef>.empty(),
+                                    .local = self.pool_local.*,
+                                )
                                 .unwrap();
-                        let actual_ty = fc.pool.try_instantiate(peeled, Slice<TypeRef>.empty()).unwrap();
+                        let actual_ty =
+                            fc
+                                .pool
+                                .try_instantiate(peeled, Slice<TypeRef>.empty(), .local = self.pool_local.*)
+                                .unwrap();
                         return error ElabErr.TypeMismatch while actual_ty != expected_ty;
                     }
                 }
@@ -553,7 +569,11 @@ impl:binders Binder {
                 return error ElabErr.InvalidType while values.len() != substitutions.len();
                 return fc
                     .pool
-                    .alloc_term(RawTermTag.val_fn_nullary, decl.raw_u32()) while values.is_empty();
+                    .alloc_term(
+                        RawTermTag.val_fn_nullary,
+                        decl.raw_u32(),
+                        .local = self.pool_local.*,
+                    ) while values.is_empty();
                 tag = RawTermTag.val_fn;
             }
 
@@ -585,6 +605,6 @@ impl:binders Binder {
         for i in 0usize..values.len() {
             words.push(values.get(i).unwrap().core.raw_u32());
         }
-        fc.pool.intern(tag, 0u32, words.as_slice())
+        fc.pool.intern(tag, 0u32, words.as_slice(), .local = self.pool_local.*)
     }
 }

@@ -323,7 +323,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
             if methods {
                 for k in 0usize..fc.mounted_image_count() + 1usize {
-                    let lane = if k == 0usize { 0u8 } else { (127usize + k).as(u8) }
+                    let lane = luna_fcu.impl_source_lane(k);
                     let group = fc.inherent_bucket_for(lane, t.core)! {
                         _ => continue,
                     }

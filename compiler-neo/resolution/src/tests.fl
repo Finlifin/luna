@@ -648,3 +648,78 @@ test disjoint_primitive_candidates_do_not_submit_memory_goals_to_ptc {
     let prop = ptc.prove(.ty_eq(TermId.ty_memory_view, TermId.ty_str), .pool = unit.ref.pool);
     std.panic.assert(prop matches .unknown(.unsupported_fragment));
 }
+
+test mounted_over_150_flimg_images_select_trait_impl_without_u8_truncation {
+    let total = 155usize;
+    let pid = std.process.id();
+    var paths = Vec<String>.with_capacity(total);
+    var digests = Vec<luna_base.Digest256>.with_capacity(total);
+
+    for i in 0usize..total {
+        let path = std.fmt.format("/tmp/luna-p4-150-img-{}-{}.flimg", pid, i);
+        var src = Fcu.new(TargetSpec.host_x86_64_linux());
+        let trait_name = src.ref.strings.intern(std.fmt.format("Trait{}", i).as_str()).unwrap();
+        let target_name = src.ref.strings.intern(std.fmt.format("Target{}", i).as_str()).unwrap();
+        let impl_name = src.ref.strings.intern(std.fmt.format("Impl{}", i).as_str()).unwrap();
+        let tr = src.ref.decls.add(.name = trait_name, .exported = true);
+        let target = src.ref.decls.add(.name = target_name, .exported = true);
+        let imp = src.ref.decls.add(.name = impl_name, .exported = true);
+        let subj = src.ref.pool.alloc_term(RawTermTag.nominal_nullary, target.raw_u32());
+        std.panic.assert(src.ref.decls.set_fields(target, Slice<TermId>.empty()));
+        var idx = ImplIndexBuilder.new();
+        let entry = ImplEntry {
+            impl_decl: imp,
+            trait_decl: tr,
+            subject: subj,
+            phase: .runtime,
+        }
+        std.panic.assert(idx.add_for(src.ref.pool, entry));
+        src.ref.impl_index.* = idx.freeze();
+        let digest = src.export_flimg(luna_base.PackageId.new(i.as(u16)).unwrap(), path.as_str()).unwrap();
+        paths.push(path);
+        digests.push(digest);
+    }
+
+    var consumer = Fcu.new(TargetSpec.host_x86_64_linux());
+    for i in 0usize..total {
+        consumer
+            .mount_upstream_flimg(paths[i].as_str(), digests.get(i).unwrap())
+            .unwrap();
+    }
+    std.panic.assert_eq(consumer.mounted_image_count(), total);
+
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    var pt = PerThread<consumer.ref>.new(0u16);
+    let empty = Slice<TypeRef>.empty();
+
+    -- Verify images at index 140, 145 (lane 273 > 255), and 154 (lane 282 > 255)
+    -- keep unbounded u32 lane attribution and resolve cleanly via select_trait_impl.
+    let probes = [140usize, 145usize, 154usize];
+    for p in 0usize..probes.as_slice().len() {
+        let img_idx = probes[p].*;
+        let expected_lane = luna_fcu.MOUNTED_LANE_BASE + img_idx.as(u32);
+        let img = consumer.image_at(img_idx.as(u32)).unwrap();
+        std.panic.assert_eq(img.lane.*, expected_lane);
+        let entry = consumer.impl_entry(expected_lane, 0usize).unwrap();
+        std.panic.assert_eq(entry.lane, expected_lane);
+
+        let choice =
+            select_trait_impl(
+                pt.ref,
+                ty(entry.subject),
+                entry.trait_decl,
+                empty,
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+            );
+        std.panic.assert_eq(witness(choice), entry.impl_decl);
+    }
+
+    for i in 0usize..total {
+        let _ = std.fs.remove_file(paths[i].as_str());
+    }
+}

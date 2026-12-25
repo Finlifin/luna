@@ -6,7 +6,7 @@
 -}
 use luna_base.{DeclId, StagePhase}
 use luna_fcu.{Fcu, FlimgErr, ImplEntry, PerThread}
-use luna_pool.{InferenceArena, RawTermTag, SemanticPool, TermId, TypeRef, data_is_term}
+use luna_pool.{InferenceArena, PoolLocal, RawTermTag, SemanticPool, TermId, TypeRef, data_is_term}
 use overlay.{ImplOverlay, abstract_head}
 use ptc.PtcSolver;
 use search.{Query, Search}
@@ -54,14 +54,14 @@ fn unassigned(unit: *Fcu, entry: ImplEntry, index: usize, term: TermId) -> !Flim
     pool.extra_word(term, 1usize) == member.raw_u32()
 }
 
-fn project(pool: *SemanticPool, source: TypeRef, index: usize) -> ?TypeRef {
+fn project(pool: *SemanticPool, source: TypeRef, index: usize, .local: ?*PoolLocal = null) -> ?TypeRef {
     let raw? = pool.extra_word(source.core, index) else { return null; }
     let id? = TermId.from_raw(raw) else { return null; }
     let empty = Vec<TypeRef>.new();
-    pool.try_instantiate(TypeRef.with_env(id, source.env), empty.as_slice()).unwrap()
+    pool.try_instantiate(TypeRef.with_env(id, source.env), empty.as_slice(), .local = local).unwrap()
 }
 
-fn decode(unit: *Fcu, source: TypeRef) -> ?Projection {
+fn decode(unit: *Fcu, source: TypeRef, .local: ?*PoolLocal = null) -> ?Projection {
     let pool = unit.pool;
     let id = source.core;
     let iface? = DeclId.new(pool.extra_word(id, 0usize).unwrap()) else { return null; }
@@ -76,10 +76,10 @@ fn decode(unit: *Fcu, source: TypeRef) -> ?Projection {
         continue while member != item;
         var args = Vec<TypeRef>.new();
         for j in 4usize..pool.extra_slice(id).len_usize() {
-            let arg? = project(pool, source, j) else { return null; }
+            let arg? = project(pool, source, j, .local = local) else { return null; }
             args.push(arg);
         }
-        let sub? = project(pool, source, 2usize) else { return null; }
+        let sub? = project(pool, source, 2usize, .local = local) else { return null; }
         return Projection { subject: sub, iface: iface, index: i, args: args, original: source }
     }
     null
@@ -104,7 +104,7 @@ fn contains_abstract(pool: *SemanticPool, term: TermId, depth: u32) -> bool {
     false
 }
 
-fn preserve(unit: *Fcu, projection: *Projection) -> AssocOutcome {
+fn preserve(unit: *Fcu, projection: *Projection, .local: ?*PoolLocal = null) -> AssocOutcome {
     var rigid = contains_abstract(unit.pool, projection.subject.core.*, 0u32);
     for i in 0usize..projection.args.len() {
         rigid = rigid or contains_abstract(unit.pool, projection.args.get(i).unwrap().core, 0u32);
@@ -137,15 +137,15 @@ fn preserve(unit: *Fcu, projection: *Projection) -> AssocOutcome {
             .runtime_val => 2u32,
         }
 
-        let bound = unit.pool.try_bound(0u32, i.as(u32), sort).unwrap();
+        let bound = unit.pool.try_bound(0u32, i.as(u32), sort, .local = local).unwrap();
         raw.push(bound.raw_u32());
         if i == 0usize {
             raw.push(arg_count.as(u32));
         }
     }
 
-    let id = unit.pool.intern(RawTermTag.associated_type, 0u32, raw.as_slice());
-    AssocOutcome.rigid_projection(unit.pool.subst_term(id, inputs.as_slice()))
+    let id = unit.pool.intern(RawTermTag.associated_type, 0u32, raw.as_slice(), .local = local);
+    AssocOutcome.rigid_projection(unit.pool.subst_term(id, inputs.as_slice(), .local = local))
 }
 
 pub fn normalize_assoc_type(
@@ -175,7 +175,7 @@ where
         IA,
         ia,
         PA,
-        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, local: pt.pool_local }
     var current = Projection {
         subject: subject,
         iface: trait_decl,
@@ -224,7 +224,7 @@ where
         IA,
         ia,
         PA,
-        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, local: pt.pool_local }
     var args = Vec<TypeRef>.new();
     if trait_args is items? do {
         args.extend_from_slice(items);

@@ -219,7 +219,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let sig? = self.callable(self.signature(id)!) else { return error ElabErr.InvalidType; }
         let (abi, count, continuation) = operation_shape(fc, input, id)!;
-        var caller = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+        var caller = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
 
         -- Group parameters are bound by the enclosing declaration.
         -- The operation identity and callable signature stay distinct.
@@ -230,7 +230,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 domain = parent;
             }
         }
-        var formal = sigs.Binder.open(fc, input, domain)!;
+        var formal = sigs.Binder.open(fc, input, domain, .local = self.pt.*.pool_local)!;
         var actual = Vec<TypeRef>.new();
         var subst = Vec<TypeRef>.new();
         caller
@@ -254,7 +254,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let key = if terms.is_empty() {
             0u32
         } else {
-            fc.pool.effect_result(TermId.ty_void, id, terms.as_slice()).raw_u32()
+            fc.pool.effect_result(TermId.ty_void, id, terms.as_slice(), .local = self.pt.*.pool_local).raw_u32()
         }
 
         let specialized = if terms.is_empty() {
@@ -409,7 +409,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         for i in 1usize..fc.pool.extra_slice(op.sig).len_usize() {
             words.push(fc.pool.extra_word(op.sig, i).ok_or(ElabErr.InvalidType)!);
         }
-        fc.pool.intern(RawTermTag.function, fc.pool.data_of(op.sig), words.as_slice())
+        fc.pool.intern(RawTermTag.function, fc.pool.data_of(op.sig), words.as_slice(), .local = self.pt.*.pool_local)
     }
 
     fn request(*self, n: HirNode, call: HirNode, op: Operation, slot: u32) -> !ElabErr ExprId {
@@ -529,7 +529,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let node = self.node(id);
         if node.element is .pattern(p) do {
             let tag = self.input.hir.*.pat_tag(p).unwrap();
-            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
             binder.evidence = self.unit.*;
             if self.input.default_owner.*.is_none() {
                 binder.alias_args = sigs.unit_alias_args(self.unit.*);
@@ -717,7 +717,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
         let row = TypeRef {
-            core: fc.pool.effect_result(result.core, op.id, args.as_slice()),
+            core: fc.pool.effect_result(result.core, op.id, args.as_slice(), .local = self.pt.*.pool_local),
             env: result.env,
         }
         let packet = [BodyOperand.word(1u32), BodyOperand.decl(op.id), BodyOperand.word(op.key)];
@@ -866,7 +866,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var candidates = Vec<TypeRef>.new();
 
         for j in 0usize..=fc.mounted_image_count() {
-            let source = if j == 0usize { 0u8 } else { (127usize + j).as(u8) }
+            let source = luna_fcu.impl_source_lane(j);
             let exact = fc.impl_bucket_for(source, iface, subject.core)! {
                 _ => continue,
             }
@@ -908,7 +908,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     }
                     continue while not closed or errs.is_empty();
                     let base = if inner_r == TermId.ty_noreturn { TermId.ty_noreturn } else { ok_ty.core }
-                    let cand = TypeRef.with_env(pool.error_result(base, errs.as_slice()), ok_ty.env);
+                    let cand = TypeRef.with_env(
+                        pool.error_result(base, errs.as_slice(), .local = self.pt.*.pool_local),
+                        ok_ty.env,
+                    );
                     push_unique_type(candidates.ref, cand);
                 }
             }
@@ -1072,7 +1075,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             return self.finish_steps(n, setup.as_slice(), value);
         }
 
-        let out_ty = TypeRef.with_env(fc.pool.error_result(ok_ty.core, out_errors.as_slice()), ok_ty.env);
+        let out_ty = TypeRef.with_env(
+            fc.pool.error_result(ok_ty.core, out_errors.as_slice(), .local = self.pt.*.pool_local),
+            ok_ty.env,
+        );
         var domains = PatternDomains {}
         var arms = Vec<luna_body_ir.MatchArm>.new();
         var row_errors = Vec<TermId>.new();
@@ -1280,10 +1286,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             context.push(t);
         }
 
-        let fn_words = [fc.pool.try_bound(1u32, 0u32, 0u32).unwrap().raw_u32(), 0u32];
-        let fn_core = fc.pool.intern(RawTermTag.function, 0u32, fn_words.as_slice());
+        let fn_words = [fc.pool.try_bound(1u32, 0u32, 0u32, .local = self.pt.*.pool_local).unwrap().raw_u32(), 0u32];
+        let fn_core = fc.pool.intern(RawTermTag.function, 0u32, fn_words.as_slice(), .local = self.pt.*.pool_local);
         let fn_inputs = [comp_row];
-        let inferred = fc.pool.subst_term(fn_core, fn_inputs.as_slice());
+        let inferred = fc.pool.subst_term(fn_core, fn_inputs.as_slice(), .local = self.pt.*.pool_local);
         let thunk_ty = closures.contextual(fc.pool, inferred, context.as_slice());
         let thunk = self
             .unit
@@ -1440,7 +1446,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
         }
-        TypeRef.with_env(fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice()), result.env)
+        TypeRef.with_env(
+            fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice(), .local = self.pt.*.pool_local),
+            result.env,
+        )
     }
 
     fn handler_block_ops(*self, n: HirNode) -> !ElabErr Vec<Operation> {
@@ -1589,7 +1598,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
                 return TypeRef
                     .with_env(
-                        fc.pool.alloc_term(RawTermTag.optional, concrete.core.raw_u32()),
+                        fc.pool.alloc_term(RawTermTag.optional, concrete.core.raw_u32(), .local = self.pt.*.pool_local),
                         concrete.env,
                     );
             }
@@ -1699,7 +1708,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     retry_ty =
                         TypeRef
                             .with_env(
-                                fc.pool.alloc_term(RawTermTag.optional, base.core.raw_u32()),
+                                fc.pool.alloc_term(RawTermTag.optional, base.core.raw_u32(), .local = self.pt.*.pool_local),
                                 base.env,
                             );
                 }

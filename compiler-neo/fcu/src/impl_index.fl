@@ -32,7 +32,7 @@ pub struct ImplEntry {
     pub name: ?SymId = null,
     pub inherent: bool = false,
     pub negative: bool = false,
-    pub lane: u8 = 0u8,
+    pub lane: u32 = 0u32,
 }
 
 derive Clone, Copy, Eq, Debug for ImplEntry;
@@ -57,6 +57,13 @@ derive Clone, Copy, Eq, Debug for ImplRequirement;
 pub const BLANKET: u32 = u32.MAX;
 
 pub const NAMED: u32 = 0xFFFF_FFFEu32;
+
+pub const MOUNTED_LANE_BASE: u32 = 128u32;
+
+-- Map dense source ordinal `0..=mounted_image_count()` to a lane selector:
+-- `0` is the local frozen table, `128 + image_idx` names mounted image `image_idx`.
+pub pure fn impl_source_lane(source_index: usize) -> u32 =
+    if source_index == 0usize { 0u32 } else { MOUNTED_LANE_BASE + (source_index - 1usize).as(u32) }
 
 -- Keep the complete declaration handle and its namespace separate.
 -- The high bit of a disk declaration is already its import selector.
@@ -267,7 +274,7 @@ impl ImplIndexBuilder {
                 and kill(self.candidates.buffer(), self.headers.buffer(), self.next_header.buffer(), .heap)
                 and system(),
     {
-        return false while e.lane != 0u8 or (e.inherent and head.tag == BLANKET);
+        return false while e.lane != 0u32 or (e.inherent and head.tag == BLANKET);
         return false while e.args.end_usize() > self.terms.len()
             or e.assoc_types.end_usize() > self.terms.len()
             or e.constraints.end_usize() > self.obligations.len();

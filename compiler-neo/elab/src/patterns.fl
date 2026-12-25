@@ -203,7 +203,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             sigs.resolve_type(fc, source, decl, field.node)!
         }
         let args = self.nominal_arguments(t)!;
-        fc.pool.try_instantiate(TypeRef.with_env(raw, t.env), args.as_slice()).unwrap()
+        fc.pool.try_instantiate(TypeRef.with_env(raw, t.env), args.as_slice(), .local = self.pt.*.pool_local).unwrap()
     }
 
     fn payload_index(*self, v: *infra_headers.VariantPayload, key: SymId) -> !ElabErr usize {
@@ -1017,7 +1017,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var source = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
         source.default_owner = decl;
 
-        var binder = sigs.Binder.open(fc, source, decl)!;
+        var binder = sigs.Binder.open(fc, source, decl, .local = self.pt.*.pool_local)!;
         var params = Vec<HirNodeId>.new();
         let (_, nominal) = expr_type_app.application_head(binder.ref, params.ref)!;
         return error ElabErr.InvalidPattern while params.len() + 1usize != n.children.len_usize();
@@ -1068,7 +1068,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     words.push(0u32);
                     words.push(1u32);
                     words.push(sym_term.raw_u32());
-                    let call = fc.pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice());
+                    let call = fc.pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
                     out = TypeRef.with_env(call, fn_ref.env);
                 } else if fn_tag == RawTermTag.val_fn {
                     let fn_decl = fc.pool.extra_word(fn_ref.core, 0usize).unwrap();
@@ -1081,16 +1081,16 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         words.push(fc.pool.extra_word(fn_ref.core, 2usize + ci).unwrap());
                     }
                     words.push(sym_term.raw_u32());
-                    let call = fc.pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice());
+                    let call = fc.pool.intern(RawTermTag.comptime_call, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
                     out = TypeRef.with_env(call, fn_ref.env);
                 }
             }
         } else if tag == RawTermTag.associated_type {
-            var scope = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            var scope = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
             out = infra_methods.resolve_projection_ref(scope.ref, self.unit.*, peeled)!;
         } else if tag == RawTermTag.comptime_call and self.phase() == .comptime_phase {
             let pair = [shape, ty(sym_term)];
-            out = fc.pool.subst_term(out.core, pair.as_slice());
+            out = fc.pool.subst_term(out.core, pair.as_slice(), .local = self.pt.*.pool_local);
         }
         self.reduce_type_call(out)
     }
@@ -1220,7 +1220,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     ) -> !ElabErr PatId {
         let record = self.unit.*.body.body.witness_of(w_slot).ok_or(ElabErr.InvalidPattern)!;
         let call = expr_protocol_calls.ProtocolCall { slot: w_slot, record: record }
-        let sym_term = fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32());
+        let sym_term = fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32(), .local = self.pt.*.pool_local);
         let payload_m = if self.phase() == .comptime_phase {
             self.protocol_member(n, call, "variant_pattern_view_payload_comptime", null)! {
                 .InvalidCall =>
@@ -1397,7 +1397,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 }
 
                 let key = fc.strings.intern(decoded.as_str()).unwrap();
-                return self.literal_term(n, fc.pool.alloc_term(RawTermTag.val_str, key.raw_u32()));
+                return self.literal_term(
+                    n,
+                    fc.pool.alloc_term(RawTermTag.val_str, key.raw_u32(), .local = self.pt.*.pool_local),
+                );
             },
 
             literals.is_float(shape.core) => {
@@ -1409,12 +1412,15 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 }
 
                 let term = when {
-                    op == RawOp.lit_f16 => fc.pool.alloc_term(RawTermTag.val_f16, bits.as(u32)),
-                    op == RawOp.lit_bf16 => fc.pool.alloc_term(RawTermTag.val_bf16, bits.as(u32)),
-                    op == RawOp.lit_f32 => fc.pool.alloc_term(RawTermTag.val_f32, bits.as(u32)),
+                    op == RawOp.lit_f16 =>
+                        fc.pool.alloc_term(RawTermTag.val_f16, bits.as(u32), .local = self.pt.*.pool_local),
+                    op == RawOp.lit_bf16 =>
+                        fc.pool.alloc_term(RawTermTag.val_bf16, bits.as(u32), .local = self.pt.*.pool_local),
+                    op == RawOp.lit_f32 =>
+                        fc.pool.alloc_term(RawTermTag.val_f32, bits.as(u32), .local = self.pt.*.pool_local),
                     else => {
                         let words = [bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
-                        fc.pool.intern(RawTermTag.val_f64, 0u32, words.as_slice())
+                        fc.pool.intern(RawTermTag.val_f64, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
                     },
                 }
 
@@ -1437,7 +1443,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
                 if negative or mag > u32.MAX.as(u128) {
                     let value = if negative and mag <= 0x80000000u128 {
-                        fc.pool.alloc_term(RawTermTag.val_int, 0u32.wrapping_sub(mag.as(u32)))
+                        fc.pool.alloc_term(
+                            RawTermTag.val_int,
+                            0u32.wrapping_sub(mag.as(u32)),
+                            .local = self.pt.*.pool_local,
+                        )
                     } else {
                         literals.wide_integer(fc, mag, negative)
                     }
@@ -1816,7 +1826,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             words.push(rem'bitvec[0..32].as(u32));
             rem = rem.wrapping_shr(32u32);
         }
-        let lit_term = fc.pool.intern(RawTermTag.val_bitvec, 0u32, words.as_slice());
+        let lit_term = fc.pool.intern(RawTermTag.val_bitvec, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
         let lit_pat = self.literal_term(n, lit_term);
         let next_pat = self.unit.*.body.then_pattern(cur_pat, slice_e, lit_pat, .span = n.span)! {
             _ => return error ElabErr.InvalidPattern,
@@ -2508,7 +2518,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             },
             .symbol if subject.core == TermId.ty_symbol => {
                 let name = n.name.ok_or(ElabErr.InvalidPattern)!;
-                self.literal_term(n, fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32()))
+                self.literal_term(
+                    n,
+                    fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32(), .local = self.pt.*.pool_local),
+                )
             },
 
             .symbol or .app_tuple => self.variant_pattern(id, n, kind, subject, domains)!,

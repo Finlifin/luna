@@ -14,7 +14,7 @@
 -}
 use luna_base.{DeclId, DiagCode, Digest128, ExtraSlice, ItemRelSpan, SymId}
 use luna_body_ir.BodyIr;
-use luna_pool.{SemanticPool, TermId, TypeRef}
+use luna_pool.{PoolLocal, SemanticPool, TermId, TypeRef}
 pub use arena.ComptimeArena;
 pub use slots.ComptimeSlots;
 pub use slots.SlotCell;
@@ -194,6 +194,7 @@ pub fn eval_tier0(
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
     .generated: ?*?luna_fcu.SynthDefinition = null,
+    .local: ?*PoolLocal = null,
 ) -> #[
     comptime_host_observe,
     comptime_side_effect,
@@ -206,7 +207,7 @@ pub fn eval_tier0(
         and (expression.is_none() or not scoped_scalar(pool, ty));
     let mut_args = values(args);
     let active = if scoped_types.is_empty() { workspace } else { null }
-    var vm = kernel.Vm.new(pool, budget.*, .workspace = active);
+    var vm = kernel.Vm.new(pool, budget.*, .workspace = active, .local = local);
     vm.attach(session)!;
     var scratch = bytecode.create(body.owner.*);
     let evaluated = tier0.run(
@@ -225,10 +226,11 @@ pub fn eval_bytecode(
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
     .generated: ?*?luna_fcu.SynthDefinition = null,
+    .local: ?*PoolLocal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
     let mut_args = values(args);
     let ty = bc.consts.get(0usize).ok_or(ComptimeErr.InvalidBody)!;
-    var vm = kernel.Vm.new(pool, budget.*, .workspace = workspace);
+    var vm = kernel.Vm.new(pool, budget.*, .workspace = workspace, .local = local);
     vm.attach(session)!;
     let evaluated = tier1.run(vm.ref, bc, mut_args.as_slice())#;
     budget.max_steps.* -= vm.spent;
@@ -243,6 +245,7 @@ pub fn eval_body_comptime(
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
     .generated: ?*?luna_fcu.SynthDefinition = null,
+    .local: ?*PoolLocal = null,
 ) -> #[
     comptime_host_observe,
     comptime_side_effect,
@@ -258,6 +261,7 @@ pub fn eval_body_comptime(
             .workspace = workspace,
             .session = session,
             .generated = generated,
+            .local = local,
         )#;
     }
     eval_tier0(
@@ -268,6 +272,7 @@ pub fn eval_body_comptime(
         .workspace = workspace,
         .session = session,
         .generated = generated,
+        .local = local,
     )#
 }
 

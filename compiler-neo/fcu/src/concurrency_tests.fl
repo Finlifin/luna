@@ -741,3 +741,199 @@ test high_concurrency_tid_u16_single_flight_and_cycle_detection {
     std.panic.assert_eq(cycle_fc.ref.units.status(key(0u32)), UnitState.failed);
     std.panic.assert_eq(cycle_fc.ref.units.status(key(1u32)), UnitState.failed);
 }
+
+struct PoolLocalStressJob {
+    target: *Fcu,
+    worker_id: u16,
+    shared_count: u32,
+    unique_count: u32,
+    shared_out: *Vec<luna_pool.TermId>,
+    decls_start: u32,
+    decls_count: u32,
+    gate: *Barrier,
+}
+
+unsafe impl Send for PoolLocalStressJob {}
+
+impl Task for PoolLocalStressJob {
+    fn run(self, _worker: usize) -> Control {
+        let fc = self.target;
+        var pt = PerThread<fc>.new(self.worker_id);
+        let _ = self.gate.wait();
+
+        -- 1. Contended shared keys across all workers: must dedup to identical TermIds.
+        for i in 0u32..self.shared_count {
+            let words = [i + 1u32, 1u32, luna_pool.TermId.ty_u64.raw_u32()];
+            let id =
+                fc
+                    .pool
+                    .intern(luna_pool.RawTermTag.nominal, 0u32, words.as_slice(), .local = pt.ref.pool_local);
+            self.shared_out.push(id);
+        }
+
+        -- 2. Unique per-worker keys spanning multiple 16K chunks via lock-free PoolLocal cursors.
+        let base = 100_000u32 + self.worker_id.as(u32) * 20_000u32;
+        for j in 0u32..self.unique_count {
+            let id =
+                fc
+                    .pool
+                    .alloc_term(luna_pool.RawTermTag.nominal_nullary, base + j, .local = pt.ref.pool_local);
+            if j < self.decls_count {
+                let d = luna_base.DeclId.new(self.decls_start + j).unwrap();
+                let ty_id = luna_pool.TypeId.from_term(fc.pool, id).unwrap();
+                std.panic.assert(fc.decls.set_signature(d, ty_id));
+            }
+        }
+        Control.proceed
+    }
+}
+
+test per_thread_pool_local_concurrent_chunks_dedup_and_deterministic_flimg {
+    let workers = 4usize;
+    let shared_count = 2_048u32;
+    let unique_per_worker = 10_000u32;
+    let decls_per_worker = 64u32;
+    let total_unique = shared_count.as(usize) + workers * unique_per_worker.as(usize);
+    std.panic.assert(total_unique > 32_768usize);
+
+    var out0 = Vec<luna_pool.TermId>.with_capacity(shared_count.as(usize));
+    var out1 = Vec<luna_pool.TermId>.with_capacity(shared_count.as(usize));
+    var out2 = Vec<luna_pool.TermId>.with_capacity(shared_count.as(usize));
+    var out3 = Vec<luna_pool.TermId>.with_capacity(shared_count.as(usize));
+    let gate = Barrier.new(workers);
+
+    -- Concurrent run across 4 worker threads, each with its own PerThread.pool_local cursor.
+    var parallel_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    for w in 0usize..workers {
+        for j in 0u32..decls_per_worker {
+            let name =
+                parallel_fc
+                    .ref
+                    .strings
+                    .intern(std.fmt.format("decl_{}_{}", w, j).as_str())
+                    .unwrap();
+            let _ = parallel_fc.ref.decls.add(.name = name, .exported = true);
+        }
+    }
+
+    do {
+        var threads = ThreadPool<PoolLocalStressJob>.new(workers)! {
+            _ => std.panic.panic("worker startup"),
+        }
+        var group = TaskGroup<PoolLocalStressJob>.new();
+        group
+            .push(
+                PoolLocalStressJob {
+                    target: parallel_fc.ref,
+                    worker_id: 0u16,
+                    shared_count: shared_count,
+                    unique_count: unique_per_worker,
+                    shared_out: out0.ref,
+                    decls_start: 0u32,
+                    decls_count: decls_per_worker,
+                    gate: gate.ref,
+                },
+            );
+        group
+            .push(
+                PoolLocalStressJob {
+                    target: parallel_fc.ref,
+                    worker_id: 1u16,
+                    shared_count: shared_count,
+                    unique_count: unique_per_worker,
+                    shared_out: out1.ref,
+                    decls_start: decls_per_worker,
+                    decls_count: decls_per_worker,
+                    gate: gate.ref,
+                },
+            );
+        group
+            .push(
+                PoolLocalStressJob {
+                    target: parallel_fc.ref,
+                    worker_id: 2u16,
+                    shared_count: shared_count,
+                    unique_count: unique_per_worker,
+                    shared_out: out2.ref,
+                    decls_start: 2u32 * decls_per_worker,
+                    decls_count: decls_per_worker,
+                    gate: gate.ref,
+                },
+            );
+        group
+            .push(
+                PoolLocalStressJob {
+                    target: parallel_fc.ref,
+                    worker_id: 3u16,
+                    shared_count: shared_count,
+                    unique_count: unique_per_worker,
+                    shared_out: out3.ref,
+                    decls_start: 3u32 * decls_per_worker,
+                    decls_count: decls_per_worker,
+                    gate: gate.ref,
+                },
+            );
+        std.panic.assert_eq(threads.run(group).unwrap().completed(), workers);
+    }
+
+    -- Every shared key must dedup to the exact same TermId across all 4 worker threads.
+    for i in 0usize..shared_count.as(usize) {
+        let expected = out0.get(i).unwrap();
+        std.panic.assert_eq(out1.get(i).unwrap(), expected);
+        std.panic.assert_eq(out2.get(i).unwrap(), expected);
+        std.panic.assert_eq(out3.get(i).unwrap(), expected);
+    }
+    std.panic.assert(parallel_fc.ref.pool.allocated_chunk_count() >= 4u32);
+    std.panic.assert_eq(parallel_fc.ref.pool.local_term_count(), 64usize + total_unique);
+
+    -- Sequential single-thread reference FCU with the exact same 42,048 terms and exported decls.
+    var serial_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var serial_pt = PerThread<serial_fc.ref>.new(0u16);
+    for w in 0usize..workers {
+        for j in 0u32..decls_per_worker {
+            let name =
+                serial_fc
+                    .ref
+                    .strings
+                    .intern(std.fmt.format("decl_{}_{}", w, j).as_str())
+                    .unwrap();
+            let _ = serial_fc.ref.decls.add(.name = name, .exported = true);
+        }
+    }
+    for i in 0u32..shared_count {
+        let words = [i + 1u32, 1u32, luna_pool.TermId.ty_u64.raw_u32()];
+        let _ =
+            serial_fc
+                .ref
+                .pool
+                .intern(luna_pool.RawTermTag.nominal, 0u32, words.as_slice(), .local = serial_pt.ref.pool_local);
+    }
+    for w in 0usize..workers {
+        let base = 100_000u32 + w.as(u32) * 20_000u32;
+        for j in 0u32..unique_per_worker {
+            let id =
+                serial_fc
+                    .ref
+                    .pool
+                    .alloc_term(luna_pool.RawTermTag.nominal_nullary, base + j, .local = serial_pt.ref.pool_local);
+            if j < decls_per_worker {
+                let d = luna_base.DeclId.new(w.as(u32) * decls_per_worker + j).unwrap();
+                let ty_id = luna_pool.TypeId.from_term(serial_fc.ref.pool, id).unwrap();
+                std.panic.assert(serial_fc.ref.decls.set_signature(d, ty_id));
+            }
+        }
+    }
+    std.panic.assert_eq(serial_fc.ref.pool.local_term_count(), 64usize + total_unique);
+
+    let pid = std.process.id();
+    let par_path = std.fmt.format("/tmp/luna-p4-pool-local-par-{}.flimg", pid);
+    let ser_path = std.fmt.format("/tmp/luna-p4-pool-local-ser-{}.flimg", pid);
+    let par_digest =
+        parallel_fc.export_flimg(luna_base.PackageId.new(7u16).unwrap(), par_path.as_str()).unwrap();
+    let ser_digest =
+        serial_fc.export_flimg(luna_base.PackageId.new(7u16).unwrap(), ser_path.as_str()).unwrap();
+    std.panic.assert_eq(par_digest, ser_digest);
+
+    let _ = std.fs.remove_file(par_path.as_str());
+    let _ = std.fs.remove_file(ser_path.as_str());
+}

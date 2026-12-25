@@ -526,6 +526,7 @@ fn execute(
         .workspace = memo,
         .session = session,
         .generated = generated,
+        .local = pt.pool_local,
     )#
 }
 
@@ -600,6 +601,7 @@ where
             .scoped_types = scoped_types,
             .workspace = input.memo,
             .session = scope,
+            .local = pt.pool_local,
         )# {
         comptime_host_observe(req, k) => {
             let response = observe<fc, pt, unit, body>(req, input);

@@ -109,9 +109,9 @@ test mapped_windows_share_verification_and_validate_anchor_payloads_on_demand {
         std.panic.assert(owner.is_verified(0usize));
         std.panic.assert(not owner.is_verified(1usize));
         std.panic.assert(owner.is_verified(2usize));
-        let child = pool.try_mapped_term(128u8, 64u32).unwrap();
+        let child = pool.try_mapped_term_in(0u32, 64u32).unwrap();
         std.panic.assert(not owner.is_verified(1usize));
-        let term = pool.try_mapped_term(128u8, 65u32).unwrap();
+        let term = pool.try_mapped_term_in(0u32, 65u32).unwrap();
         std.panic.assert(owner.is_verified(1usize));
         std.panic.assert(anchor.is_verified(1usize));
         std.panic.assert_eq(anchor.checked(0usize, 4usize).unwrap().get(0usize), 3u8);
@@ -132,7 +132,7 @@ test invalid_control_lane_is_not_a_cached_miss {
         var pool = SemanticPool.new();
         var owner = mapped(.bad_control = true);
         mount(pool.ref, owner.ref);
-        let child = pool.try_mapped_term(128u8, 64u32).unwrap();
+        let child = pool.try_mapped_term_in(0u32, 64u32).unwrap();
         let payload = [3u32, 1u32, child.raw_u32()];
         for _ in 0usize..2usize {
             std
@@ -151,7 +151,7 @@ test corrupt_anchor_is_not_a_miss_or_a_published_handle {
         var pool = SemanticPool.new();
         var owner = mapped(.corrupt = true);
         mount(pool.ref, owner.ref);
-        let child = pool.try_mapped_term(128u8, 64u32).unwrap();
+        let child = pool.try_mapped_term_in(0u32, 64u32).unwrap();
         let payload = [3u32, 1u32, child.raw_u32()];
         std
             .panic
@@ -160,8 +160,8 @@ test corrupt_anchor_is_not_a_miss_or_a_published_handle {
                     matches error PoolErr.ChunkChecksumMismatch,
             );
         std.panic.assert_eq(pool.local_term_count(), 64usize);
-        std.panic.assert(pool.try_mapped_term(128u8, 65u32) matches error PoolErr.ChunkChecksumMismatch);
-        std.panic.assert(pool.mapped_term(128u8, 65u32).is_none());
+        std.panic.assert(pool.try_mapped_term_in(0u32, 65u32) matches error PoolErr.ChunkChecksumMismatch);
+        std.panic.assert(pool.mapped_term_in(0u32, 65u32).is_none());
         std.panic.assert(not owner.is_verified(1usize));
         std
             .panic
@@ -177,9 +177,9 @@ test mapped_terms_reject_cycles_even_with_matching_page_digests {
         var pool = SemanticPool.new();
         var owner = mapped(.child = 65u32);
         mount(pool.ref, owner.ref);
-        std.panic.assert(pool.try_mapped_term(128u8, 65u32) matches error PoolErr.InvalidReference);
+        std.panic.assert(pool.try_mapped_term_in(0u32, 65u32) matches error PoolErr.InvalidReference);
         std.panic.assert(owner.is_verified(1usize));
-        std.panic.assert(pool.try_mapped_term(128u8, 65u32) matches error PoolErr.InvalidReference);
+        std.panic.assert(pool.try_mapped_term_in(0u32, 65u32) matches error PoolErr.InvalidReference);
         std
             .panic
             .assert(
@@ -204,12 +204,12 @@ test mounted_lane_pins_the_image_and_checks_candidate_indices {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var pool = SemanticPool.new();
         mount_temporary_owner(pool.ref);
-        let anchor = pool.try_mapped_term(128u8, 65u32).unwrap();
+        let anchor = pool.try_mapped_term_in(0u32, 65u32).unwrap();
         std.panic.assert_eq(pool.extra_word(anchor, 0usize), 3u32);
         var other = SemanticPool.new();
         var owner = mapped(.record = 66u32);
         mount(other.ref, owner.ref);
-        let child = other.try_mapped_term(128u8, 64u32).unwrap();
+        let child = other.try_mapped_term_in(0u32, 64u32).unwrap();
         let payload = [3u32, 1u32, child.raw_u32()];
         std
             .panic
@@ -218,7 +218,7 @@ test mounted_lane_pins_the_image_and_checks_candidate_indices {
                     matches error PoolErr.InvalidMapping,
             );
         std.panic.assert_eq(other.local_term_count(), 64usize);
-        std.panic.assert(other.try_mapped_term(128u8, 65u32) matches error PoolErr.InvalidMapping);
+        std.panic.assert(other.try_mapped_term_in(0u32, 65u32) matches error PoolErr.InvalidMapping);
     }
 }
 

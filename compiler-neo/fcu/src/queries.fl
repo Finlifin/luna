@@ -9,8 +9,8 @@ use flimg.FlimgErr;
 use flimg_body.MappedBody;
 use flimg_reader.MappedFlimg;
 use flimg_impl.MappedCandidates;
-use flimg_terms.decode_term;
-use impl_index.{Head, ImplEntry, ImplRequirement, NAMED}
+use flimg_terms.decode_term_in;
+use impl_index.{Head, ImplEntry, ImplRequirement, MOUNTED_LANE_BASE, NAMED}
 use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_body_ir.{BodyIr, BodyWordSource}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeLayout}
@@ -36,7 +36,7 @@ impl BodyWordSource for MappedBodySource<A, alloc> where A :- Allocator, quote a
     }
 
     fn resolve_term(*self, raw: u32) -> !FlimgErr TermId {
-        decode_term(self.pool.*, self.mapped.*.lane, raw)
+        decode_term_in(self.pool.*, self.mapped.*.image_idx, raw)
     }
 
     fn resolve_env(*self, raw: u32) -> !FlimgErr RuntimeEnvId
@@ -52,11 +52,11 @@ impl BodyWordSource for MappedBodySource<A, alloc> where A :- Allocator, quote a
     }
 
     fn resolve_decl(*self, raw: u32) -> !FlimgErr DeclId {
-        self.pool.*.mapped_decl(self.mapped.*.lane, raw).ok_or(FlimgErr.InvalidHandle)
+        self.pool.*.mapped_decl_in(self.mapped.*.image_idx, raw).ok_or(FlimgErr.InvalidHandle)
     }
 
     fn resolve_symbol(*self, raw: u32) -> !FlimgErr SymId {
-        self.pool.*.mapped_symbol(self.mapped.*.lane, raw).ok_or(FlimgErr.InvalidHandle)
+        self.pool.*.mapped_symbol_in(self.mapped.*.image_idx, raw).ok_or(FlimgErr.InvalidHandle)
     }
 }
 
@@ -101,13 +101,37 @@ struct MappedNames {
     parents: Vec<NameRow> = Vec<NameRow>.new(),
 }
 
+-- Unbounded mounted-image lane key (`0u32` = local frozen table,
+-- `128u32 + image_idx` = mounted image `image_idx`, `u32.MAX` = invalid).
+-- Also implemented for legacy `u8` lane callers (`255u8` = invalid) so
+-- downstream packages keep compiling without edits.
+pub trait ImplLane {
+    pure fn lane_u32(self) -> u32;
+}
+
+impl ImplLane for u32 {
+    pure fn lane_u32(self) -> u32 = self;
+}
+
+impl ImplLane for u8 {
+    pure fn lane_u32(self) -> u32 = if self == 255u8 { u32.MAX } else { self.as(u32) }
+}
+
 impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    pub fn image(*self, lane: u8) -> &self ?*MappedFlimg {
-        return null while lane < 128u8 or lane == 255u8;
-        self.mounted_images.get_ref((lane - 128u8).as(usize))
+    pub fn image_at(*self, image_idx: u32) -> &self ?*MappedFlimg =
+        self.mounted_images.get_ref(image_idx.as(usize));
+
+    pub fn image(*self, lane: L) -> &self ?*MappedFlimg where L: Type, requires L :- ImplLane {
+        let raw = lane.lane_u32();
+        return null while raw < MOUNTED_LANE_BASE or raw == u32.MAX;
+        self.mounted_images.get_ref((raw - MOUNTED_LANE_BASE).as(usize))
     }
 
-    pub fn mapped_candidates(*self, lane: u8) -> &self !FlimgErr *MappedCandidates {
+    pub fn mapped_candidates(*self, lane: L) -> &self !FlimgErr *MappedCandidates
+    where
+        L: Type,
+        requires L :- ImplLane,
+    {
         let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
         -- Image installation fixes both lane and pool identity. Concurrent
         -- readers may borrow the immutable index for the image lifetime.
@@ -175,57 +199,93 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
         ids
     }
 
-    pub fn impl_count(*self, lane: u8) -> !FlimgErr usize {
-        return self.impl_index.len() while lane == 0u8;
-        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+    pub fn impl_count(*self, lane: L) -> !FlimgErr usize where L: Type, requires L :- ImplLane {
+        let raw = lane.lane_u32();
+        return self.impl_index.len() while raw == 0u32;
+        let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
         img.slabs()!.entries
     }
 
-    pub fn impl_bucket_for(*self, lane: u8, id: DeclId, core: TermId) -> !FlimgErr ExtraSlice {
+    pub fn impl_bucket_for(*self, lane: L, id: DeclId, core: TermId) -> !FlimgErr ExtraSlice
+    where
+        L: Type,
+        requires L :- ImplLane,
+    {
+        let raw = lane.lane_u32();
         let head? = Head.of(self.pool, core) else { return error FlimgErr.InvalidHandle; }
-        return self.impl_index.lookup(id.raw_u32(), head, false) while lane == 0u8;
-        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
-        let key? = self.pool.disk_decl(lane, id) else { return ExtraSlice.EMPTY; }
+        return self.impl_index.lookup(id.raw_u32(), head, false) while raw == 0u32;
+        let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
+        let key? = self.pool.disk_decl_in(img.image_idx.*, id) else { return ExtraSlice.EMPTY; }
         img.lookup(self.pool, key, head, false)
     }
 
-    pub fn inherent_bucket_for(*self, lane: u8, core: TermId) -> !FlimgErr ExtraSlice {
+    pub fn inherent_bucket_for(*self, lane: L, core: TermId) -> !FlimgErr ExtraSlice
+    where
+        L: Type,
+        requires L :- ImplLane,
+    {
+        let raw = lane.lane_u32();
         let head? = Head.of(self.pool, core) else { return error FlimgErr.InvalidHandle; }
-        return self.impl_index.lookup(0u32, head, true) while lane == 0u8;
-        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+        return self.impl_index.lookup(0u32, head, true) while raw == 0u32;
+        let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
         img.lookup(self.pool, 0u32, head, true)
     }
 
-    pub fn impl_bucket(*self, lane: u8, id: DeclId, head: u32) -> !FlimgErr ExtraSlice {
-        if lane == 0u8 {
+    pub fn impl_bucket(*self, lane: L, id: DeclId, head: u32) -> !FlimgErr ExtraSlice
+    where
+        L: Type,
+        requires L :- ImplLane,
+    {
+        let raw = lane.lane_u32();
+        if raw == 0u32 {
             return self.impl_index.named(id) while head == NAMED;
             return self.impl_index.bucket(id, head);
         }
-        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+        let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
         img.find_impls(self.pool, id, head)
     }
 
-    pub fn inherent_bucket(*self, lane: u8, head: u32) -> !FlimgErr ExtraSlice {
-        return self.impl_index.inherent(head) while lane == 0u8;
-        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+    pub fn inherent_bucket(*self, lane: L, head: u32) -> !FlimgErr ExtraSlice
+    where
+        L: Type,
+        requires L :- ImplLane,
+    {
+        let raw = lane.lane_u32();
+        return self.impl_index.inherent(head) while raw == 0u32;
+        let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
         img.find_inherent(head)
     }
 
-    pub fn impl_entry(*self, lane: u8, index: usize) -> !FlimgErr ImplEntry {
-        return self.impl_index.entry(index).ok_or(FlimgErr.InvalidHandle)! while lane == 0u8;
-        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+    pub fn impl_entry(*self, lane: L, index: usize) -> !FlimgErr ImplEntry
+    where
+        L: Type,
+        requires L :- ImplLane,
+    {
+        let raw = lane.lane_u32();
+        return self.impl_index.entry(index).ok_or(FlimgErr.InvalidHandle)! while raw == 0u32;
+        let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
         img.impl_entry(self.pool, index)
     }
 
-    pub fn impl_term(*self, lane: u8, index: usize) -> !FlimgErr TermId {
-        return self.impl_index.term(index).ok_or(FlimgErr.InvalidHandle)! while lane == 0u8;
-        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+    pub fn impl_term(*self, lane: L, index: usize) -> !FlimgErr TermId
+    where
+        L: Type,
+        requires L :- ImplLane,
+    {
+        let raw = lane.lane_u32();
+        return self.impl_index.term(index).ok_or(FlimgErr.InvalidHandle)! while raw == 0u32;
+        let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
         img.impl_term(self.pool, index)
     }
 
-    pub fn impl_requirement(*self, lane: u8, index: usize) -> !FlimgErr ImplRequirement {
-        return self.impl_index.requirement(index).ok_or(FlimgErr.InvalidHandle)! while lane == 0u8;
-        let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+    pub fn impl_requirement(*self, lane: L, index: usize) -> !FlimgErr ImplRequirement
+    where
+        L: Type,
+        requires L :- ImplLane,
+    {
+        let raw = lane.lane_u32();
+        return self.impl_index.requirement(index).ok_or(FlimgErr.InvalidHandle)! while raw == 0u32;
+        let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
         img.impl_requirement(self.pool, index)
     }
 }
@@ -507,9 +567,9 @@ test body_or_load_respects_include_all_bodies_and_verifies_chunks_lazily {
     -- Full-body export preserves non-transparent bodies, caches reads, and verifies chunks lazily.
     var fc_all = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     fc_all.mount_upstream_flimg(path_all.as_str(), key_all).unwrap();
-    let img_chunks = fc_all.image(128u8).unwrap().chunks.*;
+    let img_chunks = fc_all.image(128u32).unwrap().chunks.*;
     std.panic.assert(img_chunks >= 2usize);
-    let before_chunks = fc_all.image(128u8).unwrap().verified_chunks();
+    let before_chunks = fc_all.image(128u32).unwrap().verified_chunks();
     var priv_name = SymId.empty;
     var priv_env = RuntimeEnvId.empty;
     do {
@@ -537,7 +597,7 @@ test body_or_load_respects_include_all_bodies_and_verifies_chunks_lazily {
     std.panic.assert_eq(fc_all.ref.pool.env_atom(priv_env, 0usize).unwrap().payload_a, d0.raw_u32());
 
     -- Untouched chunks containing d_big/d_tail remain unverified after loading d_priv.
-    let after_first = fc_all.image(128u8).unwrap().verified_chunks();
+    let after_first = fc_all.image(128u32).unwrap().verified_chunks();
     std.panic.assert(after_first >= before_chunks);
     std.panic.assert(after_first < img_chunks);
 
@@ -546,7 +606,7 @@ test body_or_load_respects_include_all_bodies_and_verifies_chunks_lazily {
         let r_cached = fc_all.body_or_load(d1).unwrap().unwrap();
         std.panic.assert_eq(r_cached.expr_count(), 1usize);
     }
-    std.panic.assert_eq(fc_all.image(128u8).unwrap().verified_chunks(), after_first);
+    std.panic.assert_eq(fc_all.image(128u32).unwrap().verified_chunks(), after_first);
 
     -- Insert a local body before the next upstream load. Discarding it
     -- must move the upstream tail and repair its sparse slot.

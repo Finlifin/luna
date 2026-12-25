@@ -9,7 +9,17 @@ use luna_base.{DeclId, SymId, emit_diag}
 use luna_body_ir.{BodyExprView, BodyIr, BodyWordSink, ExprId, RawPatOp}
 use luna_comptime.StagedSynthDefs;
 use luna_fcu.{Fcu, PerThread, SynthDefinition}
-use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef, data_is_term}
+use luna_pool.{
+    MetaId,
+    PoolLocal,
+    RawTermTag,
+    RuntimeEnvId,
+    SemanticPool,
+    TermId,
+    TypeId,
+    TypeRef,
+    data_is_term,
+}
 use std.collections.HashSet;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -173,7 +183,7 @@ fn validate_wire(fc: *Fcu, body: *BodyIr) -> !ElabErr void {
     return error ElabErr.FreezeFailed while audit.count != body.word_count();
 }
 
-fn close_region(unit: *UnitElab) -> !ElabErr void
+fn close_region(unit: *UnitElab, .local: ?*PoolLocal = null) -> !ElabErr void
 where quote fc: *Fcu, requires separated(fc, unit.scheduler.state_view())
 {
     return error ElabErr.FreezeFailed while unit.trial_depth.* != 0u32 or unit.ptc.scope_depth() != 0u32;
@@ -187,7 +197,7 @@ where quote fc: *Fcu, requires separated(fc, unit.scheduler.state_view())
     for i in 0usize..unit.inf.meta_count() {
         let meta = MetaId.new(i.as(u32)).unwrap();
         let solved? = unit.inf.solution(meta) else { return error ElabErr.UnresolvedMandatoryObligation; }
-        let _ = unit.inf.freeze_to_type_ref(fc.pool, solved, scope)! {
+        let _ = unit.inf.freeze_to_type_ref(fc.pool, solved, scope, .local = local)! {
             _ => return error ElabErr.FreezeFailed,
         }
     }
@@ -210,9 +220,10 @@ fn freeze(
     unit: UnitElab,
     root: ExprId,
     .source: ?UnitInput = null,
+    .local: ?*PoolLocal = null,
 ) -> !ElabErr Frozen where quote fc: *Fcu {
     return error ElabErr.FreezeFailed while not unit.deferred_diags.is_empty();
-    close_region<fc>(unit.ref)!;
+    close_region<fc>(unit.ref, .local = local)!;
     validate_operands(fc, unit.ref, source)!;
     let keys = snapshot(unit.ref.staged);
     let body = unit.body.finish(root)! {
@@ -244,7 +255,7 @@ fn elaborate(
         unit.ref.subst.extend_from_slice(args);
     }
 
-    sigs.bind_parameters<fc>(input, unit.ref, .carriers = carriers)!;
+    sigs.bind_parameters<fc>(input, unit.ref, .carriers = carriers, .local = pt.pool_local)!;
     let checked = exprs.elaborate_body(pt, input, unit.ref, .const_eval_depth = const_eval_depth)#;
     infra_eval.flush_source_diags(unit.ref)#!;
 
@@ -277,7 +288,7 @@ fn elaborate(
     -- explicit return). Keep the reduced declaration with this instance
     -- without replacing the generic signature in the shared FCU.
     let result = unit.result;
-    let frozen = freeze<fc>(unit, root, .source = input)! {
+    let frozen = freeze<fc>(unit, root, .source = input, .local = pt.pool_local)! {
         err => {
             let message = err match {
                 .UnresolvedMandatoryObligation => "unresolved inference variable or local dependency",

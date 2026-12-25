@@ -354,7 +354,7 @@ where
 
             -- A PTC equality can expose any constructor, including a
             -- nominal head in an imported declaration namespace.
-            if source == 0u8 {
+            if source == 0u32 {
                 let local = fcu.impl_index.owner_range(id);
                 add_range(output, fcu, source, id, null, local)!;
                 continue;
@@ -427,7 +427,7 @@ impl Candidates {
     }
 }
 
-fn lane(i: usize) -> u8 = if i == 0usize { 0u8 } else { (127usize + i).as(u8) }
+fn lane(i: usize) -> u32 = luna_fcu.impl_source_lane(i);
 
 fn abstract_head(tag: RawTermTag) -> bool {
     (tag matches .rigid_type or .associated_type or .associated_type_call or .bound or .bound_large)
@@ -436,7 +436,7 @@ fn abstract_head(tag: RawTermTag) -> bool {
 fn add_range(
     out: *Candidates,
     fcu: *Fcu,
-    source: u8,
+    source: u32,
     trait_decl: DeclId,
     name: ?DeclId,
     range: ExtraSlice,
