@@ -1,0 +1,111 @@
+{-
+    Panic Diagnostic Metadata (`std.panic.info`).
+
+    Provides `CallerLocation` (`Location`), `PanicStrategy`, `PanicInfo`, and
+    `PanicHook` with exact `AsCell` specification-layer memory-view tracking.
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+
+pub typealias Location = CallerLocation;
+
+pub struct CallerLocation {
+    raw_file: str,
+    raw_line: u32,
+    raw_column: u32,
+}
+
+impl AsCell for CallerLocation {
+    spec fn as_cell(self) -> MemoryView {
+        self.raw_file
+    }
+}
+
+pub spec fn opt_caller_location_view(loc: ?CallerLocation) -> MemoryView {
+    loc match {
+        l? => l,
+        null => empty_view(),
+    }
+}
+
+impl CallerLocation {
+    pub pure fn new(file: str, line: u32, column: u32) -> &file Self {
+        CallerLocation { raw_file: file, raw_line: line, raw_column: column }
+    }
+
+    pub pure fn file(self) -> &self str = self.raw_file;
+
+    pub pure fn line(self) -> u32 = self.raw_line;
+
+    pub pure fn column(self) -> u32 = self.raw_column;
+}
+
+derive Clone, Copy, Eq for CallerLocation;
+
+impl Debug for CallerLocation {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.raw_file.*)!;
+        output.write_byte(58u8)!;
+        self.raw_line.fmt(output)!;
+        output.write_byte(58u8)!;
+        self.raw_column.fmt(output)
+    }
+}
+
+impl Display for CallerLocation {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let _ = format;
+        self.write_debug(output)
+    }
+}
+
+pub enum PanicStrategy {
+    unwind,
+    abort,
+}
+
+derive Clone, Copy, Eq, Debug for PanicStrategy;
+
+pub struct PanicInfo {
+    raw_message: str,
+    raw_location: ?CallerLocation,
+    raw_is_unwind: bool,
+}
+
+impl AsCell for PanicInfo {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.raw_message, opt_caller_location_view(self.raw_location))
+    }
+}
+
+impl PanicInfo {
+    pub pure fn new(message: str, location: ?CallerLocation, is_unwind: bool) -> &(message, location) Self {
+        PanicInfo { raw_message: message, raw_location: location, raw_is_unwind: is_unwind }
+    }
+
+    pub pure fn message(self) -> &self str = self.raw_message;
+
+    pub pure fn location(self) -> &self ?CallerLocation = self.raw_location;
+
+    pub pure fn is_unwind(self) -> bool = self.raw_is_unwind;
+}
+
+derive Clone, Copy for PanicInfo;
+
+impl Debug for PanicInfo {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("PanicInfo { message: ")!;
+        self.raw_message.write_debug(output)!;
+        output.write_str(", location: ")!;
+        self.raw_location.* match {
+            loc? => loc.write_debug(output)!,
+            null => output.write_str("null")!,
+        }
+        output.write_str(", is_unwind: ")!;
+        self.raw_is_unwind.fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+-- `PanicInfo` references a stack-formatted message buffer local to each
+-- `panic` invocation; preserve `nonescaping_args` across registration and take.
+pub typealias PanicHook = refines { nonescaping_args(itself) } (fn(*PanicInfo));

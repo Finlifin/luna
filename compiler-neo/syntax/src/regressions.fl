@@ -38,9 +38,7 @@ fn check_file(path: str) {
     var count = 0usize;
     let tree = collect(tokens.ref, strings.ref, count.ref, ParseConfig.default_config());
     if count != 0usize {
-        std.fmt.eprintln("{} diagnostics in {}", count, path)! {
-            _ => std.panic.panic("write"),
-        }
+        std.fmt.eprintln("{} diagnostics in {}", count, path);
     }
     std.panic.assert_eq(tree.tag(tree.root_id().unwrap()), AstTag.file_scope);
     std.panic.assert_eq(count, 0usize);

@@ -1,10 +1,25 @@
 use builtin.mem as builtin_mem;
 
-pub use .cmp.cmp.mem_take as take;
-pub use allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, RawBlock, SystemAllocator, deliver_alloc, is_default_allocator}
+pub use allocator.{
+    AllocErr,
+    Allocator,
+    DecideAllocErr,
+    DefaultAllocator,
+    Id,
+    RawBlock,
+    SystemAllocator,
+    TryCloneInAlloc,
+    deliver_alloc,
+    deliver_domain_alloc,
+    is_default_allocator,
+    take,
+    usize_size_align,
+    valid_usize_layout,
+}
 pub use arc.{Arc, ArcRef}
 pub use arena.{ArenaAllocator, ArenaMark, FixedBufferAllocator, FixedBufferMark}
 pub use boxed.Box;
+pub use builtin.TryClone;
 pub use builtin_mem.{
     Align,
     ManuallyDrop,
@@ -59,5 +74,6 @@ pub use page.{
 }
 pub use pool.PoolAllocator;
 pub use rc.{Rc, RcRef}
-pub use scratch.{ScratchAllocator, ScratchMark}
+pub use scratch.{ScratchAllocator, ScratchMark, ScratchScope}
+pub use shared_ref.{SharedRef, UnwrapOutcome}
 pub use slab.{MediumStats, MimAllocator, SlabAllocator}

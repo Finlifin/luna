@@ -41,11 +41,11 @@ use std.text.utf8.{Utf8Byte, Utf8CodePoints, decode_hex_digit, decode_utf8_step,
 -- ============================================================================
 fn expect(cond: bool) {
     return while cond;
-    std.thread.panic("json_kit_neo assertion failed");
+    std.panic.panic("json_kit_neo assertion failed");
 }
 
 fn fail() -> NoReturn {
-    std.thread.panic("json_kit_neo unexpected failure")
+    std.panic.panic("json_kit_neo unexpected failure")
 }
 
 test utf8_pattern_enum_roundtrip_and_validation {
@@ -101,14 +101,20 @@ test utf8_pattern_enum_roundtrip_and_validation {
 test neo_number_writer_preserves_prefix_across_growth_and_spare_space {
     var out = Vec<u8>.new();
     let large = u64.MAX;
-    write_json_num(u64, out.ref, large.ref)! { _ => fail(), }
+    write_json_num(u64, out.ref, large.ref)! {
+        _ => fail(),
+    }
     out.ref.push(0x2Cu8);
     out.ref.reserve(64usize);
     let cap = out.capacity();
     let negative = -19i64;
-    write_json_num(i64, out.ref, negative.ref)! { _ => fail(), }
+    write_json_num(i64, out.ref, negative.ref)! {
+        _ => fail(),
+    }
     expect(cap == out.capacity());
-    let text = String.from_utf8_vec(out)! { _ => fail(), }
+    let text = String.from_utf8_vec(out)! {
+        _ => fail(),
+    }
     expect(text.as_str() == "18446744073709551615,-19");
 }
 
@@ -167,7 +173,9 @@ fn expect_skip_failure_at(text: str, code: JsonErr, remaining: usize) {
 
 test neo_skip_tracks_separators_and_depth {
     var nested = JsonReader.from_str(" [ { \"a\" : true, \"b\": null }, [], false ] tail");
-    nested.ref.skip_value(0usize, 2usize)! { _ => fail(), }
+    nested.ref.skip_value(0usize, 2usize)! {
+        _ => fail(),
+    }
     expect(nested.remaining() == 5usize);
     var limited = JsonReader.from_str("[ [] ]");
     expect(limited.ref.skip_value(0usize, 1usize).contains_err(JsonErr.DepthLimitExceeded));
@@ -196,7 +204,9 @@ test neo_skip_nested_containers_across_stack_words {
         }
         text.push_str(" tail");
         var reader = JsonReader.from_str(text.as_str());
-        reader.ref.skip_value(2usize, count + 2usize)! { _ => fail(), }
+        reader.ref.skip_value(2usize, count + 2usize)! {
+            _ => fail(),
+        }
         expect(reader.remaining() == 5usize);
         var limited = JsonReader.from_str(text.as_str());
         expect(limited.ref.skip_value(2usize, count + 1usize).contains_err(JsonErr.DepthLimitExceeded));
@@ -219,7 +229,9 @@ test neo_unaligned_keywords_at_input_end {
     }
     for text in ["null", " null", "  null", "   null"] {
         var reader = JsonReader.from_str(text);
-        reader.ref.read_null()! { _ => fail(), }
+        reader.ref.read_null()! {
+            _ => fail(),
+        }
         expect(reader.is_eof());
     }
     expect_skip_failure_at(" falsx", JsonErr.SyntaxError, 5usize);
@@ -238,7 +250,9 @@ test neo_token_dispatch_preserves_failures_and_cursor {
     var values = JsonReader.from_str("\ttrue false  null\r\n -42 ,");
     expect(values.ref.read_bool().contains(true));
     expect(values.ref.read_bool().contains(false));
-    values.ref.read_null()! { _ => fail(), }
+    values.ref.read_null()! {
+        _ => fail(),
+    }
     expect(values.ref.read_int(i32).contains(-42i32));
     expect(values.remaining() == 2usize);
     expect(values.ref.try_consume_byte(0x2Cu8));
@@ -261,18 +275,21 @@ test neo_peek_ws_byte_stops_before_controls_and_preserves_the_token {
 }
 
 test neo_skip_validates_string_boundaries_and_escapes {
-    let valid = [
-        "\"\"",
-        "\"1234567\"",
-        "\"12345678\"",
-        "\"1234567890123456\"",
-        "\"1234567\\uD83D\\uDE00\\t\\n\\\\\\/\"",
-        "\"中文写入测试\"",
-        "{\"escaped\\u006bey\":[\"a\\\"b\",\"\\u0000\"]}",
-    ];
+    let valid =
+        [
+            "\"\"",
+            "\"1234567\"",
+            "\"12345678\"",
+            "\"1234567890123456\"",
+            "\"1234567\\uD83D\\uDE00\\t\\n\\\\\\/\"",
+            "\"中文写入测试\"",
+            "{\"escaped\\u006bey\":[\"a\\\"b\",\"\\u0000\"]}",
+        ];
     for text in valid {
         var reader = JsonReader.from_str(text);
-        reader.ref.skip_value(0usize, 64usize)! { _ => fail(), }
+        reader.ref.skip_value(0usize, 64usize)! {
+            _ => fail(),
+        }
         expect(reader.is_eof());
     }
     expect_skip_error("\"1234567\\q\"", JsonErr.InvalidEscape);

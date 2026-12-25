@@ -1,1 +1,14 @@
-pub use path.{Path, PathBuf, is_separator, join_paths, main_separator, normalize_path}
+pub use path.{
+    AsPath,
+    Component,
+    ComponentsIter,
+    ComptimePath,
+    OsPathBytes,
+    Path,
+    PathBuf,
+    is_separator,
+    join_paths,
+    main_separator,
+    main_separator_str,
+    normalize_path,
+}

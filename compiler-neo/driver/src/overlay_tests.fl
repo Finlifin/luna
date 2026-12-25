@@ -81,7 +81,7 @@ test mounted_epoch_reuses_summary_until_overlay_changes {
     std.panic.assert_eq(reader.check_stats().mounts, 1usize);
     let contents = std.fs.read_dir(dir.as_str()).unwrap();
     for i in 0usize..contents.len() {
-        let entry = std.path.join_paths(dir.as_str(), contents[i].file_name());
+        let entry = std.path.join_paths(dir.as_str(), contents[i].file_name().unwrap());
         std.fs.remove_file(entry.as_str()).unwrap();
     }
     let report =
@@ -396,7 +396,7 @@ test selected_derivation_rejects_wrong_interface_and_invalid_method {
         engine.set_overlay(req.path, cases[i].*).unwrap();
         let response = engine.execute_semantic(.check_cmd, req).unwrap();
         if response.exit_code == 0i32 {
-            eprintln("accepted {}", cases[i].*).unwrap();
+            eprintln("accepted {}", cases[i].*);
         }
         std.panic.assert_eq(response.exit_code, 1i32);
         std.panic.assert(not response.diagnostics.is_empty());

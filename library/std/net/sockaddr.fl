@@ -1,15 +1,204 @@
-use net.addr.{Ipv4Addr, Ipv6Addr, NetErr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6}
-use net.sys_net;
+use collections.slice.Slice;
+use hal;
+use hal.fd.{BorrowedFd, OwnedFd, RawFd}
+use hal.flags.{PollEvents, SocketFlags}
+use hal.linux;
+use hal.linux_net;
+use io.errors.IoErr;
+use io.vectored.{IoSlice, IoSliceMut}
+use net.addr.{Ipv4Addr, Ipv6Addr, NetErr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, UnixSocketAddr}
 use time.duration.Duration;
 
 {-
-    Cross-platform `sockaddr` encoding/decoding (`sockaddr_in`, `sockaddr_in6`,
-    `sockaddr_un`) and socket control helpers for `std.net`.
+    Cross-platform `sockaddr` C-ABI/packed encoding (`sockaddr_in`,
+    `sockaddr_in6`, `sockaddr_un`) and unified socket HAL operations for
+    `std.net`.
 
-    Handles both:
-    - BSD / macOS layout (`u8 s*_len` at offset 0, `u8 s*_family` at offset 1), and
-    - Linux / Windows layout (`u16 sa_family` at offset 0).
+    - Linux x86-64 routes 100% through `std.hal.linux_net` + `std.hal.linux`
+      + `std.hal.fd.OwnedFd` with ZERO `libc`.
+    - Fixes `sockaddr_in6.sin6_flowinfo` to network byte order (big-endian u32)
+      while keeping `sin6_scope_id` in host byte order per RFC 3493 / POSIX.
+    - Encodes and decodes Linux abstract namespace Unix domain sockets (`\0`
+      prefix) with exact `2 + 1 + name_len` `socklen_t` length.
 -}
+pub pure comptime fn is_bsd_sockaddr() -> bool {
+    build.target.is_macos() or build.target.is_os(.freebsd) or build.target.is_os(.openbsd) or build.target.is_os(.netbsd)
+}
+
+pure comptime fn use_linux_net_hal() -> bool {
+    build.target.is_linux() and build.target.is_arch(.x86_64)
+}
+
+pure comptime fn use_posix_net_fallback() -> bool {
+    build.target.is_unix() and not use_linux_net_hal()
+}
+
+pub pure comptime fn af_unix_u16() -> u16 = 1u16;
+
+pub pure comptime fn af_inet_u16() -> u16 = 2u16;
+
+pub pure comptime fn af_inet6_u16() -> u16 {
+    if build.target.is_linux() {
+        10u16
+    } else if build.target.is_macos() {
+        30u16
+    } else if build.target.is_windows() {
+        23u16
+    } else if build.target.is_os(.freebsd) {
+        28u16
+    } else if build.target.is_os(.openbsd) or build.target.is_os(.netbsd) {
+        24u16
+    } else {
+        10u16
+    }
+}
+
+pub pure comptime fn sock_stream_const() -> i32 = 1i32;
+
+pub pure comptime fn sock_dgram_const() -> i32 = 2i32;
+
+pub pure comptime fn sol_socket_const() -> i32 {
+    if build.target.is_linux() { 1i32 } else { 65535i32 }
+}
+
+pub pure comptime fn so_reuseaddr_const() -> i32 {
+    if build.target.is_linux() { 2i32 } else { 4i32 }
+}
+
+pub pure comptime fn so_reuseport_const() -> i32 {
+    if build.target.is_linux() {
+        15i32
+    } else if build.target.is_windows() {
+        4i32
+    } else {
+        512i32
+    }
+}
+
+pub pure comptime fn so_keepalive_const() -> i32 {
+    if build.target.is_linux() { 9i32 } else { 8i32 }
+}
+
+pub pure comptime fn so_broadcast_const() -> i32 {
+    if build.target.is_linux() { 6i32 } else { 32i32 }
+}
+
+pub pure comptime fn so_error_const() -> i32 {
+    if build.target.is_linux() { 4i32 } else { 4103i32 }
+}
+
+pub pure comptime fn so_rcvtimeo_const() -> i32 {
+    if build.target.is_linux() { 20i32 } else { 4102i32 }
+}
+
+pub pure comptime fn so_sndtimeo_const() -> i32 {
+    if build.target.is_linux() { 21i32 } else { 4101i32 }
+}
+
+pub pure comptime fn ipproto_ip_const() -> i32 = 0i32;
+
+pub pure comptime fn ipproto_tcp_const() -> i32 = 6i32;
+
+pub pure comptime fn ip_ttl_const() -> i32 {
+    if build.target.is_linux() { 2i32 } else { 4i32 }
+}
+
+pub pure comptime fn ip_multicast_loop_const() -> i32 {
+    if build.target.is_linux() { 34i32 } else { 11i32 }
+}
+
+pub pure comptime fn ip_add_membership_const() -> i32 {
+    if build.target.is_linux() { 35i32 } else { 12i32 }
+}
+
+pub pure comptime fn ip_drop_membership_const() -> i32 {
+    if build.target.is_linux() { 36i32 } else { 13i32 }
+}
+
+pub pure comptime fn tcp_nodelay_const() -> i32 = 1i32;
+
+pub pure comptime fn msg_peek_const() -> i32 = 2i32;
+
+pub pure comptime fn msg_dontwait_const() -> i32 {
+    if build.target.is_linux() {
+        64i32
+    } else if build.target.is_unix() {
+        128i32
+    } else {
+        0i32
+    }
+}
+
+pub pure comptime fn msg_nosignal_const() -> i32 {
+    if build.target.is_linux() { 16384i32 } else { 0i32 }
+}
+
+-- ── Network Byte Order Helpers (`'bitvec` `++`) ──────────────────────────────
+pub pure fn u16_to_be_bytes(v: u16) -> Array<u8, 2> {
+    let bv = v'bitvec;
+    [bv[8..16].as(u8), bv[0..8].as(u8)]
+}
+
+pub fn u16_from_be_bytes(b: Array<u8, 2>) -> u16 {
+    (b[0].*'bitvec ++ b[1].*'bitvec).as(u16)
+}
+
+pub pure fn u32_to_be_bytes(v: u32) -> Array<u8, 4> {
+    let bv = v'bitvec;
+    [bv[24..32].as(u8), bv[16..24].as(u8), bv[8..16].as(u8), bv[0..8].as(u8)]
+}
+
+pub fn u32_from_be_bytes(b: Array<u8, 4>) -> u32 {
+    let hi = b[0].*'bitvec ++ b[1].*'bitvec;
+    let lo = b[2].*'bitvec ++ b[3].*'bitvec;
+    (hi ++ lo).as(u32)
+}
+
+-- ── C-ABI / Byte-Packed `sockaddr` Wire Layouts ──────────────────────────────
+^attrs.packed.byte
+struct SockAddrInLinux {
+    sin_family: u16,
+    sin_port: Array<u8, 2>,
+    sin_addr: Array<u8, 4>,
+    sin_zero: Array<u8, 8>,
+}
+
+^attrs.packed.byte
+struct SockAddrInBsd {
+    sin_len: u8,
+    sin_family: u8,
+    sin_port: Array<u8, 2>,
+    sin_addr: Array<u8, 4>,
+    sin_zero: Array<u8, 8>,
+}
+
+^attrs.packed.byte
+struct SockAddrIn6Linux {
+    sin6_family: u16,
+    sin6_port: Array<u8, 2>,
+    sin6_flowinfo: Array<u8, 4>, -- network byte order (RFC 3493)!
+    sin6_addr: Array<u8, 16>,
+    sin6_scope_id: u32, -- host byte order
+}
+
+^attrs.packed.byte
+struct SockAddrIn6Bsd {
+    sin6_len: u8,
+    sin6_family: u8,
+    sin6_port: Array<u8, 2>,
+    sin6_flowinfo: Array<u8, 4>, -- network byte order (RFC 3493)!
+    sin6_addr: Array<u8, 16>,
+    sin6_scope_id: u32, -- host byte order
+}
+
+^attrs.abi(.c)
+pub struct IpMreq {
+    pub imr_multiaddr: Array<u8, 4>,
+    pub imr_interface: Array<u8, 4>,
+}
+
+derive Clone, Copy for IpMreq;
+
 pub struct RawSockAddr {
     raw: Array<u8, 128>,
 }
@@ -18,7 +207,7 @@ derive Clone, Copy for RawSockAddr;
 
 impl RawSockAddr {
     pub fn zeroed() -> Self {
-        RawSockAddr { raw: unsafe { builtin.mem.zeroed(Array<u8, 128>) } }
+        RawSockAddr { raw: Array<u8, 128>.from_repeat(0u8) }
     }
 
     pub unsafe fn as_addr(*self) -> usize {
@@ -26,80 +215,87 @@ impl RawSockAddr {
     }
 }
 
-unsafe fn write_be_u16_bytes(base: usize, offset: usize, val: u16) {
-    let hi = val'bitvec[8..16].as(u8);
-    let lo = val'bitvec[0..8].as(u8);
-    builtin.mem.raw_write(builtin.math.wrapping_add(base, offset), hi);
-    builtin.mem.raw_write(builtin.math.wrapping_add(base, offset + 1), lo);
-}
-
-unsafe fn read_be_u16_bytes(base: usize, offset: usize) -> u16 {
-    let hi = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, offset))'bitvec.as(u16);
-    let lo = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, offset + 1))'bitvec.as(u16);
-    builtin.math.bit_or(builtin.math.wrapping_shl(hi, 8), lo)
-}
-
-unsafe fn write_sockaddr_family(base: usize, total_len: u8, family: u16) {
-    inline if sys_net.is_bsd_sockaddr() {
-        builtin.mem.raw_write(base, total_len);
-        builtin.mem.raw_write(builtin.math.wrapping_add(base, 1), family'bitvec[0..8].as(u8));
-    } else {
-        let _ = total_len;
-        builtin.mem.raw_write(base, family);
+fn ipv6_segments_to_bytes(segs: Array<u16, 8>) -> Array<u8, 16> {
+    var out = Array<u8, 16>.from_repeat(0u8);
+    for i in 0usize..8usize {
+        let pair = u16_to_be_bytes(segs[i].*);
+        out[i * 2usize].* = pair[0].*;
+        out[i * 2usize + 1usize].* = pair[1].*;
     }
+    out
 }
 
-unsafe fn read_sockaddr_family(base: usize) -> u16 {
-    inline if sys_net.is_bsd_sockaddr() {
-        builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, 1))'bitvec.as(u16)
-    } else {
-        builtin.mem.raw_read(u16, base)
+fn ipv6_bytes_to_addr(bytes: Array<u8, 16>) -> Ipv6Addr {
+    var segs = Array<u16, 8>.from_repeat(0u16);
+    for i in 0usize..8usize {
+        segs[i].* = u16_from_be_bytes([bytes[i * 2usize].*, bytes[i * 2usize + 1usize].*]);
     }
+    Ipv6Addr.new(segs[0].*, segs[1].*, segs[2].*, segs[3].*, segs[4].*, segs[5].*, segs[6].*, segs[7].*)
 }
 
-pub fn addr_domain(addr: SocketAddr) -> i32 {
+pub pure fn addr_domain(addr: SocketAddr) -> i32 {
     addr match {
-        .v4(_) => sys_net.af_inet_u16().as(i32),
-        .v6(_) => sys_net.af_inet6_u16().as(i32),
+        .v4(_) => af_inet_u16().as(i32),
+        .v6(_) => af_inet6_u16().as(i32),
     }
 }
 
 pub fn encode_socket_addr(addr: SocketAddr, out: *RawSockAddr) -> u32 {
     let base = unsafe { out.as_addr() }
     unsafe {
-        builtin.mem.set_bytes(base, 0, 128);
+        builtin.mem.set_bytes(base, 0u8, 128usize);
     }
     addr match {
         .v4(v4) => {
-            unsafe {
-                write_sockaddr_family(base, 16u8, sys_net.af_inet_u16());
-                write_be_u16_bytes(base, 2, v4.port());
-            }
+            let port_be = u16_to_be_bytes(v4.port());
             let octs = v4.ip().octets();
-            unsafe {
-                builtin.mem.raw_write(builtin.math.wrapping_add(base, 4), octs[0].*);
-                builtin.mem.raw_write(builtin.math.wrapping_add(base, 5), octs[1].*);
-                builtin.mem.raw_write(builtin.math.wrapping_add(base, 6), octs[2].*);
-                builtin.mem.raw_write(builtin.math.wrapping_add(base, 7), octs[3].*);
+            let zeros = Array<u8, 8>.from_repeat(0u8);
+            inline if is_bsd_sockaddr() {
+                let wire = SockAddrInBsd {
+                    sin_len: 16u8,
+                    sin_family: af_inet_u16()'bitvec[0..8].as(u8),
+                    sin_port: port_be,
+                    sin_addr: octs,
+                    sin_zero: zeros,
+                }
+                unsafe {
+                    builtin.mem.raw_write_unaligned(base, wire);
+                }
+            } else {
+                let wire = SockAddrInLinux { sin_family: af_inet_u16(), sin_port: port_be, sin_addr: octs, sin_zero: zeros }
+                unsafe {
+                    builtin.mem.raw_write_unaligned(base, wire);
+                }
             }
             16u32
         },
         .v6(v6) => {
-            unsafe {
-                write_sockaddr_family(base, 28u8, sys_net.af_inet6_u16());
-                write_be_u16_bytes(base, 2, v6.port());
-                builtin.mem.raw_write_unaligned(builtin.math.wrapping_add(base, 4), v6.flowinfo());
-            }
-            let segs = v6.ip().segments();
-            var i: usize = 0;
-            while i < 8 {
-                unsafe {
-                    write_be_u16_bytes(base, 8 + i * 2, segs[i].*);
+            let port_be = u16_to_be_bytes(v6.port());
+            let flow_be = u32_to_be_bytes(v6.flowinfo());
+            let addr_bytes = ipv6_segments_to_bytes(v6.ip().segments());
+            inline if is_bsd_sockaddr() {
+                let wire = SockAddrIn6Bsd {
+                    sin6_len: 28u8,
+                    sin6_family: af_inet6_u16()'bitvec[0..8].as(u8),
+                    sin6_port: port_be,
+                    sin6_flowinfo: flow_be,
+                    sin6_addr: addr_bytes,
+                    sin6_scope_id: v6.scope_id(),
                 }
-                i = i + 1;
-            }
-            unsafe {
-                builtin.mem.raw_write_unaligned(builtin.math.wrapping_add(base, 24), v6.scope_id());
+                unsafe {
+                    builtin.mem.raw_write_unaligned(base, wire);
+                }
+            } else {
+                let wire = SockAddrIn6Linux {
+                    sin6_family: af_inet6_u16(),
+                    sin6_port: port_be,
+                    sin6_flowinfo: flow_be,
+                    sin6_addr: addr_bytes,
+                    sin6_scope_id: v6.scope_id(),
+                }
+                unsafe {
+                    builtin.mem.raw_write_unaligned(base, wire);
+                }
             }
             28u32
         },
@@ -107,118 +303,808 @@ pub fn encode_socket_addr(addr: SocketAddr, out: *RawSockAddr) -> u32 {
 }
 
 pub fn decode_socket_addr(raw: *RawSockAddr, len: u32) -> !NetErr SocketAddr {
+    return error NetErr.InvalidInput while len < 2u32;
     let base = unsafe { raw.as_addr() }
-    if len < 2 {
-        return error NetErr.InvalidInput;
+    let family: u16 = inline if is_bsd_sockaddr() {
+        unsafe { builtin.mem.raw_read(u8, base +% 1usize) }'bitvec.as(u16)
+    } else {
+        unsafe { builtin.mem.raw_read_unaligned(u16, base) }
     }
-    let family = unsafe { read_sockaddr_family(base) }
-    if family == sys_net.af_inet_u16() {
-        if len < 16 {
-            return error NetErr.InvalidInput;
+    if family == af_inet_u16() {
+        return error NetErr.InvalidInput while len < 16u32;
+        inline if is_bsd_sockaddr() {
+            let wire = unsafe { builtin.mem.raw_read_unaligned(SockAddrInBsd, base) }
+            let octs = wire.sin_addr;
+            let ip = Ipv4Addr.new(octs[0].*, octs[1].*, octs[2].*, octs[3].*);
+            return SocketAddr.v4(SocketAddrV4.new(ip, u16_from_be_bytes(wire.sin_port)));
+        } else {
+            let wire = unsafe { builtin.mem.raw_read_unaligned(SockAddrInLinux, base) }
+            let octs = wire.sin_addr;
+            let ip = Ipv4Addr.new(octs[0].*, octs[1].*, octs[2].*, octs[3].*);
+            return SocketAddr.v4(SocketAddrV4.new(ip, u16_from_be_bytes(wire.sin_port)));
         }
-        let port = unsafe { read_be_u16_bytes(base, 2) }
-        let b0 = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, 4)) }
-        let b1 = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, 5)) }
-        let b2 = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, 6)) }
-        let b3 = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, 7)) }
-        return SocketAddr.v4(SocketAddrV4.new(Ipv4Addr.new(b0, b1, b2, b3), port));
     }
-    if family == sys_net.af_inet6_u16() {
-        if len < 28 {
-            return error NetErr.InvalidInput;
+    if family == af_inet6_u16() {
+        return error NetErr.InvalidInput while len < 28u32;
+        inline if is_bsd_sockaddr() {
+            let wire = unsafe { builtin.mem.raw_read_unaligned(SockAddrIn6Bsd, base) }
+            let ip = ipv6_bytes_to_addr(wire.sin6_addr);
+            return SocketAddr.v6(SocketAddrV6.new(ip, u16_from_be_bytes(wire.sin6_port), u32_from_be_bytes(wire.sin6_flowinfo), wire.sin6_scope_id));
+        } else {
+            let wire = unsafe { builtin.mem.raw_read_unaligned(SockAddrIn6Linux, base) }
+            let ip = ipv6_bytes_to_addr(wire.sin6_addr);
+            return SocketAddr.v6(SocketAddrV6.new(ip, u16_from_be_bytes(wire.sin6_port), u32_from_be_bytes(wire.sin6_flowinfo), wire.sin6_scope_id));
         }
-        let port = unsafe { read_be_u16_bytes(base, 2) }
-        let flow = unsafe { builtin.mem.raw_read_unaligned(u32, builtin.math.wrapping_add(base, 4)) }
-        let s0 = unsafe { read_be_u16_bytes(base, 8) }
-        let s1 = unsafe { read_be_u16_bytes(base, 10) }
-        let s2 = unsafe { read_be_u16_bytes(base, 12) }
-        let s3 = unsafe { read_be_u16_bytes(base, 14) }
-        let s4 = unsafe { read_be_u16_bytes(base, 16) }
-        let s5 = unsafe { read_be_u16_bytes(base, 18) }
-        let s6 = unsafe { read_be_u16_bytes(base, 20) }
-        let s7 = unsafe { read_be_u16_bytes(base, 22) }
-        let scope = unsafe { builtin.mem.raw_read_unaligned(u32, builtin.math.wrapping_add(base, 24)) }
-        let ip = Ipv6Addr.new(s0, s1, s2, s3, s4, s5, s6, s7);
-        return SocketAddr.v6(SocketAddrV6.new(ip, port, flow, scope));
     }
     error NetErr.InvalidInput
 }
 
-pub fn encode_unix_addr(path: str, out: *RawSockAddr) -> !NetErr u32 {
-    let max_path: u64 = inline if sys_net.is_bsd_sockaddr() { 104u64 } else { 108u64 }
-    let plen = builtin.compiler.str_byte_length(path);
-    if plen == 0 or plen >= max_path {
-        return error NetErr.InvalidInput;
-    }
-    let total_len = (plen + 3)'bitvec[0..32].as(u32);
+pub fn encode_unix_socket_addr(addr: *UnixSocketAddr, out: *RawSockAddr) -> !NetErr u32 {
     let base = unsafe { out.as_addr() }
     unsafe {
-        builtin.mem.set_bytes(base, 0, 128);
-        write_sockaddr_family(base, total_len'bitvec[0..8].as(u8), sys_net.af_unix_u16());
+        builtin.mem.set_bytes(base, 0u8, 128usize);
     }
-    var i: u64 = 0;
-    while i < plen {
-        let b? = path.byte(i) else { return error NetErr.InvalidInput; }
-        if b == 0 {
-            return error NetErr.InvalidInput;
-        }
-        let off? = builtin.compiler.try_u64_to_usize(i + 2) else { return error NetErr.InvalidInput; }
+    let n = addr.*.len();
+    return error NetErr.InvalidInput while n == 0usize;
+    let src_slice = addr.as_bytes();
+    if addr.*.is_abstract() {
+        return error NetErr.InvalidInput while not build.target.is_linux() or n > 107usize;
+
+        -- Linux abstract namespace: `sun_family = AF_UNIX`, `sun_path[0] = 0`,
+        -- `sun_path[1..1+n] = name`, exact `socklen_t = 2 + 1 + n`.
+        let total_len = (n + 3usize)'bitvec[0..32].as(u32);
         unsafe {
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, off), b);
+            builtin.mem.raw_write_unaligned(base, af_unix_u16());
+            builtin.mem.raw_write(base +% 2usize, 0u8);
+            builtin.mem.copy_bytes_nonoverlapping(base +% 3usize, src_slice.as_addr(), n);
         }
-        i = i + 1;
+        return total_len;
+    }
+    let max_path: usize = inline if is_bsd_sockaddr() { 103usize } else { 107usize }
+    return error NetErr.InvalidInput while n > max_path;
+    let total_len = (n + 3usize)'bitvec[0..32].as(u32);
+    inline if is_bsd_sockaddr() {
+        unsafe {
+            builtin.mem.raw_write(base, total_len'bitvec[0..8].as(u8));
+            builtin.mem.raw_write(base +% 1usize, af_unix_u16()'bitvec[0..8].as(u8));
+        }
+    } else {
+        unsafe {
+            builtin.mem.raw_write_unaligned(base, af_unix_u16());
+        }
+    }
+    unsafe {
+        builtin.mem.copy_bytes_nonoverlapping(base +% 2usize, src_slice.as_addr(), n);
+        builtin.mem.raw_write(base +% (2usize + n), 0u8);
     }
     total_len
 }
 
-pub fn set_sockopt_i32(handle: i64, level: i32, opt: i32, val: i32) -> !NetErr void {
-    sys_net.set_sockopt_i32(handle, level, opt, val)
+pub fn decode_unix_socket_addr(raw: *RawSockAddr, len: u32) -> UnixSocketAddr {
+    return UnixSocketAddr.unnamed() while len <= 2u32;
+    let base = unsafe { raw.as_addr() }
+    let payload_len = (len - 2u32).as(usize);
+    let capped = if payload_len > 108usize { 108usize } else { payload_len }
+    let first = unsafe { builtin.mem.raw_read(u8, base +% 2usize) }
+    if first == 0u8 {
+        if build.target.is_linux() and capped > 1usize {
+            let name_len = capped - 1usize;
+            var buf = Array<u8, 108>.from_repeat(0u8);
+            let dst = unsafe { builtin.mem.ptr_addr(buf.ref) }
+            unsafe {
+                builtin.mem.copy_bytes_nonoverlapping(dst, base +% 3usize, name_len);
+                return UnixSocketAddr.from_raw_parts(buf, name_len'bitvec[0..8].as(u8), true);
+            }
+        }
+        return UnixSocketAddr.unnamed();
+    }
+    var buf = Array<u8, 108>.from_repeat(0u8);
+    var n: usize = 0usize;
+    while n < capped {
+        let b = unsafe { builtin.mem.raw_read(u8, base +% (2usize + n)) }
+        break while b == 0u8;
+        buf[n].* = b;
+        n += 1usize;
+    }
+    unsafe { UnixSocketAddr.from_raw_parts(buf, n'bitvec[0..8].as(u8), false) }
 }
 
-pub fn get_sockopt_i32(handle: i64, level: i32, opt: i32) -> !NetErr i32 {
-    sys_net.get_sockopt_i32(handle, level, opt)
+-- ── Portable Error Mapping ───────────────────────────────────────────────────
+pub fn net_enosys() -> NetErr = NetErr.Io(IoErr.Os(38i64));
+
+pub fn map_linux_errno(errno: i64) -> NetErr {
+    errno match {
+        11i64 => NetErr.WouldBlock, -- EAGAIN / EWOULDBLOCK
+        98i64 => NetErr.AddrInUse,
+        99i64 => NetErr.AddrNotAvailable,
+        103i64 => NetErr.ConnectionAborted,
+        104i64 => NetErr.ConnectionReset,
+        107i64 => NetErr.NotConnected,
+        110i64 => NetErr.TimedOut,
+        111i64 => NetErr.ConnectionRefused,
+        22i64 => NetErr.InvalidInput,
+        _ => NetErr.Io(IoErr.Os(errno)),
+    }
 }
 
-pub fn set_sock_timeout(handle: i64, opt: i32, dur: ?Duration) -> !NetErr void {
-    sys_net.set_sock_timeout(handle, opt, dur)
+pub fn check_linux_net(res: i64) -> !NetErr i64 {
+    return error map_linux_errno(0i64 - res) while res < 0i64;
+    res
 }
 
-pub fn get_sock_timeout(handle: i64, opt: i32) -> !NetErr ?Duration {
-    sys_net.get_sock_timeout(handle, opt)
+pub fn is_would_block_io_err(err: IoErr) -> bool {
+    err match {
+        .Os(code) => code == 11i64 or code == 35i64 or code == 10035i64,
+        _ => false,
+    }
 }
 
-pub fn set_fd_nonblocking(handle: i64, nonblocking: bool) -> !NetErr void {
-    sys_net.set_socket_nonblocking(handle, nonblocking)
+pub fn map_io_err_to_net(err: IoErr) -> NetErr {
+    err match {
+        .Os(code) => map_linux_errno(code),
+        other => NetErr.Io(other),
+    }
 }
 
-pub fn dup_fd_cloexec(handle: i64) -> !NetErr i64 {
-    sys_net.dup_socket_cloexec(handle)
+-- ── Non-Linux POSIX Socket Fallback Bindings ─────────────────────────────────
+mod posix_net {
+    ^attrs.abi(.c)
+    pub unsafe fn socket(domain: i32, sock_type: i32, protocol: i32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn bind(fd: i32, addr: usize, addrlen: u32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn listen(fd: i32, backlog: i32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn accept(fd: i32, addr: usize, addrlen: *u32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn connect(fd: i32, addr: usize, addrlen: u32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn sendto(fd: i32, buf: usize, len: usize, flags: i32, dest: usize, destlen: u32) -> isize;
+
+    ^attrs.abi(.c)
+    pub unsafe fn recvfrom(fd: i32, buf: usize, len: usize, flags: i32, src: usize, srclen: *u32) -> isize;
+
+    ^attrs.abi(.c)
+    pub unsafe fn shutdown(fd: i32, how: i32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn setsockopt(fd: i32, level: i32, optname: i32, optval: usize, optlen: u32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn getsockopt(fd: i32, level: i32, optname: i32, optval: usize, optlen: *u32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn getsockname(fd: i32, addr: usize, addrlen: *u32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn getpeername(fd: i32, addr: usize, addrlen: *u32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn socketpair(domain: i32, sock_type: i32, protocol: i32, sv: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn poll(fds: usize, nfds: u32, timeout: i32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn readv(fd: i32, iov: usize, iovcnt: i32) -> isize;
+
+    ^attrs.abi(.c)
+    pub unsafe fn writev(fd: i32, iov: usize, iovcnt: i32) -> isize;
+
+    ^attrs.abi(.c)
+    pub unsafe fn __error() -> *i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn __errno_location() -> *i32;
 }
 
-pub fn take_fd_error(handle: i64) -> !NetErr ?NetErr {
-    sys_net.take_socket_error(handle)
+fn posix_errno() -> i64 {
+    inline if build.target.is_macos() or build.target.is_os(.freebsd) {
+        let p = unsafe { posix_net.__error() }
+        unsafe { p.* }.as(i64)
+    } else if build.target.is_linux() {
+        let p = unsafe { posix_net.__errno_location() }
+        unsafe { p.* }.as(i64)
+    } else {
+        5i64
+    }
 }
 
-pub fn shutdown_fd(handle: i64, how: Shutdown) -> !NetErr void {
-    sys_net.shutdown_socket(handle, how)
+fn posix_net_err() -> NetErr {
+    let e = posix_errno();
+    when {
+        e == 11i64 or e == 35i64 => NetErr.WouldBlock,
+        e == 48i64 or e == 98i64 => NetErr.AddrInUse,
+        e == 49i64 or e == 99i64 => NetErr.AddrNotAvailable,
+        e == 53i64 or e == 103i64 => NetErr.ConnectionAborted,
+        e == 54i64 or e == 104i64 => NetErr.ConnectionReset,
+        e == 57i64 or e == 107i64 => NetErr.NotConnected,
+        e == 60i64 or e == 110i64 => NetErr.TimedOut,
+        e == 61i64 or e == 111i64 => NetErr.ConnectionRefused,
+        e == 22i64 => NetErr.InvalidInput,
+        else => NetErr.Io(IoErr.Os(e)),
+    }
 }
 
-pub fn get_local_socket_addr(handle: i64) -> !NetErr SocketAddr {
+-- ── Unified HAL-Backed Socket Operations (`OwnedFd` / `BorrowedFd`) ──────────
+pub fn open_socket_owned(domain: i32, base_type: i32, nonblocking: bool) -> !NetErr OwnedFd {
+    inline if use_linux_net_hal() {
+        let flags = if nonblocking { SocketFlags.CLOEXEC_NONBLOCK } else { SocketFlags.CLOEXEC }
+        linux_net.socket_owned(domain, base_type, flags, 0i32)! {
+            err => return error map_io_err_to_net(err),
+        }
+    } else if use_posix_net_fallback() {
+        let raw = unsafe { posix_net.socket(domain, base_type, 0i32) }
+        return error posix_net_err() while raw < 0i32;
+        let rfd? = RawFd.try_from_raw(raw) else { return error NetErr.InvalidInput; }
+        let owned = unsafe { OwnedFd.from_raw(rfd) }
+        let _ = unsafe { posix_net.fcntl(raw, 2i32, 1i32) } -- F_SETFD(FD_CLOEXEC)
+        if nonblocking {
+            set_fd_nonblocking(owned.borrow(), true)!;
+        }
+        owned
+    } else {
+        let _ = domain;
+        let _ = base_type;
+        let _ = nonblocking;
+        error net_enosys()
+    }
+}
+
+pub unsafe fn bind_fd(fd: BorrowedFd, addr_ptr: usize, addr_len: u32) -> !NetErr void {
+    inline if use_linux_net_hal() {
+        let _ = check_linux_net(linux_net.bind(fd.as_raw_i32(), addr_ptr, addr_len))!;
+    } else if use_posix_net_fallback() {
+        return error posix_net_err() while posix_net.bind(fd.as_raw_i32(), addr_ptr, addr_len) < 0i32;
+    } else {
+        let _ = fd;
+        let _ = addr_ptr;
+        let _ = addr_len;
+        return error net_enosys();
+    }
+}
+
+pub fn listen_fd(fd: BorrowedFd, backlog: i32) -> !NetErr void {
+    inline if use_linux_net_hal() {
+        let _ = check_linux_net(linux_net.listen(fd.as_raw_i32(), backlog))!;
+    } else if use_posix_net_fallback() {
+        return error posix_net_err() while unsafe { posix_net.listen(fd.as_raw_i32(), backlog) } < 0i32;
+    } else {
+        let _ = fd;
+        let _ = backlog;
+        return error net_enosys();
+    }
+}
+
+pub unsafe fn connect_fd(fd: BorrowedFd, addr_ptr: usize, addr_len: u32) -> !NetErr void {
+    inline if use_linux_net_hal() {
+        while true {
+            let res = linux_net.connect(fd.as_raw_i32(), addr_ptr, addr_len);
+            if res != linux.interrupted {
+                let _ = check_linux_net(res)!;
+                return;
+            }
+        }
+    } else if use_posix_net_fallback() {
+        while true {
+            return while posix_net.connect(fd.as_raw_i32(), addr_ptr, addr_len) >= 0i32;
+            let e = posix_errno();
+            return error posix_net_err() while e != 4i64;
+        }
+    } else {
+        let _ = fd;
+        let _ = addr_ptr;
+        let _ = addr_len;
+        return error net_enosys();
+    }
+}
+
+pub unsafe fn connect_fd_timeout(fd: BorrowedFd, addr_ptr: usize, addr_len: u32, timeout: Duration) -> !NetErr void {
+    inline if use_linux_net_hal() {
+        let raw = fd.as_raw_i32();
+        var rc = linux_net.connect(raw, addr_ptr, addr_len);
+        while rc == linux.interrupted {
+            rc = linux_net.connect(raw, addr_ptr, addr_len);
+        }
+        if rc == 0i64 {
+            set_fd_nonblocking(fd, false)!;
+            return;
+        }
+
+        -- EINPROGRESS = -115
+        if rc != -115i64 {
+            let _ = check_linux_net(rc)!;
+        }
+        let ms_u128 = timeout.as_millis();
+        let ms_i32: i32 = if ms_u128 > 2147483647u128 {
+            2147483647i32
+        } else if ms_u128 == 0u128 {
+            1i32
+        } else {
+            ms_u128.as(i32)
+        }
+        var pfd = linux.PollFd.new(raw, PollEvents.write_interest().to_poll_bits());
+        let pfd_addr = builtin.mem.ptr_addr(pfd.ref);
+        var pr = linux.sys_poll(pfd_addr, 1u64, ms_i32);
+        while pr == linux.interrupted {
+            pr = linux.sys_poll(pfd_addr, 1u64, ms_i32);
+        }
+        let ready = check_linux_net(pr)!;
+        return error NetErr.TimedOut while ready == 0i64;
+        let so_err = get_sockopt_i32(fd, sol_socket_const(), so_error_const())!;
+        return error map_linux_errno(so_err.as(i64)) while so_err != 0i32;
+        set_fd_nonblocking(fd, false)!;
+    } else if use_posix_net_fallback() {
+        let raw = fd.as_raw_i32();
+        let rc = posix_net.connect(raw, addr_ptr, addr_len);
+        if rc == 0i32 {
+            set_fd_nonblocking(fd, false)!;
+            return;
+        }
+        let err = posix_errno();
+        return error posix_net_err() while err != 36i64 and err != 115i64;
+        let ms_u128 = timeout.as_millis();
+        let ms_i32: i32 = if ms_u128 > 2147483647u128 {
+            2147483647i32
+        } else if ms_u128 == 0u128 {
+            1i32
+        } else {
+            ms_u128.as(i32)
+        }
+        var pfd = linux.PollFd.new(raw, PollEvents.write_interest().to_poll_bits());
+        let ready = posix_net.poll(builtin.mem.ptr_addr(pfd.ref), 1u32, ms_i32);
+        return error posix_net_err() while ready < 0i32;
+        return error NetErr.TimedOut while ready == 0i32;
+        let so_err = get_sockopt_i32(fd, sol_socket_const(), so_error_const())!;
+        return error map_linux_errno(so_err.as(i64)) while so_err != 0i32;
+        set_fd_nonblocking(fd, false)!;
+    } else {
+        let _ = fd;
+        let _ = addr_ptr;
+        let _ = addr_len;
+        let _ = timeout;
+        return error net_enosys();
+    }
+}
+
+pub unsafe fn accept_fd(fd: BorrowedFd, peer_addr: usize, peer_len_ptr: *u32) -> !NetErr OwnedFd {
+    inline if use_linux_net_hal() {
+        let len_addr = builtin.mem.ptr_addr(peer_len_ptr);
+        while true {
+            let res = linux_net.accept4(fd.as_raw_i32(), peer_addr, len_addr, SocketFlags.CLOEXEC.to_linux_accept4_bits());
+            if res != linux.interrupted {
+                let raw = check_linux_net(res)!;
+                let rfd? = RawFd.try_from_raw(raw.as(i32)) else { return error NetErr.InvalidInput; }
+                return OwnedFd.from_raw(rfd);
+            }
+        }
+        error net_enosys()
+    } else if use_posix_net_fallback() {
+        while true {
+            let raw = posix_net.accept(fd.as_raw_i32(), peer_addr, peer_len_ptr);
+            if raw >= 0i32 {
+                let _ = posix_net.fcntl(raw, 2i32, 1i32);
+                let rfd? = RawFd.try_from_raw(raw) else { return error NetErr.InvalidInput; }
+                return OwnedFd.from_raw(rfd);
+            }
+            return error posix_net_err() while posix_errno() != 4i64;
+        }
+        error net_enosys()
+    } else {
+        let _ = fd;
+        let _ = peer_addr;
+        let _ = peer_len_ptr;
+        error net_enosys()
+    }
+}
+
+pub unsafe fn accept_fd_nonblocking(fd: BorrowedFd, peer_addr: usize, peer_len_ptr: *u32) -> !NetErr ?OwnedFd {
+    inline if use_linux_net_hal() {
+        let len_addr = builtin.mem.ptr_addr(peer_len_ptr);
+        while true {
+            let res = linux_net.accept4(fd.as_raw_i32(), peer_addr, len_addr, SocketFlags.CLOEXEC_NONBLOCK.to_linux_accept4_bits());
+            if res == linux.interrupted {
+                continue;
+            }
+            return null while res == -11i64;
+            let raw = check_linux_net(res)!;
+            let rfd? = RawFd.try_from_raw(raw.as(i32)) else { return error NetErr.InvalidInput; }
+            return OwnedFd.from_raw(rfd);
+        }
+        null
+    } else if use_posix_net_fallback() {
+        while true {
+            let raw = posix_net.accept(fd.as_raw_i32(), peer_addr, peer_len_ptr);
+            if raw >= 0i32 {
+                let _ = posix_net.fcntl(raw, 2i32, 1i32);
+                let rfd? = RawFd.try_from_raw(raw) else { return error NetErr.InvalidInput; }
+                let owned = OwnedFd.from_raw(rfd);
+                set_fd_nonblocking(owned.borrow(), true)!;
+                return owned;
+            }
+            let e = posix_errno();
+            if e == 4i64 {
+                continue;
+            }
+            return null while e == 11i64 or e == 35i64;
+            return error posix_net_err();
+        }
+        null
+    } else {
+        let _ = fd;
+        let _ = peer_addr;
+        let _ = peer_len_ptr;
+        error net_enosys()
+    }
+}
+
+pub unsafe fn sendto_fd(fd: BorrowedFd, buf_addr: usize, len: usize, flags: i32, dest_addr: usize, dest_len: u32) -> !NetErr usize {
+    inline if use_linux_net_hal() {
+        while true {
+            let res = linux_net.sendto(fd.as_raw_i32(), buf_addr, len, flags, dest_addr, dest_len);
+            if res != linux.interrupted {
+                let ok = check_linux_net(res)!;
+                return ok'bitvec.as(u64).as(usize);
+            }
+        }
+        0usize
+    } else if use_posix_net_fallback() {
+        while true {
+            let n = posix_net.sendto(fd.as_raw_i32(), buf_addr, len, flags, dest_addr, dest_len);
+            return n.as(usize) while n >= 0isize;
+            return error posix_net_err() while posix_errno() != 4i64;
+        }
+        0usize
+    } else {
+        let _ = fd;
+        let _ = buf_addr;
+        let _ = len;
+        let _ = flags;
+        let _ = dest_addr;
+        let _ = dest_len;
+        error net_enosys()
+    }
+}
+
+pub unsafe fn recvfrom_fd(fd: BorrowedFd, buf_addr: usize, len: usize, flags: i32, src_addr: usize, src_len_ptr: *u32) -> !NetErr usize {
+    inline if use_linux_net_hal() {
+        let len_addr = if src_addr == 0usize { 0usize } else { builtin.mem.ptr_addr(src_len_ptr) }
+        while true {
+            let res = linux_net.recvfrom(fd.as_raw_i32(), buf_addr, len, flags, src_addr, len_addr);
+            if res != linux.interrupted {
+                let ok = check_linux_net(res)!;
+                return ok'bitvec.as(u64).as(usize);
+            }
+        }
+        0usize
+    } else if use_posix_net_fallback() {
+        while true {
+            let n = posix_net.recvfrom(fd.as_raw_i32(), buf_addr, len, flags, src_addr, src_len_ptr);
+            return n.as(usize) while n >= 0isize;
+            return error posix_net_err() while posix_errno() != 4i64;
+        }
+        0usize
+    } else {
+        let _ = fd;
+        let _ = buf_addr;
+        let _ = len;
+        let _ = flags;
+        let _ = src_addr;
+        let _ = src_len_ptr;
+        error net_enosys()
+    }
+}
+
+pub unsafe fn setsockopt_raw(fd: BorrowedFd, level: i32, opt: i32, val_addr: usize, val_len: u32) -> !NetErr void {
+    inline if use_linux_net_hal() {
+        let _ = check_linux_net(linux_net.setsockopt(fd.as_raw_i32(), level, opt, val_addr, val_len))!;
+    } else if use_posix_net_fallback() {
+        return error posix_net_err() while posix_net.setsockopt(fd.as_raw_i32(), level, opt, val_addr, val_len) < 0i32;
+    } else {
+        let _ = fd;
+        let _ = level;
+        let _ = opt;
+        let _ = val_addr;
+        let _ = val_len;
+        return error net_enosys();
+    }
+}
+
+pub unsafe fn getsockopt_raw(fd: BorrowedFd, level: i32, opt: i32, val_addr: usize, len_ptr: *u32) -> !NetErr void {
+    inline if use_linux_net_hal() {
+        let _ = check_linux_net(linux_net.getsockopt(fd.as_raw_i32(), level, opt, val_addr, builtin.mem.ptr_addr(len_ptr)))!;
+    } else if use_posix_net_fallback() {
+        return error posix_net_err() while posix_net.getsockopt(fd.as_raw_i32(), level, opt, val_addr, len_ptr) < 0i32;
+    } else {
+        let _ = fd;
+        let _ = level;
+        let _ = opt;
+        let _ = val_addr;
+        let _ = len_ptr;
+        return error net_enosys();
+    }
+}
+
+pub fn set_sockopt_i32(fd: BorrowedFd, level: i32, opt: i32, val: i32) -> !NetErr void {
+    var v = val;
+    unsafe { setsockopt_raw(fd, level, opt, builtin.mem.ptr_addr(v.ref), 4u32) }
+}
+
+pub fn get_sockopt_i32(fd: BorrowedFd, level: i32, opt: i32) -> !NetErr i32 {
+    var v: i32 = 0i32;
+    var len: u32 = 4u32;
+    unsafe {
+        getsockopt_raw(fd, level, opt, builtin.mem.ptr_addr(v.ref), len.ref)!;
+    }
+    v
+}
+
+pub fn set_sock_timeout(fd: BorrowedFd, opt: i32, dur: ?Duration) -> !NetErr void {
+    var tv = dur match {
+        d? => {
+            var secs = d.as_secs().as(i64);
+            var usecs = (d.subsec_nanos() / 1000u32).as(i64);
+            if secs == 0i64 and usecs == 0i64 and not d.is_zero() {
+                usecs = 1i64;
+            }
+            linux.Timeval.new(secs, usecs)
+        },
+        null => linux.Timeval.new(0i64, 0i64),
+    }
+    unsafe { setsockopt_raw(fd, sol_socket_const(), opt, builtin.mem.ptr_addr(tv.ref), Type.size_of(linux.Timeval)'bitvec[0..32].as(u32)) }
+}
+
+pub fn get_sock_timeout(fd: BorrowedFd, opt: i32) -> !NetErr ?Duration {
+    var tv = linux.Timeval.new(0i64, 0i64);
+    var len: u32 = Type.size_of(linux.Timeval)'bitvec[0..32].as(u32);
+    unsafe {
+        getsockopt_raw(fd, sol_socket_const(), opt, builtin.mem.ptr_addr(tv.ref), len.ref)!;
+    }
+    let s = tv.secs();
+    let us = tv.usecs();
+    return null while s <= 0i64 and us <= 0i64;
+    let secs_u64: u64 = if s < 0i64 { 0u64 } else { s.as(u64) }
+    let nanos_u32: u32 = if us < 0i64 { 0u32 } else { (us * 1000i64).as(u32) }
+    Duration.new(secs_u64, nanos_u32)
+}
+
+pub fn set_fd_nonblocking(fd: BorrowedFd, nonblocking: bool) -> !NetErr void {
+    inline if use_linux_net_hal() {
+        let raw = fd.as_raw_i32();
+        let cur = check_linux_net(unsafe { linux.sys_fcntl(raw, linux.F_GETFL, 0u64) })!;
+        let nb_bit = linux.nonblock.as(i64);
+        let next = if nonblocking { builtin.math.bit_or(cur, nb_bit) } else { builtin.math.bit_and(cur, builtin.math.bit_xor(-1i64, nb_bit)) }
+        let _ = check_linux_net(unsafe { linux.sys_fcntl(raw, linux.F_SETFL, next'bitvec.as(u64)) })!;
+    } else if use_posix_net_fallback() {
+        let raw = fd.as_raw_i32();
+        let cur = unsafe { posix_net.fcntl(raw, 3i32, 0i32) }
+        return error posix_net_err() while cur < 0i32;
+        let nb_bit: i32 = if build.target.is_linux() { 2048i32 } else { 4i32 }
+        let next = if nonblocking { builtin.math.bit_or(cur, nb_bit) } else { builtin.math.bit_and(cur, builtin.math.bit_xor(-1i32, nb_bit)) }
+        return error posix_net_err() while unsafe { posix_net.fcntl(raw, 4i32, next) } < 0i32;
+    } else {
+        let _ = fd;
+        let _ = nonblocking;
+        return error net_enosys();
+    }
+}
+
+pub fn dup_fd_cloexec(fd: BorrowedFd) -> !NetErr OwnedFd {
+    fd.try_clone_to_owned()! {
+        err => return error map_io_err_to_net(err),
+    }
+}
+
+pub fn take_fd_error(fd: BorrowedFd) -> !NetErr ?NetErr {
+    let code = get_sockopt_i32(fd, sol_socket_const(), so_error_const())!;
+    return null while code == 0i32;
+    map_linux_errno(code.as(i64))
+}
+
+pub fn shutdown_fd(fd: BorrowedFd, how: Shutdown) -> !NetErr void {
+    let how_i32 = how match {
+        .read => linux_net.SHUT_RD,
+        .write => linux_net.SHUT_WR,
+        .both => linux_net.SHUT_RDWR,
+    }
+    inline if use_linux_net_hal() {
+        let _ = check_linux_net(linux_net.shutdown(fd.as_raw_i32(), how_i32))!;
+    } else if use_posix_net_fallback() {
+        return error posix_net_err() while unsafe { posix_net.shutdown(fd.as_raw_i32(), how_i32) } < 0i32;
+    } else {
+        let _ = fd;
+        let _ = how_i32;
+        return error net_enosys();
+    }
+}
+
+pub fn get_local_socket_addr(fd: BorrowedFd) -> !NetErr SocketAddr {
     var storage = RawSockAddr.zeroed();
     var slen: u32 = 128u32;
     let addr_ptr = unsafe { storage.as_addr() }
-    unsafe {
-        sys_net.getsockname_raw(handle, addr_ptr, slen.ref)!;
+    inline if use_linux_net_hal() {
+        let _ = check_linux_net(unsafe { linux_net.getsockname(fd.as_raw_i32(), addr_ptr, builtin.mem.ptr_addr(slen.ref)) })!;
+    } else if use_posix_net_fallback() {
+        return error posix_net_err() while unsafe { posix_net.getsockname(fd.as_raw_i32(), addr_ptr, slen.ref) } < 0i32;
+    } else {
+        let _ = fd;
+        return error net_enosys();
     }
     decode_socket_addr(storage.ref, slen)
 }
 
-pub fn get_peer_socket_addr(handle: i64) -> !NetErr SocketAddr {
+pub fn get_peer_socket_addr(fd: BorrowedFd) -> !NetErr SocketAddr {
     var storage = RawSockAddr.zeroed();
     var slen: u32 = 128u32;
     let addr_ptr = unsafe { storage.as_addr() }
-    unsafe {
-        sys_net.getpeername_raw(handle, addr_ptr, slen.ref)!;
+    inline if use_linux_net_hal() {
+        let _ = check_linux_net(unsafe { linux_net.getpeername(fd.as_raw_i32(), addr_ptr, builtin.mem.ptr_addr(slen.ref)) })!;
+    } else if use_posix_net_fallback() {
+        return error posix_net_err() while unsafe { posix_net.getpeername(fd.as_raw_i32(), addr_ptr, slen.ref) } < 0i32;
+    } else {
+        let _ = fd;
+        return error net_enosys();
     }
     decode_socket_addr(storage.ref, slen)
+}
+
+pub fn get_local_unix_addr(fd: BorrowedFd) -> !NetErr UnixSocketAddr {
+    var storage = RawSockAddr.zeroed();
+    var slen: u32 = 128u32;
+    let addr_ptr = unsafe { storage.as_addr() }
+    inline if use_linux_net_hal() {
+        let _ = check_linux_net(unsafe { linux_net.getsockname(fd.as_raw_i32(), addr_ptr, builtin.mem.ptr_addr(slen.ref)) })!;
+    } else if use_posix_net_fallback() {
+        return error posix_net_err() while unsafe { posix_net.getsockname(fd.as_raw_i32(), addr_ptr, slen.ref) } < 0i32;
+    } else {
+        let _ = fd;
+        return error net_enosys();
+    }
+    decode_unix_socket_addr(storage.ref, slen)
+}
+
+pub fn get_peer_unix_addr(fd: BorrowedFd) -> !NetErr UnixSocketAddr {
+    var storage = RawSockAddr.zeroed();
+    var slen: u32 = 128u32;
+    let addr_ptr = unsafe { storage.as_addr() }
+    inline if use_linux_net_hal() {
+        let _ = check_linux_net(unsafe { linux_net.getpeername(fd.as_raw_i32(), addr_ptr, builtin.mem.ptr_addr(slen.ref)) })!;
+    } else if use_posix_net_fallback() {
+        return error posix_net_err() while unsafe { posix_net.getpeername(fd.as_raw_i32(), addr_ptr, slen.ref) } < 0i32;
+    } else {
+        let _ = fd;
+        return error net_enosys();
+    }
+    decode_unix_socket_addr(storage.ref, slen)
+}
+
+pub fn socketpair_unix_owned(base_type: i32) -> !NetErr Tuple<OwnedFd, OwnedFd> {
+    var sv: Array<i32, 2> = [-1i32, -1i32];
+    let sv_addr = unsafe { builtin.mem.ptr_addr(sv.ref) }
+    inline if use_linux_net_hal() {
+        let stype = SocketFlags.CLOEXEC.to_linux_sock_type(base_type);
+        let _ = check_linux_net(unsafe { linux_net.socketpair(af_unix_u16().as(i32), stype, 0i32, sv_addr) })!;
+    } else if use_posix_net_fallback() {
+        return error posix_net_err() while unsafe { posix_net.socketpair(af_unix_u16().as(i32), base_type, 0i32, sv_addr) } < 0i32;
+        let _ = unsafe { posix_net.fcntl(sv[0].*, 2i32, 1i32) }
+        let _ = unsafe { posix_net.fcntl(sv[1].*, 2i32, 1i32) }
+    } else {
+        let _ = base_type;
+        return error net_enosys();
+    }
+    let a_raw? = RawFd.try_from_raw(sv[0].*) else { return error NetErr.InvalidInput; }
+    let b_raw? = RawFd.try_from_raw(sv[1].*) else {
+        let _ = hal.close_handle(a_raw.as_i64());
+        return error NetErr.InvalidInput;
+    }
+    (unsafe { OwnedFd.from_raw(a_raw) }, unsafe { OwnedFd.from_raw(b_raw) })
+}
+
+-- ── Stream & Vectored I/O Helpers ────────────────────────────────────────────
+pub unsafe fn read_fd_raw(fd: BorrowedFd, dst: usize, len: usize) -> !IoErr usize {
+    return 0usize while len == 0usize;
+    hal.read_raw(fd.as_raw().as_i64(), dst, len)
+}
+
+pub fn read_fd_byte(fd: BorrowedFd) -> !IoErr ?u8 {
+    var b: u8 = 0u8;
+    let n = unsafe { read_fd_raw(fd, builtin.mem.ptr_addr(b.ref), 1usize) }!;
+    return null while n == 0usize;
+    b
+}
+
+pub unsafe fn write_fd_raw(fd: BorrowedFd, src: usize, len: usize) -> !IoErr usize {
+    return 0usize while len == 0usize;
+    inline if use_linux_net_hal() {
+        while true {
+            let res = linux_net.sendto(fd.as_raw_i32(), src, len, linux_net.MSG_NOSIGNAL, 0usize, 0u32);
+            if res != linux.interrupted {
+                let ok = io.errors.check(res)!;
+                return ok'bitvec.as(u64).as(usize);
+            }
+        }
+        0usize
+    } else {
+        hal.write_raw(fd.as_raw().as_i64(), src, len)
+    }
+}
+
+pub unsafe fn write_all_fd_raw(fd: BorrowedFd, src: usize, len: usize) -> !IoErr void {
+    var written: usize = 0usize;
+    while written < len {
+        let n = write_fd_raw(fd, src +% written, len - written)!;
+        return error IoErr.WriteZero while n == 0usize;
+        written += n;
+    }
+}
+
+pub unsafe fn write_fd_vectored(fd: BorrowedFd, bufs: Slice<IoSlice>) -> !IoErr usize {
+    let count = bufs.len();
+    return 0usize while count == 0usize;
+    let eff: i32 = if count > 1024usize { 1024i32 } else { count'bitvec[0..32].as(i32) }
+    inline if use_linux_net_hal() {
+        while true {
+            let res = linux.sys_writev(fd.as_raw_i32(), bufs.as_addr(), eff);
+            if res != linux.interrupted {
+                let ok = io.errors.check(res)!;
+                return ok'bitvec.as(u64).as(usize);
+            }
+        }
+        0usize
+    } else if use_posix_net_fallback() {
+        while true {
+            let n = posix_net.writev(fd.as_raw_i32(), bufs.as_addr(), eff);
+            return n.as(usize) while n >= 0isize;
+            let e = posix_errno();
+            return error IoErr.Os(e) while e != 4i64;
+        }
+        0usize
+    } else {
+        let first? = bufs.get(0usize) else { return 0usize; }
+        write_fd_raw(fd, first.as_addr(), first.len())
+    }
+}
+
+pub unsafe fn write_all_fd_vectored(fd: BorrowedFd, bufs: Slice<IoSlice>) -> !IoErr void {
+    for i in 0usize..bufs.len() {
+        let seg? = bufs.get(i) else { break; }
+        if not seg.is_empty() {
+            write_all_fd_raw(fd, seg.as_addr(), seg.len())!;
+        }
+    }
+}
+
+pub unsafe fn read_fd_vectored(fd: BorrowedFd, bufs: Slice<IoSliceMut>) -> !IoErr usize {
+    let count = bufs.len();
+    return 0usize while count == 0usize;
+    let eff: i32 = if count > 1024usize { 1024i32 } else { count'bitvec[0..32].as(i32) }
+    inline if use_linux_net_hal() {
+        while true {
+            let res = linux.sys_readv(fd.as_raw_i32(), bufs.as_addr(), eff);
+            if res != linux.interrupted {
+                let ok = io.errors.check(res)!;
+                return ok'bitvec.as(u64).as(usize);
+            }
+        }
+        0usize
+    } else if use_posix_net_fallback() {
+        while true {
+            let n = posix_net.readv(fd.as_raw_i32(), bufs.as_addr(), eff);
+            return n.as(usize) while n >= 0isize;
+            let e = posix_errno();
+            return error IoErr.Os(e) while e != 4i64;
+        }
+        0usize
+    } else {
+        let first? = bufs.get(0usize) else { return 0usize; }
+        read_fd_raw(fd, first.as_addr(), first.len())
+    }
 }

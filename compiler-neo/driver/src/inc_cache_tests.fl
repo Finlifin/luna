@@ -25,7 +25,10 @@ fn remove_tree_flat(dir: str) {
     std.fs.read_dir(dir) match {
         entries! => {
             for i in 0usize..entries.len() {
-                let p = join_paths(dir, entries[i].file_name());
+                let name = entries[i].file_name()! {
+                    _ => continue,
+                }
+                let p = join_paths(dir, name);
                 std.fs.remove_file(p.as_str())! {
                     _ => remove_tree_flat(p.as_str()),
                 }
@@ -238,6 +241,7 @@ test inc_bundle_body_edit_reuses_unchanged_instances_and_handles_new_out_and_com
         let plan? = inc_ctx.plan else { std.panic.panic("missing incremental plan"); }
         std.panic.assert(not plan.zero_changes);
         std.panic.assert_eq(plan.dirty_decls.len(), 1usize);
+
         -- Unchanged sibling functions (`steady`, `bonus`, `extra`, `main`) must skip elab+verify!
         std.panic.assert(inc_ctx.skipped_verify_count >= 3usize);
         let b? = inc_ctx.bundle else { std.panic.panic("missing incremental bundle"); }
@@ -590,6 +594,7 @@ test inc_bundle_for_loop_direct_effect_main_hits_splice {
         cache_dir: cache_dir.as_str(),
         output: bin1.as_str(),
     }
+
     -- Build 1: (3+4+5+6+7) + 2 + 7 = 34.
     let r1 = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
     if r1.exit_code != 0i32 {
@@ -598,7 +603,14 @@ test inc_bundle_for_loop_direct_effect_main_hits_splice {
         } else {
             r1.payload.as_str()
         }
-        std.panic.panic("freight inc build1 failed exit={} diags={} msg={}", r1.exit_code, r1.diagnostics.len(), msg);
+        std
+            .panic
+            .panic(
+                "freight inc build1 failed exit={} diags={} msg={}",
+                r1.exit_code,
+                r1.diagnostics.len(),
+                msg,
+            );
     }
     std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 34i32);
 

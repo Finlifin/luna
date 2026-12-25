@@ -43,7 +43,7 @@ impl Fixtures<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         var entries = std.fs.read_dir<.A = A, .allocator = alloc>(directory)!;
         var files = Vec<Fixture<A, alloc>, .A = A, .allocator = alloc>.new();
         while entries.ref.pop() is entry? do {
-            let name = entry.file_name();
+            let name = entry.file_name()!;
             continue while not name.ends_with(suffix);
             var path = String<.A = A, .allocator = alloc>.from_str(directory)!;
             if not directory.ends_with("/") {
@@ -59,7 +59,7 @@ impl Fixtures<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
             while j < files.len() and (order(files[j].name.as_str(), name) matches .less) {
                 j += 1usize;
             }
-            let item = Fixture<A, alloc> { name: entry.into_name(), content: content }
+            let item = Fixture<A, alloc> { name: entry.into_name()!, content: content }
             let inserted = files.insert(j, item)!;
             assumes inserted;
         }

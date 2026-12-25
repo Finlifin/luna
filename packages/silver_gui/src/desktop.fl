@@ -37,9 +37,7 @@ fn report(stage: str, err: GuiErr) -> i32 {
         .FontFailed(FontErr.InvalidUtf8) => "invalid UTF-8 during text layout",
         .FontFailed(_) => "text layout failed",
     }
-    std.fmt.eprintln("Silver {} failed ({})", stage, reason)! {
-        _ => return 4i32,
-    }
+    std.fmt.eprintln("Silver {} failed ({})", stage, reason);
     4i32
 }
 
@@ -309,9 +307,7 @@ where
         port.webgpu.* = device.webgpu;
         if not port.gpu.* {
             return 4i32 while choice == .webgpu or choice == .vulkan;
-            std.fmt.eprintln("Silver wgpu_kit / CPU reference rasterizer")! {
-                _ => return 5i32,
-            }
+            std.fmt.eprintln("Silver wgpu_kit / CPU reference rasterizer");
         }
         let target: ?*silver_window.native.GpuQueue = if port.gpu.* { device.ref } else { null }
 
@@ -369,7 +365,8 @@ where
     }
 
     fn drive(*self, driver: *SilverLoopDriver) -> #AsyncRuntimeOps i32
-    where requires separated(self, driver)
+    where
+        requires separated(self, driver),
     {
         let win = self.win;
         let app = self.app;
@@ -430,9 +427,7 @@ where
                             },
                         );
                 if not synced {
-                    std.fmt.eprintln("Silver could not reconcile component subscriptions")! {
-                        _ => return driver.finish_session(4i32)#,
-                    }
+                    std.fmt.eprintln("Silver could not reconcile component subscriptions");
                     return driver.finish_session(4i32)#;
                 }
             }
@@ -473,9 +468,7 @@ where
                         break;
                     },
                     .backend_failed => {
-                        std.fmt.eprintln("Silver window backend failed")! {
-                            _ => return driver.finish_session(3i32)#,
-                        }
+                        std.fmt.eprintln("Silver window backend failed");
                         return driver.finish_session(3i32)#;
                     },
                     .focus_lost => {

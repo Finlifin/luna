@@ -1,14 +1,14 @@
 {-
-    Linux host operations. Signed results use -errno on failure; read_byte
-    uses 256 for EOF. These calls borrow text only until the call returns.
-    Raw descriptors do not carry ownership. Prefer std.fs.File for ownership.
+    Raw Linux host syscall bindings (`std.os.linux`), backed by `std.hal.linux`.
 
-    On x86-64 targets, syscalls invoke the kernel directly through
-    `std.asm.X86.syscall0..syscall6` with zero libc dependency. Non-x86-64
-    targets retain the `target.System` host-intrinsic fallback.
+    Signed results use `-errno` on failure; `read_byte` uses `256` for EOF.
+    On x86-64 Linux, every operation invokes the kernel directly through
+    `std.hal.linux` (`std.asm.X86.syscall0..syscall6`) with zero `libc`
+    dependency; non-x86-64 targets retain the `target.System` host-intrinsic
+    fallback.
 -}
-use asm.x86.X86;
 use builtin.text.str_data_addr;
+use hal.linux as hal_linux;
 
 pub mod target {
     ^attrs.compilation.intrinsic_enum
@@ -27,427 +27,209 @@ pub mod target {
     }
 }
 
--- Linux x86-64 syscall numbers
-pub const SYS_READ: u64 = 0;
-pub const SYS_WRITE: u64 = 1;
-pub const SYS_OPEN: u64 = 2;
-pub const SYS_CLOSE: u64 = 3;
-pub const SYS_FSTAT: u64 = 5;
-pub const SYS_POLL: u64 = 7;
-pub const SYS_LSEEK: u64 = 8;
-pub const SYS_MMAP: u64 = 9;
-pub const SYS_MPROTECT: u64 = 10;
-pub const SYS_MUNMAP: u64 = 11;
-pub const SYS_READV: u64 = 19;
-pub const SYS_WRITEV: u64 = 20;
-pub const SYS_SCHED_YIELD: u64 = 24;
-pub const SYS_MREMAP: u64 = 25;
-pub const SYS_MADVISE: u64 = 28;
-pub const SYS_DUP: u64 = 32;
-pub const SYS_NANOSLEEP: u64 = 35;
-pub const SYS_GETPID: u64 = 39;
-pub const SYS_FCNTL: u64 = 72;
-pub const SYS_FSYNC: u64 = 74;
-pub const SYS_FTRUNCATE: u64 = 77;
-pub const SYS_GETCWD: u64 = 79;
-pub const SYS_CHDIR: u64 = 80;
-pub const SYS_UNLINK: u64 = 87;
-pub const SYS_GETTID: u64 = 186;
-pub const SYS_FUTEX: u64 = 202;
-pub const SYS_SCHED_GETAFFINITY: u64 = 204;
-pub const SYS_GETDENTS64: u64 = 217;
-pub const SYS_CLOCK_GETTIME: u64 = 228;
-pub const SYS_EXIT_GROUP: u64 = 231;
-pub const SYS_EPOLL_CTL: u64 = 233;
-pub const SYS_OPENAT: u64 = 257;
-pub const SYS_MKDIRAT: u64 = 258;
-pub const SYS_NEWFSTATAT: u64 = 262;
-pub const SYS_UNLINKAT: u64 = 263;
-pub const SYS_RENAMEAT: u64 = 264;
-pub const SYS_EPOLL_PWAIT: u64 = 281;
-pub const SYS_EVENTFD2: u64 = 290;
-pub const SYS_EPOLL_CREATE1: u64 = 291;
-pub const SYS_DUP3: u64 = 292;
-pub const SYS_IO_URING_SETUP: u64 = 425;
-pub const SYS_IO_URING_ENTER: u64 = 426;
-pub const SYS_IO_URING_REGISTER: u64 = 427;
-pub const SYS_CLONE3: u64 = 435;
-
--- File open / descriptor flags (preserved existing names + new constants)
-pub const read_only: i32 = 0;
-pub const write_only: i32 = 1;
-pub const read_write: i32 = 2;
-pub const create: i32 = 64;
-pub const exclusive: i32 = 128;
-pub const truncate: i32 = 512;
-pub const append: i32 = 1024;
-pub const nonblock: i32 = 2048;
-pub const directory: i32 = 65536;
-pub const close_on_exec: i32 = 524288;
-pub const interrupted: i64 = -4;
-
-pub const AT_FDCWD: i32 = -100;
-pub const AT_SYMLINK_NOFOLLOW: i32 = 256;
-pub const AT_REMOVEDIR: i32 = 512;
-
--- fcntl commands
-pub const F_GETFL: i32 = 3;
-pub const F_SETFL: i32 = 4;
-pub const F_DUPFD_CLOEXEC: i32 = 1030;
-
--- lseek whence values
-pub const SEEK_SET: i32 = 0;
-pub const SEEK_CUR: i32 = 1;
-pub const SEEK_END: i32 = 2;
-
--- poll events
-pub const POLLIN: i16 = 1;
-pub const POLLOUT: i16 = 4;
-pub const POLLERR: i16 = 8;
-pub const POLLHUP: i16 = 16;
-
--- stat mode bits & dirent types
-pub const S_IFMT: u32 = 61440;
-pub const S_IFREG: u32 = 32768;
-pub const S_IFDIR: u32 = 16384;
-pub const S_IFLNK: u32 = 40960;
-pub const DT_UNKNOWN: u8 = 0;
-pub const DT_FIFO: u8 = 1;
-pub const DT_CHR: u8 = 2;
-pub const DT_DIR: u8 = 4;
-pub const DT_BLK: u8 = 6;
-pub const DT_REG: u8 = 8;
-pub const DT_LNK: u8 = 10;
-pub const DT_SOCK: u8 = 12;
-
--- Memory protection flags
-pub const PROT_NONE: i32 = 0;
-pub const PROT_READ: i32 = 1;
-pub const PROT_WRITE: i32 = 2;
-pub const PROT_EXEC: i32 = 4;
-
--- mmap flags
-pub const MAP_SHARED: i32 = 1;
-pub const MAP_PRIVATE: i32 = 2;
-pub const MAP_FIXED: i32 = 16;
-pub const MAP_ANONYMOUS: i32 = 32;
-pub const MAP_POPULATE: i32 = 32768;
-pub const MAP_HUGETLB: i32 = 262144;
-
--- mremap flags
-pub const MREMAP_MAYMOVE: i32 = 1;
-pub const MREMAP_FIXED: i32 = 2;
-
--- madvise advice values
-pub const MADV_NORMAL: i32 = 0;
-pub const MADV_WILLNEED: i32 = 3;
-pub const MADV_DONTNEED: i32 = 4;
-pub const MADV_FREE: i32 = 8;
-pub const MADV_HUGEPAGE: i32 = 14;
-pub const MADV_NOHUGEPAGE: i32 = 15;
-
--- clock_gettime clock IDs
-pub const CLOCK_REALTIME: i32 = 0;
-pub const CLOCK_MONOTONIC: i32 = 1;
-pub const CLOCK_MONOTONIC_COARSE: i32 = 6;
-
--- futex operations
-pub const FUTEX_WAIT: i32 = 0;
-pub const FUTEX_WAKE: i32 = 1;
-pub const FUTEX_PRIVATE_FLAG: i32 = 128;
-pub const FUTEX_WAIT_PRIVATE: i32 = 128;
-pub const FUTEX_WAKE_PRIVATE: i32 = 129;
-
--- epoll constants
-pub const EPOLL_CLOEXEC: i32 = 524288;
-pub const EPOLL_CTL_ADD: i32 = 1;
-pub const EPOLL_CTL_DEL: i32 = 2;
-pub const EPOLL_CTL_MOD: i32 = 3;
-pub const EPOLLIN: u32 = 1;
-pub const EPOLLOUT: u32 = 4;
-pub const EPOLLERR: u32 = 8;
-pub const EPOLLHUP: u32 = 16;
-pub const EPOLLRDHUP: u32 = 8192;
-pub const EPOLLONESHOT: u32 = 1073741824;
-pub const EPOLLET: u32 = 2147483648;
-
--- eventfd flags
-pub const EFD_SEMAPHORE: i32 = 1;
-pub const EFD_NONBLOCK: i32 = 2048;
-pub const EFD_CLOEXEC: i32 = 524288;
-
--- Linux MAX_RW_COUNT (INT_MAX & PAGE_MASK = 0x7ffff000)
-const MAX_RW_COUNT: u64 = 2147479552;
-const PATH_MAX_BYTES: usize = 4096;
-const ENOSYS_ERR: i64 = -38;
-const ENAMETOOLONG_ERR: i64 = -36;
-const EINVAL_ERR: i64 = -22;
-const EFAULT_ERR: i64 = -14;
-
-pub struct Timespec {
-    tv_sec: i64,
-    tv_nsec: i64,
+pub use hal_linux.{
+    AT_FDCWD,
+    AT_REMOVEDIR,
+    AT_SYMLINK_NOFOLLOW,
+    CLOCK_MONOTONIC,
+    CLOCK_MONOTONIC_COARSE,
+    CLOCK_REALTIME,
+    DT_BLK,
+    DT_CHR,
+    DT_DIR,
+    DT_FIFO,
+    DT_LNK,
+    DT_REG,
+    DT_SOCK,
+    DT_UNKNOWN,
+    EFD_CLOEXEC,
+    EFD_NONBLOCK,
+    EFD_SEMAPHORE,
+    EPOLLERR,
+    EPOLLET,
+    EPOLLHUP,
+    EPOLLIN,
+    EPOLLONESHOT,
+    EPOLLOUT,
+    EPOLLRDHUP,
+    EPOLL_CLOEXEC,
+    EPOLL_CTL_ADD,
+    EPOLL_CTL_DEL,
+    EPOLL_CTL_MOD,
+    EpollEvent,
+    FUTEX_PRIVATE_FLAG,
+    FUTEX_WAIT,
+    FUTEX_WAIT_PRIVATE,
+    FUTEX_WAKE,
+    FUTEX_WAKE_PRIVATE,
+    F_DUPFD_CLOEXEC,
+    F_GETFL,
+    F_SETFL,
+    GRND_NONBLOCK,
+    GRND_RANDOM,
+    IoVec,
+    LinuxStat,
+    MADV_DONTNEED,
+    MADV_FREE,
+    MADV_HUGEPAGE,
+    MADV_NOHUGEPAGE,
+    MADV_NORMAL,
+    MADV_WILLNEED,
+    MAP_ANONYMOUS,
+    MAP_FIXED,
+    MAP_HUGETLB,
+    MAP_POPULATE,
+    MAP_PRIVATE,
+    MAP_SHARED,
+    MREMAP_FIXED,
+    MREMAP_MAYMOVE,
+    POLLERR,
+    POLLHUP,
+    POLLIN,
+    POLLOUT,
+    PROT_EXEC,
+    PROT_NONE,
+    PROT_READ,
+    PROT_WRITE,
+    PollFd,
+    SEEK_CUR,
+    SEEK_END,
+    SEEK_SET,
+    SYS_CHDIR,
+    SYS_CLOCK_GETTIME,
+    SYS_CLONE,
+    SYS_CLONE3,
+    SYS_CLOSE,
+    SYS_DUP,
+    SYS_DUP2,
+    SYS_DUP3,
+    SYS_EPOLL_CREATE1,
+    SYS_EPOLL_CTL,
+    SYS_EPOLL_PWAIT,
+    SYS_EVENTFD2,
+    SYS_EXECVE,
+    SYS_EXIT,
+    SYS_EXIT_GROUP,
+    SYS_FCNTL,
+    SYS_FORK,
+    SYS_FSTAT,
+    SYS_FSYNC,
+    SYS_FTRUNCATE,
+    SYS_FUTEX,
+    SYS_GETCWD,
+    SYS_GETDENTS64,
+    SYS_GETPID,
+    SYS_GETRANDOM,
+    SYS_GETTID,
+    SYS_IO_URING_ENTER,
+    SYS_IO_URING_REGISTER,
+    SYS_IO_URING_SETUP,
+    SYS_KILL,
+    SYS_LSEEK,
+    SYS_MADVISE,
+    SYS_MKDIRAT,
+    SYS_MMAP,
+    SYS_MPROTECT,
+    SYS_MREMAP,
+    SYS_MUNMAP,
+    SYS_NANOSLEEP,
+    SYS_NEWFSTATAT,
+    SYS_OPEN,
+    SYS_OPENAT,
+    SYS_PIPE2,
+    SYS_POLL,
+    SYS_READ,
+    SYS_READV,
+    SYS_RENAMEAT,
+    SYS_SCHED_GETAFFINITY,
+    SYS_SCHED_YIELD,
+    SYS_UNLINK,
+    SYS_UNLINKAT,
+    SYS_VFORK,
+    SYS_WAIT4,
+    SYS_WRITE,
+    SYS_WRITEV,
+    S_IFDIR,
+    S_IFLNK,
+    S_IFMT,
+    S_IFREG,
+    Timespec,
+    Timeval,
+    WNOHANG,
+    append,
+    chdir_str,
+    close_on_exec,
+    copy_path_to_cstr,
+    create,
+    directory,
+    exclusive,
+    interrupted,
+    is_syscall_err,
+    mkdir_str,
+    nonblock,
+    read_only,
+    read_write,
+    rename_str,
+    rmdir_str,
+    stat_str,
+    sys_chdir_raw as chdir_raw,
+    sys_clock_gettime as clock_gettime,
+    sys_clone as clone_raw,
+    sys_clone3 as clone3,
+    sys_dup as dup,
+    sys_dup2 as dup2,
+    sys_dup3 as dup3,
+    sys_epoll_create1 as epoll_create1,
+    sys_epoll_ctl as epoll_ctl,
+    sys_epoll_pwait as epoll_pwait,
+    sys_eventfd2 as eventfd2,
+    sys_execve as execve,
+    sys_exit as exit_thread,
+    sys_exit_group as exit_group,
+    sys_fcntl as fcntl,
+    sys_fork as fork,
+    sys_fstat as fstat,
+    sys_fsync as fsync,
+    sys_ftruncate as ftruncate,
+    sys_futex as futex,
+    sys_getcwd as getcwd,
+    sys_getdents64 as getdents64,
+    sys_getrandom as getrandom,
+    sys_gettid as gettid,
+    sys_io_uring_enter as io_uring_enter,
+    sys_io_uring_register as io_uring_register,
+    sys_io_uring_setup as io_uring_setup,
+    sys_kill as kill,
+    sys_lseek as lseek,
+    sys_madvise as madvise,
+    sys_mkdirat as mkdirat,
+    sys_mmap as mmap,
+    sys_mprotect as mprotect,
+    sys_mremap as mremap,
+    sys_munmap as munmap,
+    sys_nanosleep as nanosleep,
+    sys_newfstatat as newfstatat,
+    sys_openat as openat,
+    sys_pipe2 as pipe2,
+    sys_poll as poll,
+    sys_readv as readv,
+    sys_renameat as renameat,
+    sys_sched_getaffinity as sched_getaffinity,
+    sys_sched_yield as sched_yield,
+    sys_unlinkat as unlinkat,
+    sys_vfork as vfork,
+    sys_wait4 as wait4,
+    sys_writev as writev,
+    truncate,
+    write_only,
 }
 
-derive Clone, Copy, Eq for Timespec;
+const MAX_RW_COUNT: u64 = 2147479552u64;
+const EINVAL_ERR: i64 = -22i64;
 
-impl Timespec {
-    pub pure fn zero() -> Self {
-        Timespec { tv_sec: 0, tv_nsec: 0 }
-    }
-
-    pub pure fn new(secs: i64, nanos: i64) -> Self {
-        Timespec { tv_sec: secs, tv_nsec: nanos }
-    }
-
-    pub pure fn secs(self) -> i64 {
-        self.tv_sec
-    }
-
-    pub pure fn nanos(self) -> i64 {
-        self.tv_nsec
-    }
-}
-
-pub struct IoVec {
-    iov_base: usize,
-    iov_len: usize,
-}
-
-derive Clone, Copy, Eq for IoVec;
-
-impl IoVec {
-    pub pure fn new(base: usize, len: usize) -> Self {
-        IoVec { iov_base: base, iov_len: len }
-    }
-
-    pub pure fn base(self) -> usize {
-        self.iov_base
-    }
-
-    pub pure fn len(self) -> usize {
-        self.iov_len
-    }
-}
-
-pub struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
-derive Clone, Copy, Eq for PollFd;
-
-impl PollFd {
-    pub pure fn new(fd: i32, events: i16) -> Self {
-        PollFd { fd: fd, events: events, revents: 0 }
-    }
-
-    pub pure fn revents(self) -> i16 {
-        self.revents
-    }
-}
-
-{- Exact 12-byte packed Linux x86-64 `struct epoll_event` (`u32 events` @ 0, `u64 data` @ 4). -}
-pub struct EpollEvent {
-    raw: Array<u8, 12>,
-}
-
-derive Clone, Copy for EpollEvent;
-
-impl EpollEvent {
-    pub fn zeroed() -> Self {
-        EpollEvent { raw: unsafe { builtin.mem.zeroed(Array<u8, 12>) } }
-    }
-
-    pub fn new(events: u32, data: u64) -> Self {
-        var ev = EpollEvent.zeroed();
-        let base = unsafe { builtin.mem.ptr_addr(ev.raw.ref) }
-        unsafe {
-            builtin.mem.raw_write(base, events);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 4usize), data);
-        }
-        ev
-    }
-
-    pub fn events(*self) -> u32 {
-        let base = unsafe { builtin.mem.ptr_addr(self.raw) }
-        unsafe { builtin.mem.raw_read(u32, base) }
-    }
-
-    pub fn data(*self) -> u64 {
-        let base = unsafe { builtin.mem.ptr_addr(self.raw) }
-        unsafe { builtin.mem.raw_read(u64, builtin.math.wrapping_add(base, 4usize)) }
-    }
-}
-
-pub struct Timeval {
-    tv_sec: i64,
-    tv_usec: i64,
-}
-
-derive Clone, Copy, Eq for Timeval;
-
-impl Timeval {
-    pub pure fn new(secs: i64, usecs: i64) -> Self {
-        Timeval { tv_sec: secs, tv_usec: usecs }
-    }
-
-    pub pure fn secs(self) -> i64 {
-        self.tv_sec
-    }
-
-    pub pure fn usecs(self) -> i64 {
-        self.tv_usec
-    }
-}
-
-{- Exact 144-byte Linux x86-64 `struct stat` buffer with verified field offsets. -}
-pub struct LinuxStat {
-    raw: Array<u8, 144>,
-}
-
-derive Clone, Copy for LinuxStat;
-
-impl LinuxStat {
-    pub fn zeroed() -> Self {
-        LinuxStat { raw: unsafe { builtin.mem.zeroed(Array<u8, 144>) } }
-    }
-
-    unsafe fn read_u32_at(*self, offset: usize) -> u32 {
-        let base = builtin.mem.ptr_addr(self.raw);
-        builtin.mem.raw_read(u32, builtin.math.wrapping_add(base, offset))
-    }
-
-    unsafe fn read_u64_at(*self, offset: usize) -> u64 {
-        let base = builtin.mem.ptr_addr(self.raw);
-        builtin.mem.raw_read(u64, builtin.math.wrapping_add(base, offset))
-    }
-
-    unsafe fn read_i64_at(*self, offset: usize) -> i64 {
-        let base = builtin.mem.ptr_addr(self.raw);
-        builtin.mem.raw_read(i64, builtin.math.wrapping_add(base, offset))
-    }
-
-    pub fn dev(*self) -> u64 {
-        unsafe { self.read_u64_at(0) }
-    }
-
-    pub fn ino(*self) -> u64 {
-        unsafe { self.read_u64_at(8) }
-    }
-
-    pub fn nlink(*self) -> u64 {
-        unsafe { self.read_u64_at(16) }
-    }
-
-    pub fn mode(*self) -> u32 {
-        unsafe { self.read_u32_at(24) }
-    }
-
-    pub fn uid(*self) -> u32 {
-        unsafe { self.read_u32_at(28) }
-    }
-
-    pub fn gid(*self) -> u32 {
-        unsafe { self.read_u32_at(32) }
-    }
-
-    pub fn size(*self) -> i64 {
-        unsafe { self.read_i64_at(48) }
-    }
-
-    pub fn blksize(*self) -> i64 {
-        unsafe { self.read_i64_at(56) }
-    }
-
-    pub fn blocks(*self) -> i64 {
-        unsafe { self.read_i64_at(64) }
-    }
-
-    pub fn atime_sec(*self) -> i64 {
-        unsafe { self.read_i64_at(72) }
-    }
-
-    pub fn mtime_sec(*self) -> i64 {
-        unsafe { self.read_i64_at(88) }
-    }
-
-    pub fn ctime_sec(*self) -> i64 {
-        unsafe { self.read_i64_at(104) }
-    }
-}
-
-pub pure fn is_syscall_err(result: i64) -> bool {
-    result < 0 and result >= -4095
-}
-
-pure fn i32_arg(v: i32) -> u64 {
-    v.as(i64)'bitvec.as(u64)
-}
-
-pure fn u32_arg(v: u32) -> u64 {
-    v.as(u64)
-}
-
-pure fn usize_arg(v: usize) -> u64 {
-    builtin.compiler.usize_representation(v)'bitvec[0..64].as(u64)
-}
-
--- ── Raw Memory Management Syscalls ───────────────────────────────────────────
-pub unsafe fn mmap(addr: usize, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86
-            .syscall6'intrinsic(SYS_MMAP, usize_arg(addr), usize_arg(length), i32_arg(prot), i32_arg(flags), i32_arg(fd), offset'bitvec.as(u64))
-            .as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn mprotect(addr: usize, length: usize, prot: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall3'intrinsic(SYS_MPROTECT, usize_arg(addr), usize_arg(length), i32_arg(prot)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn munmap(addr: usize, length: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall2'intrinsic(SYS_MUNMAP, usize_arg(addr), usize_arg(length)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn mremap(old_addr: usize, old_size: usize, new_size: usize, flags: i32, new_addr: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall5'intrinsic(SYS_MREMAP, usize_arg(old_addr), usize_arg(old_size), usize_arg(new_size), i32_arg(flags), usize_arg(new_addr)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn madvise(addr: usize, length: usize, advice: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall3'intrinsic(SYS_MADVISE, usize_arg(addr), usize_arg(length), i32_arg(advice)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
--- ── Raw I/O & Filesystem Syscalls ────────────────────────────────────────────
 pub unsafe fn write_raw(fd: i32, addr: usize, len: u64) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        if len == 0 {
-            return 0;
-        }
-        if addr == 0 {
-            return EFAULT_ERR;
-        }
-        let count = if len > MAX_RW_COUNT { MAX_RW_COUNT } else { len }
-        X86.syscall3'intrinsic(SYS_WRITE, i32_arg(fd), usize_arg(addr), count).as(i64)
+        hal_linux.sys_write_raw(fd, addr, len)
     } else {
         target.System.write_raw'intrinsic(fd, addr, len).as(i64)
     }
@@ -455,14 +237,7 @@ pub unsafe fn write_raw(fd: i32, addr: usize, len: u64) -> i64 {
 
 pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        if len == 0 {
-            return 0;
-        }
-        if addr == 0 {
-            return EFAULT_ERR;
-        }
-        let count = if len > MAX_RW_COUNT { MAX_RW_COUNT } else { len }
-        X86.syscall3'intrinsic(SYS_READ, i32_arg(fd), usize_arg(addr), count).as(i64)
+        hal_linux.sys_read_raw(fd, addr, len)
     } else {
         target.System.read_raw'intrinsic(fd, addr, len).as(i64)
     }
@@ -471,21 +246,14 @@ pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> i64 {
 pub fn write_str(fd: i32, text: str, offset: u64) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let len = builtin.compiler.str_byte_length(text);
-        if offset > len {
-            return EINVAL_ERR;
-        }
+        return EINVAL_ERR while offset > len;
         let remaining = len - offset;
-        if remaining == 0 {
-            return 0;
-        }
+        return 0i64 while remaining == 0u64;
         let count = if remaining > MAX_RW_COUNT { MAX_RW_COUNT } else { remaining }
-        let off_usize = builtin.compiler.try_u64_to_usize(offset) match {
-            v? => v,
-            null => return EINVAL_ERR,
-        }
+        let off_usize? = builtin.compiler.try_u64_to_usize(offset) else { return EINVAL_ERR; }
         let base = unsafe { str_data_addr(text) }
         let start = builtin.math.wrapping_add(base, off_usize);
-        unsafe { X86.syscall3'intrinsic(SYS_WRITE, i32_arg(fd), usize_arg(start), count).as(i64) }
+        unsafe { hal_linux.sys_write_raw(fd, start, count) }
     } else {
         unsafe { target.System.write'intrinsic(fd, text, offset).as(i64) }
     }
@@ -499,7 +267,7 @@ pub fn write_byte(fd: i32, byte: u8) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var slot: u8 = byte;
         let addr = unsafe { builtin.mem.ptr_addr(slot.ref) }
-        unsafe { X86.syscall3'intrinsic(SYS_WRITE, i32_arg(fd), usize_arg(addr), 1u64).as(i64) }
+        unsafe { hal_linux.sys_write_raw(fd, addr, 1u64) }
     } else {
         unsafe { target.System.write_byte'intrinsic(fd, byte).as(i64) }
     }
@@ -507,323 +275,20 @@ pub fn write_byte(fd: i32, byte: u8) -> i64 {
 
 pub fn read_byte(fd: i32) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var slot: u8 = 0;
+        var slot: u8 = 0u8;
         let addr = unsafe { builtin.mem.ptr_addr(slot.ref) }
-        let res = unsafe { X86.syscall3'intrinsic(SYS_READ, i32_arg(fd), usize_arg(addr), 1u64).as(i64) }
-        if res < 0 {
-            return res;
-        }
-        if res == 0 {
-            return 256;
-        }
+        let res = unsafe { hal_linux.sys_read_raw(fd, addr, 1u64) }
+        return res while res < 0i64;
+        return 256i64 while res == 0i64;
         slot'bitvec.as(u64)'bitvec.as(i64)
     } else {
         unsafe { target.System.read_byte'intrinsic(fd).as(i64) }
     }
 }
 
-pub unsafe fn readv(fd: i32, iov_addr: usize, iovcnt: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        if iovcnt <= 0 {
-            return 0;
-        }
-        if iov_addr == 0 {
-            return EFAULT_ERR;
-        }
-        X86.syscall3'intrinsic(SYS_READV, i32_arg(fd), usize_arg(iov_addr), i32_arg(iovcnt)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn writev(fd: i32, iov_addr: usize, iovcnt: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        if iovcnt <= 0 {
-            return 0;
-        }
-        if iov_addr == 0 {
-            return EFAULT_ERR;
-        }
-        X86.syscall3'intrinsic(SYS_WRITEV, i32_arg(fd), usize_arg(iov_addr), i32_arg(iovcnt)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub fn lseek(fd: i32, offset: i64, whence: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        unsafe { X86.syscall3'intrinsic(SYS_LSEEK, i32_arg(fd), offset'bitvec.as(u64), i32_arg(whence)).as(i64) }
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub fn fsync(fd: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        unsafe { X86.syscall1'intrinsic(SYS_FSYNC, i32_arg(fd)).as(i64) }
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub fn ftruncate(fd: i32, length: i64) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        unsafe { X86.syscall2'intrinsic(SYS_FTRUNCATE, i32_arg(fd), length'bitvec.as(u64)).as(i64) }
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn fcntl(fd: i32, cmd: i32, arg: u64) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall3'intrinsic(SYS_FCNTL, i32_arg(fd), i32_arg(cmd), arg).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub fn dup(fd: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        unsafe { X86.syscall1'intrinsic(SYS_DUP, i32_arg(fd)).as(i64) }
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn poll(fds_addr: usize, nfds: u64, timeout_ms: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall3'intrinsic(SYS_POLL, usize_arg(fds_addr), nfds, i32_arg(timeout_ms)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn fstat(fd: i32, stat_buf: *LinuxStat) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let addr = builtin.mem.ptr_addr(stat_buf);
-        X86.syscall2'intrinsic(SYS_FSTAT, i32_arg(fd), usize_arg(addr)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn newfstatat(dirfd: i32, path_cstr: usize, stat_buf: *LinuxStat, flags: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let addr = builtin.mem.ptr_addr(stat_buf);
-        X86.syscall4'intrinsic(SYS_NEWFSTATAT, i32_arg(dirfd), usize_arg(path_cstr), usize_arg(addr), i32_arg(flags)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn mkdirat(dirfd: i32, path_cstr: usize, mode: u32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall3'intrinsic(SYS_MKDIRAT, i32_arg(dirfd), usize_arg(path_cstr), u32_arg(mode)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn renameat(olddirfd: i32, oldpath_cstr: usize, newdirfd: i32, newpath_cstr: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall4'intrinsic(SYS_RENAMEAT, i32_arg(olddirfd), usize_arg(oldpath_cstr), i32_arg(newdirfd), usize_arg(newpath_cstr)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn getdents64(fd: i32, dirp_addr: usize, count: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        if count == 0 {
-            return 0;
-        }
-        X86.syscall3'intrinsic(SYS_GETDENTS64, i32_arg(fd), usize_arg(dirp_addr), usize_arg(count)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn getcwd(buf_addr: usize, size: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall2'intrinsic(SYS_GETCWD, usize_arg(buf_addr), usize_arg(size)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn chdir_raw(path_cstr: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall1'intrinsic(SYS_CHDIR, usize_arg(path_cstr)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn copy_path_to_cstr(path: str, buf_addr: usize) -> i64 {
-    let len_u64 = builtin.compiler.str_byte_length(path);
-    let len = builtin.compiler.try_u64_to_usize(len_u64) match {
-        v? => v,
-        null => return ENAMETOOLONG_ERR,
-    }
-    if len >= PATH_MAX_BYTES {
-        return ENAMETOOLONG_ERR;
-    }
-    if len > 0 {
-        let src_addr = str_data_addr(path);
-        var i: usize = 0;
-        while i < len {
-            let b = builtin.mem.raw_read(u8, builtin.math.wrapping_add(src_addr, i));
-            if b == 0 {
-                return EINVAL_ERR;
-            }
-            builtin.mem.raw_write(builtin.math.wrapping_add(buf_addr, i), b);
-            i = i + 1;
-        }
-    }
-    builtin.mem.raw_write(builtin.math.wrapping_add(buf_addr, len), 0);
-    len_u64'bitvec.as(i64)
-}
-
-pub fn stat_str(path: str, stat_buf: *LinuxStat, follow_symlinks: bool) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-        let copied = unsafe { copy_path_to_cstr(path, buf_addr) }
-        if copied < 0 {
-            return copied;
-        }
-        let flags: i32 = if follow_symlinks { 0 } else { AT_SYMLINK_NOFOLLOW }
-        unsafe { newfstatat(AT_FDCWD, buf_addr, stat_buf, flags) }
-    } else {
-        let _ = path;
-        let _ = stat_buf;
-        let _ = follow_symlinks;
-        ENOSYS_ERR
-    }
-}
-
-pub fn mkdir_str(path: str, mode: u32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-        let copied = unsafe { copy_path_to_cstr(path, buf_addr) }
-        if copied < 0 {
-            return copied;
-        }
-        unsafe { mkdirat(AT_FDCWD, buf_addr, mode) }
-    } else {
-        let _ = path;
-        let _ = mode;
-        ENOSYS_ERR
-    }
-}
-
-pub fn rmdir_str(path: str) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-        let copied = unsafe { copy_path_to_cstr(path, buf_addr) }
-        if copied < 0 {
-            return copied;
-        }
-        unsafe { unlinkat(AT_FDCWD, buf_addr, AT_REMOVEDIR) }
-    } else {
-        let _ = path;
-        ENOSYS_ERR
-    }
-}
-
-pub fn rename_str(from: str, to: str) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var buf_from = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        var buf_to = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        let addr_from = unsafe { builtin.mem.ptr_addr(buf_from.as_mut_ptr()) }
-        let addr_to = unsafe { builtin.mem.ptr_addr(buf_to.as_mut_ptr()) }
-        let c1 = unsafe { copy_path_to_cstr(from, addr_from) }
-        if c1 < 0 {
-            return c1;
-        }
-        let c2 = unsafe { copy_path_to_cstr(to, addr_to) }
-        if c2 < 0 {
-            return c2;
-        }
-        unsafe { renameat(AT_FDCWD, addr_from, AT_FDCWD, addr_to) }
-    } else {
-        let _ = from;
-        let _ = to;
-        ENOSYS_ERR
-    }
-}
-
-pub fn chdir_str(path: str) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-        let copied = unsafe { copy_path_to_cstr(path, buf_addr) }
-        if copied < 0 {
-            return copied;
-        }
-        unsafe { chdir_raw(buf_addr) }
-    } else {
-        let _ = path;
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn openat(dirfd: i32, path_cstr: usize, flags: i32, mode: u32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall4'intrinsic(SYS_OPENAT, i32_arg(dirfd), usize_arg(path_cstr), i32_arg(flags), u32_arg(mode)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn unlinkat(dirfd: i32, path_cstr: usize, flags: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall3'intrinsic(SYS_UNLINKAT, i32_arg(dirfd), usize_arg(path_cstr), i32_arg(flags)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-fn path_syscall(path: str, flags: i32, mode: u32, remove: bool) -> i64 {
-    let len_u64 = builtin.compiler.str_byte_length(path);
-    let len = builtin.compiler.try_u64_to_usize(len_u64) match {
-        v? => v,
-        null => return ENAMETOOLONG_ERR,
-    }
-    if len >= PATH_MAX_BYTES {
-        return ENAMETOOLONG_ERR;
-    }
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    if len > 0 {
-        let src_addr = unsafe { str_data_addr(path) }
-        var i: usize = 0;
-        while i < len {
-            let b = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(src_addr, i)) }
-            if b == 0 {
-                return EINVAL_ERR;
-            }
-            unsafe {
-                builtin.mem.raw_write(builtin.math.wrapping_add(buf_addr, i), b);
-            }
-            i = i + 1;
-        }
-    }
-    unsafe {
-        builtin.mem.raw_write(builtin.math.wrapping_add(buf_addr, len), 0);
-    }
-    if remove {
-        unsafe { unlinkat(AT_FDCWD, buf_addr, 0) }
-    } else {
-        unsafe { openat(AT_FDCWD, buf_addr, flags, mode) }
-    }
-}
-
 pub fn open_str(path: str, flags: i32, mode: u32) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        path_syscall(path, flags, mode, false)
+        hal_linux.sys_open_str(path, flags, mode)
     } else {
         unsafe { target.System.open'intrinsic(path, flags, mode).as(i64) }
     }
@@ -834,17 +299,12 @@ pub fn open(flags: i32, mode: u32) -> i64 where path: str {
 }
 
 pub unsafe fn close(fd: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let res = X86.syscall1'intrinsic(SYS_CLOSE, i32_arg(fd)).as(i64);
-        if res < 0 { res } else { 0 }
-    } else {
-        target.System.close'intrinsic(fd).as(i64)
-    }
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) { hal_linux.sys_close(fd) } else { target.System.close'intrinsic(fd).as(i64) }
 }
 
 pub fn unlink_str(path: str) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        path_syscall(path, 0, 0, true)
+        hal_linux.sys_unlink_str(path)
     } else {
         unsafe { target.System.unlink'intrinsic(path).as(i64) }
     }
@@ -854,164 +314,14 @@ pub fn unlink() -> i64 where path: str {
     unlink_str(path)
 }
 
--- ── Process, Time, and Synchronization Syscalls ──────────────────────────────
 pub fn getpid() -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        unsafe { X86.syscall0'intrinsic(SYS_GETPID).as(i64) }
+        hal_linux.sys_getpid()
     } else {
         unsafe { target.System.getpid'intrinsic().as(i64) }
     }
 }
 
-pub fn gettid() -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        unsafe { X86.syscall0'intrinsic(SYS_GETTID).as(i64) }
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn clock_gettime(clock_id: i32, ts: *Timespec) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let ts_addr = builtin.mem.ptr_addr(ts);
-        X86.syscall2'intrinsic(SYS_CLOCK_GETTIME, i32_arg(clock_id), usize_arg(ts_addr)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn nanosleep(req: *Timespec, rem: ?*Timespec) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let req_addr = builtin.mem.ptr_addr(req);
-        let rem_addr = rem match {
-            remaining? => builtin.mem.ptr_addr(remaining),
-            null => 0usize,
-        }
-        X86.syscall2'intrinsic(SYS_NANOSLEEP, usize_arg(req_addr), usize_arg(rem_addr)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn futex(uaddr: usize, op: i32, val: u32, timeout_addr: usize, uaddr2: usize, val3: u32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86
-            .syscall6'intrinsic(SYS_FUTEX, usize_arg(uaddr), i32_arg(op), u32_arg(val), usize_arg(timeout_addr), usize_arg(uaddr2), u32_arg(val3))
-            .as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub fn sched_yield() -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        unsafe { X86.syscall0'intrinsic(SYS_SCHED_YIELD).as(i64) }
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn sched_getaffinity(pid: i32, cpusetsize: usize, mask_addr: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall3'intrinsic(SYS_SCHED_GETAFFINITY, i32_arg(pid), usize_arg(cpusetsize), usize_arg(mask_addr)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub fn epoll_create1(flags: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        unsafe { X86.syscall1'intrinsic(SYS_EPOLL_CREATE1, i32_arg(flags)).as(i64) }
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn epoll_ctl(epfd: i32, op: i32, fd: i32, event_addr: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall4'intrinsic(SYS_EPOLL_CTL, i32_arg(epfd), i32_arg(op), i32_arg(fd), usize_arg(event_addr)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn epoll_pwait(epfd: i32, events_addr: usize, maxevents: i32, timeout_ms: i32, sigmask_addr: usize, sigsetsize: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86
-            .syscall6'intrinsic(
-                SYS_EPOLL_PWAIT,
-                i32_arg(epfd),
-                usize_arg(events_addr),
-                i32_arg(maxevents),
-                i32_arg(timeout_ms),
-                usize_arg(sigmask_addr),
-                usize_arg(sigsetsize),
-            )
-            .as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub fn eventfd2(initval: u32, flags: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        unsafe { X86.syscall2'intrinsic(SYS_EVENTFD2, u32_arg(initval), i32_arg(flags)).as(i64) }
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn io_uring_setup(entries: u32, params_addr: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall2'intrinsic(SYS_IO_URING_SETUP, u32_arg(entries), usize_arg(params_addr)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn io_uring_enter(fd: u32, to_submit: u32, min_complete: u32, flags: u32, arg_addr: usize, argsz: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86
-            .syscall6'intrinsic(
-                SYS_IO_URING_ENTER,
-                u32_arg(fd),
-                u32_arg(to_submit),
-                u32_arg(min_complete),
-                u32_arg(flags),
-                usize_arg(arg_addr),
-                usize_arg(argsz),
-            )
-            .as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn io_uring_register(fd: u32, opcode: u32, arg_addr: usize, nr_args: u32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall4'intrinsic(SYS_IO_URING_REGISTER, u32_arg(fd), u32_arg(opcode), usize_arg(arg_addr), u32_arg(nr_args)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub unsafe fn clone3(args_addr: usize, size: usize) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.syscall2'intrinsic(SYS_CLONE3, usize_arg(args_addr), usize_arg(size)).as(i64)
-    } else {
-        ENOSYS_ERR
-    }
-}
-
-pub fn exit_group(code: i32) {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let _ = unsafe { X86.syscall1'intrinsic(SYS_EXIT_GROUP, i32_arg(code)).as(i64) }
-    } else {
-        std.process.abort();
-    }
-}
-
--- ── Legacy Allocation Intrinsic Shims (non-x86-64 fallback) ──────────────────
 pub unsafe fn alloc(size: u64, align: u64) -> usize
 where
     outcomes verification.write(.heap),

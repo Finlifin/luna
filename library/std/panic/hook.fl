@@ -1,0 +1,189 @@
+{-
+    Panic Hook Synchronization & Stack-Formatted Unwind Dispatch (`std.panic.hook`).
+
+    - Synchronizes `panic_hook_slot` via an atomic spinlock (`atomic_cmpxchg`
+      on `panic_hook_lock`), releasing the lock before invoking any user hook.
+    - Formats panic arguments once into a zero-allocation 1024-byte stack
+      `ByteWriter` while streaming full diagnostic output to `stderr`, ensuring
+      `PanicInfo.message()` delivers the actual formatted message rather than
+      raw format templates (`"{}"`).
+    - Populates `CallerLocation` automatically via `implicit __file__` and
+      `implicit __line__` on `panic(...)`, `todo(...)`, `unimplemented(...)`,
+      and `unreachable(...)`.
+-}
+use builtin.InfallibleErr;
+use builtin.fmt.ByteWriter;
+use fmt.arguments.write_fmt_tuple;
+use fmt.parse.Parse;
+use hal.futex.cpu_spin_hint;
+use io.writer.{Writer, stderr}
+use std.panic.info.{CallerLocation, PanicHook, PanicInfo}
+
+const HOOK_UNLOCKED: u32 = 0u32;
+const HOOK_LOCKED: u32 = 1u32;
+const ORDER_RELAXED: u8 = 0u8;
+const ORDER_ACQUIRE: u8 = 1u8;
+const ORDER_RELEASE: u8 = 2u8;
+
+static var panic_hook_lock: u32 = 0u32;
+static var panic_hook_slot: ?PanicHook = null;
+
+fn lock_panic_hook() {
+    while true {
+        var expected: u32 = HOOK_UNLOCKED;
+        let won = unsafe { builtin.atomics.atomic_cmpxchg(panic_hook_lock.ref, expected.ref, HOOK_LOCKED, ORDER_ACQUIRE, ORDER_RELAXED) }
+        return while won;
+        cpu_spin_hint();
+    }
+}
+
+fn unlock_panic_hook() {
+    unsafe {
+        builtin.atomics.atomic_store(panic_hook_lock.ref, HOOK_UNLOCKED, ORDER_RELEASE);
+    }
+}
+
+fn load_panic_hook() -> ?PanicHook {
+    lock_panic_hook();
+    let current = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    unlock_panic_hook();
+    current
+}
+
+pub fn set_panic_hook(hook: fn(*PanicInfo)) -> void
+where
+    requires nonescaping_args(hook),
+{
+    let checked: PanicHook = hook;
+    let wrapped: ?PanicHook = checked;
+    lock_panic_hook();
+    unsafe {
+        builtin.mem.raw_write(builtin.mem.ptr_addr(panic_hook_slot.ref), wrapped);
+    }
+    unlock_panic_hook();
+}
+
+pub fn set_hook(hook: fn(*PanicInfo)) -> void
+where
+    requires nonescaping_args(hook),
+{
+    set_panic_hook(hook);
+}
+
+pub fn take_hook() -> ?PanicHook {
+    let cleared: ?PanicHook = null;
+    lock_panic_hook();
+    let current = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    unsafe {
+        builtin.mem.raw_write(builtin.mem.ptr_addr(panic_hook_slot.ref), cleared);
+    }
+    unlock_panic_hook();
+    current
+}
+
+-- Stack-resident 1024-byte formatter that captures the formatted message for
+-- `PanicInfo.message()` (preserving valid UTF-8 boundaries on truncation) while
+-- forwarding every formatted byte to `stderr`.
+private struct PanicTeeWriter {
+    buf: Array<u8, 1024>,
+    len: usize,
+    err_out: Writer,
+}
+
+impl PanicTeeWriter {
+    fn new() -> Self {
+        PanicTeeWriter { buf: unsafe { builtin.mem.zeroed(Array<u8, 1024>) }, len: 0usize, err_out: stderr() }
+    }
+
+    fn finish_line(*self) {
+        -- Best-effort trailing newline on stderr diagnostic output.
+        let _ = self.err_out.write_byte(10u8);
+    }
+
+    fn message_str(*self) -> &self str {
+        let addr = unsafe { builtin.mem.ptr_addr(self.buf) }
+        var valid_len = self.len.*;
+        if valid_len == 1024usize {
+            var cont_bytes: usize = 0usize;
+            while cont_bytes < 3usize and valid_len > 0usize {
+                let b = unsafe { builtin.mem.raw_read(u8, addr +% (valid_len - 1usize)) }
+                if b >= 0x80u8 and b < 0xC0u8 {
+                    valid_len -= 1usize;
+                    cont_bytes += 1usize;
+                } else {
+                    if b >= 0xC0u8 {
+                        let req: usize = when {
+                            b < 0xE0u8 => 2usize,
+                            b < 0xF0u8 => 3usize,
+                            else => 4usize,
+                        }
+                        if cont_bytes + 1usize < req {
+                            valid_len -= 1usize;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        -- Safety: all formatted inputs are valid UTF-8 and any partial trailing
+        -- codepoint at the 1024-byte boundary has been trimmed above.
+        unsafe { builtin.mem.borrow_str(self.buf, addr, valid_len) }
+    }
+}
+
+impl ByteWriter for PanicTeeWriter {
+    assoc Err: Type = InfallibleErr;
+
+    fn write_byte(*self, byte: u8) -> !InfallibleErr void {
+        let cur = self.len.*;
+        if cur < 1024usize {
+            let base = unsafe { builtin.mem.ptr_addr(self.buf) }
+            unsafe {
+                builtin.mem.raw_write(base +% cur, byte);
+            }
+            self.len.* = cur + 1usize;
+        }
+
+        -- Best-effort write to stderr during panic dispatch.
+        let _ = self.err_out.write_byte(byte);
+    }
+}
+
+^attrs.compilation.cold
+fn dispatch_panic_tuple(location: ?CallerLocation, comptime format: str, values: Parse(format)) -> NoReturn {
+    var tee = PanicTeeWriter.new();
+    let _ = write_fmt_tuple(tee.ref, format, values);
+    tee.finish_line();
+
+    let info = PanicInfo.new(tee.message_str(), location, true);
+    if load_panic_hook() is hook? do {
+        hook(info.ref);
+    }
+    builtin.control.runtime_panic(format)
+}
+
+^attrs.compilation.cold
+pub fn panic_with_location(location: CallerLocation, comptime format: str, ...args: defer Parse(format)) -> NoReturn {
+    dispatch_panic_tuple(location, format, args)
+}
+
+^attrs.compilation.cold
+pub fn panic(comptime format: str, ...args: defer Parse(format), implicit __file__: str, implicit __line__: u32) -> NoReturn {
+    dispatch_panic_tuple(CallerLocation.new(__file__, __line__, 0u32), format, args)
+}
+
+^attrs.compilation.cold
+pub fn todo(.message: str = "not yet implemented", implicit __file__: str, implicit __line__: u32) -> NoReturn {
+    panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message)
+}
+
+^attrs.compilation.cold
+pub fn unimplemented(.message: str = "not implemented", implicit __file__: str, implicit __line__: u32) -> NoReturn {
+    panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message)
+}
+
+^attrs.compilation.cold
+pub fn unreachable(.message: str = "entered unreachable code", implicit __file__: str, implicit __line__: u32) -> NoReturn {
+    panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message)
+}

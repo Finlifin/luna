@@ -1,43 +1,66 @@
+use builtin.InfallibleErr;
 use builtin.fmt.options.{FormatOptions, compute_pad_counts, parse_debug_options, write_char_repeat}
 use builtin.fmt.{ByteWriter, Debug, Display}
 use collections.vec.Vec;
-use fmt.parse.{ComptimeParse, FormatPlan, Parse}
+use fmt.console.{Console, ConsoleCaptureBuf, ConsoleLineWriter, ConsoleSink, DecideConsoleErr, DefaultConsole, deliver_console}
+use fmt.parse.{CompiledFormatPlan, ComptimeParse, FormatPlan, Parse}
 use io.errors.IoErr;
-use io.writer.{stderr, stdout}
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use string.string.String;
+use text.utf8.utf8_byte;
 
-private enum ProbeErr {
-    Overflow,
-}
-
+{-
+    Infallible character-counting sink used to measure formatted `Debug` width
+    for padded fields without ever failing or relying on `assumes`.
+-}
 private struct ProbeWriter {
     chars: u32,
 }
 
 impl ProbeWriter {
     fn new() -> Self {
-        ProbeWriter { chars: 0 }
+        ProbeWriter { chars: 0u32 }
     }
-}
 
-impl ByteWriter for ProbeWriter {
-    assoc Err: Type = ProbeErr;
-
-    fn write_byte(*self, byte: u8) -> !ProbeErr void {
-        if byte < 128 or byte >= 192 {
+    fn count_byte(*self, byte: u8) {
+        if not (utf8_byte(byte) matches .cont { bits: _ }) {
             let c = self.chars.*;
-            if c >= 10000000 {
-                return error ProbeErr.Overflow;
+            if c < u32.MAX {
+                self.chars.* = c + 1u32;
             }
-            self.chars.* = c + 1;
         }
     }
 }
 
-pub fn print(comptime format: str, ...varargs: defer Parse(format)) -> !IoErr void {
-    var output = stdout();
-    write_fmt_tuple(output.ref, format, varargs)
+impl ByteWriter for ProbeWriter {
+    assoc Err: Type = InfallibleErr;
+
+    fn write_byte(*self, byte: u8) -> !InfallibleErr void {
+        self.count_byte(byte);
+    }
+
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !InfallibleErr void {
+        for i in 0usize..len {
+            let b = builtin.mem.raw_read(u8, src +% i);
+            self.count_byte(b);
+        }
+    }
+
+    fn write_str(*self, text: str) -> !InfallibleErr void {
+        let len = text.len();
+        return while len == 0usize;
+        let base = unsafe { builtin.mem.ptr_addr(text.ptr()) }
+        unsafe {
+            self.write_raw_bytes(base, len)!;
+        }
+    }
+
+    fn write_char(*self, _ch: char) -> !InfallibleErr void {
+        let c = self.chars.*;
+        if c < u32.MAX {
+            self.chars.* = c + 1u32;
+        }
+    }
 }
 
 pure comptime fn str_at(values: meta.List<str>, index: Integer) -> str {
@@ -64,11 +87,9 @@ where
         return value.write_debug(output);
     }
     var probe = ProbeWriter.new();
-    let probed = value.write_debug(probe.ref) match {
-        _! => true,
-        error _ => false,
+    value.write_debug(probe.ref)! {
+        _ => {},
     }
-    assumes probed;
     let pads = compute_pad_counts(opts, probe.chars, false, false);
     if pads.left > 0 {
         write_char_repeat(opts.placeholder, pads.left, output)!;
@@ -79,15 +100,14 @@ where
     }
 }
 
-fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)) -> !W.Err void where W :- ByteWriter {
-    const segments: meta.List<str> = FormatPlan.literal_segments_for(format);
-    const specs: meta.List<str> = FormatPlan.argument_specs_for(format);
-    const debug_flags: meta.List<bool> = FormatPlan.argument_is_debug_for(format);
+fn write_fmt_tuple_impl(output: *W, comptime format: str, values: defer Parse(format)) -> !W.Err void where W :- ByteWriter {
+    const packed: meta.List<str> = FormatPlan.compile_packed(format);
     inline for (i, value) in values'tuple_indexed {
-        const segment: str = str_at(segments, i);
+        const base: Integer = i * 3;
+        const segment: str = str_at(packed, base);
         output.write_str(segment)!;
-        const field_fmt: str = str_at(specs, i);
-        const is_debug: bool = bool_at(debug_flags, i);
+        const field_fmt: str = str_at(packed, base + 1);
+        const is_debug: bool = str_at(packed, base + 2) == "1";
         const T = value'type;
         inline if is_debug {
             inline if T :- Debug {
@@ -99,22 +119,28 @@ fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)
             }
         }
     }
-    const tail: str = str_at(segments, specs.len());
+    const tail: str = str_at(packed, packed.len() - 1);
     output.write_str(tail)
+}
+
+pub fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(output, .heap, .external) and system(),
+{
+    write_fmt_tuple_impl(output, format, values)
 }
 
 pub fn write_fmt(output: *W, comptime format: str, ...varargs: defer Parse(format)) -> !W.Err void
 where
     W :- ByteWriter,
-    outcomes modify(output) and read(.external) and write(.external) and kill(output) and kill(.external) and system(),
+    outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(output, .heap, .external) and system(),
 {
-    write_fmt_tuple(output, format, varargs)
+    write_fmt_tuple_impl(output, format, varargs)
 }
 
 pub comptime fn comptime_format(comptime format: str, ...varargs: defer ComptimeParse(format)) -> str {
-    let segments = FormatPlan.literal_segments_for(format);
-    let specs = FormatPlan.argument_specs_for(format);
-    let debug_flags = FormatPlan.argument_is_debug_for(format);
+    let (segments, specs, debug_flags) = FormatPlan.compile(format).into_parts();
     var out = "";
     for (i, value) in varargs'tuple_indexed {
         let segment = str_at(segments, i);
@@ -139,6 +165,9 @@ pub comptime fn comptime_format(comptime format: str, ...varargs: defer Comptime
     out.as(ComptimeTextBytes).concat(tail)
 }
 
+-- ============================================================================
+-- String Formatting (`format`, `try_format`, `format_into`, `format_debug`)
+-- ============================================================================
 fn format_tuple_alloc(comptime format: str, values: Parse(format)) -> !AllocErr String<.A = A, .allocator = allocator>
 where
     A: Type,
@@ -146,7 +175,7 @@ where
     quote allocator: lift *A,
 {
     var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
-    write_fmt_tuple(bytes.ref, format, values)!;
+    write_fmt_tuple_impl(bytes.ref, format, values)!;
     String<.A = A, .allocator = allocator>.try_from_utf8_vec_lossy(bytes)
 }
 
@@ -181,7 +210,7 @@ where
             and kill(.external)
             and system(),
 {
-    write_fmt_tuple(target, format, varargs)
+    write_fmt_tuple_impl(target, format, varargs)
 }
 
 pub fn format_into(target: *String<.A = A, .allocator = a>, comptime format: str, ...varargs: defer Parse(format)) -> !DecideAllocErr(a) void
@@ -197,39 +226,7 @@ where
             and kill(.external)
             and system(),
 {
-    deliver_alloc<a>(write_fmt_tuple(target, format, varargs))
-}
-
-pub fn println(comptime format: str, ...varargs: defer Parse(format)) -> !IoErr void {
-    var output = stdout();
-    write_fmt_tuple(output.ref, format, varargs)!;
-    output.write_byte(10)
-}
-
-pub fn eprint(comptime format: str, ...varargs: defer Parse(format)) -> !IoErr void {
-    var output = stderr();
-    write_fmt_tuple(output.ref, format, varargs)
-}
-
-pub fn eprintln_tuple(comptime format: str, varargs: Parse(format)) -> !IoErr void {
-    var output = stderr();
-    write_fmt_tuple(output.ref, format, varargs)!;
-    output.write_byte(10)
-}
-
-pub fn eprintln(comptime format: str, ...varargs: defer Parse(format)) -> !IoErr void {
-    eprintln_tuple(format, varargs)
-}
-
-pub fn print_value(value: T) -> !IoErr void where T :- Display {
-    var output = stdout();
-    value.fmt(output.ref)
-}
-
-pub fn println_value(value: T) -> !IoErr void where T :- Display {
-    var output = stdout();
-    value.fmt(output.ref)!;
-    output.write_byte(10)
+    deliver_alloc<a>(write_fmt_tuple_impl(target, format, varargs))
 }
 
 pub fn try_format_debug(value: *T) -> !AllocErr String<.A = A, .allocator = allocator>
@@ -252,4 +249,215 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     deliver_alloc<allocator>(try_format_debug<T, .A = A, .allocator = allocator>(value))
+}
+
+-- ============================================================================
+-- Buffered Single-Syscall Console Output (`print*` / `try_print*` / `#Console`)
+-- ============================================================================
+fn write_console_tuple(comptime format: str, values: Parse(format), is_stderr: bool, append_newline: bool) -> !E void
+where
+    C: Type,
+    E: Type,
+    requires C :- ConsoleSink<.Err = E>,
+    quote console: lift *C,
+{
+    var writer = if is_stderr {
+        ConsoleLineWriter<.C = C, .E = E, .console = console>.stderr()
+    } else {
+        ConsoleLineWriter<.C = C, .E = E, .console = console>.stdout()
+    }
+    write_fmt_tuple_impl(writer.ref, format, values)!;
+    if append_newline {
+        writer.write_byte(10u8)!;
+    }
+    writer.flush()
+}
+
+fn write_console_value(value: *T, is_stderr: bool, append_newline: bool) -> !E void
+where
+    T :- Display,
+    C: Type,
+    E: Type,
+    requires C :- ConsoleSink<.Err = E>,
+    quote console: lift *C,
+{
+    var writer = if is_stderr {
+        ConsoleLineWriter<.C = C, .E = E, .console = console>.stderr()
+    } else {
+        ConsoleLineWriter<.C = C, .E = E, .console = console>.stdout()
+    }
+    value.fmt(writer.ref)!;
+    if append_newline {
+        writer.write_byte(10u8)!;
+    }
+    writer.flush()
+}
+
+pub fn try_print(comptime format: str, ...varargs: defer Parse(format)) -> !E void
+where
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, false, false)
+}
+
+pub fn print(comptime format: str, ...varargs: defer Parse(format)) -> !DecideConsoleErr(console, E) void
+where
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    deliver_console<console>(write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, false, false))
+}
+
+pub fn try_println(comptime format: str, ...varargs: defer Parse(format)) -> !E void
+where
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, false, true)
+}
+
+pub fn println(comptime format: str, ...varargs: defer Parse(format)) -> !DecideConsoleErr(console, E) void
+where
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    deliver_console<console>(write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, false, true))
+}
+
+pub fn try_eprint(comptime format: str, ...varargs: defer Parse(format)) -> !E void
+where
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, true, false)
+}
+
+pub fn eprint(comptime format: str, ...varargs: defer Parse(format)) -> !DecideConsoleErr(console, E) void
+where
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    deliver_console<console>(write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, true, false))
+}
+
+pub fn eprintln_tuple(comptime format: str, varargs: Parse(format)) -> !E void
+where
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, true, true)
+}
+
+pub fn try_eprintln(comptime format: str, ...varargs: defer Parse(format)) -> !E void
+where
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, true, true)
+}
+
+pub fn eprintln(comptime format: str, ...varargs: defer Parse(format)) -> !DecideConsoleErr(console, E) void
+where
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    deliver_console<console>(write_console_tuple<.C = C, .E = E, .console = console>(format, varargs, true, true))
+}
+
+pub fn try_print_value(value: *T) -> !E void
+where
+    T :- Display,
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    write_console_value<T, .C = C, .E = E, .console = console>(value, false, false)
+}
+
+pub fn print_value(value: *T) -> !DecideConsoleErr(console, E) void
+where
+    T :- Display,
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    deliver_console<console>(write_console_value<T, .C = C, .E = E, .console = console>(value, false, false))
+}
+
+pub fn try_println_value(value: *T) -> !E void
+where
+    T :- Display,
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    write_console_value<T, .C = C, .E = E, .console = console>(value, false, true)
+}
+
+pub fn println_value(value: *T) -> !DecideConsoleErr(console, E) void
+where
+    T :- Display,
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    deliver_console<console>(write_console_value<T, .C = C, .E = E, .console = console>(value, false, true))
+}
+
+-- ── `#Console` Effect-Based Formatting Helpers ───────────────────────────────
+fn emit_console_effect_tuple(comptime format: str, values: Parse(format), is_stderr: bool, append_newline: bool) -> #Console void {
+    var buf = ConsoleCaptureBuf.new();
+    write_fmt_tuple_impl(buf.ref, format, values)! {
+        _ => {},
+    }
+    if append_newline {
+        buf.write_byte(10u8)! {
+            _ => {},
+        }
+    }
+    let text = buf.as_str();
+    if is_stderr {
+        Console.write_stderr(text)#;
+    } else {
+        Console.write_stdout(text)#;
+    }
+}
+
+pub fn console_print(comptime format: str, ...varargs: defer Parse(format)) -> #Console void {
+    emit_console_effect_tuple(format, varargs, false, false)#;
+}
+
+pub fn console_println(comptime format: str, ...varargs: defer Parse(format)) -> #Console void {
+    emit_console_effect_tuple(format, varargs, false, true)#;
+}
+
+pub fn console_eprint(comptime format: str, ...varargs: defer Parse(format)) -> #Console void {
+    emit_console_effect_tuple(format, varargs, true, false)#;
+}
+
+pub fn console_eprintln(comptime format: str, ...varargs: defer Parse(format)) -> #Console void {
+    emit_console_effect_tuple(format, varargs, true, true)#;
 }

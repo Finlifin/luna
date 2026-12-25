@@ -244,6 +244,8 @@ test abi_merkle_is_chunk_independent_and_never_unfolds {
     var other_local = PoolLocal.new();
     let b = right.intern(RawTermTag.normal_form_type, 0u32, words.as_slice(), .local = other_local.ref);
     std.panic.assert(a != b);
+    let first = left.alloc_term(RawTermTag.runtime_global, 3u32);
+    let second = right.alloc_term(RawTermTag.runtime_global, 8u32);
     var direct = PoolTypeIdWorld.new(left.ref);
     var other = PoolTypeIdWorld.new(right.ref);
     let nf = direct.abi_type_id(TypeRef.pure_core(a)).unwrap();
@@ -255,8 +257,6 @@ test abi_merkle_is_chunk_independent_and_never_unfolds {
             direct.abi_type_id(TypeRef.with_env(a, RuntimeEnvId.new(1u32).unwrap()))
                 matches error TypeIdErr.NonGlobalRuntimeOrigin,
         );
-    let first = left.alloc_term(RawTermTag.runtime_global, 3u32);
-    let second = right.alloc_term(RawTermTag.runtime_global, 8u32);
     let digest = Digest128.hash_str("canonical/path");
     direct.bind_global(GlobalRuntimeId.new(3u32).unwrap(), digest);
     other.bind_global(GlobalRuntimeId.new(8u32).unwrap(), digest);

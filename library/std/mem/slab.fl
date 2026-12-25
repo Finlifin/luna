@@ -1,9 +1,10 @@
 use asm.x86.X86;
-use mem.allocator.{AllocErr, Allocator, RawBlock}
+use builtin.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
+use hint.hint as hint_mod;
+use mem.allocator.{AllocErr, Allocator, RawBlock, usize_size_align}
 use mem.layout.Layout;
 use mem.page;
 use sys;
-use sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
 
 {-
     MimAllocator — mimalloc/rpmalloc-inspired segregated slab allocator built
@@ -47,7 +48,7 @@ const SHARDED_SLOTS: usize = SHARDED_BINS * SHARDS_PER_BIN;
 const BIN_SLOTS: usize = SHARDED_SLOTS + NUM_BINS - SHARDED_BINS;
 const BIN_STRIDE: usize = 64;
 const SEG_POOL_OFFSET: usize = BIN_SLOTS * BIN_STRIDE;
-const LARGE_CACHE_OFFSET: usize = SEG_POOL_OFFSET + ((Type.size_of(SegmentPool) + 63usize) / 64usize) * 64usize;
+const LARGE_CACHE_OFFSET: usize = SEG_POOL_OFFSET + (Type.size_of(SegmentPool) + 63usize) / 64usize * 64usize;
 const LARGE_CACHE_ENTRIES_OFFSET: usize = LARGE_CACHE_OFFSET + 32usize;
 const LARGE_CACHE_ENTRY_STRIDE: usize = 24;
 const MAX_LARGE_CACHE_ENTRIES: usize = 32;
@@ -58,6 +59,7 @@ const PAGE_META_BASE_OFFSET: usize = 64;     -- after SegmentHeader
 const PAGE_META_STRIDE: usize = 64;          -- 1 cache line per PageMeta
 const MAX_CACHED_EMPTY_SEGS: usize = 4;
 const BASE_WARM_SEGMENTS: usize = 2;
+
 -- Bound eligible data at 155 slices (9.6875 MiB) even during bursts.
 const MAX_WARM_SEGMENTS: usize = 5;
 const SWEEP_MS: u64 = 64;
@@ -238,6 +240,7 @@ pure fn find_contiguous_run(free_mask: u32, run_pages: usize) -> ?usize {
     if free_mask == 0u32 or run_pages == 0 or run_pages > 31 {
         return null;
     }
+
     -- Bit i survives iff a run of width slices starts at i. Overlap
     -- the last two windows for non-power-of-two lengths. Slice 0 is
     -- metadata and is always clear in the free mask.
@@ -253,12 +256,8 @@ pure fn find_contiguous_run(free_mask: u32, run_pages: usize) -> ?usize {
     u32_to_usize_raw(builtin.math.trailing_zeros<u32>(starts))
 }
 
--- ── Lightweight Atomic TTAS Spinlock ─────────────────────────────────────────
-unsafe fn cpu_pause() {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.pause'intrinsic();
-    }
-}
+-- ── Lightweight Atomic TTAS Spinlock (Bounded Spin + OS Yield Backoff) ───────
+const SPIN_YIELD_THRESHOLD: u32 = 64u32;
 
 unsafe fn prefetch_addr(addr: usize) {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
@@ -280,13 +279,25 @@ unsafe fn spin_lock_addr(lock_addr: usize) {
 }
 
 unsafe fn spin_lock_slow(ptr: *u64) {
+    var spins: u32 = 0u32;
     while true {
-        while builtin.atomics.atomic_load<u64>(ptr, ORD_RELAXED) != 0 {
-            cpu_pause();
+        while builtin.atomics.atomic_load<u64>(ptr, ORD_RELAXED) != 0u64 {
+            if spins < SPIN_YIELD_THRESHOLD {
+                spins += 1u32;
+                hint_mod.spin_loop();
+            } else {
+                sys.yield_now();
+            }
         }
-        var expected: u64 = 0;
-        if builtin.atomics.atomic_cmpxchg_weak<u64>(ptr, expected.ref, 1, ORD_ACQUIRE, ORD_RELAXED) {
+        var expected: u64 = 0u64;
+        if builtin.atomics.atomic_cmpxchg_weak<u64>(ptr, expected.ref, 1u64, ORD_ACQUIRE, ORD_RELAXED) {
             return;
+        }
+        if spins < SPIN_YIELD_THRESHOLD {
+            spins += 1u32;
+            hint_mod.spin_loop();
+        } else {
+            sys.yield_now();
         }
     }
 }
@@ -294,11 +305,7 @@ unsafe fn spin_lock_slow(ptr: *u64) {
 -- Estimate waiting only after a failed fast path. These are reference
 -- ticks, not CPU cycles. No clock syscall while holding the lock.
 unsafe fn pool_ticks() -> u64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        X86.rdtsc'intrinsic().as(u64)
-    } else {
-        0u64
-    }
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) { X86.rdtsc'intrinsic().as(u64) } else { 0u64 }
 }
 
 unsafe fn lock_pool(pool: *SegmentPool) {
@@ -693,15 +700,22 @@ unsafe fn take_existing_run(pool: *SegmentPool, count: usize, medium: bool) -> ?
     var seg = pool.partial_head.*;
     while seg != 0 {
         let hdr = builtin.mem.raw_ptr(SegmentHeader, seg);
-        if medium { pool.stats.segment_visits.* = pool.stats.segment_visits.*.wrapping_add(1u64); }
+        if medium {
+            pool.stats.segment_visits.* = pool.stats.segment_visits.*.wrapping_add(1u64);
+        }
         if not medium or hdr.warm.* == 0 {
-            take_run(pool, seg, count) match { addr? => return addr, null => {}, }
+            take_run(pool, seg, count) match {
+                addr? => return addr,
+                null => {},
+            }
         }
         seg = hdr.next_seg.*;
     }
     let empty = pool.empty_head.*;
     return null while empty == 0;
-    if medium { pool.stats.segment_visits.* = pool.stats.segment_visits.*.wrapping_add(1u64); }
+    if medium {
+        pool.stats.segment_visits.* = pool.stats.segment_visits.*.wrapping_add(1u64);
+    }
     take_run(pool, empty, count)
 }
 
@@ -711,10 +725,15 @@ unsafe fn acquire_slices(heap_addr: usize, count: usize, medium: bool) -> !Alloc
     let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
     let now = if medium { medium_clock_ms() } else { 0u64 }
     lock_pool(pool);
-    if medium { expire_segments(pool, now); }
+    if medium {
+        expire_segments(pool, now);
+    }
     let found = take_existing_run(pool, count, medium);
     spin_unlock_addr(pool_addr);
-    found match { addr? => return (addr, false), null => {}, }
+    found match {
+        addr? => return (addr, false),
+        null => {},
+    }
 
     let seg = page.map_aligned_region(SEGMENT_SIZE, SEGMENT_SIZE) match {
         mapped! => mapped,
@@ -780,6 +799,7 @@ unsafe fn release_slices(heap_addr: usize, seg: usize, start: usize, count: usiz
     lock_pool(pool);
     if medium and not retain_segment(pool, seg) {
         pool.stats.cold_releases.* = pool.stats.cold_releases.*.wrapping_add(1u64);
+
         -- Keep these bits occupied until the kernel has finished discarding.
         spin_unlock_addr(pool_addr);
         page.advise_dontneed(page_data_addr_of(seg, start), count * SLAB_PAGE_SIZE);
@@ -787,7 +807,9 @@ unsafe fn release_slices(heap_addr: usize, seg: usize, start: usize, count: usiz
     }
     let victim = publish_slices(pool, seg, run_bitmask(start, count), count);
     spin_unlock_addr(pool_addr);
-    if victim != 0 { page.unmap_pages(victim, SEGMENT_SIZE); }
+    if victim != 0 {
+        page.unmap_pages(victim, SEGMENT_SIZE);
+    }
 }
 
 -- Try to extend a live medium run in-place by claiming adjacent free slices in the same 2 MiB segment.
@@ -1079,7 +1101,9 @@ fn mim_large_allocate(layout: Layout, size: usize, align: usize, zero_needed: bo
     let fresh = page.page_allocate(layout) match {
         block! => block,
         error AllocErr.OutOfMemory => {
-            unsafe { trim_heap(heap_addr); }
+            unsafe {
+                trim_heap(heap_addr);
+            }
             page.page_allocate(layout)!
         },
         error err => return error err,
@@ -1160,15 +1184,6 @@ unsafe fn mim_large_reallocate(block: RawBlock, new_layout: Layout, old_size: us
 }
 
 -- ── Core MimAllocator Operations ─────────────────────────────────────────────
-fn mim_layout_parts(layout: Layout) -> ?Tuple<usize, usize> {
-    let size? = layout.byte_size_usize() else { return null; }
-    let align? = layout.byte_alignment_usize() else { return null; }
-    if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
-        return null;
-    }
-    (size, align)
-}
-
 -- Fold adjacent groups of stack address bits so regularly spaced stacks
 -- need no TLS, thread-id syscall or allocation. The address is only a hint.
 -- Collisions and changes in stack depth never change a live page's owner.
@@ -1213,10 +1228,7 @@ unsafe fn alloc_from_new_page(heap_addr: usize, bin_ptr: *BinState, bin: usize, 
 }
 
 pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
-    let (size, align) = mim_layout_parts(layout) match {
-        parts? => parts,
-        null => return error AllocErr.InvalidLayout,
-    }
+    let (size, align) = usize_size_align(layout)!;
     if size == 0 {
         return RawBlock.dangling(layout) match {
             empty? => empty,
@@ -1308,10 +1320,7 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
 }
 
 pub fn mim_allocate_zeroed(layout: Layout) -> !AllocErr RawBlock {
-    let (size, align) = mim_layout_parts(layout) match {
-        parts? => parts,
-        null => return error AllocErr.InvalidLayout,
-    }
+    let (size, align) = usize_size_align(layout)!;
     if size == 0 {
         return RawBlock.dangling(layout) match {
             empty? => empty,
@@ -1332,10 +1341,7 @@ pub fn mim_allocate_zeroed(layout: Layout) -> !AllocErr RawBlock {
 }
 
 pub unsafe fn mim_deallocate(block: RawBlock) {
-    let (size, align) = mim_layout_parts(block.layout()) match {
-        parts? => parts,
-        null => return,
-    }
+    let (size, align)! = usize_size_align(block.layout()) else { return; }
     let addr = block.address();
     if size == 0 or addr == 0 {
         return;
@@ -1406,14 +1412,8 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
 }
 
 pub unsafe fn mim_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
-    let (new_size, new_align) = mim_layout_parts(new_layout) match {
-        parts? => parts,
-        null => return error AllocErr.InvalidLayout,
-    }
-    let (old_size, old_align) = mim_layout_parts(block.layout()) match {
-        parts? => parts,
-        null => return error AllocErr.InvalidLayout,
-    }
+    let (new_size, new_align) = usize_size_align(new_layout)!;
+    let (old_size, old_align) = usize_size_align(block.layout())!;
     if new_size == 0 {
         mim_deallocate(block);
         return RawBlock.dangling(new_layout) match {
@@ -1421,16 +1421,7 @@ pub unsafe fn mim_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr R
             null => error AllocErr.InvalidLayout,
         }
     }
-    if old_size == 0 {
-        return mim_allocate(new_layout) match {
-            fresh! => fresh,
-            error reason =>
-                reason match {
-                    .OutOfMemory => error AllocErr.OutOfMemory,
-                    .InvalidLayout => error AllocErr.InvalidLayout,
-                },
-        }
-    }
+    return mim_allocate(new_layout) while old_size == 0;
 
     let old_bin_opt = layout_to_bin(old_size, old_align);
     let new_bin_opt = layout_to_bin(new_size, new_align);
@@ -1466,14 +1457,7 @@ pub unsafe fn mim_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr R
     }
 
     -- Cross-bin / slab <-> huge path: allocate, copy, free
-    let fresh = mim_allocate(new_layout) match {
-        allocated! => allocated,
-        error reason =>
-            return reason match {
-                .OutOfMemory => error AllocErr.OutOfMemory,
-                .InvalidLayout => error AllocErr.InvalidLayout,
-            },
-    }
+    let fresh = mim_allocate(new_layout)!;
     let copy_count = if old_size < new_size { old_size } else { new_size }
     if copy_count > 0 {
         builtin.mem.copy_bytes_nonoverlapping(fresh.address(), block.address(), copy_count);
@@ -1510,9 +1494,15 @@ impl MimAllocator {
         let heap = mim_heap_addr.load(AtomicOrdering.acquire);
         if heap == 0 {
             return MediumStats {
-                warm_segments: 0, segment_limit: BASE_WARM_SEGMENTS,
-                requests: 0, warm_hits: 0, segment_visits: 0, cold_releases: 0,
-                pool_locks: 0, contended_locks: 0, wait_ticks: 0,
+                warm_segments: 0,
+                segment_limit: BASE_WARM_SEGMENTS,
+                requests: 0,
+                warm_hits: 0,
+                segment_visits: 0,
+                cold_releases: 0,
+                pool_locks: 0,
+                contended_locks: 0,
+                wait_ticks: 0,
             }
         }
         unsafe {
@@ -1529,7 +1519,11 @@ impl MimAllocator {
     -- during idle periods when no allocation would drive an expiry sweep.
     pub fn trim() {
         let heap = mim_heap_addr.load(AtomicOrdering.acquire);
-        if heap != 0 { unsafe { trim_heap(u64_to_usize_raw(heap)); } }
+        if heap != 0 {
+            unsafe {
+                trim_heap(u64_to_usize_raw(heap));
+            }
+        }
     }
 }
 

@@ -1,18 +1,16 @@
 use builtin.Array;
 use builtin.fmt.{ByteWriter, Debug, Display}
 use builtin.hash.Hash;
-use collections.vec.Vec;
+use builtin.text.str_data_addr;
+use collections.slice.Slice;
 use io.errors.IoErr;
-use mem.allocator.{AllocErr, Allocator, DefaultAllocator}
 use sync.marker.{Send, Sync}
 
 {-
     Layer-3 / Layer-4 network address types, RFC-compliant parsing & formatting,
-    error types, and allocator-parameterized `ToSocketAddrs`.
-
-    `Ipv4Addr` and `Ipv6Addr` store their octets/hextets in `builtin.Array<u8, 4>`
-    and `builtin.Array<u16, 8>`, exposing `octets() -> Array<u8, 4>` and
-    `segments() -> Array<u16, 8>` plus `from_bits`/`to_bits`.
+    zero-allocation inline `UnixSocketAddr` (supporting Linux abstract namespace
+    `\0`), zero-allocation `IntoSocketAddr` literal endpoint conversion, and the
+    `#DnsResolve` algebraic effect for pluggable multi-address DNS resolution.
 -}
 pub enum AddrParseErr {
     InvalidIp,
@@ -62,177 +60,139 @@ unsafe impl Sync for Shutdown {}
 
 -- ── Pure Parsing Helpers ─────────────────────────────────────────────────────
 pure fn parse_dec_u8_range(s: str, start: u64, end: u64) -> ?u8 {
-    if start >= end {
-        return null;
-    }
+    return null while start >= end;
     let len = end - start;
-    if len > 3 {
-        return null;
-    }
-    if len > 1 {
+    return null while len > 3u64;
+    if len > 1u64 {
         let first? = s.byte(start) else { return null; }
-        if first == 48 {
-            return null;
-        }
+        return null while first == 48u8;
     }
-    var acc: u16 = 0;
+    var acc: u16 = 0u16;
     var idx = start;
     while idx < end {
         let b? = s.byte(idx) else { return null; }
-        if b < 48 or b > 57 {
-            return null;
-        }
-        if acc > 255 {
-            return null;
-        }
-        acc = acc * 10 + (b - 48)'bitvec.as(u16);
-        idx = idx + 1;
+        return null while b < 48u8 or b > 57u8 or acc > 255u16;
+        acc = acc * 10u16 + (b - 48u8)'bitvec.as(u16);
+        idx += 1u64;
     }
-    if acc > 255 {
-        return null;
-    }
+    return null while acc > 255u16;
     acc'bitvec[0..8].as(u8)
 }
 
 pure fn parse_dec_u16_range(s: str, start: u64, end: u64) -> ?u16 {
-    if start >= end {
-        return null;
-    }
+    return null while start >= end;
     let len = end - start;
-    if len > 5 {
-        return null;
-    }
-    if len > 1 {
+    return null while len > 5u64;
+    if len > 1u64 {
         let first? = s.byte(start) else { return null; }
-        if first == 48 {
-            return null;
-        }
+        return null while first == 48u8;
     }
-    var acc: u32 = 0;
+    var acc: u32 = 0u32;
     var idx = start;
     while idx < end {
         let b? = s.byte(idx) else { return null; }
-        if b < 48 or b > 57 {
-            return null;
-        }
-        if acc > 65535 {
-            return null;
-        }
-        acc = acc * 10 + (b - 48)'bitvec.as(u32);
-        idx = idx + 1;
+        return null while b < 48u8 or b > 57u8 or acc > 65535u32;
+        acc = acc * 10u32 + (b - 48u8)'bitvec.as(u32);
+        idx += 1u64;
     }
-    if acc > 65535 {
-        return null;
-    }
+    return null while acc > 65535u32;
     acc'bitvec[0..16].as(u16)
 }
 
 pure fn parse_hex_digit(b: u8) -> ?u16 {
-    if b >= 48 and b <= 57 {
-        (b - 48)'bitvec.as(u16)
-    } else if b >= 97 and b <= 102 {
-        (b - 87)'bitvec.as(u16)
-    } else if b >= 65 and b <= 70 {
-        (b - 55)'bitvec.as(u16)
-    } else {
-        null
+    when {
+        b >= 48u8 and b <= 57u8 => (b - 48u8)'bitvec.as(u16),
+        b >= 97u8 and b <= 102u8 => (b - 87u8)'bitvec.as(u16),
+        b >= 65u8 and b <= 70u8 => (b - 55u8)'bitvec.as(u16),
+        else => null,
     }
 }
 
 pure fn parse_hex_u16_range(s: str, start: u64, end: u64) -> ?u16 {
-    if start >= end {
-        return null;
-    }
-    if start >= end {
-        return null;
-    }
-    if end - start > 4 {
-        return null;
-    }
-    var acc: u16 = 0;
+    return null while start >= end or end - start > 4u64;
+    var acc: u16 = 0u16;
     var idx = start;
     while idx < end {
         let b? = s.byte(idx) else { return null; }
         let d? = parse_hex_digit(b) else { return null; }
-        if acc > 4095 or d > 15 {
-            return null;
-        }
-        acc = acc * 16 + d;
-        idx = idx + 1;
+        return null while acc > 4095u16 or d > 15u16;
+        acc = (acc'bitvec[0..12] ++ d'bitvec[0..4]).as(u16);
+        idx += 1u64;
     }
     acc
 }
 
-pure fn parse_ipv4_octets_range(s: str, start: u64, end: u64) -> !AddrParseErr Tuple<u8, u8, u8, u8> {
-    if start >= end {
-        return error AddrParseErr.EmptyInput;
-    }
+fn parse_ipv4_octets_range(s: str, start: u64, end: u64) -> !AddrParseErr Array<u8, 4> {
+    return error AddrParseErr.EmptyInput while start >= end;
     var seg_start = start;
-    var count: u8 = 0;
-    var b0: u8 = 0;
-    var b1: u8 = 0;
-    var b2: u8 = 0;
-    var b3: u8 = 0;
+    var count: usize = 0usize;
+    var out = Array<u8, 4>.from_repeat(0u8);
     var idx = start;
     while idx <= end {
         let at_dot = if idx < end {
             s.byte(idx) match {
-                ch? => ch == 46,
+                ch? => ch == 46u8,
                 null => false,
             }
         } else {
             true
         }
         if at_dot {
+            return error AddrParseErr.InvalidIp while count >= 4usize;
             let oct? = parse_dec_u8_range(s, seg_start, idx) else { return error AddrParseErr.InvalidIp; }
-            if count == 0 {
-                b0 = oct;
-            } else if count == 1 {
-                b1 = oct;
-            } else if count == 2 {
-                b2 = oct;
-            } else if count == 3 {
-                b3 = oct;
-            } else {
-                return error AddrParseErr.InvalidIp;
-            }
-            count = count + 1;
-            if idx < end {
-                seg_start = idx + 1;
-            } else {
-                break;
-            }
+            out[count].* = oct;
+            count += 1usize;
+            break while idx >= end;
+            seg_start = idx + 1u64;
         }
-        if idx < end {
-            idx = idx + 1;
-        } else {
-            break;
-        }
+        break while idx >= end;
+        idx += 1u64;
     }
-    if count != 4 {
-        return error AddrParseErr.InvalidIp;
-    }
-    (b0, b1, b2, b3)
+    return error AddrParseErr.InvalidIp while count != 4usize;
+    out
 }
 
-pure fn parse_ipv4_range(s: str, start: u64, end: u64) -> !AddrParseErr Ipv4Addr {
-    let (b0, b1, b2, b3) = parse_ipv4_octets_range(s, start, end)!;
-    Ipv4Addr.new(b0, b1, b2, b3)
+fn parse_ipv4_range(s: str, start: u64, end: u64) -> !AddrParseErr Ipv4Addr {
+    let octets = parse_ipv4_octets_range(s, start, end)!;
+    Ipv4Addr { raw_octets: octets }
+}
+
+pure fn str_find_byte(s: str, target: u8) -> ?u64 {
+    let len = builtin.compiler.str_byte_length(s);
+    var i: u64 = 0u64;
+    while i < len {
+        let b? = s.byte(i) else { return null; }
+        return i while b == target;
+        i += 1u64;
+    }
+    null
+}
+
+pure fn str_rfind_byte(s: str, target: u8) -> ?u64 {
+    var i = builtin.compiler.str_byte_length(s);
+    while i > 0u64 {
+        i -= 1u64;
+        let b? = s.byte(i) else { return null; }
+        return i while b == target;
+    }
+    null
+}
+
+pure fn str_contains_byte(s: str, target: u8) -> bool {
+    str_find_byte(s, target).is_some()
 }
 
 -- ── Ipv4Addr ─────────────────────────────────────────────────────────────────
 pub struct Ipv4Addr {
     raw_octets: Array<u8, 4>,
 
-    pub const LOCALHOST: Ipv4Addr = Ipv4Addr { raw_octets: [127, 0, 0, 1] }
-    pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { raw_octets: [0, 0, 0, 0] }
-    pub const BROADCAST: Ipv4Addr = Ipv4Addr { raw_octets: [255, 255, 255, 255] }
+    pub const LOCALHOST: Ipv4Addr = Ipv4Addr { raw_octets: [127u8, 0u8, 0u8, 1u8] }
+    pub const UNSPECIFIED: Ipv4Addr = Ipv4Addr { raw_octets: [0u8, 0u8, 0u8, 0u8] }
+    pub const BROADCAST: Ipv4Addr = Ipv4Addr { raw_octets: [255u8, 255u8, 255u8, 255u8] }
 }
 
 impl Ipv4Addr {
-    pub pure fn new(a: u8, b: u8, c: u8, d: u8) -> Self {
-        Ipv4Addr { raw_octets: [a, b, c, d] }
-    }
+    pub pure fn new(a: u8, b: u8, c: u8, d: u8) -> Self = Ipv4Addr { raw_octets: [a, b, c, d] }
 
     pub pure fn from_bits(bits: u32) -> Self {
         let v = bits'bitvec;
@@ -240,49 +200,33 @@ impl Ipv4Addr {
     }
 
     pub fn to_bits(self) -> u32 {
-        let a = self.raw_octets[0].*'bitvec.as(u32) * 16777216;
-        let b = self.raw_octets[1].*'bitvec.as(u32) * 65536;
-        let c = self.raw_octets[2].*'bitvec.as(u32) * 256;
-        let d = self.raw_octets[3].*'bitvec.as(u32);
-        a + b + c + d
+        let hi = self.raw_octets[0].*'bitvec ++ self.raw_octets[1].*'bitvec;
+        let lo = self.raw_octets[2].*'bitvec ++ self.raw_octets[3].*'bitvec;
+        (hi ++ lo).as(u32)
     }
 
-    pub pure fn octets(self) -> Array<u8, 4> {
-        self.raw_octets
-    }
+    pub pure fn octets(self) -> Array<u8, 4> = self.raw_octets;
 
-    pub fn is_unspecified(self) -> bool {
-        self.raw_octets[0].* == 0 and self.raw_octets[1].* == 0 and self.raw_octets[2].* == 0 and self.raw_octets[3].* == 0
-    }
+    pub fn is_unspecified(self) -> bool = self.to_bits() == 0u32;
 
-    pub fn is_loopback(self) -> bool {
-        self.raw_octets[0].* == 127
-    }
+    pub fn is_loopback(self) -> bool = self.raw_octets[0].* == 127u8;
 
     pub fn is_private(self) -> bool {
         let b0 = self.raw_octets[0].*;
         let b1 = self.raw_octets[1].*;
-        if b0 == 10 {
-            return true;
-        }
-        if b0 == 172 and b1 >= 16 and b1 <= 31 {
-            return true;
-        }
-        b0 == 192 and b1 == 168
+        b0 == 10u8 or (b0 == 172u8 and b1 >= 16u8 and b1 <= 31u8) or (b0 == 192u8 and b1 == 168u8)
     }
 
     pub fn is_multicast(self) -> bool {
         let b0 = self.raw_octets[0].*;
-        b0 >= 224 and b0 <= 239
+        b0 >= 224u8 and b0 <= 239u8
     }
 
-    pub fn is_broadcast(self) -> bool {
-        self.raw_octets[0].* == 255 and self.raw_octets[1].* == 255 and self.raw_octets[2].* == 255 and self.raw_octets[3].* == 255
-    }
+    pub fn is_broadcast(self) -> bool = self.to_bits() == 4294967295u32;
 
-    pub pure fn parse(s: str) -> !AddrParseErr Self {
+    pub fn parse(s: str) -> !AddrParseErr Self {
         let len = builtin.compiler.str_byte_length(s);
-        parse_ipv4_range(s, 0, len)
+        parse_ipv4_range(s, 0u64, len)
     }
 }
 
@@ -292,19 +236,17 @@ impl Display for Ipv4Addr {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let _ = format;
         self.raw_octets[0].fmt(output)!;
-        output.write_byte(46)!;
+        output.write_byte(46u8)!;
         self.raw_octets[1].fmt(output)!;
-        output.write_byte(46)!;
+        output.write_byte(46u8)!;
         self.raw_octets[2].fmt(output)!;
-        output.write_byte(46)!;
+        output.write_byte(46u8)!;
         self.raw_octets[3].fmt(output)
     }
 }
 
 impl Debug for Ipv4Addr {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.fmt(output)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = self.fmt(output);
 }
 
 unsafe impl Send for Ipv4Addr {}
@@ -315,218 +257,113 @@ unsafe impl Sync for Ipv4Addr {}
 pub struct Ipv6Addr {
     raw_segments: Array<u16, 8>,
 
-    pub const LOCALHOST: Ipv6Addr = Ipv6Addr { raw_segments: [0, 0, 0, 0, 0, 0, 0, 1] }
-    pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { raw_segments: [0, 0, 0, 0, 0, 0, 0, 0] }
+    pub const LOCALHOST: Ipv6Addr = Ipv6Addr { raw_segments: [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16] }
+    pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { raw_segments: [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16] }
 }
 
-struct SegmentBuffer {
-    a: u16,
-    b: u16,
-    c: u16,
-    d: u16,
-    e: u16,
-    f: u16,
-    g: u16,
-    h: u16,
-}
-
-derive Clone, Copy for SegmentBuffer;
-
-pure fn seg_empty() -> SegmentBuffer {
-    SegmentBuffer { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 }
-}
-
-pure fn seg_get(s: SegmentBuffer, idx: u8) -> u16 {
-    if idx == 0 {
-        s.a
-    } else if idx == 1 {
-        s.b
-    } else if idx == 2 {
-        s.c
-    } else if idx == 3 {
-        s.d
-    } else if idx == 4 {
-        s.e
-    } else if idx == 5 {
-        s.f
-    } else if idx == 6 {
-        s.g
-    } else {
-        s.h
-    }
-}
-
-pure fn seg_set(s: SegmentBuffer, idx: u8, val: u16) -> SegmentBuffer {
-    SegmentBuffer {
-        a: if idx == 0 { val } else { s.a },
-        b: if idx == 1 { val } else { s.b },
-        c: if idx == 2 { val } else { s.c },
-        d: if idx == 3 { val } else { s.d },
-        e: if idx == 4 { val } else { s.e },
-        f: if idx == 5 { val } else { s.f },
-        g: if idx == 6 { val } else { s.g },
-        h: if idx == 7 { val } else { s.h },
-    }
-}
-
-pure fn combine_ipv6_halves(head: SegmentBuffer, head_len: u8, tail: SegmentBuffer, tail_len: u8) -> Ipv6Addr {
-    if head_len > 8 or tail_len > 8 or head_len + tail_len >= 8 {
-        return Ipv6Addr.UNSPECIFIED;
-    }
-    let zeros = 8 - head_len - tail_len;
+fn combine_ipv6_halves(head: Array<u16, 8>, head_len: usize, tail: Array<u16, 8>, tail_len: usize) -> !AddrParseErr Ipv6Addr {
+    return error AddrParseErr.InvalidIp while head_len > 8usize or tail_len > 8usize or head_len + tail_len >= 8usize;
+    let zeros = 8usize - head_len - tail_len;
     let tail_start = head_len + zeros;
-    var out = seg_empty();
-    var i: u8 = 0;
-    while i < 8 {
-        let v: u16 = if i < head_len {
-            seg_get(head, i)
+    var out = Array<u16, 8>.from_repeat(0u16);
+    for i in 0usize..8usize {
+        if i < head_len {
+            out[i].* = head[i].*;
         } else if i >= tail_start {
-            seg_get(tail, i - tail_start)
-        } else {
-            0
+            out[i].* = tail[i - tail_start].*;
         }
-        out = seg_set(out, i, v);
-        i = i + 1;
     }
-    Ipv6Addr.new(out.a, out.b, out.c, out.d, out.e, out.f, out.g, out.h)
+    Ipv6Addr { raw_segments: out }
 }
 
-pure fn parse_ipv6_range(s: str, start: u64, end: u64) -> !AddrParseErr Ipv6Addr {
-    if start >= end {
-        return error AddrParseErr.EmptyInput;
-    }
-    var head = seg_empty();
-    var head_len: u8 = 0;
-    var tail = seg_empty();
-    var tail_len: u8 = 0;
+fn parse_ipv6_range(s: str, start: u64, end: u64) -> !AddrParseErr Ipv6Addr {
+    return error AddrParseErr.EmptyInput while start >= end;
+    var head = Array<u16, 8>.from_repeat(0u16);
+    var head_len: usize = 0usize;
+    var tail = Array<u16, 8>.from_repeat(0u16);
+    var tail_len: usize = 0usize;
     var saw_double_colon = false;
     var pos = start;
 
     let b_first? = s.byte(pos) else { return error AddrParseErr.InvalidIp; }
-    if b_first == 58 {
-        if pos + 1 >= end {
-            return error AddrParseErr.InvalidIp;
-        }
-        let b_second? = s.byte(pos + 1) else { return error AddrParseErr.InvalidIp; }
-        if b_second != 58 {
-            return error AddrParseErr.InvalidIp;
-        }
+    if b_first == 58u8 {
+        return error AddrParseErr.InvalidIp while pos + 1u64 >= end;
+        let b_second? = s.byte(pos + 1u64) else { return error AddrParseErr.InvalidIp; }
+        return error AddrParseErr.InvalidIp while b_second != 58u8;
         saw_double_colon = true;
-        pos = pos + 2;
+        pos += 2u64;
     }
 
     while pos < end {
-        -- Find next ':' or end, also check if segment contains '.' (embedded IPv4 tail).
         var sep = pos;
         var has_dot = false;
         while sep < end {
             let ch? = s.byte(sep) else { return error AddrParseErr.InvalidIp; }
-            if ch == 58 {
-                break;
-            }
-            if ch == 46 {
+            break while ch == 58u8;
+            if ch == 46u8 {
                 has_dot = true;
             }
-            sep = sep + 1;
+            sep += 1u64;
         }
         if has_dot {
-            if sep != end {
-                return error AddrParseErr.InvalidIp;
-            }
-            let (b0, b1, b2, b3) = parse_ipv4_octets_range(s, pos, end)!;
-            let hi = b0'bitvec.as(u16) * 256 + b1'bitvec.as(u16);
-            let lo = b2'bitvec.as(u16) * 256 + b3'bitvec.as(u16);
-            if head_len > 8 or tail_len > 8 {
-                return error AddrParseErr.InvalidIp;
-            }
-            if head_len + tail_len + 2 > 8 {
-                return error AddrParseErr.InvalidIp;
-            }
+            return error AddrParseErr.InvalidIp while sep != end;
+            let octs = parse_ipv4_octets_range(s, pos, end)!;
+            let hi = (octs[0].*'bitvec ++ octs[1].*'bitvec).as(u16);
+            let lo = (octs[2].*'bitvec ++ octs[3].*'bitvec).as(u16);
+            return error AddrParseErr.InvalidIp while head_len + tail_len + 2usize > 8usize;
             if saw_double_colon {
-                tail = seg_set(tail, tail_len, hi);
-                tail = seg_set(tail, tail_len + 1, lo);
-                tail_len = tail_len + 2;
+                tail[tail_len].* = hi;
+                tail[tail_len + 1usize].* = lo;
+                tail_len += 2usize;
             } else {
-                head = seg_set(head, head_len, hi);
-                head = seg_set(head, head_len + 1, lo);
-                head_len = head_len + 2;
+                head[head_len].* = hi;
+                head[head_len + 1usize].* = lo;
+                head_len += 2usize;
             }
-            pos = end;
             break;
         }
         let val? = parse_hex_u16_range(s, pos, sep) else { return error AddrParseErr.InvalidIp; }
-        if head_len > 8 or tail_len > 8 {
-            return error AddrParseErr.InvalidIp;
-        }
-        if head_len + tail_len + 1 > 8 {
-            return error AddrParseErr.InvalidIp;
-        }
+        return error AddrParseErr.InvalidIp while head_len + tail_len + 1usize > 8usize;
         if saw_double_colon {
-            tail = seg_set(tail, tail_len, val);
-            tail_len = tail_len + 1;
+            tail[tail_len].* = val;
+            tail_len += 1usize;
         } else {
-            head = seg_set(head, head_len, val);
-            head_len = head_len + 1;
+            head[head_len].* = val;
+            head_len += 1usize;
         }
-        if sep >= end {
-            break;
-        }
-
-        -- sep points at ':'
-        if sep + 1 >= end {
-            -- trailing single ':' is invalid
-            return error AddrParseErr.InvalidIp;
-        }
-        let next_ch? = s.byte(sep + 1) else { return error AddrParseErr.InvalidIp; }
-        if next_ch == 58 {
-            if saw_double_colon {
-                return error AddrParseErr.InvalidIp;
-            }
+        break while sep >= end;
+        return error AddrParseErr.InvalidIp while sep + 1u64 >= end;
+        let next_ch? = s.byte(sep + 1u64) else { return error AddrParseErr.InvalidIp; }
+        if next_ch == 58u8 {
+            return error AddrParseErr.InvalidIp while saw_double_colon;
             saw_double_colon = true;
-            pos = sep + 2;
+            pos = sep + 2u64;
         } else {
-            pos = sep + 1;
+            pos = sep + 1u64;
         }
     }
 
     if not saw_double_colon {
-        if head_len != 8 {
-            return error AddrParseErr.InvalidIp;
-        }
-        return Ipv6Addr.new(head.a, head.b, head.c, head.d, head.e, head.f, head.g, head.h);
-    }
-    if head_len > 8 or tail_len > 8 {
-        return error AddrParseErr.InvalidIp;
-    }
-    if head_len + tail_len >= 8 {
-        return error AddrParseErr.InvalidIp;
+        return error AddrParseErr.InvalidIp while head_len != 8usize;
+        return Ipv6Addr { raw_segments: head }
     }
     combine_ipv6_halves(head, head_len, tail, tail_len)
 }
 
 fn write_hex_u16(val: u16, output: *W) -> !W.Err void where W :- ByteWriter {
-    if val == 0 {
-        return output.write_byte(48);
+    if val == 0u16 {
+        return output.write_byte(48u8);
     }
+    let bv = val'bitvec;
+    let nibbles: Array<u8, 4> = [bv[12..16].as(u8), bv[8..12].as(u8), bv[4..8].as(u8), bv[0..4].as(u8)];
     var started = false;
-    var shift: u16 = 4096;
-    while shift >= 1 {
-        let nibble = (val / shift % 16)'bitvec[0..8].as(u8);
-        if nibble != 0 or started {
+    for i in 0usize..4usize {
+        let nibble = nibbles[i].*;
+        if nibble != 0u8 or started {
             started = true;
-            let ch: u8 = if nibble < 10 {
-                48 + nibble
-            } else if nibble < 16 {
-                87 + nibble
-            } else {
-                63
-            }
+            let ch: u8 = if nibble < 10u8 { 48u8 + nibble } else { 87u8 + nibble }
             output.write_byte(ch)!;
         }
-        if shift == 1 {
-            break;
-        }
-        shift = shift / 16;
     }
 }
 
@@ -552,49 +389,24 @@ impl Ipv6Addr {
     }
 
     pub fn to_bits(self) -> u128 {
-        var acc: u128 = self.raw_segments[0].*'bitvec.as(u128);
-        acc = acc * 65536 + self.raw_segments[1].*'bitvec.as(u128);
-        acc = acc * 65536 + self.raw_segments[2].*'bitvec.as(u128);
-        acc = acc * 65536 + self.raw_segments[3].*'bitvec.as(u128);
-        acc = acc * 65536 + self.raw_segments[4].*'bitvec.as(u128);
-        acc = acc * 65536 + self.raw_segments[5].*'bitvec.as(u128);
-        acc = acc * 65536 + self.raw_segments[6].*'bitvec.as(u128);
-        acc * 65536 + self.raw_segments[7].*'bitvec.as(u128)
+        let q0 = self.raw_segments[0].*'bitvec ++ self.raw_segments[1].*'bitvec;
+        let q1 = self.raw_segments[2].*'bitvec ++ self.raw_segments[3].*'bitvec;
+        let q2 = self.raw_segments[4].*'bitvec ++ self.raw_segments[5].*'bitvec;
+        let q3 = self.raw_segments[6].*'bitvec ++ self.raw_segments[7].*'bitvec;
+        (q0 ++ q1 ++ (q2 ++ q3)).as(u128)
     }
 
-    pub pure fn segments(self) -> Array<u16, 8> {
-        self.raw_segments
-    }
+    pub pure fn segments(self) -> Array<u16, 8> = self.raw_segments;
 
-    pub fn is_unspecified(self) -> bool {
-        var i: usize = 0;
-        while i < 8 {
-            if self.raw_segments[i].* != 0 {
-                return false;
-            }
-            i = i + 1;
-        }
-        true
-    }
+    pub fn is_unspecified(self) -> bool = self.to_bits() == 0u128;
 
-    pub fn is_loopback(self) -> bool {
-        var i: usize = 0;
-        while i < 7 {
-            if self.raw_segments[i].* != 0 {
-                return false;
-            }
-            i = i + 1;
-        }
-        self.raw_segments[7].* == 1
-    }
+    pub fn is_loopback(self) -> bool = self.to_bits() == 1u128;
 
-    pub fn is_multicast(self) -> bool {
-        (self.raw_segments[0].* / 256) == 255
-    }
+    pub fn is_multicast(self) -> bool = self.raw_segments[0].*'bitvec[8..16].as(u8) == 255u8;
 
-    pub pure fn parse(s: str) -> !AddrParseErr Self {
+    pub fn parse(s: str) -> !AddrParseErr Self {
         let len = builtin.compiler.str_byte_length(s);
-        parse_ipv6_range(s, 0, len)
+        parse_ipv6_range(s, 0u64, len)
     }
 }
 
@@ -605,53 +417,47 @@ impl Display for Ipv6Addr {
         let _ = format;
 
         -- Find longest run of zeros >= 2 per RFC 5952.
-        var best_start: usize = 255;
-        var best_len: usize = 0;
-        var cur_start: usize = 255;
-        var cur_len: usize = 0;
-        var i: usize = 0;
-        while i < 8 {
-            let seg = self.raw_segments[i].*;
-            if seg == 0 {
-                if cur_start == 255 {
+        var best_start: usize = 255usize;
+        var best_len: usize = 0usize;
+        var cur_start: usize = 255usize;
+        var cur_len: usize = 0usize;
+        for i in 0usize..8usize {
+            if self.raw_segments[i].* == 0u16 {
+                if cur_start == 255usize {
                     cur_start = i;
-                    cur_len = 1;
-                } else if cur_len < 8 {
-                    cur_len = cur_len + 1;
+                    cur_len = 1usize;
+                } else {
+                    cur_len += 1usize;
                 }
-                if cur_len >= 2 and cur_len > best_len {
+                if cur_len >= 2usize and cur_len > best_len {
                     best_start = cur_start;
                     best_len = cur_len;
                 }
             } else {
-                cur_start = 255;
-                cur_len = 0;
+                cur_start = 255usize;
+                cur_len = 0usize;
             }
-            i = i + 1;
         }
-        let final_best_start: usize = if best_start <= 7 { best_start } else { 255 }
-        let final_best_len: usize = if best_len <= 8 { best_len } else { 8 }
-        i = 0;
-        while i < 8 {
-            if final_best_start <= 7 and final_best_len <= 8 and i == final_best_start {
+        let final_best_start: usize = if best_start <= 7usize { best_start } else { 255usize }
+        let final_best_len: usize = if best_len <= 8usize { best_len } else { 8usize }
+        var i: usize = 0usize;
+        while i < 8usize {
+            if final_best_start <= 7usize and i == final_best_start {
                 output.write_str("::")!;
-                i = i + final_best_len;
+                i += final_best_len;
                 continue;
             }
-            if i > 0 and not (final_best_start <= 7 and final_best_len <= 8 and i == final_best_start + final_best_len) {
-                output.write_byte(58)!;
+            if i > 0usize and not (final_best_start <= 7usize and i == final_best_start + final_best_len) {
+                output.write_byte(58u8)!;
             }
-            let seg = self.raw_segments[i].*;
-            write_hex_u16(seg, output)!;
-            i = i + 1;
+            write_hex_u16(self.raw_segments[i].*, output)!;
+            i += 1usize;
         }
     }
 }
 
 impl Debug for Ipv6Addr {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.fmt(output)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = self.fmt(output);
 }
 
 unsafe impl Send for Ipv6Addr {}
@@ -659,26 +465,6 @@ unsafe impl Send for Ipv6Addr {}
 unsafe impl Sync for Ipv6Addr {}
 
 -- ── IpAddr ───────────────────────────────────────────────────────────────────
-pure fn str_find_byte(s: str, target: u8) -> ?u64 {
-    let len = builtin.compiler.str_byte_length(s);
-    var i: u64 = 0;
-    while i < len {
-        let b? = s.byte(i) else { return null; }
-        if b == target {
-            return i;
-        }
-        i = i + 1;
-    }
-    null
-}
-
-pure fn str_contains_byte(s: str, target: u8) -> bool {
-    str_find_byte(s, target) match {
-        _? => true,
-        null => false,
-    }
-}
-
 pub enum IpAddr {
     v4(Ipv4Addr),
     v6(Ipv6Addr),
@@ -720,12 +506,9 @@ impl IpAddr {
         }
     }
 
-    pub pure fn parse(s: str) -> !AddrParseErr Self {
-        let len = builtin.compiler.str_byte_length(s);
-        if len == 0 {
-            return error AddrParseErr.EmptyInput;
-        }
-        if str_contains_byte(s, 58) { IpAddr.v6(Ipv6Addr.parse(s)!) } else { IpAddr.v4(Ipv4Addr.parse(s)!) }
+    pub fn parse(s: str) -> !AddrParseErr Self {
+        return error AddrParseErr.EmptyInput while builtin.compiler.str_byte_length(s) == 0u64;
+        if str_contains_byte(s, 58u8) { IpAddr.v6(Ipv6Addr.parse(s)!) } else { IpAddr.v4(Ipv4Addr.parse(s)!) }
     }
 }
 
@@ -742,9 +525,7 @@ impl Display for IpAddr {
 }
 
 impl Debug for IpAddr {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.fmt(output)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = self.fmt(output);
 }
 
 unsafe impl Send for IpAddr {}
@@ -758,17 +539,11 @@ pub struct SocketAddrV4 {
 }
 
 impl SocketAddrV4 {
-    pub pure fn new(ip: Ipv4Addr, port: u16) -> Self {
-        SocketAddrV4 { addr_ip: ip, addr_port: port }
-    }
+    pub pure fn new(ip: Ipv4Addr, port: u16) -> Self = SocketAddrV4 { addr_ip: ip, addr_port: port }
 
-    pub pure fn ip(self) -> Ipv4Addr {
-        self.addr_ip
-    }
+    pub pure fn ip(self) -> Ipv4Addr = self.addr_ip;
 
-    pub pure fn port(self) -> u16 {
-        self.addr_port
-    }
+    pub pure fn port(self) -> u16 = self.addr_port;
 
     pub fn set_ip(*self, new_ip: Ipv4Addr) {
         self.addr_ip.* = new_ip;
@@ -778,17 +553,13 @@ impl SocketAddrV4 {
         self.addr_port.* = new_port;
     }
 
-    pub pure fn parse(s: str) -> !AddrParseErr Self {
+    pub fn parse(s: str) -> !AddrParseErr Self {
         let len = builtin.compiler.str_byte_length(s);
-        if len == 0 {
-            return error AddrParseErr.EmptyInput;
-        }
-        let colon? = str_find_byte(s, 58) else { return error AddrParseErr.InvalidSocketAddr; }
-        if colon >= len {
-            return error AddrParseErr.InvalidSocketAddr;
-        }
-        let ip = parse_ipv4_range(s, 0, colon)!;
-        let port? = parse_dec_u16_range(s, colon + 1, len) else { return error AddrParseErr.InvalidPort; }
+        return error AddrParseErr.EmptyInput while len == 0u64;
+        let colon? = str_find_byte(s, 58u8) else { return error AddrParseErr.InvalidSocketAddr; }
+        return error AddrParseErr.InvalidSocketAddr while colon >= len;
+        let ip = parse_ipv4_range(s, 0u64, colon)!;
+        let port? = parse_dec_u16_range(s, colon + 1u64, len) else { return error AddrParseErr.InvalidPort; }
         SocketAddrV4.new(ip, port)
     }
 }
@@ -799,15 +570,13 @@ impl Display for SocketAddrV4 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let _ = format;
         self.addr_ip.fmt(output)!;
-        output.write_byte(58)!;
+        output.write_byte(58u8)!;
         self.addr_port.fmt(output)
     }
 }
 
 impl Debug for SocketAddrV4 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.fmt(output)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = self.fmt(output);
 }
 
 unsafe impl Send for SocketAddrV4 {}
@@ -826,21 +595,13 @@ impl SocketAddrV6 {
         SocketAddrV6 { addr_ip: ip, addr_port: port, addr_flowinfo: flowinfo, addr_scope_id: scope_id }
     }
 
-    pub pure fn ip(self) -> Ipv6Addr {
-        self.addr_ip
-    }
+    pub pure fn ip(self) -> Ipv6Addr = self.addr_ip;
 
-    pub pure fn port(self) -> u16 {
-        self.addr_port
-    }
+    pub pure fn port(self) -> u16 = self.addr_port;
 
-    pub pure fn flowinfo(self) -> u32 {
-        self.addr_flowinfo
-    }
+    pub pure fn flowinfo(self) -> u32 = self.addr_flowinfo;
 
-    pub pure fn scope_id(self) -> u32 {
-        self.addr_scope_id
-    }
+    pub pure fn scope_id(self) -> u32 = self.addr_scope_id;
 
     pub fn set_ip(*self, new_ip: Ipv6Addr) {
         self.addr_ip.* = new_ip;
@@ -858,26 +619,18 @@ impl SocketAddrV6 {
         self.addr_scope_id.* = new_scope_id;
     }
 
-    pub pure fn parse(s: str) -> !AddrParseErr Self {
+    pub fn parse(s: str) -> !AddrParseErr Self {
         let len = builtin.compiler.str_byte_length(s);
-        if len == 0 {
-            return error AddrParseErr.EmptyInput;
-        }
-        let open_b? = s.byte(0) else { return error AddrParseErr.InvalidSocketAddr; }
-        if open_b != 91 {
-            return error AddrParseErr.InvalidSocketAddr;
-        }
-        let close_b? = str_find_byte(s, 93) else { return error AddrParseErr.InvalidSocketAddr; }
-        if close_b >= len or close_b + 1 >= len {
-            return error AddrParseErr.InvalidSocketAddr;
-        }
-        let colon? = s.byte(close_b + 1) else { return error AddrParseErr.InvalidSocketAddr; }
-        if colon != 58 {
-            return error AddrParseErr.InvalidSocketAddr;
-        }
-        let ip = parse_ipv6_range(s, 1, close_b)!;
-        let port? = parse_dec_u16_range(s, close_b + 2, len) else { return error AddrParseErr.InvalidPort; }
-        SocketAddrV6.new(ip, port, 0, 0)
+        return error AddrParseErr.EmptyInput while len == 0u64;
+        let open_b? = s.byte(0u64) else { return error AddrParseErr.InvalidSocketAddr; }
+        return error AddrParseErr.InvalidSocketAddr while open_b != 91u8;
+        let close_b? = str_find_byte(s, 93u8) else { return error AddrParseErr.InvalidSocketAddr; }
+        return error AddrParseErr.InvalidSocketAddr while close_b + 1u64 >= len;
+        let colon? = s.byte(close_b + 1u64) else { return error AddrParseErr.InvalidSocketAddr; }
+        return error AddrParseErr.InvalidSocketAddr while colon != 58u8;
+        let ip = parse_ipv6_range(s, 1u64, close_b)!;
+        let port? = parse_dec_u16_range(s, close_b + 2u64, len) else { return error AddrParseErr.InvalidPort; }
+        SocketAddrV6.new(ip, port, 0u32, 0u32)
     }
 }
 
@@ -896,7 +649,7 @@ impl Ord for SocketAddrV6 {
 impl Display for SocketAddrV6 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let _ = format;
-        output.write_byte(91)!;
+        output.write_byte(91u8)!;
         self.addr_ip.fmt(output)!;
         output.write_str("]:")!;
         self.addr_port.fmt(output)
@@ -904,9 +657,7 @@ impl Display for SocketAddrV6 {
 }
 
 impl Debug for SocketAddrV6 {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.fmt(output)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = self.fmt(output);
 }
 
 unsafe impl Send for SocketAddrV6 {}
@@ -922,7 +673,7 @@ impl SocketAddr {
     pub pure fn new(ip: IpAddr, port: u16) -> Self {
         ip match {
             .v4(a) => SocketAddr.v4(SocketAddrV4.new(a, port)),
-            .v6(a) => SocketAddr.v6(SocketAddrV6.new(a, port, 0, 0)),
+            .v6(a) => SocketAddr.v6(SocketAddrV6.new(a, port, 0u32, 0u32)),
         }
     }
 
@@ -941,16 +692,13 @@ impl SocketAddr {
     }
 
     pub fn set_port(*self, new_port: u16) {
-        let updated = SocketAddr.new(self.ip(), new_port);
-        self.* = updated;
+        self.* = SocketAddr.new(self.ip(), new_port);
     }
 
-    pub pure fn parse(s: str) -> !AddrParseErr Self {
-        if builtin.compiler.str_byte_length(s) == 0 {
-            return error AddrParseErr.EmptyInput;
-        }
-        let starts_bracket = s.byte(0) match {
-            b? => b == 91,
+    pub fn parse(s: str) -> !AddrParseErr Self {
+        return error AddrParseErr.EmptyInput while builtin.compiler.str_byte_length(s) == 0u64;
+        let starts_bracket = s.byte(0u64) match {
+            b? => b == 91u8,
             null => false,
         }
         if starts_bracket { SocketAddr.v6(SocketAddrV6.parse(s)!) } else { SocketAddr.v4(SocketAddrV4.parse(s)!) }
@@ -970,125 +718,235 @@ impl Display for SocketAddr {
 }
 
 impl Debug for SocketAddr {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        self.fmt(output)
-    }
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter = self.fmt(output);
 }
 
 unsafe impl Send for SocketAddr {}
 
 unsafe impl Sync for SocketAddr {}
 
--- ── ToSocketAddrs (Allocator-Parameterized) ──────────────────────────────────
-pub trait ToSocketAddrs {
-    fn to_socket_addrs(*self) -> ![NetErr, AllocErr] Vec<SocketAddr, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+-- ── Zero-Allocation Inline `UnixSocketAddr` (Pathname + Linux Abstract `\0`) ─
+pub const UNIX_PATH_MAX: usize = 108usize;
+
+pub struct UnixSocketAddr {
+    bytes: Array<u8, 108>,
+    len: u8,
+    abstract_ns: bool,
 }
 
-impl ToSocketAddrs for SocketAddr {
-    fn to_socket_addrs(*self) -> ![NetErr, AllocErr] Vec<SocketAddr, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
-    {
-        var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        out.push(self.*)!;
-        out
+derive Clone, Copy, Eq for UnixSocketAddr;
+
+unsafe impl Send for UnixSocketAddr {}
+
+unsafe impl Sync for UnixSocketAddr {}
+
+impl UnixSocketAddr {
+    pub fn unnamed() -> Self {
+        UnixSocketAddr { bytes: Array<u8, 108>.from_repeat(0u8), len: 0u8, abstract_ns: false }
     }
-}
 
-impl ToSocketAddrs for SocketAddrV4 {
-    fn to_socket_addrs(*self) -> ![NetErr, AllocErr] Vec<SocketAddr, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
-    {
-        var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        out.push(SocketAddr.v4(self.*))!;
-        out
-    }
-}
-
-impl ToSocketAddrs for SocketAddrV6 {
-    fn to_socket_addrs(*self) -> ![NetErr, AllocErr] Vec<SocketAddr, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
-    {
-        var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        out.push(SocketAddr.v6(self.*))!;
-        out
-    }
-}
-
-impl ToSocketAddrs for Tuple<IpAddr, u16> {
-    fn to_socket_addrs(*self) -> ![NetErr, AllocErr] Vec<SocketAddr, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
-    {
-        var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        let ip = self.elem_ptr(0usize).*;
-        let port = self.elem_ptr(1usize).*;
-        out.push(SocketAddr.new(ip, port))!;
-        out
-    }
-}
-
-impl ToSocketAddrs for Tuple<Ipv4Addr, u16> {
-    fn to_socket_addrs(*self) -> ![NetErr, AllocErr] Vec<SocketAddr, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
-    {
-        var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        let ip = self.elem_ptr(0usize).*;
-        let port = self.elem_ptr(1usize).*;
-        out.push(SocketAddr.v4(SocketAddrV4.new(ip, port)))!;
-        out
-    }
-}
-
-impl ToSocketAddrs for Tuple<Ipv6Addr, u16> {
-    fn to_socket_addrs(*self) -> ![NetErr, AllocErr] Vec<SocketAddr, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
-    {
-        var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        let ip = self.elem_ptr(0usize).*;
-        let port = self.elem_ptr(1usize).*;
-        out.push(SocketAddr.v6(SocketAddrV6.new(ip, port, 0, 0)))!;
-        out
-    }
-}
-
-impl ToSocketAddrs for str {
-    fn to_socket_addrs(*self) -> ![NetErr, AllocErr] Vec<SocketAddr, .A = A, .allocator = allocator>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
-    {
-        let parsed = SocketAddr.parse(self.*) match {
-            addr! => addr,
-            error err => {
-                -- HOOK(@llvm-effects): if literal IP:port fails, fall back to
-                -- `getaddrinfo` DNS resolution intrinsic once OS net intrinsics land.
-                return error NetErr.AddrParse(err);
-            },
+    {-
+        Constructs a `UnixSocketAddr` from a filesystem path (`"/tmp/foo.sock"`)
+        or, on Linux, an abstract namespace string prefixed with `'\0'`
+        (`"\0my-service"`). Zero heap allocation.
+    -}
+    pub fn from_str(path: str) -> !NetErr Self {
+        let raw_len = builtin.compiler.str_byte_length(path).as(usize);
+        return error NetErr.InvalidInput while raw_len == 0usize;
+        let first? = path.byte(0u64) else { return error NetErr.InvalidInput; }
+        if first == 0u8 {
+            return error NetErr.InvalidInput while not build.target.is_linux();
+            let name_len = raw_len - 1usize;
+            return error NetErr.InvalidInput while name_len == 0usize or name_len > 107usize;
+            var buf = Array<u8, 108>.from_repeat(0u8);
+            let src = unsafe { str_data_addr(path) }
+            let dst = unsafe { builtin.mem.ptr_addr(buf.ref) }
+            unsafe {
+                builtin.mem.copy_bytes_nonoverlapping(dst, src +% 1usize, name_len);
+            }
+            return UnixSocketAddr { bytes: buf, len: name_len'bitvec[0..8].as(u8), abstract_ns: true }
         }
-        var out = Vec<SocketAddr, .A = A, .allocator = allocator>.with_capacity(1)!;
-        out.push(parsed)!;
-        out
+        Self.from_pathname(path)
     }
+
+    pub fn from_pathname(path: str) -> !NetErr Self {
+        let max_path: usize = inline if
+            build.target.is_macos() or build.target.is_os(.freebsd) or build.target.is_os(.openbsd) or build.target.is_os(.netbsd)
+        {
+            103usize
+        } else {
+            107usize
+        }
+        let plen = builtin.compiler.str_byte_length(path).as(usize);
+        return error NetErr.InvalidInput while plen == 0usize or plen > max_path;
+        var buf = Array<u8, 108>.from_repeat(0u8);
+        let src = unsafe { str_data_addr(path) }
+        for i in 0usize..plen {
+            let b = unsafe { builtin.mem.raw_read(u8, src +% i) }
+            return error NetErr.InvalidInput while b == 0u8;
+            buf[i].* = b;
+        }
+        UnixSocketAddr { bytes: buf, len: plen'bitvec[0..8].as(u8), abstract_ns: false }
+    }
+
+    {-
+        Constructs a Linux abstract namespace Unix domain socket address from
+        its raw name bytes (without requiring a leading `\0` byte).
+    -}
+    pub fn from_abstract_name(name: str) -> !NetErr Self {
+        return error NetErr.InvalidInput while not build.target.is_linux();
+        let nlen = builtin.compiler.str_byte_length(name).as(usize);
+        return error NetErr.InvalidInput while nlen == 0usize or nlen > 107usize;
+        var buf = Array<u8, 108>.from_repeat(0u8);
+        let src = unsafe { str_data_addr(name) }
+        let dst = unsafe { builtin.mem.ptr_addr(buf.ref) }
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(dst, src, nlen);
+        }
+        UnixSocketAddr { bytes: buf, len: nlen'bitvec[0..8].as(u8), abstract_ns: true }
+    }
+
+    pub unsafe fn from_raw_parts(bytes: Array<u8, 108>, len: u8, abstract_ns: bool) -> Self {
+        UnixSocketAddr { bytes: bytes, len: len, abstract_ns: abstract_ns }
+    }
+
+    pub pure fn is_unnamed(self) -> bool = self.len == 0u8 and not self.abstract_ns;
+
+    pub pure fn is_abstract(self) -> bool = self.abstract_ns;
+
+    pub pure fn len(self) -> usize = self.len.as(usize);
+
+    pub fn as_bytes(*self) -> &self Slice<u8> {
+        let n = self.len.*.as(usize);
+        return Slice<u8>.empty() while n == 0usize;
+        let base = unsafe { builtin.mem.ptr_addr(self.bytes) }
+        unsafe { Slice<u8>.from_raw_parts(base, n) }
+    }
+
+    pub fn as_pathname(*self) -> &self ?str {
+        return null while self.abstract_ns.* or self.len.* == 0u8;
+        let n = self.len.*.as(usize);
+        let base = unsafe { builtin.mem.ptr_addr(self.bytes) }
+        unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, base), base, n) }
+    }
+
+    pub fn as_abstract_name(*self) -> &self ?Slice<u8> {
+        return null while not self.abstract_ns.*;
+        self.as_bytes()
+    }
+
+    pub fn as_abstract_str(*self) -> &self ?str {
+        return null while not self.abstract_ns.* or self.len.* == 0u8;
+        let n = self.len.*.as(usize);
+        let base = unsafe { builtin.mem.ptr_addr(self.bytes) }
+        unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, base), base, n) }
+    }
+}
+
+impl Debug for UnixSocketAddr {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        if self.abstract_ns.* {
+            output.write_str("UnixSocketAddr(@")!;
+            let n = self.len.*.as(usize);
+            for i in 0usize..n {
+                output.write_byte(self.bytes[i].*)!;
+            }
+            output.write_byte(41u8)
+        } else if self.len.* == 0u8 {
+            output.write_str("UnixSocketAddr(unnamed)")
+        } else {
+            output.write_str("UnixSocketAddr(")!;
+            let n = self.len.*.as(usize);
+            for i in 0usize..n {
+                output.write_byte(self.bytes[i].*)!;
+            }
+            output.write_byte(41u8)
+        }
+    }
+}
+
+-- ── Zero-Allocation Literal Endpoint Conversion (`IntoSocketAddr`) ───────────
+pub trait IntoSocketAddr {
+    fn into_socket_addr(self) -> !NetErr SocketAddr;
+}
+
+impl IntoSocketAddr for SocketAddr {
+    fn into_socket_addr(self) -> !NetErr SocketAddr = self;
+}
+
+impl IntoSocketAddr for SocketAddrV4 {
+    fn into_socket_addr(self) -> !NetErr SocketAddr = SocketAddr.v4(self);
+}
+
+impl IntoSocketAddr for SocketAddrV6 {
+    fn into_socket_addr(self) -> !NetErr SocketAddr = SocketAddr.v6(self);
+}
+
+impl IntoSocketAddr for Tuple<IpAddr, u16> {
+    fn into_socket_addr(self) -> !NetErr SocketAddr {
+        let (ip, port) = self;
+        SocketAddr.new(ip, port)
+    }
+}
+
+impl IntoSocketAddr for Tuple<Ipv4Addr, u16> {
+    fn into_socket_addr(self) -> !NetErr SocketAddr {
+        let (ip, port) = self;
+        SocketAddr.v4(SocketAddrV4.new(ip, port))
+    }
+}
+
+impl IntoSocketAddr for Tuple<Ipv6Addr, u16> {
+    fn into_socket_addr(self) -> !NetErr SocketAddr {
+        let (ip, port) = self;
+        SocketAddr.v6(SocketAddrV6.new(ip, port, 0u32, 0u32))
+    }
+}
+
+impl IntoSocketAddr for str {
+    fn into_socket_addr(self) -> !NetErr SocketAddr {
+        SocketAddr.parse(self)! {
+            err => return error NetErr.AddrParse(err),
+        }
+    }
+}
+
+-- ── Pluggable Zero-Allocation `#DnsResolve` Algebraic Effect ─────────────────
+{-
+    Pluggable DNS resolution effect supporting multi-address failover with zero
+    mandatory heap allocation.
+
+    Handlers return the `index`-th candidate `SocketAddr` for `(host, port)`
+    (0, 1, 2, ...), returning `null` once all candidate addresses are exhausted
+    or `error NetErr.DnsResolutionFailed(code)` on lookup failure.
+-}
+pub effect enum DnsResolve {
+    resolve_host(host: str, port: u16, index: usize) -> !NetErr ?SocketAddr,
+}
+
+{-
+    Splits an endpoint string `"host:port"` or `"[ipv6]:port"` into zero-copy
+    `(host, port)` without heap allocation.
+-}
+pub fn split_host_port(endpoint: str) -> &endpoint !AddrParseErr Tuple<str, u16> {
+    let len = builtin.compiler.str_byte_length(endpoint);
+    return error AddrParseErr.EmptyInput while len == 0u64;
+    let first? = endpoint.byte(0u64) else { return error AddrParseErr.InvalidSocketAddr; }
+    let base = unsafe { str_data_addr(endpoint) }
+    if first == 91u8 {
+        let close_b? = str_find_byte(endpoint, 93u8) else { return error AddrParseErr.InvalidSocketAddr; }
+        return error AddrParseErr.InvalidSocketAddr while close_b <= 1u64 or close_b + 1u64 >= len;
+        let colon? = endpoint.byte(close_b + 1u64) else { return error AddrParseErr.InvalidSocketAddr; }
+        return error AddrParseErr.InvalidSocketAddr while colon != 58u8;
+        let port? = parse_dec_u16_range(endpoint, close_b + 2u64, len) else { return error AddrParseErr.InvalidPort; }
+        let host_len = (close_b - 1u64).as(usize);
+        let host = unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, base +% 1usize), base +% 1usize, host_len) }
+        return (host, port);
+    }
+    let colon? = str_rfind_byte(endpoint, 58u8) else { return error AddrParseErr.InvalidSocketAddr; }
+    return error AddrParseErr.InvalidSocketAddr while colon == 0u64 or colon + 1u64 >= len;
+    let port? = parse_dec_u16_range(endpoint, colon + 1u64, len) else { return error AddrParseErr.InvalidPort; }
+    let host_len = colon.as(usize);
+    let host = unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, base), base, host_len) };
+    (host, port)
 }

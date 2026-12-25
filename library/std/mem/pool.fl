@@ -1,5 +1,6 @@
 use asm.x86.X86;
-use mem.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
+use builtin.mem.drop as retire_value;
+use mem.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock, usize_size_align}
 use mem.layout.Layout;
 
 {-
@@ -278,11 +279,7 @@ where
     }
 
     fn alloc_raw(*self, layout: Layout) -> !AllocErr RawBlock {
-        let size? = layout.byte_size_usize() else { return error AllocErr.InvalidLayout; }
-        let align? = layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; }
-        if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
-            return error AllocErr.InvalidLayout;
-        }
+        let (size, align) = usize_size_align(layout)!;
         if size == 0 {
             return RawBlock.dangling(layout) match {
                 empty? => empty,
@@ -297,9 +294,7 @@ where
     }
 
     unsafe fn dealloc_raw(*self, block: RawBlock) {
-        if block.byte_size() == 0 or block.address() == 0 {
-            return;
-        }
+        return while block.byte_size() == 0 or block.address() == 0;
         self.free_slot_raw(block.address());
     }
 
@@ -312,11 +307,8 @@ where
     }
 
     pub unsafe fn destroy(*self, addr: usize) {
-        if addr == 0 {
-            return;
-        }
-        let value = builtin.mem.raw_read(T, addr);
-        let _ = value;
+        return while addr == 0usize;
+        retire_value(builtin.mem.raw_read(T, addr));
         self.free_slot(addr);
     }
 }
@@ -337,11 +329,11 @@ where
     }
 
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
+        let (size, _) = usize_size_align(layout)!;
         let block = self.alloc_raw(layout)!;
-        let size? = layout.byte_size_usize() else { return error AllocErr.InvalidLayout; }
-        if size > 0 {
+        if size > 0usize {
             unsafe {
-                builtin.mem.set_bytes(block.address(), 0, size);
+                builtin.mem.set_bytes(block.address(), 0u8, size);
             }
         }
         block
@@ -352,11 +344,7 @@ where
     }
 
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
-        let new_size? = new_layout.byte_size_usize() else { return error AllocErr.InvalidLayout; }
-        let new_align? = new_layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; }
-        if new_align == 0 or builtin.math.bit_and(new_align, new_align - 1) != 0 {
-            return error AllocErr.InvalidLayout;
-        }
+        let (new_size, new_align) = usize_size_align(new_layout)!;
         if new_size == 0 {
             self.dealloc_raw(block);
             return RawBlock.dangling(new_layout) match {
@@ -367,16 +355,7 @@ where
         if new_size > pool_slot_size(T) or new_align > pool_slot_align(T) {
             return error AllocErr.InvalidLayout;
         }
-        if block.byte_size() == 0 {
-            return self.alloc_raw(new_layout) match {
-                fresh! => fresh,
-                error err =>
-                    err match {
-                        .OutOfMemory => error AllocErr.OutOfMemory,
-                        .InvalidLayout => error AllocErr.InvalidLayout,
-                    },
-            }
-        }
+        return self.alloc_raw(new_layout) while block.byte_size() == 0;
 
         -- Same fixed-size slot: zero-copy O(1) in-place!
         RawBlock.from_raw_parts(block.address(), new_layout)

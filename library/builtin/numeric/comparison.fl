@@ -1,3 +1,4 @@
+use control.runtime_panic;
 use primitives.*;
 
 -- Equality and total ordering, independent of formatting and allocation.
@@ -45,6 +46,23 @@ pub trait Ord :- Eq {
             .less => false,
             _ => true,
         }
+
+    fn min(self, other: Self) -> &(self, other) Self {
+        if other.as(Ord).lt(self.ref) { other } else { self }
+    }
+
+    fn max(self, other: Self) -> &(self, other) Self {
+        if self.as(Ord).gt(other.ref) { self } else { other }
+    }
+
+    fn clamp(self, min_val: Self, max_val: Self) -> &(self, min_val, max_val) Self {
+        when {
+            min_val.as(Ord).gt(max_val.ref) => runtime_panic("min > max in Ord.clamp"),
+            self.as(Ord).lt(min_val.ref) => min_val,
+            self.as(Ord).gt(max_val.ref) => max_val,
+            else => self,
+        }
+    }
 }
 
 pub enum Order {

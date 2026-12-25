@@ -524,7 +524,12 @@ impl:loops FlowLowerer {
     -- Collapse consecutive runs before materializing child regions. Sharing
     -- a leaf requires the same IIR body, projection and hence drop plan.
     fn tag_run(
-        *self, sw: Switch, targets: ExtraSlice, start: usize, first: u32, target: DecisionIdx,
+        *self,
+        sw: Switch,
+        targets: ExtraSlice,
+        start: usize,
+        first: u32,
+        target: DecisionIdx,
     ) -> !DriverErr usize {
         let u = self.unit.*;
         let limit = targets.len_usize() / 2usize;
@@ -535,7 +540,8 @@ impl:loops FlowLowerer {
             break while next.tag < first or (next.tag - first).as(usize) != end - start;
             if next.target != target {
                 let other = u.decision(sw, next.target).ok_or(DriverErr.CompilationFailed)!;
-                break while not (head.action matches .leaf(_)) or head.action != other.action
+                break while not (head.action matches .leaf(_))
+                    or head.action != other.action
                     or not decision_paths_equal(u, head.path, other.path);
             }
             end += 1usize;
@@ -544,8 +550,13 @@ impl:loops FlowLowerer {
     }
 
     fn fold_tag_run(
-        *self, rid: FlowRegionId, tag: FlowValId, first: u32, count: usize,
-        span: ItemRelSpan, origin: IirInstId,
+        *self,
+        rid: FlowRegionId,
+        tag: FlowValId,
+        first: u32,
+        count: usize,
+        span: ItemRelSpan,
+        origin: IirInstId,
     ) -> !DriverErr FlowValId {
         let ty = self.ty_u64.*;
         let lo = self.emit_const_int(rid, ty, first.as(u64), span);
@@ -619,22 +630,41 @@ impl:loops FlowLowerer {
                         } else {
                             FlowCmpKind.ult
                         }
-                        let cond = self.emit_scalar_cmp(parent, op, self.ty_bool.*, raw, pivot, span, origin);
+                        let cond =
+                            self.emit_scalar_cmp(parent, op, self.ty_bool.*, raw, pivot, span, origin);
                         arm = self.alloc_child_region(parent, .gamma);
                         let rest = self.alloc_child_region(parent, .gamma);
                         path.push(PrefixBranch { parent: parent, condition: cond, arm: arm, rest: rest });
                         parent = rest;
                     }
-                    self.lower_decision_rec(
-                        arm, sw, edge.target, subject_val, subject_term, merge_slot, handled_slot,
-                        subj_base, span, origin,
-                    )!;
+                    self
+                        .lower_decision_rec(
+                            arm,
+                            sw,
+                            edge.target,
+                            subject_val,
+                            subject_term,
+                            merge_slot,
+                            handled_slot,
+                            subj_base,
+                            span,
+                            origin,
+                        )!;
                 }
+
                 -- Children must be complete before we merge their state.
                 while path.pop() is branch? do {
-                    let _ = self.emit_gamma_branch(
-                        branch.parent, branch.condition, branch.arm, branch.rest, true, span, origin,
-                    )!;
+                    let _ =
+                        self
+                            .emit_gamma_branch(
+                                branch.parent,
+                                branch.condition,
+                                branch.arm,
+                                branch.rest,
+                                true,
+                                span,
+                                origin,
+                            )!;
                 }
                 return;
             }
@@ -698,6 +728,7 @@ impl:loops FlowLowerer {
             } else {
                 edge.tag
             }
+
             -- Error rows use a separate ABI label mapping. Bound the
             -- number of extra range tests on large sparse switches.
             var next = k + 1usize;
@@ -2150,12 +2181,11 @@ test wave29e_variant_pattern_view_match_if_and_let_e2e {
         let reply = eng.execute_semantic(.run_cmd, req).unwrap();
         if not reply.diagnostics.is_empty() {
             let d = reply.diagnostics[0usize];
-            eprintln("mode={} [E{}] {}", mode, d.code.*.number, d.message.as_str()).unwrap();
+            eprintln("mode={} [E{}] {}", mode, d.code.*.number, d.message.as_str());
             std.panic.panic("wave29e diagnostics");
         }
         if reply.exit_code != 42i32 {
-            eprintln("mode={} exit_code={} payload={}", mode, reply.exit_code, reply.payload.as_str())
-                .unwrap();
+            eprintln("mode={} exit_code={} payload={}", mode, reply.exit_code, reply.payload.as_str());
             std.panic.panic("wave29e runtime mismatch");
         }
     }

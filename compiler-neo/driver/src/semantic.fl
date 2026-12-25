@@ -1922,7 +1922,7 @@ fn process(
             }
             fc = fresh_fc;
             if maybe_bindings is b? do {
-                b.* = codegen.Bindings {};
+                b.* = codegen.Bindings {}
             }
             expansions.clear();
             diags.clear();
@@ -1981,7 +1981,11 @@ fn process(
                     discard_bodies,
                     maybe_bindings,
                     expansions.ref,
-                    .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
+                    .revision = if checkable and cmd == .check_cmd and state.is_some() {
+                        edit.ref
+                    } else {
+                        null
+                    },
                     .keep_sources = use_p13_stack,
                     .prof = prof.ref,
                     .inc_ctx = maybe_inc_ctx,
@@ -2441,7 +2445,10 @@ fn cleanup_upstream_fixture(root: str) {
     std.fs.read_dir(cache.as_str()) match {
         entries! => {
             for i in 0usize..entries.len() {
-                let p = join_paths(cache.as_str(), entries[i].file_name());
+                let name = entries[i].file_name()! {
+                    _ => continue,
+                }
+                let p = join_paths(cache.as_str(), name);
                 std.fs.remove_file(p.as_str())! {
                     _ => {},
                 }
@@ -2478,14 +2485,10 @@ fn assert_ok_response(res: *DriverResponse, label: str) {
                     res.exit_code.*,
                     d.code.*.number,
                     d.message.as_str(),
-                )! {
-                _ => {},
-            }
+                );
             std.panic.panic("upstream cache response returned diagnostics");
         }
-        std.fmt.eprintln("{}: exit={} (no diagnostics)", label, res.exit_code.*)! {
-            _ => {},
-        }
+        std.fmt.eprintln("{}: exit={} (no diagnostics)", label, res.exit_code.*);
         std.panic.panic("upstream cache response failed");
     }
 }
@@ -2507,7 +2510,7 @@ test upstream_cache_publishes_mounts_and_skips_upstream_elaboration {
     var has_flres = false;
     let entries = std.fs.read_dir(cache.as_str()).unwrap();
     for i in 0usize..entries.len() {
-        let name = entries[i].file_name();
+        let name = entries[i].file_name().unwrap();
         if name.ends_with(".up.flimg") {
             has_flimg = true;
         } else if name.ends_with(".up.flres") {
@@ -2743,7 +2746,10 @@ test upstream_cache_with_upstream_derives_builds_and_tests_natively {
     std.fs.read_dir(out_dir.as_str()) match {
         entries! => {
             for i in 0usize..entries.len() {
-                let p = join_paths(out_dir.as_str(), entries[i].file_name());
+                let name = entries[i].file_name()! {
+                    _ => continue,
+                }
+                let p = join_paths(out_dir.as_str(), name);
                 std.fs.remove_file(p.as_str())! {
                     _ => {},
                 }
@@ -2928,7 +2934,10 @@ test upstream_cache_mounted_specialization_of_private_methods_and_inline_if {
     std.fs.read_dir(out_dir.as_str()) match {
         entries! => {
             for i in 0usize..entries.len() {
-                let p = join_paths(out_dir.as_str(), entries[i].file_name());
+                let name = entries[i].file_name()! {
+                    _ => continue,
+                }
+                let p = join_paths(out_dir.as_str(), name);
                 std.fs.remove_file(p.as_str())! {
                     _ => {},
                 }
@@ -3249,7 +3258,10 @@ test upstream_cache_mounted_stateless_allocator_with_capacity_reserve_slow_and_d
     std.fs.read_dir(out_dir.as_str()) match {
         entries! => {
             for i in 0usize..entries.len() {
-                let p = join_paths(out_dir.as_str(), entries[i].file_name());
+                let name = entries[i].file_name()! {
+                    _ => continue,
+                }
+                let p = join_paths(out_dir.as_str(), name);
                 std.fs.remove_file(p.as_str())! {
                     _ => {},
                 }
@@ -3370,7 +3382,7 @@ test upstream_cache_reads_templates_only_on_demand {
     let entries = std.fs.read_dir(cache.as_str()).unwrap();
     var inspected = false;
     for i in 0usize..entries.len() {
-        let name = entries[i].file_name();
+        let name = entries[i].file_name().unwrap();
         continue while not name.ends_with(".up.flres");
         inspected = true;
         let path = join_paths(cache.as_str(), name);

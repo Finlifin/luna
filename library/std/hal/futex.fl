@@ -1,0 +1,78 @@
+{-
+    Zero-`libc` Linux Futex & Spin-Hint HAL (`std.hal.futex`).
+
+    Powers `Mutex`, `RwLock`, `Condvar`, `OnceLock`, `Barrier`, `Semaphore`,
+    thread parking, and STM `retry()` with direct kernel `FUTEX_WAIT_PRIVATE` /
+    `FUTEX_WAKE_PRIVATE` syscalls and clamped `i64` `Timespec` conversion so
+    large `Duration` values never wrap negative into `-EINVAL`.
+-}
+use asm.x86.X86;
+use hal.linux;
+use sync.atomics.AtomicU32;
+use time.duration.Duration;
+
+const FUTEX_WAKE_MAX: u32 = 2147483647u32;
+const ETIMEDOUT_ERR: i64 = -110i64;
+const MAX_TIMESPEC_SECS_U64: u64 = 9223372036854775807u64;
+const MAX_TIMESPEC_SECS_I64: i64 = 9223372036854775807i64;
+
+pub pure fn clamp_duration_timespec(dur: Duration) -> linux.Timespec {
+    let raw_secs = dur.as_secs();
+    let secs: i64 = if raw_secs > MAX_TIMESPEC_SECS_U64 { MAX_TIMESPEC_SECS_I64 } else { raw_secs.as(i64) }
+    let raw_nanos = dur.subsec_nanos();
+    let nanos: i64 = if raw_nanos >= 1000000000u32 { 999999999i64 } else { raw_nanos.as(i64) }
+    linux.Timespec.new(secs, nanos)
+}
+
+pub fn cpu_spin_hint() {
+    inline if build.target.is_arch(.x86_64) {
+        unsafe {
+            X86.pause'intrinsic();
+        }
+    }
+}
+
+pub fn futex_wait(atom: *AtomicU32, expected: u32) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) }
+        let _ = unsafe { linux.sys_futex(addr, linux.FUTEX_WAIT_PRIVATE, expected, 0usize, 0usize, 0u32) }
+    } else {
+        let _ = atom;
+        let _ = expected;
+        cpu_spin_hint();
+    }
+}
+
+{- Returns `true` if the wait timed out (`-ETIMEDOUT`), `false` otherwise. -}
+pub fn futex_wait_timeout(atom: *AtomicU32, expected: u32, dur: Duration) -> bool {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) }
+        var ts = clamp_duration_timespec(dur);
+        let ts_addr = unsafe { builtin.mem.ptr_addr(ts.ref) }
+        let rc = unsafe { linux.sys_futex(addr, linux.FUTEX_WAIT_PRIVATE, expected, ts_addr, 0usize, 0u32) }
+        rc == ETIMEDOUT_ERR
+    } else {
+        let _ = atom;
+        let _ = expected;
+        let _ = dur;
+        true
+    }
+}
+
+pub fn futex_wake_one(atom: *AtomicU32) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) }
+        let _ = unsafe { linux.sys_futex(addr, linux.FUTEX_WAKE_PRIVATE, 1u32, 0usize, 0usize, 0u32) }
+    } else {
+        let _ = atom;
+    }
+}
+
+pub fn futex_wake_all(atom: *AtomicU32) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) }
+        let _ = unsafe { linux.sys_futex(addr, linux.FUTEX_WAKE_PRIVATE, FUTEX_WAKE_MAX, 0usize, 0usize, 0u32) }
+    } else {
+        let _ = atom;
+    }
+}

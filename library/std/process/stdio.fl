@@ -1,0 +1,264 @@
+{-
+    Subprocess stdio configuration (`Stdio`), exit status (`ExitStatus`),
+    owned pipe handles (`ChildStdin`, `ChildStdout`, `ChildStderr`), and
+    captured `Output` buffer.
+-}
+use builtin.OptionCase;
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.text.Utf8Err;
+use collections.slice.Slice;
+use collections.vec.Vec;
+use fs.file.File;
+use hal.fd.OwnedFd;
+use io.errors.IoErr;
+use io.reader.Reader;
+use io.writer.Write;
+use mem.allocator.{Allocator, DefaultAllocator}
+
+-- ── Stdio Configuration ──────────────────────────────────────────────────────
+{- Configuration for a child process's standard I/O stream (`stdin`/`stdout`/`stderr`). -}
+pub enum Stdio {
+    inherit,
+    piped,
+    null_io,
+}
+
+derive Clone, Copy, Eq, Debug for Stdio;
+
+impl Stdio {
+    pub pure fn inherited() -> Self = Stdio.inherit;
+
+    pub pure fn make_pipe() -> Self = Stdio.piped;
+
+    pub pure fn null_stream() -> Self = Stdio.null_io;
+}
+
+-- ── ExitStatus ───────────────────────────────────────────────────────────────
+{- Result status returned by a terminated child process (POSIX wait status). -}
+pub struct ExitStatus {
+    raw_status: i32,
+}
+
+derive Clone, Copy, Eq for ExitStatus;
+
+impl ExitStatus {
+    pub pure fn from_raw(raw_status: i32) -> Self = ExitStatus { raw_status: raw_status }
+
+    pub pure fn into_raw(self) -> i32 = self.raw_status;
+
+    pub pure fn success(self) -> bool = self.raw_status == 0i32;
+
+    pub pure fn code(self) -> ?i32 {
+        let sig = builtin.math.bit_and(self.raw_status, 0x7Fi32);
+        return null while sig != 0i32;
+        builtin.math.bit_and(builtin.math.wrapping_shr(self.raw_status'bitvec.as(u32), 8u32)'bitvec.as(i32), 0xFFi32)
+    }
+
+    pub pure fn signal(self) -> ?i32 {
+        let sig = builtin.math.bit_and(self.raw_status, 0x7Fi32);
+        return null while sig == 0i32 or sig == 0x7Fi32;
+        sig
+    }
+}
+
+impl Debug for ExitStatus {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("ExitStatus(")!;
+        self.raw_status.as(Display).fmt(output)!;
+        output.write_byte(41u8)
+    }
+}
+
+impl Display for ExitStatus {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let _ = format;
+        self.*.code() match {
+            c? => {
+                output.write_str("exit status: ")!;
+                c.as(Display).fmt(output)
+            },
+            null =>
+                self.*.signal() match {
+                    s? => {
+                        output.write_str("signal: ")!;
+                        s.as(Display).fmt(output)
+                    },
+                    null => {
+                        output.write_str("raw status: ")!;
+                        self.raw_status.as(Display).fmt(output)
+                    },
+                },
+        }
+    }
+}
+
+-- ── Child Pipe Handles (`OptionCase`-compact 4B via `File` -> `OwnedFd`) ─────
+{- Owned write end of a spawned child process's standard input pipe. -}
+pub struct ChildStdin {
+    inner: File,
+}
+
+unsafe impl OptionCase for ChildStdin {
+    pure fn option_case_is_some(*self) -> bool = self.inner.option_case_is_some();
+
+    unsafe fn option_case_null() -> Self = ChildStdin { inner: unsafe { File.option_case_null() } }
+}
+
+impl ChildStdin {
+    pub pure fn from_owned_fd(fd: OwnedFd) -> Self = ChildStdin { inner: File.from_owned_fd(fd) }
+
+    pub fn into_owned_fd(self) -> OwnedFd = self.inner.into_owned_fd();
+
+    pub fn as_raw_fd(*self) -> i32 = self.inner.as_raw_fd();
+
+    pub fn into_raw_fd(self) -> i32 = self.inner.into_raw_fd();
+
+    pub fn close(self) -> !IoErr void = self.inner.close();
+
+    pub fn write_str(*self, text: str) -> !IoErr void = self.inner.as(ByteWriter).write_str(text);
+
+    pub fn write_slice(*self, data: Slice<u8>) -> !IoErr usize = self.inner.as(Write).write_slice(data);
+
+    pub fn write_all_slice(*self, data: Slice<u8>) -> !IoErr void = self.inner.as(Write).write_all_slice(data);
+}
+
+impl ByteWriter for ChildStdin {
+    assoc Err: Type = IoErr;
+
+    fn write_byte(*self, byte: u8) -> !IoErr void = self.inner.as(ByteWriter).write_byte(byte);
+
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !IoErr void = self.inner.as(ByteWriter).write_raw_bytes(src, len);
+
+    fn write_str(*self, text: str) -> !IoErr void = self.inner.as(ByteWriter).write_str(text);
+}
+
+impl Write for ChildStdin {
+    assoc Err: Type = IoErr;
+
+    fn write_slice(*self, buf: Slice<u8>) -> !IoErr usize = self.inner.as(Write).write_slice(buf);
+
+    fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void = self.inner.as(Write).write_all_slice(buf);
+}
+
+{- Owned read end of a spawned child process's standard output pipe. -}
+pub struct ChildStdout {
+    inner: File,
+}
+
+unsafe impl OptionCase for ChildStdout {
+    pure fn option_case_is_some(*self) -> bool = self.inner.option_case_is_some();
+
+    unsafe fn option_case_null() -> Self = ChildStdout { inner: unsafe { File.option_case_null() } }
+}
+
+impl ChildStdout {
+    pub pure fn from_owned_fd(fd: OwnedFd) -> Self = ChildStdout { inner: File.from_owned_fd(fd) }
+
+    pub fn into_owned_fd(self) -> OwnedFd = self.inner.into_owned_fd();
+
+    pub fn as_raw_fd(*self) -> i32 = self.inner.as_raw_fd();
+
+    pub fn into_raw_fd(self) -> i32 = self.inner.into_raw_fd();
+
+    pub fn close(self) -> !IoErr void = self.inner.close();
+
+    pub fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize = self.inner.as(Reader).read_slice(buf);
+}
+
+impl Reader for ChildStdout {
+    assoc Err: Type = IoErr;
+
+    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize = self.inner.as(Reader).read_slice(buf);
+
+    fn read_byte(*self) -> !IoErr ?u8 = self.inner.as(Reader).read_byte();
+}
+
+{- Owned read end of a spawned child process's standard error pipe. -}
+pub struct ChildStderr {
+    inner: File,
+}
+
+unsafe impl OptionCase for ChildStderr {
+    pure fn option_case_is_some(*self) -> bool = self.inner.option_case_is_some();
+
+    unsafe fn option_case_null() -> Self = ChildStderr { inner: unsafe { File.option_case_null() } }
+}
+
+impl ChildStderr {
+    pub pure fn from_owned_fd(fd: OwnedFd) -> Self = ChildStderr { inner: File.from_owned_fd(fd) }
+
+    pub fn into_owned_fd(self) -> OwnedFd = self.inner.into_owned_fd();
+
+    pub fn as_raw_fd(*self) -> i32 = self.inner.as_raw_fd();
+
+    pub fn into_raw_fd(self) -> i32 = self.inner.into_raw_fd();
+
+    pub fn close(self) -> !IoErr void = self.inner.close();
+
+    pub fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize = self.inner.as(Reader).read_slice(buf);
+}
+
+impl Reader for ChildStderr {
+    assoc Err: Type = IoErr;
+
+    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize = self.inner.as(Reader).read_slice(buf);
+
+    fn read_byte(*self) -> !IoErr ?u8 = self.inner.as(Reader).read_byte();
+}
+
+-- ── Output ───────────────────────────────────────────────────────────────────
+{- Captured exit status, stdout bytes, and stderr bytes of a finished child process. -}
+pub struct Output
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub status: ExitStatus,
+    pub stdout: Vec<u8, .A = A, .allocator = allocator>,
+    pub stderr: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+impl Output<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn exit_status(*self) -> ExitStatus = self.status.*;
+
+    pub fn stdout_bytes(*self) -> &self.stdout.buffer() Slice<u8> = self.stdout.as_slice();
+
+    pub fn stderr_bytes(*self) -> &self.stderr.buffer() Slice<u8> = self.stderr.as_slice();
+
+    pub fn stdout_str(*self) -> &self.stdout.buffer() !Utf8Err str {
+        let slice = self.stdout.as_slice();
+        builtin.text.validate_utf8(slice)!;
+        return "" while slice.is_empty();
+        unsafe { builtin.mem.borrow_str<u8>(slice.as_ptr(), slice.as_addr(), slice.len()) }
+    }
+
+    pub fn stderr_str(*self) -> &self.stderr.buffer() !Utf8Err str {
+        let slice = self.stderr.as_slice();
+        builtin.text.validate_utf8(slice)!;
+        return "" while slice.is_empty();
+        unsafe { builtin.mem.borrow_str<u8>(slice.as_ptr(), slice.as_addr(), slice.len()) }
+    }
+}
+
+impl Debug for Output<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("Output { status: ")!;
+        self.status.as(Debug).write_debug(output)!;
+        output.write_str(", stdout_len: ")!;
+        self.stdout.len().as(Display).fmt(output)!;
+        output.write_str(", stderr_len: ")!;
+        self.stderr.len().as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}

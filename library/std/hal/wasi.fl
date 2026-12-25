@@ -1,34 +1,38 @@
 {-
-    WASI Platform Abstraction Layer (`std.sys.wasi`).
-    Supports `wasm32-wasip1` (`wasm32-wasi`) and `wasm64-wasip1` (`wasm64-wasi`)
-    via standard C-ABI `wasi-libc` bindings (`^attrs.abi(.c)`).
+    WASI (`wasi_snapshot_preview1` / `wasi-libc`) HAL (`std.hal.wasi`).
+
+    Supports `wasm32-wasip1` and `wasm64-wasip1`.
+    - Binds `__wasi_clock_time_get` directly with distinct `WASI_CLOCKID_REALTIME` (0)
+      and `WASI_CLOCKID_MONOTONIC` (1), fixing the previous non-monotonic
+      `gettimeofday` aliasing bug in `monotonic_now()`.
+    - Binds `__wasi_random_get` directly for cryptographic randomness.
+    - Eliminates `+` flag combinations via `std.hal.flags.OpenFlags` bitwise OR.
 -}
 use builtin.text.str_data_addr;
+use hal.fd.{OwnedFd, RawFd}
 use io.errors.IoErr;
 use mem.allocator.AllocErr;
 
-pub pure comptime fn os_page_size() -> usize {
-    65536usize
-}
+pub pure comptime fn os_page_size() -> usize = 65536usize;
 
-const WASI_O_WRONLY: i32 = 1;
-const WASI_O_RDWR: i32 = 2;
-const WASI_O_CREAT: i32 = 16;
-const WASI_O_TRUNC: i32 = 32;
-const WASI_O_APPEND: i32 = 64;
+pub const WASI_CLOCKID_REALTIME: u32 = 0u32;
+pub const WASI_CLOCKID_MONOTONIC: u32 = 1u32;
 
 mod c {
-    ^attrs.abi(.c)
-    pub struct WasiTimeval {
-        tv_sec: i64,
-        tv_usec: isize,
-    }
-
     ^attrs.abi(.c)
     pub struct WasiTimespec {
         tv_sec: i64,
         tv_nsec: isize,
     }
+
+    ^attrs.abi(.c)
+    pub unsafe fn __wasi_clock_time_get(id: u32, precision: u64, time: *u64) -> u16;
+
+    ^attrs.abi(.c)
+    pub unsafe fn __wasi_random_get(buf: usize, buf_len: usize) -> u16;
+
+    ^attrs.abi(.c)
+    pub unsafe fn __wasi_sched_yield() -> u16;
 
     ^attrs.abi(.c)
     pub unsafe fn write(fd: i32, buf: usize, count: usize) -> isize;
@@ -70,13 +74,7 @@ mod c {
     pub unsafe fn getenv(name: usize) -> usize;
 
     ^attrs.abi(.c)
-    pub unsafe fn sched_yield() -> i32;
-
-    ^attrs.abi(.c)
-    pub unsafe fn gettimeofday(tv: *WasiTimeval, tz: usize) -> i32;
-
-    ^attrs.abi(.c)
-    pub unsafe fn nanosleep(req: *WasiTimespec, rem: usize) -> i32;
+    pub unsafe fn nanosleep(req: *WasiTimespec, rem: *WasiTimespec) -> i32;
 
     ^attrs.abi(.c)
     pub unsafe fn posix_memalign(memptr: *usize, alignment: usize, size: usize) -> i32;
@@ -93,88 +91,79 @@ mod c {
 
 unsafe fn fill_cstr_buf(s: str, buf_addr: usize, buf_cap: usize) -> !IoErr usize {
     let n = s.byte_length().as(usize);
-    if n >= buf_cap {
-        return error IoErr.Os(36);
-    }
+    return error IoErr.Os(36i64) while n >= buf_cap;
     let src = str_data_addr(s);
-    var i: usize = 0usize;
-    while i < n {
+    for i in 0usize..n {
         let b = builtin.mem.raw_read(u8, src +% i);
-        if b == 0u8 {
-            return error IoErr.Os(22);
-        }
+        return error IoErr.Os(22i64) while b == 0u8;
         builtin.mem.raw_write(buf_addr +% i, b);
-        i = i + 1usize;
     }
     builtin.mem.raw_write(buf_addr +% n, 0u8);
     n
 }
 
-pub fn stdin_handle() -> i64 {
-    0
+fn wasi_clock_now(clock_id: u32) -> Tuple<u64, u32> {
+    var ns_total: u64 = 0u64;
+    let rc = unsafe { c.__wasi_clock_time_get(clock_id, 1000u64, ns_total.ref) }
+    return (0u64, 0u32) while rc != 0u16;
+    let secs = ns_total / 1000000000u64;
+    let nanos = (ns_total % 1000000000u64).as(u32);
+    (secs, nanos)
 }
 
-pub fn stdout_handle() -> i64 {
-    1
-}
+pub fn stdin_handle() -> i64 = 0i64;
 
-pub fn stderr_handle() -> i64 {
-    2
-}
+pub fn stdout_handle() -> i64 = 1i64;
+
+pub fn stderr_handle() -> i64 = 2i64;
 
 pub unsafe fn write_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
-    if count == 0usize {
-        return 0usize;
-    }
+    return 0usize while count == 0usize;
     let n = c.write(handle.as(i32), addr, count);
-    if n < 0isize {
-        return error IoErr.Os(5);
-    }
+    return error IoErr.Os(5i64) while n < 0isize;
     n.as(usize)
 }
 
 pub unsafe fn read_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
-    if count == 0usize {
-        return 0usize;
-    }
+    return 0usize while count == 0usize;
     let n = c.read(handle.as(i32), addr, count);
-    if n < 0isize {
-        return error IoErr.Os(5);
-    }
+    return error IoErr.Os(5i64) while n < 0isize;
     n.as(usize)
 }
 
 pub fn open_file(_path: str, _read_flag: bool, _write_flag: bool, _create_flag: bool, _truncate_flag: bool, _append_flag: bool) -> !IoErr i64 {
-    -- Opening paths under WASI requires a preopened directory descriptor (`openat`).
-    error IoErr.Os(38)
+    -- Opening paths under WASI requires a preopened directory capability (`path_open`).
+    error IoErr.Os(38i64)
 }
 
 pub fn close_handle(handle: i64) -> !IoErr void {
-    if handle < 0 {
-        return;
-    }
-    if unsafe { c.close(handle.as(i32)) } < 0 {
-        return error IoErr.Os(9);
+    return while handle < 0i64;
+    if unsafe { c.close(handle.as(i32)) } < 0i32 {
+        return error IoErr.Os(9i64);
     }
 }
 
+pub fn dup_cloexec(_fd: RawFd) -> !IoErr OwnedFd {
+    error IoErr.Os(38i64)
+}
+
 pub fn flush_handle(handle: i64) -> !IoErr void {
-    if unsafe { c.fsync(handle.as(i32)) } < 0 {
-        return error IoErr.Os(5);
+    if unsafe { c.fsync(handle.as(i32)) } < 0i32 {
+        return error IoErr.Os(5i64);
     }
 }
 
 pub fn seek_handle(handle: i64, offset: i64, whence: i32) -> !IoErr u64 {
     let r = unsafe { c.lseek(handle.as(i32), offset, whence) }
-    if r < 0 {
-        return error IoErr.Os(29);
-    }
+    return error IoErr.Os(29i64) while r < 0i64;
     r.as(u64)
 }
 
 pub fn set_file_len(handle: i64, size: u64) -> !IoErr void {
-    if unsafe { c.ftruncate(handle.as(i32), size.as(i64)) } < 0 {
-        return error IoErr.Os(22);
+    let signed = size'bitvec.as(i64);
+    return error IoErr.Os(22i64) while signed < 0i64;
+    if unsafe { c.ftruncate(handle.as(i32), signed) } < 0i32 {
+        return error IoErr.Os(22i64);
     }
 }
 
@@ -182,8 +171,8 @@ pub fn unlink_file(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
     let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
-    if unsafe { c.unlink(buf_addr) } < 0 {
-        return error IoErr.Os(2);
+    if unsafe { c.unlink(buf_addr) } < 0i32 {
+        return error IoErr.Os(2i64);
     }
 }
 
@@ -191,8 +180,8 @@ pub fn create_dir(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
     let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
-    if unsafe { c.mkdir(buf_addr, 493u32) } < 0 {
-        return error IoErr.Os(17);
+    if unsafe { c.mkdir(buf_addr, 493u32) } < 0i32 {
+        return error IoErr.Os(17i64);
     }
 }
 
@@ -200,8 +189,8 @@ pub fn remove_dir(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
     let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
-    if unsafe { c.rmdir(buf_addr) } < 0 {
-        return error IoErr.Os(2);
+    if unsafe { c.rmdir(buf_addr) } < 0i32 {
+        return error IoErr.Os(2i64);
     }
 }
 
@@ -212,19 +201,15 @@ pub fn rename_path(from: str, to: str) -> !IoErr void {
     let to_addr = unsafe { builtin.mem.ptr_addr(to_buf.as_mut_ptr()) }
     let _ = unsafe { fill_cstr_buf(from, from_addr, 4096usize) }!;
     let _ = unsafe { fill_cstr_buf(to, to_addr, 4096usize) }!;
-    if unsafe { c.rename(from_addr, to_addr) } < 0 {
-        return error IoErr.Os(2);
+    if unsafe { c.rename(from_addr, to_addr) } < 0i32 {
+        return error IoErr.Os(2i64);
     }
 }
 
 pub unsafe fn alloc_pages(bytes: usize) -> !AllocErr usize {
-    if bytes == 0usize {
-        return error AllocErr.InvalidLayout;
-    }
+    return error AllocErr.InvalidLayout while bytes == 0usize;
     let addr = heap_alloc(bytes, os_page_size());
-    if addr == 0usize {
-        return error AllocErr.OutOfMemory;
-    }
+    return error AllocErr.OutOfMemory while addr == 0usize;
     addr
 }
 
@@ -242,9 +227,7 @@ pub unsafe fn heap_alloc(size: usize, align: usize) -> usize {
     }
     var out: usize = 0usize;
     let rc = c.posix_memalign(out.ref, align, eff_size);
-    if rc != 0 {
-        return 0usize;
-    }
+    return 0usize while rc != 0i32;
     out
 }
 
@@ -254,50 +237,34 @@ pub unsafe fn heap_dealloc(addr: usize, _size: usize, _align: usize) {
     }
 }
 
-pub fn pid() -> u32 {
-    1u32
-}
+pub fn pid() -> u32 = 1u32;
 
-pub fn exit(code: i32) -> NoReturn {
-    unsafe { c._exit(code) }
-}
+pub fn exit(code: i32) -> NoReturn = unsafe { c._exit(code) }
 
 pub fn yield_now() {
-    let _ = unsafe { c.sched_yield() }
+    let _ = unsafe { c.__wasi_sched_yield() }
 }
 
 pub fn sleep_ns(secs: u64, nanos: u32) {
-    var req = c.WasiTimespec { tv_sec: secs.as(i64), tv_nsec: nanos.as(isize) }
-    let _ = unsafe { c.nanosleep(req.ref, 0usize) }
+    let max_sec: u64 = 9223372036854775807u64;
+    let clamped = if secs > max_sec { max_sec } else { secs }
+    var req = c.WasiTimespec { tv_sec: clamped.as(i64), tv_nsec: (nanos % 1000000000u32).as(isize) }
+    var rem = c.WasiTimespec { tv_sec: 0i64, tv_nsec: 0isize }
+    let _ = unsafe { c.nanosleep(req.ref, rem.ref) }
 }
 
-pub fn monotonic_now() -> Tuple<u64, u32> {
-    realtime_now()
-}
+pub fn monotonic_now() -> Tuple<u64, u32> = wasi_clock_now(WASI_CLOCKID_MONOTONIC);
 
-pub fn realtime_now() -> Tuple<u64, u32> {
-    var tv = c.WasiTimeval { tv_sec: 0i64, tv_usec: 0isize }
-    if unsafe { c.gettimeofday(tv.ref, 0usize) } != 0 or tv.tv_sec < 0 {
-        return (0u64, 0u32);
-    }
-    let nanos = (tv.tv_usec.as(u64) * 1000u64).as(u32);
-    (tv.tv_sec.as(u64), nanos)
-}
+pub fn realtime_now() -> Tuple<u64, u32> = wasi_clock_now(WASI_CLOCKID_REALTIME);
 
 pub unsafe fn getcwd(buf_addr: usize, cap: usize) -> !IoErr usize {
-    if cap == 0usize {
-        return error IoErr.Os(22);
-    }
+    return error IoErr.Os(22i64) while cap == 0usize;
     let res = c.getcwd(buf_addr, cap);
-    if res == 0usize {
-        return error IoErr.Os(38);
-    }
+    return error IoErr.Os(38i64) while res == 0usize;
     var len: usize = 0usize;
     while len < cap {
-        if builtin.mem.raw_read(u8, buf_addr +% len) == 0u8 {
-            return len;
-        }
-        len = len + 1usize;
+        return len while builtin.mem.raw_read(u8, buf_addr +% len) == 0u8;
+        len += 1usize;
     }
     len
 }
@@ -306,8 +273,8 @@ pub fn chdir(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
     let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
-    if unsafe { c.chdir(buf_addr) } < 0 {
-        return error IoErr.Os(2);
+    if unsafe { c.chdir(buf_addr) } < 0i32 {
+        return error IoErr.Os(2i64);
     }
 }
 
@@ -319,17 +286,22 @@ pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
         error _ => return null,
     }
     let val_addr = c.getenv(name_addr);
-    if val_addr == 0usize {
-        return null;
-    }
+    return null while val_addr == 0usize;
     var len: usize = 0usize;
     while len < cap {
         let b = builtin.mem.raw_read(u8, val_addr +% len);
-        if b == 0u8 {
-            return len;
-        }
+        return len while b == 0u8;
         builtin.mem.raw_write(buf_addr +% len, b);
-        len = len + 1usize;
+        len += 1usize;
     }
-    null
+    if builtin.mem.raw_read(u8, val_addr +% len) == 0u8 { len } else { null }
+}
+
+pub unsafe fn getrandom_into(buf_addr: usize, len: usize) -> !IoErr void {
+    return while len == 0usize;
+    return error IoErr.Os(22i64) while buf_addr == 0usize;
+    let rc = c.__wasi_random_get(buf_addr, len);
+    if rc != 0u16 {
+        return error IoErr.Os(rc.as(i64));
+    }
 }

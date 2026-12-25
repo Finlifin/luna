@@ -29,6 +29,7 @@ pub const UMBRELLA = {
         "ordered_map",
         "persistent_collections",
         "rollback_kit",
+        "stm_kit",
         "union_find",
         "incremental",
         "parallel_kit",

@@ -25,9 +25,7 @@ fn assert_snapshot(name: str, actual: str, implicit __file__: str) {
     }
     if not snapshot.matches_snapshot() {
         let diff = snapshot.unified();
-        eprintln("{}", diff.as_str())! {
-            _ => std.panic.panic("write diff"),
-        }
+        eprintln("{}", diff.as_str());
         std.panic.panic("snapshot mismatch");
     }
 }

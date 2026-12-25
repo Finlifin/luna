@@ -92,10 +92,10 @@ fn read_reference(path: str, inputs: Digest256) -> !FlimgErr ?Digest256 {
         .Os(2i64) => return null,
         _ => return error FlimgErr.IoFailed,
     }
-    let size = file.stat_raw()! {
+    let meta = file.metadata()! {
         _ => return error FlimgErr.IoFailed,
     }
-    return error FlimgErr.InvalidRecord while size.size() != 64i64;
+    return error FlimgErr.InvalidRecord while meta.len() != 64u64;
     var bytes = Vec<u8>.with_capacity(64usize);
     file.read_exact(bytes.ref, 64usize)! {
         _ => return error FlimgErr.IoFailed,
@@ -141,6 +141,7 @@ pub fn evict_mounted_entry(fc: *Fcu, dir: str, inputs: Digest256) -> !FlimgErr v
     let count = fc.mounted_images.len();
     return error FlimgErr.InvalidRecord while count == 0usize;
     let target = fc.mounted_images[count - 1usize].header.package_merkle.*;
+
     -- Do not evict an import or a replacement published by another writer.
     return while read_reference(reference(dir, inputs).as_str(), inputs)! != target;
     evict(dir, inputs, target)

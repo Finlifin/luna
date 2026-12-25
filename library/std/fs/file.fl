@@ -1,114 +1,158 @@
+use builtin.OptionCase;
 use builtin.fmt.ByteWriter;
 use collections.slice.Slice;
 use collections.vec.Vec;
+use hal;
+use hal.fd.{BorrowedFd, OwnedFd, RawFd}
+use hal.flags.OpenFlags;
 use io.errors.{IoErr, check}
 use io.reader.Reader;
 use io.vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd}
 use io.writer.{Write, read_byte_handle, write_all_raw_handle, write_all_str_handle, write_byte_handle}
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
-use std.os.linux;
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_domain_alloc}
+use path.path.{AsPath, OsPathBytes}
 use string.string.{String, Utf8Err}
-use sys;
 
-{- File owns one OS handle/descriptor. Drop closes it once; close reports errors
-   and retires ownership even on failure. Works across Linux, macOS, Unix, and Windows. -}
-pub struct File {
-    handle: i64,
-}
+{-
+    Owned OS file handle (`std.fs.File`) wrapping 4-byte `std.hal.fd.OwnedFd`.
 
-impl Drop for File {
-    fn drop(*self) {
-        if self.handle.* >= 0 {
-            let _ = sys.close_handle(self.handle.*);
-            self.handle.* = -1;
+    - Compact layout: `Type.size_of(File) == 4usize` and `Type.size_of(?File) == 4usize`
+      via `OptionCase` niche propagation from `OwnedFd`.
+    - Structural `Drop` closes the descriptor once on scope exit; by-value
+      `close(self) -> !IoErr void` closes explicitly and reports errors.
+    - All filesystem entrypoints accept any `P :- std.path.AsPath`, preserving
+      non-UTF-8 OS path bytes losslessly on Unix/Linux.
+-}
+const PATH_BUF_CAP: usize = 4096usize;
+
+pub unsafe fn copy_os_path_to_cstr(path: OsPathBytes, buf_addr: usize, buf_cap: usize) -> !IoErr usize {
+    let bytes = path.as_bytes();
+    let len = bytes.len();
+    return error IoErr.Os(36i64) while len + 1usize > buf_cap;
+    if len > 0usize {
+        let src = bytes.as_addr();
+        for i in 0usize..len {
+            let b = builtin.mem.raw_read(u8, src +% i);
+            return error IoErr.Os(22i64) while b == 0u8;
+            builtin.mem.raw_write(buf_addr +% i, b);
         }
     }
+    builtin.mem.raw_write(buf_addr +% len, 0u8);
+    len
+}
+
+pub fn open_os_path_at(dirfd: i32, path: OsPathBytes, flags: OpenFlags, mode: u32) -> !IoErr OwnedFd {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+        let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
+        let bits = flags.to_linux_bits();
+        while true {
+            let res = unsafe { hal.linux.sys_openat(dirfd, buf_addr, bits, mode) }
+            if res != hal.linux.interrupted {
+                let raw = check(res)!;
+                let raw_fd? = RawFd.try_from_raw(raw.as(i32)) else { return error IoErr.Os(9i64); }
+                return unsafe { OwnedFd.from_raw(raw_fd) }
+            }
+        }
+        error IoErr.Os(5i64)
+    } else {
+        let _ = dirfd;
+        let s = path.as_str()! {
+            _ => return error IoErr.Os(22i64),
+        }
+        hal.open_with_flags(s, flags, mode)
+    }
+}
+
+pub fn unlink_os_path_at(dirfd: i32, path: OsPathBytes, unlink_flags: i32) -> !IoErr void {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+        let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
+        let _ = check(unsafe { hal.linux.sys_unlinkat(dirfd, buf_addr, unlink_flags) })!;
+    } else {
+        let _ = dirfd;
+        let s = path.as_str()! {
+            _ => return error IoErr.Os(22i64),
+        }
+        if unlink_flags != 0i32 {
+            hal.remove_dir(s)!;
+        } else {
+            hal.unlink_file(s)!;
+        }
+    }
+}
+
+pub struct File {
+    fd: OwnedFd,
+}
+
+unsafe impl OptionCase for File {
+    pure fn option_case_is_some(*self) -> bool = self.fd.option_case_is_some();
+
+    unsafe fn option_case_null() -> Self = File { fd: unsafe { OwnedFd.option_case_null() } }
 }
 
 impl File {
-    pub unsafe fn from_raw_handle(handle: i64) -> Self {
-        File { handle: handle }
-    }
+    pub pure fn from_owned_fd(fd: OwnedFd) -> Self = File { fd: fd }
 
-    pub fn as_raw_handle(*self) -> i64 {
-        self.handle.*
-    }
+    pub pure fn into_owned_fd(self) -> OwnedFd = self.fd;
 
-    pub fn into_raw_handle(self) -> i64 {
-        let h = self.handle;
-        builtin.mem.forget(self);
-        h
-    }
+    pub fn as_fd(*self) -> &self BorrowedFd = self.fd.borrow();
 
     pub unsafe fn from_raw_fd(fd: i32) -> Self {
-        File { handle: fd.as(i64) }
+        File { fd: OwnedFd.from_raw(RawFd.from_raw_unchecked(fd)) }
     }
 
-    pub fn as_raw_fd(*self) -> i32 {
-        self.handle.*.as(i32)
+    pub fn as_raw_fd(*self) -> i32 = self.fd.as_raw_i32();
+
+    pub fn into_raw_fd(self) -> i32 = self.fd.into_raw().as_raw();
+
+    pub unsafe fn from_raw_handle(handle: i64) -> Self {
+        File { fd: OwnedFd.from_raw(RawFd.from_raw_unchecked(handle.as(i32))) }
     }
 
-    pub fn into_raw_fd(self) -> i32 {
-        let fd = self.handle.as(i32);
-        builtin.mem.forget(self);
-        fd
+    pub fn as_raw_handle(*self) -> i64 = self.fd.as_raw().as_i64();
+
+    pub fn into_raw_handle(self) -> i64 = self.fd.into_raw().as_i64();
+
+    pub fn try_clone(*self) -> !IoErr Self {
+        File { fd: self.fd.try_clone()! }
     }
 
-    pub fn open_with_flags(path: str, flags: i32, mode: u32) -> !IoErr Self {
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-            let result = check(linux.open_str(path, flags, mode))!;
-            File { handle: result }
-        } else {
-            let _ = mode;
-            let acc = builtin.math.bit_and(flags, 3);
-            let read_flag = acc == 0 or acc == 2;
-            let write_flag = acc == 1 or acc == 2;
-            let create_flag = builtin.math.bit_and(flags, linux.create) != 0;
-            let truncate_flag = builtin.math.bit_and(flags, linux.truncate) != 0;
-            let append_flag = builtin.math.bit_and(flags, linux.append) != 0;
-            let h = sys.open_file(path, read_flag, write_flag, create_flag, truncate_flag, append_flag)!;
-            File { handle: h }
-        }
+    pub fn open_with_flags(path: P, flags: OpenFlags, .mode: u32 = 438u32) -> !IoErr Self where P :- AsPath {
+        let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+        let fd = open_os_path_at(hal.linux.AT_FDCWD, os_bytes, flags, mode)!;
+        File { fd: fd }
     }
 
-    pub fn open_str(path: str) -> !IoErr Self {
-        let h = sys.open_file(path, true, false, false, false, false)!;
-        File { handle: h }
+    pub fn open(path: P) -> !IoErr Self where P :- AsPath {
+        File.open_with_flags(path, OpenFlags.read_only())
     }
 
-    pub fn create_str(path: str) -> !IoErr Self {
-        let h = sys.open_file(path, false, true, true, true, false)!;
-        File { handle: h }
+    pub fn create(path: P) -> !IoErr Self where P :- AsPath {
+        File.open_with_flags(path, OpenFlags.create_truncate())
     }
 
-    pub fn open() -> !IoErr Self where path: str {
-        File.open_str(path)
-    }
+    pub fn open_str(path: str) -> !IoErr Self = File.open(path);
 
-    pub fn create() -> !IoErr Self where path: str {
-        File.create_str(path)
-    }
+    pub fn create_str(path: str) -> !IoErr Self = File.create(path);
 
     pub fn sync_all(*self) -> !IoErr void {
-        sys.flush_handle(self.handle.*)
+        hal.flush_handle(self.as_raw_handle())
     }
 
     pub fn set_len(*self, size: u64) -> !IoErr void {
-        sys.set_file_len(self.handle.*, size)
+        hal.set_file_len(self.as_raw_handle(), size)
     }
 
     pub fn seek(*self, offset: i64, whence: i32) -> !IoErr u64 {
-        sys.seek_handle(self.handle.*, offset, whence)
-    }
-
-    pub fn stat_raw(*self) -> !IoErr linux.LinuxStat {
-        var st = linux.LinuxStat.zeroed();
-        let _ = check(unsafe { linux.fstat(self.handle.*.as(i32), st.ref) })!;
-        st
+        hal.seek_handle(self.as_raw_handle(), offset, whence)
     }
 
     pub fn write_all(*self) -> !IoErr void where text: str {
-        write_all_str_handle(self.handle.*, text)
+        write_all_str_handle(self.as_raw_handle(), text)
     }
 
     pub fn write_bytes(*self, bytes: *Vec<u8, .A = A, .allocator = a>) -> !IoErr void
@@ -117,11 +161,8 @@ impl File {
         requires A :- Allocator,
         quote a: lift *A,
     {
-        let len = bytes.len();
-        if len == 0 {
-            return;
-        }
-        unsafe { write_all_raw_handle(self.handle.*, bytes.as_addr(), len) }
+        return while bytes.is_empty();
+        unsafe { write_all_raw_handle(self.as_raw_handle(), bytes.as_addr(), bytes.len()) }
     }
 
     pub fn write_string(*self, text: *String<.A = A, .allocator = a>) -> !IoErr void
@@ -131,49 +172,42 @@ impl File {
         quote a: lift *A,
     {
         let len = text.len();
-        if len == 0 {
-            return;
-        }
-        unsafe { write_all_raw_handle(self.handle.*, text.as_bytes_addr(), len) }
+        return while len == 0usize;
+        unsafe { write_all_raw_handle(self.as_raw_handle(), text.as_bytes_addr(), len) }
     }
 
     pub fn read_byte(*self) -> !IoErr ?u8 {
-        read_byte_handle(self.handle.*)
+        read_byte_handle(self.as_raw_handle())
     }
 
     pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize {
-        unsafe { write_vectored_fd(self.handle.*.as(i32), bufs) }
+        unsafe { write_vectored_fd(self.as_raw_fd(), bufs) }
     }
 
     pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void {
-        unsafe { write_all_vectored_fd(self.handle.*.as(i32), bufs) }
+        unsafe { write_all_vectored_fd(self.as_raw_fd(), bufs) }
     }
 
     pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize {
-        unsafe { read_vectored_fd(self.handle.*.as(i32), bufs) }
+        unsafe { read_vectored_fd(self.as_raw_fd(), bufs) }
     }
 
-    pub fn close(*self) -> !IoErr void {
-        let h = self.handle.*;
-        if h < 0 {
-            return;
-        }
-        self.handle.* = -1;
-        sys.close_handle(h)
+    {- Consume ownership of `File` and close its OS descriptor, reporting any error. -}
+    pub fn close(self) -> !IoErr void {
+        self.fd.close()
     }
 }
 
-pub fn open_str(path: str) -> !IoErr File {
-    File.open_str(path)
+pub fn open(path: P) -> !IoErr File where P :- AsPath = File.open(path);
+
+pub fn open_str(path: str) -> !IoErr File = File.open(path);
+
+pub fn remove_file(path: P) -> !IoErr void where P :- AsPath {
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    unlink_os_path_at(hal.linux.AT_FDCWD, os_bytes, 0i32)
 }
 
-pub fn remove_file(path: str) -> !IoErr void {
-    sys.unlink_file(path)
-}
-
--- Reader.read_to_end passes the spare buffer to read_raw by address.
--- Forward its external reads and writes, while retaining only heap kills.
-fn read_alloc(path: str) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+fn read_alloc(path: OsPathBytes) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
 where
     A: Type,
     requires A :- Allocator,
@@ -185,78 +219,93 @@ where
             and kill(.heap)
             and system(),
 {
-    var file = File.open_str(path)!;
+    var file = File.open(path)!;
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
     let _ = file.as(Reader).read_to_end(out.ref)!;
     file.close()!;
     out
 }
 
-pub fn read(path: str) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+pub fn try_read(path: P) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
 where
+    P :- AsPath,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    read_alloc<A, allocator>(path)
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    read_alloc<A, allocator>(os_bytes)
 }
 
-pub fn read_str(path: str) -> !DecideAllocErr(allocator) !IoErr Vec<u8, .A = A, .allocator = allocator>
+pub fn read(path: P) -> !DecideAllocErr(allocator) !IoErr Vec<u8, .A = A, .allocator = allocator>
 where
+    P :- AsPath,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        read_alloc<A, allocator>(path)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        }
-    } else {
-        read_alloc<A, allocator>(path)
-    }
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    deliver_domain_alloc<allocator>(IoErr, read_alloc<A, allocator>(os_bytes))
 }
 
-pub fn read_to_string(path: str) -> ![IoErr, AllocErr, Utf8Err] String<.A = A, .allocator = allocator>
+pub fn read_str(path: P) -> !DecideAllocErr(allocator) !IoErr Vec<u8, .A = A, .allocator = allocator>
 where
+    P :- AsPath,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
-    outcomes
-        modify(A.as(Allocator).alloc_state_view(allocator))
-            and verification.read(path, .heap, .external)
-            and verification.write(.heap, .external)
-            and kill(.heap)
-            and system(),
 {
-    let bytes = read_alloc<A, allocator>(path)!;
+    read<P, .A = A, .allocator = allocator>(path)
+}
+
+pub fn try_read_to_string(path: P) -> ![IoErr, AllocErr, Utf8Err] String<.A = A, .allocator = allocator>
+where
+    P :- AsPath,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    let bytes = read_alloc<A, allocator>(os_bytes)!;
     String<.A = A, .allocator = allocator>.from_utf8_vec(bytes)!
 }
 
-pub fn write_str(path: str, text: str) -> !IoErr void {
-    var file = File.create_str(path)!;
+pub fn read_to_string(path: P) -> !DecideAllocErr(allocator) ![IoErr, Utf8Err] String<.A = A, .allocator = allocator>
+where
+    P :- AsPath,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    let bytes = deliver_domain_alloc<allocator>(IoErr, read_alloc<A, allocator>(os_bytes))!;
+    String<.A = A, .allocator = allocator>.from_utf8_vec(bytes)!
+}
+
+pub fn write_str(path: P, text: str) -> !IoErr void where P :- AsPath {
+    var file = File.create(path)!;
     file.write_str(text)!;
     file.close()
 }
 
-pub fn write_slice(path: str, data: Slice<u8>) -> !IoErr void {
-    var file = File.create_str(path)!;
-    let len = data.len();
-    if len > 0 {
+pub fn write_slice(path: P, data: Slice<u8>) -> !IoErr void where P :- AsPath {
+    var file = File.create(path)!;
+    if not data.is_empty() {
         unsafe {
-            write_all_raw_handle(file.as_raw_handle(), data.as_addr(), len)!;
+            write_all_raw_handle(file.as_raw_handle(), data.as_addr(), data.len())!;
         }
     }
     file.close()
 }
 
-pub fn write_bytes(path: str, bytes: *Vec<u8, .A = A, .allocator = allocator>) -> !IoErr void
+pub fn write_bytes(path: P, bytes: *Vec<u8, .A = A, .allocator = allocator>) -> !IoErr void
 where
+    P :- AsPath,
     A: Type,
     requires A :- Allocator,
     quote allocator: lift *A,
 {
-    var file = File.create_str(path)!;
+    var file = File.create(path)!;
     file.write_bytes(bytes)!;
     file.close()
 }
@@ -265,44 +314,41 @@ impl ByteWriter for File {
     assoc Err: Type = io.errors.IoErr;
 
     fn write_byte(*self, byte: u8) -> !IoErr void {
-        write_byte_handle(self.handle.*, byte)
+        write_byte_handle(self.as_raw_handle(), byte)
     }
 
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !IoErr void {
-        write_all_raw_handle(self.handle.*, src, len)
+        write_all_raw_handle(self.as_raw_handle(), src, len)
     }
 
     fn write_str(*self, text: str) -> !IoErr void {
-        write_all_str_handle(self.handle.*, text)
+        write_all_str_handle(self.as_raw_handle(), text)
     }
 }
 
 impl Reader for File {
     assoc Err: Type = IoErr;
 
-    unsafe fn read_raw(*self, dst: usize, len: usize) -> !IoErr usize {
-        if len == 0 {
-            return 0;
-        }
-        sys.read_raw(self.handle.*, dst, len)
+    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize {
+        return 0usize while buf.is_empty();
+        unsafe { hal.read_raw(self.as_raw_handle(), buf.as_addr(), buf.len()) }
     }
 
     fn read_byte(*self) -> !IoErr ?u8 {
-        read_byte_handle(self.handle.*)
+        read_byte_handle(self.as_raw_handle())
     }
 }
 
 impl Write for File {
     assoc Err: Type = IoErr;
 
-    unsafe fn write_raw(*self, src: usize, len: usize) -> !IoErr usize {
-        if len == 0 {
-            return 0;
-        }
-        sys.write_raw(self.handle.*, src, len)
+    fn write_slice(*self, buf: Slice<u8>) -> !IoErr usize {
+        return 0usize while buf.is_empty();
+        unsafe { hal.write_raw(self.as_raw_handle(), buf.as_addr(), buf.len()) }
     }
 
-    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !IoErr void {
-        write_all_raw_handle(self.handle.*, src, len)
+    fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void {
+        return while buf.is_empty();
+        unsafe { write_all_raw_handle(self.as_raw_handle(), buf.as_addr(), buf.len()) }
     }
 }

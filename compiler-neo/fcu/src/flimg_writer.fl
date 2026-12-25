@@ -19,7 +19,7 @@ use flimg.{
 }
 use luna_base.{Blake3Hasher, Digest128, Digest256}
 use std.fs.File;
-use std.os.linux;
+use std.hal.flags.OpenFlags;
 use std.prelude.*;
 
 pub struct Section {
@@ -201,11 +201,20 @@ fn fill_integrity(
 -- Exclusive creation in the destination directory protects concurrent
 -- writers. An old read-only mapping continues to own its original inode.
 pub fn publish_image(path: str, data: *Vec<u8>) -> !FlimgErr void {
-    let flags = linux.write_only + linux.create + linux.exclusive;
+    let flags = OpenFlags {
+        read: false,
+        write: true,
+        create: true,
+        exclusive: true,
+        truncate: false,
+        append: false,
+        nonblock: false,
+        cloexec: true,
+    }
     let identity = luna_base.stable_hash64_bytes(data.as_slice());
     for attempt in 0usize..64usize {
         let temp = std.fmt.format("{}.{}-{}-{}.tmp", path, identity, std.process.id(), attempt);
-        let file = File.open_with_flags(temp.as_str(), flags, 384u32)! {
+        let file = File.open_with_flags(temp.as_str(), flags, .mode = 384u32)! {
             .Os(17i64) => continue,
             _ => return error FlimgErr.IoFailed,
         }

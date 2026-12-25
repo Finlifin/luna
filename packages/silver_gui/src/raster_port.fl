@@ -168,9 +168,7 @@ impl RasterPort {
             }
             let frame = backend.submit_arena(arena, animator.ref, seq, |addr| unsafe { gpu.submit(addr) }, .webgpu = gpu.webgpu.*)!;
             if self.profile.* {
-                std.fmt.eprintln("silver render_us {}", now.elapsed().as_micros().as(u64))! {
-                    _ => {},
-                }
+                std.fmt.eprintln("silver render_us {}", now.elapsed().as_micros().as(u64));
             }
             if not running {
                 let ready = unsafe { gpu.wait_frame() }
@@ -213,9 +211,7 @@ impl RasterPort {
                 error err => self.failure.* = err,
             }
             if self.profile.* {
-                std.fmt.eprintln("silver render_us {}", start.elapsed().as_micros().as(u64))! {
-                    _ => {},
-                }
+                std.fmt.eprintln("silver render_us {}", start.elapsed().as_micros().as(u64));
             }
             self.done.add_permits(1usize);
             notify_window(wake);

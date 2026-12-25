@@ -33,7 +33,7 @@ fn compare_cache(a: str, b: str) {
     let entries = std.fs.read_dir(a).unwrap();
     std.panic.assert_eq(entries.len(), 2usize);
     for i in 0usize..entries.len() {
-        let name = entries.get_ref(i).unwrap().file_name();
+        let name = entries.get_ref(i).unwrap().file_name().unwrap();
         let x = join_paths(a, name);
         let y = join_paths(b, name);
         let one = std.fs.read_str(x.as_str()).unwrap();
@@ -194,7 +194,7 @@ test mounted_certificate_matches_cold_cleanup_and_scalar_facts {
     std.panic.assert_eq(hot.as_str(), cold.payload.as_str());
     let entries = std.fs.read_dir(dir.as_str()).unwrap();
     for i in 0usize..entries.len() {
-        let path = join_paths(dir.as_str(), entries.get_ref(i).unwrap().file_name());
+        let path = join_paths(dir.as_str(), entries.get_ref(i).unwrap().file_name().unwrap());
         std.fs.remove_file(path.as_str()).unwrap();
     }
     std.fs.remove_dir(dir.as_str()).unwrap();
@@ -231,7 +231,7 @@ test damaged_semantic_cache_is_rebuilt_and_remounted {
     let entries = std.fs.read_dir(dir.as_str()).unwrap();
     std.panic.assert_eq(entries.len(), 2usize);
     for i in 0usize..entries.len() {
-        let file = entries[i].file_name();
+        let file = entries[i].file_name().unwrap();
         let path = join_paths(dir.as_str(), file);
         let index = file.ends_with(".ref");
         std.panic.assert(index or file.ends_with(".flimg"));
@@ -260,7 +260,7 @@ test damaged_semantic_cache_is_rebuilt_and_remounted {
             );
     }
     for i in 0usize..entries.len() {
-        std.fs.remove_file(join_paths(dir.as_str(), entries[i].file_name()).as_str()).unwrap();
+        std.fs.remove_file(join_paths(dir.as_str(), entries[i].file_name().unwrap()).as_str()).unwrap();
     }
     std.fs.remove_dir(dir.as_str()).unwrap();
 }

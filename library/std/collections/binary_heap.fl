@@ -2,8 +2,10 @@
     Binary max-heap priority queue `BinaryHeap<T, .A, .allocator>` backed by
     `Vec<T, .A, .allocator>` with runtime-dependent allocator support.
 -}
-use collections.vec.Vec;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use builtin.SliceIter;
+use builtin.fmt.{ByteWriter, Debug}
+use collections.vec.{Vec, VecIter}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc}
 
 pub struct BinaryHeap
 where
@@ -35,6 +37,10 @@ where
         deliver_alloc<alloc>(Self.try_with_capacity(capacity))
     }
 
+    pub spec fn buffer(*self) -> MemoryView {
+        self.data.buffer()
+    }
+
     pub fn len(*self) -> usize {
         self.data.len()
     }
@@ -45,6 +51,13 @@ where
 
     pub fn is_empty(*self) -> bool {
         self.data.is_empty()
+    }
+
+    pub fn iter(*self) -> &self.buffer() SliceIter<T>
+    where
+        outcomes read(self) and system(),
+    {
+        self.data.iter()
     }
 
     pub fn clear(*self)
@@ -60,7 +73,7 @@ where
         self.data.clear();
     }
 
-    pub fn peek_ref(*self) -> &self.data.buffer() ?*T {
+    pub fn peek_ref(*self) -> &self.buffer() ?*T {
         self.data.get_ref(0usize)
     }
 
@@ -155,6 +168,17 @@ where
         }
     }
 
+    pub fn from_vec(vec: Vec<T, .A = A, .allocator = alloc>) -> Self {
+        var heap = BinaryHeap<T, .A = A, .allocator = alloc> { data: vec }
+        let len = heap.data.len();
+        var idx = len / 2usize;
+        while idx > 0usize {
+            idx -= 1usize;
+            heap.sift_down(idx);
+        }
+        heap
+    }
+
     pub fn try_push(*self, value: T) -> !AllocErr void
     where
         outcomes
@@ -205,5 +229,74 @@ where
             self.sift_down(0usize);
         }
         item
+    }
+}
+
+impl Default for BinaryHeap<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn default() -> Self = BinaryHeap<T, .A = A, .allocator = alloc>.new();
+}
+
+impl Clone for BinaryHeap<T> where T :- Clone {
+    fn clone(*self) -> Self {
+        BinaryHeap<T> { data: Vec<T>.as(Clone).clone(self.data) }
+    }
+}
+
+impl TryCloneInAlloc for BinaryHeap<T, .A = A, .allocator = alloc>
+where
+    T :- TryCloneInAlloc,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_clone_in_alloc(*self) -> !AllocErr Self {
+        let cloned = Vec<T, .A = A, .allocator = alloc>.as(TryCloneInAlloc).try_clone_in_alloc(self.data)!;
+        BinaryHeap<T, .A = A, .allocator = alloc> { data: cloned }
+    }
+}
+
+impl TryClone for BinaryHeap<T, .A = A, .allocator = alloc>
+where
+    T :- TryCloneInAlloc,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Err: Type = AllocErr;
+
+    fn try_clone(*self) -> !AllocErr Self {
+        self.try_clone_in_alloc()
+    }
+}
+
+impl IntoIterator for BinaryHeap<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Iter: Type = VecIter<T, .A = A, .allocator = alloc>;
+
+    fn into_iter(self) -> VecIter<T, .A = A, .allocator = alloc> {
+        self.data.into_iter()
+    }
+}
+
+impl Debug for BinaryHeap<T, .A = A, .allocator = alloc>
+where
+    T :- Debug,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        self.data.write_debug(output)
     }
 }

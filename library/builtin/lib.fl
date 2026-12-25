@@ -48,8 +48,8 @@ pub use capability_errors.HandleError;
 pub use implicit_passing.{CallDescription, Context, ImplicitPassing}
 pub use iterator_impl.{
     ChainIterator,
-    ClonedIterator,
     CloneValue,
+    ClonedIterator,
     CopiedIterator,
     CycleIterator,
     DoubleEndedIterator,
@@ -424,6 +424,7 @@ pub use primitives.{
 }
 pub use protocols.staging.{Splice, splice_auto}
 pub use range.{Bound, Range, RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive}
+pub use resources.TryClone;
 pub use runtime_continuation.{
     ASYNC_SELECT_PENDING,
     ASYNC_SLOT_CANCELLED,
@@ -691,8 +692,8 @@ pub mod convert {
 pub mod iterator {
     pub use iterator_impl.{
         ChainIterator,
-        ClonedIterator,
         CloneValue,
+        ClonedIterator,
         CopiedIterator,
         CycleIterator,
         DoubleEndedIterator,
@@ -1259,6 +1260,7 @@ pub mod prelude {
     }
     pub use protocols.staging.{Splice, splice_auto}
     pub use range.{Bound, Range, RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive}
+    pub use resources.TryClone;
     pub use runtime_continuation.{AsyncHandle, AsyncRuntimeOps}
     pub use slice.Slice;
     pub use text_bytes.TextBytes;

@@ -28,12 +28,12 @@ Per Tier 2 thin-protocol rules (`WL-10` §1.3 & §3.5), this package contains **
 - **Errors** (`src/errors.fl`): `AsyncRuntimeErr` (`ExecutorShutdown`, `TaskCancelled`, `TimerElapsed`, `QueueFull`, `SpawnFailed`, `Timeout`, `IoFailed(IoErr)`)
 - **Descriptors** (`src/types.fl`): `TaskId`, `RawIoHandle`, `Interest`, `PollState<T>`
 - **Traits** (`src/traits.fl`): `WakerHandle`, `Executor`, `TaskSpawner`, `Reactor`, `Timer`, `AsyncReader`, `AsyncWriter`
-- **Effects & Thin Helpers** (`src/effects.fl`): `effect enum AsyncRuntimeOps` (`async yield_now`, `async sleep`, `async io_wait`), `read_async`, `write_async`, `flush_async`
+- **Effects & Thin Helpers** (`src/effects.fl`): `effect enum AsyncSchedulerOps` (`async yield_now`, `async sleep`, `async io_wait`), `read_async`, `write_async`, `flush_async`
 
 ## Tier 3 Usage Sketch
 
 ```flurry
-use async_runtime.{AsyncReader, AsyncRuntimeErr, AsyncRuntimeOps, Executor, Interest, PollState, RawIoHandle, WakerHandle, read_async}
+use async_runtime.{AsyncReader, AsyncRuntimeErr, AsyncSchedulerOps, Executor, Interest, PollState, RawIoHandle, WakerHandle, read_async}
 use builtin.{Slice, u8, usize}
 use std.time.Duration;
 
@@ -43,14 +43,14 @@ fn fetch_chunk(
     buf: Slice<u8>,
     fd: RawIoHandle,
     waker: *dyn WakerHandle,
-) -> #AsyncRuntimeOps !AsyncRuntimeErr usize where R :- AsyncReader {
-    let wait_tick = AsyncRuntimeOps.yield_now()#;
+) -> #[AsyncSchedulerOps, AsyncRuntimeOps] !AsyncRuntimeErr usize where R :- AsyncReader {
+    let wait_tick = AsyncSchedulerOps.yield_now()#;
     wait_tick.await;
-    let delay = AsyncRuntimeOps.sleep(Duration.from_millis(5))#;
+    let delay = AsyncSchedulerOps.sleep(Duration.from_millis(5))#;
     delay.await!;
     read_async(reader, buf, fd, waker)
 }
 
 -- A Tier 3 runtime (e.g. `io_uring_rt` or `silver`) implements `Executor` /
--- `Reactor` / `Timer` and installs a handler for `#AsyncRuntimeOps` via `.use(rt)`.
+-- `Reactor` / `Timer` and installs a handler for `#AsyncSchedulerOps` via `.use(rt)`.
 ```

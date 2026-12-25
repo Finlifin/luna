@@ -8,26 +8,20 @@ use string.string.String;
 use sys;
 
 pub unsafe fn write_all_raw_handle(handle: i64, addr: usize, count: usize) -> !IoErr void {
-    var written: usize = 0;
+    var written: usize = 0usize;
     while written < count {
         let remaining = count - written;
-        let ptr? = builtin.mem.checked_add_usize(addr, written) else { return error IoErr.Os(22); }
+        let ptr? = builtin.mem.checked_add_usize(addr, written) else { return error IoErr.Os(22i64); }
         let n = sys.write_raw(handle, ptr, remaining)!;
-        if n == 0 {
-            return error IoErr.WriteZero;
-        }
-        if n > remaining {
-            return error IoErr.Os(5);
-        }
-        written = written + n;
+        return error IoErr.WriteZero while n == 0usize;
+        return error IoErr.Os(5i64) while n > remaining;
+        written += n;
     }
 }
 
 pub fn write_all_str_handle(handle: i64, text: str) -> !IoErr void {
     let len = builtin.compiler.str_byte_length(text).as(usize);
-    if len == 0usize {
-        return;
-    }
+    return while len == 0usize;
     unsafe { write_all_raw_handle(handle, str_data_addr(text), len) }
 }
 
@@ -41,9 +35,7 @@ pub fn read_byte_handle(handle: i64) -> !IoErr ?u8 {
     var b: u8 = 0u8;
     let addr = unsafe { builtin.mem.ptr_addr(b.ref) }
     let n = unsafe { sys.read_raw(handle, addr, 1usize) }!;
-    if n == 0usize {
-        return null;
-    }
+    return null while n == 0usize;
     b
 }
 
@@ -79,9 +71,7 @@ impl Writer {
         quote a: lift *A,
     {
         let len = bytes.len();
-        if len == 0 {
-            return;
-        }
+        return while len == 0usize;
         unsafe { write_all_raw_handle(self.handle, bytes.as_addr(), len) }
     }
 
@@ -92,9 +82,7 @@ impl Writer {
         quote a: lift *A,
     {
         let len = text.len();
-        if len == 0 {
-            return;
-        }
+        return while len == 0usize;
         unsafe { write_all_raw_handle(self.handle, text.as_bytes_addr(), len) }
     }
 }
@@ -124,28 +112,52 @@ pub fn stderr() -> Writer {
 }
 
 {-
-    Synchronous byte sink Write protocol supporting raw slice writes,
-    complete writes, explicit flush, and Vec<u8>/String helpers.
+    Synchronous byte sink `Write` protocol.
+
+    Safe `write_slice(*self, buf: Slice<u8>)` is the required root method;
+    `write_all_slice`, `unsafe fn write_raw`, `unsafe fn write_all_raw`,
+    `flush`, `write_bytes`, and `write_string` all provide default methods.
 -}
 pub trait Write {
     assoc Err: Type;
 
-    unsafe fn write_raw(*self, src: usize, len: usize) -> !Err usize;
-
-    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !Err void;
-
-    fn write_slice(*self, buf: Slice<u8>) -> !Err usize {
-        if buf.is_empty() {
-            return 0usize;
-        }
-        unsafe { self.write_raw(buf.as_addr(), buf.len()) }
-    }
+    fn write_slice(*self, buf: Slice<u8>) -> !Err usize;
 
     fn write_all_slice(*self, buf: Slice<u8>) -> !Err void {
-        if buf.is_empty() {
-            return;
+        var offset: usize = 0usize;
+        let total = buf.len();
+        while offset < total {
+            let rem? = buf.slice(offset, total) else { return; }
+            let n = self.write_slice(rem)!;
+            if n == 0usize {
+                inline if Err == IoErr {
+                    return error IoErr.WriteZero;
+                } else {
+                    return;
+                }
+            }
+            let remaining = total - offset;
+            if n > remaining {
+                inline if Err == IoErr {
+                    return error IoErr.Os(5i64);
+                } else {
+                    return;
+                }
+            }
+            offset += n;
         }
-        unsafe { self.write_all_raw(buf.as_addr(), buf.len()) }
+    }
+
+    unsafe fn write_raw(*self, src: usize, len: usize) -> !Err usize {
+        return 0usize while len == 0usize;
+        let buf = Slice<u8>.from_raw_parts(src, len);
+        self.write_slice(buf)
+    }
+
+    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !Err void {
+        return while len == 0usize;
+        let buf = Slice<u8>.from_raw_parts(src, len);
+        self.write_all_slice(buf)
     }
 
     fn flush(*self) -> !Err void {
@@ -158,11 +170,8 @@ pub trait Write {
         requires A :- Allocator,
         quote a: lift *A,
     {
-        let len = bytes.len();
-        if len == 0 {
-            return;
-        }
-        unsafe { self.write_all_raw(bytes.as_addr(), len) }
+        return while bytes.is_empty();
+        self.write_all_slice(bytes.as_slice())
     }
 
     fn write_string(*self, text: *String<.A = A, .allocator = a>) -> !Err void
@@ -172,25 +181,23 @@ pub trait Write {
         quote a: lift *A,
     {
         let len = text.len();
-        if len == 0 {
-            return;
-        }
-        unsafe { self.write_all_raw(text.as_bytes_addr(), len) }
+        return while len == 0usize;
+        let buf = unsafe { Slice<u8>.from_raw_parts(text.as_bytes_addr(), len) }
+        self.write_all_slice(buf)
     }
 }
 
 impl Write for Writer {
     assoc Err: Type = IoErr;
 
-    unsafe fn write_raw(*self, src: usize, len: usize) -> !IoErr usize {
-        if len == 0 {
-            return 0;
-        }
-        sys.write_raw(self.handle.*, src, len)
+    fn write_slice(*self, buf: Slice<u8>) -> !IoErr usize {
+        return 0usize while buf.is_empty();
+        unsafe { sys.write_raw(self.handle.*, buf.as_addr(), buf.len()) }
     }
 
-    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !IoErr void {
-        write_all_raw_handle(self.handle.*, src, len)
+    fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void {
+        return while buf.is_empty();
+        unsafe { write_all_raw_handle(self.handle.*, buf.as_addr(), buf.len()) }
     }
 }
 
@@ -202,36 +209,21 @@ where
 {
     assoc Err: Type = AllocErr;
 
-    unsafe fn write_raw(*self, src: usize, len: usize) -> !AllocErr usize
+    fn write_slice(*self, buf: Slice<u8>) -> !AllocErr usize
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(buf, .heap) and write(.heap) and kill(self.buffer(), .heap) and system(),
     {
-        if len == 0 {
-            return 0;
-        }
+        let len = buf.len();
+        return 0usize while len == 0usize;
         self.try_reserve(len)!;
         let old_len = self.len();
         let new_len? = builtin.mem.checked_add_usize(old_len, len) else { return error AllocErr.InvalidLayout; }
         let dst? = builtin.mem.checked_add_usize(self.as_addr(), old_len) else { return error AllocErr.InvalidLayout; }
-        builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
-        self.set_len(new_len);
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(dst, buf.as_addr(), len);
+            self.set_len(new_len);
+        }
         len
-    }
-
-    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !AllocErr void
-    where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
-    {
-        let _ = self.write_raw(src, len)!;
     }
 }

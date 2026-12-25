@@ -123,15 +123,11 @@ pub fn main() -> i32 {
         continue while path.len() == 0usize;
         var d = Diagnostics { lex: 0usize, parse: 0usize, resolve: 0usize, lower: 0usize }
         let hir? = analyze(path, strings.ref, d.ref) else {
-            eprintln("cannot analyze {}", path)! {
-                _ => return 4i32,
-            }
+            eprintln("cannot analyze {}", path);
             return 4i32;
         }
         if not write_index(hir.ref, d, path, strings.ref, symbols.ref, files.ref) {
-            eprintln("cannot index {}", path)! {
-                _ => return 4i32,
-            }
+            eprintln("cannot index {}", path);
             return 4i32;
         }
     }

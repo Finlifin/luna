@@ -1,16 +1,34 @@
+use builtin.OptionCase;
+use builtin.iterator.emit_item;
+use builtin.text.Utf8Err;
+use collections.slice.Slice;
 use collections.vec.Vec;
-use fs.file.File;
+use fs.file.{File, copy_os_path_to_cstr, open_os_path_at, unlink_os_path_at}
+use hal;
+use hal.fd.{BorrowedFd, OwnedFd, RawFd}
+use hal.flags.OpenFlags;
 use io.errors.{IoErr, check}
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
-use std.os.linux;
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_domain_alloc}
+use path.path.{AsPath, OsPathBytes, is_separator}
 use string.string.String;
-use sys;
+use sync.marker.{Send, Sync}
 
 {-
-    Filesystem metadata, directory iteration (`getdents64`), open options,
-    and runtime dynamic-path directory/file operations using raw Linux x86-64
-    syscalls with zero libc dependency.
+    Filesystem metadata, capability-based `*at` directory handle (`fs.Dir`),
+    streaming `#emit_item` directory iterator (`fs.ReadDir`), lossless
+    `DirEntry`, `OpenOptions`, and path-generic filesystem operations routed
+    strictly through `std.hal` (zero `std.os.linux` imports and zero
+    `from_utf8_lossy` path corruption).
 -}
+const PATH_BUF_CAP: usize = 4096usize;
+const MODE_IFMT: u32 = 61440u32;
+const MODE_IFREG: u32 = 32768u32;
+const MODE_IFDIR: u32 = 16384u32;
+const MODE_IFLNK: u32 = 40960u32;
+const DIRENT_DIR: u8 = 4u8;
+const DIRENT_REG: u8 = 8u8;
+const DIRENT_LNK: u8 = 10u8;
+
 pub struct FileType {
     raw_mode: u32,
 }
@@ -19,37 +37,26 @@ derive Clone, Copy, Eq for FileType;
 
 impl FileType {
     pub pure fn from_mode(mode: u32) -> Self {
-        FileType { raw_mode: builtin.math.bit_and(mode, linux.S_IFMT) }
+        FileType { raw_mode: builtin.math.bit_and(mode, MODE_IFMT) }
     }
 
     pub pure fn from_dirent_type(d_type: u8) -> Self {
-        let mode: u32 = if d_type == linux.DT_REG {
-            linux.S_IFREG
-        } else if d_type == linux.DT_DIR {
-            linux.S_IFDIR
-        } else if d_type == linux.DT_LNK {
-            linux.S_IFLNK
-        } else {
-            0
+        let mode: u32 = d_type match {
+            8u8 => MODE_IFREG,
+            4u8 => MODE_IFDIR,
+            10u8 => MODE_IFLNK,
+            _ => 0u32,
         }
         FileType { raw_mode: mode }
     }
 
-    pub pure fn is_file(self) -> bool {
-        self.raw_mode == linux.S_IFREG
-    }
+    pub pure fn is_file(self) -> bool = self.raw_mode == MODE_IFREG;
 
-    pub pure fn is_dir(self) -> bool {
-        self.raw_mode == linux.S_IFDIR
-    }
+    pub pure fn is_dir(self) -> bool = self.raw_mode == MODE_IFDIR;
 
-    pub pure fn is_symlink(self) -> bool {
-        self.raw_mode == linux.S_IFLNK
-    }
+    pub pure fn is_symlink(self) -> bool = self.raw_mode == MODE_IFLNK;
 
-    pub pure fn raw_kind(self) -> u32 {
-        self.raw_mode
-    }
+    pub pure fn raw_kind(self) -> u32 = self.raw_mode;
 }
 
 pub struct Metadata {
@@ -67,92 +74,81 @@ pub struct Metadata {
 
 derive Clone, Copy, Eq for Metadata;
 
-impl Metadata {
-    pub fn from_linux_stat(st: *linux.LinuxStat) -> Self {
-        let sz = st.size();
-        let size_u64: u64 = if sz > 0 { sz'bitvec.as(u64) } else { 0 }
-        Metadata {
-            raw_dev: st.dev(),
-            raw_ino: st.ino(),
-            raw_nlink: st.nlink(),
-            raw_mode: st.mode(),
-            raw_uid: st.uid(),
-            raw_gid: st.gid(),
-            raw_size: size_u64,
-            raw_mtime_sec: st.mtime_sec(),
-            raw_atime_sec: st.atime_sec(),
-            raw_ctime_sec: st.ctime_sec(),
-        }
-    }
-
-    pub pure fn len(self) -> u64 {
-        self.raw_size
-    }
-
-    pub pure fn file_type(self) -> FileType {
-        FileType.from_mode(self.raw_mode)
-    }
-
-    pub pure fn is_file(self) -> bool {
-        self.file_type().is_file()
-    }
-
-    pub pure fn is_dir(self) -> bool {
-        self.file_type().is_dir()
-    }
-
-    pub pure fn is_symlink(self) -> bool {
-        self.file_type().is_symlink()
-    }
-
-    pub pure fn mode(self) -> u32 {
-        self.raw_mode
-    }
-
-    pub pure fn permissions(self) -> u32 {
-        builtin.math.bit_and(self.raw_mode, 4095)
-    }
-
-    pub pure fn uid(self) -> u32 {
-        self.raw_uid
-    }
-
-    pub pure fn gid(self) -> u32 {
-        self.raw_gid
-    }
-
-    pub pure fn inode(self) -> u64 {
-        self.raw_ino
-    }
-
-    pub pure fn dev(self) -> u64 {
-        self.raw_dev
-    }
-
-    pub pure fn nlink(self) -> u64 {
-        self.raw_nlink
-    }
-
-    pub pure fn modified_secs(self) -> i64 {
-        self.raw_mtime_sec
-    }
-
-    pub pure fn accessed_secs(self) -> i64 {
-        self.raw_atime_sec
-    }
-
-    pub pure fn created_secs(self) -> i64 {
-        self.raw_ctime_sec
+fn metadata_from_hal_stat(st: *hal.linux.LinuxStat) -> Metadata {
+    let sz = st.size();
+    let size_u64: u64 = if sz > 0i64 { sz'bitvec.as(u64) } else { 0u64 }
+    Metadata {
+        raw_dev: st.dev(),
+        raw_ino: st.ino(),
+        raw_nlink: st.nlink(),
+        raw_mode: st.mode(),
+        raw_uid: st.uid(),
+        raw_gid: st.gid(),
+        raw_size: size_u64,
+        raw_mtime_sec: st.mtime_sec(),
+        raw_atime_sec: st.atime_sec(),
+        raw_ctime_sec: st.ctime_sec(),
     }
 }
 
+impl Metadata {
+    pub pure fn len(self) -> u64 = self.raw_size;
+
+    pub pure fn file_type(self) -> FileType = FileType.from_mode(self.raw_mode);
+
+    pub pure fn is_file(self) -> bool = self.file_type().is_file();
+
+    pub pure fn is_dir(self) -> bool = self.file_type().is_dir();
+
+    pub pure fn is_symlink(self) -> bool = self.file_type().is_symlink();
+
+    pub pure fn mode(self) -> u32 = self.raw_mode;
+
+    pub pure fn permissions(self) -> u32 = builtin.math.bit_and(self.raw_mode, 4095u32);
+
+    pub pure fn uid(self) -> u32 = self.raw_uid;
+
+    pub pure fn gid(self) -> u32 = self.raw_gid;
+
+    pub pure fn inode(self) -> u64 = self.raw_ino;
+
+    pub pure fn dev(self) -> u64 = self.raw_dev;
+
+    pub pure fn nlink(self) -> u64 = self.raw_nlink;
+
+    pub pure fn modified_secs(self) -> i64 = self.raw_mtime_sec;
+
+    pub pure fn accessed_secs(self) -> i64 = self.raw_atime_sec;
+
+    pub pure fn created_secs(self) -> i64 = self.raw_ctime_sec;
+}
+
+impl File {
+    pub fn metadata(*self) -> !IoErr Metadata {
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            var st = hal.linux.LinuxStat.zeroed();
+            let _ = check(unsafe { hal.linux.sys_fstat(self.as_raw_fd(), st.ref) })!;
+            metadata_from_hal_stat(st.ref)
+        } else {
+            error IoErr.Os(38i64)
+        }
+    }
+}
+
+-- ── Lossless `DirEntry` ──────────────────────────────────────────────────────
+{-
+    Directory entry storing the exact lossless OS filename byte sequence
+    (`raw_name: Vec<u8>`). Callers can pass `file_name_bytes()` directly to
+    `Dir.*` or `fs.*` via `AsPath` without UTF-8 loss, or validate UTF-8
+    explicitly via `file_name()`.
+-}
 pub struct DirEntry
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    name: String<.A = A, .allocator = allocator>,
+    raw_name: Vec<u8, .A = A, .allocator = allocator>,
     raw_ino: u64,
     raw_type: FileType,
 }
@@ -164,38 +160,35 @@ where
     quote alloc: lift *A,
 {
     pub spec fn buffer(*self) -> MemoryView {
-        self.name.buffer()
+        self.raw_name.buffer()
     }
 
-    pub fn file_name(*self) -> &self.buffer() str {
-        self.name.as_str()
+    pub fn file_name_bytes(*self) -> &self.buffer() OsPathBytes {
+        OsPathBytes.from_slice(self.raw_name.as_slice())
     }
 
-    pub fn into_name(self) -> String<.A = A, .allocator = alloc> {
-        self.name
+    pub fn file_name(*self) -> &self.buffer() !Utf8Err str {
+        self.file_name_bytes().as_str()
     }
 
-    pub fn inode(*self) -> u64 {
-        self.raw_ino.*
+    pub fn into_name_bytes(self) -> Vec<u8, .A = A, .allocator = alloc> = self.raw_name;
+
+    pub fn into_name(self) -> !Utf8Err String<.A = A, .allocator = alloc> {
+        String<.A = A, .allocator = alloc>.from_utf8_vec(self.raw_name)
     }
 
-    pub fn file_type(*self) -> FileType {
-        self.raw_type.*
-    }
+    pub fn inode(*self) -> u64 = self.raw_ino.*;
 
-    pub fn is_file(*self) -> bool {
-        self.raw_type.is_file()
-    }
+    pub fn file_type(*self) -> FileType = self.raw_type.*;
 
-    pub fn is_dir(*self) -> bool {
-        self.raw_type.is_dir()
-    }
+    pub fn is_file(*self) -> bool = self.raw_type.is_file();
 
-    pub fn is_symlink(*self) -> bool {
-        self.raw_type.is_symlink()
-    }
+    pub fn is_dir(*self) -> bool = self.raw_type.is_dir();
+
+    pub fn is_symlink(*self) -> bool = self.raw_type.is_symlink();
 }
 
+-- ── `OpenOptions` ────────────────────────────────────────────────────────────
 pub struct OpenOptions {
     opt_read: bool,
     opt_write: bool,
@@ -217,7 +210,7 @@ impl OpenOptions {
             opt_truncate: false,
             opt_create: false,
             opt_create_new: false,
-            opt_mode: 438,
+            opt_mode: 438u32,
         }
     }
 
@@ -249,180 +242,529 @@ impl OpenOptions {
         self.opt_mode.* = perms;
     }
 
-    pub fn open(*self, path: str) -> !IoErr File {
+    pub fn to_open_flags(*self) -> !IoErr OpenFlags {
         let rd = self.opt_read.*;
         let wr = self.opt_write.* or self.opt_append.*;
-        let access: i32 = if rd and wr {
-            linux.read_write
-        } else if wr {
-            linux.write_only
-        } else if rd {
-            linux.read_only
-        } else {
-            return error IoErr.Os(22);
-        }
-        var flags: i32 = access + linux.close_on_exec;
-        if self.opt_append.* {
-            flags = flags + linux.append;
-        }
-        if self.opt_truncate.* {
-            flags = flags + linux.truncate;
-        }
-        if self.opt_create_new.* {
-            flags = flags + linux.create + linux.exclusive;
-        } else if self.opt_create.* {
-            flags = flags + linux.create;
-        }
-        File.open_with_flags(path, flags, self.opt_mode.*)
+        return error IoErr.Os(22i64) while not rd and not wr;
+        let create_flag = self.opt_create.* or self.opt_create_new.*;
+        let base = OpenFlags.from_options(rd, wr, create_flag, self.opt_truncate.*, self.opt_append.*);
+        if self.opt_create_new.* { base.with_exclusive(true) } else { base }
+    }
+
+    pub fn open(*self, path: P) -> !IoErr File where P :- AsPath {
+        let flags = self.to_open_flags()!;
+        File.open_with_flags(path, flags, .mode = self.opt_mode.*)
     }
 }
 
-pub fn stat(path: str) -> !IoErr Metadata {
-    var st = linux.LinuxStat.zeroed();
-    let _ = check(linux.stat_str(path, st.ref, true))!;
-    Metadata.from_linux_stat(st.ref)
+-- ── Low-Level `*at` HAL Helpers ──────────────────────────────────────────────
+fn stat_os_path_at(dirfd: i32, path: OsPathBytes, follow_symlinks: bool) -> !IoErr Metadata {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+        let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
+        var st = hal.linux.LinuxStat.zeroed();
+        let flags: i32 = if follow_symlinks { 0i32 } else { hal.linux.AT_SYMLINK_NOFOLLOW }
+        let _ = check(unsafe { hal.linux.sys_newfstatat(dirfd, buf_addr, st.ref, flags) })!;
+        metadata_from_hal_stat(st.ref)
+    } else {
+        let _ = dirfd;
+        let _ = path;
+        let _ = follow_symlinks;
+        error IoErr.Os(38i64)
+    }
 }
 
-pub fn metadata(path: str) -> !IoErr Metadata {
-    stat(path)
+fn mkdir_os_path_at(dirfd: i32, path: OsPathBytes, mode: u32) -> !IoErr void {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+        let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
+        let _ = check(unsafe { hal.linux.sys_mkdirat(dirfd, buf_addr, mode) })!;
+    } else {
+        let _ = dirfd;
+        let _ = mode;
+        let s = path.as_str()! {
+            _ => return error IoErr.Os(22i64),
+        }
+        hal.create_dir(s)!;
+    }
 }
 
-pub fn symlink_metadata(path: str) -> !IoErr Metadata {
-    var st = linux.LinuxStat.zeroed();
-    let _ = check(linux.stat_str(path, st.ref, false))!;
-    Metadata.from_linux_stat(st.ref)
+fn rename_os_path_at(olddirfd: i32, from: OsPathBytes, newdirfd: i32, to: OsPathBytes) -> !IoErr void {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var buf_from = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        var buf_to = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let addr_from = unsafe { builtin.mem.ptr_addr(buf_from.as_mut_ptr()) }
+        let addr_to = unsafe { builtin.mem.ptr_addr(buf_to.as_mut_ptr()) }
+        let _ = unsafe { copy_os_path_to_cstr(from, addr_from, PATH_BUF_CAP) }!;
+        let _ = unsafe { copy_os_path_to_cstr(to, addr_to, PATH_BUF_CAP) }!;
+        let _ = check(unsafe { hal.linux.sys_renameat(olddirfd, addr_from, newdirfd, addr_to) })!;
+    } else {
+        let _ = olddirfd;
+        let _ = newdirfd;
+        let s_from = from.as_str()! {
+            _ => return error IoErr.Os(22i64),
+        }
+        let s_to = to.as_str()! {
+            _ => return error IoErr.Os(22i64),
+        }
+        hal.rename_path(s_from, s_to)!;
+    }
 }
 
-pub fn path_exists(path: str) -> bool {
+fn open_dir_fd_at(dirfd: i32, path: OsPathBytes) -> !IoErr OwnedFd {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+        let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
+        let dir_flags = builtin.math.bit_or(builtin.math.bit_or(hal.linux.read_only, hal.linux.directory), hal.linux.close_on_exec);
+        while true {
+            let res = unsafe { hal.linux.sys_openat(dirfd, buf_addr, dir_flags, 0u32) }
+            if res != hal.linux.interrupted {
+                let raw = check(res)!;
+                let raw_fd? = RawFd.try_from_raw(raw.as(i32)) else { return error IoErr.Os(9i64); }
+                return unsafe { OwnedFd.from_raw(raw_fd) }
+            }
+        }
+        error IoErr.Os(5i64)
+    } else {
+        let _ = dirfd;
+        let _ = path;
+        error IoErr.Os(38i64)
+    }
+}
+
+-- ── Capability-Based Directory Handle (`fs.Dir`) ─────────────────────────────
+{-
+    Capability-based OS directory handle wrapping `OwnedFd` (`Type.size_of(Dir) == 4`,
+    `Type.size_of(?Dir) == 4` via `OptionCase`).
+
+    All relative operations use `*at` syscalls (`openat`, `newfstatat`,
+    `mkdirat`, `unlinkat`, `renameat`), avoiding TOCTOU races and path
+    concatenation overhead.
+-}
+pub struct Dir {
+    fd: OwnedFd,
+}
+
+unsafe impl OptionCase for Dir {
+    pure fn option_case_is_some(*self) -> bool = self.fd.option_case_is_some();
+
+    unsafe fn option_case_null() -> Self = Dir { fd: unsafe { OwnedFd.option_case_null() } }
+}
+
+unsafe impl Send for Dir {}
+
+unsafe impl Sync for Dir {}
+
+impl Dir {
+    pub fn open(path: P) -> !IoErr Self where P :- AsPath {
+        let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+        let fd = open_dir_fd_at(hal.linux.AT_FDCWD, os_bytes)!;
+        Dir { fd: fd }
+    }
+
+    pub pure fn from_owned_fd(fd: OwnedFd) -> Self = Dir { fd: fd }
+
+    pub pure fn into_owned_fd(self) -> OwnedFd = self.fd;
+
+    pub fn as_fd(*self) -> &self BorrowedFd = self.fd.borrow();
+
+    pub fn as_raw_fd(*self) -> i32 = self.fd.as_raw_i32();
+
+    pub fn close(self) -> !IoErr void = self.fd.close();
+
+    pub fn open_dir(*self, rel: P) -> !IoErr Dir where P :- AsPath {
+        let os_bytes = rel.ref.as(AsPath).as_os_path_bytes();
+        let fd = open_dir_fd_at(self.fd.as_raw_i32(), os_bytes)!;
+        Dir { fd: fd }
+    }
+
+    pub fn open_file_with(*self, rel: P, flags: OpenFlags, .mode: u32 = 438u32) -> !IoErr File where P :- AsPath {
+        let os_bytes = rel.ref.as(AsPath).as_os_path_bytes();
+        let fd = open_os_path_at(self.fd.as_raw_i32(), os_bytes, flags, mode)!;
+        File.from_owned_fd(fd)
+    }
+
+    pub fn open_file(*self, rel: P) -> !IoErr File where P :- AsPath {
+        self.open_file_with(rel, OpenFlags.read_only())
+    }
+
+    pub fn create_file(*self, rel: P) -> !IoErr File where P :- AsPath {
+        self.open_file_with(rel, OpenFlags.create_truncate())
+    }
+
+    pub fn metadata(*self, rel: P) -> !IoErr Metadata where P :- AsPath {
+        let os_bytes = rel.ref.as(AsPath).as_os_path_bytes();
+        stat_os_path_at(self.fd.as_raw_i32(), os_bytes, true)
+    }
+
+    pub fn symlink_metadata(*self, rel: P) -> !IoErr Metadata where P :- AsPath {
+        let os_bytes = rel.ref.as(AsPath).as_os_path_bytes();
+        stat_os_path_at(self.fd.as_raw_i32(), os_bytes, false)
+    }
+
+    pub fn create_dir(*self, rel: P, .mode: u32 = 493u32) -> !IoErr void where P :- AsPath {
+        let os_bytes = rel.ref.as(AsPath).as_os_path_bytes();
+        mkdir_os_path_at(self.fd.as_raw_i32(), os_bytes, mode)
+    }
+
+    pub fn remove_file(*self, rel: P) -> !IoErr void where P :- AsPath {
+        let os_bytes = rel.ref.as(AsPath).as_os_path_bytes();
+        unlink_os_path_at(self.fd.as_raw_i32(), os_bytes, 0i32)
+    }
+
+    pub fn remove_dir(*self, rel: P) -> !IoErr void where P :- AsPath {
+        let os_bytes = rel.ref.as(AsPath).as_os_path_bytes();
+        unlink_os_path_at(self.fd.as_raw_i32(), os_bytes, hal.linux.AT_REMOVEDIR)
+    }
+
+    pub fn rename(*self, from: P1, to_dir: *Dir, to: P2) -> !IoErr void
+    where
+        P1 :- AsPath,
+        P2 :- AsPath,
+    {
+        let from_bytes = from.ref.as(AsPath).as_os_path_bytes();
+        let to_bytes = to.ref.as(AsPath).as_os_path_bytes();
+        rename_os_path_at(self.fd.as_raw_i32(), from_bytes, to_dir.fd.as_raw_i32(), to_bytes)
+    }
+
+    {- Open an independent streaming `ReadDir` cursor over this directory. -}
+    pub fn read_dir(*self) -> !IoErr ReadDir<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let dot = OsPathBytes.from_str(".");
+        let stream_fd = open_dir_fd_at(self.fd.as_raw_i32(), dot)!;
+        ReadDir<.A = A, .allocator = allocator>.from_fd(stream_fd)
+    }
+
+    pub fn into_read_dir(self) -> ReadDir<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        ReadDir<.A = A, .allocator = allocator>.from_fd(self.fd)
+    }
+}
+
+-- ── Streaming Directory Iterator (`ReadDir`, `#emit_item`) ───────────────────
+{-
+    Streaming directory iterator yielding one `DirEntry` at a time via Flurry's
+    zero-allocation `#emit_item` push `Iterator` protocol without buffering the
+    entire directory listing in memory.
+-}
+pub struct ReadDir
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    fd: OwnedFd,
+    buf: Array<u8, 4096>,
+    pos: usize,
+    limit: usize,
+    done: bool,
+}
+
+impl ReadDir<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn from_fd(fd: OwnedFd) -> Self {
+        ReadDir<.A = A, .allocator = alloc> { fd: fd, buf: unsafe { builtin.mem.zeroed(Array<u8, 4096>) }, pos: 0usize, limit: 0usize, done: false }
+    }
+
+    pub fn open(path: P) -> !IoErr Self where P :- AsPath {
+        let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+        let fd = open_dir_fd_at(hal.linux.AT_FDCWD, os_bytes)!;
+        Self.from_fd(fd)
+    }
+
+    pub fn next_entry(*self) -> ?![IoErr, AllocErr] DirEntry<.A = A, .allocator = alloc> {
+        return null while self.done.*;
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            let dir_fd = self.fd.as_raw_i32();
+            let buf_addr = unsafe { builtin.mem.ptr_addr(self.buf) }
+            while true {
+                if self.pos.* + 19usize > self.limit.* {
+                    let nread = check(unsafe { hal.linux.sys_getdents64(dir_fd, buf_addr, 4096usize) }) match {
+                        n! => n,
+                        error err => {
+                            self.done.* = true;
+                            let res: ![IoErr, AllocErr] DirEntry<.A = A, .allocator = alloc> = error err;
+                            return res;
+                        },
+                    }
+                    if nread == 0i64 {
+                        self.done.* = true;
+                        return null;
+                    }
+                    let new_limit? = builtin.compiler.try_u64_to_usize(nread'bitvec.as(u64)) else {
+                        self.done.* = true;
+                        let res: ![IoErr, AllocErr] DirEntry<.A = A, .allocator = alloc> = error IoErr.Os(5i64);
+                        return res;
+                    }
+                    self.pos.* = 0usize;
+                    self.limit.* = new_limit;
+                }
+                let pos = self.pos.*;
+                let limit = self.limit.*;
+                if pos + 19usize > limit {
+                    self.pos.* = limit;
+                    continue;
+                }
+                let rec_addr = builtin.math.wrapping_add(buf_addr, pos);
+                let d_ino = unsafe { builtin.mem.raw_read_unaligned(u64, rec_addr) }
+                let d_reclen_u16 = unsafe { builtin.mem.raw_read_unaligned(u16, builtin.math.wrapping_add(rec_addr, 16usize)) }
+                let d_reclen? = builtin.compiler.try_u64_to_usize(d_reclen_u16.as(u64)) else {
+                    self.pos.* = limit;
+                    continue;
+                }
+                if d_reclen < 19usize or pos + d_reclen > limit {
+                    self.pos.* = limit;
+                    continue;
+                }
+                self.pos.* = pos + d_reclen;
+                let d_type = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(rec_addr, 18usize)) }
+                let name_start = builtin.math.wrapping_add(rec_addr, 19usize);
+                let max_name = d_reclen - 19usize;
+                var name_len: usize = 0usize;
+                while name_len < max_name {
+                    let b = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(name_start, name_len)) }
+                    break while b == 0u8;
+                    name_len += 1usize;
+                }
+                let is_dot = name_len == 1usize and unsafe { builtin.mem.raw_read(u8, name_start) } == 46u8;
+                let is_dotdot =
+                    name_len == 2usize
+                        and unsafe { builtin.mem.raw_read(u8, name_start) } == 46u8
+                        and unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(name_start, 1usize)) } == 46u8;
+                if not is_dot and not is_dotdot and name_len > 0usize {
+                    let res: ![
+                        IoErr,
+                        AllocErr,
+                    ] DirEntry<.A = A, .allocator = alloc> = make_dir_entry_alloc<A, alloc>(name_start, name_len, d_ino, d_type) match {
+                        entry! => entry,
+                        error aerr => error aerr,
+                    }
+                    return res;
+                }
+            }
+            null
+        } else {
+            self.done.* = true;
+            let res: ![IoErr, AllocErr] DirEntry<.A = A, .allocator = alloc> = error IoErr.Os(38i64);
+            res
+        }
+    }
+}
+
+fn make_dir_entry_alloc(name_start: usize, name_len: usize, d_ino: u64, d_type: u8) -> !AllocErr DirEntry<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var name_buf = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(name_len)!;
+    if name_len > 0usize {
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(name_buf.as_addr(), name_start, name_len);
+            name_buf.set_len(name_len);
+        }
+    }
+    DirEntry<.A = A, .allocator = alloc> { raw_name: name_buf, raw_ino: d_ino, raw_type: FileType.from_dirent_type(d_type) }
+}
+
+impl Iterator for ReadDir {
+    assoc Item: Type = !IoErr DirEntry;
+
+    inline fn iterate(self) -> #emit_item<!IoErr DirEntry> void {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.ref.next_entry() match {
+                res? => {
+                    let item: !IoErr DirEntry = deliver_domain_alloc<DefaultAllocator.default>(IoErr, res);
+                    emit_item(item)#;
+                },
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+impl Iterator for ReadDir<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires Id<alloc> != Id<DefaultAllocator.default>,
+{
+    assoc Item: Type = ![IoErr, AllocErr] DirEntry<.A = A, .allocator = alloc>;
+
+    inline fn iterate(self) -> #emit_item<![IoErr, AllocErr] DirEntry<.A = A, .allocator = alloc>> void {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.ref.next_entry() match {
+                item? => emit_item(item)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+-- ── Top-Level Path-Generic Filesystem Functions ──────────────────────────────
+pub fn stat(path: P) -> !IoErr Metadata where P :- AsPath {
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    stat_os_path_at(hal.linux.AT_FDCWD, os_bytes, true)
+}
+
+pub fn metadata(path: P) -> !IoErr Metadata where P :- AsPath = stat(path);
+
+pub fn symlink_metadata(path: P) -> !IoErr Metadata where P :- AsPath {
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    stat_os_path_at(hal.linux.AT_FDCWD, os_bytes, false)
+}
+
+pub fn path_exists(path: P) -> bool where P :- AsPath {
     stat(path) match {
         _! => true,
         error _ => false,
     }
 }
 
-pub fn mkdir(path: str, .mode: u32 = 493) -> !IoErr void {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let _ = check(linux.mkdir_str(path, mode))!;
-    } else {
-        let _ = mode;
-        sys.create_dir(path)!;
-    }
+pub fn mkdir(path: P, .mode: u32 = 493u32) -> !IoErr void where P :- AsPath {
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    mkdir_os_path_at(hal.linux.AT_FDCWD, os_bytes, mode)
 }
 
-pub fn create_dir(path: str) -> !IoErr void {
-    sys.create_dir(path)
-}
+pub fn create_dir(path: P) -> !IoErr void where P :- AsPath = mkdir(path);
 
-pub fn create_dir_all(path: str) -> !IoErr void {
-    let total = builtin.compiler.str_byte_length(path);
-    if total == 0 {
-        return;
-    }
-    var idx: u64 = 1;
+pub fn create_dir_all(path: P) -> !IoErr void where P :- AsPath {
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    let bytes = os_bytes.as_bytes();
+    let total = bytes.len();
+    return while total == 0usize;
+    var idx: usize = 1usize;
     while idx <= total {
         let is_sep = if idx == total {
             true
         } else {
-            path.byte(idx) match {
-                b? => b == 47,
+            bytes.get(idx) match {
+                b? => is_separator(b),
                 null => false,
             }
         }
         if is_sep {
-            let prefix? = path.slice(0, idx) else { return error IoErr.Os(22); }
-            let res = linux.mkdir_str(prefix, 493);
-            if res < 0 and res != -17 {
-                let _ = check(res)!;
+            let prefix_slice? = bytes.slice(0usize, idx) else { return error IoErr.Os(22i64); }
+            mkdir_os_path_at(hal.linux.AT_FDCWD, OsPathBytes.from_slice(prefix_slice), 493u32) match {
+                _! => {},
+                error err => {
+                    if not err.is_already_exists() {
+                        return error err;
+                    }
+                },
             }
         }
-        idx = idx + 1;
+        idx += 1usize;
     }
 }
 
-pub fn remove_dir(path: str) -> !IoErr void {
-    sys.remove_dir(path)
+pub fn remove_dir(path: P) -> !IoErr void where P :- AsPath {
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    unlink_os_path_at(hal.linux.AT_FDCWD, os_bytes, hal.linux.AT_REMOVEDIR)
 }
 
-pub fn rename(from: str, to: str) -> !IoErr void {
-    sys.rename_path(from, to)
+pub fn rename(from: P1, to: P2) -> !IoErr void
+where
+    P1 :- AsPath,
+    P2 :- AsPath,
+{
+    let from_bytes = from.ref.as(AsPath).as_os_path_bytes();
+    let to_bytes = to.ref.as(AsPath).as_os_path_bytes();
+    rename_os_path_at(hal.linux.AT_FDCWD, from_bytes, hal.linux.AT_FDCWD, to_bytes)
 }
 
-fn read_dir_alloc(path: str) -> ![IoErr, AllocErr] Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
+pub fn open_read_dir(path: P) -> !IoErr ReadDir<.A = A, .allocator = allocator>
+where
+    P :- AsPath,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    ReadDir<.A = A, .allocator = allocator>.open(path)
+}
+
+fn read_dir_collect_alloc(path: OsPathBytes) -> ![IoErr, AllocErr] Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
 where
     A: Type,
     requires A :- Allocator,
     quote allocator: lift *A,
 {
-    let flags = linux.read_only + linux.directory + linux.close_on_exec;
-    let raw_fd = check(linux.open_str(path, flags, 0))!;
-    var dir_file = unsafe { File.from_raw_fd(raw_fd'bitvec[0..32].as(i32)) }
+    let dir_fd = open_dir_fd_at(hal.linux.AT_FDCWD, path)!;
     var entries = Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.new();
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-
-    while true {
-        let nread = check(unsafe { linux.getdents64(dir_file.as_raw_fd(), buf_addr, 4096) })!;
-        if nread == 0 {
-            break;
-        }
-        let limit? = builtin.compiler.try_u64_to_usize(nread'bitvec.as(u64)) else { return error IoErr.Os(5); }
-        var pos: usize = 0;
-        while pos + 19 <= limit {
-            let rec_addr = builtin.math.wrapping_add(buf_addr, pos);
-            let d_ino = unsafe { builtin.mem.raw_read_unaligned(u64, rec_addr) }
-            let d_reclen_u16 = unsafe { builtin.mem.raw_read_unaligned(u16, builtin.math.wrapping_add(rec_addr, 16)) }
-            let d_reclen = builtin.compiler.try_u64_to_usize(d_reclen_u16.as(u64)) match {
-                v? => v,
-                null => break,
-            }
-            if d_reclen < 19 or pos + d_reclen > limit {
-                break;
-            }
-            let d_type = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(rec_addr, 18)) }
-            let name_start = builtin.math.wrapping_add(rec_addr, 19);
-            let max_name = d_reclen - 19;
-            var name_len: usize = 0;
-            while name_len < max_name {
-                let b = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(name_start, name_len)) }
-                if b == 0 {
-                    break;
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+        while true {
+            let nread = check(unsafe { hal.linux.sys_getdents64(dir_fd.as_raw_i32(), buf_addr, 4096usize) })!;
+            break while nread == 0i64;
+            let limit? = builtin.compiler.try_u64_to_usize(nread'bitvec.as(u64)) else { return error IoErr.Os(5i64); }
+            var pos: usize = 0usize;
+            while pos + 19usize <= limit {
+                let rec_addr = builtin.math.wrapping_add(buf_addr, pos);
+                let d_ino = unsafe { builtin.mem.raw_read_unaligned(u64, rec_addr) }
+                let d_reclen_u16 = unsafe { builtin.mem.raw_read_unaligned(u16, builtin.math.wrapping_add(rec_addr, 16usize)) }
+                let d_reclen? = builtin.compiler.try_u64_to_usize(d_reclen_u16.as(u64)) else { break; }
+                break while d_reclen < 19usize or pos + d_reclen > limit;
+                let d_type = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(rec_addr, 18usize)) }
+                let name_start = builtin.math.wrapping_add(rec_addr, 19usize);
+                let max_name = d_reclen - 19usize;
+                var name_len: usize = 0usize;
+                while name_len < max_name {
+                    let b = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(name_start, name_len)) }
+                    break while b == 0u8;
+                    name_len += 1usize;
                 }
-                name_len = name_len + 1;
+                let is_dot = name_len == 1usize and unsafe { builtin.mem.raw_read(u8, name_start) } == 46u8;
+                let is_dotdot =
+                    name_len == 2usize
+                        and unsafe { builtin.mem.raw_read(u8, name_start) } == 46u8
+                        and unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(name_start, 1usize)) } == 46u8;
+                if not is_dot and not is_dotdot and name_len > 0usize {
+                    let entry = make_dir_entry_alloc<A, allocator>(name_start, name_len, d_ino, d_type)!;
+                    entries.try_push(entry)!;
+                }
+                pos += d_reclen;
             }
-
-            -- Skip "." and ".." entries
-            let is_dot = name_len == 1 and unsafe { builtin.mem.raw_read(u8, name_start) } == 46;
-            let is_dotdot =
-                name_len == 2
-                    and unsafe { builtin.mem.raw_read(u8, name_start) } == 46
-                    and unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(name_start, 1)) } == 46;
-            if not is_dot and not is_dotdot and name_len > 0 {
-                let raw_slice = unsafe { Slice<u8>.from_raw_parts(name_start, name_len) }
-                let entry_name = String<.A = A, .allocator = allocator>.try_from_utf8_lossy(raw_slice)!;
-                entries
-                    .push(
-                        DirEntry<.A = A, .allocator = allocator> { name: entry_name, raw_ino: d_ino, raw_type: FileType.from_dirent_type(d_type) },
-                    )!;
-            }
-            pos = pos + d_reclen;
         }
+        dir_fd.close()!;
+        entries
+    } else {
+        let _ = dir_fd.close();
+        error IoErr.Os(38i64)
     }
-    let _ = dir_file.close();
-    entries
 }
 
-pub fn read_dir(path: str) -> !DecideAllocErr(allocator) !IoErr Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
+pub fn read_dir(path: P) -> !DecideAllocErr(allocator) !IoErr Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
 where
+    P :- AsPath,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        read_dir_alloc<A, allocator>(path)! {
-            AllocErr.OutOfMemory => std.process.abort(),
-            AllocErr.InvalidLayout => std.process.abort(),
-        }
-    } else {
-        read_dir_alloc<A, allocator>(path)
-    }
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    deliver_domain_alloc<allocator>(IoErr, read_dir_collect_alloc<A, allocator>(os_bytes))
 }

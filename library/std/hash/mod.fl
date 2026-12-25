@@ -4,6 +4,7 @@ pub use rapid.{
     FastHasher,
     RapidBuildHasher,
     RapidHasher,
+    SeededRapidBuildHasher,
     WyBuildHasher,
     WyHasher,
     rapid_hash_bytes,

@@ -1,24 +1,124 @@
 use attrs.compilation.inline_always;
+use builtin.iterator.emit_item;
 use builtin.text.Utf8Err;
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use simd.backend.native_lanes;
+use simd.mask.Mask;
+use simd.vec.Simd;
 use string.string.String;
 
 {-
     Pattern-enum & BitVec-algebra UTF-8 / UTF-16 / ASCII-hex codec (`std.text.utf8`).
 
-    Models UTF-8 bytes, multi-byte UTF-8 sequences, UTF-16 code units, and ASCII
-    hex digits directly as discrete-tag pattern enums so the compiler's BitVec
-    and pattern-matching superoptimizers can synthesize optimal masks, ranges,
-    shifts, and SIMD lowering from declarative specifications.
-
-    Note: Once `.dst true` cross-element pattern enums (`enum Utf8CodePoint { .dst true, ... }`)
-    land in the compiler (see `issues/0008`), `Utf8Byte` + `Utf8Seq{2,3,4}` will unify
-    into a single DST `Utf8CodePoint` representation.
+    - `Utf8CodePoint`: single cross-element DST pattern enum (`^attrs.layout.dst`)
+      modeling 1..=4 byte RFC 3629 UTF-8 code points with prefix-safe `'dst_deref`
+      matching.
+    - `Utf8Byte` / `Utf16Unit` / `AsciiHexByte`: single-unit discrete-tag pattern
+      enums for byte/surrogate/hex classification and encoding.
+    - `validate_utf8_raw` / `validate_utf8_slice`: unified SIMD-accelerated RFC 3629
+      validator combining full-vector ASCII + multi-byte chunk checks with exact
+      `Utf8Err.{IncompleteSequence, InvalidByte}` diagnostics.
+    - `Utf8CodePoints`: `AsCell` + `Copy` + `#emit_item<char>` `Iterator` over `str`.
 -}
+const SIMD_LANES: usize = native_lanes(u8);
 
 -- ============================================================================
 -- Pattern Enum Representations
 -- ============================================================================
+
+{-
+    Single cross-element DST pattern enum covering 1..=4 byte RFC 3629 UTF-8
+    code points. Matched via `*Utf8CodePoint` (`self'dst_deref`) with
+    prefix-safe element loading.
+-}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+^attrs.layout.dst
+pub enum Utf8CodePoint {
+    one: 0b0 (ascii: BitVec<7>),
+    two: 0b110 (ys: BitVec<5>) 10 (zs: BitVec<6>),
+    three: 0b1110 (xs: BitVec<4>) 10 (ys: BitVec<6>) 10 (zs: BitVec<6>),
+    four: 0b11110 (ws: BitVec<3>) 10 (xs: BitVec<6>) 10 (ys: BitVec<6>) 10 (zs: BitVec<6>),
+}
+
+impl Utf8CodePoint {
+    {-
+        Decodes bit payload and byte length (`1..=4`) without overlong, surrogate,
+        or upper-bound checks. Returns `null` if the byte prefix/continuations do
+        not match any UTF-8 bit pattern.
+    -}
+    ^inline_always
+    pub fn decode_unchecked(*self) -> ?Tuple<u32, usize>
+    where
+        outcomes read(self),
+    {
+        self'dst_deref match {
+            .one { ascii } => (ascii.as(u32), 1usize),
+            .two { ys, zs } => ((ys ++ zs).as(u32), 2usize),
+            .three { xs, ys, zs } => ((xs ++ ys ++ zs).as(u32), 3usize),
+            .four { ws, xs, ys, zs } => ((ws ++ xs ++ ys ++ zs).as(u32), 4usize),
+            _ => null,
+        }
+    }
+
+    {-
+        Decodes and validates a single RFC 3629 Unicode scalar value and its byte
+        length (`1..=4`). Rejects overlong encodings, UTF-16 surrogates
+        (`U+D800..=U+DFFF`), and values above `U+10FFFF`.
+    -}
+    ^inline_always
+    pub fn decode(*self) -> ?Tuple<u32, usize>
+    where
+        outcomes read(self),
+    {
+        self'dst_deref match {
+            .one { ascii } => (ascii.as(u32), 1usize),
+            .two { ys, zs } => {
+                let cp = (ys ++ zs).as(u32);
+                return null while cp < 0x80u32;
+                (cp, 2usize)
+            },
+            .three { xs, ys, zs } => {
+                let cp = (xs ++ ys ++ zs).as(u32);
+                return null while cp < 0x800u32;
+                utf16_unit(cp'bitvec[0..16].as(u16)) match {
+                    .high_surrogate { payload: _ } or .low_surrogate { payload: _ } => null,
+                    _ => (cp, 3usize),
+                }
+            },
+            .four { ws, xs, ys, zs } => {
+                let cp = (ws ++ xs ++ ys ++ zs).as(u32);
+                return null while cp < 0x10000u32 or cp > 0x10FFFFu32;
+                (cp, 4usize)
+            },
+            _ => null,
+        }
+    }
+
+    {- Decodes a validated Unicode `char` and its UTF-8 byte length (`1..=4`). -}
+    ^inline_always
+    pub fn decode_char(*self) -> ?Tuple<char, usize>
+    where
+        outcomes read(self) and system(),
+    {
+        let (cp, step)? = self.decode() else { return null; }
+        let ch? = char.from_u32(cp) else { return null; }
+        (ch, step)
+    }
+
+    {- Returns the UTF-8 byte width (`1..=4`) of a valid code point, or `0` if invalid. -}
+    ^inline_always
+    pub fn byte_len(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.decode() match {
+            (_, step)? => step,
+            null => 0usize,
+        }
+    }
+}
 
 {- Exhaustive 8-bit UTF-8 byte classification (covers all 256 byte values). -}
 ^attrs.layout.base_type(u8)
@@ -31,30 +131,6 @@ pub enum Utf8Byte {
     lead3: 0b1110 (bits: BitVec<4>),
     lead4: 0b11110 (bits: BitVec<3>),
     invalid: 0b11111 (bits: BitVec<3>),
-}
-
-{- 2-byte UTF-8 sequence in logical (big-endian byte) bit order: 110yyyyy 10zzzzzz. -}
-^attrs.layout.base_type(u16)
-^attrs.layout.width(16)
-^attrs.layout.discrete_tag
-pub enum Utf8Seq2 {
-    seq: 0b110 (ys: BitVec<5>) 10 (zs: BitVec<6>),
-}
-
-{- 3-byte UTF-8 sequence in logical bit order: 1110xxxx 10yyyyyy 10zzzzzz. -}
-^attrs.layout.base_type(BitVec<24>)
-^attrs.layout.width(24)
-^attrs.layout.discrete_tag
-pub enum Utf8Seq3 {
-    seq: 0b1110 (xs: BitVec<4>) 10 (ys: BitVec<6>) 10 (zs: BitVec<6>),
-}
-
-{- 4-byte UTF-8 sequence in logical bit order: 11110www 10xxxxxx 10yyyyyy 10zzzzzz. -}
-^attrs.layout.base_type(u32)
-^attrs.layout.width(32)
-^attrs.layout.discrete_tag
-pub enum Utf8Seq4 {
-    seq: 0b11110 (ws: BitVec<3>) 10 (xs: BitVec<6>) 10 (ys: BitVec<6>) 10 (zs: BitVec<6>),
 }
 
 {- Exhaustive 16-bit UTF-16 code unit classification (surrogates vs BMP scalars). -}
@@ -105,6 +181,17 @@ pub pure fn utf16_unit(u: u16) -> Utf16Unit {
     u.as(Utf16Unit)
 }
 
+^inline_always
+private pure fn lead_byte_width(b0: u8) -> usize {
+    utf8_byte(b0) match {
+        .ascii { bits: _ } => 1usize,
+        .lead2 { bits: _ } => 2usize,
+        .lead3 { bits: _ } => 3usize,
+        .lead4 { bits: _ } => 4usize,
+        _ => 0usize,
+    }
+}
+
 -- ============================================================================
 -- UTF-8 Encoding (Pure Pattern Enum Construction + BitVec Slicing)
 -- ============================================================================
@@ -139,17 +226,14 @@ pub unsafe fn encode_utf8_raw(dst: *u8, cp: u32) -> usize {
     when {
         cp <= 0x7Fu32 => {
             let b0 = Utf8Byte.ascii { bits: cp'bitvec[0..7] }
-            let r0: u8 = (b0'bitvec).as(u8);
-            dst.* = r0;
+            dst.* = (b0'bitvec).as(u8);
             1usize
         },
         cp <= 0x7FFu32 => {
             let b0 = Utf8Byte.lead2 { bits: cp'bitvec[6..11] }
             let b1 = Utf8Byte.cont { bits: cp'bitvec[0..6] }
-            let r0: u8 = (b0'bitvec).as(u8);
-            let r1: u8 = (b1'bitvec).as(u8);
-            dst.write_padding(0usize, r0);
-            dst.write_padding(1usize, r1);
+            dst.write_padding(0usize, (b0'bitvec).as(u8));
+            dst.write_padding(1usize, (b1'bitvec).as(u8));
             2usize
         },
         cp <= 0xFFFFu32 => {
@@ -160,12 +244,9 @@ pub unsafe fn encode_utf8_raw(dst: *u8, cp: u32) -> usize {
             let b0 = Utf8Byte.lead3 { bits: cp'bitvec[12..16] }
             let b1 = Utf8Byte.cont { bits: cp'bitvec[6..12] }
             let b2 = Utf8Byte.cont { bits: cp'bitvec[0..6] }
-            let r0: u8 = (b0'bitvec).as(u8);
-            let r1: u8 = (b1'bitvec).as(u8);
-            let r2: u8 = (b2'bitvec).as(u8);
-            dst.write_padding(0usize, r0);
-            dst.write_padding(1usize, r1);
-            dst.write_padding(2usize, r2);
+            dst.write_padding(0usize, (b0'bitvec).as(u8));
+            dst.write_padding(1usize, (b1'bitvec).as(u8));
+            dst.write_padding(2usize, (b2'bitvec).as(u8));
             3usize
         },
         else => {
@@ -173,108 +254,153 @@ pub unsafe fn encode_utf8_raw(dst: *u8, cp: u32) -> usize {
             let b1 = Utf8Byte.cont { bits: cp'bitvec[12..18] }
             let b2 = Utf8Byte.cont { bits: cp'bitvec[6..12] }
             let b3 = Utf8Byte.cont { bits: cp'bitvec[0..6] }
-            let r0: u8 = (b0'bitvec).as(u8);
-            let r1: u8 = (b1'bitvec).as(u8);
-            let r2: u8 = (b2'bitvec).as(u8);
-            let r3: u8 = (b3'bitvec).as(u8);
-            dst.write_padding(0usize, r0);
-            dst.write_padding(1usize, r1);
-            dst.write_padding(2usize, r2);
-            dst.write_padding(3usize, r3);
+            dst.write_padding(0usize, (b0'bitvec).as(u8));
+            dst.write_padding(1usize, (b1'bitvec).as(u8));
+            dst.write_padding(2usize, (b2'bitvec).as(u8));
+            dst.write_padding(3usize, (b3'bitvec).as(u8));
             4usize
         },
     }
 }
 
 -- ============================================================================
--- UTF-8 Decoding & Validation (Pattern Enum Matching + BitVec Concatenation)
+-- UTF-8 Decoding & Unified SIMD + DST Validation
 -- ============================================================================
 
 {-
-    Decodes a single validated UTF-8 code point at `ptr` with `rem` available bytes.
+    Decodes a single validated UTF-8 code point at `ptr` with `rem` available bytes
+    via `Utf8CodePoint` (`'dst_deref`).
     Returns `(code_point, byte_len)` or `null` if truncated, overlong, surrogate, or > U+10FFFF.
 -}
 ^inline_always
 pub unsafe fn decode_utf8_step(ptr: *u8, rem: usize) -> ?Tuple<u32, usize> {
     return null while rem == 0usize;
-    utf8_byte(ptr.*) match {
-        .ascii { bits } => (bits.as(u32), 1usize),
-        .lead2 { bits: ys } => {
-            return null while rem < 2usize;
-            utf8_byte(ptr.read_padding(1usize, u8)) match {
-                .cont { bits: zs } => {
-                    let cp = (ys ++ zs).as(u32);
-                    return null while cp < 0x80u32;
-                    (cp, 2usize)
-                },
-                _ => null,
-            }
-        },
-        .lead3 { bits: xs } => {
-            return null while rem < 3usize;
-            let b1 = utf8_byte(ptr.read_padding(1usize, u8));
-            let b2 = utf8_byte(ptr.read_padding(2usize, u8));
-            (b1, b2) match {
-                (.cont { bits: ys }, .cont { bits: zs }) => {
-                    let cp = (xs ++ ys ++ zs).as(u32);
-                    return null while cp < 0x800u32;
-                    utf16_unit(cp'bitvec[0..16].as(u16)) match {
-                        .high_surrogate { payload: _ } or .low_surrogate { payload: _ } => null,
-                        _ => (cp, 3usize),
-                    }
-                },
-                _ => null,
-            }
-        },
-        .lead4 { bits: ws } => {
-            return null while rem < 4usize;
-            let b1 = utf8_byte(ptr.read_padding(1usize, u8));
-            let b2 = utf8_byte(ptr.read_padding(2usize, u8));
-            let b3 = utf8_byte(ptr.read_padding(3usize, u8));
-            (b1, b2, b3) match {
-                (.cont { bits: xs }, .cont { bits: ys }, .cont { bits: zs }) => {
-                    let cp = (ws ++ xs ++ ys ++ zs).as(u32);
-                    return null while cp < 0x10000u32 or cp > 0x10FFFFu32;
-                    (cp, 4usize)
-                },
-                _ => null,
-            }
-        },
-        _ => null,
-    }
+    let width = lead_byte_width(ptr.*);
+    return null while width == 0usize or rem < width;
+
+    -- Safety: `rem >= width` guarantees all `width` bytes of the sequence are readable.
+    ptr.as(*Utf8CodePoint).decode()
+}
+
+^inline_always
+private pure fn is_cont(b: u8) -> bool {
+    utf8_byte(b) matches .cont { bits: _ }
 }
 
 {-
-    Validates a raw byte buffer `(base, len)` as RFC 3629 UTF-8.
-    Fast-skips 8-byte pure-ASCII chunks via BitVec<64> high-bit mask, and validates
-    multi-byte sequences through `Utf8Byte` pattern matching + `BitVec` concatenation.
+    Exact RFC 3629 maximal-subpart error classifier invoked only on the cold error
+    path after SIMD or `Utf8CodePoint.decode()` rejects a byte sequence at `offset`.
+-}
+^attrs.compilation.cold
+private unsafe fn classify_utf8_error(ptr: *u8, rem: usize, offset: usize) -> Utf8Err {
+    let b0 = ptr.*;
+    when {
+        b0 >= 0xC2u8 and b0 <= 0xDFu8 => {
+            return Utf8Err.IncompleteSequence { valid_up_to: offset } while rem < 2usize;
+            Utf8Err.InvalidByte { valid_up_to: offset, error_len: 1u8 }
+        },
+        b0 >= 0xE0u8 and b0 <= 0xEFu8 => {
+            return Utf8Err.IncompleteSequence { valid_up_to: offset } while rem < 2usize;
+            let b1 = ptr.read_padding(1usize, u8);
+            let b1_ok = when {
+                b0 == 0xE0u8 => b1 >= 0xA0u8 and b1 <= 0xBFu8,
+                b0 == 0xEDu8 => b1 >= 0x80u8 and b1 <= 0x9Fu8,
+                else => is_cont(b1),
+            }
+            return Utf8Err.InvalidByte { valid_up_to: offset, error_len: 1u8 } while not b1_ok;
+            return Utf8Err.IncompleteSequence { valid_up_to: offset } while rem < 3usize;
+            Utf8Err.InvalidByte { valid_up_to: offset, error_len: 2u8 }
+        },
+        b0 >= 0xF0u8 and b0 <= 0xF4u8 => {
+            return Utf8Err.IncompleteSequence { valid_up_to: offset } while rem < 2usize;
+            let b1 = ptr.read_padding(1usize, u8);
+            let b1_ok = when {
+                b0 == 0xF0u8 => b1 >= 0x90u8 and b1 <= 0xBFu8,
+                b0 == 0xF4u8 => b1 >= 0x80u8 and b1 <= 0x8Fu8,
+                else => is_cont(b1),
+            }
+            return Utf8Err.InvalidByte { valid_up_to: offset, error_len: 1u8 } while not b1_ok;
+            return Utf8Err.IncompleteSequence { valid_up_to: offset } while rem < 3usize;
+            let b2 = ptr.read_padding(2usize, u8);
+            return Utf8Err.InvalidByte { valid_up_to: offset, error_len: 2u8 } while not is_cont(b2);
+            return Utf8Err.IncompleteSequence { valid_up_to: offset } while rem < 4usize;
+            Utf8Err.InvalidByte { valid_up_to: offset, error_len: 3u8 }
+        },
+        else => Utf8Err.InvalidByte { valid_up_to: offset, error_len: 1u8 },
+    }
+}
+
+^inline_always
+private pure fn shift_mask_left(mask: Mask<SIMD_LANES>, distance: u32) -> Mask<SIMD_LANES> {
+    Mask<SIMD_LANES>.from_bitmask(builtin.math.wrapping_shl(mask.to_bitmask(), distance))
+}
+
+{-
+    Unified RFC 3629 UTF-8 validator over a raw byte range `(base, len)`.
+
+    - Fast path: validates full `SIMD_LANES`-byte vectors (both pure-ASCII and
+      multi-byte UTF-8 chunks) via `Simd<u8, SIMD_LANES>` without branching per byte.
+    - Tail / diagnostic path: validates remaining bytes through `Utf8CodePoint`
+      (`'dst_deref`) and reports exact `Utf8Err.{IncompleteSequence, InvalidByte}`
+      with maximal-subpart `error_len`.
 -}
 pub unsafe fn validate_utf8_raw(base: *u8, len: usize) -> !Utf8Err void {
+    return while len == 0usize;
+    let base_addr = builtin.mem.ptr_addr(base);
     var i: usize = 0usize;
-    let ascii_mask: BitVec<64> = 0x8080808080808080u64'bitvec;
+
+    -- Vectorized fast path: full-chunk ASCII skip + RFC 3629 multi-byte validation.
+    while len - i >= SIMD_LANES {
+        let chunk = Simd<u8, SIMD_LANES>.load_unaligned_addr(base_addr +% i);
+        let high = chunk.msb_mask();
+        if high.none() {
+            i += SIMD_LANES;
+        } else {
+            let lead = chunk.ge(Simd<u8, SIMD_LANES>.splat(0xC0u8));
+            let three = chunk.ge(Simd<u8, SIMD_LANES>.splat(0xE0u8));
+            let four = chunk.ge(Simd<u8, SIMD_LANES>.splat(0xF0u8));
+            let need = shift_mask_left(lead, 1u32).bit_or(shift_mask_left(three, 2u32)).bit_or(shift_mask_left(four, 3u32));
+            let cont = high.bit_xor(lead);
+            break while need.to_bitmask() != cont.to_bitmask();
+
+            let invalid = lead.bit_and(chunk.lt(Simd<u8, SIMD_LANES>.splat(0xC2u8))).bit_or(chunk.gt(Simd<u8, SIMD_LANES>.splat(0xF4u8)));
+            break while invalid.any();
+
+            let low_a0 = chunk.lt(Simd<u8, SIMD_LANES>.splat(0xA0u8));
+            let low_90 = chunk.lt(Simd<u8, SIMD_LANES>.splat(0x90u8));
+            let e0 = shift_mask_left(chunk.eq(Simd<u8, SIMD_LANES>.splat(0xE0u8)), 1u32);
+            let ed = shift_mask_left(chunk.eq(Simd<u8, SIMD_LANES>.splat(0xEDu8)), 1u32);
+            let f0 = shift_mask_left(chunk.eq(Simd<u8, SIMD_LANES>.splat(0xF0u8)), 1u32);
+            let f4 = shift_mask_left(chunk.eq(Simd<u8, SIMD_LANES>.splat(0xF4u8)), 1u32);
+            let bad3 = low_a0.bit_and(e0).bit_or(low_a0.andnot(ed));
+            let bad4 = low_90.bit_and(f0).bit_or(low_90.andnot(f4));
+            break while bad3.bit_or(bad4).any();
+
+            -- Restart at the lead of any code point split across the chunk boundary.
+            i += when {
+                four.is_set(SIMD_LANES - 3usize) => SIMD_LANES - 3usize,
+                three.is_set(SIMD_LANES - 2usize) => SIMD_LANES - 2usize,
+                lead.is_set(SIMD_LANES - 1usize) => SIMD_LANES - 1usize,
+                else => SIMD_LANES,
+            }
+        }
+    }
+
+    -- Scalar DST `Utf8CodePoint` tail & exact error diagnosis.
     while i < len {
-        -- Fast path: 8-byte ASCII chunk check via BitVec<64>
-        while len.wrapping_sub(i) >= 8usize {
-            let word = base.read_padding(i, u64, .aligned = false);
-            break while (word'bitvec and ascii_mask) != 0u64'bitvec;
-            i = i.wrapping_add(8usize);
-        }
-        break while i >= len;
-        let rem = len.wrapping_sub(i);
+        let rem = len - i;
         let p = base.padding_add(i);
-        utf8_byte(p.*) match {
-            .ascii { bits: _ } => {
-                i = i.wrapping_add(1usize);
-            },
-            _ => {
-                let (_, step)? = decode_utf8_step(p, rem) else { return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 1u8 } }
-                i = i.wrapping_add(step);
-            },
+        let width = lead_byte_width(p.*);
+        if width == 0usize or rem < width {
+            return error classify_utf8_error(p, rem, i);
         }
+        let (_, step)? = p.as(*Utf8CodePoint).decode() else { return error classify_utf8_error(p, rem, i); }
+        i += step;
     }
 }
 
 pub fn validate_utf8_slice(bytes: Slice<u8>) -> !Utf8Err void {
+    return while bytes.is_empty();
     unsafe { validate_utf8_raw(bytes.as_ptr(), bytes.len()) }
 }
 
@@ -322,12 +448,30 @@ pub pure fn parse_hex4_bytes(b0: u8, b1: u8, b2: u8, b3: u8) -> ?u32 {
 }
 
 -- ============================================================================
--- Code Point Iterator over `str`
+-- Code Point Iterator over `str` (`AsCell` + `#emit_item<char>` `Iterator`)
 -- ============================================================================
 pub struct Utf8CodePoints {
     buf: str,
     next_idx: usize,
 }
+
+impl AsCell for Utf8CodePoints {
+    spec fn as_cell(self) -> MemoryView {
+        self.buf
+    }
+}
+
+impl Clone for Utf8CodePoints {
+    spec fn clone_view(*self) -> MemoryView {
+        self.buf.*
+    }
+
+    fn clone(*self) -> Self {
+        Utf8CodePoints { buf: self.buf.*, next_idx: self.next_idx.* }
+    }
+}
+
+impl Copy for Utf8CodePoints {}
 
 impl Utf8CodePoints {
     pub pure fn new(s: str) -> &s Self {
@@ -338,14 +482,31 @@ impl Utf8CodePoints {
         let len = self.buf.len();
         let pos = self.next_idx.*;
         return null while pos >= len;
-        let (cp, step)? = unsafe {
-            let ptr = self.buf.ptr().padding_add(pos);
-            decode_utf8_step(ptr, len.wrapping_sub(pos))
-        } else {
-            return null;
-        }
-        self.next_idx.* = pos.wrapping_add(step);
+
+        -- Safety: `self.buf` is validated UTF-8, so every code point starting at
+        -- `pos < len` has all of its bytes within `self.buf`.
+        let (cp, step)? = unsafe { self.buf.ptr().padding_add(pos).as(*Utf8CodePoint).decode() } else { return null; }
+        self.next_idx.* = pos + step;
         cp
+    }
+
+    pub fn next_char(*self) -> ?char {
+        let cp? = self.next() else { return null; }
+        char.from_u32(cp)
+    }
+}
+
+impl Iterator for Utf8CodePoints {
+    assoc Item: Type = char;
+
+    inline fn iterate(self) -> #emit_item<char> void
+    where
+        outcomes read(self'reach) and system(),
+    {
+        var it = self;
+        while it.next_char() is ch? do {
+            emit_item(ch)#;
+        }
     }
 }
 

@@ -188,14 +188,14 @@ fn verify_table(
 
 impl MappedFlimg {
     pub fn open(file: *File, abi: Digest128, .expected: ?Digest256 = null) -> !FlimgErr Self {
-        let stat = file.stat_raw()! {
+        let meta = file.metadata()! {
             _ => return error FlimgErr.IoFailed,
         }
-        return error FlimgErr.SectionOutOfBounds while stat.size() < 4096i64;
+        return error FlimgErr.SectionOutOfBounds while meta.len() < 4096u64;
 
         -- Only immutable content-addressed files are mounted. Writers
         -- publish new inodes and never truncate a live mapped file.
-        let mapping = unsafe { Mapping.file(file, 0u64, stat.size().as(usize)) }! {
+        let mapping = unsafe { Mapping.file(file, 0u64, meta.len().as(usize)) }! {
             _ => return error FlimgErr.IoFailed,
         }
         let data = mapping.view();

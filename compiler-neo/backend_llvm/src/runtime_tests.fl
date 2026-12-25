@@ -57,10 +57,10 @@ unsafe fn bounded_acquire(pool: *Pool, wanted: usize, capacity: *usize, receipt:
         )! {
         _ => return builtin.mem.null_ptr(u8),
     }
-    receipt
-        .* = StackPoolReceipt { top: slot.top_addr(), owner: slot.owner_pool_id(), token: slot.raw_token() }
-    capacity.* = slot.size_bytes();
-    builtin.mem.raw_ptr(u8, slot.base_addr())
+    let (base, top, bytes, owner, token) = slot.into_raw_parts();
+    receipt.* = StackPoolReceipt { top: top, owner: owner, token: token }
+    capacity.* = bytes;
+    builtin.mem.raw_ptr(u8, base)
 }
 
 ^attrs.abi(.c)

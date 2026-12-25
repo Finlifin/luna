@@ -4,7 +4,7 @@ use pkg_model.{Project, canonical, copy_text, parent, publish, read_text, relati
 use pkg_tokens.Tokens;
 use requests.DriverErr;
 use semver_kit.{VersionRef, VersionReq}
-use std.os.linux;
+use std.hal.flags.OpenFlags;
 use std.path.{Path, join_paths}
 use std.prelude.*;
 
@@ -25,10 +25,17 @@ fn path_present(path: str) -> !DriverErr bool {
 }
 
 fn create(path: str, text: *String) -> !DriverErr void {
-    var file = std
-        .fs
-        .File
-        .open_with_flags(path, linux.write_only + linux.create + linux.exclusive, 420u32)! {
+    let flags = OpenFlags {
+        read: false,
+        write: true,
+        create: true,
+        exclusive: true,
+        truncate: false,
+        append: false,
+        nonblock: false,
+        cloexec: true,
+    }
+    var file = std.fs.File.open_with_flags(path, flags, .mode = 420u32)! {
         _ => return error DriverErr.IoFailed,
     }
     file.write_string(text)! {

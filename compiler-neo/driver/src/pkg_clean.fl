@@ -42,7 +42,9 @@ impl Count {
         }
 
         for i in 0usize..listing.len() {
-            let name = listing[i].file_name();
+            let name = listing[i].file_name()! {
+                _ => continue,
+            }
             let tree = depth > 0usize or partition(name);
             continue while not tree and not artifact(name);
 

@@ -1,4 +1,5 @@
 use primitives.*;
+use protocols.conversion.InfallibleErr;
 
 -- Affine resource protocols, independent of allocation and formatting.
 
@@ -22,6 +23,32 @@ pub trait Clone :- Once {
 }
 
 pub trait Copy :- Clone {}
+
+pub trait TryClone :- Once {
+    assoc Err: Type;
+
+    spec fn try_clone_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn try_clone(*self) -> &Self.as(TryClone).try_clone_view(self) !Err Self;
+}
+
+impl TryClone for T
+where
+    T,
+    requires T :- Clone,
+{
+    assoc Err: Type = InfallibleErr;
+
+    spec fn try_clone_view(*self) -> MemoryView {
+        if true { T.as(Clone).clone_view(self) } else { empty_view() }
+    }
+
+    fn try_clone(*self) -> !InfallibleErr Self {
+        T.as(Clone).clone(self)
+    }
+}
 
 -- ── Drop ───────────────────────────────────────────────────────────────────
 pub trait Drop {

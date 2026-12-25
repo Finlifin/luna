@@ -1,20 +1,22 @@
 use builtin.fmt.{ByteWriter, Debug}
-use collections.hash_map.{HashMap, HashMapIter}
-use hash.sip.RandomState;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use builtin.iterator.emit_item;
+use collections.hash_map.{HashMap, HashMapIter, HashMapKeysIter}
+use hash.rapid.RapidBuildHasher;
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc}
 
 {-
     Hash-indexed set `HashSet<T, .S, .A, .allocator>` and consuming iterator
     `HashSetIter<T, .A, .allocator>`, structurally backed by
     `HashMap<T, void, .S = S, .A = A, .allocator = allocator>`.
 
-    Inherits structural affine `Drop`, zero-sized value array optimization, and
-    runtime-dependent allocator delivery with zero overhead for globals.
+    Inherits structural affine `Drop`, 0-byte default `RapidBuildHasher` (32B
+    header), zero-sized value array optimization, and runtime-dependent allocator
+    delivery with zero overhead for globals.
 -}
 pub struct HashSet
 where
     T,
-    .S: Type = RandomState,
+    .S: Type = RapidBuildHasher,
     requires S :- BuildHasher,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -91,6 +93,10 @@ where
     pub fn capacity(*self) -> usize = self.raw_map.capacity();
 
     pub fn is_empty(*self) -> bool = self.raw_map.is_empty();
+
+    pub fn iter(*self) -> &self.buffer() HashSetRefIter<T> {
+        HashSetRefIter<T> { raw_iter: self.raw_map.keys() }
+    }
 
     pub fn clear(*self)
     where
@@ -225,27 +231,119 @@ where
     }
 }
 
-impl HashSet<T, .S = S, .A = A, .allocator = alloc>
+impl Clone for HashSet<T, .S = S>
 where
     T :- Clone,
     S: Type,
     requires S :- BuildHasher + Clone,
+{
+    spec fn clone_view(*self) -> MemoryView {
+        HashMap<T, void, .S = S>.as(Clone).clone_view(self.raw_map)
+    }
+
+    fn clone(*self) -> Self {
+        HashSet<T, .S = S> { raw_map: HashMap<T, void, .S = S>.as(Clone).clone(self.raw_map) }
+    }
+}
+
+impl TryCloneInAlloc for HashSet<T, .S = S, .A = A, .allocator = alloc>
+where
+    T :- TryCloneInAlloc,
+    S: Type,
+    requires S :- BuildHasher + TryCloneInAlloc,
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub spec fn try_clone_view(*self) -> MemoryView {
-        self.raw_map.try_clone_view()
+    spec fn try_clone_alloc_view(*self) -> MemoryView {
+        HashMap<T, void, .S = S, .A = A, .allocator = alloc>.as(TryCloneInAlloc).try_clone_alloc_view(self.raw_map)
     }
 
-    pub fn try_clone(*self) -> &self.try_clone_view() !AllocErr Self {
-        let cloned = self.raw_map.try_clone()!;
+    fn try_clone_in_alloc(*self) -> !AllocErr Self {
+        let cloned = HashMap<T, void, .S = S, .A = A, .allocator = alloc>.as(TryCloneInAlloc).try_clone_in_alloc(self.raw_map)!;
         HashSet<T, .S = S, .A = A, .allocator = alloc> { raw_map: cloned }
     }
+}
 
-    pub fn clone(*self) -> &self.try_clone_view() !DecideAllocErr(alloc) Self {
-        deliver_alloc<alloc>(self.try_clone())
+impl TryClone for HashSet<T, .S = S, .A = A, .allocator = alloc>
+where
+    T :- TryCloneInAlloc,
+    S: Type,
+    requires S :- BuildHasher + TryCloneInAlloc,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Err: Type = AllocErr;
+
+    spec fn try_clone_view(*self) -> MemoryView {
+        HashMap<T, void, .S = S, .A = A, .allocator = alloc>.as(TryCloneInAlloc).try_clone_alloc_view(self.raw_map)
     }
+
+    fn try_clone(*self) -> !AllocErr Self {
+        self.try_clone_in_alloc()
+    }
+}
+
+impl Eq<.Rhs = HashSet<T, .S = OS, .A = B, .allocator = other_alloc>> for HashSet<T, .S = S, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash,
+    S: Type,
+    requires S :- BuildHasher,
+    requires S.HasherTy :- Hasher,
+    OS: Type,
+    requires OS :- BuildHasher,
+    requires OS.HasherTy :- Hasher,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    B: Type,
+    requires B :- Allocator,
+    quote other_alloc: lift *B,
+{
+    fn eq(*self, other: *HashSet<T, .S = OS, .A = B, .allocator = other_alloc>) -> bool {
+        self.raw_map.len() == other.raw_map.len() and self.is_subset(other)
+    }
+}
+
+pub struct HashSetRefIter where T {
+    raw_iter: HashMapKeysIter<T, void>,
+}
+
+impl Clone for HashSetRefIter<T> where T {
+    spec fn clone_view(*self) -> MemoryView {
+        self.raw_iter.*
+    }
+
+    fn clone(*self) -> Self {
+        HashSetRefIter<T> { raw_iter: self.raw_iter.* }
+    }
+}
+
+impl Copy for HashSetRefIter<T> where T {}
+
+impl AsCell for HashSetRefIter<T> where T {
+    spec fn as_cell(self) -> MemoryView {
+        self.raw_iter
+    }
+}
+
+impl Iterator for HashSetRefIter<T> where T {
+    assoc Item: Type = *T;
+
+    inline fn iterate(self) -> #emit_item<*T> void {
+        self.raw_iter.iterate()
+    }
+}
+
+impl IntoIterator for HashSetRefIter<T> where T {
+    assoc Iter: Type = Self;
+
+    spec fn iter_view(self) -> MemoryView {
+        self
+    }
+
+    inline fn into_iter(self) -> Self = self;
 }
 
 pub struct HashSetIter

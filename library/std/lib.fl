@@ -1,170 +1,27 @@
 {- Runtime host facilities. std.prelude is imported explicitly. -}
-pub use builtin.{
-    Add,
-    AddAssign,
-    Any,
-    Array,
-    ArrayIter,
-    AsMut,
-    AsRef,
-    BitIndexIter,
-    BitVec,
-    BitVecUtil,
-    Bound,
-    BuildHasher,
-    CallDescription,
-    ChainIterator,
-    Clone,
-    ConcatPatternView,
-    Context,
-    Continuation,
-    ConversionErr,
-    Copy,
-    Default,
-    Deref,
-    DerefMut,
-    Div,
-    DivAssign,
-    Drop,
-    EnumerateIterator,
-    Eq,
-    ErrorResultOps,
-    ExtendedVariadicCollector,
-    FilterIterator,
-    FilterMapIterator,
-    FlatMapIterator,
-    FlattenIterator,
-    Float,
-    From,
-    FromIterator,
-    Gt,
-    HandleCapturingEffect,
-    HandleEffect,
-    HandleError,
-    Hash,
-    Hasher,
-    ImplicitPassing,
-    Implies,
-    Index,
-    InfallibleErr,
-    InspectIterator,
-    Integer,
-    IntersperseWithIterator,
-    Into,
-    IntoIterator,
-    Iterator,
-    Linear,
-    ListPatternView,
-    ListPatternViewEndless,
-    LiteralInto,
-    Lt,
-    MapIterator,
-    MapPatternView,
-    MapWhileIterator,
-    Mul,
-    MulAssign,
-    Neg,
-    NoReturn,
-    Not,
-    Once,
-    OptionalOps,
-    Ord,
-    Order,
-    Range,
-    RangeBounds,
-    RangeEnd,
-    RangeFrom,
-    RangeFull,
-    RangeInclusive,
-    RangePatternView,
-    RangeTo,
-    RangeToInclusive,
-    Reference,
-    Rem,
-    RemAssign,
-    RevBitIndexIter,
-    ScanIterator,
-    SignedIntForWidth,
-    SignedInteger,
-    SkipIterator,
-    SkipWhileIterator,
-    Slice,
-    SpaceApply,
-    Splice,
-    StableConcatPatternView,
-    StableListPatternView,
-    StableListPatternViewEndless,
-    StableMapPatternView,
-    StableRangePatternView,
-    StableStructPatternView,
-    StableVariantPatternView,
-    StepByIterator,
-    StructPatternView,
-    Sub,
-    SubAssign,
-    Symbol,
-    TakeIterator,
-    TakeWhileIterator,
-    TextBytes,
-    TotalFloat,
-    TotalOrd,
-    TryFrom,
-    TryInto,
-    TryVariadicCollector,
-    Tuple,
-    Type,
-    UnsignedIntForWidth,
-    UnsignedInteger,
-    VariadicArrayBuffer,
-    VariadicCollector,
-    VariantPatternView,
-    atomics,
-    bf16,
-    bool,
-    capabilities,
-    char,
-    compiler,
-    control,
-    convert,
-    deriving,
-    emit_item,
-    f16,
-    f32,
-    f64,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    math,
-    splice_auto,
-    staging,
-    str,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-    void,
-}
-use cmp.cmp as cmp_mod;
-use collections.{binary_heap, hash_map, hash_set, slice as slice_mod, vec, vec_deque}
-use fmt.arguments;
-use fmt.parse;
-use mem.{allocator, arc as arc_mod, arena, boxed, cursor, layout, page, pool, rc as rc_mod, scratch, slab}
+use collections.{slice as slice_mod, vec}
+use fmt.{arguments, parse}
+use hal.fd as hal_fd;
+use io.{errors as io_errors, reader as io_reader, writer as io_writer}
+use mem.{allocator, arc as arc_mod, boxed, shared_ref}
+use panic.{assertions as panic_assertions, hook as panic_hook}
+use path.path as path_mod;
 use platform.{linux as linux_impl, linux_net as linux_net_impl, unix as unix_impl}
 use process.process as process_mod;
-use runtime.{continuation as runtime_cont, stack_pool as runtime_pool, task as runtime_task}
 use string.{cow as string_cow, string as string_mod}
-use sync.{atomics as sync_atomics, channel as sync_channel_impl, locks as sync_locks, marker as sync_marker, stm as sync_stm, thread as sync_thread}
+use sync.{marker as sync_marker, thread as sync_thread}
 
 pub mod asm;
+
+pub mod hal;
 
 pub mod simd;
 
 pub mod os {
+    pub mod fd {
+        pub use hal_fd.{BorrowedFd, OwnedFd, RawFd}
+    }
+
     pub mod linux {
         pub use linux_impl.{
             AT_FDCWD,
@@ -204,6 +61,8 @@ pub mod os {
             F_DUPFD_CLOEXEC,
             F_GETFL,
             F_SETFL,
+            GRND_NONBLOCK,
+            GRND_RANDOM,
             IoVec,
             LinuxStat,
             MADV_DONTNEED,
@@ -234,16 +93,21 @@ pub mod os {
             SEEK_SET,
             SYS_CHDIR,
             SYS_CLOCK_GETTIME,
+            SYS_CLONE,
             SYS_CLONE3,
             SYS_CLOSE,
             SYS_DUP,
+            SYS_DUP2,
             SYS_DUP3,
             SYS_EPOLL_CREATE1,
             SYS_EPOLL_CTL,
             SYS_EPOLL_PWAIT,
             SYS_EVENTFD2,
+            SYS_EXECVE,
+            SYS_EXIT,
             SYS_EXIT_GROUP,
             SYS_FCNTL,
+            SYS_FORK,
             SYS_FSTAT,
             SYS_FSYNC,
             SYS_FTRUNCATE,
@@ -251,10 +115,12 @@ pub mod os {
             SYS_GETCWD,
             SYS_GETDENTS64,
             SYS_GETPID,
+            SYS_GETRANDOM,
             SYS_GETTID,
             SYS_IO_URING_ENTER,
             SYS_IO_URING_REGISTER,
             SYS_IO_URING_SETUP,
+            SYS_KILL,
             SYS_LSEEK,
             SYS_MADVISE,
             SYS_MKDIRAT,
@@ -266,6 +132,7 @@ pub mod os {
             SYS_NEWFSTATAT,
             SYS_OPEN,
             SYS_OPENAT,
+            SYS_PIPE2,
             SYS_POLL,
             SYS_READ,
             SYS_READV,
@@ -274,6 +141,8 @@ pub mod os {
             SYS_SCHED_YIELD,
             SYS_UNLINK,
             SYS_UNLINKAT,
+            SYS_VFORK,
+            SYS_WAIT4,
             SYS_WRITE,
             SYS_WRITEV,
             S_IFDIR,
@@ -282,12 +151,14 @@ pub mod os {
             S_IFREG,
             Timespec,
             Timeval,
+            WNOHANG,
             alloc,
             append,
             chdir_raw,
             chdir_str,
             clock_gettime,
             clone3,
+            clone_raw,
             close,
             close_on_exec,
             copy_path_to_cstr,
@@ -295,13 +166,18 @@ pub mod os {
             dealloc,
             directory,
             dup,
+            dup2,
+            dup3,
             epoll_create1,
             epoll_ctl,
             epoll_pwait,
             eventfd2,
             exclusive,
+            execve,
             exit_group,
+            exit_thread,
             fcntl,
+            fork,
             fstat,
             fsync,
             ftruncate,
@@ -309,12 +185,14 @@ pub mod os {
             getcwd,
             getdents64,
             getpid,
+            getrandom,
             gettid,
             interrupted,
             io_uring_enter,
             io_uring_register,
             io_uring_setup,
             is_syscall_err,
+            kill,
             lseek,
             madvise,
             mkdir_str,
@@ -329,6 +207,7 @@ pub mod os {
             open,
             open_str,
             openat,
+            pipe2,
             poll,
             read_byte,
             read_only,
@@ -346,6 +225,8 @@ pub mod os {
             unlink,
             unlink_str,
             unlinkat,
+            vfork,
+            wait4,
             write,
             write_byte,
             write_only,
@@ -362,6 +243,7 @@ pub mod os {
             IPPROTO_TCP,
             IPV6_V6ONLY,
             IP_TTL,
+            MSG_DONTWAIT,
             MSG_NOSIGNAL,
             MSG_PEEK,
             SHUT_RD,
@@ -399,6 +281,7 @@ pub mod os {
             TCP_NODELAY,
             accept,
             accept4,
+            accept_owned,
             bind,
             connect,
             getpeername,
@@ -410,6 +293,7 @@ pub mod os {
             setsockopt,
             shutdown,
             socket,
+            socket_owned,
             socketpair,
         }
     }
@@ -431,191 +315,9 @@ pub mod time;
 
 pub mod process;
 
-pub mod panic {
-    pub typealias Location = sync_thread.CallerLocation;
-
-    pub use process_mod.abort;
-    pub use sync_thread.{
-        CallerLocation,
-        PanicInfo,
-        PanicStrategy,
-        assert,
-        assert_eq,
-        assert_ne,
-        debug_assert,
-        debug_assert_eq,
-        debug_assert_ne,
-        panic,
-        set_hook,
-        set_panic_hook,
-        take_hook,
-        todo,
-        unimplemented,
-        unreachable,
-    }
-}
+pub mod panic;
 
 pub mod cmp;
-
-pub mod default {
-    pub use builtin.Default;
-    pub use cmp_mod.default;
-}
-
-pub mod clone {
-    pub use builtin.Clone;
-}
-
-pub mod marker {
-    pub use builtin.mem.{TypeMarker, make_type_marker}
-    pub use builtin.{Copy, Linear, Once}
-    pub use sync_marker.{Send, Sync}
-}
-
-pub mod ops {
-    pub use builtin.{
-        Add,
-        AddAssign,
-        Bound,
-        Deref,
-        DerefMut,
-        Div,
-        DivAssign,
-        Drop,
-        Gt,
-        Implies,
-        Index,
-        Lt,
-        Mul,
-        MulAssign,
-        Neg,
-        Not,
-        Range,
-        RangeBounds,
-        RangeEnd,
-        RangeFrom,
-        RangeFull,
-        RangeInclusive,
-        RangeTo,
-        RangeToInclusive,
-        Reference,
-        Rem,
-        RemAssign,
-        SpaceApply,
-        Sub,
-        SubAssign,
-    }
-}
-
-pub mod iter {
-    pub use builtin.iterator.{
-        ChainIterator,
-        ClonedIterator,
-        CopiedIterator,
-        CycleIterator,
-        DoubleEndedIterator,
-        EmptyIter,
-        EnumerateIterator,
-        ExactSizeIterator,
-        Extend,
-        FilterIterator,
-        FilterMapIterator,
-        FlatMapIterator,
-        FlattenIterator,
-        FromFnIter,
-        FromIterator,
-        FusedIterator,
-        InspectIterator,
-        IntersperseIterator,
-        IntersperseWithIterator,
-        IntoIterator,
-        Iterator,
-        MapIterator,
-        MapWhileIterator,
-        OnceIter,
-        OnceWithIter,
-        PeekableIterator,
-        Product,
-        RepeatIter,
-        RepeatNIter,
-        RepeatWithIter,
-        RevIterator,
-        ScanIterator,
-        SkipIterator,
-        SkipWhileIterator,
-        SliceIter,
-        StepByIterator,
-        StepIterator,
-        SuccessorsIter,
-        Sum,
-        TakeIterator,
-        TakeWhileIterator,
-        ZipIterator,
-        emit_item,
-        empty,
-        from_fn,
-        once,
-        once_with,
-        repeat,
-        repeat_n,
-        repeat_with,
-        slice_iter,
-        successors,
-        zip,
-    }
-}
-
-pub mod ptr {
-    pub use builtin.mem.{
-        NonNull,
-        compare_bytes,
-        copy,
-        copy_bytes,
-        copy_bytes_nonoverlapping,
-        copy_nonoverlapping,
-        drop_in_place,
-        null_ptr,
-        ptr_add,
-        ptr_addr,
-        ptr_align_offset,
-        ptr_byte_add,
-        ptr_byte_offset,
-        ptr_byte_offset_from,
-        ptr_byte_sub,
-        ptr_cast,
-        ptr_is_aligned,
-        ptr_is_null,
-        ptr_map_addr,
-        ptr_offset,
-        ptr_offset_from,
-        ptr_sub,
-        ptr_with_addr,
-        ptr_without_provenance,
-        ptr_wrapping_add,
-        ptr_wrapping_byte_offset,
-        ptr_wrapping_offset,
-        ptr_wrapping_sub,
-        read,
-        read_unaligned,
-        replace,
-        set_bytes,
-        swap,
-        volatile_read,
-        volatile_write,
-        write,
-        write_bytes,
-        write_unaligned,
-    }
-}
-
-pub mod slice {
-    pub use builtin.mem.{BinarySearch, ChunksExactIter, ChunksIter, RChunksExactIter, RChunksIter, SliceCopyLenErr, SliceIter, WindowsIter}
-    pub use slice_mod.{Slice, SliceBounds}
-}
-
-pub mod array {
-    pub use builtin.mem.{Array, ArrayIter, VariadicArrayBuffer}
-}
 
 pub mod hint;
 
@@ -633,84 +335,39 @@ pub mod fmt;
 
 pub mod sync;
 
-pub mod stm {
-    pub use sync_stm.{StmErr, TVar, Transaction, Tx, atomically, atomically_bounded, or_else, retry}
-}
-
 pub mod thread {
-    pub typealias Location = sync_thread.CallerLocation;
-
     pub use sync_thread.{
-        CallerLocation,
-        PanicInfo,
-        PanicStrategy,
         ScopedJoinHandle,
         Thread,
         ThreadBuilder,
         ThreadId,
+        ThreadJoinErr,
         ThreadJoinHandle,
         ThreadScope,
-        assert,
-        assert_eq,
-        assert_ne,
         available_parallelism,
         current,
-        debug_assert,
-        debug_assert_eq,
-        debug_assert_ne,
-        panic,
         park,
         park_timeout,
         scope,
-        set_hook,
-        set_panic_hook,
         sleep,
         spawn,
         spawn_unchecked,
         spawn_with,
-        take_hook,
-        todo,
-        unimplemented,
-        unreachable,
+        try_spawn,
+        try_spawn_unchecked,
+        try_spawn_with,
         yield_now,
     }
 }
 
 pub mod runtime;
 
-pub mod task {
-    pub use runtime_task.{
-        AsyncCore,
-        CancelErr,
-        CancelToken,
-        Future,
-        FutureState,
-        JoinHandle,
-        RuntimeErr,
-        Select2,
-        TaskContext,
-        TaskErr,
-        TaskId,
-        TaskScope,
-        join_pair,
-        race_pair,
-        scoped,
-        select_pair,
-        sleep,
-        timeout,
-        yield_now,
-    }
-}
-
 pub mod ffi;
-
-pub mod rc {
-    pub use rc_mod.{Rc, RcRef}
-}
 
 pub mod net;
 
 pub mod prelude {
+    pub use allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, deliver_domain_alloc, is_default_allocator}
     pub use arc_mod.{Arc, ArcRef}
     pub use arguments.{
         comptime_format,
@@ -723,21 +380,46 @@ pub mod prelude {
         print_value,
         println,
         println_value,
+        try_eprint,
+        try_eprintln,
         try_format,
         try_format_debug,
         try_format_into,
+        try_print,
+        try_print_value,
+        try_println,
+        try_println_value,
         write_fmt,
     }
     pub use boxed.Box;
+    pub use builtin.TryClone;
     pub use builtin.fmt.{ByteWriter, Debug, Display, Formatter}
     pub use builtin.iterator.{DoubleEndedIterator, ExactSizeIterator, Extend, FusedIterator, Product, Sum}
     pub use builtin.prelude.{ErrorResultUnwrap, FromStr, OptionalUnwrap}
+    pub use io_errors.IoErr;
+    pub use io_reader.{BufRead, Reader}
+    pub use io_writer.Write;
     pub use meta.{ComptimeDebug, ComptimeDisplay}
+    pub use panic_assertions.{
+        assert,
+        assert_eq,
+        assert_eq_ref,
+        assert_ne,
+        assert_ne_ref,
+        debug_assert,
+        debug_assert_eq,
+        debug_assert_eq_ref,
+        debug_assert_ne,
+        debug_assert_ne_ref,
+    }
+    pub use panic_hook.{panic, todo, unimplemented, unreachable}
     pub use parse.FormatErr;
+    pub use path_mod.{AsPath, Path, PathBuf}
     pub use process_mod.abort;
+    pub use shared_ref.SharedRef;
     pub use slice_mod.{Slice, SliceBounds}
+    pub use string_cow.CowStr;
     pub use string_mod.String;
     pub use sync_marker.{Send, Sync}
-    pub use sync_thread.{assert, assert_eq, assert_ne, debug_assert, debug_assert_eq, debug_assert_ne, panic, todo, unimplemented, unreachable}
     pub use vec.Vec;
 }

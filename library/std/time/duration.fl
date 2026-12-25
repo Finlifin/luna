@@ -1,191 +1,248 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
+use meta.{ComptimeEq, ComptimeOrd}
+use panic.hook.panic;
 
 {-
     Span of time represented as whole seconds (`raw_secs: u64`) and fractional
     nanoseconds (`raw_nanos: u32 < 1_000_000_000`). Value type implementing
-    `Copy`, `Clone`, `Eq`, `Ord`, `Hash`, `Debug`, and `Splice`.
+    `Copy`, `Clone`, `Default`, `Eq`, `Ord`, `ComptimeEq`, `ComptimeOrd`,
+    `Hash`, `Debug`, `Display`, `Splice`, and checked arithmetic operators
+    (`Add`, `Sub`, `Mul`, `Div`, plus compound assignment).
 -}
 pub struct Duration {
     raw_secs: u64,
     raw_nanos: u32,
 }
 
-pub const NANOS_PER_SEC: u64 = 1000000000;
+pub const NANOS_PER_SEC: u64 = 1000000000u64;
 
-pub const NANOS_PER_MILLI: u32 = 1000000;
+pub const NANOS_PER_MILLI: u32 = 1000000u32;
 
-pub const NANOS_PER_MICRO: u32 = 1000;
+pub const NANOS_PER_MICRO: u32 = 1000u32;
 
-pub const MILLIS_PER_SEC: u64 = 1000;
+pub const MILLIS_PER_SEC: u64 = 1000u64;
 
-pub const MICROS_PER_SEC: u64 = 1000000;
+pub const MICROS_PER_SEC: u64 = 1000000u64;
 
-pub const ZERO: Duration = Duration { raw_secs: 0, raw_nanos: 0 }
+pub const ZERO: Duration = Duration { raw_secs: 0u64, raw_nanos: 0u32 }
+
+pub const MAX: Duration = Duration { raw_secs: 18446744073709551615u64, raw_nanos: 999999999u32 }
 
 impl Duration {
     pub pure fn new(secs: u64, nanos: u32) -> ?Duration {
         let nanos_u64 = nanos'bitvec.as(u64);
-        let extra_secs = nanos_u64 / 1000000000;
-        let rem_nanos_u64 = nanos_u64 % 1000000000;
+        let extra_secs = nanos_u64 / 1000000000u64;
+        let rem_nanos_u64 = nanos_u64 % 1000000000u64;
         let rem_nanos = rem_nanos_u64'bitvec[0..32].as(u32);
-        if extra_secs > 18446744073709551615 - secs {
-            return null;
-        }
+        return null while extra_secs > 18446744073709551615u64 - secs;
         Duration { raw_secs: secs + extra_secs, raw_nanos: rem_nanos }
     }
 
-    pub pure fn from_secs(secs: u64) -> Duration {
-        Duration { raw_secs: secs, raw_nanos: 0 }
-    }
+    pub pure fn from_secs(secs: u64) -> Duration = Duration { raw_secs: secs, raw_nanos: 0u32 }
 
     pub pure fn from_millis(millis: u64) -> Duration {
-        let secs = millis / 1000;
-        let rem = millis % 1000;
-        let safe_rem: u64 = if rem < 1000 { rem } else { 0 }
-        let nanos = safe_rem * 1000000;
+        let secs = millis / 1000u64;
+        let rem = millis % 1000u64;
+        let safe_rem: u64 = if rem < 1000u64 { rem } else { 0u64 }
+        let nanos = safe_rem * 1000000u64;
         Duration { raw_secs: secs, raw_nanos: nanos'bitvec[0..32].as(u32) }
     }
 
     pub pure fn from_micros(micros: u64) -> Duration {
-        let secs = micros / 1000000;
-        let rem = micros % 1000000;
-        let safe_rem: u64 = if rem < 1000000 { rem } else { 0 }
-        let nanos = safe_rem * 1000;
+        let secs = micros / 1000000u64;
+        let rem = micros % 1000000u64;
+        let safe_rem: u64 = if rem < 1000000u64 { rem } else { 0u64 }
+        let nanos = safe_rem * 1000u64;
         Duration { raw_secs: secs, raw_nanos: nanos'bitvec[0..32].as(u32) }
     }
 
     pub pure fn from_nanos(nanos: u64) -> Duration {
-        let secs = nanos / 1000000000;
-        let rem = nanos % 1000000000;
+        let secs = nanos / 1000000000u64;
+        let rem = nanos % 1000000000u64;
         Duration { raw_secs: secs, raw_nanos: rem'bitvec[0..32].as(u32) }
     }
 
-    pub pure fn is_zero(self) -> bool {
-        self.raw_secs == 0 and self.raw_nanos == 0
-    }
+    pub pure fn is_zero(self) -> bool = self.raw_secs == 0u64 and self.raw_nanos == 0u32;
 
-    pub pure fn as_secs(self) -> u64 {
-        self.raw_secs
-    }
+    pub pure fn as_secs(self) -> u64 = self.raw_secs;
 
-    pub pure fn subsec_millis(self) -> u32 {
-        self.raw_nanos / 1000000
-    }
+    pub pure fn subsec_millis(self) -> u32 = self.raw_nanos / 1000000u32;
 
-    pub pure fn subsec_micros(self) -> u32 {
-        self.raw_nanos / 1000
-    }
+    pub pure fn subsec_micros(self) -> u32 = self.raw_nanos / 1000u32;
 
-    pub pure fn subsec_nanos(self) -> u32 {
-        self.raw_nanos
-    }
+    pub pure fn subsec_nanos(self) -> u32 = self.raw_nanos;
 
     pub pure fn as_millis(self) -> u128 {
         let secs = self.raw_secs'bitvec.as(u128);
-        let safe_secs: u128 = if secs <= 18446744073709551615 { secs } else { 18446744073709551615 }
-        let sub = (self.raw_nanos / 1000000)'bitvec.as(u128);
-        let safe_sub: u128 = if sub <= 4295 { sub } else { 4295 }
-        safe_secs * 1000 + safe_sub
+        let safe_secs: u128 = if secs <= 18446744073709551615u128 { secs } else { 18446744073709551615u128 }
+        let sub = (self.raw_nanos / 1000000u32)'bitvec.as(u128);
+        let safe_sub: u128 = if sub <= 4295u128 { sub } else { 4295u128 }
+        safe_secs * 1000u128 + safe_sub
     }
 
     pub pure fn as_micros(self) -> u128 {
         let secs = self.raw_secs'bitvec.as(u128);
-        let safe_secs: u128 = if secs <= 18446744073709551615 { secs } else { 18446744073709551615 }
-        let sub = (self.raw_nanos / 1000)'bitvec.as(u128);
-        let safe_sub: u128 = if sub <= 4294968 { sub } else { 4294968 }
-        safe_secs * 1000000 + safe_sub
+        let safe_secs: u128 = if secs <= 18446744073709551615u128 { secs } else { 18446744073709551615u128 }
+        let sub = (self.raw_nanos / 1000u32)'bitvec.as(u128);
+        let safe_sub: u128 = if sub <= 4294968u128 { sub } else { 4294968u128 }
+        safe_secs * 1000000u128 + safe_sub
     }
 
     pub pure fn as_nanos(self) -> u128 {
         let secs = self.raw_secs'bitvec.as(u128);
-        let safe_secs: u128 = if secs <= 18446744073709551615 { secs } else { 18446744073709551615 }
+        let safe_secs: u128 = if secs <= 18446744073709551615u128 { secs } else { 18446744073709551615u128 }
         let sub = self.raw_nanos'bitvec.as(u128);
-        let safe_sub: u128 = if sub <= 4294967295 { sub } else { 4294967295 }
-        safe_secs * 1000000000 + safe_sub
+        let safe_sub: u128 = if sub <= 4294967295u128 { sub } else { 4294967295u128 }
+        safe_secs * 1000000000u128 + safe_sub
     }
 
     pub pure fn checked_add(self, rhs: Duration) -> ?Duration {
         let left_nanos = self.raw_nanos'bitvec.as(u64);
         let right_nanos = rhs.raw_nanos'bitvec.as(u64);
-        if left_nanos > 4294967295 or right_nanos > 4294967295 {
-            return null;
-        }
+        return null while left_nanos > 4294967295u64 or right_nanos > 4294967295u64;
         let total_nanos = left_nanos + right_nanos;
-        let carry = total_nanos / 1000000000;
-        let rem_nanos_u64 = total_nanos % 1000000000;
+        let carry = total_nanos / 1000000000u64;
+        let rem_nanos_u64 = total_nanos % 1000000000u64;
         let rem_nanos = rem_nanos_u64'bitvec[0..32].as(u32);
-        if carry > 18446744073709551615 - self.raw_secs {
-            return null;
-        }
+        return null while carry > 18446744073709551615u64 - self.raw_secs;
         let partial_secs = self.raw_secs + carry;
-        if rhs.raw_secs > 18446744073709551615 - partial_secs {
-            return null;
-        }
+        return null while rhs.raw_secs > 18446744073709551615u64 - partial_secs;
         Duration { raw_secs: partial_secs + rhs.raw_secs, raw_nanos: rem_nanos }
     }
 
     pub pure fn checked_sub(self, rhs: Duration) -> ?Duration {
         let left_nanos = self.as_nanos();
         let right_nanos = rhs.as_nanos();
-        if left_nanos < right_nanos {
-            return null;
-        }
+        return null while left_nanos < right_nanos;
         let diff = left_nanos - right_nanos;
-        let secs = diff / 1000000000;
-        let rem = diff % 1000000000;
-        if secs > 18446744073709551615 {
-            return null;
-        }
+        let secs = diff / 1000000000u128;
+        let rem = diff % 1000000000u128;
+        return null while secs > 18446744073709551615u128;
         Duration { raw_secs: secs'bitvec[0..64].as(u64), raw_nanos: rem'bitvec[0..32].as(u32) }
     }
 
     pub pure fn checked_mul(self, rhs: u32) -> ?Duration {
         let base_nanos = self.as_nanos();
-        if base_nanos > 18446744073709551619294967295 {
-            return null;
-        }
+        return null while base_nanos > 18446744073709551619294967295u128;
         let factor = rhs'bitvec.as(u128);
-        if factor > 4294967295 {
-            return null;
-        }
+        return null while factor > 4294967295u128;
         let total = base_nanos * factor;
-        let secs = total / 1000000000;
-        let rem = total % 1000000000;
-        if secs > 18446744073709551615 {
-            return null;
-        }
+        let secs = total / 1000000000u128;
+        let rem = total % 1000000000u128;
+        return null while secs > 18446744073709551615u128;
         Duration { raw_secs: secs'bitvec[0..64].as(u64), raw_nanos: rem'bitvec[0..32].as(u32) }
     }
 
     pub pure fn checked_div(self, rhs: u32) -> ?Duration {
-        if rhs == 0 {
-            return null;
-        }
+        return null while rhs == 0u32;
         let divisor = rhs'bitvec.as(u128);
-        if divisor == 0 {
-            return null;
-        }
+        return null while divisor == 0u128;
         let q = self.as_nanos() / divisor;
-        let secs = q / 1000000000;
-        let rem = q % 1000000000;
-        if secs > 18446744073709551615 {
-            return null;
-        }
+        let secs = q / 1000000000u128;
+        let rem = q % 1000000000u128;
+        return null while secs > 18446744073709551615u128;
         Duration { raw_secs: secs'bitvec[0..64].as(u64), raw_nanos: rem'bitvec[0..32].as(u32) }
     }
 
     pub pure fn saturating_add(self, rhs: Duration) -> Duration {
         self.checked_add(rhs) match {
-            sum? => sum,
-            null => Duration { raw_secs: 18446744073709551615, raw_nanos: 999999999 },
+            v? => v,
+            null => MAX,
         }
     }
 
     pub pure fn saturating_sub(self, rhs: Duration) -> Duration {
         self.checked_sub(rhs) match {
-            diff? => diff,
-            null => Duration { raw_secs: 0, raw_nanos: 0 },
+            v? => v,
+            null => ZERO,
         }
+    }
+
+    pub pure fn saturating_mul(self, rhs: u32) -> Duration {
+        self.checked_mul(rhs) match {
+            v? => v,
+            null => MAX,
+        }
+    }
+}
+
+impl Default for Duration {
+    fn default() -> Self = ZERO;
+}
+
+impl Add for Duration {
+    assoc Output: Type = Duration;
+
+    fn add(self, rhs: Duration) -> Duration {
+        self.checked_add(rhs) match {
+            v? => v,
+            null => panic("overflow when adding durations"),
+        }
+    }
+}
+
+impl AddAssign for Duration {
+    fn add_assign(*self, rhs: Duration) {
+        self.* = self.* + rhs;
+    }
+}
+
+impl Sub for Duration {
+    assoc Output: Type = Duration;
+
+    fn sub(self, rhs: Duration) -> Duration {
+        self.checked_sub(rhs) match {
+            v? => v,
+            null => panic("underflow when subtracting durations"),
+        }
+    }
+}
+
+impl SubAssign for Duration {
+    fn sub_assign(*self, rhs: Duration) {
+        self.* = self.* - rhs;
+    }
+}
+
+impl Mul<.Rhs = u32> for Duration {
+    assoc Output: Type = Duration;
+
+    fn mul(self, rhs: u32) -> Duration {
+        self.checked_mul(rhs) match {
+            v? => v,
+            null => panic("overflow when multiplying duration by scalar"),
+        }
+    }
+}
+
+impl Mul<.Rhs = Duration> for u32 {
+    assoc Output: Type = Duration;
+
+    fn mul(self, rhs: Duration) -> Duration {
+        rhs * self
+    }
+}
+
+impl MulAssign<.Rhs = u32> for Duration {
+    fn mul_assign(*self, rhs: u32) {
+        self.* = self.* * rhs;
+    }
+}
+
+impl Div<.Rhs = u32> for Duration {
+    assoc Output: Type = Duration;
+
+    fn div(self, rhs: u32) -> Duration {
+        self.checked_div(rhs) match {
+            v? => v,
+            null => panic("division by zero when dividing duration"),
+        }
+    }
+}
+
+impl DivAssign<.Rhs = u32> for Duration {
+    fn div_assign(*self, rhs: u32) {
+        self.* = self.* / rhs;
     }
 }
 
@@ -199,6 +256,64 @@ impl Splice for Duration {
 
 derive Clone, Copy, Eq, Ord, Hash for Duration;
 
+pub pure comptime trait ComptimeDuration {
+    pure comptime fn from_secs(secs: u64) -> Self;
+    pure comptime fn from_millis(millis: u64) -> Self;
+    pure comptime fn from_micros(micros: u64) -> Self;
+    pure comptime fn from_nanos(nanos: u64) -> Self;
+    pure comptime fn as_secs(self) -> u64;
+    pure comptime fn subsec_nanos(self) -> u32;
+    pure comptime fn is_zero(self) -> bool;
+}
+
+comptime impl ComptimeDuration for Duration {
+    pure comptime fn from_secs(secs: u64) -> Self = Duration { raw_secs: secs, raw_nanos: 0u32 }
+
+    pure comptime fn from_millis(millis: u64) -> Self {
+        let secs = millis / 1000u64;
+        let rem = millis % 1000u64;
+        let nanos = rem * 1000000u64;
+        Duration { raw_secs: secs, raw_nanos: nanos'bitvec[0..32].as(u32) }
+    }
+
+    pure comptime fn from_micros(micros: u64) -> Self {
+        let secs = micros / 1000000u64;
+        let rem = micros % 1000000u64;
+        let nanos = rem * 1000u64;
+        Duration { raw_secs: secs, raw_nanos: nanos'bitvec[0..32].as(u32) }
+    }
+
+    pure comptime fn from_nanos(nanos: u64) -> Self {
+        let secs = nanos / 1000000000u64;
+        let rem = nanos % 1000000000u64;
+        Duration { raw_secs: secs, raw_nanos: rem'bitvec[0..32].as(u32) }
+    }
+
+    pure comptime fn as_secs(self) -> u64 = self.raw_secs;
+
+    pure comptime fn subsec_nanos(self) -> u32 = self.raw_nanos;
+
+    pure comptime fn is_zero(self) -> bool = self.raw_secs == 0u64 and self.raw_nanos == 0u32;
+}
+
+comptime impl ComptimeEq for Duration {
+    comptime fn eq(self, other: Self) -> bool {
+        self.raw_secs == other.raw_secs and self.raw_nanos == other.raw_nanos
+    }
+}
+
+comptime impl ComptimeOrd for Duration {
+    comptime fn cmp(self, other: Self) -> Order {
+        when {
+            self.raw_secs < other.raw_secs => .less,
+            self.raw_secs > other.raw_secs => .greater,
+            self.raw_nanos < other.raw_nanos => .less,
+            self.raw_nanos > other.raw_nanos => .greater,
+            else => .equal,
+        }
+    }
+}
+
 impl Debug for Duration {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Duration { secs: ")!;
@@ -206,5 +321,23 @@ impl Debug for Duration {
         output.write_str(", nanos: ")!;
         self.raw_nanos.fmt(output)!;
         output.write_str(" }")
+    }
+}
+
+impl Display for Duration {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let _ = format;
+        self.raw_secs.fmt(output)!;
+        output.write_byte(46u8)!;
+        let ns = self.raw_nanos.*;
+
+        -- Write 9-digit zero-padded fractional nanoseconds
+        var div: u32 = 100000000u32;
+        while div > 0u32 {
+            let digit = (ns / div % 10u32).as(u8);
+            output.write_byte(48u8 + digit)!;
+            div /= 10u32;
+        }
+        output.write_byte(115u8)
     }
 }

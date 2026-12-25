@@ -49,16 +49,22 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    pub fn copy_mesh(*self) -> Self =
+    pub fn copy_mesh(*self) -> Self {
+        var pts = Vec<V>.with_capacity(self.pts.len());
+        pts.extend_from_slice(self.pts.as_slice());
+        var faces = Vec<Face>.with_capacity(self.faces.len());
+        faces.extend_from_slice(self.faces.as_slice());
         Mesh {
             name: String.from_str(self.name.as_str()),
             color: self.color.*,
             pos: self.pos.*,
             rot: self.rot.*,
             scale: self.scale.*,
-            pts: Vec<V>.clone(self.pts),
-            faces: Vec<Face>.clone(self.faces),
+            pts: pts,
+            faces: faces,
         }
+    }
+
     pub fn new(name: str, color: u32, pos: V) -> Self =
         Mesh {
             name: String.from_str(name),

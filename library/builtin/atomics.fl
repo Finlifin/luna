@@ -1,9 +1,22 @@
-use primitives.{Type, bool, u8}
+use control.runtime_abort;
+use mem.marker.{TypeMarker, make_type_marker}
+use mem.non_null.NonNull;
+use mem.raw.{ptr_addr, raw_ptr}
+use numeric.comparison.Eq;
+use primitives.{Type, bool, i16, i32, i64, i8, isize, u16, u32, u64, u8, usize, void}
+use protocols.formatting.debug.Debug;
+use protocols.formatting.writer.ByteWriter;
+use protocols.resources.{Clone, Copy}
+use protocols.traits.Default;
 
 {-
-    Low-level host atomic memory operations and memory fences.
+    Low-level host atomic memory operations, ordering tags, atomic scalar/pointer
+    wrappers, and memory fences.
+
     Order tags follow LLVM atomic ordering conventions:
     0 = monotonic/relaxed, 1 = acquire, 2 = release, 3 = acq_rel, 4 = seq_cst.
+    Invalid runtime ordering combinations abort unconditionally via
+    `builtin.control.runtime_abort()` with zero dependency on `std.sync.thread`.
 -}
 pub mod target {
     ^attrs.compilation.intrinsic_enum
@@ -80,3 +93,472 @@ pub unsafe fn atomic_fence(order: u8) {
 pub unsafe fn atomic_compiler_fence(order: u8) {
     target.Atomic.compiler_fence'intrinsic(order);
 }
+
+-- ── AtomicOrdering ───────────────────────────────────────────────────────────
+pub enum AtomicOrdering {
+    relaxed,
+    consume,
+    acquire,
+    release,
+    acq_rel,
+    seq_cst,
+}
+
+impl Clone for AtomicOrdering {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Copy for AtomicOrdering {}
+
+pure fn ordering_rank(order: AtomicOrdering) -> u8 {
+    order match {
+        .relaxed => 0u8,
+        .consume => 1u8,
+        .acquire => 2u8,
+        .release => 3u8,
+        .acq_rel => 4u8,
+        .seq_cst => 5u8,
+    }
+}
+
+pure fn ordering_llvm_tag(order: AtomicOrdering) -> u8 {
+    order match {
+        .relaxed => 0u8,
+        .consume => 1u8,
+        .acquire => 1u8,
+        .release => 2u8,
+        .acq_rel => 3u8,
+        .seq_cst => 4u8,
+    }
+}
+
+impl Eq for AtomicOrdering {
+    fn eq(*self, other: *Self) -> bool {
+        ordering_rank(self.*) == ordering_rank(other.*)
+    }
+}
+
+impl Debug for AtomicOrdering {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let label = self.* match {
+            .relaxed => "AtomicOrdering.relaxed",
+            .consume => "AtomicOrdering.consume",
+            .acquire => "AtomicOrdering.acquire",
+            .release => "AtomicOrdering.release",
+            .acq_rel => "AtomicOrdering.acq_rel",
+            .seq_cst => "AtomicOrdering.seq_cst",
+        }
+        output.write_str(label)
+    }
+}
+
+fn validate_load_order(order: AtomicOrdering) {
+    order match {
+        .release or .acq_rel => runtime_abort(),
+        _ => {},
+    }
+}
+
+fn validate_store_order(order: AtomicOrdering) {
+    order match {
+        .consume or .acquire or .acq_rel => runtime_abort(),
+        _ => {},
+    }
+}
+
+fn validate_cmpxchg_orders(success: AtomicOrdering, failure: AtomicOrdering) {
+    failure match {
+        .release or .acq_rel => runtime_abort(),
+        _ => {},
+    }
+    if ordering_rank(failure) > ordering_rank(success) {
+        runtime_abort();
+    }
+}
+
+fn validate_fence_order(order: AtomicOrdering) {
+    if order matches .relaxed {
+        runtime_abort();
+    }
+}
+
+-- ── CompareExchangeErr<T> ────────────────────────────────────────────────────
+pub struct CompareExchangeErr where T: Type {
+    raw_current: T,
+}
+
+impl CompareExchangeErr<T> where T: Type {
+    pub pure fn new(current: T) -> Self {
+        CompareExchangeErr<T> { raw_current: current }
+    }
+
+    pub pure fn into_inner(self) -> T {
+        self.raw_current
+    }
+}
+
+impl CompareExchangeErr<T> where T :- Copy {
+    pub pure fn current(self) -> T {
+        self.raw_current
+    }
+}
+
+impl Clone for CompareExchangeErr<T> where T :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        T.as(Clone).clone_view(self.raw_current)
+    }
+
+    fn clone(*self) -> Self {
+        CompareExchangeErr<T> { raw_current: T.as(Clone).clone(self.raw_current) }
+    }
+}
+
+impl Copy for CompareExchangeErr<T> where T :- Copy {}
+
+impl Eq for CompareExchangeErr<T> where T :- Eq {
+    fn eq(*self, other: *Self) -> bool {
+        T.as(Eq).eq(self.raw_current, other.raw_current)
+    }
+}
+
+impl Debug for CompareExchangeErr<T> where T :- Debug {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("CompareExchangeErr(")!;
+        T.as(Debug).write_debug(self.raw_current, output)!;
+        output.write_str(")")
+    }
+}
+
+-- ── AtomicScalar & Atomic<T> ─────────────────────────────────────────────────
+pub pure comptime fn is_atomic_scalar(t: Type) -> bool {
+    t == bool or t == i8 or t == u8 or t == i16 or t == u16 or t == i32 or t == u32 or t == i64 or t == u64 or t == isize or t == usize
+}
+
+pub pure comptime fn is_atomic_int(t: Type) -> bool {
+    t == i8 or t == u8 or t == i16 or t == u16 or t == i32 or t == u32 or t == i64 or t == u64 or t == isize or t == usize
+}
+
+pub trait AtomicScalar :- Copy + Eq {}
+
+impl AtomicScalar for bool {}
+
+impl AtomicScalar for i8 {}
+
+impl AtomicScalar for u8 {}
+
+impl AtomicScalar for i16 {}
+
+impl AtomicScalar for u16 {}
+
+impl AtomicScalar for i32 {}
+
+impl AtomicScalar for u32 {}
+
+impl AtomicScalar for i64 {}
+
+impl AtomicScalar for u64 {}
+
+impl AtomicScalar for isize {}
+
+impl AtomicScalar for usize {}
+
+pub struct Atomic
+where
+    T: Type,
+    requires T :- AtomicScalar,
+{
+    inner: T,
+}
+
+impl Atomic<T>
+where
+    T: Type,
+    requires T :- AtomicScalar,
+{
+    pub pure fn new(value: T) -> Self {
+        Atomic<T> { inner: value }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.inner
+    }
+
+    pub fn get_mut(*self) -> &self.inner *T {
+        self.inner
+    }
+
+    pub fn load(*self, order: AtomicOrdering) -> T {
+        validate_load_order(order);
+        unsafe { atomic_load(self.inner, ordering_llvm_tag(order)) }
+    }
+
+    pub fn store(*self, val: T, order: AtomicOrdering) {
+        validate_store_order(order);
+        unsafe {
+            atomic_store(self.inner, val, ordering_llvm_tag(order));
+        }
+    }
+
+    pub fn swap(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { atomic_swap(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn compare_exchange(*self, current: T, new: T, success: AtomicOrdering, failure: AtomicOrdering) -> !CompareExchangeErr<T> T {
+        validate_cmpxchg_orders(success, failure);
+        var expected: T = current;
+        let ok = unsafe { atomic_cmpxchg(self.inner, expected.ref, new, ordering_llvm_tag(success), ordering_llvm_tag(failure)) }
+        if ok { expected } else { error CompareExchangeErr<T>.new(expected) }
+    }
+
+    pub fn compare_exchange_weak(*self, current: T, new: T, success: AtomicOrdering, failure: AtomicOrdering) -> !CompareExchangeErr<T> T {
+        validate_cmpxchg_orders(success, failure);
+        var expected: T = current;
+        let ok = unsafe { atomic_cmpxchg_weak(self.inner, expected.ref, new, ordering_llvm_tag(success), ordering_llvm_tag(failure)) }
+        if ok { expected } else { error CompareExchangeErr<T>.new(expected) }
+    }
+
+    pub fn fetch_update(*self, set_order: AtomicOrdering, fetch_order: AtomicOrdering, lambda f: %c fn(T) -> ?T) -> !CompareExchangeErr<T> T
+    where
+        c: Type.vars.Closure,
+        requires repeatable(f),
+        requires nonescaping_args(f),
+    {
+        validate_load_order(fetch_order);
+        var prev = self.load(fetch_order);
+        while true {
+            let next? = f(prev) else { return error CompareExchangeErr<T>.new(prev); }
+            self.compare_exchange_weak(prev, next, set_order, fetch_order) match {
+                ok! => return ok,
+                error err => {
+                    prev = err.current();
+                },
+            }
+        }
+        error CompareExchangeErr<T>.new(prev)
+    }
+}
+
+impl Atomic<T>
+where
+    T: Type,
+    requires T :- AtomicScalar,
+    requires T == i8 or T == u8 or T == i16 or T == u16 or T == i32 or T == u32 or T == i64 or T == u64 or T == isize or T == usize,
+{
+    pub fn fetch_add(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { atomic_fetch_add(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_sub(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { atomic_fetch_sub(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_and(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { atomic_fetch_and(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_or(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { atomic_fetch_or(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_xor(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { atomic_fetch_xor(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_max(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { atomic_fetch_max(self.inner, val, ordering_llvm_tag(order)) }
+    }
+
+    pub fn fetch_min(*self, val: T, order: AtomicOrdering) -> T {
+        unsafe { atomic_fetch_min(self.inner, val, ordering_llvm_tag(order)) }
+    }
+}
+
+impl Default for Atomic<T>
+where
+    T: Type,
+    requires T :- AtomicScalar + Default,
+{
+    fn default() -> Self {
+        Atomic<T>.new(T.as(Default).default())
+    }
+}
+
+impl Debug for Atomic<T>
+where
+    T: Type,
+    requires T :- AtomicScalar + Debug,
+{
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let val = self.load(AtomicOrdering.seq_cst);
+        val.write_debug(output)
+    }
+}
+
+pub pure comptime fn static_atomic_u32(value: u32) -> Atomic<u32> {
+    Atomic<u32> { inner: value }
+}
+
+pub pure comptime fn static_atomic_u64(value: u64) -> Atomic<u64> {
+    Atomic<u64> { inner: value }
+}
+
+-- ── AtomicPtr<T> ─────────────────────────────────────────────────────────────
+pub struct AtomicPtr where T: Type {
+    ptr_addr: Atomic<usize>,
+    marker: TypeMarker<T>,
+}
+
+impl AtomicPtr<T> where T: Type {
+    pub pure fn null_ptr() -> Self {
+        AtomicPtr<T> { ptr_addr: Atomic<usize>.new(0usize), marker: make_type_marker<T>() }
+    }
+
+    pub pure fn from_non_null(ptr: ?NonNull<T>) -> Self {
+        let addr = ptr match {
+            nn? => nn.addr(),
+            null => 0usize,
+        }
+        AtomicPtr<T> { ptr_addr: Atomic<usize>.new(addr), marker: make_type_marker<T>() }
+    }
+
+    pub unsafe fn new(ptr: *T) -> Self {
+        AtomicPtr<T> { ptr_addr: Atomic<usize>.new(ptr_addr(ptr)), marker: make_type_marker<T>() }
+    }
+
+    pub unsafe fn new_ptr(ptr: ?*T) -> Self {
+        let addr = ptr match {
+            p? => ptr_addr(p),
+            null => 0usize,
+        }
+        AtomicPtr<T> { ptr_addr: Atomic<usize>.new(addr), marker: make_type_marker<T>() }
+    }
+
+    pub fn load_non_null(*self, order: AtomicOrdering) -> ?NonNull<T> {
+        NonNull<T>.from_addr(self.ptr_addr.load(order))
+    }
+
+    pub fn store_non_null(*self, ptr: ?NonNull<T>, order: AtomicOrdering) {
+        let addr = ptr match {
+            nn? => nn.addr(),
+            null => 0usize,
+        }
+        self.ptr_addr.store(addr, order);
+    }
+
+    pub fn swap_non_null(*self, ptr: ?NonNull<T>, order: AtomicOrdering) -> ?NonNull<T> {
+        let addr = ptr match {
+            nn? => nn.addr(),
+            null => 0usize,
+        }
+        NonNull<T>.from_addr(self.ptr_addr.swap(addr, order))
+    }
+
+    pub fn compare_exchange_non_null(
+        *self,
+        current: ?NonNull<T>,
+        new: ?NonNull<T>,
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> !CompareExchangeErr<?NonNull<T>> ?NonNull<T> {
+        let cur_addr = current match {
+            nn? => nn.addr(),
+            null => 0usize,
+        }
+        let new_addr = new match {
+            nn? => nn.addr(),
+            null => 0usize,
+        }
+        self.ptr_addr.compare_exchange(cur_addr, new_addr, success, failure) match {
+            ok! => NonNull<T>.from_addr(ok),
+            error err => error CompareExchangeErr<?NonNull<T>>.new(NonNull<T>.from_addr(err.current())),
+        }
+    }
+
+    pub unsafe fn load(*self, order: AtomicOrdering) -> *T {
+        raw_ptr(T, self.ptr_addr.load(order))
+    }
+
+    pub unsafe fn load_ptr(*self, order: AtomicOrdering) -> ?*T {
+        let addr = self.ptr_addr.load(order);
+        if addr == 0usize { null } else { raw_ptr(T, addr) }
+    }
+
+    pub unsafe fn store(*self, ptr: *T, order: AtomicOrdering) {
+        self.ptr_addr.store(ptr_addr(ptr), order);
+    }
+
+    pub unsafe fn store_ptr(*self, ptr: ?*T, order: AtomicOrdering) {
+        let addr = ptr match {
+            p? => ptr_addr(p),
+            null => 0usize,
+        }
+        self.ptr_addr.store(addr, order);
+    }
+
+    pub unsafe fn swap(*self, ptr: *T, order: AtomicOrdering) -> *T {
+        let old = self.ptr_addr.swap(ptr_addr(ptr), order);
+        raw_ptr(T, old)
+    }
+
+    pub unsafe fn swap_ptr(*self, ptr: ?*T, order: AtomicOrdering) -> ?*T {
+        let addr = ptr match {
+            p? => ptr_addr(p),
+            null => 0usize,
+        }
+        let old = self.ptr_addr.swap(addr, order);
+        if old == 0usize { null } else { raw_ptr(T, old) }
+    }
+
+    pub unsafe fn compare_exchange(*self, current: *T, new: *T, success: AtomicOrdering, failure: AtomicOrdering) -> !CompareExchangeErr<*T> *T {
+        let cur_addr = ptr_addr(current);
+        let new_addr = ptr_addr(new);
+        self.ptr_addr.compare_exchange(cur_addr, new_addr, success, failure) match {
+            ok! => raw_ptr(T, ok),
+            error err => error CompareExchangeErr<*T>.new(raw_ptr(T, err.current())),
+        }
+    }
+
+    pub unsafe fn compare_exchange_weak(*self, current: *T, new: *T, success: AtomicOrdering, failure: AtomicOrdering) -> !CompareExchangeErr<*T> *T {
+        let cur_addr = ptr_addr(current);
+        let new_addr = ptr_addr(new);
+        self.ptr_addr.compare_exchange_weak(cur_addr, new_addr, success, failure) match {
+            ok! => raw_ptr(T, ok),
+            error err => error CompareExchangeErr<*T>.new(raw_ptr(T, err.current())),
+        }
+    }
+}
+
+impl Default for AtomicPtr<T> where T: Type {
+    fn default() -> Self {
+        AtomicPtr<T>.null_ptr()
+    }
+}
+
+-- ── Fences & Type Aliases ────────────────────────────────────────────────────
+pub fn fence(order: AtomicOrdering) {
+    validate_fence_order(order);
+    unsafe {
+        atomic_fence(ordering_llvm_tag(order));
+    }
+}
+
+pub fn compiler_fence(order: AtomicOrdering) {
+    validate_fence_order(order);
+    unsafe {
+        atomic_compiler_fence(ordering_llvm_tag(order));
+    }
+}
+
+pub typealias AtomicBool = Atomic<bool>;
+pub typealias AtomicI8 = Atomic<i8>;
+pub typealias AtomicU8 = Atomic<u8>;
+pub typealias AtomicI16 = Atomic<i16>;
+pub typealias AtomicU16 = Atomic<u16>;
+pub typealias AtomicI32 = Atomic<i32>;
+pub typealias AtomicU32 = Atomic<u32>;
+pub typealias AtomicI64 = Atomic<i64>;
+pub typealias AtomicU64 = Atomic<u64>;
+pub typealias AtomicIsize = Atomic<isize>;
+pub typealias AtomicUsize = Atomic<usize>;
