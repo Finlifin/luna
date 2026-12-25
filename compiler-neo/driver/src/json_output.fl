@@ -6,7 +6,7 @@ where
     outcomes
         modify(out)
             and kill(out.buffer())
-            and verification.read(value, .heap)
+            and read(value, .heap)
             and write(.heap)
             and kill(.heap)
             and system(),

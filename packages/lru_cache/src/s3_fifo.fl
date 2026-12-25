@@ -57,6 +57,9 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn all_buffers(*self) -> MemoryView =
+        union_view(self.nodes.buffer(), self.index.buffer(), self.ghosts.nodes.buffer(), self.ghosts.index.buffer());
+
     pub fn new(capacity: usize, .small_percent: usize = 10usize) -> !CacheErr Self {
         return error CacheErr.ZeroCapacity while capacity == 0usize;
         return error CacheErr.InvalidSmallRatio while small_percent == 0usize or small_percent > 50usize;
@@ -150,8 +153,8 @@ where
         requires nonescaping_args(f),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key, f'cell)
-                and verification.read(.external)
-                and verification.write(.external)
+                and read(.external)
+                and write(.external)
                 and kill(self.nodes.buffer())
                 and kill(.external)
                 and system(),
@@ -169,8 +172,8 @@ where
         requires nonescaping_args(f),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key, f'cell)
-                and verification.read(.external)
-                and verification.write(.external)
+                and read(.external)
+                and write(.external)
                 and kill(self.nodes.buffer())
                 and kill(.external)
                 and system(),
@@ -219,14 +222,11 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
+                and read(.heap)
+                and write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)
-                and kill(self.nodes.buffer())
-                and kill(self.index.buffer())
-                and kill(self.ghosts.nodes.buffer())
-                and kill(self.ghosts.index.buffer())
+                and kill(self.all_buffers())
                 and kill(.heap)
                 and system(),
     {
@@ -238,14 +238,11 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
+                and read(.heap)
+                and write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)
-                and kill(self.nodes.buffer())
-                and kill(self.index.buffer())
-                and kill(self.ghosts.nodes.buffer())
-                and kill(self.ghosts.index.buffer())
+                and kill(self.all_buffers())
                 and kill(.heap)
                 and system(),
     {
@@ -260,14 +257,11 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
+                and read(.heap)
+                and write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)
-                and kill(self.nodes.buffer())
-                and kill(self.index.buffer())
-                and kill(self.ghosts.nodes.buffer())
-                and kill(self.ghosts.index.buffer())
+                and kill(self.all_buffers())
                 and kill(.heap)
                 and system(),
     {
@@ -278,14 +272,11 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
+                and read(.heap)
+                and write(.heap)
                 and connect(key'cell, self)
                 and connect(value'cell, self)
-                and kill(self.nodes.buffer())
-                and kill(self.index.buffer())
-                and kill(self.ghosts.nodes.buffer())
-                and kill(self.ghosts.index.buffer())
+                and kill(self.all_buffers())
                 and kill(.heap)
                 and system(),
     {
@@ -296,12 +287,9 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.index.buffer())
-                and kill(self.ghosts.nodes.buffer())
-                and kill(self.ghosts.index.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(self.all_buffers())
                 and kill(.heap)
                 and system(),
     {
@@ -318,12 +306,9 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.index.buffer())
-                and kill(self.ghosts.nodes.buffer())
-                and kill(self.ghosts.index.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(self.all_buffers())
                 and kill(.heap)
                 and system(),
     {

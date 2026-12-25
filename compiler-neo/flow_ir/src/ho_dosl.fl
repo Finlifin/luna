@@ -418,6 +418,7 @@ where
             return null while pkt.aux.len_usize() < 2usize;
             let d = bit_cast_i32_to_i64(graph.packet_aux(pkt, 0usize)?);
             let w = graph.packet_aux(pkt, 1usize)?;
+
             -- Wide aggregate `mem_store` (`w > 8`) copies memory from `val_in[1]` to `val_in[0]`
             -- and therefore accesses two distinct memory roots; never model it as a single-root write.
             return null while w > 8u32;
@@ -1114,16 +1115,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     let tx = graph.begin_tx();
@@ -1160,16 +1152,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_refine_ho_dosl_chains(graph))

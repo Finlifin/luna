@@ -696,16 +696,7 @@ where
         modify(caller, callee, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                caller.hot_view(),
-                caller.cold_view(),
-                caller.region_view(),
-                caller.extra_view(),
-                caller.state_view(),
-                caller.undo_view(),
-                caller.env_view(),
-                .heap,
-            )
+            and kill(caller.all_views(), .heap)
             and system(),
 {
     check_inline_gates(callee, cfg)!;

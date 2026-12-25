@@ -62,6 +62,16 @@ where
     child_rids: Vec<FlowRegionId, .A = A, .allocator = allocator>,
 }
 
+impl OwnerChildIndex<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn all_views(*self) -> MemoryView =
+        union_view(self.head.buffer(), self.next.buffer(), self.child_rids.buffer());
+}
+
 fn try_build_owner_child_index(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
 ) -> !AllocErr OwnerChildIndex<.A = A, .allocator = alloc>
@@ -171,24 +181,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(pre_nodes, graph.hot_view()),
-    requires separated(pre_nodes, graph.cold_view()),
-    requires separated(pre_nodes, graph.extra_view()),
-    requires separated(pre_nodes, graph.env_view()),
+    requires separated(pre_nodes, graph.node_views()),
     outcomes
         modify(graph, pre_nodes, mat_memo, ae, ae_to_live_val, A.as(Allocator).alloc_state_view(alloc))
             and read(ae_to_live_val.vals_view(), .heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.extra_view(),
-                graph.env_view(),
-                pre_nodes.buffer(),
-                mat_memo.buckets_view(),
-                mat_memo.entries_view(),
-                .heap,
-            )
+            and kill(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views(), .heap)
             and system(),
 {
     let rep = ae.best_of(child).unwrap_or(child);
@@ -276,16 +274,7 @@ where
         modify(graph, ae, val_to_ae, ae_to_live_val, val_remap, A.as(Allocator).alloc_state_view(alloc))
             and read(val_remap.buckets_view(), val_remap.entries_view(), .heap)
             and write(.heap)
-            and kill(
-                ae.nodes_view(),
-                ae.gvn_view(),
-                ae.gvn_buckets_view(),
-                val_to_ae.buckets_view(),
-                val_to_ae.entries_view(),
-                ae_to_live_val.vals_view(),
-                ae_to_live_val.undo_view(),
-                .heap,
-            )
+            and kill(ae.gvn_all_views(), val_to_ae.data_views(), ae_to_live_val.data_views(), .heap)
             and system(),
 {
     let v = FlowValId.new(val_remap.resolve_transitive(raw_v.raw_u32())).unwrap_or(raw_v);
@@ -312,7 +301,7 @@ where
         modify(ae_to_live_val, mat_memo, A.as(Allocator).alloc_state_view(alloc))
             and read(mat_memo.entries_view(), .heap)
             and write(.heap)
-            and kill(ae_to_live_val.vals_view(), ae_to_live_val.undo_view(), .heap)
+            and kill(ae_to_live_val.data_views(), .heap)
             and system(),
 {
     for mi in 0usize..mat_memo.len() {
@@ -357,12 +346,9 @@ where
             and kill(
                 graph.hot_view(),
                 graph.undo_view(),
-                ae_to_live_val.vals_view(),
-                ae_to_live_val.undo_view(),
-                val_to_const.buckets_view(),
-                val_to_const.entries_view(),
-                val_remap.buckets_view(),
-                val_remap.entries_view(),
+                ae_to_live_val.data_views(),
+                val_to_const.data_views(),
+                val_remap.data_views(),
                 .heap,
             )
             and system(),
@@ -459,32 +445,16 @@ where
             children,
             A.as(Allocator).alloc_state_view(alloc),
         )
-            and read(children.head.buffer(), children.next.buffer(), children.child_rids.buffer(), .heap)
+            and read(children.all_views(), .heap)
             and write(.heap)
             and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
+                graph.all_views(),
                 visited.sub_view(0usize, visited.length()),
-                ae.nodes_view(),
-                ae.gvn_view(),
-                ae.gvn_buckets_view(),
-                ae.scope_view(),
-                val_to_ae.buckets_view(),
-                val_to_ae.entries_view(),
-                val_to_ae.scope_view(),
-                ae_to_live_val.vals_view(),
-                ae_to_live_val.undo_view(),
-                ae_to_live_val.scope_view(),
-                val_to_const.buckets_view(),
-                val_to_const.entries_view(),
-                val_to_const.scope_view(),
-                val_remap.buckets_view(),
-                val_remap.entries_view(),
+                ae.all_views(),
+                val_to_ae.all_views(),
+                ae_to_live_val.all_views(),
+                val_to_const.all_views(),
+                val_remap.data_views(),
                 .heap,
             )
             and system(),
@@ -613,28 +583,12 @@ where
             and read(.heap)
             and write(.heap)
             and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                ae.nodes_view(),
-                ae.gvn_view(),
-                ae.gvn_buckets_view(),
-                ae.scope_view(),
-                val_to_ae.buckets_view(),
-                val_to_ae.entries_view(),
-                val_to_ae.scope_view(),
-                ae_to_live_val.vals_view(),
-                ae_to_live_val.undo_view(),
-                ae_to_live_val.scope_view(),
-                val_to_const.buckets_view(),
-                val_to_const.entries_view(),
-                val_to_const.scope_view(),
-                val_remap.buckets_view(),
-                val_remap.entries_view(),
+                graph.all_views(),
+                ae.all_views(),
+                val_to_ae.all_views(),
+                ae_to_live_val.all_views(),
+                val_to_const.all_views(),
+                val_remap.data_views(),
                 rebuilt_nodes.storage_view(),
                 .heap,
             )
@@ -1458,16 +1412,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     var stats = FlowRewriteStats.ZERO;
@@ -1556,16 +1501,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     let tx = graph.begin_tx();
@@ -1595,16 +1531,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     deliver_domain_alloc<

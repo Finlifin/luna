@@ -192,20 +192,29 @@ impl MarkdownScene {
         }
     }
 
+    pub spec fn live_views(*self) -> MemoryView =
+        union_view(
+            self.blocks.sub_view(0usize, self.blocks.length()),
+            self.shadows.sub_view(0usize, self.shadows.length()),
+            self.quads.sub_view(0usize, self.quads.length()),
+            self.text_runs.sub_view(0usize, self.text_runs.length()),
+            self.hits.sub_view(0usize, self.hits.length()),
+            self.anchors.sub_view(0usize, self.anchors.length()),
+        );
+
+    pub spec fn all_storage(*self) -> MemoryView =
+        union_view(
+            self.blocks.storage_view(),
+            self.shadows.storage_view(),
+            self.quads.storage_view(),
+            self.text_runs.storage_view(),
+            self.hits.storage_view(),
+            self.anchors.storage_view(),
+        );
+
     pub fn clear(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.blocks.sub_view(0usize, self.blocks.length()))
-                and kill(self.shadows.sub_view(0usize, self.shadows.length()))
-                and kill(self.quads.sub_view(0usize, self.quads.length()))
-                and kill(self.text_runs.sub_view(0usize, self.text_runs.length()))
-                and kill(self.hits.sub_view(0usize, self.hits.length()))
-                and kill(self.anchors.sub_view(0usize, self.anchors.length()))
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.live_views()) and kill(.heap) and system(),
     {
         self.blocks.clear();
         self.shadows.clear();
@@ -387,12 +396,7 @@ where
             and write(.heap)
             and kill(shaper)
             and kill(atlas)
-            and kill(scene.blocks.storage_view())
-            and kill(scene.shadows.storage_view())
-            and kill(scene.quads.storage_view())
-            and kill(scene.text_runs.storage_view())
-            and kill(scene.hits.storage_view())
-            and kill(scene.anchors.storage_view())
+            and kill(scene.all_storage())
             and kill(.heap)
             and system(),
 {

@@ -3490,16 +3490,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     let tx = graph.begin_tx();
@@ -3537,16 +3528,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_run_flow_sccp_and_copy_prop(graph, cfg))

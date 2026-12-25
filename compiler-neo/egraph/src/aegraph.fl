@@ -382,6 +382,17 @@ where
 
     pub spec fn scope_view(*self) -> MemoryView = self.scope_marks.storage_view();
 
+    pub spec fn gvn_all_views(*self) -> MemoryView =
+        union_view(self.nodes.buffer(), self.gvn_entries.storage_view(), self.gvn_buckets.storage_view());
+
+    pub spec fn all_views(*self) -> MemoryView =
+        union_view(
+            self.nodes.buffer(),
+            self.gvn_entries.storage_view(),
+            self.gvn_buckets.storage_view(),
+            self.scope_marks.storage_view(),
+        );
+
     pub fn new(
         .max_nodes: u32 = DEFAULT_AE_MAX_NODES,
         .active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
@@ -642,7 +653,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         if self.lookup_gvn(.const_int, .none, ty, null, null, null, val) is hit? do {
@@ -657,7 +668,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         if self.lookup_gvn(.stack_slot, .none, ty, null, null, null, slot) is hit? do {
@@ -686,7 +697,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         self.try_add_unary_data(op, sub, ty, src, 0u64)
@@ -705,7 +716,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         if self.lookup_gvn(op, sub, ty, src, null, null, data) is existing? do {
@@ -955,7 +966,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         var l = lhs;
@@ -985,7 +996,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         self.try_add_const(ty, val) match {
@@ -1001,7 +1012,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         let raw_a? = c_lhs else { return null; }
@@ -1033,7 +1044,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         if pow2_shift_u64(c_val) is sh_amt? do {
@@ -1063,7 +1074,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         if is_sub {
@@ -1154,7 +1165,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         let ty_mask? = type_all_ones_mask(ty) else { return null; }
@@ -1224,7 +1235,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         when {
@@ -1254,7 +1265,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         let is_udiv = sub.code() == AeSubOp.int_udiv.code();
@@ -1286,7 +1297,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         let cl? = cand_row.lhs else { return null; }
@@ -1319,7 +1330,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         let inner_x? = lr.lhs else { return null; }
@@ -1354,7 +1365,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         let all_ones = type_all_ones_mask(ty);
@@ -1409,7 +1420,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         let all_ones = type_all_ones_mask(ty);
@@ -1502,7 +1513,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         when {
@@ -1564,7 +1575,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         self.try_add_binary_data(op, sub, ty, lhs, rhs, 0u64)
@@ -1584,7 +1595,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         -- 0. 规范化操作数次序（仅对严格可交换整数/位运算与整数比较生效，绝不重排浮点！）
@@ -1758,7 +1769,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and kill(self.gvn_all_views(), .heap)
                 and system(),
     {
         if self.lookup_gvn(op, sub, ty, lhs, rhs, extra, data) is existing? do {

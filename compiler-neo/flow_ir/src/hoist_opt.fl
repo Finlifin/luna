@@ -651,7 +651,9 @@ where
         continue while hot.op.is_inline_const() and not hot.flags.has_state_edge;
         return null while hot.op != .gamma_branch;
         let pkt = graph.decode_packet(id)?;
-        return null while pkt.val_in.len() != 1u32 or pkt.aux.len() != 2u32 or not pkt.val_out_tys.is_empty();
+        return null while pkt.val_in.len() != 1u32
+            or pkt.aux.len() != 2u32
+            or not pkt.val_out_tys.is_empty();
         let cond = graph.packet_val_in(pkt, 0usize)?;
         let comparison = dce.integer_test(graph, cond)?;
         return null while not (comparison.kind matches .ult or .ugt or .ule or .uge);
@@ -2248,16 +2250,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     let tx = graph.begin_tx();
@@ -2288,16 +2281,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     deliver_domain_alloc<alloc>(

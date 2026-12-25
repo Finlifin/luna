@@ -21,6 +21,7 @@ struct Entry {
     position: usize,
     word: usize,
 }
+
 derive Clone, Copy for Entry;
 
 -- Decode the input prefix through the current value numbers. All other
@@ -40,14 +41,18 @@ where
     quote alloc: lift *A,
 {
     let prev? = graph.hot_row(left) else { return false; }
-    return false while prev.op != hot.op or (not cross_region and prev.region != hot.region)
+    return false while prev.op != hot.op
+        or (not cross_region and prev.region != hot.region)
         or prev.result_ty != hot.result_ty
-        or prev.flags != hot.flags or graph.env_of(left) != graph.env_of(right);
+        or prev.flags != hot.flags
+        or graph.env_of(left) != graph.env_of(right);
     return prev.data == hot.data while not hot.flags.is_packet;
     let a? = graph.decode_packet(left) else { return false; }
     let b? = graph.decode_packet(right) else { return false; }
-    return false while a.val_in.len() != b.val_in.len() or a.state_in.len() != b.state_in.len()
-        or a.val_out_tys.len() != b.val_out_tys.len() or a.state_out.len() != b.state_out.len()
+    return false while a.val_in.len() != b.val_in.len()
+        or a.state_in.len() != b.state_in.len()
+        or a.val_out_tys.len() != b.val_out_tys.len()
+        or a.state_out.len() != b.state_out.len()
         or a.aux.len() != b.aux.len();
     for k in 0usize..a.val_in.len_usize() {
         let x? = graph.packet_val_in(a, k) else { return false; }
@@ -68,7 +73,10 @@ fn packet_key(
     pkt: FlowPacket,
     values: Slice<?FlowValId>,
 ) -> !FlowErr u32
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     var key = op.code().as(u32);
     for k in 0usize..pkt.val_in.len_usize() {
@@ -87,6 +95,7 @@ enum ReadScope {
     check_loop,
     stable_loop,
 }
+
 derive Clone, Copy, Eq for ReadScope;
 
 -- A dominating read is already executed on every path. A conditional
@@ -104,7 +113,10 @@ fn try_number_control(
     .depth: usize = 0usize,
     .scope: ReadScope = .prefix,
 ) -> ![AllocErr, FlowErr] Tuple<bool, usize>
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     -- The table belongs to the dominating region. Descendants only read
     -- it, never publish entries back to a sibling or into the join.
@@ -112,21 +124,32 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     let control = graph.hot_row(owner).ok_or(FlowErr.InvalidNodeId)!;
     let region = control.region;
     let branch = graph.decode_packet(owner).ok_or(FlowErr.MalformedPacket)!;
+
     -- A write *after* the load can reach the same load on the next
     -- iteration. Check the complete body and all descendants before
     -- publishing any remap, even for the first operation of the body.
     var mode = scope;
     if control.op == .theta_loop and scope == .prefix {
-        let (stable, _) = try_number_control(
-            graph, owner, source, table, values, start, pos, .depth = depth, .scope = .check_loop,
-        )!;
+        let (stable, _) =
+            try_number_control(
+                graph,
+                owner,
+                source,
+                table,
+                values,
+                start,
+                pos,
+                .depth = depth,
+                .scope = .check_loop,
+            )!;
         return (false, 0usize) while not stable;
         mode = .stable_loop;
     }
     let arms = control.op match {
         .theta_loop => 1usize,
         .gamma_branch => 2usize,
-        .gamma_switch => graph.packet_aux(branch, 0usize).ok_or(FlowErr.MalformedPacket)!.as(usize) + 1usize,
+        .gamma_switch =>
+            graph.packet_aux(branch, 0usize).ok_or(FlowErr.MalformedPacket)!.as(usize) + 1usize,
         _ => return (false, 0usize),
     }
     var clean = true;
@@ -148,36 +171,69 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             var hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
             continue while hot.flags.is_dead;
             distance += 1usize;
-            if ((hot.op matches .gamma_branch or .theta_loop) or (mode != .prefix and hot.op == .gamma_switch))
-                and hot.flags.is_packet
-                and not hot.flags.is_volatile and not hot.flags.has_dialect_ext
+            if
+                ((hot.op matches .gamma_branch or .theta_loop)
+                    or (mode != .prefix and hot.op == .gamma_switch))
+                    and hot.flags.is_packet
+                    and not hot.flags.is_volatile
+                    and not hot.flags.has_dialect_ext
             {
-                let (preserved, count) = try_number_control(
-                    graph, id, source, table, values, start, pos + distance, .depth = depth + 1usize, .scope = mode,
-                )!;
+                let (preserved, count) =
+                    try_number_control(
+                        graph,
+                        id,
+                        source,
+                        table,
+                        values,
+                        start,
+                        pos + distance,
+                        .depth = depth + 1usize,
+                        .scope = mode,
+                    )!;
                 removed += count;
                 continue while preserved;
                 clean = false;
                 break;
             }
+
             -- A failing bounds arm does not reach the join. It cannot
             -- disturb reads on the continuing path.
-            break while hot.op == .runtime_trap and not hot.flags.is_volatile and not hot.flags.has_dialect_ext;
-            continue while mode != .prefix and (hot.op matches .field_get or .enum_tag_get or .region_out)
-                and not hot.flags.is_volatile and not hot.flags.has_dialect_ext;
+            break while hot.op == .runtime_trap
+                and not hot.flags.is_volatile
+                and not hot.flags.has_dialect_ext;
+            continue while mode != .prefix
+                and (hot.op matches .field_get or .enum_tag_get or .region_out)
+                and not hot.flags.is_volatile
+                and not hot.flags.has_dialect_ext;
+
             -- Pure scalar computations in an arm do not clobber a
             -- dominating read. Keep their evaluation (including traps)
             -- in place. Only number addresses and memory reads here.
-            if hot.flags.is_volatile or hot.flags.has_dialect_ext or hot.op.is_structural()
-                or (hot.op != .mem_load and not (hot.op matches .int_binary or .int_unary
-                    or .float_binary or .float_unary or .const_float or .bool_logic or .bit_eq
-                    or .scalar_cmp or .scalar_conv or .ptr_field or .ptr_elem or .const_int))
-                or (hot.op != .mem_load and hot.flags.has_state_edge)
+            if
+                hot.flags.is_volatile
+                    or hot.flags.has_dialect_ext
+                    or hot.op.is_structural()
+                    or (hot.op != .mem_load
+                        and not (hot.op
+                            matches .int_binary
+                            or .int_unary
+                            or .float_binary
+                            or .float_unary
+                            or .const_float
+                            or .bool_logic
+                            or .bit_eq
+                            or .scalar_cmp
+                            or .scalar_conv
+                            or .ptr_field
+                            or .ptr_elem
+                            or .const_int))
+                    or (hot.op != .mem_load and hot.flags.has_state_edge)
             {
                 clean = false;
                 break;
             }
             continue while mode == .check_loop;
+
             -- The arm can recompute a field address before dereferencing
             -- it. Number the projection first so its load sees the same
             -- resolved pointer as the parent, never just a matching offset.
@@ -186,9 +242,11 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             if hot.op == .ptr_field or hot.op == .ptr_elem {
                 -- Bound the prefix up to the load, including in long arms
                 -- with more work or nested control after the read.
-                continue while not hot.flags.no_trap or distance > DEFAULT_IF_CONVERT_MAX_ARM_NODES.as(usize)
+                continue while not hot.flags.no_trap
+                    or distance > DEFAULT_IF_CONVERT_MAX_ARM_NODES.as(usize)
                     or i + 1usize >= row.nodes.len_usize();
-                let next_raw = graph.extra_word(row.nodes.start_usize() + i + 1usize).ok_or(FlowErr.MalformedPacket)!;
+                let next_raw =
+                    graph.extra_word(row.nodes.start_usize() + i + 1usize).ok_or(FlowErr.MalformedPacket)!;
                 let next = FlowNodeId.new(next_raw).ok_or(FlowErr.InvalidNodeId)!;
                 continue while graph.op_of(next) != .mem_load;
                 let use_pkt = graph.decode_packet(next).ok_or(FlowErr.MalformedPacket)!;
@@ -196,16 +254,20 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             }
             let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
             continue while pkt.val_in.len() != (hot.op == .ptr_elem).select(2u32, 1u32);
+
             -- Never extend a snapshot lifetime into a child region.
             continue while hot.op == .mem_load and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) > 8u32;
             let ptr = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
             let address = resolve_val(values.as_slice(), ptr);
+
             -- A projection of the very same incoming argument may also
             -- match. The key and full comparison include the argument ID.
             continue while hot.op == .mem_load and not address.is_node_out();
             let key = packet_key(graph, hot.op, pkt, values.as_slice())!;
             let prior? = table[key.as(usize) % table.len()].* else { continue; }
-            continue while prior.position < start or prior.position >= pos or pos - prior.position > 32usize
+            continue while prior.position < start
+                or prior.position >= pos
+                or pos - prior.position > 32usize
                 or graph.hot_row(prior.node).unwrap().region != source
                 or not same_expression(graph, prior.node, id, hot, values.as_slice(), .cross_region = true);
             let leader = FlowValId.out_at(prior.node.raw_u32()).ok_or(FlowErr.InvalidNodeId)!;
@@ -227,9 +289,14 @@ fn index_local_uses(
     .snapshot: bool = false,
     .count_results: bool = false,
 ) -> ![AllocErr, FlowErr] void
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
-    for _ in 0usize..graph.node_count() { uses.try_push(0u8)!; }
+    for _ in 0usize..graph.node_count() {
+        uses.try_push(0u8)!;
+    }
     for r in 0usize..graph.region_count() {
         let rid = FlowRegionId.from_index(r).ok_or(FlowErr.InvalidNodeId)!;
         let row = graph.region_row(rid).ok_or(FlowErr.MalformedPacket)!;
@@ -246,9 +313,13 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             let hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
             continue while hot.flags.is_dead or not hot.flags.is_packet;
             let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
-            let eligible = not snapshot or ((hot.op matches .field_get or .enum_tag_get)
-                and not hot.flags.is_volatile and not hot.flags.has_dialect_ext
-                and pkt.val_in.len() == 1u32 and scalar_projection(graph, hot.op, pkt));
+            let eligible =
+                not snapshot
+                    or ((hot.op matches .field_get or .enum_tag_get)
+                        and not hot.flags.is_volatile
+                        and not hot.flags.has_dialect_ext
+                        and pkt.val_in.len() == 1u32
+                        and scalar_projection(graph, hot.op, pkt));
             for k in 0usize..pkt.val_in.len_usize() {
                 let value = graph.packet_val_in(pkt, k).ok_or(FlowErr.MalformedPacket)!;
                 continue while not value.is_node_out();
@@ -260,12 +331,11 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     }
 }
 
-fn scalar_projection(
-    graph: *FlowGraph<.A = A, .allocator = alloc>,
-    op: FlowOpKind,
-    pkt: FlowPacket,
-) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+fn scalar_projection(graph: *FlowGraph<.A = A, .allocator = alloc>, op: FlowOpKind, pkt: FlowPacket) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     let index = if op == .field_get { 2usize } else { 1usize }
     let width? = graph.packet_aux(pkt, index) else { return false; }
@@ -282,7 +352,10 @@ fn preserved_read(
     begin: usize,
     end: usize,
 ) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     return false while begin >= end or end - begin > 16usize;
     for i in begin..end {
@@ -293,9 +366,16 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         if hot.op == .mem_store {
             return false while not disjoint_scalar_accesses(graph, read, id);
         } else if hot.op != .mem_load {
-            return false while hot.flags.has_state_edge or not hot.flags.no_trap
-                or not (hot.op matches .int_binary or .int_unary or .scalar_cmp
-                    or .scalar_conv or .ptr_field or .ptr_elem or .const_int);
+            return false while hot.flags.has_state_edge
+                or not hot.flags.no_trap
+                or not (hot.op
+                    matches .int_binary
+                    or .int_unary
+                    or .scalar_cmp
+                    or .scalar_conv
+                    or .ptr_field
+                    or .ptr_elem
+                    or .const_int);
         }
     }
     true
@@ -311,22 +391,34 @@ fn try_project_immutable_read(
     hot: FlowNodeHotRow,
     values: Slice<?FlowValId>,
 ) -> ![AllocErr, FlowErr] FlowNodeHotRow
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     let p? = graph.decode_packet(id) else { return hot; }
-    return hot while p.val_in.len() != 1u32 or p.val_out_tys.len() != 1u32
-        or p.aux.len() != 4u32 or not scalar_projection(graph, hot.op, p);
+    return hot while p.val_in.len() != 1u32
+        or p.val_out_tys.len() != 1u32
+        or p.aux.len() != 4u32
+        or not scalar_projection(graph, hot.op, p);
     let input? = graph.packet_val_in(p, 0usize) else { return hot; }
     let v = resolve_val(values, input);
     return hot while not v.is_node_out();
     let base? = FlowNodeId.from_index(v.slot_index()) else { return hot; }
     let load? = graph.hot_row(base) else { return hot; }
-    return hot while load.op != .mem_load or load.flags.is_volatile or load.flags.is_dead
-        or load.flags.has_state_edge or load.flags.has_dialect_ext
-        or not load.flags.no_trap or purity_rank(load.flags.purity()) < 4u8;
+    return hot while load.op != .mem_load
+        or load.flags.is_volatile
+        or load.flags.is_dead
+        or load.flags.has_state_edge
+        or load.flags.has_dialect_ext
+        or not load.flags.no_trap
+        or purity_rank(load.flags.purity()) < 4u8;
     let source? = graph.decode_packet(base) else { return hot; }
-    return hot while source.val_in.len() != 1u32 or source.val_out_tys.len() != 1u32
-        or source.aux.len() != 2u32 or not source.state_in.is_empty() or not source.state_out.is_empty()
+    return hot while source.val_in.len() != 1u32
+        or source.val_out_tys.len() != 1u32
+        or source.aux.len() != 2u32
+        or not source.state_in.is_empty()
+        or not source.state_out.is_empty()
         or graph.packet_aux(source, 0usize) != 0u32;
     let total = graph.packet_aux(source, 1usize).unwrap();
     let offset = graph.packet_aux(p, 1usize).unwrap();
@@ -338,16 +430,20 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     folded.op = .mem_load;
     folded.flags = FlowNodeFlags.PURE_PACKET;
     folded.flags.is_cold = hot.flags.is_cold;
-    folded.data = graph.try_encode_packet(
-        [ptr].as_slice(), empty, [hot.result_ty].as_slice(), empty, [offset, width].as_slice(),
-    )!;
+    folded.data =
+        graph
+            .try_encode_packet(
+                [ptr].as_slice(),
+                empty,
+                [hot.result_ty].as_slice(),
+                empty,
+                [offset, width].as_slice(),
+            )!;
     graph.try_update_hot_row(id, folded)!;
     folded
 }
 
-fn try_number_body(
-    graph: *FlowGraph<.A = A, .allocator = alloc>,
-) -> ![AllocErr, FlowErr] usize
+fn try_number_body(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] usize
 where
     A: Type,
     requires A :- Allocator,
@@ -356,17 +452,22 @@ where
     let n = graph.node_count();
     return 0usize while n < 2usize;
     var values = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-    for _ in 0usize..n { values.try_push(null)!; }
+    for _ in 0usize..n {
+        values.try_push(null)!;
+    }
     var uses = Vec<u8, .A = A, .allocator = alloc>.new();
     let slots = if n > 128usize { 256usize } else { 128usize }
     var table = Vec<?Entry, .A = A, .allocator = alloc>.try_with_capacity(slots)!;
-    for _ in 0usize..slots { table.try_push(null)!; }
+    for _ in 0usize..slots {
+        table.try_push(null)!;
+    }
     var removed = 0usize;
     for r in 0usize..graph.region_count() {
         let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
         let row? = graph.region_row(rid) else { continue; }
         var first = 0usize;
         var first_load = 0usize;
+
         -- Measure live ranges in surviving operations. Inlining and slot
         -- promotion can leave many dead nodes between adjacent reads.
         var pos = 0usize;
@@ -383,13 +484,16 @@ where
             let projection = hot.op matches .field_get or .enum_tag_get;
             let load = hot.op == .mem_load or projection;
             var snapshot = false;
-            if (hot.op matches .gamma_branch or .theta_loop) and hot.flags.is_packet
-                and not hot.flags.is_volatile and not hot.flags.has_dialect_ext and pos > first
+            if
+                (hot.op matches .gamma_branch or .theta_loop)
+                    and hot.flags.is_packet
+                    and not hot.flags.is_volatile
+                    and not hot.flags.has_dialect_ext
+                    and pos > first
             {
                 let start = if first_load > first { first_load } else { first }
-                let (clean, count) = try_number_control(
-                    graph, id, rid, table.as_slice(), values.ref, start, pos,
-                )!;
+                let (clean, count) =
+                    try_number_control(graph, id, rid, table.as_slice(), values.ref, start, pos)!;
                 removed += count;
                 continue while clean;
             }
@@ -414,13 +518,20 @@ where
                 -- A stateless checked operation either traps in place or
                 -- leaves the previous memory values intact. Preserve the
                 -- operation itself, including its exact evaluation order.
-                continue while hot.op == .int_binary and not hot.flags.has_state_edge and not hot.flags.no_trap;
+                continue while hot.op == .int_binary
+                    and not hot.flags.has_state_edge
+                    and not hot.flags.no_trap;
                 if hot.flags.has_state_edge or not hot.flags.no_trap {
                     first = pos + 1usize;
                     continue;
                 }
-                continue while not (hot.op matches .int_binary or .int_unary or .scalar_cmp
-                    or .scalar_conv or .ptr_field or .const_int);
+                continue while not (hot.op
+                    matches .int_binary
+                    or .int_unary
+                    or .scalar_cmp
+                    or .scalar_conv
+                    or .ptr_field
+                    or .const_int);
             }
             var key = hot.op.code().as(u32);
             var start = first;
@@ -435,7 +546,9 @@ where
                         snapshot = width > 8u32;
                     }
                     let ptr = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
-                    if not ptr.is_region_arg() and start < first_load { start = first_load; }
+                    if not ptr.is_region_arg() and start < first_load {
+                        start = first_load;
+                    }
                 }
                 key = packet_key(graph, hot.op, pkt, values.as_slice())!;
             } else {
@@ -444,16 +557,22 @@ where
             let index = key.as(usize) % table.len();
             if table.get(index).unwrap() is prior? do {
                 let limit = if load { 48usize } else { 32usize }
-                if prior.position < pos and pos - prior.position <= limit
-                    and same_expression(graph, prior.node, id, hot, values.as_slice())
-                    and (prior.position >= start or (hot.op == .mem_load and not snapshot
-                        and preserved_read(graph, id, prior.word + 1usize, word)))
+                if
+                    prior.position < pos
+                        and pos - prior.position <= limit
+                        and same_expression(graph, prior.node, id, hot, values.as_slice())
+                        and (prior.position >= start
+                            or (hot.op == .mem_load
+                                and not snapshot
+                                and preserved_read(graph, id, prior.word + 1usize, word)))
                 {
                     if snapshot {
                         -- Pay for the all-region proof only on the first
                         -- matching pair. Bound the combined fanout for
                         -- eager register projections.
-                        if uses.is_empty() { index_local_uses(graph, uses.ref, .snapshot = true)!; }
+                        if uses.is_empty() {
+                            index_local_uses(graph, uses.ref, .snapshot = true)!;
+                        }
                         let a = uses.get(prior.node.index()).unwrap();
                         let b = uses.get(id.index()).unwrap();
                         let total = a.as(u32) + b.as(u32);
@@ -491,7 +610,9 @@ where
             let raw = graph.extra_word(row.results.start_usize() + i).ok_or(FlowErr.MalformedPacket)!;
             let val = FlowValId.new(raw).ok_or(FlowErr.MalformedPacket)!;
             let next = resolve_val(values.as_slice(), val);
-            if next != val { changed = true; }
+            if next != val {
+                changed = true;
+            }
             words.try_push(next.raw_u32())!;
         }
         if changed {
@@ -514,16 +635,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     let tx = graph.begin_tx();
@@ -560,16 +672,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_eliminate_local_redundancies(graph))

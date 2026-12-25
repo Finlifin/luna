@@ -14,7 +14,7 @@ use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
-use ops.{FlowPacket, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, purity_rank}
+use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, FlowPacket, OverflowMode, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -151,14 +151,23 @@ where
 -- ports. The arm walk below must independently prove every live
 -- instruction safe to speculate, including its actual state operands.
 fn identity_ports(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, pkt: FlowPacket,
-    owner: FlowNodeId, parent: FlowRegionId, arm: FlowRegionId,
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    pkt: FlowPacket,
+    owner: FlowNodeId,
+    parent: FlowRegionId,
+    arm: FlowRegionId,
 ) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     let row? = graph.region_row(arm) else { return false; }
-    return false while row.kind != .gamma or row.parent != parent or row.owner_node != owner
-        or pkt.state_in.len() != pkt.state_out.len() or row.state_in.len() != pkt.state_in.len()
+    return false while row.kind != .gamma
+        or row.parent != parent
+        or row.owner_node != owner
+        or pkt.state_in.len() != pkt.state_out.len()
+        or row.state_in.len() != pkt.state_in.len()
         or row.state_out.len() != pkt.state_in.len();
     for k in 0usize..pkt.state_in.len_usize() {
         let id? = graph.packet_state_in(pkt, k) else { return false; }
@@ -244,7 +253,11 @@ where
 
             report.gammas_scanned += 1u32;
 
-            if hot.flags.is_volatile or (hot.flags.has_state_edge and not fold_identity) or not hot.flags.is_packet {
+            if
+                hot.flags.is_volatile
+                    or (hot.flags.has_state_edge and not fold_identity)
+                    or not hot.flags.is_packet
+            {
                 report.skipped_stateful_or_trap += 1u32;
                 next_nodes.try_push(nid.raw_u32())!;
                 continue;
@@ -270,12 +283,15 @@ where
                 next_nodes.try_push(nid.raw_u32())!;
                 continue;
             }
+
             -- A latch already branches on this condition. Selecting the
             -- next induction value with the same predicate would put the
             -- condition on the next iteration's address dependency chain
             -- and hide the guarded update from loop rotation.
-            if rrow.kind == .theta and rrow.results.len() > 1u32
-                and graph.extra_word(rrow.results.start_usize()) == cond_v.raw_u32()
+            if
+                rrow.kind == .theta
+                    and rrow.results.len() > 1u32
+                    and graph.extra_word(rrow.results.start_usize()) == cond_v.raw_u32()
             {
                 let output = FlowValId.out_at(nid.raw_u32()).unwrap();
                 var carried = false;
@@ -302,8 +318,10 @@ where
                 continue;
             }
 
-            if then_rid == else_rid or not identity_ports(graph, pkt, nid, rid, then_rid)
-                or not identity_ports(graph, pkt, nid, rid, else_rid)
+            if
+                then_rid == else_rid
+                    or not identity_ports(graph, pkt, nid, rid, then_rid)
+                    or not identity_ports(graph, pkt, nid, rid, else_rid)
             {
                 report.skipped_stateful_or_trap += 1u32;
                 next_nodes.try_push(nid.raw_u32())!;
@@ -425,16 +443,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     let tx = graph.begin_tx();
@@ -473,17 +482,12 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
-    deliver_domain_alloc<alloc>(FlowErr, try_if_convert_pure_gammas(graph, .max_arm_nodes = max_arm_nodes, .fold_identity = fold_identity))
+    deliver_domain_alloc<
+        alloc>(
+        FlowErr,
+        try_if_convert_pure_gammas(graph, .max_arm_nodes = max_arm_nodes, .fold_identity = fold_identity),
+    )
 }

@@ -41,7 +41,7 @@ where
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and modify(next_projection'cell)
-                and kill(scope.inputs.buffer(), scope.dirty.buffer(), scope.entries.buffer(), scope.actions.buffer(), scope.cells.buffer())
+                and kill(scope.all_buffers())
                 and kill(app, self, .heap, .external)
                 and system(),
     {
@@ -83,7 +83,8 @@ where
     requires Type.predicates.is_tuple(H),
 {
     pub fn current(*self, app: *SilverApp) -> ?silver_layout.NodeId
-    where outcomes read(self, .heap) and modify(app.bindings) and write(.heap) and system()
+    where
+        outcomes read(self, .heap) and modify(app.bindings) and write(.heap) and system(),
     {
         let token? = self.token.* else { return null; }
         app.bindings.get(token)
@@ -143,16 +144,17 @@ pub struct CellEffect {
     pub motion_slot: ?u32,
 }
 
+pub typealias ModelFn<M, R> = refines { nonescaping_args(itself) } (fn(*M) -> R);
+pub typealias IndexedModelFn<M, R> = refines { nonescaping_args(itself) } (fn(*M, usize) -> R);
+pub typealias ViewBuilderFn<M> = refines { nonescaping_args(itself) } (fn(*M, usize) -> #[theme_ctx] UiNode);
+
 enum Projection where M {
     surface,
-    value(refines { nonescaping_args(itself) } (fn(*M) -> f32)),
-    text(refines { nonescaping_args(itself) } (fn(*M) -> String), ?(refines { nonescaping_args(itself) } (fn(*M) -> LinearColor))),
-    cell(
-        refines { nonescaping_args(itself) } (fn(*M, usize) -> String),
-        refines { nonescaping_args(itself) } (fn(*M, usize) -> CellEffect),
-    ),
-    view(refines { nonescaping_args(itself) } (fn(*M, usize) -> #[theme_ctx] UiNode)),
-    width(refines { nonescaping_args(itself) } (fn(*M) -> f32)),
+    value(ModelFn<M, f32>),
+    text(ModelFn<M, String>, ?ModelFn<M, LinearColor>),
+    cell(IndexedModelFn<M, String>, IndexedModelFn<M, CellEffect>),
+    view(ViewBuilderFn<M>),
+    width(ModelFn<M, f32>),
 }
 
 struct Entry where M {
@@ -191,6 +193,13 @@ where
     S :- Copy + Eq,
     A :- Copy,
 {
+    pub spec fn all_buffers(*self) -> MemoryView =
+        union_view(self.inputs.buffer(), self.dirty.buffer(), self.entries.buffer(), self.actions.buffer(), self.cells.buffer());
+
+    pub spec fn binding_buffers(*self) -> MemoryView = union_view(self.inputs.buffer(), self.entries.buffer(), self.dirty.buffer());
+
+    pub spec fn cell_buffers(*self) -> MemoryView = union_view(self.cells.buffer(), self.entries.buffer(), self.dirty.buffer());
+
     pub fn new() -> Self {
         BindingSet<M, S, A> {
             entries: Vec<Entry<M>>.new(),
@@ -254,7 +263,7 @@ where
     }
 
     -- Retain the node, its input capture and its animation across value updates.
-    pub fn value(*self, input: S, node: UiNode, project: refines { nonescaping_args(itself) } (fn(*M) -> f32)) -> &node UiNode
+    pub fn value(*self, input: S, node: UiNode, project: ModelFn<M, f32>) -> &node UiNode
     where
         outcomes
             modify(self)
@@ -263,9 +272,7 @@ where
                 and kill(.heap)
                 and system()
                 and modify(next_projection'cell)
-                and kill(self.inputs.buffer())
-                and kill(self.entries.buffer())
-                and kill(self.dirty.buffer()),
+                and kill(self.binding_buffers()),
     {
         assert(node.kind() == dsl.UiNodeKind.slider or node.kind() == dsl.UiNodeKind.progress);
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
@@ -281,21 +288,14 @@ where
                 and kill(.heap)
                 and system()
                 and modify(next_projection'cell)
-                and kill(self.inputs.buffer())
-                and kill(self.entries.buffer())
-                and kill(self.dirty.buffer()),
+                and kill(self.binding_buffers()),
     {
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
         assert(node.kind() == dsl.UiNodeKind.framebuffer);
         self.attach(node, 0usize, Projection<M>.surface)
     }
 
-    pub fn bind(
-        *self,
-        input: S,
-        project: refines { nonescaping_args(itself) } (fn(*M, usize) -> #[theme_ctx] UiNode),
-        .index: usize = 0usize,
-    ) -> UiNode
+    pub fn bind(*self, input: S, project: ViewBuilderFn<M>, .index: usize = 0usize) -> UiNode
     where
         outcomes
             modify(self)
@@ -304,22 +304,14 @@ where
                 and kill(.heap)
                 and system()
                 and modify(next_projection'cell)
-                and kill(self.inputs.buffer())
-                and kill(self.entries.buffer())
-                and kill(self.dirty.buffer()),
+                and kill(self.binding_buffers()),
     {
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
         self.attach(dsl.spacer(), index, Projection<M>.view(project))
     }
 
     -- Fixed labels update ink locally. Intrinsic text also invalidates layout.
-    pub fn text(
-        *self,
-        input: S,
-        node: UiNode,
-        content: refines { nonescaping_args(itself) } (fn(*M) -> String),
-        .color: ?(refines { nonescaping_args(itself) } (fn(*M) -> LinearColor)) = null,
-    ) -> &node UiNode
+    pub fn text(*self, input: S, node: UiNode, content: ModelFn<M, String>, .color: ?ModelFn<M, LinearColor> = null) -> &node UiNode
     where
         outcomes
             modify(self)
@@ -328,9 +320,7 @@ where
                 and kill(.heap)
                 and system()
                 and modify(next_projection'cell)
-                and kill(self.inputs.buffer())
-                and kill(self.entries.buffer())
-                and kill(self.dirty.buffer()),
+                and kill(self.binding_buffers()),
     {
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
         self.attach(node, 0usize, Projection<M>.text(content, color))
@@ -344,7 +334,7 @@ where
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() - 1usize });
     }
 
-    pub fn width(*self, input: S, node: UiNode, project: refines { nonescaping_args(itself) } (fn(*M) -> f32)) -> &node UiNode
+    pub fn width(*self, input: S, node: UiNode, project: ModelFn<M, f32>) -> &node UiNode
     where
         outcomes
             modify(self)
@@ -353,9 +343,7 @@ where
                 and kill(.heap)
                 and system()
                 and modify(next_projection'cell)
-                and kill(self.inputs.buffer())
-                and kill(self.entries.buffer())
-                and kill(self.dirty.buffer()),
+                and kill(self.binding_buffers()),
     {
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
         self.attach(node, 0usize, Projection<M>.width(project))
@@ -368,20 +356,12 @@ where
         *self,
         slot: usize,
         template_node: UiNode,
-        content: refines { nonescaping_args(itself) } (fn(*M, usize) -> String),
-        effect_of: refines { nonescaping_args(itself) } (fn(*M, usize) -> CellEffect),
+        content: IndexedModelFn<M, String>,
+        effect_of: IndexedModelFn<M, CellEffect>,
     ) -> &template_node UiNode
     where
         outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system()
-                and modify(next_projection'cell)
-                and kill(self.cells.buffer())
-                and kill(self.entries.buffer())
-                and kill(self.dirty.buffer()),
+            modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and modify(next_projection'cell) and kill(self.cell_buffers()),
     {
         assert(slot == self.cells.len());
         self.cells.push(self.entries.len());
@@ -567,7 +547,8 @@ where
     }
 
     fn flush(*self, model: *M, app: *SilverApp) -> !GuiErr void
-    where requires separated(model, app)
+    where
+        requires separated(model, app),
     {
         let theme = app.theme();
         for block in 0usize..self.dirty.len() {
@@ -735,7 +716,8 @@ where
     fn inputs_ready(*self) -> bool = self.model.inputs_ready();
 
     fn advance(*self, dt: f32, app: *SilverApp) -> !GuiErr bool
-    where requires separated(self, app)
+    where
+        requires separated(self, app),
     {
         let running = self.model.sample_inputs(dt, self.scope);
         if self.scope.pending.* or self.scope.rebuild.* {
@@ -745,7 +727,8 @@ where
     }
 
     fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void
-    where requires separated(self, app)
+    where
+        requires separated(self, app),
     {
         self.flush(app)
     }

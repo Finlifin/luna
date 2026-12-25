@@ -446,27 +446,57 @@ where
         }
     }
 
+    pub spec fn live_views(*self) -> MemoryView =
+        union_view(
+            self.source.sub_view(0usize, self.source.length()),
+            self.pool.sub_view(0usize, self.pool.length()),
+            self.blocks.sub_view(0usize, self.blocks.length()),
+            self.top_blocks.sub_view(0usize, self.top_blocks.length()),
+            self.inlines.sub_view(0usize, self.inlines.length()),
+            self.links.sub_view(0usize, self.links.length()),
+            self.tables.sub_view(0usize, self.tables.length()),
+            self.table_aligns.sub_view(0usize, self.table_aligns.length()),
+            self.table_cells.sub_view(0usize, self.table_cells.length()),
+            self.headings.sub_view(0usize, self.headings.length()),
+            self.link_refs.sub_view(0usize, self.link_refs.length()),
+            self.footnotes.sub_view(0usize, self.footnotes.length()),
+        );
+
+    pub spec fn all_storage(*self) -> MemoryView =
+        union_view(
+            self.source.storage_view(),
+            self.pool.storage_view(),
+            self.blocks.storage_view(),
+            self.top_blocks.storage_view(),
+            self.inlines.storage_view(),
+            self.links.storage_view(),
+            self.tables.storage_view(),
+            self.table_aligns.storage_view(),
+            self.table_cells.storage_view(),
+            self.headings.storage_view(),
+            self.link_refs.storage_view(),
+            self.footnotes.storage_view(),
+        );
+
+    pub spec fn all_buffers(*self) -> MemoryView =
+        union_view(
+            self.pool.buffer(),
+            self.blocks.buffer(),
+            self.top_blocks.buffer(),
+            self.inlines.buffer(),
+            self.links.buffer(),
+            self.tables.buffer(),
+            self.table_aligns.buffer(),
+            self.table_cells.buffer(),
+            self.headings.buffer(),
+            self.link_refs.buffer(),
+            self.footnotes.buffer(),
+        );
+
     -- Rewind all arena cursors while preserving heap capacity for zero-allocation re-parsing.
     pub fn clear(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.source.sub_view(0usize, self.source.length()))
-                and kill(self.pool.sub_view(0usize, self.pool.length()))
-                and kill(self.blocks.sub_view(0usize, self.blocks.length()))
-                and kill(self.top_blocks.sub_view(0usize, self.top_blocks.length()))
-                and kill(self.inlines.sub_view(0usize, self.inlines.length()))
-                and kill(self.links.sub_view(0usize, self.links.length()))
-                and kill(self.tables.sub_view(0usize, self.tables.length()))
-                and kill(self.table_aligns.sub_view(0usize, self.table_aligns.length()))
-                and kill(self.table_cells.sub_view(0usize, self.table_cells.length()))
-                and kill(self.headings.sub_view(0usize, self.headings.length()))
-                and kill(self.link_refs.sub_view(0usize, self.link_refs.length()))
-                and kill(self.footnotes.sub_view(0usize, self.footnotes.length()))
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.live_views()) and kill(.heap) and system(),
     {
         self.source.clear();
         self.pool.clear();

@@ -68,16 +68,7 @@ impl FlowTx {
         quote alloc: lift *A,
         outcomes
             modify(graph, A.as(Allocator).alloc_state_view(alloc))
-                and kill(
-                    graph.hot_view(),
-                    graph.cold_view(),
-                    graph.region_view(),
-                    graph.extra.sub_view(0usize, graph.extra.length()),
-                    graph.state_chains.sub_view(0usize, graph.state_chains.length()),
-                    graph.undo_log.sub_view(0usize, graph.undo_log.length()),
-                    graph.envs.storage_view(),
-                    .heap,
-                )
+                and kill(graph.all_views(), .heap)
                 and read(.heap)
                 and write(.heap)
                 and system(),

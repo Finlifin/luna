@@ -807,6 +807,18 @@ impl SilverApp {
         self.mounted.len()
     }
 
+    pub spec fn mount_buffers(*self) -> MemoryView =
+        union_view(
+            self.mounted.storage_view(),
+            self.feedback.storage_view(),
+            self.widths.sub_view(0usize, self.widths.length()),
+            self.free_nodes.storage_view(),
+            self.bindings.buffer(),
+        );
+
+    pub spec fn render_buffers(*self) -> MemoryView =
+        union_view(self.mount_buffers(), self.raster.even, self.raster.odd, self.stream, self.scene, self.atlas, self.shaper, self.backend);
+
     {-
         DirtyMask-gated retained render entry point (Proposal 0006 §4.1):
         When `dirty_mask` has zero dirty bits and neither viewport, theme, nor
@@ -823,17 +835,7 @@ impl SilverApp {
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(.heap, .external)
-                and kill(self.mounted.storage_view())
-                and kill(self.feedback.storage_view())
-                and kill(self.widths.sub_view(0usize, self.widths.length()))
-                and kill(self.free_nodes.storage_view())
-                and kill(self.bindings.buffer())
-                and kill(self.raster.even, self.raster.odd)
-                and kill(self.stream)
-                and kill(self.scene)
-                and kill(self.atlas)
-                and kill(self.shaper)
-                and kill(self.backend)
+                and kill(self.render_buffers())
                 and system(),
     {
         let metrics = self.windows.window_metrics_of(self.window_id.*)! {
@@ -889,17 +891,7 @@ impl SilverApp {
             modify(self)
                 and read(.heap, .external)
                 and write(.heap, .external)
-                and kill(self.mounted.storage_view())
-                and kill(self.feedback.storage_view())
-                and kill(self.widths.sub_view(0usize, self.widths.length()))
-                and kill(self.free_nodes.storage_view())
-                and kill(self.bindings.buffer())
-                and kill(self.raster.even, self.raster.odd)
-                and kill(self.stream)
-                and kill(self.scene)
-                and kill(self.atlas)
-                and kill(self.shaper)
-                and kill(self.backend)
+                and kill(self.render_buffers())
                 and kill(.heap, .external)
                 and system(),
     {
@@ -1184,12 +1176,7 @@ impl SilverApp {
     pub fn step_layout(*self, dt: f32) -> !GuiErr bool
     where
         outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.widths.sub_view(0usize, self.widths.length()))
-                and kill(.heap)
-                and system(),
+            modify(self) and read(.heap) and write(.heap) and kill(self.widths.sub_view(0usize, self.widths.length())) and kill(.heap) and system(),
     {
         var i = self.widths.len();
         while i > 0usize {
@@ -1322,11 +1309,7 @@ impl SilverApp {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.mounted.storage_view())
-                and kill(self.feedback.storage_view())
-                and kill(self.widths.sub_view(0usize, self.widths.length()))
-                and kill(self.free_nodes.storage_view())
-                and kill(self.bindings.buffer())
+                and kill(self.mount_buffers())
                 and kill(self.scene)
                 and kill(self.atlas)
                 and kill(self.shaper)

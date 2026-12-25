@@ -319,6 +319,8 @@ impl MarkdownView {
         self.sel_rects.sub_view(0usize, self.sel_rects.length())
     }
 
+    spec fn selection_views(*self) -> MemoryView = union_view(self.shaper, self.atlas, self.sel_rects.sub_view(0usize, self.sel_rects.length()));
+
     pub fn set_doc(*self, doc: MarkdownDoc)
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.doc) and kill(self.selection_rects_view()) and kill(.heap) and system(),
@@ -344,16 +346,7 @@ impl MarkdownView {
 
     pub fn ensure_layout(*self, md_theme: MarkdownTheme) -> !MarkdownErr void
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.scene)
-                and kill(self.shaper)
-                and kill(self.atlas)
-                and kill(self.selection_rects_view())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.scene) and kill(self.selection_views()) and kill(.heap) and system(),
     {
         let need = self.layout_dirty.* or self.last_layout_w.* != self.width.* or self.last_theme.* != md_theme;
         return while not need;
@@ -420,15 +413,7 @@ impl MarkdownView {
 
     pub fn begin_selection(*self, local_point: Vec2) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.shaper)
-                and kill(self.atlas)
-                and kill(self.selection_rects_view())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_views()) and kill(.heap) and system(),
     {
         let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else {
             self.clear_selection();
@@ -441,15 +426,7 @@ impl MarkdownView {
 
     pub fn extend_selection(*self, local_point: Vec2) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.shaper)
-                and kill(self.atlas)
-                and kill(self.selection_rects_view())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_views()) and kill(.heap) and system(),
     {
         let cur? = self.selection.* else { return false; }
         let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else { return false; }
@@ -461,15 +438,7 @@ impl MarkdownView {
 
     pub fn select_word_at_point(*self, local_point: Vec2) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.shaper)
-                and kill(self.atlas)
-                and kill(self.selection_rects_view())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_views()) and kill(.heap) and system(),
     {
         let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else { return false; }
         self.selection.* = select_word_at(self.scene, pos);
@@ -479,15 +448,7 @@ impl MarkdownView {
 
     pub fn select_block_at_point(*self, local_point: Vec2) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.shaper)
-                and kill(self.atlas)
-                and kill(self.selection_rects_view())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_views()) and kill(.heap) and system(),
     {
         let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else { return false; }
         self.selection.* = select_block_at(self.scene, pos);
@@ -497,15 +458,7 @@ impl MarkdownView {
 
     pub fn select_all_text(*self) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.shaper)
-                and kill(self.atlas)
-                and kill(self.selection_rects_view())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_views()) and kill(.heap) and system(),
     {
         let sel? = select_all(self.scene) else { return false; }
         self.selection.* = sel;

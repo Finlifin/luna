@@ -188,6 +188,9 @@ where
 
     pub spec fn parent_view(*self) -> MemoryView = self.v_parent.storage_view();
 
+    pub spec fn all_views(*self) -> MemoryView =
+        union_view(self.hot.buffer(), self.bounds.buffer(), self.v_parent.storage_view());
+
     pub fn new() -> Self {
         Self {
             hot: SoaVec<SplHotRow, .A = A, .allocator = alloc>.new(),
@@ -290,7 +293,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.hot_view(), self.bounds_view(), self.parent_view(), .heap)
+                and kill(self.all_views(), .heap)
                 and system(),
     {
         let vs = self.try_alloc_vertex()!;
@@ -338,7 +341,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.hot_view(), self.bounds_view(), self.parent_view(), .heap)
+                and kill(self.all_views(), .heap)
                 and system(),
     {
         deliver_alloc<alloc>(self.try_push_atom(kind, loop_depth, is_cold, anchor))
@@ -355,7 +358,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.hot_view(), self.bounds_view(), self.parent_view(), .heap)
+                and kill(self.all_views(), .heap)
                 and system(),
     {
         let n = self.hot.len();
@@ -407,7 +410,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.hot_view(), self.bounds_view(), self.parent_view(), .heap)
+                and kill(self.all_views(), .heap)
                 and system(),
     {
         let n = self.hot.len();
@@ -457,7 +460,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.hot_view(), self.bounds_view(), self.parent_view(), .heap)
+                and kill(self.all_views(), .heap)
                 and system(),
     {
         let n = self.hot.len();

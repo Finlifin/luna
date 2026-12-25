@@ -122,6 +122,34 @@ where
 
     pub spec fn env_view(*self) -> MemoryView = self.envs.storage_view();
 
+    pub spec fn node_views(*self) -> MemoryView =
+        union_view(
+            self.hot.buffer(),
+            self.cold.buffer(),
+            self.extra.storage_view(),
+            self.envs.storage_view(),
+        );
+
+    pub spec fn ir_views(*self) -> MemoryView =
+        union_view(
+            self.hot.buffer(),
+            self.cold.buffer(),
+            self.regions.buffer(),
+            self.extra.storage_view(),
+            self.envs.storage_view(),
+        );
+
+    pub spec fn all_views(*self) -> MemoryView =
+        union_view(
+            self.hot.buffer(),
+            self.cold.buffer(),
+            self.regions.buffer(),
+            self.extra.storage_view(),
+            self.state_chains.storage_view(),
+            self.undo_log.storage_view(),
+            self.envs.storage_view(),
+        );
+
     pub fn try_new(physical_key: PhysicalCodegenKey, symbol: SymId) -> !AllocErr Self {
         var chains = Vec<StateChainKind, .A = A, .allocator = alloc>.try_with_capacity(4usize)!;
         chains.try_push(StateChainKind.system_io)!;
@@ -163,9 +191,13 @@ where
         }
         for i in 0usize..self.node_count() {
             let id = FlowNodeId.from_index(i).unwrap();
-            let _ = body.try_append_node(
-                self.hot_row(id).unwrap(), self.cold_row(id).unwrap(), self.env_of(id).unwrap(),
-            )!;
+            let _ =
+                body
+                    .try_append_node(
+                        self.hot_row(id).unwrap(),
+                        self.cold_row(id).unwrap(),
+                        self.env_of(id).unwrap(),
+                    )!;
         }
         body
     }
@@ -240,7 +272,9 @@ where
             return true while hot.op == .apply_direct and hot.result_ty.term() == TermId.ty_noreturn;
             continue while hot.op != .gamma_branch;
             let pkt? = self.decode_packet(id) else { continue; }
-            let yes? = self.packet_aux(pkt, 0usize).and_then(|x: u32| FlowRegionId.new(x)) else { continue; }
+            let yes? = self.packet_aux(pkt, 0usize).and_then(|x: u32| FlowRegionId.new(x)) else {
+                continue;
+            }
             let no? = self.packet_aux(pkt, 1usize).and_then(|x: u32| FlowRegionId.new(x)) else { continue; }
             return true while self.arm_always_exits(yes, .depth = depth + 1u32)
                 and self.arm_always_exits(no, .depth = depth + 1u32);
@@ -465,7 +499,9 @@ where
     -- Appending a fresh packet keeps shared extra slices and undo entries
     -- valid even if the current transaction is rolled back.
     fn try_replace_packet_inputs(
-        *self, id: FlowNodeId, inputs: Slice<FlowValId>,
+        *self,
+        id: FlowNodeId,
+        inputs: Slice<FlowValId>,
     ) -> ![AllocErr, FlowErr] void {
         let pkt = self.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
         return error FlowErr.MalformedPacket while inputs.len() != pkt.val_in.len_usize();
@@ -485,7 +521,9 @@ where
             let word = self.extra.get(i).unwrap();
             self.extra.try_push(word)!;
         }
-        for i in 0usize..inputs.len() { self.extra.try_push(inputs[i].*.raw_u32())!; }
+        for i in 0usize..inputs.len() {
+            self.extra.try_push(inputs[i].*.raw_u32())!;
+        }
         for i in pkt.val_in.end_usize()..pkt.aux.end_usize() {
             let word = self.extra.get(i).unwrap();
             self.extra.try_push(word)!;

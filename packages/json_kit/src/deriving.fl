@@ -897,7 +897,7 @@ fn scanned_key(start: *u8, key: ?NonNull<u8>, len: usize) -> &start RawKeySpan {
 }
 
 ^inline_always
-pub fn poll_first_object_key(reader: *JsonRawReader) -> &(reader.pos.*, reader.end.*) !DeserializeErr ?RawKeySpan {
+pub fn poll_first_object_key(reader: *JsonRawReader) -> &reader.* !DeserializeErr ?RawKeySpan {
     var ks: ?NonNull<u8> = null;
     var kl: usize = 0usize;
     let key_start = reader.position();
@@ -908,7 +908,7 @@ pub fn poll_first_object_key(reader: *JsonRawReader) -> &(reader.pos.*, reader.e
 }
 
 ^inline_always
-pub fn poll_next_object_key(reader: *JsonRawReader) -> &(reader.pos.*, reader.end.*) !DeserializeErr ?RawKeySpan {
+pub fn poll_next_object_key(reader: *JsonRawReader) -> &reader.* !DeserializeErr ?RawKeySpan {
     var ks: ?NonNull<u8> = null;
     var kl: usize = 0usize;
     let key_start = reader.position();
@@ -1202,7 +1202,7 @@ fn compact_key_matches(comptime wire: str, lo: u64, hi: u64) -> bool {
 }
 
 ^inline_always
-pub fn next_field_index(comptime T: Type, reader: *JsonRawReader, first: bool) -> &(reader.pos.*, reader.end.*) !DeserializeErr ?usize
+pub fn next_field_index(comptime T: Type, reader: *JsonRawReader, first: bool) -> &reader.* !DeserializeErr ?usize
 where
     requires Type.predicates.is_struct(T),
 {
@@ -1437,14 +1437,7 @@ where
 
 -- Keep the ordered batch loop independent of unordered decoder size.
 ^attrs.compilation.inline_never
-fn grouped_fields(
-    reader: *JsonRawReader,
-    at_start: bool,
-    dst: *T,
-    seen: *u64,
-    depth: usize,
-    max_depth: usize,
-) -> &(reader.pos.*, reader.end.*) !DeserializeErr void
+fn grouped_fields(reader: *JsonRawReader, at_start: bool, dst: *T, seen: *u64, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr void
 where
     T: Type,
     requires Type.predicates.is_struct(T),
@@ -1751,7 +1744,7 @@ fn ordered_value(comptime wire: str, p: *u8, end: *u8, first: bool) -> &p ?*u8 {
 -- A projected record may begin with unknown members. As long as no
 -- declared field has been seen, the next key can still begin the run.
 ^attrs.compilation.inline_never
-fn ordered_prefix(reader: *JsonRawReader, first: bool, dst: *T, seen: *u64, depth: usize, max_depth: usize) -> &(reader.pos.*, reader.end.*) void
+fn ordered_prefix(reader: *JsonRawReader, first: bool, dst: *T, seen: *u64, depth: usize, max_depth: usize) -> &reader.* void
 where
     T: Type,
     requires Type.predicates.is_struct(T),
@@ -1794,7 +1787,7 @@ pub fn decode_fields(
     seen_mask: *u64,
     next_depth: usize,
     max_depth: usize,
-) -> &(reader.pos.*, reader.end.*) !DeserializeErr void
+) -> &reader.* !DeserializeErr void
 where
     T: Type,
     requires Type.predicates.is_struct(T),
@@ -2048,7 +2041,7 @@ pub unsafe fn field_drop_in_place(out: *T) where T: Type {
     builtin.mem.drop_in_place(out);
 }
 
-pub fn begin_object_after_lbrace(reader: *JsonRawReader) -> &(reader.pos.*, reader.end.*) !DeserializeErr ?RawKeySpan {
+pub fn begin_object_after_lbrace(reader: *JsonRawReader) -> &reader.* !DeserializeErr ?RawKeySpan {
     reader.first_object_key_after_lbrace()
 }
 
@@ -2081,7 +2074,7 @@ pub fn scan_adjacent_header_raw(
     content_key: str,
     next_depth: usize,
     max_depth: usize,
-) -> &(reader.pos.*, reader.end.*) !DeserializeErr EnumHeaderRaw {
+) -> &reader.* !DeserializeErr EnumHeaderRaw {
     var tag_span = RawKeySpan.empty();
     var has_tag = false;
     var content_pos: ?NonNull<u8> = null;
@@ -2123,7 +2116,7 @@ pub fn scan_internal_header_raw(
     tag_key: str,
     next_depth: usize,
     max_depth: usize,
-) -> &(reader.pos.*, reader.end.*) !DeserializeErr EnumHeaderRaw {
+) -> &reader.* !DeserializeErr EnumHeaderRaw {
     reader.skip_ws();
     let obj_start = unsafe { NonNull<u8>.new(reader.position()) }
     var tag_span = RawKeySpan.empty();
@@ -2153,7 +2146,7 @@ pub fn scan_internal_header_raw(
 }
 
 ^inline_always
-pub fn scan_external_header_raw(reader: *JsonRawReader) -> &(reader.pos.*, reader.end.*) !DeserializeErr EnumHeaderRaw {
+pub fn scan_external_header_raw(reader: *JsonRawReader) -> &reader.* !DeserializeErr EnumHeaderRaw {
     let e = reader.end_ptr();
     let p = unsafe { skip_ws_ptr(reader.position(), e) }
     if unsafe { e.byte_diff(p) } == 0 {

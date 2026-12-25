@@ -948,7 +948,10 @@ fn record_load_use(
     value: FlowValId,
     region: FlowRegionId,
 ) -> !FlowErr void
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     return while not value.is_node_out();
     let index = value.slot_index();
@@ -962,8 +965,12 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     while a != b {
         let da = nesting.depth_of(a).ok_or(FlowErr.InvalidRegionId)!;
         let db = nesting.depth_of(b).ok_or(FlowErr.InvalidRegionId)!;
-        if da >= db { a = nesting.parent_of(a).ok_or(FlowErr.InvalidRegionId)!; }
-        if db >= da { b = nesting.parent_of(b).ok_or(FlowErr.InvalidRegionId)!; }
+        if da >= db {
+            a = nesting.parent_of(a).ok_or(FlowErr.InvalidRegionId)!;
+        }
+        if db >= da {
+            b = nesting.parent_of(b).ok_or(FlowErr.InvalidRegionId)!;
+        }
     }
     sites.set(index, a);
 }
@@ -973,7 +980,10 @@ fn try_sink_branch_loads(
     nesting: *NestingTree<.A = A, .allocator = alloc>,
     report: *PreReport,
 ) -> ![AllocErr, FlowErr] void
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     return while graph.region_count() < 2usize;
     let root? = graph.root_region.* else { return; }
@@ -982,18 +992,26 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     for i in entry.nodes.start_usize()..entry.nodes.end_usize() {
         let id = FlowNodeId.new(graph.extra_word(i).unwrap()).ok_or(FlowErr.InvalidNodeId)!;
         let hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
-        continue while hot.op != .mem_load or hot.flags.is_dead or not hot.flags.is_packet
-            or hot.flags.is_volatile or hot.flags.has_state_edge or not hot.flags.no_trap
+        continue while hot.op != .mem_load
+            or hot.flags.is_dead
+            or not hot.flags.is_packet
+            or hot.flags.is_volatile
+            or hot.flags.has_state_edge
+            or not hot.flags.no_trap
             or purity_rank(hot.flags.purity()) < 4u8;
         let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
-        continue while not pkt.state_in.is_empty() or not pkt.state_out.is_empty()
-            or pkt.val_in.len() != 1u32 or not graph.packet_val_in(pkt, 0usize).unwrap().is_region_arg();
+        continue while not pkt.state_in.is_empty()
+            or not pkt.state_out.is_empty()
+            or pkt.val_in.len() != 1u32
+            or not graph.packet_val_in(pkt, 0usize).unwrap().is_region_arg();
         loads.try_push(id)!;
     }
     return while loads.is_empty();
     var sites = Vec<?NestNodeId, .A = A, .allocator = alloc>.new();
     sites.try_reserve(graph.node_count())!;
-    for _ in 0usize..graph.node_count() { sites.try_push(null)!; }
+    for _ in 0usize..graph.node_count() {
+        sites.try_push(null)!;
+    }
     for i in 0usize..graph.node_count() {
         let id = FlowNodeId.from_index(i).unwrap();
         let row = graph.hot_row(id).unwrap();
@@ -1016,14 +1034,19 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             record_load_use(nesting, sites.ref, v, region)!;
         }
     }
+
     -- Batch by destination so several reads in the same branch require
     -- one replacement node list. Build backwards to retain read order.
     var first = Vec<?usize, .A = A, .allocator = alloc>.new();
     var next = Vec<?usize, .A = A, .allocator = alloc>.new();
     first.try_reserve(graph.region_count())!;
     next.try_reserve(loads.len())!;
-    for _ in 0usize..graph.region_count() { first.try_push(null)!; }
-    for _ in 0usize..loads.len() { next.try_push(null)!; }
+    for _ in 0usize..graph.region_count() {
+        first.try_push(null)!;
+    }
+    for _ in 0usize..loads.len() {
+        next.try_push(null)!;
+    }
     var pending = loads.len();
     while pending != 0usize {
         pending -= 1usize;
@@ -1032,6 +1055,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         let common? = sites.get(id.index()).unwrap() else { continue; }
         let destination = nesting.row(common).unwrap().region;
         continue while destination == root;
+
         -- Never turn a once-only load into a per-iteration load.
         var cursor = destination;
         while cursor != root {
@@ -1068,7 +1092,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     nodes.clear();
     for i in entry.nodes.start_usize()..entry.nodes.end_usize() {
         let id = FlowNodeId.new(graph.extra_word(i).unwrap()).unwrap();
-        if graph.hot_row(id).unwrap().region == root { nodes.try_push(id.raw_u32())!; }
+        if graph.hot_row(id).unwrap().region == root {
+            nodes.try_push(id.raw_u32())!;
+        }
     }
     entry.nodes = graph.try_push_extra_words(nodes.as_slice())!;
     graph.try_update_region_row(root, entry)!;
@@ -1964,16 +1990,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     let tx = graph.begin_tx();
@@ -2011,16 +2028,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_eliminate_partial_redundancies_with_lospre(graph, cfg))

@@ -341,12 +341,7 @@ impl EGraphTx {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes
-            modify(eg)
-                and read(.heap)
-                and write(.heap)
-                and kill(eg.uf_undo_view(), eg.class_undo_view(), eg.node_undo_view(), .heap)
-                and system(),
+        outcomes modify(eg) and read(.heap) and write(.heap) and kill(eg.undo_views(), .heap) and system(),
     {
         let EGraphTx { mark } = self;
         let _ = mark;
@@ -365,23 +360,7 @@ impl EGraphTx {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes
-            modify(eg)
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    eg.classes_view(),
-                    eg.nodes_view(),
-                    eg.uf_view(),
-                    eg.uf_undo_view(),
-                    eg.class_undo_view(),
-                    eg.node_undo_view(),
-                    eg.pending_view(),
-                    eg.hashcons_view(),
-                    eg.hashcons_next_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes modify(eg) and read(.heap) and write(.heap) and kill(eg.state_view(), .heap) and system(),
     {
         let EGraphTx { mark } = self;
         if eg.tx_depth.* > 0u32 {
@@ -464,6 +443,40 @@ where
     pub spec fn hashcons_view(*self) -> MemoryView = self.hashcons_buckets.storage_view();
 
     pub spec fn hashcons_next_view(*self) -> MemoryView = self.hashcons_next.storage_view();
+
+    pub spec fn undo_views(*self) -> MemoryView =
+        union_view(
+            self.uf_undo.storage_view(),
+            self.class_undo.storage_view(),
+            self.node_undo.storage_view(),
+        );
+
+    pub spec fn hashcons_views(*self) -> MemoryView =
+        union_view(self.hashcons_buckets.storage_view(), self.hashcons_next.storage_view());
+
+    pub spec fn core_views(*self) -> MemoryView =
+        union_view(
+            self.classes.buffer(),
+            self.extra_slots.storage_view(),
+            self.nodes.buffer(),
+            self.uf_parent.storage_view(),
+            self.hashcons_buckets.storage_view(),
+            self.hashcons_next.storage_view(),
+        );
+
+    pub spec fn state_view(*self) -> MemoryView =
+        union_view(
+            self.classes.buffer(),
+            self.extra_slots.storage_view(),
+            self.nodes.buffer(),
+            self.uf_parent.storage_view(),
+            self.uf_undo.storage_view(),
+            self.class_undo.storage_view(),
+            self.node_undo.storage_view(),
+            self.pending_unions.storage_view(),
+            self.hashcons_buckets.storage_view(),
+            self.hashcons_next.storage_view(),
+        );
 
     pub fn new() -> Self {
         Self {
@@ -715,7 +728,7 @@ where
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.hashcons_view(), self.hashcons_next_view(), .heap)
+                and kill(self.hashcons_views(), .heap)
                 and system(),
     {
         let cap = self.hashcons_buckets.len();
@@ -762,7 +775,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.hashcons_view(), self.hashcons_next_view(), .heap)
+                and kill(self.hashcons_views(), .heap)
                 and system(),
     {
         var buckets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
@@ -1451,18 +1464,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(
-                    self.classes_view(),
-                    self.nodes_view(),
-                    self.uf_view(),
-                    self.uf_undo_view(),
-                    self.class_undo_view(),
-                    self.node_undo_view(),
-                    self.pending_view(),
-                    self.hashcons_view(),
-                    self.hashcons_next_view(),
-                    .heap,
-                )
+                and kill(self.state_view(), .heap)
                 and system(),
     {
         var merged: u32 = 0u32;

@@ -23,12 +23,11 @@ use std.text.encode_utf8_raw;
 -- A cursor carrying spare array slots is specific to the element type.
 -- A custom decoder may delegate to another type using the same allocator.
 -- That type must never treat the outer slots as its own storage.
-pub struct JsonCursorAlloc
-where .Element: Type = void
-{
+pub struct JsonCursorAlloc where .Element: Type = void {
     base: *u8,
     depth: usize,
     max_depth: usize,
+
     -- null until the streaming decoder accepts the frame. The offset
     -- stays relative to the original span even for delegated sub-slices.
     progress: ?usize,
@@ -39,15 +38,15 @@ where .Element: Type = void
 
 derive Clone, Copy for JsonCursorAlloc<.Element = E> where E: Type;
 
-impl JsonCursorAlloc<.Element = E>
-where E: Type
-{
+impl JsonCursorAlloc<.Element = E> where E: Type {
     pub pure fn new(pos: *u8, depth: usize, max_depth: usize) -> &pos Self {
-        JsonCursorAlloc<.Element = E> { base: pos, depth: depth, max_depth: max_depth, progress: null, batch_dst: null, batch_limit: 0usize, batch_count: 0usize }
+        JsonCursorAlloc<
+            .Element = E> { base: pos, depth: depth, max_depth: max_depth, progress: null, batch_dst: null, batch_limit: 0usize, batch_count: 0usize }
     }
 
     pub pure fn new_batch(pos: *u8, depth: usize, max_depth: usize, batch_dst: ?NonNull<u8>, batch_limit: usize) -> &(pos, batch_dst) Self {
-        JsonCursorAlloc<.Element = E> {
+        JsonCursorAlloc<
+            .Element = E> {
             base: pos,
             depth: depth,
             max_depth: max_depth,
@@ -70,9 +69,7 @@ where E: Type
 pub fn deserialize_init_reader(
     input: Slice<u8>,
     default_max_depth: usize,
-) -> &input !DeserializeErr Tuple<JsonRawReader, usize, usize>
-where A: Type, quote alloc: lift *A, T: Type
-{
+) -> &input !DeserializeErr Tuple<JsonRawReader, usize, usize> where A: Type, quote alloc: lift *A, T: Type {
     const E: Type = inline if A == JsonCursorAlloc { void } else { T }
     inline if A == JsonCursorAlloc<.Element = E> {
         let cursor = unsafe { alloc.as(*JsonCursorAlloc<.Element = E>) }
@@ -85,19 +82,15 @@ where A: Type, quote alloc: lift *A, T: Type
 }
 
 -- Publish a derived frame's position on both success and failure.
-pub fn publish_position(reader: *JsonRawReader)
-where A: Type, quote alloc: lift *A, T: Type
-{
+pub fn publish_position(reader: *JsonRawReader) where A: Type, quote alloc: lift *A, T: Type {
     const E: Type = inline if A == JsonCursorAlloc { void } else { T }
     inline if A == JsonCursorAlloc<.Element = E> {
         let cursor = unsafe { alloc.as(*JsonCursorAlloc<.Element = E>) }
-        cursor.progress.* = unsafe { reader.pos.*.byte_diff(cursor.base.*) };
+        cursor.progress.* = unsafe { reader.pos.*.byte_diff(cursor.base.*) }
     }
 }
 
-pub fn deserialize_finish_reader(reader: *JsonRawReader) -> !DeserializeErr void
-where A: Type, quote alloc: lift *A, T: Type
-{
+pub fn deserialize_finish_reader(reader: *JsonRawReader) -> !DeserializeErr void where A: Type, quote alloc: lift *A, T: Type {
     inline if A == JsonCursorAlloc<.Element = T> or A == JsonCursorAlloc {
         publish_position<A, alloc, T>(reader);
     } else {
@@ -105,9 +98,7 @@ where A: Type, quote alloc: lift *A, T: Type
     }
 }
 
-unsafe impl Allocator for JsonCursorAlloc<.Element = E>
-where E: Type
-{
+unsafe impl Allocator for JsonCursorAlloc<.Element = E> where E: Type {
     fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock
     where
         outcomes modify(Self.as(Allocator).alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap),
@@ -438,7 +429,9 @@ where
         let code = esc.*;
         let mapped = unesc_lut.padding_add(code.as(usize)).*;
         if mapped != 0u8 {
-            if len < capacity { dst.padding_add(len).* = mapped; }
+            if len < capacity {
+                dst.padding_add(len).* = mapped;
+            }
             len += 1usize;
             p = esc.padding_add(1usize);
         } else if code == 117u8 {
@@ -480,9 +473,7 @@ where
             break while mask != 0u64;
             block = block.padding_add(64usize);
         }
-        stop = if mask == 0u64 { scan_string_clean_end_short(block, end) } else {
-            block.padding_add(cttz_usize(mask))
-        }
+        stop = if mask == 0u64 { scan_string_clean_end_short(block, end) } else { block.padding_add(cttz_usize(mask)) }
     }
     error DeserializeErr.UnexpectedEof
 }
@@ -503,7 +494,7 @@ where
     requires separated(buf, reader),
     quote alloc: lift *A,
 {
-    var base = unsafe { buf.as_ptr() };
+    var base = unsafe { buf.as_ptr() }
     var cap = buf.capacity();
     var out_len = out_len_in;
     var p = p_in;
@@ -540,7 +531,7 @@ where
                             }
                         },
                     }
-                    base = unsafe { buf.as_ptr() };
+                    base = unsafe { buf.as_ptr() }
                     cap = buf.capacity();
                 }
                 unsafe {
@@ -591,14 +582,16 @@ where
                     }
                 },
             }
-            base = unsafe { buf.as_ptr() };
+            base = unsafe { buf.as_ptr() }
             cap = buf.capacity();
         }
         var written = 0usize;
         p = unsafe { decode_escape_at(p, e, base.padding_add(out_len), written.ref) } match {
             next! => next,
             error err => {
-                unsafe { buf.set_len(out_len); }
+                unsafe {
+                    buf.set_len(out_len);
+                }
                 return error detach_deserialize_err(err);
             },
         }
@@ -714,7 +707,7 @@ where
     var done = false;
 
     do {
-        var base = unsafe { buf.as_ptr() };
+        var base = unsafe { buf.as_ptr() }
         if first_clean > 0 {
             unsafe {
                 if first_clean <= 64 {
@@ -740,7 +733,7 @@ where
                         }
                     },
                 }
-                base = unsafe { buf.as_ptr() };
+                base = unsafe { buf.as_ptr() }
                 cap = buf.capacity();
             }
             let next_p = unsafe { unescape_chunk_64(p, e, base, out_len.ref, unesc_lut, done_pos.ref) } match {
@@ -781,10 +774,14 @@ where
     unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(buf) }
 }
 
+impl AsCell for JsonRawReader {
+    spec fn as_cell(self) -> MemoryView = union_view(self.pos, self.end);
+}
+
 impl JsonRawReader {
     pub fn from_str(input: str) -> &input Self {
         let len = input.len();
-        let base = unsafe { input.ptr() };
+        let base = unsafe { input.ptr() }
         JsonRawReader { base: base, pos: base, end: unsafe { base.padding_add(len) }, batch_dst: null, batch_limit: 0usize, batch_written: 0usize }
     }
 
@@ -793,7 +790,7 @@ impl JsonRawReader {
     }
 
     pub fn from_validated_slice(input: Slice<u8>) -> &input !DeserializeErr Self {
-        let base = unsafe { input.as_ptr() };
+        let base = unsafe { input.as_ptr() }
         let len = input.len();
         if not simd.bytes.validate_utf8(unsafe { Slice<u8>.from_raw_parts(base.addr(), len) }) {
             return error DeserializeErr.InvalidUtf8;
@@ -1209,7 +1206,7 @@ impl JsonRawReader {
         JsonStr<.A = A, .allocator = alloc>.from_string(owned)
     }
 
-    pub fn read_raw_key(*self) -> &(self.pos.*, self.end.*) !DeserializeErr RawKeySpan {
+    pub fn read_raw_key(*self) -> &self.* !DeserializeErr RawKeySpan {
         let (start, hit, e, b) = self.scan_string_open(false) match {
             ok! => ok,
             error err => return error detach_deserialize_err(err),
@@ -1289,7 +1286,7 @@ impl JsonRawReader {
         RawKeySpan.from_ptr(start, key_len, has_esc)
     }
 
-    pub fn begin_object(*self) -> &(self.pos.*, self.end.*) !DeserializeErr ?RawKeySpan {
+    pub fn begin_object(*self) -> &self.* !DeserializeErr ?RawKeySpan {
         self.expect_lbrace()!;
         self.first_object_key_after_lbrace()
     }
@@ -1298,6 +1295,7 @@ impl JsonRawReader {
     unsafe fn try_scan_key_colon_fast(p0: *u8, e: *u8, out_start: *?NonNull<u8>, out_len: *usize) -> ?*u8 {
         return null while e.byte_diff(p0) < 18;
         let start = p0.padding_add(1);
+
         -- The guard includes both the opening quote and a byte after
         -- the last lane, so the colon check is in bounds.
         let mask = simd_json.find_json_escape_mask_16(start.addr());
@@ -1413,13 +1411,13 @@ impl JsonRawReader {
 
     ^cold
     ^attrs.compilation.inline_never
-    pub fn first_object_key_after_lbrace(*self) -> &(self.pos.*, self.end.*) !DeserializeErr ?RawKeySpan {
+    pub fn first_object_key_after_lbrace(*self) -> &self.* !DeserializeErr ?RawKeySpan {
         self.object_key_impl(false)
     }
 
     ^cold
     ^attrs.compilation.inline_never
-    pub fn next_object_key(*self) -> &(self.pos.*, self.end.*) !DeserializeErr ?RawKeySpan {
+    pub fn next_object_key(*self) -> &self.* !DeserializeErr ?RawKeySpan {
         self.object_key_impl(true)
     }
 
@@ -1546,13 +1544,16 @@ impl JsonRawReader {
 
 ^inline_always
 pub unsafe fn parse_float_ptr(comptime T: Type, p: *u8, end: *u8) -> &p !NumParseErr Tuple<T, *u8>
-where requires T == f32 or T == f64
+where
+    requires T == f32 or T == f64,
 {
     inline if T == f32 {
         parse_f32_ptr(p, end)
     } else {
         var value = 0.0f64;
-        if parse_f64_fast_inline(p, end, value.ref) is next? do { return (value, next); }
+        if parse_f64_fast_inline(p, end, value.ref) is next? do {
+            return (value, next);
+        }
         parse_f64_ptr(p, end)
     }
 }

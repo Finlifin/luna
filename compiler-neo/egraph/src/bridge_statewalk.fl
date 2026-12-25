@@ -118,6 +118,13 @@ where
 
     spec fn live_view(*self) -> MemoryView = self.live_indices.storage_view();
 
+    spec fn all_views(*self) -> MemoryView =
+        union_view(
+            self.facts.storage_view(),
+            self.buckets.storage_view(),
+            self.live_indices.storage_view(),
+        );
+
     fn new() -> Self {
         Self {
             facts: Vec<ActiveMemFact, .A = A, .allocator = alloc>.new(),
@@ -160,7 +167,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.facts_view(), self.buckets_view(), self.live_indices.buffer(), .heap)
+                and kill(self.all_views(), .heap)
                 and system(),
     {
         let cap = self.buckets.len();
@@ -220,16 +227,7 @@ where
     fn clobber_all(*self)
     where
         outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.facts.sub_view(0usize, self.facts.length()),
-                    self.buckets.sub_view(0usize, self.buckets.length()),
-                    self.live_indices.sub_view(0usize, self.live_indices.length()),
-                    .heap,
-                )
-                and system(),
+            modify(self) and read(.heap) and write(.heap) and kill(self.all_views(), .heap) and system(),
     {
         let cap = self.buckets.len();
         for li in 0usize..self.live_indices.len() {
@@ -278,16 +276,7 @@ where
         modify(graph, eg, val_to_app, val_remap, A.as(Allocator).alloc_state_view(alloc))
             and read(val_remap.buckets_view(), val_remap.entries_view(), .heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                val_to_app.buckets_view(),
-                val_to_app.entries_view(),
-                .heap,
-            )
+            and kill(eg.core_views(), val_to_app.all_views(), .heap)
             and system(),
 {
     let v = FlowValId.new(val_remap.resolve_transitive(raw_v.raw_u32())).unwrap_or(raw_v);
@@ -334,18 +323,7 @@ where
         modify(graph, eg, val_to_app, val_to_const, val_remap, A.as(Allocator).alloc_state_view(alloc))
             and read(val_remap.buckets_view(), val_remap.entries_view(), .heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                val_to_app.buckets_view(),
-                val_to_app.entries_view(),
-                val_to_const.buckets_view(),
-                val_to_const.entries_view(),
-                .heap,
-            )
+            and kill(eg.core_views(), val_to_app.all_views(), val_to_const.data_views(), .heap)
             and system(),
 {
     if hot.op.code() == FlowOpKind.const_int.code() and not hot.flags.is_packet {
@@ -1014,7 +992,7 @@ where
         modify(graph, db, table)
             and read(db.separated_view(), db.sep_buckets_view(), db.sep_next_view(), .heap)
             and write(.heap)
-            and kill(table.facts_view(), table.buckets_view(), table.live_view(), .heap)
+            and kill(table.all_views(), .heap)
             and system(),
 {
     let n_sin = pkt.state_in.len_usize();
@@ -1152,24 +1130,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(pre_nodes, graph.hot_view()),
-    requires separated(pre_nodes, graph.cold_view()),
-    requires separated(pre_nodes, graph.extra_view()),
-    requires separated(pre_nodes, graph.env_view()),
+    requires separated(pre_nodes, graph.node_views()),
     outcomes
         modify(graph, pre_nodes, mat_memo, eg, cls_to_live_val, A.as(Allocator).alloc_state_view(alloc))
             and read(chosen_nodes, cls_to_live_val.vals_view(), .heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.extra_view(),
-                graph.env_view(),
-                pre_nodes.buffer(),
-                mat_memo.buckets_view(),
-                mat_memo.entries_view(),
-                .heap,
-            )
+            and kill(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views(), .heap)
             and system(),
 {
     let root_c = eg.find(child_cls);
@@ -1257,7 +1223,7 @@ where
         modify(eg, live_after_sat, mat_memo, A.as(Allocator).alloc_state_view(alloc))
             and read(mat_memo.entries_view(), .heap)
             and write(.heap)
-            and kill(live_after_sat.vals_view(), live_after_sat.undo_view(), .heap)
+            and kill(live_after_sat.data_views(), .heap)
             and system(),
 {
     for mi in 0usize..mat_memo.len() {
@@ -1349,16 +1315,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     var stats = FlowRewriteStats.ZERO;
@@ -2161,16 +2118,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     let tx = graph.begin_tx();
@@ -2201,16 +2149,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     deliver_domain_alloc<alloc>(

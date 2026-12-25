@@ -178,6 +178,41 @@ where
 
     pub spec fn purity_slot_view(*self) -> MemoryView = self.purity_slot.storage_view();
 
+    pub spec fn bit_range_views(*self) -> MemoryView =
+        union_view(self.bit_ranges.storage_view(), self.bit_range_slot.storage_view());
+
+    pub spec fn pattern_domain_views(*self) -> MemoryView =
+        union_view(self.pattern_domains.storage_view(), self.pattern_domain_slot.storage_view());
+
+    pub spec fn purity_views(*self) -> MemoryView =
+        union_view(self.purities.storage_view(), self.purity_slot.storage_view());
+
+    pub spec fn separated_views(*self) -> MemoryView =
+        union_view(self.separated.buffer(), self.sep_buckets.storage_view(), self.sep_next.storage_view());
+
+    pub spec fn domain_views(*self) -> MemoryView =
+        union_view(
+            self.bit_ranges.storage_view(),
+            self.bit_range_slot.storage_view(),
+            self.pattern_domains.storage_view(),
+            self.pattern_domain_slot.storage_view(),
+            self.purities.storage_view(),
+            self.purity_slot.storage_view(),
+        );
+
+    pub spec fn all_views(*self) -> MemoryView =
+        union_view(
+            self.bit_ranges.storage_view(),
+            self.bit_range_slot.storage_view(),
+            self.pattern_domains.storage_view(),
+            self.pattern_domain_slot.storage_view(),
+            self.separated.buffer(),
+            self.sep_buckets.storage_view(),
+            self.sep_next.storage_view(),
+            self.purities.storage_view(),
+            self.purity_slot.storage_view(),
+        );
+
     pub fn new() -> Self {
         Self {
             bit_ranges: Vec<BitRangeFact, .A = A, .allocator = alloc>.new(),
@@ -198,7 +233,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.bit_ranges_view(), self.bit_range_slot_view(), .heap)
+                and kill(self.bit_range_views(), .heap)
                 and system(),
     {
         let idx = fact.class_id.index();
@@ -254,7 +289,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.pattern_domains_view(), self.pattern_domain_slot_view(), .heap)
+                and kill(self.pattern_domain_views(), .heap)
                 and system(),
     {
         let idx = fact.class_id.index();
@@ -317,7 +352,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.separated_view(), self.sep_buckets_view(), self.sep_next_view(), .heap)
+                and kill(self.separated_views(), .heap)
                 and system(),
     {
         let lo = if a < b { a } else { b }
@@ -361,7 +396,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.purities_view(), self.purity_slot_view(), .heap)
+                and kill(self.purity_views(), .heap)
                 and system(),
     {
         let idx = cid.index();
@@ -405,15 +440,7 @@ where
             modify(self, eg, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(
-                    self.bit_ranges_view(),
-                    self.bit_range_slot_view(),
-                    self.pattern_domains_view(),
-                    self.pattern_domain_slot_view(),
-                    self.purities_view(),
-                    self.purity_slot_view(),
-                    .heap,
-                )
+                and kill(self.domain_views(), .heap)
                 and system(),
     {
         let n_cls = eg.class_count();
@@ -554,18 +581,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     eg.try_add_node(.int_binary, sub, ty, lhs, rhs, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO)
@@ -665,18 +681,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     var m_val: u64 = 0u64;
@@ -753,18 +758,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     if bw == 32u32 {
@@ -857,18 +851,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     return 0u32 while eg.find(target.class_id).raw_u32() == pc.raw_u32();
@@ -890,18 +873,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     eg.try_add_node(.int_binary, sub, ty, lhs, null, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO)
@@ -923,20 +895,7 @@ where
         modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                db.bit_ranges_view(),
-                db.bit_range_slot_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), db.bit_range_views(), .heap)
             and system(),
 {
     if class_const_val(eg, l_root) is raw_a? do {
@@ -982,20 +941,7 @@ where
         modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                db.bit_ranges_view(),
-                db.bit_range_slot_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), db.bit_range_views(), .heap)
             and system(),
 {
     let raw_a? = eff_l else { return (false, 0u32); }
@@ -1042,18 +988,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     if pow2_shift_u64(c_val) is sh_amt? do {
@@ -1089,18 +1024,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
@@ -1145,18 +1069,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
@@ -1222,18 +1135,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     let is_udiv = row.sub_op.code() == AeSubOp.int_udiv.code();
@@ -1289,18 +1191,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     let is_sdiv = row.sub_op.code() == AeSubOp.int_sdiv.code();
@@ -1346,18 +1237,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     let bit_len? = cont_low_mask_len(mask_c) else { return 0u32; }
@@ -1400,18 +1280,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     let scrow? = eg.class_row(side_root) else { return 0u32; }
@@ -1464,20 +1333,7 @@ where
         modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                db.bit_ranges_view(),
-                db.bit_range_slot_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), db.bit_range_views(), .heap)
             and system(),
 {
     var added: u32 = 0u32;
@@ -1538,18 +1394,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     let bw? = bit_width_of_ty(ty) else { return 0u32; }
@@ -1603,18 +1448,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
@@ -1706,18 +1540,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     let is_sub = row.sub_op.code() == AeSubOp.int_sub.code();
@@ -1768,18 +1591,7 @@ where
         modify(eg, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), .heap)
             and system(),
 {
     let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
@@ -1881,20 +1693,7 @@ where
         modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                db.bit_ranges_view(),
-                db.bit_range_slot_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), db.bit_range_views(), .heap)
             and system(),
 {
     var added: u32 = 0u32;
@@ -2014,20 +1813,7 @@ where
         modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                db.bit_ranges_view(),
-                db.bit_range_slot_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), db.bit_range_views(), .heap)
             and system(),
 {
     let cc_raw = row.imm.as(u32);
@@ -2069,24 +1855,7 @@ where
         modify(eg, db, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                eg.classes_view(),
-                eg.nodes_view(),
-                eg.uf_view(),
-                eg.uf_undo_view(),
-                eg.class_undo_view(),
-                eg.node_undo_view(),
-                eg.pending_view(),
-                eg.hashcons_view(),
-                eg.hashcons_next_view(),
-                db.bit_ranges_view(),
-                db.bit_range_slot_view(),
-                db.pattern_domains_view(),
-                db.pattern_domain_slot_view(),
-                db.purities_view(),
-                db.purity_slot_view(),
-                .heap,
-            )
+            and kill(eg.state_view(), db.domain_views(), .heap)
             and system(),
 {
     var iters: u16 = 0u16;

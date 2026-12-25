@@ -230,6 +230,12 @@ where
 
     spec fn scope_view(*self) -> MemoryView = self.scope_marks.storage_view();
 
+    spec fn data_views(*self) -> MemoryView =
+        union_view(self.vals.storage_view(), self.undo.storage_view());
+
+    spec fn all_views(*self) -> MemoryView =
+        union_view(self.vals.storage_view(), self.undo.storage_view(), self.scope_marks.storage_view());
+
     fn new() -> Self {
         Self {
             vals: Vec<u32, .A = A, .allocator = alloc>.new(),
@@ -265,7 +271,12 @@ where
                 and kill(
                     self.vals.sub_view(0usize, self.vals.length()),
                     self.undo.sub_view(0usize, self.undo.length()),
-                    self.scope_marks.sub_view(self.scope_marks.length().saturating_sub(1usize), self.scope_marks.length()),
+                    self
+                        .scope_marks
+                        .sub_view(
+                            self.scope_marks.length().saturating_sub(1usize),
+                            self.scope_marks.length(),
+                        ),
                     .heap,
                 )
                 and system(),
@@ -350,6 +361,16 @@ where
     spec fn entries_view(*self) -> MemoryView = self.entries.storage_view();
 
     spec fn scope_view(*self) -> MemoryView = self.scope_marks.storage_view();
+
+    spec fn data_views(*self) -> MemoryView =
+        union_view(self.buckets.storage_view(), self.entries.storage_view());
+
+    spec fn all_views(*self) -> MemoryView =
+        union_view(
+            self.buckets.storage_view(),
+            self.entries.storage_view(),
+            self.scope_marks.storage_view(),
+        );
 
     fn new() -> Self {
         Self {
@@ -466,7 +487,12 @@ where
                 and kill(
                     self.buckets.sub_view(0usize, self.buckets.length()),
                     self.entries.sub_view(0usize, self.entries.length()),
-                    self.scope_marks.sub_view(self.scope_marks.length().saturating_sub(1usize), self.scope_marks.length()),
+                    self
+                        .scope_marks
+                        .sub_view(
+                            self.scope_marks.length().saturating_sub(1usize),
+                            self.scope_marks.length(),
+                        ),
                     .heap,
                 )
                 and system(),
@@ -514,6 +540,16 @@ where
     spec fn entries_view(*self) -> MemoryView = self.entries.storage_view();
 
     spec fn scope_view(*self) -> MemoryView = self.scope_marks.storage_view();
+
+    spec fn data_views(*self) -> MemoryView =
+        union_view(self.buckets.storage_view(), self.entries.storage_view());
+
+    spec fn all_views(*self) -> MemoryView =
+        union_view(
+            self.buckets.storage_view(),
+            self.entries.storage_view(),
+            self.scope_marks.storage_view(),
+        );
 
     fn new() -> Self {
         Self {
@@ -603,7 +639,12 @@ where
                 and kill(
                     self.buckets.sub_view(0usize, self.buckets.length()),
                     self.entries.sub_view(0usize, self.entries.length()),
-                    self.scope_marks.sub_view(self.scope_marks.length().saturating_sub(1usize), self.scope_marks.length()),
+                    self
+                        .scope_marks
+                        .sub_view(
+                            self.scope_marks.length().saturating_sub(1usize),
+                            self.scope_marks.length(),
+                        ),
                     .heap,
                 )
                 and system(),
@@ -651,6 +692,16 @@ where
     spec fn entries_view(*self) -> MemoryView = self.entries.storage_view();
 
     spec fn scope_view(*self) -> MemoryView = self.scope_marks.storage_view();
+
+    spec fn data_views(*self) -> MemoryView =
+        union_view(self.buckets.storage_view(), self.entries.storage_view());
+
+    spec fn all_views(*self) -> MemoryView =
+        union_view(
+            self.buckets.storage_view(),
+            self.entries.storage_view(),
+            self.scope_marks.storage_view(),
+        );
 
     fn new() -> Self {
         Self {
@@ -740,7 +791,12 @@ where
                 and kill(
                     self.buckets.sub_view(0usize, self.buckets.length()),
                     self.entries.sub_view(0usize, self.entries.length()),
-                    self.scope_marks.sub_view(self.scope_marks.length().saturating_sub(1usize), self.scope_marks.length()),
+                    self
+                        .scope_marks
+                        .sub_view(
+                            self.scope_marks.length().saturating_sub(1usize),
+                            self.scope_marks.length(),
+                        ),
                     .heap,
                 )
                 and system(),
@@ -785,6 +841,9 @@ where
     spec fn buckets_view(*self) -> MemoryView = self.buckets.storage_view();
 
     spec fn entries_view(*self) -> MemoryView = self.entries.storage_view();
+
+    spec fn all_views(*self) -> MemoryView =
+        union_view(self.buckets.storage_view(), self.entries.storage_view());
 
     fn new() -> Self {
         Self {
@@ -944,10 +1003,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(pre_nodes, graph.hot_view()),
-    requires separated(pre_nodes, graph.cold_view()),
-    requires separated(pre_nodes, graph.extra_view()),
-    requires separated(pre_nodes, graph.env_view()),
+    requires separated(pre_nodes, graph.node_views()),
     outcomes
         modify(graph, pre_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
@@ -990,22 +1046,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(pre_nodes, graph.hot_view()),
-    requires separated(pre_nodes, graph.cold_view()),
-    requires separated(pre_nodes, graph.extra_view()),
-    requires separated(pre_nodes, graph.env_view()),
+    requires separated(pre_nodes, graph.node_views()),
     outcomes
         modify(graph, pre_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.extra_view(),
-                graph.env_view(),
-                pre_nodes.buffer(),
-                .heap,
-            )
+            and kill(graph.node_views(), pre_nodes.buffer(), .heap)
             and system(),
 {
     let aux = [aux0, OverflowMode.wrapping.code()];

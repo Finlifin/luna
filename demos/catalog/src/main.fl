@@ -16,16 +16,15 @@ struct Diagnostics {
     lower: usize,
 }
 
+spec fn pool_views(strings: *StringPool) -> MemoryView = union_view(strings.buffer(), strings.meta_view());
+
 fn lower(ast: *AstTree<map, file>, strings: *StringPool, diags: *Diagnostics) -> ?FileHir
 where
     quote map: *SourceMap,
     quote file: FileId,
-    requires separated(ast, strings.buffer()),
-    requires separated(ast, strings.meta_view()),
-    requires separated(map, strings.buffer()),
-    requires separated(map, strings.meta_view()),
-    requires separated(diags, strings.buffer()),
-    requires separated(diags, strings.meta_view()),
+    requires separated(ast, pool_views(strings)),
+    requires separated(map, pool_views(strings)),
+    requires separated(diags, pool_views(strings)),
 {
     let pkg = PackageId.new(0u16)?;
     let root = strings.intern("root")! {
@@ -49,8 +48,7 @@ where
 
 fn analyze(path: str, strings: *StringPool, diags: *Diagnostics) -> ?FileHir
 where
-    requires separated(diags, strings.buffer()),
-    requires separated(diags, strings.meta_view()),
+    requires separated(diags, pool_views(strings)),
 {
     var map = SourceMap.new();
     let file = map.load(path)! {

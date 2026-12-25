@@ -25,7 +25,14 @@ use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{ExtraSlice, ItemRelSpan, deliver_domain_alloc}
 use luna_pool.{RuntimeEnvId, TermId, TypeId}
-use ops.{FLOW_RET_ABI_GPRS, FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FlowNodeFlags, FlowOpKind, purity_rank}
+use ops.{
+    FLOW_RET_ABI_GPRS,
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FlowNodeFlags,
+    FlowOpKind,
+    purity_rank,
+}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -234,9 +241,14 @@ where
 -- consuming call, just like that of an explicit local. Keep the same
 -- seeds in tail-call analysis and the final check during selection.
 pub fn may_use_local_stack_home(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, id: FlowNodeId, hot: FlowNodeHotRow,
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    id: FlowNodeId,
+    hot: FlowNodeHotRow,
 ) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     hot.op match {
         .stack_slot
@@ -2066,16 +2078,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     let tx = graph.begin_tx();
@@ -2113,16 +2116,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_optimize_tail_calls_and_tre(graph, cfg))

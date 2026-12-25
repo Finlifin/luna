@@ -2076,9 +2076,9 @@ where
             }
             var p = p0;
             let sink = unsafe { out.as(*JsonRawSink) }
-            let slab_base = unsafe { self.string_slab.as_str().ptr() };
+            let slab_base = unsafe { self.string_slab.as_str().ptr() }
             let slab_len = self.string_slab.len();
-            let items_base = unsafe { self.array_items.as_ptr() };
+            let items_base = unsafe { self.array_items.as_ptr() }
             var ctx = EmitCtx {
                 nodes_base: unsafe { self.nodes.as_ptr() },
                 nodes_len: self.nodes.len(),
@@ -2782,6 +2782,7 @@ fn parse_string_slow_flat(p_ref: **u8, end: *u8, slab_base: *u8, slab_len_ref: *
         simd.x86.has_avx512bw() or simd.x86.has_avx2() => {
             while unsafe { end.byte_diff(p) } >= 128usize and unsafe { slab_end.byte_diff(sp) } >= 128usize {
                 let chunk_base = p;
+
                 -- Both the input and the slab have room for two full blocks.
                 let m = unsafe { copy_escape_mask_64(sp, chunk_base) }
                 if m == 0u64 {
@@ -2863,6 +2864,7 @@ fn parse_string_slow_flat(p_ref: **u8, end: *u8, slab_base: *u8, slab_len_ref: *
 
                     let cur_rel = unsafe { p.byte_diff(chunk_base) }
                     break while cur_rel >= 64usize;
+
                     -- Both windows start with at least 128 bytes. The
                     -- decoder never writes more than it consumes, so a
                     -- full vector fits while cur_rel < 64. Only the clean
@@ -3052,6 +3054,7 @@ fn parse_borrowed_escape_into_sink(
                     slab_end = sink.end.*;
                 }
                 let chunk_base = p;
+
                 -- Both the input and the slab have room for two full blocks.
                 let m = unsafe { copy_escape_mask_64(sp, chunk_base) }
                 if m == 0u64 {
@@ -3129,6 +3132,7 @@ fn parse_borrowed_escape_into_sink(
 
                     let cur_rel = unsafe { p.byte_diff(chunk_base) }
                     break while cur_rel >= 64usize;
+
                     -- Both windows start with at least 128 bytes. The
                     -- decoder never writes more than it consumes, so a
                     -- full vector fits while cur_rel < 64. Only the clean
@@ -3321,7 +3325,11 @@ fn parse_borrowed_string_sink(p_ref: **u8, input_base: *u8, end: *u8, sink: *Jso
 fn parse_number_slow_flat(p_in: *u8, end: *u8, out_tag: *u32, out_bits: *u64, out_p: **u8) -> u8
 where
     outcomes
-        modify(p_in, end, out_tag, out_bits, out_p) and verification.read(.external) and verification.write(.external) and connect(p_in, out_p) and system(),
+        modify(p_in, end, out_tag, out_bits, out_p)
+            and verification.read(.external)
+            and verification.write(.external)
+            and connect(p_in, out_p)
+            and system(),
 {
     let (is_float, bits, next_p) = unsafe { parse_json_number_dom(p_in, end) } match {
         ok! => ok,
@@ -3373,7 +3381,9 @@ impl ScratchBuffer<T> where T :- Copy {
             self.spill.* = next;
             return DOM_ERR_OK;
         }
-        unsafe { self.spill.set_len(used); }
+        unsafe {
+            self.spill.set_len(used);
+        }
         self.spill.try_reserve(need) match {
             _! => DOM_ERR_OK,
             error _ => DOM_ERR_ALLOC,
@@ -3462,6 +3472,10 @@ struct DomScratch {
     entries_cap: usize,
     direct_arr_frame: usize,
     direct_obj_frame: usize,
+}
+
+impl DomScratch {
+    spec fn all_buffers(*self) -> MemoryView = union_view(self.entries.spill.buffer(), self.items.spill.buffer(), self.frames.spill.buffer());
 }
 
 const NO_DIRECT_FRAME: usize = 1073741824usize;
@@ -3604,13 +3618,7 @@ where
 ^inline_always
 fn push_sc_entry_cold(sc: *DomScratch, k_start: u32, k_len: u32, val_idx: u32) -> u8
 where
-    outcomes
-        modify(sc)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and kill(sc.entries.spill.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes modify(sc) and verification.read(.heap) and verification.write(.heap) and kill(sc.entries.spill.buffer()) and kill(.heap) and system(),
 {
     let len = sc.entries_len.*;
     if len >= sc.entries_cap.* {
@@ -3628,13 +3636,7 @@ where
 ^inline_always
 fn push_sc_item_slow(sc: *DomScratch, val_idx: u32) -> u8
 where
-    outcomes
-        modify(sc)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and kill(sc.items.spill.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes modify(sc) and verification.read(.heap) and verification.write(.heap) and kill(sc.items.spill.buffer()) and kill(.heap) and system(),
 {
     let len = sc.items_len.*;
     if len >= sc.items_cap.* {
@@ -3754,7 +3756,11 @@ fn close_sc_obj_helper(
     out_count: *usize,
 ) -> u8
 where
-    outcomes modify(sc, entries_base, entries_len_ref, out_start, out_count) and verification.read(.external) and verification.write(.external) and system(),
+    outcomes
+        modify(sc, entries_base, entries_len_ref, out_start, out_count)
+            and verification.read(.external)
+            and verification.write(.external)
+            and system(),
 {
     let cnt = sc.entries_len.wrapping_sub(cur_start);
     let dst = entries_len_ref.*;
@@ -3785,7 +3791,8 @@ fn close_sc_arr_helper(
     out_count: *usize,
 ) -> u8
 where
-    outcomes modify(sc, items_base, items_len_ref, out_start, out_count) and verification.read(.external) and verification.write(.external) and system(),
+    outcomes
+        modify(sc, items_base, items_len_ref, out_start, out_count) and verification.read(.external) and verification.write(.external) and system(),
 {
     let cnt = sc.items_len.wrapping_sub(cur_start);
     let dst = items_len_ref.*;
@@ -3802,15 +3809,7 @@ where
     DOM_ERR_OK
 }
 
-fn push_new_frame_helper(
-    sc: *DomScratch,
-    sp: usize,
-    cur_is_obj: bool,
-    k_start: u32,
-    k_len: u32,
-    new_start: usize,
-    new_flags: u32,
-) -> u8 {
+fn push_new_frame_helper(sc: *DomScratch, sp: usize, cur_is_obj: bool, k_start: u32, k_len: u32, new_start: usize, new_flags: u32) -> u8 {
     if cur_is_obj {
         let parent_ptr = unsafe { sc.frames.base().padding_add(sp.wrapping_sub(1usize).wrapping_shl(4u32)) }
         let pf = unsafe { parent_ptr.* }
@@ -3825,7 +3824,8 @@ fn push_new_frame_helper(
     }
     unsafe {
         sc
-            .frames.base()
+            .frames
+            .base()
             .padding_add(sp.wrapping_shl(4u32))
             .write_ptr(ParseFrame { start: new_start.as(u64)'bitvec[0..32].as(u32), key_start: 0u32, key_len: 0u32, flags: new_flags });
     }
@@ -3907,9 +3907,7 @@ where
         )
             and verification.read(.heap)
             and verification.write(.heap)
-            and kill(sc.entries.spill.buffer())
-            and kill(sc.items.spill.buffer())
-            and kill(sc.frames.spill.buffer())
+            and kill(sc.all_buffers())
             and kill(.heap)
             and system(),
 {
@@ -4167,7 +4165,11 @@ fn parse_num_array_tail_cold(
     cur: *DomCursors,
 ) -> u8
 where
-    outcomes modify(cur, p_in, node_p_in, item_p_in, arr_start_ptr, arr_open_p) and verification.read(.external) and verification.write(.external) and system(),
+    outcomes
+        modify(cur, p_in, node_p_in, item_p_in, arr_start_ptr, arr_open_p)
+            and verification.read(.external)
+            and verification.write(.external)
+            and system(),
 {
     var p = p_in;
     var node_p = node_p_in;
@@ -5489,14 +5491,20 @@ struct MemberHead {
 -}
 ^inline_never
 unsafe fn member_window(comptime borrowed: bool, bytes: Simd<u8, N>, p: *u8, dst: *u8) -> ?MemberHead
-where N: usize, requires std.simd.backend.is_valid_lane_count(N), requires Simd<u8, N> :- Copy
+where
+    N: usize,
+    requires std.simd.backend.is_valid_lane_count(N),
+    requires Simd<u8, N> :- Copy,
 {
     let special = dom_escape_mask(bytes).to_bitmask();
     let colons = bytes.eq(Simd<u8, N>.splat(0x3Au8)).to_bitmask();
-    let spaces = bytes.eq(Simd<u8, N>.splat(32u8))
-        .bit_or(bytes.eq(Simd<u8, N>.splat(9u8)))
-        .bit_or(bytes.eq(Simd<u8, N>.splat(10u8)))
-        .bit_or(bytes.eq(Simd<u8, N>.splat(13u8))).to_bitmask();
+    let spaces =
+        bytes
+            .eq(Simd<u8, N>.splat(32u8))
+            .bit_or(bytes.eq(Simd<u8, N>.splat(9u8)))
+            .bit_or(bytes.eq(Simd<u8, N>.splat(10u8)))
+            .bit_or(bytes.eq(Simd<u8, N>.splat(13u8)))
+            .to_bitmask();
     let significant = builtin.math.bit_xor(spaces, 0xFFFFFFFFFFFFFFFFu64);
     return null while special == 0u64;
     let len = ctz64_usize(special);
@@ -5637,13 +5645,7 @@ fn parse_rec_kw_fast(b: u8, p_in: *u8, end: *u8, out_tag: *u32, out_payload: *u6
 
 -- Direct mutual-recursive object parser (depth <= 48) eliminating `handoff_obj_fast`,
 -- `spill_direct_obj`, `ParseFrame` push/pop, and `cur_is_obj`/`closing` dispatch!
-fn parse_object_rec(
-    comptime borrowed: bool,
-    input: *u8,
-    offset: usize,
-    cur: *DomCursors,
-    sc: *DomScratch,
-) -> u8
+fn parse_object_rec(comptime borrowed: bool, input: *u8, offset: usize, cur: *DomCursors, sc: *DomScratch) -> u8
 where
     requires separated(sc, input),
     requires separated(sc, cur),
@@ -6010,13 +6012,7 @@ fn try_arr_flat_obj(
     frc.wrapping_add(2u8)
 }
 
-fn parse_array_rec(
-    comptime borrowed: bool,
-    input: *u8,
-    offset: usize,
-    cur: *DomCursors,
-    sc: *DomScratch,
-) -> u8
+fn parse_array_rec(comptime borrowed: bool, input: *u8, offset: usize, cur: *DomCursors, sc: *DomScratch) -> u8
 where
     requires separated(sc, input),
     requires separated(sc, cur),
@@ -6382,11 +6378,7 @@ fn parse_dom_loop(comptime borrowed: bool, max_depth: usize, cur: *DomCursors) -
 
         cur.max_depth_rem.* = if max_depth > 48usize { 47usize } else { max_depth.wrapping_sub(1usize) }
         cur.can_direct_arr.* = max_depth > 48usize;
-        if rb == 123u8 {
-            parse_object_rec(borrowed, p, 0usize, cur, sc.ref)
-        } else {
-            parse_array_rec(borrowed, p, 0usize, cur, sc.ref)
-        }
+        if rb == 123u8 { parse_object_rec(borrowed, p, 0usize, cur, sc.ref) } else { parse_array_rec(borrowed, p, 0usize, cur, sc.ref) }
     }
     if rec_rc == DOM_ERR_OK {
         let p_tr = unsafe { skip_ws_opt_dom(cur.input_base.*.padding_add(cur.p_out_off.*), end) }
@@ -6922,7 +6914,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let base = unsafe { input.ptr() };
+    let base = unsafe { input.ptr() }
     let len = input.len();
     let end = unsafe { base.padding_add(len) }
 
@@ -7629,7 +7621,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let base = unsafe { input.ptr() };
+    let base = unsafe { input.ptr() }
     let len = input.len();
     let end = unsafe { base.padding_add(len) }
     var max_nodes: usize = 0usize;

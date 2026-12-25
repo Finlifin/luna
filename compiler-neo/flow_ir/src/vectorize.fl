@@ -816,22 +816,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(out_nodes, graph.hot_view()),
-    requires separated(out_nodes, graph.cold_view()),
-    requires separated(out_nodes, graph.extra_view()),
-    requires separated(out_nodes, graph.env_view()),
+    requires separated(out_nodes, graph.node_views()),
     outcomes
         modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(val_in, .heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.extra_view(),
-                graph.env_view(),
-                out_nodes.buffer(),
-                .heap,
-            )
+            and kill(graph.node_views(), out_nodes.buffer(), .heap)
             and system(),
 {
     let vout = [result_ty];
@@ -886,22 +876,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(out_nodes, graph.hot_view()),
-    requires separated(out_nodes, graph.cold_view()),
-    requires separated(out_nodes, graph.extra_view()),
-    requires separated(out_nodes, graph.env_view()),
+    requires separated(out_nodes, graph.node_views()),
     outcomes
         modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(val_in, state_in, state_out, .heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.extra_view(),
-                graph.env_view(),
-                out_nodes.buffer(),
-                .heap,
-            )
+            and kill(graph.node_views(), out_nodes.buffer(), .heap)
             and system(),
 {
     let vout = [result_ty];
@@ -951,22 +931,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(out_nodes, graph.hot_view()),
-    requires separated(out_nodes, graph.cold_view()),
-    requires separated(out_nodes, graph.extra_view()),
-    requires separated(out_nodes, graph.env_view()),
+    requires separated(out_nodes, graph.node_views()),
     outcomes
         modify(graph, out_nodes, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.extra_view(),
-                graph.env_view(),
-                out_nodes.buffer(),
-                .heap,
-            )
+            and kill(graph.node_views(), out_nodes.buffer(), .heap)
             and system(),
 {
     let vin = [base_val, idx_val];
@@ -1027,10 +997,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(out_nodes, graph.hot_view()),
-    requires separated(out_nodes, graph.cold_view()),
-    requires separated(out_nodes, graph.extra_view()),
-    requires separated(out_nodes, graph.env_view()),
+    requires separated(out_nodes, graph.node_views()),
 {
     let nid =
         graph
@@ -1068,10 +1035,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(out_nodes, graph.hot_view()),
-    requires separated(out_nodes, graph.cold_view()),
-    requires separated(out_nodes, graph.extra_view()),
-    requires separated(out_nodes, graph.env_view()),
+    requires separated(out_nodes, graph.node_views()),
 {
     let data =
         graph
@@ -1118,10 +1082,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(out_nodes, graph.hot_view()),
-    requires separated(out_nodes, graph.cold_view()),
-    requires separated(out_nodes, graph.extra_view()),
-    requires separated(out_nodes, graph.env_view()),
+    requires separated(out_nodes, graph.node_views()),
 {
     let data =
         graph
@@ -1168,10 +1129,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(out_nodes, graph.hot_view()),
-    requires separated(out_nodes, graph.cold_view()),
-    requires separated(out_nodes, graph.extra_view()),
-    requires separated(out_nodes, graph.env_view()),
+    requires separated(out_nodes, graph.node_views()),
 {
     let sign_bits = if lane_bits == 32u32 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
     let c_sign = try_emit_const_int(graph, region, vec_ty, sign_bits, out_nodes)!;
@@ -1217,10 +1175,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(out_nodes, graph.hot_view()),
-    requires separated(out_nodes, graph.cold_view()),
-    requires separated(out_nodes, graph.extra_view()),
-    requires separated(out_nodes, graph.env_view()),
+    requires separated(out_nodes, graph.node_views()),
 {
     let abs_mask = if lane_bits == 32u32 { 0x7FFF_FFFFu64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
     let inf_bits = if lane_bits == 32u32 { 0x7F80_0000u64 } else { 0x7FF0_0000_0000_0000u64 }
@@ -1670,10 +1625,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(out_nodes, graph.hot_view()),
-    requires separated(out_nodes, graph.cold_view()),
-    requires separated(out_nodes, graph.extra_view()),
-    requires separated(out_nodes, graph.env_view()),
+    requires separated(out_nodes, graph.node_views()),
 {
     let cc = if is_min { FlowCmpKind.slt } else { FlowCmpKind.sgt }
     let ord_mask =
@@ -1773,10 +1725,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(preheader_nodes, graph.hot_view()),
-    requires separated(preheader_nodes, graph.cold_view()),
-    requires separated(preheader_nodes, graph.extra_view()),
-    requires separated(preheader_nodes, graph.env_view()),
+    requires separated(preheader_nodes, graph.node_views()),
 {
     let raw = scalar_val.raw_u32();
     for i in 0usize..splat_keys.len() {
@@ -1857,10 +1806,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(preheader_nodes, graph.hot_view()),
-    requires separated(preheader_nodes, graph.cold_view()),
-    requires separated(preheader_nodes, graph.extra_view()),
-    requires separated(preheader_nodes, graph.env_view()),
+    requires separated(preheader_nodes, graph.node_views()),
 {
     let mapped = lookup_val_remap(vec_keys, vec_vals, scalar_val);
     return mapped while mapped.raw_u32() != scalar_val.raw_u32();
@@ -4041,16 +3987,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     var report = VectorizeReport.EMPTY;
@@ -4101,16 +4038,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     deliver_domain_alloc<
@@ -4130,16 +4058,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     var report = VectorizeReport.EMPTY;
@@ -4235,16 +4154,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_auto_vectorize_loops(graph, .config = config))
@@ -4456,16 +4366,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     var report = VectorizeReport.EMPTY;
@@ -4580,16 +4481,7 @@ where
         modify(graph, A.as(Allocator).alloc_state_view(alloc))
             and read(.heap)
             and write(.heap)
-            and kill(
-                graph.hot_view(),
-                graph.cold_view(),
-                graph.region_view(),
-                graph.extra_view(),
-                graph.state_view(),
-                graph.undo_view(),
-                graph.env_view(),
-                .heap,
-            )
+            and kill(graph.all_views(), .heap)
             and system(),
 {
     deliver_domain_alloc<alloc>(FlowErr, try_auto_vectorize_scan_loops(graph))
