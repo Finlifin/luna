@@ -9,15 +9,18 @@
       压缩下游 OOPSLA '26 `Statewalk DP` 的 `statewalk width`。
 -}
 use builtin.math.bit_and;
+use errors.FlowErr;
 use graph.FlowGraph;
-use ids.StateChainId;
-use luna_base.PurityTier;
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use luna_base.{PurityTier, deliver_domain_alloc}
 use luna_fcu.{FnVerificationSummary, VerifyFlags}
 use luna_iir.{IirParam, IirUnit}
-use ops.{StateChainKind, purity_from_u3}
+use ops.{FlowIntBinOp, FlowOpKind, SimdMemMode, StateChainKind, purity_from_u3, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use std.sync.{Send, Sync}
+use unroll.{flow_const_int_of, try_encode_packet_raw_tys}
+use verify.verify_flow_graph;
 
 pub const MAX_DISJOINT_MEM_CHAINS: u32 = 16u32;
 
@@ -145,6 +148,7 @@ where
 
     for i in 0usize..unit.params.len() {
         let param = unit.params[i].*;
+
         -- The verification summary records read, write and escape events.
         -- A read does not exclude aliases, and a write is not readonly.
         -- Only the IIR attributes carry independent parameter guarantees.
@@ -243,4 +247,856 @@ where
     let sid = graph.try_push_state_chain(StateChainKind.volatile_mmio)!;
     plan.volatile_chain.* = sid;
     sid
+}
+
+-- ============================================================================
+-- FlowGraph-level HO-DOSL root/offset/readonly separation & chain refinement
+-- ============================================================================
+pub struct MemRootInfo {
+    pub root_val: FlowValId,
+    pub byte_off: i64,
+    pub has_const_off: bool,
+    pub width: u32,
+    pub is_stack_slot: bool,
+    pub is_const_addr: bool,
+    pub is_static_addr: bool,
+    pub is_load: bool,
+    pub is_store: bool,
+}
+
+derive Clone, Copy, Eq, Debug for MemRootInfo;
+
+unsafe impl Send for MemRootInfo {}
+
+unsafe impl Sync for MemRootInfo {}
+
+fn state_kinds_strictly_disjoint(a: StateChainKind, b: StateChainKind) -> bool {
+    (a, b) match {
+        (.mem_disjoint(g1), .mem_disjoint(g2)) => g1 != g2,
+        _ => false,
+    }
+}
+
+fn is_opaque_mem_barrier_op(op: FlowOpKind) -> bool {
+    op match {
+        .apply_direct
+        or .apply_indirect
+        or .apply_dyn
+        or .intrinsic_call
+        or .eff_request
+        or .eff_resume
+        or .eff_stack_pool
+        or .osdc_drop_node
+        or .osdc_drop_call
+        or .atomic_op
+        or .cpu_hint
+        or .read_cycle_counter
+        or .dialect_ext => true,
+        _ => false,
+    }
+}
+
+fn resolve_ptr_root(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    ptr_val: FlowValId,
+    extra_disp: i64,
+    has_const: bool,
+    depth: usize,
+) -> Tuple<FlowValId, i64, bool>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if depth >= 8usize or ptr_val.is_region_arg() {
+        return (ptr_val, extra_disp, has_const);
+    }
+    let nid? = FlowNodeId.from_index(ptr_val.slot_index()) else { return (ptr_val, extra_disp, has_const); }
+    let hot? = graph.hot_row(nid) else { return (ptr_val, extra_disp, has_const); }
+    if hot.flags.is_dead or not hot.flags.is_packet or hot.flags.is_volatile {
+        return (ptr_val, extra_disp, has_const);
+    }
+    let pkt? = graph.decode_packet(nid) else { return (ptr_val, extra_disp, has_const); }
+
+    hot.op match {
+        .ptr_field => {
+            if pkt.val_in.len_usize() >= 1usize {
+                if graph.packet_val_in(pkt, 0usize) is inner_v? do {
+                    let f_off = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32).as(i64);
+                    if has_const {
+                        if extra_disp.checked_add(f_off) is sum? do {
+                            return resolve_ptr_root(graph, inner_v, sum, true, depth + 1usize);
+                        }
+                    }
+                    return resolve_ptr_root(graph, inner_v, 0i64, false, depth + 1usize);
+                }
+            }
+            (ptr_val, extra_disp, has_const)
+        },
+        .ptr_elem => {
+            if pkt.val_in.len_usize() == 2usize {
+                if graph.packet_val_in(pkt, 0usize) is base_v? do {
+                    if graph.packet_val_in(pkt, 1usize) is idx_v? do {
+                        if has_const {
+                            if flow_const_int_of(graph, idx_v) is idx_c? do {
+                                let scale = graph.packet_aux(pkt, 0usize).unwrap_or(1u32).as(i64);
+                                let disp =
+                                    graph.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32).as(i64);
+                                if idx_c'bitvec.as(i64).checked_mul(scale) is scaled? do {
+                                    if scaled.checked_add(disp) is step? do {
+                                        if extra_disp.checked_add(step) is total? do {
+                                            return resolve_ptr_root(
+                                                graph,
+                                                base_v,
+                                                total,
+                                                true,
+                                                depth + 1usize,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return resolve_ptr_root(graph, base_v, 0i64, false, depth + 1usize);
+                    }
+                }
+            }
+            (ptr_val, extra_disp, has_const)
+        },
+        .int_binary => {
+            if
+                pkt.val_in.len_usize() == 2usize
+                    and graph.packet_aux(pkt, 0usize) == FlowIntBinOp.int_add.code()
+            {
+                if graph.packet_val_in(pkt, 0usize) is lhs? do {
+                    if graph.packet_val_in(pkt, 1usize) is rhs? do {
+                        if flow_const_int_of(graph, rhs) is off? do {
+                            if has_const {
+                                if extra_disp.checked_add(off'bitvec.as(i64)) is sum? do {
+                                    return resolve_ptr_root(graph, lhs, sum, true, depth + 1usize);
+                                }
+                            }
+                            return resolve_ptr_root(graph, lhs, 0i64, false, depth + 1usize);
+                        }
+                        if flow_const_int_of(graph, lhs) is off? do {
+                            if has_const {
+                                if extra_disp.checked_add(off'bitvec.as(i64)) is sum? do {
+                                    return resolve_ptr_root(graph, rhs, sum, true, depth + 1usize);
+                                }
+                            }
+                            return resolve_ptr_root(graph, rhs, 0i64, false, depth + 1usize);
+                        }
+                    }
+                }
+            }
+            (ptr_val, extra_disp, has_const)
+        },
+        _ => (ptr_val, extra_disp, has_const),
+    }
+}
+
+pub fn resolve_mem_root_info(graph: *FlowGraph<.A = A, .allocator = alloc>, nid: FlowNodeId) -> ?MemRootInfo
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let hot = graph.hot_row(nid)?;
+    return null while hot.flags.is_dead or not hot.flags.is_packet or hot.flags.is_volatile;
+    let pkt = graph.decode_packet(nid)?;
+    return null while pkt.val_in.len_usize() < 1usize;
+
+    let (disp_i64, width, is_load, is_store): Tuple<i64, u32, bool, bool> = hot.op match {
+        .mem_load => {
+            return null while pkt.aux.len_usize() < 2usize;
+            let d = bit_cast_i32_to_i64(graph.packet_aux(pkt, 0usize)?);
+            let w = graph.packet_aux(pkt, 1usize)?;
+            (d, w, true, false)
+        },
+        .mem_store => {
+            return null while pkt.aux.len_usize() < 2usize;
+            let d = bit_cast_i32_to_i64(graph.packet_aux(pkt, 0usize)?);
+            let w = graph.packet_aux(pkt, 1usize)?;
+            (d, w, false, true)
+        },
+        .field_get => {
+            return null while pkt.aux.len_usize() != 4usize or graph.packet_aux(pkt, 3usize)? != 1u32;
+            let d = bit_cast_i32_to_i64(graph.packet_aux(pkt, 1usize)?);
+            let w = graph.packet_aux(pkt, 2usize)?;
+            (d, w, true, false)
+        },
+        .enum_tag_get => {
+            return null while pkt.aux.len_usize() != 3usize or graph.packet_aux(pkt, 2usize)? != 1u32;
+            let d = bit_cast_i32_to_i64(graph.packet_aux(pkt, 0usize)?);
+            let w = graph.packet_aux(pkt, 1usize)?;
+            (d, w, true, false)
+        },
+        .simd_mem => {
+            return null while pkt.aux.len_usize() < 3usize;
+            let mode = SimdMemMode.decode(graph.packet_aux(pkt, 0usize)?)?;
+            let w = graph.packet_aux(pkt, 1usize)?;
+            let d = bit_cast_i32_to_i64(graph.packet_aux(pkt, 2usize)?);
+            (d, w, not mode.is_store(), mode.is_store())
+        },
+        _ => return null,
+    }
+    return null while width == 0u32;
+
+    let ptr_v = graph.packet_val_in(pkt, 0usize)?;
+    let (root_val, byte_off, has_const) = resolve_ptr_root(graph, ptr_v, disp_i64, true, 0usize);
+    var is_stack_slot = false;
+    var is_const_addr = false;
+    var is_static_addr = false;
+    if root_val.is_node_out() {
+        if FlowNodeId.from_index(root_val.slot_index()) is rnid? do {
+            if graph.hot_row(rnid) is rhot? do {
+                if not rhot.flags.is_dead {
+                    is_stack_slot = rhot.op == .stack_slot;
+                    is_const_addr = rhot.op == .const_addr;
+                    is_static_addr = rhot.op == .static_addr;
+                }
+            }
+        }
+    }
+
+    MemRootInfo {
+        root_val: root_val,
+        byte_off: byte_off,
+        has_const_off: has_const,
+        width: width,
+        is_stack_slot: is_stack_slot,
+        is_const_addr: is_const_addr,
+        is_static_addr: is_static_addr,
+        is_load: is_load,
+        is_store: is_store,
+    }
+}
+
+pure fn bit_cast_i32_to_i64(raw: u32) -> i64 = raw'bitvec.as(i32).as(i64);
+
+-- Conservative escape check for a local `stack_slot`: returns true ONLY when
+-- neither the slot nor any derived `ptr_field`/`ptr_elem` address escapes into
+-- memory, calls, effects, region results, or volatile accesses.
+pub fn is_non_escaping_stack_slot(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    slot_nid: FlowNodeId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let shot? = graph.hot_row(slot_nid) else { return false; }
+    return false while shot.flags.is_dead or shot.op != .stack_slot or shot.flags.is_volatile;
+
+    -- Track a small bounded set of derived address nodes (slot + ptr_field/ptr_elem).
+    -- If more than 32 derived addresses exist, fall back conservatively to escaped.
+    var derived = Array<u32, 32usize>.from_repeat(0u32);
+    var derived_len: usize = 1usize;
+    derived[0usize].* = slot_nid.raw_u32();
+
+    let n = graph.node_count();
+    var changed = true;
+    var pass: usize = 0usize;
+    while changed and pass < 6usize {
+        changed = false;
+        pass += 1usize;
+        for i in 0usize..n {
+            let nid? = FlowNodeId.from_index(i) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead or not hot.flags.is_packet;
+            continue while hot.op != .ptr_field and hot.op != .ptr_elem;
+            continue while hot.flags.is_volatile or hot.flags.has_state_edge;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            let base? = graph.packet_val_in(pkt, 0usize) else { continue; }
+            continue while not base.is_node_out();
+            let base_raw = base.slot_index().as(u32);
+            var base_in = false;
+            for d in 0usize..derived_len {
+                if derived[d].* == base_raw {
+                    base_in = true;
+                    break;
+                }
+            }
+            continue while not base_in;
+            let nid_raw = nid.raw_u32();
+            var already = false;
+            for d in 0usize..derived_len {
+                if derived[d].* == nid_raw {
+                    already = true;
+                    break;
+                }
+            }
+            continue while already;
+            return false while derived_len >= 32usize;
+            derived[derived_len].* = nid_raw;
+            derived_len += 1usize;
+            changed = true;
+        }
+    }
+
+    -- Never allow the slot or a derived pointer to escape via any region result.
+    for r in 0usize..graph.region_count() {
+        let rid? = FlowRegionId.from_index(r) else { continue; }
+        let rrow? = graph.region_row(rid) else { continue; }
+        for k in rrow.results.start_usize()..rrow.results.end_usize() {
+            let fv? = graph.extra_word(k).and_then(|w: u32| FlowValId.new(w)) else { continue; }
+            continue while not fv.is_node_out();
+            let raw = fv.slot_index().as(u32);
+            for d in 0usize..derived_len {
+                return false while derived[d].* == raw;
+            }
+        }
+    }
+
+    -- Every use of the slot or derived addresses must be a non-volatile address operand (k == 0)
+    -- of a recognized memory/address op.
+    for i in 0usize..n {
+        let nid? = FlowNodeId.from_index(i) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        for k in 0usize..pkt.val_in.len_usize() {
+            let fv? = graph.packet_val_in(pkt, k) else { continue; }
+            continue while not fv.is_node_out();
+            let raw = fv.slot_index().as(u32);
+            var matched = false;
+            for d in 0usize..derived_len {
+                if derived[d].* == raw {
+                    matched = true;
+                    break;
+                }
+            }
+            continue while not matched;
+            return false while k != 0usize or hot.flags.is_volatile or hot.flags.has_dialect_ext;
+            let allowed =
+                hot.op
+                    matches .mem_load
+                    or .mem_store
+                    or .field_get
+                    or .enum_tag_get
+                    or .simd_mem
+                    or .ptr_field
+                    or .ptr_elem
+                    or .bit_mem_write;
+            return false while not allowed;
+        }
+    }
+
+    true
+}
+
+-- Strict default-deny separation check between two FlowGraph nodes.
+-- Returns true ONLY when `nid_a` and `nid_b` are statically proven non-aliasing:
+--   1. One is a pure readonly load (zero state edge or direct `const_addr` root);
+--   2. Their HO-DOSL `StateChainId`s are pairwise distinct `mem_disjoint(k)` chains;
+--   3. Their resolved roots are distinct `stack_slot`s, a non-escaping `stack_slot` vs
+--      any external root, distinct `static_addr`/`const_addr` roots, or strictly
+--      disjoint constant byte ranges on the same base pointer.
+pub fn mem_accesses_separated(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid_a: FlowNodeId,
+    nid_b: FlowNodeId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let ha? = graph.hot_row(nid_a) else { return false; }
+    let hb? = graph.hot_row(nid_b) else { return false; }
+    return false while ha.flags.is_dead or hb.flags.is_dead or ha.flags.is_volatile or hb.flags.is_volatile;
+
+    let ra = resolve_mem_root_info(graph, nid_a);
+    let rb = resolve_mem_root_info(graph, nid_b);
+
+    -- 1. Pure readonly load (zero state edge or immutable `const_addr`) never aliases non-volatile ops.
+    if ra is ia? do {
+        if ia.is_load and (not ha.flags.has_state_edge or ia.is_const_addr) {
+            return true;
+        }
+    }
+    if rb is ib? do {
+        if ib.is_load and (not hb.flags.has_state_edge or ib.is_const_addr) {
+            return true;
+        }
+    }
+
+    -- Opaque calls/effects/atomics/dialect ops conservatively alias any stateful access.
+    return false while is_opaque_mem_barrier_op(ha.op) or is_opaque_mem_barrier_op(hb.op);
+    return false while ha.flags.has_dialect_ext or hb.flags.has_dialect_ext;
+
+    -- 2. Explicit HO-DOSL `StateChainKind.mem_disjoint(k)` separation.
+    if ha.flags.has_state_edge and hb.flags.has_state_edge and ha.flags.is_packet and hb.flags.is_packet {
+        if graph.decode_packet(nid_a) is pa? do {
+            if graph.decode_packet(nid_b) is pb? do {
+                let a_has = pa.state_in.len_usize() > 0usize or pa.state_out.len_usize() > 0usize;
+                let b_has = pb.state_in.len_usize() > 0usize or pb.state_out.len_usize() > 0usize;
+                if a_has and b_has {
+                    var all_disjoint = true;
+                    for i in 0usize..pa.state_in.len_usize() {
+                        let sa? = graph.packet_state_in(pa, i) else {
+                            all_disjoint = false;
+                            break;
+                        }
+                        let ka? = graph.state_chain_kind(sa) else {
+                            all_disjoint = false;
+                            break;
+                        }
+                        for j in 0usize..pb.state_in.len_usize() {
+                            let sb? = graph.packet_state_in(pb, j) else {
+                                all_disjoint = false;
+                                break;
+                            }
+                            let kb? = graph.state_chain_kind(sb) else {
+                                all_disjoint = false;
+                                break;
+                            }
+                            if not state_kinds_strictly_disjoint(ka, kb) {
+                                all_disjoint = false;
+                                break;
+                            }
+                        }
+                        break while not all_disjoint;
+                        for j in 0usize..pb.state_out.len_usize() {
+                            let sb? = graph.packet_state_out(pb, j) else {
+                                all_disjoint = false;
+                                break;
+                            }
+                            let kb? = graph.state_chain_kind(sb) else {
+                                all_disjoint = false;
+                                break;
+                            }
+                            if not state_kinds_strictly_disjoint(ka, kb) {
+                                all_disjoint = false;
+                                break;
+                            }
+                        }
+                        break while not all_disjoint;
+                    }
+                    if all_disjoint {
+                        for i in 0usize..pa.state_out.len_usize() {
+                            let sa? = graph.packet_state_out(pa, i) else {
+                                all_disjoint = false;
+                                break;
+                            }
+                            let ka? = graph.state_chain_kind(sa) else {
+                                all_disjoint = false;
+                                break;
+                            }
+                            for j in 0usize..pb.state_in.len_usize() {
+                                let sb? = graph.packet_state_in(pb, j) else {
+                                    all_disjoint = false;
+                                    break;
+                                }
+                                let kb? = graph.state_chain_kind(sb) else {
+                                    all_disjoint = false;
+                                    break;
+                                }
+                                if not state_kinds_strictly_disjoint(ka, kb) {
+                                    all_disjoint = false;
+                                    break;
+                                }
+                            }
+                            break while not all_disjoint;
+                            for j in 0usize..pb.state_out.len_usize() {
+                                let sb? = graph.packet_state_out(pb, j) else {
+                                    all_disjoint = false;
+                                    break;
+                                }
+                                let kb? = graph.state_chain_kind(sb) else {
+                                    all_disjoint = false;
+                                    break;
+                                }
+                                if not state_kinds_strictly_disjoint(ka, kb) {
+                                    all_disjoint = false;
+                                    break;
+                                }
+                            }
+                            break while not all_disjoint;
+                        }
+                    }
+                    return true while all_disjoint;
+                }
+            }
+        }
+    }
+
+    -- 3. Structural root & disjoint field-offset separation.
+    let ia? = ra else { return false; }
+    let ib? = rb else { return false; }
+
+    -- 3a. Two distinct stack allocations never overlap.
+    if ia.is_stack_slot and ib.is_stack_slot {
+        return true while ia.root_val != ib.root_val;
+    }
+
+    -- 3b. A non-escaping local stack slot never aliases any non-stack pointer root.
+    if ia.is_stack_slot and not ib.is_stack_slot {
+        if FlowNodeId.from_index(ia.root_val.slot_index()) is snid? do {
+            return true while is_non_escaping_stack_slot(graph, snid);
+        }
+    }
+    if ib.is_stack_slot and not ia.is_stack_slot {
+        if FlowNodeId.from_index(ib.root_val.slot_index()) is snid? do {
+            return true while is_non_escaping_stack_slot(graph, snid);
+        }
+    }
+
+    -- 3c. Distinct static/const global addresses do not alias.
+    if (ia.is_static_addr or ia.is_const_addr) and (ib.is_static_addr or ib.is_const_addr) {
+        if ia.root_val.is_node_out() and ib.root_val.is_node_out() {
+            if FlowNodeId.from_index(ia.root_val.slot_index()) is na? do {
+                if FlowNodeId.from_index(ib.root_val.slot_index()) is nb? do {
+                    if graph.raw_data_of(na) is da? do {
+                        if graph.raw_data_of(nb) is db? do {
+                            return true while da != db;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    -- 3d. Same base pointer with strictly non-overlapping constant byte intervals.
+    if ia.root_val == ib.root_val and ia.has_const_off and ib.has_const_off {
+        let a_end? = ia.byte_off.checked_add(ia.width.as(i64)) else { return false; }
+        let b_end? = ib.byte_off.checked_add(ib.width.as(i64)) else { return false; }
+        return a_end <= ib.byte_off or b_end <= ia.byte_off;
+    }
+
+    false
+}
+
+fn next_free_disjoint_group(graph: *FlowGraph<.A = A, .allocator = alloc>) -> u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var max_g: u32 = 0u32;
+    var has_any = false;
+    for i in 0usize..graph.state_chain_count() {
+        let sid? = StateChainId.from_index(i) else { continue; }
+        let kind? = graph.state_chain_kind(sid) else { continue; }
+        if kind is .mem_disjoint(g) do {
+            if not has_any or g > max_g {
+                max_g = g;
+                has_any = true;
+            }
+        }
+    }
+    if has_any { max_g.saturating_add(1u32) } else { 1u32 }
+}
+
+fn try_append_chain_to_enclosing(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    start_rid: FlowRegionId,
+    chain: StateChainId,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let raw = chain.raw_u32();
+    var cur: ?FlowRegionId = start_rid;
+    var hops: usize = 0usize;
+    while cur is rid? do {
+        break while hops > graph.region_count();
+        hops += 1usize;
+        var rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
+        var has_in = false;
+        for k in rrow.state_in.start_usize()..rrow.state_in.end_usize() {
+            if graph.extra_word(k) == raw {
+                has_in = true;
+                break;
+            }
+        }
+        if not has_in {
+            var next_in =
+                Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rrow.state_in.len_usize() + 1usize)!;
+            for k in rrow.state_in.start_usize()..rrow.state_in.end_usize() {
+                next_in.try_push(graph.extra_word(k).unwrap())!;
+            }
+            next_in.try_push(raw)!;
+            rrow.state_in = graph.try_push_extra_words(next_in.as_slice())!;
+        }
+        var has_out = false;
+        for k in rrow.state_out.start_usize()..rrow.state_out.end_usize() {
+            if graph.extra_word(k) == raw {
+                has_out = true;
+                break;
+            }
+        }
+        if not has_out {
+            var next_out =
+                Vec<u32, .A = A, .allocator = alloc>
+                    .try_with_capacity(rrow.state_out.len_usize() + 1usize)!;
+            for k in rrow.state_out.start_usize()..rrow.state_out.end_usize() {
+                next_out.try_push(graph.extra_word(k).unwrap())!;
+            }
+            next_out.try_push(raw)!;
+            rrow.state_out = graph.try_push_extra_words(next_out.as_slice())!;
+        }
+        if not has_in or not has_out {
+            graph.try_update_region_row(rid, rrow)!;
+        }
+        if rrow.owner_node is own? do {
+            var ohot = graph.hot_row(own).ok_or(FlowErr.InvalidNodeId)!;
+            if not ohot.flags.is_dead and ohot.flags.is_packet {
+                let opkt = graph.decode_packet(own).ok_or(FlowErr.MalformedPacket)!;
+                var o_has_in = false;
+                for k in 0usize..opkt.state_in.len_usize() {
+                    if graph.packet_state_in(opkt, k) == chain {
+                        o_has_in = true;
+                        break;
+                    }
+                }
+                var o_has_out = false;
+                for k in 0usize..opkt.state_out.len_usize() {
+                    if graph.packet_state_out(opkt, k) == chain {
+                        o_has_out = true;
+                        break;
+                    }
+                }
+                if not o_has_in or not o_has_out {
+                    var vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+                    for k in 0usize..opkt.val_in.len_usize() {
+                        vin.try_push(graph.packet_val_in(opkt, k).unwrap())!;
+                    }
+                    var sin = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+                    for k in 0usize..opkt.state_in.len_usize() {
+                        sin.try_push(graph.packet_state_in(opkt, k).unwrap())!;
+                    }
+                    if not o_has_in {
+                        sin.try_push(chain)!;
+                    }
+                    var vout = Vec<u32, .A = A, .allocator = alloc>.new();
+                    for k in 0usize..opkt.val_out_tys.len_usize() {
+                        vout.try_push(graph.extra_word(opkt.val_out_tys.start_usize() + k).unwrap())!;
+                    }
+                    var sout = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+                    for k in 0usize..opkt.state_out.len_usize() {
+                        sout.try_push(graph.packet_state_out(opkt, k).unwrap())!;
+                    }
+                    if not o_has_out {
+                        sout.try_push(chain)!;
+                    }
+                    var aux = Vec<u32, .A = A, .allocator = alloc>.new();
+                    for k in 0usize..opkt.aux.len_usize() {
+                        aux.try_push(graph.packet_aux(opkt, k).unwrap())!;
+                    }
+                    ohot.data =
+                        try_encode_packet_raw_tys(
+                            graph,
+                            vin.as_slice(),
+                            sin.as_slice(),
+                            vout.as_slice(),
+                            sout.as_slice(),
+                            aux.as_slice(),
+                        )!;
+                    ohot.flags.has_state_edge = true;
+                    graph.try_update_hot_row(own, ohot)!;
+                }
+            }
+        }
+        cur = rrow.parent;
+    }
+}
+
+fn try_refine_ho_dosl_body(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var refined: u32 = 0u32;
+    let n = graph.node_count();
+
+    -- 1. Promote non-volatile loads directly from immutable `const_addr` to pure readonly.
+    for i in 0usize..n {
+        let nid = FlowNodeId.from_index(i).ok_or(FlowErr.InvalidNodeId)!;
+        var hot = graph.hot_row(nid).ok_or(FlowErr.InvalidNodeId)!;
+        continue while hot.flags.is_dead
+            or hot.flags.is_volatile
+            or not hot.flags.has_state_edge
+            or not hot.flags.is_packet;
+        let info? = resolve_mem_root_info(graph, nid) else { continue; }
+        continue while not info.is_load or not info.is_const_addr;
+        let pkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
+        var vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+        for k in 0usize..pkt.val_in.len_usize() {
+            vin.try_push(graph.packet_val_in(pkt, k).unwrap())!;
+        }
+        var vout = Vec<u32, .A = A, .allocator = alloc>.new();
+        for k in 0usize..pkt.val_out_tys.len_usize() {
+            vout.try_push(graph.extra_word(pkt.val_out_tys.start_usize() + k).unwrap())!;
+        }
+        var aux = Vec<u32, .A = A, .allocator = alloc>.new();
+        for k in 0usize..pkt.aux.len_usize() {
+            aux.try_push(graph.packet_aux(pkt, k).unwrap())!;
+        }
+        let empty = Slice<StateChainId>.empty();
+        hot.data =
+            try_encode_packet_raw_tys(
+                graph,
+                vin.as_slice(),
+                empty,
+                vout.as_slice(),
+                empty,
+                aux.as_slice(),
+            )!;
+        hot.flags.has_state_edge = false;
+        if purity_rank(hot.flags.purity()) < 4u8 {
+            hot.flags = hot.flags.with_purity(PurityTier.p4);
+        }
+        graph.try_update_hot_row(nid, hot)!;
+        refined += 1u32;
+    }
+
+    -- 2. Assign each non-escaping local `stack_slot` its own dedicated `mem_disjoint(k)` chain
+    --    when its accesses currently share the conservative fallback (`mem_disjoint(0)` or `system_io`).
+    var next_group = next_free_disjoint_group(graph);
+    var slot_chains = Vec<?StateChainId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        slot_chains.try_push(null)!;
+    }
+
+    for i in 0usize..n {
+        let nid = FlowNodeId.from_index(i).ok_or(FlowErr.InvalidNodeId)!;
+        var hot = graph.hot_row(nid).ok_or(FlowErr.InvalidNodeId)!;
+        continue while hot.flags.is_dead
+            or hot.flags.is_volatile
+            or not hot.flags.has_state_edge
+            or not hot.flags.is_packet;
+        let info? = resolve_mem_root_info(graph, nid) else { continue; }
+        continue while not info.is_stack_slot;
+        let slot_nid? = FlowNodeId.from_index(info.root_val.slot_index()) else { continue; }
+        let pkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
+        continue while pkt.state_in.len_usize() != 1usize;
+        let cur_chain? = graph.packet_state_in(pkt, 0usize) else { continue; }
+        if pkt.state_out.len_usize() == 1usize {
+            continue while graph.packet_state_out(pkt, 0usize) != cur_chain;
+        } else {
+            continue while pkt.state_out.len_usize() != 0usize;
+        }
+        let cur_kind? = graph.state_chain_kind(cur_chain) else { continue; }
+        let is_fallback = cur_kind matches .system_io or .mem_disjoint(0u32);
+        continue while not is_fallback;
+
+        let target_chain = if slot_chains[slot_nid.index()].* is existing? do {
+            existing
+        } else {
+            continue while not is_non_escaping_stack_slot(graph, slot_nid);
+            continue while next_group >= MAX_DISJOINT_MEM_CHAINS;
+            let created = graph.try_push_state_chain(StateChainKind.mem_disjoint(next_group))!;
+            next_group += 1u32;
+            slot_chains.set(slot_nid.index(), created);
+            created
+        }
+
+        var vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+        for k in 0usize..pkt.val_in.len_usize() {
+            vin.try_push(graph.packet_val_in(pkt, k).unwrap())!;
+        }
+        var vout = Vec<u32, .A = A, .allocator = alloc>.new();
+        for k in 0usize..pkt.val_out_tys.len_usize() {
+            vout.try_push(graph.extra_word(pkt.val_out_tys.start_usize() + k).unwrap())!;
+        }
+        var aux = Vec<u32, .A = A, .allocator = alloc>.new();
+        for k in 0usize..pkt.aux.len_usize() {
+            aux.try_push(graph.packet_aux(pkt, k).unwrap())!;
+        }
+        let sin = [target_chain];
+        let sout = if pkt.state_out.len_usize() == 1usize {
+            sin.as_slice()
+        } else {
+            Slice<StateChainId>.empty()
+        }
+        hot.data =
+            try_encode_packet_raw_tys(
+                graph,
+                vin.as_slice(),
+                sin.as_slice(),
+                vout.as_slice(),
+                sout,
+                aux.as_slice(),
+            )!;
+        graph.try_update_hot_row(nid, hot)!;
+        try_append_chain_to_enclosing(graph, hot.region, target_chain)!;
+        refined += 1u32;
+    }
+
+    refined
+}
+
+pub fn try_refine_ho_dosl_chains(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    let tx = graph.begin_tx();
+    let res = try_refine_ho_dosl_body(graph);
+    res match {
+        count! => {
+            let vres = verify_flow_graph(graph);
+            vres match {
+                _! => {
+                    tx.commit(graph);
+                    count
+                },
+                error e => {
+                    tx.rollback(graph);
+                    error e
+                },
+            }
+        },
+        error e => {
+            tx.rollback(graph);
+            error e
+        },
+    }
+}
+
+pub fn refine_ho_dosl_chains(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> !DecideAllocErr(alloc) !FlowErr u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    deliver_domain_alloc<alloc>(FlowErr, try_refine_ho_dosl_chains(graph))
 }

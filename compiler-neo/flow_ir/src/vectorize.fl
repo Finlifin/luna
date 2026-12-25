@@ -20,6 +20,7 @@
 use cursor.FlowCursor;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
+use ho_dosl.mem_accesses_separated;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, ItemRelSpan, PurityTier, deliver_domain_alloc}
@@ -326,8 +327,11 @@ where
     let fm? = graph.flags_of(other_rec.nid) else { return false; }
     return false while fw.is_volatile or fm.is_volatile;
 
-    -- 2. 只读脱链 load（HO-DOSL `MemRootAccess.pure_readonly`）与一切非 volatile store 静态分离
+    -- 2. 只读脱链 load（HO-DOSL `MemRootAccess.pure_readonly`）或结构化根/偏移分离，与非 volatile store 静态分离
     if not other_rec.is_store and not fm.has_state_edge {
+        return true;
+    }
+    if mem_accesses_separated(graph, store_rec.nid, other_rec.nid) {
         return true;
     }
 
@@ -608,11 +612,12 @@ where
 }
 
 fn map_minmax_to_simd_code(kind: ReductionKind, lane_bits: u32) -> ?u32 {
+    let supported_w = lane_bits == 8u32 or lane_bits == 16u32 or lane_bits == 32u32 or lane_bits == 64u32;
     let sub: ?u32 = kind match {
-        .min_u => if lane_bits == 8u32 or lane_bits == 32u32 { SimdSubOp.min_u.code() } else { null },
-        .max_u => if lane_bits == 8u32 or lane_bits == 32u32 { SimdSubOp.max_u.code() } else { null },
-        .min_s => if lane_bits == 8u32 or lane_bits == 32u32 { SIMD_SUB_MIN_S } else { null },
-        .max_s => if lane_bits == 8u32 or lane_bits == 32u32 { SIMD_SUB_MAX_S } else { null },
+        .min_u => if supported_w { SimdSubOp.min_u.code() } else { null },
+        .max_u => if supported_w { SimdSubOp.max_u.code() } else { null },
+        .min_s => if supported_w { SIMD_SUB_MIN_S } else { null },
+        .max_s => if supported_w { SIMD_SUB_MAX_S } else { null },
         _ => null,
     }
     let code = sub?;
@@ -856,8 +861,59 @@ where
     FlowValId.out_at(nid.raw_u32()).ok_or(FlowErr.InvalidValId)
 }
 
+fn flow_const_float_of(graph: *FlowGraph<.A = A, .allocator = alloc>, val: FlowValId) -> ?Tuple<u64, TypeId>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while val.is_region_arg();
+    let nid? = FlowNodeId.from_index(val.slot_index()) else { return null; }
+    let hot? = graph.hot_row(nid) else { return null; }
+    return null while hot.flags.is_dead or hot.flags.is_packet or hot.op != .const_float;
+    (hot.data, hot.result_ty)
+}
+
+fn try_emit_const_float(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    ty: TypeId,
+    bits: u64,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
+{
+    let nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: .const_float,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: region,
+                    result_ty: ty,
+                    data: bits,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            )!;
+    out_nodes.try_push(nid.raw_u32())!;
+    FlowValId.out_at(nid.raw_u32()).ok_or(FlowErr.InvalidValId)
+}
+
 -- 获取或缓存在 `vec_then_rid` 预先广播的循环不变量向量 `splat(scalar_val)`
--- 若 `scalar_val` 是定义在原循环体 `orig_body_rid` 内的局部 `const_int`，先在 `preheader_rid` 物化独立常量以严守支配序！
+-- 若 `scalar_val` 是定义在原循环体 `orig_body_rid` 内的局部 `const_int`/`const_float`，先在 `preheader_rid` 物化独立常量以严守支配序！
 fn try_get_or_emit_splat(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     orig_body_rid: FlowRegionId,
@@ -890,6 +946,14 @@ where
                 if graph.region_of(cnid) == orig_body_rid {
                     let cty = graph.result_ty_of(cnid).unwrap_or(vec_ty);
                     src_scalar = try_emit_const_int(graph, preheader_rid, cty, imm, preheader_nodes)!;
+                }
+            }
+        }
+    } else if flow_const_float_of(graph, scalar_val) is (fbits, fty)? do {
+        if not scalar_val.is_region_arg() {
+            if FlowNodeId.from_index(scalar_val.slot_index()) is cnid? do {
+                if graph.region_of(cnid) == orig_body_rid {
+                    src_scalar = try_emit_const_float(graph, preheader_rid, fty, fbits, preheader_nodes)!;
                 }
             }
         }
@@ -1431,7 +1495,10 @@ where
         if hot.op.code() == FlowOpKind.mem_load.code() or hot.op.code() == FlowOpKind.mem_store.code() {
             continue;
         }
-        if hot.op.code() == FlowOpKind.const_int.code() and not hot.flags.is_packet {
+        if
+            (hot.op.code() == FlowOpKind.const_int.code() or hot.op.code() == FlowOpKind.const_float.code())
+                and not hot.flags.is_packet
+        {
             continue;
         }
         if hot.flags.has_state_edge or not hot.flags.no_trap or purity_rank(hot.flags.purity()) < 4u8 {
@@ -1447,8 +1514,14 @@ where
             .float_binary => {
                 let raw = graph.packet_aux(pkt, 0usize).unwrap_or(256u32);
                 let bits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
-                if pkt.val_in.len_usize() != 2usize or pkt.aux.len_usize() != 2usize
-                    or FlowFloatBinOp.from_code(raw).and_then(|fp| fp.packed(bits, lane_bits, lanes)).is_none() {
+                if
+                    pkt.val_in.len_usize() != 2usize
+                        or pkt.aux.len_usize() != 2usize
+                        or FlowFloatBinOp
+                            .from_code(raw)
+                            .and_then(|fp| fp.packed(bits, lane_bits, lanes))
+                            .is_none()
+                {
                     report.skipped_unsupported_op.* += 1u32;
                     return false;
                 }
@@ -1545,7 +1618,71 @@ where
         out_tys_raw.try_push(slot_tys[i].*.term().raw_u32())!;
     }
 
-    let stride = lanes.as(u64);
+    -- Detect pure unit-stride block copy (`dst[i] = src[i]`): emit 2x32B (64B/iter) AVX2 unrolled copy.
+    var wide_copy_64b = false;
+    var copy_load_nid: ?FlowNodeId = null;
+    var copy_store_nid: ?FlowNodeId = null;
+    var copy_hi_val: ?FlowValId = null;
+    if width_bytes == 32u32 and reductions.is_empty() and accesses.len() == 2usize {
+        var ld_idx: ?usize = null;
+        var st_idx: ?usize = null;
+        for ai in 0usize..2usize {
+            if accesses[ai].*.is_store {
+                st_idx = ai;
+            } else {
+                ld_idx = ai;
+            }
+        }
+        if ld_idx is li? do {
+            if st_idx is si? do {
+                let lrec = accesses[li].*;
+                let srec = accesses[si].*;
+                if
+                    lrec.order_idx < srec.order_idx
+                        and lrec.addr.disp.checked_add(32i32).is_some()
+                        and srec.addr.disp.checked_add(32i32).is_some()
+                {
+                    if graph.decode_packet(srec.nid) is spkt? do {
+                        if graph.packet_val_in(spkt, 1usize) == FlowValId.out_at(lrec.nid.raw_u32()) {
+                            var only_copy_nodes = true;
+                            for k in 0usize..body_nodes.len() {
+                                let bn = body_nodes[k].*;
+                                let bhot = graph.hot_row(bn).unwrap();
+                                continue while bhot.flags.is_dead;
+                                continue while bn == lrec.nid
+                                    or bn == srec.nid
+                                    or bn == info.iv_next_nid
+                                    or bn == info.cmp_nid
+                                    or slice_contains_nid(addr_only.as_slice(), bn)
+                                    or ((bhot.op == .const_int or bhot.op == .const_float)
+                                        and not bhot.flags.is_packet);
+                                only_copy_nodes = false;
+                                break;
+                            }
+                            if only_copy_nodes {
+                                let trip_ok = if flow_const_int_of(graph, info.iv_init) is c_lo? do {
+                                    if flow_const_int_of(graph, info.limit_val) is c_hi? do {
+                                        c_hi >= c_lo and (c_hi - c_lo) >= (lanes * 2u32).as(u64)
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    true
+                                }
+                                if trip_ok {
+                                    wide_copy_64b = true;
+                                    copy_load_nid = lrec.nid;
+                                    copy_store_nid = srec.nid;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let stride = if wide_copy_64b { (lanes * 2u32).as(u64) } else { lanes.as(u64) }
     let vec_ty = theta_hot.result_ty;
     let region_purity = purity_min(body_row.purity_bound, theta_hot.flags.purity());
 
@@ -1756,7 +1893,10 @@ where
             or is_reduction_aux_cmp(reductions.as_slice(), nid)
             or slice_contains_nid(vec_cmp_for_cmov.as_slice(), nid);
 
-        if hot.op.code() == FlowOpKind.const_int.code() and not hot.flags.is_packet {
+        if
+            (hot.op.code() == FlowOpKind.const_int.code() or hot.op.code() == FlowOpKind.const_float.code())
+                and not hot.flags.is_packet
+        {
             -- 循环内联常量提升到 preheader 做 splat（仅在实际被消费时按需发射）
             continue;
         }
@@ -1867,6 +2007,22 @@ where
                     )!;
                 vec_keys.try_push(old_out.raw_u32())!;
                 vec_vals.try_push(vld)!;
+                if wide_copy_64b and copy_load_nid == nid {
+                    let vld_hi =
+                        try_emit_simd_mem(
+                            graph,
+                            vec_body_rid,
+                            vec_ty,
+                            SimdMemMode.loadu,
+                            width_bytes,
+                            32i32,
+                            [vec_ptr].as_slice(),
+                            m_sin.as_slice(),
+                            Slice<StateChainId>.empty(),
+                            vec_body_nodes.ref,
+                        )!;
+                    copy_hi_val = vld_hi;
+                }
             },
             .mem_store => {
                 var found_addr: ?UnitStrideAddr = null;
@@ -1925,6 +2081,23 @@ where
                         m_sout.as_slice(),
                         vec_body_nodes.ref,
                     )!;
+                if wide_copy_64b and copy_store_nid == nid {
+                    if copy_hi_val is v_data_hi? do {
+                        let _ =
+                            try_emit_simd_mem(
+                                graph,
+                                vec_body_rid,
+                                vec_ty,
+                                SimdMemMode.storeu,
+                                width_bytes,
+                                32i32,
+                                [vec_ptr, v_data_hi].as_slice(),
+                                m_sin.as_slice(),
+                                m_sout.as_slice(),
+                                vec_body_nodes.ref,
+                            )!;
+                    }
+                }
             },
             .int_binary or .float_binary => {
                 let sub_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;

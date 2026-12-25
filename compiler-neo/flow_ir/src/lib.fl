@@ -18,11 +18,17 @@ pub use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow, FlowUn
 pub use ho_dosl.{
     MAX_DISJOINT_MEM_CHAINS,
     MemRootAccess,
+    MemRootInfo,
     ParamMemPartition,
     StatePartitionPlan,
     build_state_partition,
     ensure_volatile_chain,
+    is_non_escaping_stack_slot,
+    mem_accesses_separated,
+    refine_ho_dosl_chains,
+    resolve_mem_root_info,
     try_build_state_partition,
+    try_refine_ho_dosl_chains,
 }
 pub use hoist_opt.{HoistReport, hoist_loop_invariants_with_lospre, try_hoist_loop_invariants_with_lospre}
 pub use ids.{DialectOpId, FlowNodeId, FlowRegionId, FlowValId, NestNodeId, SplNodeId, StateChainId}
@@ -50,6 +56,7 @@ pub use inline_summary.{
     try_build_inline_summary,
     try_splice_lambda_into_call,
 }
+pub use local_cse.{eliminate_local_redundancies, try_eliminate_local_redundancies}
 pub use lospre.{
     LOSPRE_INF,
     LospreCandidate,
@@ -77,7 +84,6 @@ pub use lower_iir.{
     try_lower_iir_to_flow_structured,
     verify_flow_graph,
 }
-pub use local_cse.{eliminate_local_redundancies, try_eliminate_local_redundancies}
 pub use mem2reg.{Mem2RegReport, promote_stack_slots_to_ssa, try_promote_stack_slots_to_ssa}
 pub use nesting.{NestNodeRow, NestingTree, NestingTreeDisplay, build_nesting_tree, try_build_nesting_tree}
 pub use ops.{
@@ -119,6 +125,7 @@ pub use pre.{
     eliminate_partial_redundancies_with_lospre,
     try_eliminate_partial_redundancies_with_lospre,
 }
+pub use rotate.{rotate_pretested_loops, try_rotate_pretested_loops}
 pub use sccp.{
     DEFAULT_SCCP_MAX_ROUNDS,
     FlowConstSummary,
@@ -160,6 +167,7 @@ pub use spl_liveness.{
     try_project_flow_to_spl_with_defs,
     try_run_spl_liveness,
 }
+pub use stride.{reduce_loop_strides, try_reduce_loop_strides}
 pub use tco.{
     DEFAULT_TCO_MAX_SIBLING_ARGS,
     TcoConfig,
@@ -169,8 +177,6 @@ pub use tco.{
     try_optimize_tail_calls_and_tre,
 }
 pub use tx.{FlowMark, FlowTx}
-pub use stride.{reduce_loop_strides, try_reduce_loop_strides}
-pub use rotate.{rotate_pretested_loops, try_rotate_pretested_loops}
 pub use unroll.{
     CountedThetaInfo,
     DEFAULT_UNROLL_EST_BYTES_PER_COPY,

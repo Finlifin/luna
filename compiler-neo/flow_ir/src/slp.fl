@@ -15,11 +15,21 @@
 -}
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeHotRow}
+use ho_dosl.mem_accesses_separated;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.verify_flow_graph;
 use luna_base.deliver_domain_alloc;
 use luna_pool.TypeId;
-use ops.{FlowFloatBinOp, FlowIntBinOp, FlowOpKind, OverflowMode, SimdMemMode, SimdSubOp, StateChainKind, purity_rank}
+use ops.{
+    FlowFloatBinOp,
+    FlowIntBinOp,
+    FlowOpKind,
+    OverflowMode,
+    SimdMemMode,
+    SimdSubOp,
+    StateChainKind,
+    purity_rank,
+}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -124,19 +134,21 @@ struct SlpLoadBundleMeta {
 derive Clone, Copy, Eq, Debug for SlpLoadBundleMeta;
 
 -- 解析常量偏移基址：`base + extra_disp`、`ptr_field(base, off)`、`ptr_elem(base, const_idx, scale, disp)`、`int_add(base, const_off)`
+-- 支持跨越外提至支配父区域的纯地址投影链（有界深度 <= 8）。
 fn resolve_const_offset_addr(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     region: FlowRegionId,
     ptr_val: FlowValId,
     extra_disp: i32,
     elem_bytes: u32,
+    .depth: usize = 0usize,
 ) -> ?ConstOffsetAddr
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if ptr_val.is_region_arg() {
+    if depth >= 8usize or ptr_val.is_region_arg() {
         return ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
     }
     let nid? = FlowNodeId.from_index(ptr_val.slot_index()) else {
@@ -145,7 +157,7 @@ where
     let hot? = graph.hot_row(nid) else {
         return ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
     }
-    if hot.flags.is_dead or not hot.flags.is_packet or hot.region.raw_u32() != region.raw_u32() {
+    if hot.flags.is_dead or hot.flags.is_volatile or not hot.flags.is_packet or hot.flags.has_state_edge {
         return ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
     }
     let pkt? = graph.decode_packet(nid) else {
@@ -157,7 +169,15 @@ where
             if pkt.val_in.len_usize() >= 1usize {
                 let inner_v = graph.packet_val_in(pkt, 0usize)?;
                 let f_off = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32).as(i64);
-                let inner = resolve_const_offset_addr(graph, region, inner_v, 0i32, elem_bytes)?;
+                let inner =
+                    resolve_const_offset_addr(
+                        graph,
+                        region,
+                        inner_v,
+                        0i32,
+                        elem_bytes,
+                        .depth = depth + 1usize,
+                    )?;
                 let sum = inner.byte_off.checked_add(f_off)?.checked_add(extra_disp.as(i64))?;
                 return ConstOffsetAddr { base_val: inner.base_val, elem_bytes: elem_bytes, byte_off: sum }
             }
@@ -172,7 +192,21 @@ where
                     let p_disp = graph.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32).as(i64);
                     let scaled = idx_c'bitvec.as(i64).checked_mul(scale)?;
                     let total = scaled.checked_add(p_disp)?.checked_add(extra_disp.as(i64))?;
-                    return ConstOffsetAddr { base_val: base_v, elem_bytes: elem_bytes, byte_off: total }
+                    let inner =
+                        resolve_const_offset_addr(
+                            graph,
+                            region,
+                            base_v,
+                            0i32,
+                            elem_bytes,
+                            .depth = depth + 1usize,
+                        )?;
+                    let grand = inner.byte_off.checked_add(total)?;
+                    return ConstOffsetAddr {
+                        base_val: inner.base_val,
+                        elem_bytes: elem_bytes,
+                        byte_off: grand,
+                    }
                 }
             }
             ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
@@ -185,7 +219,15 @@ where
                 let lhs = graph.packet_val_in(pkt, 0usize)?;
                 let rhs = graph.packet_val_in(pkt, 1usize)?;
                 if flow_const_int_of(graph, rhs) is off? do {
-                    let inner = resolve_const_offset_addr(graph, region, lhs, 0i32, elem_bytes)?;
+                    let inner =
+                        resolve_const_offset_addr(
+                            graph,
+                            region,
+                            lhs,
+                            0i32,
+                            elem_bytes,
+                            .depth = depth + 1usize,
+                        )?;
                     let sum =
                         inner.byte_off.checked_add(off'bitvec.as(i64))?.checked_add(extra_disp.as(i64))?;
                     return ConstOffsetAddr {
@@ -195,7 +237,15 @@ where
                     }
                 }
                 if flow_const_int_of(graph, lhs) is off? do {
-                    let inner = resolve_const_offset_addr(graph, region, rhs, 0i32, elem_bytes)?;
+                    let inner =
+                        resolve_const_offset_addr(
+                            graph,
+                            region,
+                            rhs,
+                            0i32,
+                            elem_bytes,
+                            .depth = depth + 1usize,
+                        )?;
                     let sum =
                         inner.byte_off.checked_add(off'bitvec.as(i64))?.checked_add(extra_disp.as(i64))?;
                     return ConstOffsetAddr {
@@ -392,7 +442,20 @@ pure fn binop_is_commutative(op: FlowIntBinOp) -> bool {
     }
 }
 
--- 检查 `vals` 是否全部指向同一 `FlowValId` 或全部是等值 `const_int`
+fn flow_const_float_of(graph: *FlowGraph<.A = A, .allocator = alloc>, val: FlowValId) -> ?Tuple<u64, TypeId>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while val.is_region_arg();
+    let nid? = FlowNodeId.from_index(val.slot_index()) else { return null; }
+    let hot? = graph.hot_row(nid) else { return null; }
+    return null while hot.flags.is_dead or hot.flags.is_packet or hot.op != .const_float;
+    (hot.data, hot.result_ty)
+}
+
+-- 检查 `vals` 是否全部指向同一 `FlowValId` 或全部是等值 `const_int` / `const_float`
 fn match_all_splat(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     vals: Slice<FlowValId>,
@@ -414,11 +477,20 @@ where
     if all_same_id {
         return (v0, flow_const_int_of(graph, v0));
     }
-    let c0? = flow_const_int_of(graph, v0) else { return null; }
-    for i in 1usize..vals.len() {
-        return null while flow_const_int_of(graph, vals[i].*) != c0;
+    if flow_const_int_of(graph, v0) is c0? do {
+        for i in 1usize..vals.len() {
+            return null while flow_const_int_of(graph, vals[i].*) != c0;
+        }
+        return (v0, c0);
     }
-    (v0, c0)
+    if flow_const_float_of(graph, v0) is (fbits, fty)? do {
+        for i in 1usize..vals.len() {
+            let (obits, oty)? = flow_const_float_of(graph, vals[i].*) else { return null; }
+            return null while obits != fbits or oty != fty;
+        }
+        return (v0, null);
+    }
+    null
 }
 
 struct SlpTreeNode {
@@ -723,14 +795,18 @@ where
         let pkt? = graph.decode_packet(nid) else { return null; }
         return null while pkt.val_in.len_usize() != 2usize;
         let sub_raw? = graph.packet_aux(pkt, 0usize) else { return null; }
-        if alu_ty is previous? do { return null while previous != hot.result_ty; }
+        if alu_ty is previous? do {
+            return null while previous != hot.result_ty;
+        }
         alu_ty = hot.result_ty;
         if hot.op == .float_binary {
             return null while op0_opt.is_some() or pkt.aux.len_usize() != 2usize;
             let fp? = FlowFloatBinOp.from_code(sub_raw) else { return null; }
             let bits = graph.packet_aux(pkt, 1usize).unwrap();
             let packed? = fp.packed(bits, lane_bits, n.as(u32)) else { return null; }
-            if fp_op is prev? do { return null while prev != packed; }
+            if fp_op is prev? do {
+                return null while prev != packed;
+            }
             fp_op = packed;
         } else {
             return null while hot.op != .int_binary or fp_op.is_some();
@@ -741,7 +817,9 @@ where
                 return null while ov == OverflowMode.checked_trap.code()
                     or ov == OverflowMode.saturating.code();
             }
-            if op0_opt is prev_op? do { return null while prev_op.code() != bop.code(); }
+            if op0_opt is prev_op? do {
+                return null while prev_op.code() != bop.code();
+            }
             op0_opt = bop;
         }
         let lv? = graph.packet_val_in(pkt, 0usize) else { return null; }
@@ -975,6 +1053,8 @@ fn slp_span_is_ho_dosl_safe(
     span_min: usize,
     span_max: usize,
     all_tree_nids: Slice<FlowNodeId>,
+    store_nids: Slice<FlowNodeId>,
+    absorbed_loads: Slice<FlowNodeId>,
     store_chain: ?StateChainId,
     load_metas: Slice<SlpLoadBundleMeta>,
 ) -> bool
@@ -1014,28 +1094,72 @@ where
                         .map(|m| m.is_store())
                         .unwrap_or(true));
 
+        -- First try fast HO-DOSL state-chain disjointness; fall back to structural
+        -- root / disjoint-offset separation (`ho_dosl.mem_accesses_separated`).
+        var chains_ok = true;
         for si in 0usize..n_mid_in {
-            let mch? = graph.packet_state_in(mid_pkt, si) else { return false; }
-            return false while not chains_disjoint(graph, sch, mch);
+            let mch? = graph.packet_state_in(mid_pkt, si) else {
+                chains_ok = false;
+                break;
+            }
+            if not chains_disjoint(graph, sch, mch) {
+                chains_ok = false;
+                break;
+            }
             if mid_is_write {
                 for li in 0usize..load_metas.len() {
                     if load_metas[li].*.state_chain is lch? do {
-                        return false while not chains_disjoint(graph, lch, mch);
+                        if not chains_disjoint(graph, lch, mch) {
+                            chains_ok = false;
+                            break;
+                        }
                     }
+                }
+                break while not chains_ok;
+            }
+        }
+        if chains_ok {
+            for so in 0usize..n_mid_out {
+                let mch? = graph.packet_state_out(mid_pkt, so) else {
+                    chains_ok = false;
+                    break;
+                }
+                if not chains_disjoint(graph, sch, mch) {
+                    chains_ok = false;
+                    break;
+                }
+                if mid_is_write {
+                    for li in 0usize..load_metas.len() {
+                        if load_metas[li].*.state_chain is lch? do {
+                            if not chains_disjoint(graph, lch, mch) {
+                                chains_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    break while not chains_ok;
                 }
             }
         }
-        for so in 0usize..n_mid_out {
-            let mch? = graph.packet_state_out(mid_pkt, so) else { return false; }
-            return false while not chains_disjoint(graph, sch, mch);
-            if mid_is_write {
-                for li in 0usize..load_metas.len() {
-                    if load_metas[li].*.state_chain is lch? do {
-                        return false while not chains_disjoint(graph, lch, mch);
-                    }
+        continue while chains_ok;
+
+        -- Structural HO-DOSL root/disjoint-offset fallback check against every bundled store & load.
+        var root_sep = true;
+        for si in 0usize..store_nids.len() {
+            if not mem_accesses_separated(graph, store_nids[si].*, nid) {
+                root_sep = false;
+                break;
+            }
+        }
+        if root_sep and mid_is_write {
+            for li in 0usize..absorbed_loads.len() {
+                if not mem_accesses_separated(graph, absorbed_loads[li].*, nid) {
+                    root_sep = false;
+                    break;
                 }
             }
         }
+        return false while not root_sep;
     }
     true
 }
@@ -1060,7 +1184,7 @@ where
     quote alloc: lift *A,
 {
     let reg_nodes = try_collect_region_node_ids(graph, region)!;
-    return false while reg_nodes.len() < 4usize;
+    return false while reg_nodes.len() < 2usize;
 
     -- 1. 收集所有具备常量基址偏移的非 volatile 标量 `mem_store`
     var stores = Vec<StoreCand, .A = A, .allocator = alloc>.new();
@@ -1226,6 +1350,8 @@ where
                         span_min,
                         max_pos,
                         all_tree_nids.as_slice(),
+                        store_nids.as_slice(),
+                        absorbed_loads.as_slice(),
                         s0.state_chain,
                         load_metas.as_slice(),
                     )

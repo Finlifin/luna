@@ -12,6 +12,7 @@ use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{ExtraSlice, ItemRelSpan}
 use luna_body_ir.pack2;
 use luna_pool.{RuntimeEnvId, TypeId}
+use mem2reg_copies.{try_split_copy_fields, try_split_slot_copies}
 use mem2reg_scan.{
     Mem2RegReport,
     SlotInfo,
@@ -28,7 +29,6 @@ use mem2reg_scan.{
     value_ty_of,
     verify_dominating_defs_in_region,
 }
-use mem2reg_copies.try_split_copy_fields;
 use mem2reg_simd.try_promote_simd_slots;
 use mem2reg_snapshot.{try_split_private_fields, try_split_snapshots}
 use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind}
@@ -146,13 +146,24 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let id = graph.try_append_node(
-        FlowNodeHotRow {
-            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: rid, result_ty: ty, data: 0u64,
-        },
-        FlowNodeColdRow { span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
-        RuntimeEnvId.empty,
-    )!;
+    let id =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: rid,
+                    result_ty: ty,
+                    data: 0u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            )!;
     var row = graph.region_row(rid).unwrap();
     var nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(row.nodes.len_usize() + 1usize)!;
     nodes.try_push(id.raw_u32())!;
@@ -177,6 +188,7 @@ where
     let hot? = graph.hot_row(nid) else { return; }
     return while hot.flags.is_dead or not hot.flags.is_packet;
     let pkt? = graph.decode_packet(nid) else { return; }
+
     -- Most packets do not consume a promoted load. Do not allocate
     -- scratch storage until we encounter an input that actually moves.
     var vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
@@ -186,7 +198,9 @@ where
         if vin.is_empty() {
             continue while new_v == old_v;
             vin.try_reserve(pkt.val_in.len_usize())!;
-            for j in 0usize..i { vin.try_push(graph.packet_val_in(pkt, j).unwrap())!; }
+            for j in 0usize..i {
+                vin.try_push(graph.packet_val_in(pkt, j).unwrap())!;
+            }
         }
         vin.try_push(new_v)!;
     }
@@ -418,7 +432,10 @@ where
                 for s in 0usize..ctx.slots.len() {
                     let sinfo = ctx.slots[s].*;
                     continue while not sinfo.promotable or not sinfo.has_any_load;
-                    if read_after[s].* and sinfo.can_pad_exit() and t_env[s].*.is_some() != e_env[s].*.is_some()
+                    if
+                        read_after[s].*
+                            and sinfo.can_pad_exit()
+                            and t_env[s].*.is_some() != e_env[s].*.is_some()
                     {
                         if t_env[s].*.is_none() and graph.arm_always_exits(tr) {
                             t_tys.set(s, e_tys[s].*);
@@ -499,14 +516,17 @@ where
                         let rtv = resolve_val(ctx.node_remap.as_slice(), t_env[s].*.unwrap());
                         let rev = resolve_val(ctx.node_remap.as_slice(), e_env[s].*.unwrap());
                         let mty = slot_tys[s].*;
+
                         -- Identical pairs represent one SSA value. Sharing the
                         -- projection also avoids duplicate parallel edge copies.
                         var shared: ?FlowValId = null;
                         for prev in 0usize..mi {
                             let other = merged_slots[prev].*;
                             continue while slot_tys[other].* != mty;
-                            if resolve_val(ctx.node_remap.as_slice(), t_env[other].*.unwrap()) == rtv
-                                and resolve_val(ctx.node_remap.as_slice(), e_env[other].*.unwrap()) == rev
+                            if
+                                resolve_val(ctx.node_remap.as_slice(), t_env[other].*.unwrap()) == rtv
+                                    and resolve_val(ctx.node_remap.as_slice(), e_env[other].*.unwrap())
+                                        == rev
                             {
                                 shared = slot_env[other].*;
                                 break;
@@ -622,8 +642,11 @@ where
                         var first_v: ?FlowValId = null;
                         for ai in 0usize..n_arms {
                             let pos = ai * n_slots + s;
-                            if arm_envs[pos].*.is_none() and read_after[s].* and sinfo.can_pad_exit()
-                                and graph.arm_always_exits(arms[ai].*)
+                            if
+                                arm_envs[pos].*.is_none()
+                                    and read_after[s].*
+                                    and sinfo.can_pad_exit()
+                                    and graph.arm_always_exits(arms[ai].*)
                             {
                                 arm_envs.set(pos, try_pad_exiting_arm(graph, arms[ai].*, slot_tys[s].*)!);
                             }
@@ -744,6 +767,7 @@ where
                 }
                 let brow = graph.region_row(br).unwrap();
                 let k0 = brow.args.len_usize();
+
                 -- Output positions are a prefix of the carried tuple. Keep
                 -- existing visible positions stable and insert new lanes
                 -- before any private tail (e.g. a byte-offset induction).
@@ -780,9 +804,7 @@ where
                 var carried_post_live = Vec<bool, .A = A, .allocator = alloc>.new();
                 for s in 0usize..ctx.slots.len() {
                     let sinfo = ctx.slots[s].*;
-                    if sinfo.promotable and slot_env[s].*.is_none()
-                        and not read_after[s].*
-                    {
+                    if sinfo.promotable and slot_env[s].*.is_none() and not read_after[s].* {
                         body_outer_read.set(s, false);
                     }
                     if
@@ -889,17 +911,22 @@ where
                         let out_idx = visible + ci;
                         t_vin.try_push(init_v)!;
                         next_res.try_push(next_v.raw_u32())!;
+
                         -- Record every promoted type now. A later promotion
                         -- can append a live output after a local induction
                         -- without losing the induction's position or type.
                         t_vout.try_push(mty.term().raw_u32())!;
-                        if out_idx == 0usize { first_type = mty; }
+                        if out_idx == 0usize {
+                            first_type = mty;
+                        }
                         if carried_post_live[ci].* {
                             let exit_v =
                                 try_bind_region_output(graph, rid, nid, out_idx, mty, next_nodes.ref)!;
                             slot_env.set(s, exit_v);
                             slot_tys.set(s, mty);
-                            if out_idx != 0usize { region_changed = true; }
+                            if out_idx != 0usize {
+                                region_changed = true;
+                            }
                         } else {
                             slot_env.set(s, null);
                         }
@@ -1003,7 +1030,8 @@ where
 }
 
 fn try_promote_body(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, pointer_bytes: u32,
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    pointer_bytes: u32,
 ) -> ![AllocErr, FlowErr] Mem2RegReport
 where
     A: Type,
@@ -1014,18 +1042,22 @@ where
     try_split_copy_fields(graph, pointer_bytes)!;
     try_split_snapshots(graph, root_rid)!;
     let (first, exposed) = try_promote_slots(graph, root_rid, pointer_bytes, null)!;
-    return first while not exposed or first.slots_escaped == 0u32;
+    var acc = first;
+    var retry = exposed;
+    var round: usize = 0usize;
 
-    -- Removing a store of a local address into a private cell can expose
-    -- its target (e.g. a captured variable). Redirecting a full transfer
-    -- can expose individual fields of a local destination. Recheck all
-    -- uses, including forwarded escapes, catch subtrees and branch results.
-    -- Retry just once and count surviving slots only on the final scan.
-    var prior = first;
-    prior.slots_scanned -= first.slots_escaped;
-    prior.slots_escaped = 0u32;
-    let (second, _) = try_promote_slots(graph, root_rid, pointer_bytes, prior)!;
-    second
+    -- Bounded fixpoint: removing a store of a local address, redirecting a full
+    -- transfer, or splitting slot-to-slot aggregate copies can expose nested
+    -- private slots for promotion. Count surviving slots only on the final scan.
+    while retry and acc.slots_escaped > 0u32 and round < 3usize {
+        round += 1usize;
+        acc.slots_scanned -= acc.slots_escaped;
+        acc.slots_escaped = 0u32;
+        let (next, more) = try_promote_slots(graph, root_rid, pointer_bytes, acc)!;
+        acc = next;
+        retry = more;
+    }
+    acc
 }
 
 fn try_promote_slots(
@@ -1034,9 +1066,16 @@ fn try_promote_slots(
     pointer_bytes: u32,
     prior: ?Mem2RegReport,
 ) -> ![AllocErr, FlowErr] Tuple<Mem2RegReport, bool>
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
-    let redirected = try_split_private_fields(graph, pointer_bytes)!;
+    var redirected = try_split_private_fields(graph, pointer_bytes)!;
+    let split_copies = try_split_slot_copies(graph, pointer_bytes)!;
+    if split_copies > 0u32 {
+        redirected += try_split_private_fields(graph, pointer_bytes)!;
+    }
     var report = if prior is previous? do { previous } else { try_promote_simd_slots(graph, root_rid)! }
     report.stores_eliminated += redirected;
     report.slots_scanned += redirected;
@@ -1104,7 +1143,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         empty_outer.as_slice(),
         0usize,
     )!;
-    (ctx.report, ctx.exposed_address or redirected != 0u32)
+    (ctx.report, ctx.exposed_address or redirected != 0u32 or split_copies != 0u32)
 }
 
 -- 在 Linear FlowTx 事务内提升所有非逃逸 stack_slot 为纯 RVSDG SSA，并经 verify_flow_graph 验真

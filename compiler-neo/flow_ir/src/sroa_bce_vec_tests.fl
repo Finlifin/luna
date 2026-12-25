@@ -1,0 +1,2268 @@
+{-
+    Comprehensive unit tests for Track 1 FlowIR optimization passes:
+    - General Aggregate SROA (slot-to-slot copy splitting, loop-carried composite
+      promotion, `enum_tag_get`, pointer/region_arg stores, plus negative escaping /
+      aliasing / volatile / catch-region rejections);
+    - Dominated Range Propagation (memory-chain-aware reloaded `len`, 2-hop transitive
+      unsigned range, constant bound weakening, `checked_trap` elision, plus aliasing
+      and unproven negative rejections);
+    - Loop-Level IV Bounds Guard Hoisting (read-only direct hoist + write-containing
+      sound loop versioning unlocking `auto_vectorize_loops`);
+    - HO-DOSL root/offset/readonly chain refinement & `mem_accesses_separated`;
+    - 2x64b SLP (`const_float` splat, 2-store bundle, hoisted `ptr_field` base,
+      disjoint-offset interleaving, plus overlapping alias rejection);
+    - FP auto-vectorization (loop-local `const_float`), 64-bit `min_u` reduction,
+      and 64B (2x32B) AVX2 block copy;
+    - Loop Strength Reduction (`stride.fl`: small non-SIB strides `{3, 6}`, signed
+      `i64` IV, secondary affine offset `iv + c`, nested `gamma_branch` arms,
+      2 distinct strides per loop, plus negative SIB-scale preservation).
+-}
+use graph.{FlowGraph, FlowNodeHotRow, FlowRegionRow}
+use ho_dosl.{is_non_escaping_stack_slot, mem_accesses_separated, refine_ho_dosl_chains}
+use hoist_opt.hoist_loop_invariants_with_lospre;
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use loop_guard_tests.{action, node, region, set_region, value}
+use lospre.LospreConfig;
+use lower_iir.verify_flow_graph;
+use luna_base.{ExtraSlice, SymId}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use mem2reg.promote_stack_slots_to_ssa;
+use ops.{
+    FlowCmpKind,
+    FlowFloatBinOp,
+    FlowIntBinOp,
+    FlowNodeFlags,
+    FlowOpKind,
+    OverflowMode,
+    RegionKind,
+    SimdMemMode,
+    SimdSubOp,
+    StateChainKind,
+}
+use sccp.{SccpConfig, run_flow_sccp_and_copy_prop}
+use slp.{SlpConfig, slp_vectorize_graph}
+use std.prelude.*;
+use stride.reduce_loop_strides;
+use vectorize.{VectorizeConfig, auto_vectorize_loops}
+
+fn inline_node(g: *FlowGraph, r: FlowRegionId, op: FlowOpKind, ty: TypeId, data: u64) -> FlowNodeId {
+    g
+        .append_node(
+            FlowNodeHotRow {
+                op: op,
+                flags: FlowNodeFlags.PURE_INLINE,
+                region: r,
+                result_ty: ty,
+                data: data,
+            },
+            tests.w8_cold(),
+            RuntimeEnvId.empty,
+        )
+}
+
+fn stateful_node(
+    g: *FlowGraph,
+    r: FlowRegionId,
+    op: FlowOpKind,
+    ty: TypeId,
+    inputs: Slice<FlowValId>,
+    state_in: Slice<StateChainId>,
+    out_tys: Slice<TypeId>,
+    state_out: Slice<StateChainId>,
+    aux: Slice<u32>,
+) -> FlowNodeId {
+    let data = g.encode_packet(inputs, state_in, out_tys, state_out, aux);
+    g
+        .append_node(
+            FlowNodeHotRow {
+                op: op,
+                flags: FlowNodeFlags.STATEFUL_PACKET,
+                region: r,
+                result_ty: ty,
+                data: data,
+            },
+            tests.w8_cold(),
+            RuntimeEnvId.empty,
+        )
+}
+
+fn checked_node(
+    g: *FlowGraph,
+    r: FlowRegionId,
+    op: FlowOpKind,
+    ty: TypeId,
+    inputs: Slice<FlowValId>,
+    aux: Slice<u32>,
+) -> FlowNodeId {
+    let empty = Slice<StateChainId>.empty();
+    let data = g.encode_packet(inputs, empty, [ty].as_slice(), empty, aux);
+    var flags = FlowNodeFlags.PURE_PACKET;
+    flags.no_trap = false;
+    g
+        .append_node(
+            FlowNodeHotRow { op: op, flags: flags, region: r, result_ty: ty, data: data },
+            tests.w8_cold(),
+            RuntimeEnvId.empty,
+        )
+}
+
+fn set_region_states(
+    g: *FlowGraph,
+    rid: FlowRegionId,
+    owner: ?FlowNodeId,
+    state_in: Slice<u32>,
+    state_out: Slice<u32>,
+    nodes: Slice<u32>,
+    results: Slice<u32>,
+) {
+    var row = g.region_row(rid).unwrap();
+    row.owner_node = owner;
+    row.state_in = g.push_extra_words(state_in);
+    row.state_out = g.push_extra_words(state_out);
+    row.nodes = g.push_extra_words(nodes);
+    row.results = g.push_extra_words(results);
+    tests.expect_flow_void(g.try_update_region_row(rid, row));
+}
+
+fn count_live_op(g: *FlowGraph, op: FlowOpKind) -> usize {
+    var cnt: usize = 0usize;
+    for i in 0usize..g.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let h = g.hot_row(id).unwrap();
+        if not h.flags.is_dead and h.op == op {
+            cnt += 1usize;
+        }
+    }
+    cnt
+}
+
+fn count_live_op_in_region(g: *FlowGraph, rid: FlowRegionId, op: FlowOpKind) -> usize {
+    var cnt: usize = 0usize;
+    let row = g.region_row(rid).unwrap();
+    for pos in row.nodes.start_usize()..row.nodes.end_usize() {
+        let id = FlowNodeId.new(g.extra_word(pos).unwrap()).unwrap();
+        let h = g.hot_row(id).unwrap();
+        if not h.flags.is_dead and h.op == op {
+            cnt += 1usize;
+        }
+    }
+    cnt
+}
+
+-- ============================================================================
+-- 1. General Aggregate SROA: slot-to-slot copy splitting, loop-carried scalar
+--    promotion, `enum_tag_get`, and negative soundness rejections
+-- ============================================================================
+test sroa_aggregate_slot_copy_and_loop_carried_promotion {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let u8_ty = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let bool_ty = tests.test_type_bool(pool.ref);
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let io = [StateChainId.root_io];
+    let io_w = [StateChainId.root_io.raw_u32()];
+
+    -- Mode 0: Form-1 direct slot copy across a theta_loop backedge (`dst = src`, 16B composite)
+    -- Mode 1: Form-2 load-then-store slot copy across a theta_loop backedge (`tmp = *src; *dst = tmp`)
+    for mode in 0usize..2usize {
+        var g = FlowGraph.new(tests.test_phys_key(950u32 + mode.as(u32)), SymId.empty);
+        let init_a = g.alloc_region_arg_val().unwrap();
+        let init_b = g.alloc_region_arg_val().unwrap();
+        let n_arg = g.alloc_region_arg_val().unwrap();
+        let iv = g.alloc_region_arg_val().unwrap();
+        let root =
+            region(
+                g.ref,
+                .fn_region,
+                null,
+                [init_a.raw_u32(), init_b.raw_u32(), n_arg.raw_u32()].as_slice(),
+            );
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, [iv.raw_u32()].as_slice());
+
+        -- Two local 16B slots representing composite `{ tag_or_a: u64 @ 0, val_b: u64 @ 8 }`.
+        let cur_slot = inline_node(g.ref, root, .stack_slot, u64_ty, 16u64);
+        let next_slot = inline_node(g.ref, root, .stack_slot, u64_ty, 16u64);
+        let c0 = inline_node(g.ref, root, .const_int, u64_ty, 0u64);
+        let c1 = inline_node(g.ref, root, .const_int, u64_ty, 1u64);
+
+        -- Initialize `cur_slot` with region_arg stores at offsets 0 and 8.
+        let st_init0 =
+            stateful_node(
+                g.ref,
+                root,
+                .mem_store,
+                unit_ty,
+                [value(cur_slot), init_a].as_slice(),
+                io.as_slice(),
+                Slice<TypeId>.empty(),
+                io.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+        let st_init1 =
+            stateful_node(
+                g.ref,
+                root,
+                .mem_store,
+                unit_ty,
+                [value(cur_slot), init_b].as_slice(),
+                io.as_slice(),
+                Slice<TypeId>.empty(),
+                io.as_slice(),
+                [8u32, 8u32].as_slice(),
+            );
+
+        -- Inside loop: read fields from `cur_slot`, write updated fields into `next_slot`,
+        -- then aggregate-copy `next_slot` -> `cur_slot` (16B)!
+        let ld_a =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_load,
+                u64_ty,
+                [value(cur_slot)].as_slice(),
+                io.as_slice(),
+                [u64_ty].as_slice(),
+                io.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+        let ld_b =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_load,
+                u64_ty,
+                [value(cur_slot)].as_slice(),
+                io.as_slice(),
+                [u64_ty].as_slice(),
+                io.as_slice(),
+                [8u32, 8u32].as_slice(),
+            );
+        let new_a =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                u64_ty,
+                [value(ld_a), value(ld_b)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let new_b =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                u64_ty,
+                [value(ld_b), value(c1)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let st_n0 =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_store,
+                unit_ty,
+                [value(next_slot), value(new_a)].as_slice(),
+                io.as_slice(),
+                Slice<TypeId>.empty(),
+                io.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+        let st_n1 =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_store,
+                unit_ty,
+                [value(next_slot), value(new_b)].as_slice(),
+                io.as_slice(),
+                Slice<TypeId>.empty(),
+                io.as_slice(),
+                [8u32, 8u32].as_slice(),
+            );
+
+        var body_nodes = Vec<u32>.new();
+        body_nodes.push(ld_a.raw_u32());
+        body_nodes.push(ld_b.raw_u32());
+        body_nodes.push(new_a.raw_u32());
+        body_nodes.push(new_b.raw_u32());
+        body_nodes.push(st_n0.raw_u32());
+        body_nodes.push(st_n1.raw_u32());
+        if mode == 0usize {
+            let cp =
+                stateful_node(
+                    g.ref,
+                    body,
+                    .mem_store,
+                    unit_ty,
+                    [value(cur_slot), value(next_slot)].as_slice(),
+                    io.as_slice(),
+                    Slice<TypeId>.empty(),
+                    io.as_slice(),
+                    [0u32, 16u32].as_slice(),
+                );
+            body_nodes.push(cp.raw_u32());
+        } else {
+            let ld_all =
+                stateful_node(
+                    g.ref,
+                    body,
+                    .mem_load,
+                    u64_ty,
+                    [value(next_slot)].as_slice(),
+                    io.as_slice(),
+                    [u64_ty].as_slice(),
+                    io.as_slice(),
+                    [0u32, 16u32].as_slice(),
+                );
+            let st_all =
+                stateful_node(
+                    g.ref,
+                    body,
+                    .mem_store,
+                    unit_ty,
+                    [value(cur_slot), value(ld_all)].as_slice(),
+                    io.as_slice(),
+                    Slice<TypeId>.empty(),
+                    io.as_slice(),
+                    [0u32, 16u32].as_slice(),
+                );
+            body_nodes.push(ld_all.raw_u32());
+            body_nodes.push(st_all.raw_u32());
+        }
+        let iv_next =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                u64_ty,
+                [iv, value(c1)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let cond =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                bool_ty,
+                [value(iv_next), n_arg].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+        body_nodes.push(iv_next.raw_u32());
+        body_nodes.push(cond.raw_u32());
+
+        let theta =
+            stateful_node(
+                g.ref,
+                root,
+                .theta_loop,
+                u64_ty,
+                [value(c0)].as_slice(),
+                io.as_slice(),
+                [u64_ty].as_slice(),
+                io.as_slice(),
+                [body.raw_u32(), 1u32].as_slice(),
+            );
+        let post_ld =
+            stateful_node(
+                g.ref,
+                root,
+                .mem_load,
+                u64_ty,
+                [value(cur_slot)].as_slice(),
+                io.as_slice(),
+                [u64_ty].as_slice(),
+                io.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+
+        set_region_states(
+            g.ref,
+            body,
+            theta,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            body_nodes.as_slice(),
+            [value(cond).raw_u32(), value(iv_next).raw_u32()].as_slice(),
+        );
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [
+                cur_slot.raw_u32(),
+                next_slot.raw_u32(),
+                c0.raw_u32(),
+                c1.raw_u32(),
+                st_init0.raw_u32(),
+                st_init1.raw_u32(),
+                theta.raw_u32(),
+                post_ld.raw_u32(),
+            ]
+                .as_slice(),
+            [value(post_ld).raw_u32()].as_slice(),
+        );
+
+        verify_flow_graph(g.ref).unwrap();
+        let rep = promote_stack_slots_to_ssa(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert(rep.slots_promoted >= 2u32);
+        std.panic.assert_eq(count_live_op(g.ref, .stack_slot), 0usize);
+        std.panic.assert_eq(count_live_op(g.ref, .mem_load), 0usize);
+        std.panic.assert_eq(count_live_op(g.ref, .mem_store), 0usize);
+    }
+
+    -- Mode 2: `?T` / `!E T` tagged composite using `enum_tag_get` at offset 0 (width 1) + payload at offset 8 (width 8).
+    var g2 = FlowGraph.new(tests.test_phys_key(952u32), SymId.empty);
+    let p_tag = g2.alloc_region_arg_val().unwrap();
+    let p_val = g2.alloc_region_arg_val().unwrap();
+    let root2 = region(g2.ref, .fn_region, null, [p_tag.raw_u32(), p_val.raw_u32()].as_slice());
+    g2.root_region = root2;
+    let opt_slot = inline_node(g2.ref, root2, .stack_slot, u64_ty, 16u64);
+    let st_tag =
+        stateful_node(
+            g2.ref,
+            root2,
+            .mem_store,
+            unit_ty,
+            [value(opt_slot), p_tag].as_slice(),
+            io.as_slice(),
+            Slice<TypeId>.empty(),
+            io.as_slice(),
+            [0u32, 1u32].as_slice(),
+        );
+    let st_pay =
+        stateful_node(
+            g2.ref,
+            root2,
+            .mem_store,
+            unit_ty,
+            [value(opt_slot), p_val].as_slice(),
+            io.as_slice(),
+            Slice<TypeId>.empty(),
+            io.as_slice(),
+            [8u32, 8u32].as_slice(),
+        );
+    let rd_tag =
+        stateful_node(
+            g2.ref,
+            root2,
+            .enum_tag_get,
+            u8_ty,
+            [value(opt_slot)].as_slice(),
+            io.as_slice(),
+            [u8_ty].as_slice(),
+            io.as_slice(),
+            [0u32, 1u32, 1u32].as_slice(),
+        );
+    let rd_pay =
+        stateful_node(
+            g2.ref,
+            root2,
+            .field_get,
+            u64_ty,
+            [value(opt_slot)].as_slice(),
+            io.as_slice(),
+            [u64_ty].as_slice(),
+            io.as_slice(),
+            [1u32, 8u32, 8u32, 1u32].as_slice(),
+        );
+    set_region_states(
+        g2.ref,
+        root2,
+        null,
+        io_w.as_slice(),
+        io_w.as_slice(),
+        [opt_slot.raw_u32(), st_tag.raw_u32(), st_pay.raw_u32(), rd_tag.raw_u32(), rd_pay.raw_u32()]
+            .as_slice(),
+        [value(rd_pay).raw_u32()].as_slice(),
+    );
+    verify_flow_graph(g2.ref).unwrap();
+    let rep2 = promote_stack_slots_to_ssa(g2.ref).unwrap();
+    verify_flow_graph(g2.ref).unwrap();
+    std.panic.assert(rep2.slots_promoted >= 2u32);
+    std.panic.assert_eq(count_live_op(g2.ref, .stack_slot), 0usize);
+    std.panic.assert_eq(count_live_op(g2.ref, .enum_tag_get), 0usize);
+    std.panic.assert_eq(count_live_op(g2.ref, .field_get), 0usize);
+}
+
+test sroa_rejects_escaping_overlapping_volatile_and_catch_slots {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let io = [StateChainId.root_io];
+    let io_w = [StateChainId.root_io.raw_u32()];
+
+    -- Mode 0: Escaping slot returned directly from root region
+    -- Mode 1: Overlapping mixed-width alias (u64 @ 0 and u32 @ 4)
+    -- Mode 2: Volatile field store
+    for mode in 0usize..3usize {
+        var g = FlowGraph.new(tests.test_phys_key(955u32 + mode.as(u32)), SymId.empty);
+        let arg = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [arg.raw_u32()].as_slice());
+        g.root_region = root;
+        let slot = inline_node(g.ref, root, .stack_slot, u64_ty, 16u64);
+        let st0 =
+            stateful_node(
+                g.ref,
+                root,
+                .mem_store,
+                unit_ty,
+                [value(slot), arg].as_slice(),
+                io.as_slice(),
+                Slice<TypeId>.empty(),
+                io.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+        if mode == 2usize {
+            var sh = g.hot_row(st0).unwrap();
+            sh.flags.is_volatile = true;
+            tests.expect_flow_void(g.try_update_hot_row(st0, sh));
+        }
+        let ld0 = if mode == 1usize {
+            stateful_node(
+                g.ref,
+                root,
+                .mem_load,
+                u32_ty,
+                [value(slot)].as_slice(),
+                io.as_slice(),
+                [u32_ty].as_slice(),
+                io.as_slice(),
+                [4u32, 4u32].as_slice(),
+            )
+        } else {
+            stateful_node(
+                g.ref,
+                root,
+                .mem_load,
+                u64_ty,
+                [value(slot)].as_slice(),
+                io.as_slice(),
+                [u64_ty].as_slice(),
+                io.as_slice(),
+                [0u32, 8u32].as_slice(),
+            )
+        }
+        let res_v = if mode == 0usize { value(slot) } else { value(ld0) }
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [slot.raw_u32(), st0.raw_u32(), ld0.raw_u32()].as_slice(),
+            [res_v.raw_u32()].as_slice(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let rep = promote_stack_slots_to_ssa(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(rep.slots_promoted, 0u32);
+        std.panic.assert_eq(count_live_op(g.ref, .stack_slot), 1usize);
+    }
+}
+
+-- ============================================================================
+-- 2. Dominated Range Propagation, Memory-Chain-Aware Reloaded `len`, and
+--    Checked-Arithmetic Elision
+-- ============================================================================
+test dominated_bce_mem_chain_aware_reload_and_transitive_range {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let bool_ty = tests.test_type_bool(pool.ref);
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let io = [StateChainId.root_io];
+    let io_w = [StateChainId.root_io.raw_u32()];
+
+    -- Mode 0 (positive): Reloaded `len` across a write to a non-escaping disjoint `stack_slot`
+    --   => second `idx < len2` folds to constant `1`.
+    -- Mode 1 (negative): Reloaded `len` across a MAY-ALIAS write to `slice_ptr + 8`
+    --   => second `idx < len2` MUST NOT fold.
+    for mode in 0usize..2usize {
+        var g = FlowGraph.new(tests.test_phys_key(960u32 + mode.as(u32)), SymId.empty);
+        let slice_ptr = g.alloc_region_arg_val().unwrap();
+        let idx = g.alloc_region_arg_val().unwrap();
+        let val = g.alloc_region_arg_val().unwrap();
+        let root =
+            region(g.ref, .fn_region, null, [slice_ptr.raw_u32(), idx.raw_u32(), val.raw_u32()].as_slice());
+        g.root_region = root;
+        let pass = region(g.ref, .gamma, root, Slice<u32>.empty());
+        let fail = region(g.ref, .gamma, root, Slice<u32>.empty());
+        let other_slot = inline_node(g.ref, root, .stack_slot, u64_ty, 8u64);
+
+        let len1 =
+            stateful_node(
+                g.ref,
+                root,
+                .mem_load,
+                u64_ty,
+                [slice_ptr].as_slice(),
+                io.as_slice(),
+                [u64_ty].as_slice(),
+                io.as_slice(),
+                [8u32, 8u32].as_slice(),
+            );
+        let cmp1 =
+            node(
+                g.ref,
+                root,
+                .scalar_cmp,
+                bool_ty,
+                [idx, value(len1)].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+        let trap =
+            action(g.ref, fail, .runtime_trap, unit_ty, Slice<FlowValId>.empty(), Slice<u32>.empty());
+        let guard1 =
+            action(
+                g.ref,
+                root,
+                .gamma_branch,
+                unit_ty,
+                [value(cmp1)].as_slice(),
+                [pass.raw_u32(), fail.raw_u32()].as_slice(),
+            );
+
+        let write_base = if mode == 0usize { value(other_slot) } else { slice_ptr }
+        let write_off = if mode == 0usize { 0u32 } else { 8u32 }
+        let inter_write =
+            stateful_node(
+                g.ref,
+                root,
+                .mem_store,
+                unit_ty,
+                [write_base, val].as_slice(),
+                io.as_slice(),
+                Slice<TypeId>.empty(),
+                io.as_slice(),
+                [write_off, 8u32].as_slice(),
+            );
+        let len2 =
+            stateful_node(
+                g.ref,
+                root,
+                .mem_load,
+                u64_ty,
+                [slice_ptr].as_slice(),
+                io.as_slice(),
+                [u64_ty].as_slice(),
+                io.as_slice(),
+                [8u32, 8u32].as_slice(),
+            );
+        let cmp2 =
+            node(
+                g.ref,
+                root,
+                .scalar_cmp,
+                bool_ty,
+                [idx, value(len2)].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+
+        set_region_states(
+            g.ref,
+            pass,
+            guard1,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            Slice<u32>.empty(),
+            Slice<u32>.empty(),
+        );
+        set_region_states(
+            g.ref,
+            fail,
+            guard1,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [trap.raw_u32()].as_slice(),
+            Slice<u32>.empty(),
+        );
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [
+                other_slot.raw_u32(),
+                len1.raw_u32(),
+                cmp1.raw_u32(),
+                guard1.raw_u32(),
+                inter_write.raw_u32(),
+                len2.raw_u32(),
+                cmp2.raw_u32(),
+            ]
+                .as_slice(),
+            [value(cmp2).raw_u32()].as_slice(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let _ = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+
+        let cmp2_hot = g.hot_row(cmp2).unwrap();
+        if mode == 0usize {
+            std.panic.assert_eq(cmp2_hot.op, FlowOpKind.const_int);
+            std.panic.assert_eq(cmp2_hot.data, 1u64);
+        } else {
+            std.panic.assert_eq(cmp2_hot.op, FlowOpKind.scalar_cmp);
+        }
+    }
+
+    -- Mode 2 (positive): 2-hop transitive unsigned range (`idx < mid` && `mid <= len` => `idx < len`)
+    -- plus constant bound weakening (`idx < 10` => `idx < 20`).
+    var g2 = FlowGraph.new(tests.test_phys_key(962u32), SymId.empty);
+    let idx = g2.alloc_region_arg_val().unwrap();
+    let mid = g2.alloc_region_arg_val().unwrap();
+    let len = g2.alloc_region_arg_val().unwrap();
+    let root2 = region(g2.ref, .fn_region, null, [idx.raw_u32(), mid.raw_u32(), len.raw_u32()].as_slice());
+    g2.root_region = root2;
+    let c10 = inline_node(g2.ref, root2, .const_int, u64_ty, 10u64);
+    let c20 = inline_node(g2.ref, root2, .const_int, u64_ty, 20u64);
+
+    let p1 = region(g2.ref, .gamma, root2, Slice<u32>.empty());
+    let f1 = region(g2.ref, .gamma, root2, Slice<u32>.empty());
+    let cmp_a =
+        node(
+            g2.ref,
+            root2,
+            .scalar_cmp,
+            bool_ty,
+            [idx, mid].as_slice(),
+            [FlowCmpKind.ult.code()].as_slice(),
+        );
+    let t1 = action(g2.ref, f1, .runtime_trap, unit_ty, Slice<FlowValId>.empty(), Slice<u32>.empty());
+    let g_a =
+        action(
+            g2.ref,
+            root2,
+            .gamma_branch,
+            unit_ty,
+            [value(cmp_a)].as_slice(),
+            [p1.raw_u32(), f1.raw_u32()].as_slice(),
+        );
+
+    let p2 = region(g2.ref, .gamma, root2, Slice<u32>.empty());
+    let f2 = region(g2.ref, .gamma, root2, Slice<u32>.empty());
+    let cmp_b =
+        node(
+            g2.ref,
+            root2,
+            .scalar_cmp,
+            bool_ty,
+            [mid, len].as_slice(),
+            [FlowCmpKind.ule.code()].as_slice(),
+        );
+    let t2 = action(g2.ref, f2, .runtime_trap, unit_ty, Slice<FlowValId>.empty(), Slice<u32>.empty());
+    let g_b =
+        action(
+            g2.ref,
+            root2,
+            .gamma_branch,
+            unit_ty,
+            [value(cmp_b)].as_slice(),
+            [p2.raw_u32(), f2.raw_u32()].as_slice(),
+        );
+
+    let p3 = region(g2.ref, .gamma, root2, Slice<u32>.empty());
+    let f3 = region(g2.ref, .gamma, root2, Slice<u32>.empty());
+    let cmp_c =
+        node(
+            g2.ref,
+            root2,
+            .scalar_cmp,
+            bool_ty,
+            [idx, value(c10)].as_slice(),
+            [FlowCmpKind.ult.code()].as_slice(),
+        );
+    let t3 = action(g2.ref, f3, .runtime_trap, unit_ty, Slice<FlowValId>.empty(), Slice<u32>.empty());
+    let g_c =
+        action(
+            g2.ref,
+            root2,
+            .gamma_branch,
+            unit_ty,
+            [value(cmp_c)].as_slice(),
+            [p3.raw_u32(), f3.raw_u32()].as_slice(),
+        );
+
+    let q_trans =
+        node(
+            g2.ref,
+            root2,
+            .scalar_cmp,
+            bool_ty,
+            [idx, len].as_slice(),
+            [FlowCmpKind.ult.code()].as_slice(),
+        );
+    let q_const =
+        node(
+            g2.ref,
+            root2,
+            .scalar_cmp,
+            bool_ty,
+            [idx, value(c20)].as_slice(),
+            [FlowCmpKind.ult.code()].as_slice(),
+        );
+    let both =
+        node(
+            g2.ref,
+            root2,
+            .bool_logic,
+            bool_ty,
+            [value(q_trans), value(q_const)].as_slice(),
+            [1u32].as_slice(),
+        );
+
+    set_region_states(
+        g2.ref,
+        p1,
+        g_a,
+        io_w.as_slice(),
+        io_w.as_slice(),
+        Slice<u32>.empty(),
+        Slice<u32>.empty(),
+    );
+    set_region_states(
+        g2.ref,
+        f1,
+        g_a,
+        io_w.as_slice(),
+        io_w.as_slice(),
+        [t1.raw_u32()].as_slice(),
+        Slice<u32>.empty(),
+    );
+    set_region_states(
+        g2.ref,
+        p2,
+        g_b,
+        io_w.as_slice(),
+        io_w.as_slice(),
+        Slice<u32>.empty(),
+        Slice<u32>.empty(),
+    );
+    set_region_states(
+        g2.ref,
+        f2,
+        g_b,
+        io_w.as_slice(),
+        io_w.as_slice(),
+        [t2.raw_u32()].as_slice(),
+        Slice<u32>.empty(),
+    );
+    set_region_states(
+        g2.ref,
+        p3,
+        g_c,
+        io_w.as_slice(),
+        io_w.as_slice(),
+        Slice<u32>.empty(),
+        Slice<u32>.empty(),
+    );
+    set_region_states(
+        g2.ref,
+        f3,
+        g_c,
+        io_w.as_slice(),
+        io_w.as_slice(),
+        [t3.raw_u32()].as_slice(),
+        Slice<u32>.empty(),
+    );
+    set_region_states(
+        g2.ref,
+        root2,
+        null,
+        io_w.as_slice(),
+        io_w.as_slice(),
+        [
+            c10.raw_u32(),
+            c20.raw_u32(),
+            cmp_a.raw_u32(),
+            g_a.raw_u32(),
+            cmp_b.raw_u32(),
+            g_b.raw_u32(),
+            cmp_c.raw_u32(),
+            g_c.raw_u32(),
+            q_trans.raw_u32(),
+            q_const.raw_u32(),
+            both.raw_u32(),
+        ]
+            .as_slice(),
+        [value(both).raw_u32()].as_slice(),
+    );
+    verify_flow_graph(g2.ref).unwrap();
+    let _ = run_flow_sccp_and_copy_prop(g2.ref, SccpConfig.DEFAULT).unwrap();
+    verify_flow_graph(g2.ref).unwrap();
+    std.panic.assert_eq(g2.hot_row(q_trans).unwrap().op, FlowOpKind.const_int);
+    std.panic.assert_eq(g2.hot_row(q_trans).unwrap().data, 1u64);
+    std.panic.assert_eq(g2.hot_row(q_const).unwrap().op, FlowOpKind.const_int);
+    std.panic.assert_eq(g2.hot_row(q_const).unwrap().data, 1u64);
+}
+
+test dominated_checked_arith_elision_and_unproven_preservation {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let bool_ty = tests.test_type_bool(pool.ref);
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let io_w = [StateChainId.root_io.raw_u32()];
+
+    -- Mode 0 (positive): guarded by `idx <u len` => `idx +checked 1` and `len -checked idx` elided!
+    -- Mode 1 (negative): guarded only by `idx <=u len` => `idx +checked 1` MUST stay `checked_trap`!
+    for mode in 0usize..2usize {
+        var g = FlowGraph.new(tests.test_phys_key(964u32 + mode.as(u32)), SymId.empty);
+        let idx = g.alloc_region_arg_val().unwrap();
+        let len = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [idx.raw_u32(), len.raw_u32()].as_slice());
+        g.root_region = root;
+        let pass = region(g.ref, .gamma, root, Slice<u32>.empty());
+        let fail = region(g.ref, .gamma, root, Slice<u32>.empty());
+        let c1 = inline_node(g.ref, root, .const_int, u64_ty, 1u64);
+        let rel = if mode == 0usize { FlowCmpKind.ult } else { FlowCmpKind.ule }
+        let cmp = node(g.ref, root, .scalar_cmp, bool_ty, [idx, len].as_slice(), [rel.code()].as_slice());
+        let trap =
+            action(g.ref, fail, .runtime_trap, unit_ty, Slice<FlowValId>.empty(), Slice<u32>.empty());
+        let guard =
+            action(
+                g.ref,
+                root,
+                .gamma_branch,
+                unit_ty,
+                [value(cmp)].as_slice(),
+                [pass.raw_u32(), fail.raw_u32()].as_slice(),
+            );
+        let add1 =
+            checked_node(
+                g.ref,
+                root,
+                .int_binary,
+                u64_ty,
+                [idx, value(c1)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.checked_trap.code()].as_slice(),
+            );
+        let sub_rem =
+            checked_node(
+                g.ref,
+                root,
+                .int_binary,
+                u64_ty,
+                [len, idx].as_slice(),
+                [FlowIntBinOp.int_sub.code(), OverflowMode.checked_trap.code()].as_slice(),
+            );
+        let sum =
+            node(
+                g.ref,
+                root,
+                .int_binary,
+                u64_ty,
+                [value(add1), value(sub_rem)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+
+        set_region_states(
+            g.ref,
+            pass,
+            guard,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            Slice<u32>.empty(),
+            Slice<u32>.empty(),
+        );
+        set_region_states(
+            g.ref,
+            fail,
+            guard,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [trap.raw_u32()].as_slice(),
+            Slice<u32>.empty(),
+        );
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [c1.raw_u32(), cmp.raw_u32(), guard.raw_u32(), add1.raw_u32(), sub_rem.raw_u32(), sum.raw_u32()]
+                .as_slice(),
+            [value(sum).raw_u32()].as_slice(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let _ = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+
+        let add1_hot = g.hot_row(add1).unwrap();
+        let add1_ov = g.packet_aux(g.decode_packet(add1).unwrap(), 1usize).unwrap();
+        let sub_hot = g.hot_row(sub_rem).unwrap();
+        let sub_ov = g.packet_aux(g.decode_packet(sub_rem).unwrap(), 1usize).unwrap();
+
+        -- `len - idx` is safe under both `idx < len` and `idx <= len`.
+        std.panic.assert(sub_hot.flags.no_trap);
+        std.panic.assert_eq(sub_ov, OverflowMode.elided_proven.code());
+        if mode == 0usize {
+            std.panic.assert(add1_hot.flags.no_trap);
+            std.panic.assert_eq(add1_ov, OverflowMode.elided_proven.code());
+        } else {
+            std.panic.assert(not add1_hot.flags.no_trap);
+            std.panic.assert_eq(add1_ov, OverflowMode.checked_trap.code());
+        }
+    }
+}
+
+-- ============================================================================
+-- 3. Loop-Level IV Bounds Guard Hoisting (Read-Only Direct Hoist + Write
+--    Loop Versioning Unlocking `auto_vectorize_loops`)
+-- ============================================================================
+test loop_guard_hoisting_readonly_and_versioned_write_unlocks_vectorize {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let bool_ty = tests.test_type_bool(pool.ref);
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+
+    -- Mode 0: Read-only loop `sum += src[i]` with in-loop `if !(i < len) { trap }` -> Mode 1 direct hoist
+    -- Mode 1: Write-containing copy loop `dst[i] = src[i]` with in-loop `if !(i < len) { trap }`
+    --         -> Mode 2 sound Loop Versioning -> immediately unlocks 64B AVX2 `auto_vectorize_loops`!
+    for mode in 0usize..2usize {
+        var g = FlowGraph.new(tests.test_phys_key(970u32 + mode.as(u32)), SymId.empty);
+        let c_src = g.try_push_state_chain(StateChainKind.mem_disjoint(1u32)).unwrap();
+        let c_dst = g.try_push_state_chain(StateChainKind.mem_disjoint(2u32)).unwrap();
+        let io = StateChainId.root_io;
+        let all_st = [io, c_src, c_dst];
+        let all_st_w = [io.raw_u32(), c_src.raw_u32(), c_dst.raw_u32()];
+        let io_arr = [io];
+        let io_w = [io.raw_u32()];
+
+        let src = g.alloc_region_arg_val().unwrap();
+        let dst = g.alloc_region_arg_val().unwrap();
+        let n = g.alloc_region_arg_val().unwrap();
+        let len = g.alloc_region_arg_val().unwrap();
+        let iv = g.alloc_region_arg_val().unwrap();
+        let acc = g.alloc_region_arg_val().unwrap();
+        let root =
+            region(
+                g.ref,
+                .fn_region,
+                null,
+                [src.raw_u32(), dst.raw_u32(), n.raw_u32(), len.raw_u32()].as_slice(),
+            );
+        g.root_region = root;
+        let body = if mode == 0usize {
+            region(g.ref, .theta, root, [iv.raw_u32(), acc.raw_u32()].as_slice())
+        } else {
+            region(g.ref, .theta, root, [iv.raw_u32()].as_slice())
+        }
+        let pass = region(g.ref, .gamma, body, Slice<u32>.empty());
+        let fail = region(g.ref, .gamma, body, Slice<u32>.empty());
+
+        let c0 = inline_node(g.ref, root, .const_int, u64_ty, 0u64);
+        let c1 = inline_node(g.ref, root, .const_int, u64_ty, 1u64);
+
+        let bcmp =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                bool_ty,
+                [iv, len].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+        let trap =
+            action(g.ref, fail, .runtime_trap, unit_ty, Slice<FlowValId>.empty(), Slice<u32>.empty());
+        let bguard =
+            action(
+                g.ref,
+                body,
+                .gamma_branch,
+                unit_ty,
+                [value(bcmp)].as_slice(),
+                [pass.raw_u32(), fail.raw_u32()].as_slice(),
+            );
+        let sptr = node(g.ref, body, .ptr_elem, u64_ty, [src, iv].as_slice(), [8u32, 0u32].as_slice());
+        let sld =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_load,
+                u64_ty,
+                [value(sptr)].as_slice(),
+                [c_src].as_slice(),
+                [u64_ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [0u32, 8u32].as_slice(),
+            );
+        let iv_next =
+            checked_node(
+                g.ref,
+                body,
+                .int_binary,
+                u64_ty,
+                [iv, value(c1)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.checked_trap.code()].as_slice(),
+            );
+        let lcond =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                bool_ty,
+                [value(iv_next), n].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+
+        set_region_states(
+            g.ref,
+            pass,
+            bguard,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            Slice<u32>.empty(),
+            Slice<u32>.empty(),
+        );
+        set_region_states(
+            g.ref,
+            fail,
+            bguard,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [trap.raw_u32()].as_slice(),
+            Slice<u32>.empty(),
+        );
+
+        if mode == 0usize {
+            let acc_next =
+                node(
+                    g.ref,
+                    body,
+                    .int_binary,
+                    u64_ty,
+                    [acc, value(sld)].as_slice(),
+                    [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+                );
+            let theta =
+                stateful_node(
+                    g.ref,
+                    root,
+                    .theta_loop,
+                    u64_ty,
+                    [value(c0), value(c0)].as_slice(),
+                    all_st.as_slice(),
+                    [u64_ty, u64_ty].as_slice(),
+                    all_st.as_slice(),
+                    [body.raw_u32(), 2u32].as_slice(),
+                );
+            set_region_states(
+                g.ref,
+                body,
+                theta,
+                all_st_w.as_slice(),
+                all_st_w.as_slice(),
+                [
+                    bcmp.raw_u32(),
+                    bguard.raw_u32(),
+                    sptr.raw_u32(),
+                    sld.raw_u32(),
+                    acc_next.raw_u32(),
+                    iv_next.raw_u32(),
+                    lcond.raw_u32(),
+                ]
+                    .as_slice(),
+                [value(lcond).raw_u32(), value(iv_next).raw_u32(), value(acc_next).raw_u32()].as_slice(),
+            );
+            set_region_states(
+                g.ref,
+                root,
+                null,
+                all_st_w.as_slice(),
+                all_st_w.as_slice(),
+                [c0.raw_u32(), c1.raw_u32(), theta.raw_u32()].as_slice(),
+                [value(theta).raw_u32()].as_slice(),
+            );
+            verify_flow_graph(g.ref).unwrap();
+            let hrep = hoist_loop_invariants_with_lospre(g.ref, LospreConfig.X86_64_DEFAULT, 0u16).unwrap();
+            verify_flow_graph(g.ref).unwrap();
+            std.panic.assert(hrep.bounds_guards_hoisted >= 1u32);
+
+            -- In-loop guard eliminated; single pre-loop guard added in root.
+            std.panic.assert_eq(count_live_op_in_region(g.ref, body, .gamma_branch), 0usize);
+            std.panic.assert_eq(count_live_op_in_region(g.ref, root, .gamma_branch), 1usize);
+        } else {
+            let dptr = node(g.ref, body, .ptr_elem, u64_ty, [dst, iv].as_slice(), [8u32, 0u32].as_slice());
+            let dst_st =
+                stateful_node(
+                    g.ref,
+                    body,
+                    .mem_store,
+                    unit_ty,
+                    [value(dptr), value(sld)].as_slice(),
+                    [c_dst].as_slice(),
+                    Slice<TypeId>.empty(),
+                    [c_dst].as_slice(),
+                    [0u32, 8u32].as_slice(),
+                );
+            let theta =
+                stateful_node(
+                    g.ref,
+                    root,
+                    .theta_loop,
+                    u64_ty,
+                    [value(c0)].as_slice(),
+                    all_st.as_slice(),
+                    [u64_ty].as_slice(),
+                    all_st.as_slice(),
+                    [body.raw_u32(), 1u32].as_slice(),
+                );
+            set_region_states(
+                g.ref,
+                body,
+                theta,
+                all_st_w.as_slice(),
+                all_st_w.as_slice(),
+                [
+                    bcmp.raw_u32(),
+                    bguard.raw_u32(),
+                    sptr.raw_u32(),
+                    sld.raw_u32(),
+                    dptr.raw_u32(),
+                    dst_st.raw_u32(),
+                    iv_next.raw_u32(),
+                    lcond.raw_u32(),
+                ]
+                    .as_slice(),
+                [value(lcond).raw_u32(), value(iv_next).raw_u32()].as_slice(),
+            );
+            set_region_states(
+                g.ref,
+                root,
+                null,
+                all_st_w.as_slice(),
+                all_st_w.as_slice(),
+                [c0.raw_u32(), c1.raw_u32(), theta.raw_u32()].as_slice(),
+                [value(theta).raw_u32()].as_slice(),
+            );
+            verify_flow_graph(g.ref).unwrap();
+
+            -- Before hoisting: in-loop guard prevents auto-vectorization.
+            let vrep_before = auto_vectorize_loops(g.ref).unwrap();
+            std.panic.assert_eq(vrep_before.loops_vectorized, 0u32);
+
+            -- Hoist emits sound Loop Versioning (`gamma_branch` with guardless fast theta + slow theta).
+            let hrep = hoist_loop_invariants_with_lospre(g.ref, LospreConfig.X86_64_DEFAULT, 0u16).unwrap();
+            verify_flow_graph(g.ref).unwrap();
+            std.panic.assert(hrep.bounds_guards_hoisted >= 1u32);
+            std.panic.assert_eq(g.hot_row(theta).unwrap().op, FlowOpKind.gamma_branch);
+            std.panic.assert_eq(count_live_op(g.ref, .theta_loop), 2usize);
+
+            -- Now `auto_vectorize_loops` immediately vectorizes the guardless fast-path theta!
+            let vrep_after = auto_vectorize_loops(g.ref).unwrap();
+            verify_flow_graph(g.ref).unwrap();
+            std.panic.assert(vrep_after.loops_vectorized >= 1u32);
+            std.panic.assert(count_live_op(g.ref, .simd_mem) >= 4usize);
+        }
+    }
+}
+
+-- ============================================================================
+-- 4. HO-DOSL Disjoint/Readonly Chain Refinement & `mem_accesses_separated`
+-- ============================================================================
+test ho_dosl_refines_const_addr_and_nonescaping_slots_rejects_escaped {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+
+    var g = FlowGraph.new(tests.test_phys_key(975u32), SymId.empty);
+    let shared = g.try_push_state_chain(StateChainKind.mem_disjoint(0u32)).unwrap();
+    let sh_arr = [shared];
+    let sh_w = [shared.raw_u32()];
+
+    let ext_ptr = g.alloc_region_arg_val().unwrap();
+    let v_in = g.alloc_region_arg_val().unwrap();
+    let root = region(g.ref, .fn_region, null, [ext_ptr.raw_u32(), v_in.raw_u32()].as_slice());
+    g.root_region = root;
+
+    let c_addr = inline_node(g.ref, root, .const_addr, u64_ty, 7u64);
+    let slot_a = inline_node(g.ref, root, .stack_slot, u64_ty, 16u64);
+    let slot_b = inline_node(g.ref, root, .stack_slot, u64_ty, 16u64);
+    let slot_esc = inline_node(g.ref, root, .stack_slot, u64_ty, 16u64);
+
+    let ld_const =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_load,
+            u64_ty,
+            [value(c_addr)].as_slice(),
+            sh_arr.as_slice(),
+            [u64_ty].as_slice(),
+            Slice<StateChainId>.empty(),
+            [0u32, 8u32].as_slice(),
+        );
+    let st_a0 =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_store,
+            unit_ty,
+            [value(slot_a), v_in].as_slice(),
+            sh_arr.as_slice(),
+            Slice<TypeId>.empty(),
+            sh_arr.as_slice(),
+            [0u32, 8u32].as_slice(),
+        );
+    let st_a8 =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_store,
+            unit_ty,
+            [value(slot_a), value(ld_const)].as_slice(),
+            sh_arr.as_slice(),
+            Slice<TypeId>.empty(),
+            sh_arr.as_slice(),
+            [8u32, 8u32].as_slice(),
+        );
+    let st_b0 =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_store,
+            unit_ty,
+            [value(slot_b), v_in].as_slice(),
+            sh_arr.as_slice(),
+            Slice<TypeId>.empty(),
+            sh_arr.as_slice(),
+            [0u32, 8u32].as_slice(),
+        );
+    let st_esc =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_store,
+            unit_ty,
+            [value(slot_esc), v_in].as_slice(),
+            sh_arr.as_slice(),
+            Slice<TypeId>.empty(),
+            sh_arr.as_slice(),
+            [0u32, 8u32].as_slice(),
+        );
+    let st_ext0 =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_store,
+            unit_ty,
+            [ext_ptr, v_in].as_slice(),
+            sh_arr.as_slice(),
+            Slice<TypeId>.empty(),
+            sh_arr.as_slice(),
+            [0u32, 8u32].as_slice(),
+        );
+    let st_ext4 =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_store,
+            unit_ty,
+            [ext_ptr, v_in].as_slice(),
+            sh_arr.as_slice(),
+            Slice<TypeId>.empty(),
+            sh_arr.as_slice(),
+            [4u32, 8u32].as_slice(),
+        );
+    let st_ext8 =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_store,
+            unit_ty,
+            [ext_ptr, v_in].as_slice(),
+            sh_arr.as_slice(),
+            Slice<TypeId>.empty(),
+            sh_arr.as_slice(),
+            [8u32, 8u32].as_slice(),
+        );
+
+    -- `slot_esc` escapes as the root region result.
+    set_region_states(
+        g.ref,
+        root,
+        null,
+        sh_w.as_slice(),
+        sh_w.as_slice(),
+        [
+            c_addr.raw_u32(),
+            slot_a.raw_u32(),
+            slot_b.raw_u32(),
+            slot_esc.raw_u32(),
+            ld_const.raw_u32(),
+            st_a0.raw_u32(),
+            st_a8.raw_u32(),
+            st_b0.raw_u32(),
+            st_esc.raw_u32(),
+            st_ext0.raw_u32(),
+            st_ext4.raw_u32(),
+            st_ext8.raw_u32(),
+        ]
+            .as_slice(),
+        [value(slot_esc).raw_u32()].as_slice(),
+    );
+    verify_flow_graph(g.ref).unwrap();
+
+    -- Structural separation checks BEFORE chain refinement:
+    std.panic.assert(is_non_escaping_stack_slot(g.ref, slot_a));
+    std.panic.assert(not is_non_escaping_stack_slot(g.ref, slot_esc));
+    std.panic.assert(mem_accesses_separated(g.ref, st_a0, st_a8));
+    std.panic.assert(mem_accesses_separated(g.ref, st_a0, st_b0));
+    std.panic.assert(mem_accesses_separated(g.ref, st_a0, st_ext0));
+    std.panic.assert(mem_accesses_separated(g.ref, st_ext0, st_ext8));
+
+    -- Negative checks: overlapping range on `ext_ptr` and escaped `slot_esc` vs `ext_ptr`.
+    std.panic.assert(not mem_accesses_separated(g.ref, st_ext0, st_ext4));
+    std.panic.assert(not mem_accesses_separated(g.ref, st_esc, st_ext0));
+
+    -- Run HO-DOSL chain refinement:
+    let refined = refine_ho_dosl_chains(g.ref).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert(refined >= 4u32);
+
+    -- `ld_const` promoted to pure readonly (zero state edge).
+    std.panic.assert(not g.hot_row(ld_const).unwrap().flags.has_state_edge);
+
+    -- `slot_a` and `slot_b` receive distinct `mem_disjoint(k >= 1)` chains; `slot_esc` stays on `shared`.
+    let ch_a = g.packet_state_in(g.decode_packet(st_a0).unwrap(), 0usize).unwrap();
+    let ch_b = g.packet_state_in(g.decode_packet(st_b0).unwrap(), 0usize).unwrap();
+    let ch_esc = g.packet_state_in(g.decode_packet(st_esc).unwrap(), 0usize).unwrap();
+    std.panic.assert(ch_a != shared and ch_b != shared and ch_a != ch_b);
+    std.panic.assert_eq(ch_esc, shared);
+}
+
+-- ============================================================================
+-- 5. 2x64b SLP: `const_float` Splat, 2-Store Bundle, Hoisted `ptr_field` Base,
+--    Disjoint-Offset Interleaving, and Overlapping Alias Rejection
+-- ============================================================================
+test slp_2x64b_float_splat_two_store_and_hoisted_base_plus_alias_reject {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let f64_ty = TypeId.from_term(pool.ref, TermId.ty_f64).unwrap();
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+
+    -- Mode 0: 2-store `2xf64` constant float splat (`dst[0] = 3.5; dst[1] = 3.5`), only 2 stores in region!
+    if true {
+        var g = FlowGraph.new(tests.test_phys_key(980u32), SymId.empty);
+        let ch = g.try_push_state_chain(StateChainKind.mem_disjoint(1u32)).unwrap();
+        let ch_arr = [ch];
+        let ch_w = [ch.raw_u32()];
+        let dst = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [dst.raw_u32()].as_slice());
+        g.root_region = root;
+        let f_35 = inline_node(g.ref, root, .const_float, f64_ty, 0x400C_0000_0000_0000u64);
+        let child = region(g.ref, .seq, root, Slice<u32>.empty());
+        let st0 =
+            stateful_node(
+                g.ref,
+                child,
+                .mem_store,
+                unit_ty,
+                [dst, value(f_35)].as_slice(),
+                ch_arr.as_slice(),
+                Slice<TypeId>.empty(),
+                ch_arr.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+        let st1 =
+            stateful_node(
+                g.ref,
+                child,
+                .mem_store,
+                unit_ty,
+                [dst, value(f_35)].as_slice(),
+                ch_arr.as_slice(),
+                Slice<TypeId>.empty(),
+                ch_arr.as_slice(),
+                [8u32, 8u32].as_slice(),
+            );
+        let seq =
+            stateful_node(
+                g.ref,
+                root,
+                .seq_node,
+                unit_ty,
+                Slice<FlowValId>.empty(),
+                ch_arr.as_slice(),
+                Slice<TypeId>.empty(),
+                ch_arr.as_slice(),
+                [child.raw_u32()].as_slice(),
+            );
+        set_region_states(
+            g.ref,
+            child,
+            seq,
+            ch_w.as_slice(),
+            ch_w.as_slice(),
+            [st0.raw_u32(), st1.raw_u32()].as_slice(),
+            Slice<u32>.empty(),
+        );
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            ch_w.as_slice(),
+            ch_w.as_slice(),
+            [f_35.raw_u32(), seq.raw_u32()].as_slice(),
+            Slice<u32>.empty(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let rep = slp_vectorize_graph(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert(rep.bundles_emitted >= 1u32);
+        std.panic.assert_eq(rep.scalar_stores_bundled, 2u32);
+        std.panic.assert(count_live_op_in_region(g.ref, child, .simd_mem) >= 1usize);
+    }
+
+    -- Mode 1 (positive): 2x64b ALU with `ptr_field` base hoisted to parent + disjoint-offset intervening store
+    -- Mode 2 (negative): 2x64b ALU with overlapping intervening store on same base/offset -> MUST reject!
+    for mode in 1usize..3usize {
+        var g = FlowGraph.new(tests.test_phys_key(980u32 + mode.as(u32)), SymId.empty);
+        let ch = g.try_push_state_chain(StateChainKind.mem_disjoint(0u32)).unwrap();
+        let ch_arr = [ch];
+        let ch_w = [ch.raw_u32()];
+        let base = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [base.raw_u32()].as_slice());
+        g.root_region = root;
+
+        -- Hoisted `ptr_field` projections in parent `root` (`base + 0` and `base + 8` for src, `base + 32` for dst).
+        let src0_p = node(g.ref, root, .ptr_field, u64_ty, [base].as_slice(), [0u32].as_slice());
+        let src1_p = node(g.ref, root, .ptr_field, u64_ty, [base].as_slice(), [8u32].as_slice());
+        let dst_p = node(g.ref, root, .ptr_field, u64_ty, [base].as_slice(), [32u32].as_slice());
+        let c7 = inline_node(g.ref, root, .const_int, u64_ty, 7u64);
+
+        let child = region(g.ref, .seq, root, Slice<u32>.empty());
+        let ld0 =
+            stateful_node(
+                g.ref,
+                child,
+                .mem_load,
+                u64_ty,
+                [value(src0_p)].as_slice(),
+                ch_arr.as_slice(),
+                [u64_ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [0u32, 8u32].as_slice(),
+            );
+
+        -- Intervening store: disjoint offset 64 (mode 1) vs overlapping offset 8 (mode 2)!
+        let inter_off = if mode == 1usize { 64u32 } else { 8u32 }
+        let inter_st =
+            stateful_node(
+                g.ref,
+                child,
+                .mem_store,
+                unit_ty,
+                [base, value(c7)].as_slice(),
+                ch_arr.as_slice(),
+                Slice<TypeId>.empty(),
+                ch_arr.as_slice(),
+                [inter_off, 8u32].as_slice(),
+            );
+        let ld1 =
+            stateful_node(
+                g.ref,
+                child,
+                .mem_load,
+                u64_ty,
+                [value(src1_p)].as_slice(),
+                ch_arr.as_slice(),
+                [u64_ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [0u32, 8u32].as_slice(),
+            );
+        let add0 =
+            node(
+                g.ref,
+                child,
+                .int_binary,
+                u64_ty,
+                [value(ld0), value(c7)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let add1 =
+            node(
+                g.ref,
+                child,
+                .int_binary,
+                u64_ty,
+                [value(ld1), value(c7)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let st0 =
+            stateful_node(
+                g.ref,
+                child,
+                .mem_store,
+                unit_ty,
+                [value(dst_p), value(add0)].as_slice(),
+                ch_arr.as_slice(),
+                Slice<TypeId>.empty(),
+                ch_arr.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+        let st1 =
+            stateful_node(
+                g.ref,
+                child,
+                .mem_store,
+                unit_ty,
+                [value(dst_p), value(add1)].as_slice(),
+                ch_arr.as_slice(),
+                Slice<TypeId>.empty(),
+                ch_arr.as_slice(),
+                [8u32, 8u32].as_slice(),
+            );
+        let seq =
+            stateful_node(
+                g.ref,
+                root,
+                .seq_node,
+                unit_ty,
+                Slice<FlowValId>.empty(),
+                ch_arr.as_slice(),
+                Slice<TypeId>.empty(),
+                ch_arr.as_slice(),
+                [child.raw_u32()].as_slice(),
+            );
+        set_region_states(
+            g.ref,
+            child,
+            seq,
+            ch_w.as_slice(),
+            ch_w.as_slice(),
+            [
+                ld0.raw_u32(),
+                inter_st.raw_u32(),
+                ld1.raw_u32(),
+                add0.raw_u32(),
+                add1.raw_u32(),
+                st0.raw_u32(),
+                st1.raw_u32(),
+            ]
+                .as_slice(),
+            Slice<u32>.empty(),
+        );
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            ch_w.as_slice(),
+            ch_w.as_slice(),
+            [src0_p.raw_u32(), src1_p.raw_u32(), dst_p.raw_u32(), c7.raw_u32(), seq.raw_u32()].as_slice(),
+            Slice<u32>.empty(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let rep = slp_vectorize_graph(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        if mode == 1usize {
+            std.panic.assert(rep.bundles_emitted >= 1u32);
+            std.panic.assert_eq(rep.scalar_stores_bundled, 2u32);
+        } else {
+            std.panic.assert_eq(rep.bundles_emitted, 0u32);
+        }
+    }
+}
+
+-- ============================================================================
+-- 6. FP Vectorize (loop-local `const_float`), 64-bit `min_u` Reduction, and
+--    64B (2x32B) AVX2 Block Copy (with HO-DOSL non-escaping stack_slot)
+-- ============================================================================
+test vectorize_fp_const_float_64b_minmax_and_wide_64b_block_copy {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let f64_ty = TypeId.from_term(pool.ref, TermId.ty_f64).unwrap();
+    let bool_ty = tests.test_type_bool(pool.ref);
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+
+    -- Subtest A: `f64` loop `dst[i] = src[i] * 2.0 + 1.0` with loop-local `const_float` literals
+    if true {
+        var g = FlowGraph.new(tests.test_phys_key(985u32), SymId.empty);
+        let c_src = g.try_push_state_chain(StateChainKind.mem_disjoint(1u32)).unwrap();
+        let c_dst = g.try_push_state_chain(StateChainKind.mem_disjoint(2u32)).unwrap();
+        let st_all = [c_src, c_dst];
+        let st_w = [c_src.raw_u32(), c_dst.raw_u32()];
+
+        let src = g.alloc_region_arg_val().unwrap();
+        let dst = g.alloc_region_arg_val().unwrap();
+        let n = g.alloc_region_arg_val().unwrap();
+        let iv = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [src.raw_u32(), dst.raw_u32(), n.raw_u32()].as_slice());
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, [iv.raw_u32()].as_slice());
+
+        let c0 = inline_node(g.ref, root, .const_int, u64_ty, 0u64);
+        let c1 = inline_node(g.ref, root, .const_int, u64_ty, 1u64);
+
+        -- Loop-local `const_float` nodes inside `body` (`2.0` and `1.0`).
+        let f2 = inline_node(g.ref, body, .const_float, f64_ty, 0x4000_0000_0000_0000u64);
+        let f1 = inline_node(g.ref, body, .const_float, f64_ty, 0x3FF0_0000_0000_0000u64);
+        let sp = node(g.ref, body, .ptr_elem, u64_ty, [src, iv].as_slice(), [8u32, 0u32].as_slice());
+        let ld =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_load,
+                f64_ty,
+                [value(sp)].as_slice(),
+                [c_src].as_slice(),
+                [f64_ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [0u32, 8u32].as_slice(),
+            );
+        let mul =
+            node(
+                g.ref,
+                body,
+                .float_binary,
+                f64_ty,
+                [value(ld), value(f2)].as_slice(),
+                [FlowFloatBinOp.mul.code(), 64u32].as_slice(),
+            );
+        let add =
+            node(
+                g.ref,
+                body,
+                .float_binary,
+                f64_ty,
+                [value(mul), value(f1)].as_slice(),
+                [FlowFloatBinOp.add.code(), 64u32].as_slice(),
+            );
+        let dp = node(g.ref, body, .ptr_elem, u64_ty, [dst, iv].as_slice(), [8u32, 0u32].as_slice());
+        let st =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_store,
+                unit_ty,
+                [value(dp), value(add)].as_slice(),
+                [c_dst].as_slice(),
+                Slice<TypeId>.empty(),
+                [c_dst].as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+        let iv_next =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                u64_ty,
+                [iv, value(c1)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let cond =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                bool_ty,
+                [value(iv_next), n].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+        let theta =
+            stateful_node(
+                g.ref,
+                root,
+                .theta_loop,
+                u64_ty,
+                [value(c0)].as_slice(),
+                st_all.as_slice(),
+                [u64_ty].as_slice(),
+                st_all.as_slice(),
+                [body.raw_u32(), 1u32].as_slice(),
+            );
+        set_region_states(
+            g.ref,
+            body,
+            theta,
+            st_w.as_slice(),
+            st_w.as_slice(),
+            [
+                f2.raw_u32(),
+                f1.raw_u32(),
+                sp.raw_u32(),
+                ld.raw_u32(),
+                mul.raw_u32(),
+                add.raw_u32(),
+                dp.raw_u32(),
+                st.raw_u32(),
+                iv_next.raw_u32(),
+                cond.raw_u32(),
+            ]
+                .as_slice(),
+            [value(cond).raw_u32(), value(iv_next).raw_u32()].as_slice(),
+        );
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            st_w.as_slice(),
+            st_w.as_slice(),
+            [c0.raw_u32(), c1.raw_u32(), theta.raw_u32()].as_slice(),
+            [value(theta).raw_u32()].as_slice(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let rep = auto_vectorize_loops(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(rep.loops_vectorized, 1u32);
+
+        -- Verify both `float_mul` (53) and `float_add` (51) `simd_op` nodes were emitted.
+        var saw_fmul = false;
+        var saw_fadd = false;
+        for i in 0usize..g.node_count() {
+            let id = FlowNodeId.from_index(i).unwrap();
+            let h = g.hot_row(id).unwrap();
+            continue while h.flags.is_dead or h.op != .simd_op;
+            let sub = g.packet_aux(g.decode_packet(id).unwrap(), 0usize).unwrap();
+            if sub == 53u32 {
+                saw_fmul = true;
+            }
+            if sub == 51u32 {
+                saw_fadd = true;
+            }
+        }
+        std.panic.assert(saw_fmul and saw_fadd);
+    }
+
+    -- Subtest B: 64-bit `min_u` reduction loop vectorized (`lane_bits == 64`).
+    if true {
+        var g = FlowGraph.new(tests.test_phys_key(986u32), SymId.empty);
+        let c_src = g.try_push_state_chain(StateChainKind.mem_disjoint(1u32)).unwrap();
+        let st_arr = [c_src];
+        let st_w = [c_src.raw_u32()];
+
+        let src = g.alloc_region_arg_val().unwrap();
+        let n = g.alloc_region_arg_val().unwrap();
+        let init_m = g.alloc_region_arg_val().unwrap();
+        let iv = g.alloc_region_arg_val().unwrap();
+        let acc = g.alloc_region_arg_val().unwrap();
+        let root =
+            region(g.ref, .fn_region, null, [src.raw_u32(), n.raw_u32(), init_m.raw_u32()].as_slice());
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, [iv.raw_u32(), acc.raw_u32()].as_slice());
+        let c0 = inline_node(g.ref, root, .const_int, u64_ty, 0u64);
+        let c1 = inline_node(g.ref, root, .const_int, u64_ty, 1u64);
+        let sp = node(g.ref, body, .ptr_elem, u64_ty, [src, iv].as_slice(), [8u32, 0u32].as_slice());
+        let ld =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_load,
+                u64_ty,
+                [value(sp)].as_slice(),
+                st_arr.as_slice(),
+                [u64_ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [0u32, 8u32].as_slice(),
+            );
+        let lt =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                bool_ty,
+                [value(ld), acc].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+        let mn =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                u64_ty,
+                [value(lt), value(ld), acc].as_slice(),
+                [FlowIntBinOp.cmov_select.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let iv_next =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                u64_ty,
+                [iv, value(c1)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let cond =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                bool_ty,
+                [value(iv_next), n].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+        let theta =
+            stateful_node(
+                g.ref,
+                root,
+                .theta_loop,
+                u64_ty,
+                [value(c0), init_m].as_slice(),
+                st_arr.as_slice(),
+                [u64_ty, u64_ty].as_slice(),
+                st_arr.as_slice(),
+                [body.raw_u32(), 2u32].as_slice(),
+            );
+        set_region_states(
+            g.ref,
+            body,
+            theta,
+            st_w.as_slice(),
+            st_w.as_slice(),
+            [sp.raw_u32(), ld.raw_u32(), lt.raw_u32(), mn.raw_u32(), iv_next.raw_u32(), cond.raw_u32()]
+                .as_slice(),
+            [value(cond).raw_u32(), value(iv_next).raw_u32(), value(mn).raw_u32()].as_slice(),
+        );
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            st_w.as_slice(),
+            st_w.as_slice(),
+            [c0.raw_u32(), c1.raw_u32(), theta.raw_u32()].as_slice(),
+            [value(theta).raw_u32()].as_slice(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let rep = auto_vectorize_loops(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(rep.loops_vectorized, 1u32);
+        std.panic.assert_eq(rep.reductions_vectorized, 1u32);
+    }
+
+    -- Subtest C: Pure `dst[i] = src[i]` block copy using a non-escaping `stack_slot` on `root_io`
+    -- (zero explicit `mem_disjoint` chains!) => HO-DOSL `mem_accesses_separated` proves noalias AND
+    -- AVX2 vectorizes to 64B/iter (2x32B unrolled: `loadu(0)`, `loadu(32)`, `storeu(0)`, `storeu(32)`).
+    if true {
+        var g = FlowGraph.new(tests.test_phys_key(987u32), SymId.empty);
+        let io = [StateChainId.root_io];
+        let io_w = [StateChainId.root_io.raw_u32()];
+        let src = g.alloc_region_arg_val().unwrap();
+        let n = g.alloc_region_arg_val().unwrap();
+        let iv = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [src.raw_u32(), n.raw_u32()].as_slice());
+        g.root_region = root;
+        let dst_slot = inline_node(g.ref, root, .stack_slot, u64_ty, 256u64);
+        let body = region(g.ref, .theta, root, [iv.raw_u32()].as_slice());
+        let c0 = inline_node(g.ref, root, .const_int, u64_ty, 0u64);
+        let c1 = inline_node(g.ref, root, .const_int, u64_ty, 1u64);
+        let sp = node(g.ref, body, .ptr_elem, u64_ty, [src, iv].as_slice(), [8u32, 0u32].as_slice());
+        let ld =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_load,
+                u64_ty,
+                [value(sp)].as_slice(),
+                io.as_slice(),
+                [u64_ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [0u32, 8u32].as_slice(),
+            );
+        let dp =
+            node(g.ref, body, .ptr_elem, u64_ty, [value(dst_slot), iv].as_slice(), [8u32, 0u32].as_slice());
+        let st =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_store,
+                unit_ty,
+                [value(dp), value(ld)].as_slice(),
+                io.as_slice(),
+                Slice<TypeId>.empty(),
+                io.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+        let iv_next =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                u64_ty,
+                [iv, value(c1)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let cond =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                bool_ty,
+                [value(iv_next), n].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+        let theta =
+            stateful_node(
+                g.ref,
+                root,
+                .theta_loop,
+                u64_ty,
+                [value(c0)].as_slice(),
+                io.as_slice(),
+                [u64_ty].as_slice(),
+                io.as_slice(),
+                [body.raw_u32(), 1u32].as_slice(),
+            );
+        set_region_states(
+            g.ref,
+            body,
+            theta,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [sp.raw_u32(), ld.raw_u32(), dp.raw_u32(), st.raw_u32(), iv_next.raw_u32(), cond.raw_u32()]
+                .as_slice(),
+            [value(cond).raw_u32(), value(iv_next).raw_u32()].as_slice(),
+        );
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [dst_slot.raw_u32(), c0.raw_u32(), c1.raw_u32(), theta.raw_u32()].as_slice(),
+            [value(theta).raw_u32()].as_slice(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let rep = auto_vectorize_loops(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(rep.loops_vectorized, 1u32);
+
+        -- Verify 2x32B = 64B/iter emission: 2 loads + 2 stores, including disp == 32i32!
+        var simd_loads: usize = 0usize;
+        var simd_stores: usize = 0usize;
+        var disp32_hits: usize = 0usize;
+        for i in 0usize..g.node_count() {
+            let id = FlowNodeId.from_index(i).unwrap();
+            let h = g.hot_row(id).unwrap();
+            continue while h.flags.is_dead or h.op != .simd_mem;
+            let pkt = g.decode_packet(id).unwrap();
+            let mode = SimdMemMode.decode(g.packet_aux(pkt, 0usize).unwrap()).unwrap();
+            let disp = g.packet_aux(pkt, 2usize).unwrap()'bitvec.as(i32);
+            if mode.is_store() {
+                simd_stores += 1usize;
+            } else {
+                simd_loads += 1usize;
+            }
+            if disp == 32i32 {
+                disp32_hits += 1usize;
+            }
+        }
+        std.panic.assert_eq(simd_loads, 2usize);
+        std.panic.assert_eq(simd_stores, 2usize);
+        std.panic.assert_eq(disp32_hits, 2usize);
+    }
+}
+
+-- ============================================================================
+-- 7. Loop Strength Reduction (`stride.fl`): Small Non-SIB Strides, Signed `i64`
+--    IV, Secondary Affine Offset `iv + c`, Nested Branch Arms, & SIB Rejection
+-- ============================================================================
+test lsr_non_sib_small_strides_signed_iv_offset_and_branch_arm {
+    var pool = SemanticPool.new();
+    let i64_ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let bool_ty = tests.test_type_bool(pool.ref);
+    let io = [StateChainId.root_io];
+    let io_w = [StateChainId.root_io.raw_u32()];
+
+    -- Mode 0 (positive): signed `i64` IV with non-SIB `scale == 3` (`ptr_elem(base, iv, 3, 0)` and
+    --   `ptr_elem(base, iv + 1, 3, 2)` inside a nested `gamma_branch` arm) + second stride `scale == 24`.
+    if true {
+        var g = FlowGraph.new(tests.test_phys_key(990u32), SymId.empty);
+        let base_a = g.alloc_region_arg_val().unwrap();
+        let base_b = g.alloc_region_arg_val().unwrap();
+        let flag = g.alloc_region_arg_val().unwrap();
+        let n = g.alloc_region_arg_val().unwrap();
+        let iv = g.alloc_region_arg_val().unwrap();
+        let root =
+            region(
+                g.ref,
+                .fn_region,
+                null,
+                [base_a.raw_u32(), base_b.raw_u32(), flag.raw_u32(), n.raw_u32()].as_slice(),
+            );
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, [iv.raw_u32()].as_slice());
+        let yes_arm = region(g.ref, .gamma, body, Slice<u32>.empty());
+        let no_arm = region(g.ref, .gamma, body, Slice<u32>.empty());
+
+        let c0 = inline_node(g.ref, root, .const_int, i64_ty, 0u64);
+        let c1 = inline_node(g.ref, root, .const_int, i64_ty, 1u64);
+
+        let p_a0 = node(g.ref, body, .ptr_elem, u64_ty, [base_a, iv].as_slice(), [3u32, 0u32].as_slice());
+        let iv_plus1 =
+            node(
+                g.ref,
+                yes_arm,
+                .int_binary,
+                i64_ty,
+                [iv, value(c1)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let p_a1 =
+            node(
+                g.ref,
+                yes_arm,
+                .ptr_elem,
+                u64_ty,
+                [base_a, value(iv_plus1)].as_slice(),
+                [3u32, 2u32].as_slice(),
+            );
+        let p_b = node(g.ref, body, .ptr_elem, u64_ty, [base_b, iv].as_slice(), [24u32, 0u32].as_slice());
+        let gbr =
+            node(
+                g.ref,
+                body,
+                .gamma_branch,
+                u64_ty,
+                [flag].as_slice(),
+                [yes_arm.raw_u32(), no_arm.raw_u32()].as_slice(),
+            );
+        let iv_next =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                i64_ty,
+                [iv, value(c1)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let cond =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                bool_ty,
+                [value(iv_next), n].as_slice(),
+                [FlowCmpKind.slt.code()].as_slice(),
+            );
+        let theta =
+            stateful_node(
+                g.ref,
+                root,
+                .theta_loop,
+                i64_ty,
+                [value(c0)].as_slice(),
+                io.as_slice(),
+                [i64_ty].as_slice(),
+                io.as_slice(),
+                [body.raw_u32(), 1u32].as_slice(),
+            );
+
+        set_region(
+            g.ref,
+            yes_arm,
+            gbr,
+            [iv_plus1.raw_u32(), p_a1.raw_u32()].as_slice(),
+            [value(p_a1).raw_u32()].as_slice(),
+        );
+        set_region(g.ref, no_arm, gbr, Slice<u32>.empty(), [value(p_a0).raw_u32()].as_slice());
+        set_region_states(
+            g.ref,
+            body,
+            theta,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [p_a0.raw_u32(), p_b.raw_u32(), gbr.raw_u32(), iv_next.raw_u32(), cond.raw_u32()].as_slice(),
+            [value(cond).raw_u32(), value(iv_next).raw_u32()].as_slice(),
+        );
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [c0.raw_u32(), c1.raw_u32(), theta.raw_u32()].as_slice(),
+            [value(theta).raw_u32()].as_slice(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+
+        let hits = reduce_loop_strides(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+
+        -- All 3 `ptr_elem`s reduced (`p_a0`, `p_a1` in nested `yes_arm`, `p_b`) across 2 distinct strides!
+        std.panic.assert_eq(hits, 3usize);
+
+        -- Verify `p_a1` folded `(+1 * 3) + 2 = 5` into its byte displacement with scale == 1!
+        let p_a1_pkt = g.decode_packet(p_a1).unwrap();
+        std.panic.assert_eq(g.packet_aux(p_a1_pkt, 0usize).unwrap(), 1u32);
+        std.panic.assert_eq(g.packet_aux(p_a1_pkt, 1usize).unwrap()'bitvec.as(i32), 5i32);
+
+        -- Verify `p_b` also reduced to scale == 1!
+        let p_b_pkt = g.decode_packet(p_b).unwrap();
+        std.panic.assert_eq(g.packet_aux(p_b_pkt, 0usize).unwrap(), 1u32);
+    }
+
+    -- Mode 1 (negative): native x86-64 SIB scales `{1, 2, 4, 8}` MUST NOT be strength-reduced.
+    if true {
+        var g = FlowGraph.new(tests.test_phys_key(991u32), SymId.empty);
+        let base = g.alloc_region_arg_val().unwrap();
+        let n = g.alloc_region_arg_val().unwrap();
+        let iv = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [base.raw_u32(), n.raw_u32()].as_slice());
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, [iv.raw_u32()].as_slice());
+        let c0 = inline_node(g.ref, root, .const_int, u64_ty, 0u64);
+        let c1 = inline_node(g.ref, root, .const_int, u64_ty, 1u64);
+        let p1 = node(g.ref, body, .ptr_elem, u64_ty, [base, iv].as_slice(), [1u32, 0u32].as_slice());
+        let p2 = node(g.ref, body, .ptr_elem, u64_ty, [base, iv].as_slice(), [2u32, 0u32].as_slice());
+        let p4 = node(g.ref, body, .ptr_elem, u64_ty, [base, iv].as_slice(), [4u32, 0u32].as_slice());
+        let p8 = node(g.ref, body, .ptr_elem, u64_ty, [base, iv].as_slice(), [8u32, 0u32].as_slice());
+        let iv_next =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                u64_ty,
+                [iv, value(c1)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let cond =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                bool_ty,
+                [value(iv_next), n].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+        let theta =
+            stateful_node(
+                g.ref,
+                root,
+                .theta_loop,
+                u64_ty,
+                [value(c0)].as_slice(),
+                io.as_slice(),
+                [u64_ty].as_slice(),
+                io.as_slice(),
+                [body.raw_u32(), 1u32].as_slice(),
+            );
+        set_region_states(
+            g.ref,
+            body,
+            theta,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [p1.raw_u32(), p2.raw_u32(), p4.raw_u32(), p8.raw_u32(), iv_next.raw_u32(), cond.raw_u32()]
+                .as_slice(),
+            [value(cond).raw_u32(), value(iv_next).raw_u32()].as_slice(),
+        );
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [c0.raw_u32(), c1.raw_u32(), theta.raw_u32()].as_slice(),
+            [value(theta).raw_u32()].as_slice(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let hits = reduce_loop_strides(g.ref).unwrap();
+        std.panic.assert_eq(hits, 0usize);
+    }
+}

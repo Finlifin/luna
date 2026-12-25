@@ -18,6 +18,7 @@
 -}
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeHotRow}
+use ho_dosl.{mem_accesses_separated, resolve_mem_root_info}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use local_cse.same_expression;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
@@ -405,14 +406,21 @@ impl IntegerTest {
 }
 
 fn integer_test(graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId) -> ?IntegerTest
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     return null while not v.is_node_out();
     let id = FlowNodeId.from_index(v.slot_index())?;
     let hot = graph.hot_row(id)?;
-    return null while hot.flags.is_dead or hot.op != .scalar_cmp or hot.flags.has_state_edge
-        or hot.flags.is_volatile or not hot.flags.no_trap;
+    return null while hot.flags.is_dead
+        or hot.op != .scalar_cmp
+        or hot.flags.has_state_edge
+        or hot.flags.is_volatile
+        or not hot.flags.no_trap;
     let pkt = graph.decode_packet(id)?;
+
     -- Float comparisons have an additional width operand.
     return null while pkt.aux.len_usize() != 1usize or pkt.val_in.len_usize() != 2usize;
     let kind = FlowCmpKind.from_code(graph.packet_aux(pkt, 0usize)?)?;
@@ -420,22 +428,28 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         .ult or .ule or .ugt or .uge or .slt or .sle or .sgt or .sge or .eq or .ne => {},
         _ => return null,
     }
-    IntegerTest { lhs: graph.packet_val_in(pkt, 0usize)?, rhs: graph.packet_val_in(pkt, 1usize)?, kind: kind }
+    IntegerTest {
+        lhs: graph.packet_val_in(pkt, 0usize)?,
+        rhs: graph.packet_val_in(pkt, 1usize)?,
+        kind: kind,
+    }
 }
 
 -- An inlined guard can rebuild constants and packed projections using
 -- fresh value IDs. Only compare immutable operations, never address loads.
-fn same_guard_value(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, lhs: FlowValId, rhs: FlowValId,
-) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+fn same_guard_value(graph: *FlowGraph<.A = A, .allocator = alloc>, lhs: FlowValId, rhs: FlowValId) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     return true while lhs == rhs;
     return false while not lhs.is_node_out() or not rhs.is_node_out();
     let a? = FlowNodeId.from_index(lhs.slot_index()) else { return false; }
     let b? = FlowNodeId.from_index(rhs.slot_index()) else { return false; }
     let row? = graph.hot_row(b) else { return false; }
-    return false while row.flags.is_dead or not (row.op matches .const_int or .field_get or .enum_tag_get)
+    return false while row.flags.is_dead
+        or not (row.op matches .const_int or .field_get or .enum_tag_get)
         or not is_pure_memory_transparent(graph, b, row);
     same_expression(graph, a, b, row, Slice<?FlowValId>.empty(), .cross_region = true)
 }
@@ -450,7 +464,10 @@ fn upper_bound_proven(
     limit: FlowValId,
     length: FlowValId,
 ) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     return true while same_guard_value(graph, limit, length);
     var current = region;
@@ -468,9 +485,12 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             break while yes == no;
             if integer_test(graph, branch) is observed? do {
                 var fact = observed;
-                if no { fact.kind = fact.kind.invert(); }
+                if no {
+                    fact.kind = fact.kind.invert();
+                }
                 return true while fact.proves(limit, length, .ule)
-                    or fact.proves(limit, length, .ult) or fact.proves(limit, length, .eq);
+                    or fact.proves(limit, length, .ult)
+                    or fact.proves(limit, length, .eq);
             }
         }
         current = parent;
@@ -498,30 +518,336 @@ pure fn implies_integer_test(fact: FlowCmpKind, want: FlowCmpKind) -> bool {
     }
 }
 
+-- Verify that no node in `rid` within node-index range `[start_pos..end_pos)`
+-- (recursing into child regions up to bounded depth) may alias `load_nid`.
+fn region_range_no_aliasing_write(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    load_nid: FlowNodeId,
+    rid: FlowRegionId,
+    start_pos: usize,
+    end_pos: usize,
+    depth: usize,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return false while depth > 4usize;
+    let rrow? = graph.region_row(rid) else { return false; }
+    let n = rrow.nodes.len_usize();
+    let lim = if end_pos < n { end_pos } else { n }
+    return true while start_pos >= lim;
+    for pos in start_pos..lim {
+        let word? = graph.extra_word(rrow.nodes.start_usize() + pos) else { return false; }
+        let mid? = FlowNodeId.new(word) else { return false; }
+        let mhot? = graph.hot_row(mid) else { return false; }
+        continue while mhot.flags.is_dead;
+        return false while mhot.flags.is_volatile or mhot.flags.has_dialect_ext;
+        if mhot.op == .gamma_branch {
+            let mpkt? = graph.decode_packet(mid) else { return false; }
+            let tr? = graph.packet_aux(mpkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                return false;
+            }
+            let er? = graph.packet_aux(mpkt, 1usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                return false;
+            }
+            let trow? = graph.region_row(tr) else { return false; }
+            let erow? = graph.region_row(er) else { return false; }
+            return false while not region_range_no_aliasing_write(
+                graph,
+                load_nid,
+                tr,
+                0usize,
+                trow.nodes.len_usize(),
+                depth + 1usize,
+            );
+            return false while not region_range_no_aliasing_write(
+                graph,
+                load_nid,
+                er,
+                0usize,
+                erow.nodes.len_usize(),
+                depth + 1usize,
+            );
+            continue;
+        }
+        if mhot.op == .theta_loop {
+            let mpkt? = graph.decode_packet(mid) else { return false; }
+            let br? = graph.packet_aux(mpkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                return false;
+            }
+            let brow? = graph.region_row(br) else { return false; }
+            return false while not region_range_no_aliasing_write(
+                graph,
+                load_nid,
+                br,
+                0usize,
+                brow.nodes.len_usize(),
+                depth + 1usize,
+            );
+            continue;
+        }
+        if mhot.op.is_structural() or mhot.op == .err_elim {
+            return false;
+        }
+
+        -- Pure reads, non-stateful ops, and non-returning traps never clobber memory on reaching paths.
+        continue while not mhot.flags.has_state_edge
+            and mhot.op != .mem_store
+            and mhot.op != .bit_mem_write;
+        if
+            mhot.op == .mem_load
+                or mhot.op == .field_get
+                or mhot.op == .enum_tag_get
+                or mhot.op == .runtime_trap
+        {
+            continue;
+        }
+        if mhot.op == .simd_mem {
+            if graph.decode_packet(mid) is mpkt? do {
+                if graph.packet_aux(mpkt, 0usize).and_then(|c: u32| SimdMemMode.decode(c)) is mode? do {
+                    continue while not mode.is_store();
+                }
+            }
+        }
+        return false while not mem_accesses_separated(graph, load_nid, mid);
+    }
+    true
+}
+
+fn find_node_pos_in_region(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    target: FlowNodeId,
+) -> ?usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let rrow = graph.region_row(rid)?;
+    let raw = target.raw_u32();
+    for pos in 0usize..rrow.nodes.len_usize() {
+        return pos while graph.extra_word(rrow.nodes.start_usize() + pos) == raw;
+    }
+    null
+}
+
+-- Check if `earlier` dominates `later` and no aliasing write occurs between them.
+fn load_preserved_to(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    earlier: FlowNodeId,
+    later: FlowNodeId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let eh? = graph.hot_row(earlier) else { return false; }
+    let lh? = graph.hot_row(later) else { return false; }
+    if eh.region == lh.region {
+        let ep? = find_node_pos_in_region(graph, eh.region, earlier) else { return false; }
+        let lp? = find_node_pos_in_region(graph, lh.region, later) else { return false; }
+        return false while ep >= lp;
+        return region_range_no_aliasing_write(graph, earlier, eh.region, ep + 1usize, lp, 0usize);
+    }
+
+    -- Walk up from `later.region` to `earlier.region`.
+    var cur_rid = lh.region;
+    var cur_node = later;
+    for _ in 0usize..graph.region_count() {
+        let pos? = find_node_pos_in_region(graph, cur_rid, cur_node) else { return false; }
+        let rrow? = graph.region_row(cur_rid) else { return false; }
+        if rrow.kind == .theta {
+            -- Crossing a loop: the entire loop body must have no aliasing write.
+            return false while not region_range_no_aliasing_write(
+                graph,
+                earlier,
+                cur_rid,
+                0usize,
+                rrow.nodes.len_usize(),
+                0usize,
+            );
+        } else {
+            return false while not region_range_no_aliasing_write(
+                graph,
+                earlier,
+                cur_rid,
+                0usize,
+                pos,
+                0usize,
+            );
+        }
+        let parent? = rrow.parent else { return false; }
+        let owner? = rrow.owner_node else { return false; }
+        if parent == eh.region {
+            let ep? = find_node_pos_in_region(graph, eh.region, earlier) else { return false; }
+            let op? = find_node_pos_in_region(graph, eh.region, owner) else { return false; }
+            return false while ep >= op;
+            return region_range_no_aliasing_write(graph, earlier, eh.region, ep + 1usize, op, 0usize);
+        }
+        cur_rid = parent;
+        cur_node = owner;
+    }
+    false
+}
+
+-- Memory-chain-aware guard value equality: extends `same_guard_value` so that
+-- a reloaded length (`len2 = load(slice, 8)`) matches an earlier dominating
+-- load (`len1 = load(slice, 8)`) whenever HO-DOSL proves no aliasing write
+-- occurred on `len`'s memory chain between them.
+fn same_guard_value_mem_aware(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    lhs: FlowValId,
+    rhs: FlowValId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return true while same_guard_value(graph, lhs, rhs);
+    return false while not lhs.is_node_out() or not rhs.is_node_out();
+    let a? = FlowNodeId.from_index(lhs.slot_index()) else { return false; }
+    let b? = FlowNodeId.from_index(rhs.slot_index()) else { return false; }
+    let ha? = graph.hot_row(a) else { return false; }
+    let hb? = graph.hot_row(b) else { return false; }
+    return false while ha.flags.is_dead
+        or hb.flags.is_dead
+        or ha.flags.is_volatile
+        or hb.flags.is_volatile
+        or ha.result_ty != hb.result_ty;
+    let ra? = resolve_mem_root_info(graph, a) else { return false; }
+    let rb? = resolve_mem_root_info(graph, b) else { return false; }
+    return false while not ra.is_load
+        or not rb.is_load
+        or not ra.has_const_off
+        or not rb.has_const_off
+        or ra.root_val != rb.root_val
+        or ra.byte_off != rb.byte_off
+        or ra.width != rb.width;
+
+    -- Both pure readonly loads from the same constant location always agree.
+    if
+        (not ha.flags.has_state_edge or ra.is_const_addr)
+            and (not hb.flags.has_state_edge or rb.is_const_addr)
+    {
+        return true;
+    }
+
+    -- Otherwise verify one dominates the other with zero aliasing writes along the path.
+    load_preserved_to(graph, a, b) or load_preserved_to(graph, b, a)
+}
+
 fn compare_with_fact(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, wanted: IntegerTest, fact: IntegerTest, taken: bool,
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    wanted: IntegerTest,
+    fact: IntegerTest,
+    taken: bool,
 ) -> ?u64
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     var relation = if taken { fact.kind } else { fact.kind.invert() }
-    if same_guard_value(graph, fact.lhs, wanted.rhs) and same_guard_value(graph, fact.rhs, wanted.lhs) {
+
+    -- Direct operand match (including memory-chain-aware reloaded bounds).
+    if
+        same_guard_value_mem_aware(graph, fact.lhs, wanted.rhs)
+            and same_guard_value_mem_aware(graph, fact.rhs, wanted.lhs)
+    {
         relation = relation.swap_operands();
-    } else {
-        return null while not same_guard_value(graph, fact.lhs, wanted.lhs)
-            or not same_guard_value(graph, fact.rhs, wanted.rhs);
+        return 1u64 while implies_integer_test(relation, wanted.kind);
+        return 0u64 while implies_integer_test(relation, wanted.kind.invert());
+        return null;
     }
-    return 1u64 while implies_integer_test(relation, wanted.kind);
-    return 0u64 while implies_integer_test(relation, wanted.kind.invert());
+    if
+        same_guard_value_mem_aware(graph, fact.lhs, wanted.lhs)
+            and same_guard_value_mem_aware(graph, fact.rhs, wanted.rhs)
+    {
+        return 1u64 while implies_integer_test(relation, wanted.kind);
+        return 0u64 while implies_integer_test(relation, wanted.kind.invert());
+        return null;
+    }
+
+    -- Constant upper-bound weakening: if `x < C1` (or `x <= C1`), prove `x < C2` / `x <= C2` / `x >= C2` etc.
+    -- Normalize fact to `(var_v rel_f c1)` and wanted to `(var_v rel_w c2)`.
+    let (f_var, f_rel, f_c) = if flow_const_int_of(graph, fact.rhs) is c? do {
+        (fact.lhs, relation, c)
+    } else if flow_const_int_of(graph, fact.lhs) is c? do {
+        (fact.rhs, relation.swap_operands(), c)
+    } else {
+        return null;
+    }
+    let (w_var, w_rel, w_c) = if flow_const_int_of(graph, wanted.rhs) is c? do {
+        (wanted.lhs, wanted.kind, c)
+    } else if flow_const_int_of(graph, wanted.lhs) is c? do {
+        (wanted.rhs, wanted.kind.swap_operands(), c)
+    } else {
+        return null;
+    }
+    return null while not same_guard_value_mem_aware(graph, f_var, w_var);
+
+    -- Unsigned constant interval implications:
+    let holds_true = (f_rel, w_rel) match {
+        (.ult, .ult) => f_c <= w_c,
+        (.ult, .ule) => f_c <= w_c,
+        (.ult, .ne) => f_c <= w_c,
+        (.ule, .ult) => f_c < w_c,
+        (.ule, .ule) => f_c <= w_c,
+        (.ule, .ne) => f_c < w_c,
+        (.ugt, .ugt) => f_c >= w_c,
+        (.ugt, .uge) => f_c >= w_c,
+        (.ugt, .ne) => f_c >= w_c,
+        (.uge, .ugt) => f_c > w_c,
+        (.uge, .uge) => f_c >= w_c,
+        (.uge, .ne) => f_c > w_c,
+        (.eq, .ult) => f_c < w_c,
+        (.eq, .ule) => f_c <= w_c,
+        (.eq, .ugt) => f_c > w_c,
+        (.eq, .uge) => f_c >= w_c,
+        (.eq, .eq) => f_c == w_c,
+        (.eq, .ne) => f_c != w_c,
+        _ => false,
+    }
+    return 1u64 while holds_true;
+    let inv = w_rel.invert();
+    let holds_false = (f_rel, inv) match {
+        (.ult, .ult) => f_c <= w_c,
+        (.ult, .ule) => f_c <= w_c,
+        (.ult, .ne) => f_c <= w_c,
+        (.ule, .ult) => f_c < w_c,
+        (.ule, .ule) => f_c <= w_c,
+        (.ule, .ne) => f_c < w_c,
+        (.ugt, .ugt) => f_c >= w_c,
+        (.ugt, .uge) => f_c >= w_c,
+        (.ugt, .ne) => f_c >= w_c,
+        (.uge, .ugt) => f_c > w_c,
+        (.uge, .uge) => f_c >= w_c,
+        (.uge, .ne) => f_c > w_c,
+        (.eq, .ult) => f_c < w_c,
+        (.eq, .ule) => f_c <= w_c,
+        (.eq, .ugt) => f_c > w_c,
+        (.eq, .uge) => f_c >= w_c,
+        (.eq, .eq) => f_c == w_c,
+        (.eq, .ne) => f_c != w_c,
+        _ => false,
+    }
+    return 0u64 while holds_false;
     null
 }
 
 -- A directly executed trap rules out this arm at the continuation.
 -- Never infer this from a trap in a descendant or a potentially
 -- returning call. Existing guard evaluation stays in its original place.
-fn traps_on_entry(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, id: FlowNodeId, raw: u32,
-) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+fn traps_on_entry(graph: *FlowGraph<.A = A, .allocator = alloc>, id: FlowNodeId, raw: u32) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     let rid? = FlowRegionId.new(raw) else { return false; }
     let row? = graph.region_row(rid) else { return false; }
@@ -537,9 +863,15 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
 }
 
 fn prior_guard_constant(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, rid: FlowRegionId, wanted: IntegerTest, stop: usize,
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    wanted: IntegerTest,
+    stop: usize,
 ) -> ?u64
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     let row = graph.region_row(rid)?;
     return null while stop > row.nodes.len_usize();
@@ -554,16 +886,221 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         let yes = traps_on_entry(graph, id, graph.packet_aux(pkt, 0usize)?);
         let no = traps_on_entry(graph, id, graph.packet_aux(pkt, 1usize)?);
         continue while yes == no;
-        if compare_with_fact(graph, wanted, observed, no) is result? do { return result; }
+        if compare_with_fact(graph, wanted, observed, no) is result? do {
+            return result;
+        }
+    }
+    null
+}
+
+fn collect_dominating_facts(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    .before: ?FlowNodeId = null,
+    out_facts: *Array<IntegerTest, 16usize>,
+) -> usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var count: usize = 0usize;
+    var anchor = before;
+    var cursor = rid;
+    for _ in 0usize..graph.region_count() {
+        let row? = graph.region_row(cursor) else { break; }
+        if anchor is node? do {
+            var pos = if row.nodes.len_usize() <= 128usize { row.nodes.len_usize() } else { 0usize }
+            while pos > 0usize {
+                pos -= 1usize;
+                continue while graph.extra_word(row.nodes.start_usize() + pos) != node.raw_u32();
+                var back = pos;
+                while back > 0usize and pos - back < 48usize and count < 16usize {
+                    back -= 1usize;
+                    let id? = graph
+                        .extra_word(row.nodes.start_usize() + back)
+                        .and_then(|w: u32| FlowNodeId.new(w)) else {
+                        continue;
+                    }
+                    let hot? = graph.hot_row(id) else { continue; }
+                    continue while hot.flags.is_dead or hot.region != cursor or hot.op != .gamma_branch;
+                    let pkt? = graph.decode_packet(id) else { continue; }
+                    let cond_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                    let observed? = integer_test(graph, cond_v) else { continue; }
+                    let yes_raw? = graph.packet_aux(pkt, 0usize) else { continue; }
+                    let no_raw? = graph.packet_aux(pkt, 1usize) else { continue; }
+                    let yes = traps_on_entry(graph, id, yes_raw);
+                    let no = traps_on_entry(graph, id, no_raw);
+                    continue while yes == no;
+                    var fact = observed;
+                    if yes {
+                        fact.kind = fact.kind.invert();
+                    }
+                    out_facts[count].* = fact;
+                    count += 1usize;
+                }
+                break;
+            }
+        }
+        let owner? = row.owner_node else { break; }
+        let parent? = row.parent else { break; }
+        let hot? = graph.hot_row(owner) else { break; }
+        break while hot.flags.is_dead or hot.region != parent;
+        if row.kind == .gamma and hot.op == .gamma_branch and count < 16usize {
+            if graph.decode_packet(owner) is pkt? do {
+                let yes = graph.packet_aux(pkt, 0usize) == cursor.raw_u32();
+                let no = graph.packet_aux(pkt, 1usize) == cursor.raw_u32();
+                if yes != no {
+                    if graph.packet_val_in(pkt, 0usize).and_then(|c| integer_test(graph, c)) is obs? do {
+                        var fact = obs;
+                        if no {
+                            fact.kind = fact.kind.invert();
+                        }
+                        out_facts[count].* = fact;
+                        count += 1usize;
+                    }
+                }
+            }
+        } else if row.kind == .theta and hot.op == .theta_loop and count < 16usize {
+            -- If a rotated theta has both entry (`iv_init < limit`) and latch (`iv_next < limit`),
+            -- record `iv < limit` as a dominating fact inside the loop body.
+            if graph.decode_packet(owner) is ports? do {
+                if
+                    row.results.len_usize() == row.args.len_usize() + 1usize
+                        and ports.val_in.len_usize() == row.args.len_usize()
+                {
+                    if graph.region_row(parent) is prow? do {
+                        if prow.kind == .gamma {
+                            if prow.owner_node is entry? do {
+                                if graph.op_of(entry) == FlowOpKind.gamma_branch {
+                                    if graph.decode_packet(entry) is gpkt? do {
+                                        if
+                                            graph
+                                                .packet_val_in(gpkt, 0usize)
+                                                .and_then(|c| integer_test(graph, c)) is first0? do
+                                        {
+                                            var first = first0;
+                                            var entry_ok = true;
+                                            if graph.packet_aux(gpkt, 0usize) != parent.raw_u32() {
+                                                if graph.packet_aux(gpkt, 1usize) == parent.raw_u32() {
+                                                    first.kind = first.kind.invert();
+                                                } else {
+                                                    entry_ok = false;
+                                                }
+                                            }
+                                            if entry_ok {
+                                                if
+                                                    graph
+                                                        .extra_word(row.results.start_usize())
+                                                        .and_then(|w: u32| FlowValId.new(w))
+                                                        .and_then(|v| integer_test(graph, v)) is latch? do
+                                                {
+                                                    for ai in 0usize..row.args.len_usize() {
+                                                        break while count >= 16usize;
+                                                        let arg? = graph
+                                                            .extra_word(row.args.start_usize() + ai)
+                                                            .and_then(|w: u32| FlowValId.new(w)) else {
+                                                            continue;
+                                                        }
+                                                        let init? = graph.packet_val_in(ports, ai) else {
+                                                            continue;
+                                                        }
+                                                        let next? = graph
+                                                            .extra_word(
+                                                                row.results.start_usize() + 1usize + ai,
+                                                            )
+                                                            .and_then(|w: u32| FlowValId.new(w)) else {
+                                                            continue;
+                                                        }
+                                                        let lim_e? = strict_limit(first, init) else {
+                                                            continue;
+                                                        }
+                                                        let lim_l? = strict_limit(latch, next) else {
+                                                            continue;
+                                                        }
+                                                        continue while not same_guard_value_mem_aware(
+                                                            graph,
+                                                            lim_e,
+                                                            lim_l,
+                                                        );
+                                                        out_facts[count]
+                                                            .* = IntegerTest {
+                                                            lhs: arg,
+                                                            rhs: lim_e,
+                                                            kind: .ult,
+                                                        }
+                                                        count += 1usize;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            break;
+        }
+        anchor = owner;
+        cursor = parent;
+    }
+    count
+}
+
+-- Normalize an unsigned ordering fact to `(lo, hi, is_strict)` meaning `lo < hi` or `lo <= hi`.
+fn as_unsigned_le_fact(f: IntegerTest) -> ?Tuple<FlowValId, FlowValId, bool> {
+    f.kind match {
+        .ult => (f.lhs, f.rhs, true),
+        .ule => (f.lhs, f.rhs, false),
+        .ugt => (f.rhs, f.lhs, true),
+        .uge => (f.rhs, f.lhs, false),
+        .eq => (f.lhs, f.rhs, false),
+        _ => null,
+    }
+}
+
+fn transitive_guard_constant(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    wanted: IntegerTest,
+    facts: Slice<IntegerTest>,
+) -> ?u64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    for i in 0usize..facts.len() {
+        let (a, b, strict1)? = as_unsigned_le_fact(facts[i].*) else { continue; }
+        for j in 0usize..facts.len() {
+            continue while i == j;
+            let (b2, c, strict2)? = as_unsigned_le_fact(facts[j].*) else { continue; }
+            continue while not same_guard_value_mem_aware(graph, b, b2);
+            let derived = IntegerTest {
+                lhs: a,
+                rhs: c,
+                kind: if strict1 or strict2 { FlowCmpKind.ult } else { FlowCmpKind.ule },
+            }
+            if compare_with_fact(graph, wanted, derived, true) is ans? do {
+                return ans;
+            }
+        }
     }
     null
 }
 
 fn dominated_guard_constant(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, rid: FlowRegionId, cond: FlowValId,
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    cond: FlowValId,
     .before: ?FlowNodeId = null,
 ) -> ?u64
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     let wanted = integer_test(graph, cond)?;
     var anchor = before;
@@ -577,31 +1114,45 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             while pos > 0usize {
                 pos -= 1usize;
                 continue while graph.extra_word(row.nodes.start_usize() + pos) != node.raw_u32();
-                if prior_guard_constant(graph, cursor, wanted, pos) is answer? do { return answer; }
+                if prior_guard_constant(graph, cursor, wanted, pos) is answer? do {
+                    return answer;
+                }
                 break;
             }
         }
-        let owner = row.owner_node?;
-        let parent = row.parent?;
-        let hot = graph.hot_row(owner)?;
-        return null while hot.flags.is_dead or hot.region != parent;
+        let owner? = row.owner_node else { break; }
+        let parent? = row.parent else { break; }
+        let hot? = graph.hot_row(owner) else { break; }
+        break while hot.flags.is_dead or hot.region != parent;
         if row.kind == .theta and hot.op == .theta_loop {
             -- Check both incoming edges of the nearest enclosing induction
             -- variable even when the guard is inside a conditional arm.
-            if loop_guard_constant(graph, cursor, cond) is answer? do { return answer; }
+            if loop_guard_constant(graph, cursor, cond) is answer? do {
+                return answer;
+            }
         } else if row.kind == .gamma and hot.op == .gamma_branch {
-            let pkt = graph.decode_packet(owner)?;
+            let pkt? = graph.decode_packet(owner) else { break; }
             let yes = graph.packet_aux(pkt, 0usize) == cursor.raw_u32();
             let no = graph.packet_aux(pkt, 1usize) == cursor.raw_u32();
-            return null while yes == no;
-            if integer_test(graph, graph.packet_val_in(pkt, 0usize)?) is fact? do {
-                if compare_with_fact(graph, wanted, fact, yes) is answer? do { return answer; }
+            break while yes == no;
+            if graph.packet_val_in(pkt, 0usize).and_then(|c| integer_test(graph, c)) is fact? do {
+                if compare_with_fact(graph, wanted, fact, yes) is answer? do {
+                    return answer;
+                }
             }
         } else {
             break;
         }
         anchor = owner;
         cursor = parent;
+    }
+
+    -- Fallback: 2-hop transitive unsigned range propagation (e.g. `idx < mid && mid <= len => idx < len`).
+    var dummy = IntegerTest { lhs: wanted.lhs, rhs: wanted.rhs, kind: .eq }
+    var facts = Array<IntegerTest, 16usize>.from_repeat(dummy);
+    let n_facts = collect_dominating_facts(graph, rid, .before = before, facts.ref);
+    if n_facts >= 2usize {
+        return transitive_guard_constant(graph, wanted, facts.as_slice().slice(0usize, n_facts).unwrap());
     }
     null
 }
@@ -610,9 +1161,14 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
 -- the exact initial and feedback values for the body's parameters. This
 -- needs no assumptions about trip counts, strides or arithmetic overflow.
 fn loop_guard_constant(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, rid: FlowRegionId, cond: FlowValId,
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    cond: FlowValId,
 ) -> ?u64
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     let body = graph.region_row(rid)?;
     return null while body.kind != .theta or body.results.len_usize() != body.args.len_usize() + 1usize;
@@ -641,8 +1197,14 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         continue while arg != body_cmp.lhs and arg != body_cmp.rhs;
         let init = graph.packet_val_in(ports, i)?;
         let next = FlowValId.new(graph.extra_word(body.results.start_usize() + 1usize + i)?)?;
-        if arg == body_cmp.lhs { initial.lhs = init; feedback.lhs = next; }
-        if arg == body_cmp.rhs { initial.rhs = init; feedback.rhs = next; }
+        if arg == body_cmp.lhs {
+            initial.lhs = init;
+            feedback.lhs = next;
+        }
+        if arg == body_cmp.rhs {
+            initial.rhs = init;
+            feedback.rhs = next;
+        }
     }
     for k in 0usize..2usize {
         let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
@@ -650,6 +1212,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             return if k == 0usize { 1u64 } else { 0u64 }
         }
     }
+
     -- Do not compare a loop-carried length against only its entry value.
     for k in 0usize..2usize {
         let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
@@ -867,7 +1430,9 @@ where
             try_apply_val_remaps(graph, remaps.as_slice())!;
 
             report.const_gammas_folded.* += 1u32;
-            if literal.is_none() { report.loop_guards_eliminated.* += 1u32; }
+            if literal.is_none() {
+                report.loop_guards_eliminated.* += 1u32;
+            }
             any_changed = true;
         }
     }
@@ -1074,17 +1639,27 @@ fn disjoint_scalar_accesses(
     read: FlowNodeId,
     write: FlowNodeId,
 ) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     let r? = graph.hot_row(read) else { return false; }
     let w? = graph.hot_row(write) else { return false; }
-    return false while r.op != .mem_load or w.op != .mem_store
-        or r.flags.is_volatile or w.flags.is_volatile or r.flags.has_dialect_ext or w.flags.has_dialect_ext
-        or not graph.env_of(read).unwrap().is_empty() or not graph.env_of(write).unwrap().is_empty();
+    return false while r.op != .mem_load
+        or w.op != .mem_store
+        or r.flags.is_volatile
+        or w.flags.is_volatile
+        or r.flags.has_dialect_ext
+        or w.flags.has_dialect_ext
+        or not graph.env_of(read).unwrap().is_empty()
+        or not graph.env_of(write).unwrap().is_empty();
     let load? = graph.decode_packet(read) else { return false; }
     let store? = graph.decode_packet(write) else { return false; }
-    return false while load.val_in.len != 1u32 or store.val_in.len != 2u32
-        or load.aux.len != 2u32 or store.aux.len != 2u32;
+    return false while load.val_in.len != 1u32
+        or store.val_in.len != 2u32
+        or load.aux.len != 2u32
+        or store.aux.len != 2u32;
     let (simple_r, _) = single_state_chain_exact(graph, read);
     let (simple_w, _) = single_state_chain_exact(graph, write);
     return false while not simple_r or not simple_w;
@@ -1092,6 +1667,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
     let ww = graph.packet_aux(store, 1usize).unwrap();
     return false while not (rw matches 1u32 or 2u32 or 4u32 or 8u32)
         or not (ww matches 1u32 or 2u32 or 4u32 or 8u32);
+    if mem_accesses_separated(graph, read, write) {
+        return true;
+    }
     return false while graph.packet_val_in(load, 0usize) != graph.packet_val_in(store, 0usize);
     let x = graph.packet_aux(load, 0usize).unwrap()'bitvec.as(i32).as(i64);
     let y = graph.packet_aux(store, 0usize).unwrap()'bitvec.as(i32).as(i64);
@@ -1195,8 +1773,10 @@ where
                 for pi in 0usize..pending.len() {
                     let ps = pending[pi].*;
                     continue while not ps.active;
-                    if not load_is_disjoint_from_store(graph, nid, ps.state_chain)
-                        and not disjoint_scalar_accesses(graph, nid, ps.nid) {
+                    if
+                        not load_is_disjoint_from_store(graph, nid, ps.state_chain)
+                            and not disjoint_scalar_accesses(graph, nid, ps.nid)
+                    {
                         var next_ps = ps;
                         next_ps.active = false;
                         pending.set(pi, next_ps);
