@@ -1,8 +1,9 @@
+use mem.shared_ref.SharedRef;
 use sync.marker.{Send, Sync}
 
 {-
-    Thread-safe re-exports and `Send`/`Sync` marker implementations for
-    `builtin.atomics`.
+    Thread-safe re-exports, `Send`/`Sync` marker implementations, and zero-`unsafe`
+    `SharedRef<Atomic<T>>` wrappers for `builtin.atomics`.
 
     Core atomic types, memory orderings, and memory fences live in
     `builtin.atomics` so low-level allocators and runtime primitives never pull
@@ -64,3 +65,98 @@ where
     T: Type,
     requires T :- Send + Sync,
 {}
+
+-- ── Zero-`unsafe` Shared Atomic Views (`SharedRef<Atomic<T>>`) ───────────────
+impl Atomic<T>
+where
+    T: Type,
+    requires T :- AtomicScalar,
+{
+    pub fn share(*self) -> &self SharedRef<Self>
+    where
+        outcomes empty_effect(),
+    {
+        unsafe { SharedRef<Self>.from_ptr_unchecked(self) }
+    }
+}
+
+impl AtomicPtr<T> where T: Type {
+    pub fn share(*self) -> &self SharedRef<Self>
+    where
+        outcomes empty_effect(),
+    {
+        unsafe { SharedRef<Self>.from_ptr_unchecked(self) }
+    }
+}
+
+impl SharedRef<Atomic<T>>
+where
+    T: Type,
+    requires T :- AtomicScalar,
+{
+    pub fn load(self, order: AtomicOrdering) -> T {
+        unsafe { self.as_ptr().load(order) }
+    }
+
+    pub fn store(self, val: T, order: AtomicOrdering) {
+        unsafe {
+            self.as_ptr().store(val, order);
+        }
+    }
+
+    pub fn swap(self, val: T, order: AtomicOrdering) -> T {
+        unsafe { self.as_ptr().swap(val, order) }
+    }
+
+    pub fn compare_exchange(self, current: T, new: T, success: AtomicOrdering, failure: AtomicOrdering) -> !CompareExchangeErr<T> T {
+        unsafe { self.as_ptr().compare_exchange(current, new, success, failure) }
+    }
+
+    pub fn compare_exchange_weak(self, current: T, new: T, success: AtomicOrdering, failure: AtomicOrdering) -> !CompareExchangeErr<T> T {
+        unsafe { self.as_ptr().compare_exchange_weak(current, new, success, failure) }
+    }
+
+    pub fn fetch_update(self, set_order: AtomicOrdering, fetch_order: AtomicOrdering, lambda f: %c fn(T) -> ?T) -> !CompareExchangeErr<T> T
+    where
+        c: Type.vars.Closure,
+        requires repeatable(f),
+        requires nonescaping_args(f),
+    {
+        unsafe { self.as_ptr().fetch_update(set_order, fetch_order, f) }
+    }
+}
+
+impl SharedRef<Atomic<T>>
+where
+    T: Type,
+    requires T :- AtomicScalar,
+    requires T == i8 or T == u8 or T == i16 or T == u16 or T == i32 or T == u32 or T == i64 or T == u64 or T == isize or T == usize,
+{
+    pub fn fetch_add(self, val: T, order: AtomicOrdering) -> T {
+        unsafe { self.as_ptr().fetch_add(val, order) }
+    }
+
+    pub fn fetch_sub(self, val: T, order: AtomicOrdering) -> T {
+        unsafe { self.as_ptr().fetch_sub(val, order) }
+    }
+
+    pub fn fetch_and(self, val: T, order: AtomicOrdering) -> T {
+        unsafe { self.as_ptr().fetch_and(val, order) }
+    }
+
+    pub fn fetch_or(self, val: T, order: AtomicOrdering) -> T {
+        unsafe { self.as_ptr().fetch_or(val, order) }
+    }
+
+    pub fn fetch_xor(self, val: T, order: AtomicOrdering) -> T {
+        unsafe { self.as_ptr().fetch_xor(val, order) }
+    }
+
+    pub fn fetch_max(self, val: T, order: AtomicOrdering) -> T {
+        unsafe { self.as_ptr().fetch_max(val, order) }
+    }
+
+    pub fn fetch_min(self, val: T, order: AtomicOrdering) -> T {
+        unsafe { self.as_ptr().fetch_min(val, order) }
+    }
+}

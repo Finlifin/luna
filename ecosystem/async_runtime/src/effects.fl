@@ -1,4 +1,4 @@
-use builtin.{Slice, u8, usize, void}
+use builtin.{AsyncRuntimeOps, Slice, u8, usize, void}
 use errors.AsyncRuntimeErr;
 use std.time.Duration;
 use traits.{AsyncReader, AsyncWriter, WakerHandle}
@@ -6,17 +6,24 @@ use types.{Interest, PollState, RawIoHandle}
 
 {-
     Language-level `async effect` operations for pluggable Tier 3 schedulers.
-    Ordinary functions declare `#AsyncRuntimeOps` in their effect row and await
-    handles via `.await`, while Tier 3 runtimes supply stack pools and
-    resumption via `.use(rt)`.
+    Named `AsyncSchedulerOps` so it never shadows `builtin.prelude.AsyncRuntimeOps`
+    (the compiler-level Proposal 0004/0005 runtime suspension & task-scope effect).
+    Ordinary functions declare `#[AsyncSchedulerOps, AsyncRuntimeOps]` in their
+    effect row and await handles via `.await`, while Tier 3 runtimes supply
+    stack pools and resumption via `.use(rt)`.
 -}
-pub effect enum AsyncRuntimeOps {
+pub effect enum AsyncSchedulerOps {
     async yield_now(),
     async sleep(duration: Duration) -> !AsyncRuntimeErr void,
     async io_wait(handle: RawIoHandle, interest: Interest) -> !AsyncRuntimeErr void,
 }
 
-pub fn read_async(reader: *R, buf: Slice<u8>, handle: RawIoHandle, waker: *dyn WakerHandle) -> #AsyncRuntimeOps.io_wait !AsyncRuntimeErr usize
+pub fn read_async(
+    reader: *R,
+    buf: Slice<u8>,
+    handle: RawIoHandle,
+    waker: *dyn WakerHandle,
+) -> #[AsyncSchedulerOps.io_wait, AsyncRuntimeOps] !AsyncRuntimeErr usize
 where
     R :- AsyncReader,
     outcomes
@@ -33,7 +40,7 @@ where
         state match {
             .ready(n) => return n,
             .pending => {
-                let pending_wait = AsyncRuntimeOps.io_wait(handle, Interest.readable)#;
+                let pending_wait = AsyncSchedulerOps.io_wait(handle, Interest.readable)#;
                 pending_wait.await!;
             },
         }
@@ -41,7 +48,12 @@ where
     0usize
 }
 
-pub fn write_async(writer: *W, buf: Slice<u8>, handle: RawIoHandle, waker: *dyn WakerHandle) -> #AsyncRuntimeOps.io_wait !AsyncRuntimeErr usize
+pub fn write_async(
+    writer: *W,
+    buf: Slice<u8>,
+    handle: RawIoHandle,
+    waker: *dyn WakerHandle,
+) -> #[AsyncSchedulerOps.io_wait, AsyncRuntimeOps] !AsyncRuntimeErr usize
 where
     W :- AsyncWriter,
     outcomes
@@ -58,7 +70,7 @@ where
         state match {
             .ready(n) => return n,
             .pending => {
-                let pending_wait = AsyncRuntimeOps.io_wait(handle, Interest.writable)#;
+                let pending_wait = AsyncSchedulerOps.io_wait(handle, Interest.writable)#;
                 pending_wait.await!;
             },
         }
@@ -66,7 +78,7 @@ where
     0usize
 }
 
-pub fn flush_async(writer: *W, handle: RawIoHandle, waker: *dyn WakerHandle) -> #AsyncRuntimeOps.io_wait !AsyncRuntimeErr void
+pub fn flush_async(writer: *W, handle: RawIoHandle, waker: *dyn WakerHandle) -> #[AsyncSchedulerOps.io_wait, AsyncRuntimeOps] !AsyncRuntimeErr void
 where
     W :- AsyncWriter,
     outcomes modify(writer, waker) and connect(writer, waker) and read(.heap) and write(.heap) and system(),
@@ -76,7 +88,7 @@ where
         state match {
             .ready(_) => return,
             .pending => {
-                let pending_wait = AsyncRuntimeOps.io_wait(handle, Interest.writable)#;
+                let pending_wait = AsyncSchedulerOps.io_wait(handle, Interest.writable)#;
                 pending_wait.await!;
             },
         }

@@ -1,105 +1,153 @@
+use builtin.OptionCase;
+use builtin.iterator.{Iterator, emit_item}
 use collections.slice.Slice;
-use collections.vec.Vec;
+use hal.fd.{BorrowedFd, OwnedFd, RawFd}
 use io.errors.IoErr;
 use io.reader.Reader;
 use io.vectored.{IoSlice, IoSliceMut}
 use io.writer.Write;
-use mem.allocator.{AllocErr, Allocator, DefaultAllocator}
-use net.addr.{IpAddr, Ipv4Addr, NetErr, Shutdown, SocketAddr, ToSocketAddrs}
+use net.addr.{DnsResolve, IntoSocketAddr, IpAddr, Ipv4Addr, NetErr, Shutdown, SocketAddr, UnixSocketAddr, split_host_port}
 use net.sockaddr.{
+    IpMreq,
     RawSockAddr,
+    accept_fd,
+    accept_fd_nonblocking,
     addr_domain,
+    af_unix_u16,
+    bind_fd,
+    connect_fd,
+    connect_fd_timeout,
     decode_socket_addr,
+    decode_unix_socket_addr,
     dup_fd_cloexec,
     encode_socket_addr,
-    encode_unix_addr,
+    encode_unix_socket_addr,
     get_local_socket_addr,
+    get_local_unix_addr,
     get_peer_socket_addr,
+    get_peer_unix_addr,
     get_sock_timeout,
     get_sockopt_i32,
+    ip_add_membership_const,
+    ip_drop_membership_const,
+    ip_multicast_loop_const,
+    ip_ttl_const,
+    ipproto_ip_const,
+    ipproto_tcp_const,
+    listen_fd,
+    msg_dontwait_const,
+    msg_nosignal_const,
+    msg_peek_const,
+    open_socket_owned,
+    read_fd_byte,
+    read_fd_raw,
+    read_fd_vectored,
+    recvfrom_fd,
+    sendto_fd,
     set_fd_nonblocking,
     set_sock_timeout,
     set_sockopt_i32,
+    setsockopt_raw,
     shutdown_fd,
+    so_broadcast_const,
+    so_keepalive_const,
+    so_rcvtimeo_const,
+    so_reuseaddr_const,
+    so_reuseport_const,
+    so_sndtimeo_const,
+    sock_dgram_const,
+    sock_stream_const,
+    socketpair_unix_owned,
+    sol_socket_const,
     take_fd_error,
+    tcp_nodelay_const,
+    write_all_fd_raw,
+    write_all_fd_vectored,
+    write_fd_raw,
+    write_fd_vectored,
 }
-use net.sys_net;
-use string.string.String;
 use sync.marker.{Send, Sync}
 use time.duration.Duration;
 
 {-
-    Cross-platform OS L3/L4 socket types (`TcpStream`, `TcpListener`,
-    `UdpSocket`, `UnixStream`, `UnixListener`, `Incoming`),
-    `std.io.{Reader, Write}` implementations, and the `NetIoWait` async I/O
-    wait bridge effect.
+    Compact 4-byte `OwnedFd`-backed L3/L4 socket types (`TcpStream`,
+    `TcpListener`, `UdpSocket`, `UnixStream`, `UnixListener`, `UnixDatagram`),
+    `#emit_item` `Iterator` (`Incoming`, `UnixIncoming`), `std.io.{Reader, Write}`
+    implementations, `#DnsResolve` multi-address failover helpers, and
+    non-blocking try-then-wait `NetIoWait` async socket operations.
 
-    All OS-specific constants, `sockaddr` layouts, and syscalls are dispatched
-    via `std.net.sys_net` and `std.net.sockaddr` (Linux x86-64 direct syscalls,
-    macOS/BSD/POSIX libc, Windows Winsock2, and WASI/unsupported `ENOSYS`).
+    Every socket wraps `std.hal.fd.OwnedFd` and forwards `OptionCase` so
+    `Type.size_of(?TcpStream) == 4usize`, `Type.size_of(?TcpListener) == 4usize`,
+    `Type.size_of(?UdpSocket) == 4usize`, `Type.size_of(?UnixStream) == 4usize`,
+    `Type.size_of(?UnixListener) == 4usize`, and `Type.size_of(?UnixDatagram) == 4usize`.
 -}
 pub struct TcpStream {
-    raw_handle: i64,
+    fd: OwnedFd,
 }
 
 pub struct TcpListener {
-    raw_handle: i64,
+    fd: OwnedFd,
 }
 
 pub struct UdpSocket {
-    raw_handle: i64,
+    fd: OwnedFd,
 }
 
 pub struct UnixStream {
-    raw_handle: i64,
+    fd: OwnedFd,
 }
 
 pub struct UnixListener {
-    raw_handle: i64,
+    fd: OwnedFd,
+}
+
+pub struct UnixDatagram {
+    fd: OwnedFd,
 }
 
 pub struct Incoming {
     listener: *TcpListener,
 }
 
-impl Drop for TcpStream {
-    fn drop(*self) {
-        let h = self.raw_handle.*;
-        self.raw_handle.* = -1;
-        sys_net.close_socket(h);
-    }
+pub struct UnixIncoming {
+    listener: *UnixListener,
 }
 
-impl Drop for TcpListener {
-    fn drop(*self) {
-        let h = self.raw_handle.*;
-        self.raw_handle.* = -1;
-        sys_net.close_socket(h);
-    }
+-- ── 4-Byte `OptionCase` Niche Implementations ────────────────────────────────
+unsafe impl OptionCase for TcpStream {
+    pure fn option_case_is_some(*self) -> bool = OwnedFd.as(OptionCase).option_case_is_some(self.fd);
+
+    unsafe fn option_case_null() -> Self = TcpStream { fd: OwnedFd.as(OptionCase).option_case_null() }
 }
 
-impl Drop for UdpSocket {
-    fn drop(*self) {
-        let h = self.raw_handle.*;
-        self.raw_handle.* = -1;
-        sys_net.close_socket(h);
-    }
+unsafe impl OptionCase for TcpListener {
+    pure fn option_case_is_some(*self) -> bool = OwnedFd.as(OptionCase).option_case_is_some(self.fd);
+
+    unsafe fn option_case_null() -> Self = TcpListener { fd: OwnedFd.as(OptionCase).option_case_null() }
 }
 
-impl Drop for UnixStream {
-    fn drop(*self) {
-        let h = self.raw_handle.*;
-        self.raw_handle.* = -1;
-        sys_net.close_socket(h);
-    }
+unsafe impl OptionCase for UdpSocket {
+    pure fn option_case_is_some(*self) -> bool = OwnedFd.as(OptionCase).option_case_is_some(self.fd);
+
+    unsafe fn option_case_null() -> Self = UdpSocket { fd: OwnedFd.as(OptionCase).option_case_null() }
 }
 
-impl Drop for UnixListener {
-    fn drop(*self) {
-        let h = self.raw_handle.*;
-        self.raw_handle.* = -1;
-        sys_net.close_socket(h);
-    }
+unsafe impl OptionCase for UnixStream {
+    pure fn option_case_is_some(*self) -> bool = OwnedFd.as(OptionCase).option_case_is_some(self.fd);
+
+    unsafe fn option_case_null() -> Self = UnixStream { fd: OwnedFd.as(OptionCase).option_case_null() }
+}
+
+unsafe impl OptionCase for UnixListener {
+    pure fn option_case_is_some(*self) -> bool = OwnedFd.as(OptionCase).option_case_is_some(self.fd);
+
+    unsafe fn option_case_null() -> Self = UnixListener { fd: OwnedFd.as(OptionCase).option_case_null() }
+}
+
+unsafe impl OptionCase for UnixDatagram {
+    pure fn option_case_is_some(*self) -> bool = OwnedFd.as(OptionCase).option_case_is_some(self.fd);
+
+    unsafe fn option_case_null() -> Self = UnixDatagram { fd: OwnedFd.as(OptionCase).option_case_null() }
 }
 
 unsafe impl Send for TcpStream {}
@@ -122,75 +170,105 @@ unsafe impl Send for UnixListener {}
 
 unsafe impl Sync for UnixListener {}
 
+unsafe impl Send for UnixDatagram {}
+
+unsafe impl Sync for UnixDatagram {}
+
+unsafe fn owned_from_raw_i64(fd: i64) -> OwnedFd {
+    OwnedFd.from_raw(RawFd.from_raw_unchecked(fd.as(i32)))
+}
+
+-- ── `TcpListener` & `Incoming` ───────────────────────────────────────────────
 impl TcpListener {
-    pub unsafe fn from_raw_fd(fd: i64) -> Self {
-        TcpListener { raw_handle: fd }
-    }
+    pub fn from_owned_fd(fd: OwnedFd) -> Self = TcpListener { fd: fd }
 
-    pub fn as_raw_fd(*self) -> i64 {
-        self.raw_handle.*
-    }
+    pub fn into_owned_fd(self) -> OwnedFd = self.fd;
 
-    pub fn into_raw_fd(self) -> i64 {
-        let fd = self.raw_handle;
-        builtin.mem.forget(self);
-        fd
-    }
+    pub fn as_fd(*self) -> &self BorrowedFd = self.fd.borrow();
 
-    pub fn bind(addr: SocketAddr) -> !NetErr Self {
-        let domain = addr_domain(addr);
-        let h = sys_net.open_socket(domain, sys_net.sock_stream_const(), false)!;
-        var listener = TcpListener { raw_handle: h }
-        let _ = set_sockopt_i32(h, sys_net.sol_socket_const(), sys_net.so_reuseaddr_const(), 1);
-        var raw = RawSockAddr.zeroed();
-        let raw_len = encode_socket_addr(addr, raw.ref);
-        unsafe {
-            sys_net.bind_socket(h, raw.as_addr(), raw_len)!;
-        }
-        sys_net.listen_socket(h, 128)!;
-        listener
-    }
+    pub fn close(self) -> !IoErr void = self.fd.close();
 
-    pub fn bind_reuseport(addr: SocketAddr, backlog: i32) -> !NetErr Self {
-        let domain = addr_domain(addr);
-        let h = sys_net.open_socket(domain, sys_net.sock_stream_const(), false)!;
-        var listener = TcpListener { raw_handle: h }
-        set_sockopt_i32(h, sys_net.sol_socket_const(), sys_net.so_reuseaddr_const(), 1)!;
-        set_sockopt_i32(h, sys_net.sol_socket_const(), sys_net.so_reuseport_const(), 1)!;
-        var raw = RawSockAddr.zeroed();
-        let raw_len = encode_socket_addr(addr, raw.ref);
-        unsafe {
-            sys_net.bind_socket(h, raw.as_addr(), raw_len)!;
-        }
-        let effective_backlog = if backlog > 0 { backlog } else { 4096 }
-        sys_net.listen_socket(h, effective_backlog)!;
-        listener
-    }
+    pub unsafe fn from_raw_fd(fd: i64) -> Self = TcpListener { fd: owned_from_raw_i64(fd) }
 
-    pub fn bind_addrs(addr: *T) -> ![NetErr, AllocErr] Self
+    pub fn as_raw_fd(*self) -> i64 = self.fd.as_raw().as_i64();
+
+    pub fn into_raw_fd(self) -> i64 = self.fd.into_raw().as_i64();
+
+    pub fn bind(addr: A) -> !NetErr Self
     where
-        T: Type,
-        requires T :- ToSocketAddrs,
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        A: Type,
+        requires A :- IntoSocketAddr,
     {
-        let addrs = addr.as(ToSocketAddrs).to_socket_addrs<.A = A, .allocator = allocator>()!;
-        if addrs.is_empty() {
-            return error NetErr.InvalidInput;
+        let sa = addr.into_socket_addr()!;
+        let domain = addr_domain(sa);
+        let owned = open_socket_owned(domain, sock_stream_const(), false)!;
+        let listener = TcpListener { fd: owned }
+        let _ = set_sockopt_i32(listener.as_fd(), sol_socket_const(), so_reuseaddr_const(), 1i32);
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(sa, raw.ref);
+        unsafe {
+            bind_fd(listener.as_fd(), raw.as_addr(), raw_len)!;
         }
-        let first? = addrs.get(0) else { return error NetErr.InvalidInput; }
-        TcpListener.bind(first) match {
-            listener! => listener,
-            error err => error err,
+        listen_fd(listener.as_fd(), 128i32)!;
+        listener
+    }
+
+    pub fn bind_reuseport(addr: A, backlog: i32) -> !NetErr Self
+    where
+        A: Type,
+        requires A :- IntoSocketAddr,
+    {
+        let sa = addr.into_socket_addr()!;
+        let domain = addr_domain(sa);
+        let owned = open_socket_owned(domain, sock_stream_const(), false)!;
+        let listener = TcpListener { fd: owned }
+        set_sockopt_i32(listener.as_fd(), sol_socket_const(), so_reuseaddr_const(), 1i32)!;
+        set_sockopt_i32(listener.as_fd(), sol_socket_const(), so_reuseport_const(), 1i32)!;
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(sa, raw.ref);
+        unsafe {
+            bind_fd(listener.as_fd(), raw.as_addr(), raw_len)!;
         }
+        let effective_backlog = if backlog > 0i32 { backlog } else { 4096i32 }
+        listen_fd(listener.as_fd(), effective_backlog)!;
+        listener
+    }
+
+    pub fn bind_host(host: str, port: u16) -> #DnsResolve !NetErr Self {
+        IpAddr.parse(host) match {
+            ip! => return TcpListener.bind(SocketAddr.new(ip, port)),
+            error _ => {},
+        }
+        var idx: usize = 0usize;
+        var last_err: ?NetErr = null;
+        while true {
+            let next? = DnsResolve.resolve_host(host, port, idx)#! else { break; }
+            TcpListener.bind(next) match {
+                listener! => return listener,
+                error err => {
+                    last_err = err;
+                    idx += 1usize;
+                },
+            }
+        }
+        last_err match {
+            err? => error err,
+            null => error NetErr.DnsResolutionFailed(0i32),
+        }
+    }
+
+    pub fn bind_endpoint(endpoint: str) -> #DnsResolve !NetErr Self {
+        let (host, port) = split_host_port(endpoint)! {
+            err => return error NetErr.AddrParse(err),
+        }
+        TcpListener.bind_host(host, port)#
     }
 
     pub fn accept(*self) -> !NetErr Tuple<TcpStream, SocketAddr> {
         var peer = RawSockAddr.zeroed();
         var peer_len: u32 = 128u32;
-        let client_h = unsafe { sys_net.accept_socket(self.raw_handle.*, peer.as_addr(), peer_len.ref)! }
-        var stream = TcpStream { raw_handle: client_h }
+        let client_fd = unsafe { accept_fd(self.as_fd(), peer.as_addr(), peer_len.ref)! }
+        let stream = TcpStream { fd: client_fd }
         let sa = decode_socket_addr(peer.ref, peer_len)!;
         (stream, sa)
     }
@@ -198,9 +276,9 @@ impl TcpListener {
     pub fn accept_nonblocking(*self) -> !NetErr ?Tuple<TcpStream, SocketAddr> {
         var peer = RawSockAddr.zeroed();
         var peer_len: u32 = 128u32;
-        let client_opt = unsafe { sys_net.accept_socket_nonblocking(self.raw_handle.*, peer.as_addr(), peer_len.ref)! }
-        let client_h? = client_opt else { return null; }
-        var stream = TcpStream { raw_handle: client_h }
+        let client_opt = unsafe { accept_fd_nonblocking(self.as_fd(), peer.as_addr(), peer_len.ref)! }
+        let client_fd? = client_opt else { return null; }
+        let stream = TcpStream { fd: client_fd }
         let sa = decode_socket_addr(peer.ref, peer_len)!;
         (stream, sa)
     }
@@ -209,30 +287,25 @@ impl TcpListener {
         Incoming { listener: self }
     }
 
-    pub fn local_addr(*self) -> !NetErr SocketAddr {
-        get_local_socket_addr(self.raw_handle.*)
-    }
+    pub fn local_addr(*self) -> !NetErr SocketAddr = get_local_socket_addr(self.as_fd());
 
     pub fn try_clone(*self) -> !NetErr Self {
-        let cloned = dup_fd_cloexec(self.raw_handle.*)!;
-        TcpListener { raw_handle: cloned }
+        TcpListener { fd: dup_fd_cloexec(self.as_fd())! }
     }
 
     pub fn set_ttl(*self, ttl: u32) -> !NetErr void {
-        set_sockopt_i32(self.raw_handle.*, sys_net.ipproto_ip_const(), sys_net.ip_ttl_const(), ttl'bitvec.as(i32))
+        set_sockopt_i32(self.as_fd(), ipproto_ip_const(), ip_ttl_const(), ttl'bitvec.as(i32))
     }
 
     pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
-        set_fd_nonblocking(self.raw_handle.*, nonblocking)
+        set_fd_nonblocking(self.as_fd(), nonblocking)
     }
 
     pub fn set_reuseport(*self, reuse: bool) -> !NetErr void {
-        set_sockopt_i32(self.raw_handle.*, sys_net.sol_socket_const(), sys_net.so_reuseport_const(), if reuse { 1 } else { 0 })
+        set_sockopt_i32(self.as_fd(), sol_socket_const(), so_reuseport_const(), if reuse { 1i32 } else { 0i32 })
     }
 
-    pub fn take_error(*self) -> !NetErr ?NetErr {
-        take_fd_error(self.raw_handle.*)
-    }
+    pub fn take_error(*self) -> !NetErr ?NetErr = take_fd_error(self.as_fd());
 }
 
 impl Incoming {
@@ -251,604 +324,827 @@ impl Incoming {
     }
 }
 
+impl Iterator for Incoming {
+    assoc Item: Type = !NetErr TcpStream;
+
+    inline fn iterate(self) -> #emit_item<!NetErr TcpStream> void {
+        let listener = self.listener;
+        while true {
+            let item: !NetErr TcpStream = listener.accept() match {
+                pair! => {
+                    let (stream, _) = pair;
+                    stream
+                },
+                error err => error err,
+            }
+            emit_item<!NetErr TcpStream>(item)#;
+        }
+    }
+}
+
+-- ── `TcpStream` ──────────────────────────────────────────────────────────────
 impl TcpStream {
-    pub unsafe fn from_raw_fd(fd: i64) -> Self {
-        TcpStream { raw_handle: fd }
-    }
+    pub fn from_owned_fd(fd: OwnedFd) -> Self = TcpStream { fd: fd }
 
-    pub fn as_raw_fd(*self) -> i64 {
-        self.raw_handle.*
-    }
+    pub fn into_owned_fd(self) -> OwnedFd = self.fd;
 
-    pub fn into_raw_fd(self) -> i64 {
-        let fd = self.raw_handle;
-        builtin.mem.forget(self);
-        fd
-    }
+    pub fn as_fd(*self) -> &self BorrowedFd = self.fd.borrow();
 
-    pub fn connect(addr: SocketAddr) -> !NetErr Self {
-        let domain = addr_domain(addr);
-        let h = sys_net.open_socket(domain, sys_net.sock_stream_const(), false)!;
-        var stream = TcpStream { raw_handle: h }
-        var raw = RawSockAddr.zeroed();
-        let raw_len = encode_socket_addr(addr, raw.ref);
-        unsafe {
-            sys_net.connect_socket(h, raw.as_addr(), raw_len)!;
-        }
-        stream
-    }
+    pub fn close(self) -> !IoErr void = self.fd.close();
 
-    pub fn connect_addrs(addr: *T) -> ![NetErr, AllocErr] Self
+    pub unsafe fn from_raw_fd(fd: i64) -> Self = TcpStream { fd: owned_from_raw_i64(fd) }
+
+    pub fn as_raw_fd(*self) -> i64 = self.fd.as_raw().as_i64();
+
+    pub fn into_raw_fd(self) -> i64 = self.fd.into_raw().as_i64();
+
+    pub fn connect(addr: A) -> !NetErr Self
     where
-        T: Type,
-        requires T :- ToSocketAddrs,
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        A: Type,
+        requires A :- IntoSocketAddr,
     {
-        let addrs = addr.as(ToSocketAddrs).to_socket_addrs<.A = A, .allocator = allocator>()!;
-        if addrs.is_empty() {
-            return error NetErr.InvalidInput;
-        }
-        let first? = addrs.get(0) else { return error NetErr.InvalidInput; }
-        TcpStream.connect(first) match {
-            stream! => stream,
-            error err => error err,
-        }
-    }
-
-    pub fn connect_timeout(addr: SocketAddr, timeout: Duration) -> !NetErr Self {
-        if timeout.is_zero() {
-            return error NetErr.InvalidInput;
-        }
-        let domain = addr_domain(addr);
-        let h = sys_net.open_socket(domain, sys_net.sock_stream_const(), true)!;
-        var stream = TcpStream { raw_handle: h }
+        let sa = addr.into_socket_addr()!;
+        let domain = addr_domain(sa);
+        let owned = open_socket_owned(domain, sock_stream_const(), false)!;
+        let stream = TcpStream { fd: owned }
         var raw = RawSockAddr.zeroed();
-        let raw_len = encode_socket_addr(addr, raw.ref);
+        let raw_len = encode_socket_addr(sa, raw.ref);
         unsafe {
-            sys_net.connect_socket_timeout(h, raw.as_addr(), raw_len, timeout)!;
+            connect_fd(stream.as_fd(), raw.as_addr(), raw_len)!;
         }
         stream
     }
 
-    pub fn peer_addr(*self) -> !NetErr SocketAddr {
-        get_peer_socket_addr(self.raw_handle.*)
+    pub fn connect_host(host: str, port: u16) -> #DnsResolve !NetErr Self {
+        IpAddr.parse(host) match {
+            ip! => return TcpStream.connect(SocketAddr.new(ip, port)),
+            error _ => {},
+        }
+        var idx: usize = 0usize;
+        var last_err: ?NetErr = null;
+        while true {
+            let next? = DnsResolve.resolve_host(host, port, idx)#! else { break; }
+            TcpStream.connect(next) match {
+                stream! => return stream,
+                error err => {
+                    last_err = err;
+                    idx += 1usize;
+                },
+            }
+        }
+        last_err match {
+            err? => error err,
+            null => error NetErr.DnsResolutionFailed(0i32),
+        }
     }
 
-    pub fn local_addr(*self) -> !NetErr SocketAddr {
-        get_local_socket_addr(self.raw_handle.*)
+    pub fn connect_endpoint(endpoint: str) -> #DnsResolve !NetErr Self {
+        let (host, port) = split_host_port(endpoint)! {
+            err => return error NetErr.AddrParse(err),
+        }
+        TcpStream.connect_host(host, port)#
     }
 
-    pub fn shutdown(*self, how: Shutdown) -> !NetErr void {
-        shutdown_fd(self.raw_handle.*, how)
+    pub fn connect_timeout(addr: A, timeout: Duration) -> !NetErr Self
+    where
+        A: Type,
+        requires A :- IntoSocketAddr,
+    {
+        return error NetErr.InvalidInput while timeout.is_zero();
+        let sa = addr.into_socket_addr()!;
+        let domain = addr_domain(sa);
+        let owned = open_socket_owned(domain, sock_stream_const(), true)!;
+        let stream = TcpStream { fd: owned }
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(sa, raw.ref);
+        unsafe {
+            connect_fd_timeout(stream.as_fd(), raw.as_addr(), raw_len, timeout)!;
+        }
+        stream
     }
+
+    pub fn peer_addr(*self) -> !NetErr SocketAddr = get_peer_socket_addr(self.as_fd());
+
+    pub fn local_addr(*self) -> !NetErr SocketAddr = get_local_socket_addr(self.as_fd());
+
+    pub fn shutdown(*self, how: Shutdown) -> !NetErr void = shutdown_fd(self.as_fd(), how);
 
     pub fn try_clone(*self) -> !NetErr Self {
-        let cloned = dup_fd_cloexec(self.raw_handle.*)!;
-        TcpStream { raw_handle: cloned }
+        TcpStream { fd: dup_fd_cloexec(self.as_fd())! }
     }
 
     pub fn set_read_timeout(*self, dur: ?Duration) -> !NetErr void {
-        set_sock_timeout(self.raw_handle.*, sys_net.so_rcvtimeo_const(), dur)
+        set_sock_timeout(self.as_fd(), so_rcvtimeo_const(), dur)
     }
 
     pub fn set_write_timeout(*self, dur: ?Duration) -> !NetErr void {
-        set_sock_timeout(self.raw_handle.*, sys_net.so_sndtimeo_const(), dur)
+        set_sock_timeout(self.as_fd(), so_sndtimeo_const(), dur)
     }
 
-    pub fn read_timeout(*self) -> !NetErr ?Duration {
-        get_sock_timeout(self.raw_handle.*, sys_net.so_rcvtimeo_const())
-    }
+    pub fn read_timeout(*self) -> !NetErr ?Duration = get_sock_timeout(self.as_fd(), so_rcvtimeo_const());
 
-    pub fn write_timeout(*self) -> !NetErr ?Duration {
-        get_sock_timeout(self.raw_handle.*, sys_net.so_sndtimeo_const())
-    }
+    pub fn write_timeout(*self) -> !NetErr ?Duration = get_sock_timeout(self.as_fd(), so_sndtimeo_const());
 
     pub fn peek(*self, buf: Slice<u8>) -> !NetErr usize {
-        let len = buf.len();
-        if len == 0 {
-            return 0;
-        }
+        return 0usize while buf.is_empty();
         var dummy_len: u32 = 0u32;
-        unsafe { sys_net.recvfrom_socket(self.raw_handle.*, buf.as_addr(), len, sys_net.msg_peek_const(), 0usize, dummy_len.ref) }
+        unsafe { recvfrom_fd(self.as_fd(), buf.as_addr(), buf.len(), msg_peek_const(), 0usize, dummy_len.ref) }
     }
 
     pub fn read(*self, buf: Slice<u8>) -> !IoErr usize {
-        let len = buf.len();
-        if len == 0 {
-            return 0;
-        }
-        unsafe { self.as(Reader).read_raw(buf.as_addr(), len) }
+        return 0usize while buf.is_empty();
+        unsafe { read_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
     }
 
     pub fn write(*self, buf: Slice<u8>) -> !IoErr usize {
-        let len = buf.len();
-        if len == 0 {
-            return 0;
-        }
-        unsafe { self.as(Write).write_raw(buf.as_addr(), len) }
+        return 0usize while buf.is_empty();
+        unsafe { write_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
     }
 
     pub fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void {
-        let len = buf.len();
-        if len == 0 {
-            return;
-        }
-        unsafe { self.as(Write).write_all_raw(buf.as_addr(), len) }
+        return while buf.is_empty();
+        unsafe { write_all_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
     }
 
     pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize {
-        unsafe { sys_net.write_socket_vectored(self.raw_handle.*, bufs) }
+        unsafe { write_fd_vectored(self.as_fd(), bufs) }
     }
 
     pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void {
-        unsafe { sys_net.write_all_socket_vectored(self.raw_handle.*, bufs) }
+        unsafe { write_all_fd_vectored(self.as_fd(), bufs) }
     }
 
     pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize {
-        unsafe { sys_net.read_socket_vectored(self.raw_handle.*, bufs) }
+        unsafe { read_fd_vectored(self.as_fd(), bufs) }
     }
 
     pub fn set_nodelay(*self, nodelay: bool) -> !NetErr void {
-        set_sockopt_i32(self.raw_handle.*, sys_net.ipproto_tcp_const(), sys_net.tcp_nodelay_const(), if nodelay { 1 } else { 0 })
+        set_sockopt_i32(self.as_fd(), ipproto_tcp_const(), tcp_nodelay_const(), if nodelay { 1i32 } else { 0i32 })
     }
 
     pub fn nodelay(*self) -> !NetErr bool {
-        let v = get_sockopt_i32(self.raw_handle.*, sys_net.ipproto_tcp_const(), sys_net.tcp_nodelay_const())!;
-        v != 0
+        get_sockopt_i32(self.as_fd(), ipproto_tcp_const(), tcp_nodelay_const())! != 0i32
     }
 
-    pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
-        set_fd_nonblocking(self.raw_handle.*, nonblocking)
-    }
+    pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void = set_fd_nonblocking(self.as_fd(), nonblocking);
 
     pub fn set_keepalive(*self, keepalive: bool) -> !NetErr void {
-        set_sockopt_i32(self.raw_handle.*, sys_net.sol_socket_const(), sys_net.so_keepalive_const(), if keepalive { 1 } else { 0 })
+        set_sockopt_i32(self.as_fd(), sol_socket_const(), so_keepalive_const(), if keepalive { 1i32 } else { 0i32 })
     }
 
-    pub fn take_error(*self) -> !NetErr ?NetErr {
-        take_fd_error(self.raw_handle.*)
-    }
+    pub fn take_error(*self) -> !NetErr ?NetErr = take_fd_error(self.as_fd());
 }
 
 impl Reader for TcpStream {
     assoc Err: Type = IoErr;
 
-    unsafe fn read_raw(*self, dst: usize, len: usize) -> !IoErr usize {
-        sys_net.read_socket_raw(self.raw_handle.*, dst, len)
+    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize {
+        return 0usize while buf.is_empty();
+        unsafe { read_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
     }
 
-    fn read_byte(*self) -> !IoErr ?u8 {
-        sys_net.read_socket_byte(self.raw_handle.*)
+    unsafe fn read_raw(*self, dst: usize, len: usize) -> !IoErr usize {
+        read_fd_raw(self.as_fd(), dst, len)
     }
+
+    fn read_byte(*self) -> !IoErr ?u8 = read_fd_byte(self.as_fd());
 }
 
 impl Write for TcpStream {
     assoc Err: Type = IoErr;
 
+    fn write_slice(*self, buf: Slice<u8>) -> !IoErr usize {
+        return 0usize while buf.is_empty();
+        unsafe { write_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
+    }
+
+    fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void {
+        return while buf.is_empty();
+        unsafe { write_all_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
+    }
+
     unsafe fn write_raw(*self, src: usize, len: usize) -> !IoErr usize {
-        sys_net.write_socket_raw(self.raw_handle.*, src, len)
+        write_fd_raw(self.as_fd(), src, len)
     }
 
     unsafe fn write_all_raw(*self, src: usize, len: usize) -> !IoErr void {
-        sys_net.write_all_socket_raw(self.raw_handle.*, src, len)
+        write_all_fd_raw(self.as_fd(), src, len)
     }
 }
 
+-- ── `UdpSocket` ──────────────────────────────────────────────────────────────
 impl UdpSocket {
-    pub unsafe fn from_raw_fd(fd: i64) -> Self {
-        UdpSocket { raw_handle: fd }
-    }
+    pub fn from_owned_fd(fd: OwnedFd) -> Self = UdpSocket { fd: fd }
 
-    pub fn as_raw_fd(*self) -> i64 {
-        self.raw_handle.*
-    }
+    pub fn into_owned_fd(self) -> OwnedFd = self.fd;
 
-    pub fn bind(addr: SocketAddr) -> !NetErr Self {
-        let domain = addr_domain(addr);
-        let h = sys_net.open_socket(domain, sys_net.sock_dgram_const(), false)!;
-        var sock = UdpSocket { raw_handle: h }
+    pub fn as_fd(*self) -> &self BorrowedFd = self.fd.borrow();
+
+    pub fn close(self) -> !IoErr void = self.fd.close();
+
+    pub unsafe fn from_raw_fd(fd: i64) -> Self = UdpSocket { fd: owned_from_raw_i64(fd) }
+
+    pub fn as_raw_fd(*self) -> i64 = self.fd.as_raw().as_i64();
+
+    pub fn into_raw_fd(self) -> i64 = self.fd.into_raw().as_i64();
+
+    pub fn bind(addr: A) -> !NetErr Self
+    where
+        A: Type,
+        requires A :- IntoSocketAddr,
+    {
+        let sa = addr.into_socket_addr()!;
+        let domain = addr_domain(sa);
+        let owned = open_socket_owned(domain, sock_dgram_const(), false)!;
+        let sock = UdpSocket { fd: owned }
         var raw = RawSockAddr.zeroed();
-        let raw_len = encode_socket_addr(addr, raw.ref);
+        let raw_len = encode_socket_addr(sa, raw.ref);
         unsafe {
-            sys_net.bind_socket(h, raw.as_addr(), raw_len)!;
+            bind_fd(sock.as_fd(), raw.as_addr(), raw_len)!;
         }
         sock
     }
 
-    pub fn bind_addrs(addr: *T) -> ![NetErr, AllocErr] Self
-    where
-        T: Type,
-        requires T :- ToSocketAddrs,
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
-    {
-        let addrs = addr.as(ToSocketAddrs).to_socket_addrs<.A = A, .allocator = allocator>()!;
-        if addrs.is_empty() {
-            return error NetErr.InvalidInput;
+    pub fn bind_host(host: str, port: u16) -> #DnsResolve !NetErr Self {
+        IpAddr.parse(host) match {
+            ip! => return UdpSocket.bind(SocketAddr.new(ip, port)),
+            error _ => {},
         }
-        let first? = addrs.get(0) else { return error NetErr.InvalidInput; }
-        UdpSocket.bind(first) match {
-            sock! => sock,
-            error err => error err,
+        var idx: usize = 0usize;
+        var last_err: ?NetErr = null;
+        while true {
+            let next? = DnsResolve.resolve_host(host, port, idx)#! else { break; }
+            UdpSocket.bind(next) match {
+                sock! => return sock,
+                error err => {
+                    last_err = err;
+                    idx += 1usize;
+                },
+            }
+        }
+        last_err match {
+            err? => error err,
+            null => error NetErr.DnsResolutionFailed(0i32),
         }
     }
 
-    pub fn connect(*self, addr: SocketAddr) -> !NetErr void {
+    pub fn connect(*self, addr: A) -> !NetErr void
+    where
+        A: Type,
+        requires A :- IntoSocketAddr,
+    {
+        let sa = addr.into_socket_addr()!;
         var raw = RawSockAddr.zeroed();
-        let raw_len = encode_socket_addr(addr, raw.ref);
-        unsafe { sys_net.connect_socket(self.raw_handle.*, raw.as_addr(), raw_len) }
+        let raw_len = encode_socket_addr(sa, raw.ref);
+        unsafe { connect_fd(self.as_fd(), raw.as_addr(), raw_len) }
     }
 
     pub fn send(*self, buf: Slice<u8>) -> !NetErr usize {
-        unsafe { sys_net.sendto_socket(self.raw_handle.*, buf.as_addr(), buf.len(), sys_net.msg_nosignal_const(), 0usize, 0u32) }
+        unsafe { sendto_fd(self.as_fd(), buf.as_addr(), buf.len(), msg_nosignal_const(), 0usize, 0u32) }
     }
 
     pub fn recv(*self, buf: Slice<u8>) -> !NetErr usize {
         var dummy_len: u32 = 0u32;
-        unsafe { sys_net.recvfrom_socket(self.raw_handle.*, buf.as_addr(), buf.len(), 0, 0usize, dummy_len.ref) }
+        unsafe { recvfrom_fd(self.as_fd(), buf.as_addr(), buf.len(), 0i32, 0usize, dummy_len.ref) }
     }
 
-    pub fn send_to(*self, buf: Slice<u8>, addr: SocketAddr) -> !NetErr usize {
-        var raw = RawSockAddr.zeroed();
-        let raw_len = encode_socket_addr(addr, raw.ref);
-        unsafe { sys_net.sendto_socket(self.raw_handle.*, buf.as_addr(), buf.len(), sys_net.msg_nosignal_const(), raw.as_addr(), raw_len) }
-    }
-
-    pub fn send_to_addrs(*self, buf: Slice<u8>, addr: *T) -> ![NetErr, AllocErr] usize
+    pub fn send_to(*self, buf: Slice<u8>, addr: A) -> !NetErr usize
     where
-        T: Type,
-        requires T :- ToSocketAddrs,
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
+        A: Type,
+        requires A :- IntoSocketAddr,
     {
-        let addrs = addr.as(ToSocketAddrs).to_socket_addrs<.A = A, .allocator = allocator>()!;
-        if addrs.is_empty() {
-            return error NetErr.InvalidInput;
-        }
-        let first? = addrs.get(0) else { return error NetErr.InvalidInput; }
-        self.send_to(buf, first) match {
-            n! => n,
-            error err => error err,
-        }
+        let sa = addr.into_socket_addr()!;
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(sa, raw.ref);
+        unsafe { sendto_fd(self.as_fd(), buf.as_addr(), buf.len(), msg_nosignal_const(), raw.as_addr(), raw_len) }
     }
 
     fn recv_from_flags(*self, buf: Slice<u8>, flags: i32) -> !NetErr Tuple<usize, SocketAddr> {
         var peer = RawSockAddr.zeroed();
         var peer_len: u32 = 128u32;
-        let n_usize = unsafe { sys_net.recvfrom_socket(self.raw_handle.*, buf.as_addr(), buf.len(), flags, peer.as_addr(), peer_len.ref)! }
+        let n_usize = unsafe { recvfrom_fd(self.as_fd(), buf.as_addr(), buf.len(), flags, peer.as_addr(), peer_len.ref)! }
         let sa = decode_socket_addr(peer.ref, peer_len)!;
         (n_usize, sa)
     }
 
-    pub fn recv_from(*self, buf: Slice<u8>) -> !NetErr Tuple<usize, SocketAddr> {
-        self.recv_from_flags(buf, 0)
-    }
+    pub fn recv_from(*self, buf: Slice<u8>) -> !NetErr Tuple<usize, SocketAddr> = self.recv_from_flags(buf, 0i32);
 
-    pub fn peek_from(*self, buf: Slice<u8>) -> !NetErr Tuple<usize, SocketAddr> {
-        self.recv_from_flags(buf, sys_net.msg_peek_const())
-    }
+    pub fn peek_from(*self, buf: Slice<u8>) -> !NetErr Tuple<usize, SocketAddr> = self.recv_from_flags(buf, msg_peek_const());
 
-    pub fn local_addr(*self) -> !NetErr SocketAddr {
-        get_local_socket_addr(self.raw_handle.*)
-    }
+    pub fn local_addr(*self) -> !NetErr SocketAddr = get_local_socket_addr(self.as_fd());
 
-    pub fn peer_addr(*self) -> !NetErr SocketAddr {
-        get_peer_socket_addr(self.raw_handle.*)
+    pub fn peer_addr(*self) -> !NetErr SocketAddr = get_peer_socket_addr(self.as_fd());
+
+    pub fn try_clone(*self) -> !NetErr Self {
+        UdpSocket { fd: dup_fd_cloexec(self.as_fd())! }
     }
 
     pub fn set_broadcast(*self, broadcast: bool) -> !NetErr void {
-        set_sockopt_i32(self.raw_handle.*, sys_net.sol_socket_const(), sys_net.so_broadcast_const(), if broadcast { 1 } else { 0 })
+        set_sockopt_i32(self.as_fd(), sol_socket_const(), so_broadcast_const(), if broadcast { 1i32 } else { 0i32 })
     }
 
     pub fn set_multicast_loop_v4(*self, on: bool) -> !NetErr void {
-        set_sockopt_i32(self.raw_handle.*, sys_net.ipproto_ip_const(), sys_net.ip_multicast_loop_const(), if on { 1 } else { 0 })
+        set_sockopt_i32(self.as_fd(), ipproto_ip_const(), ip_multicast_loop_const(), if on { 1i32 } else { 0i32 })
     }
 
     pub fn join_multicast_v4(*self, multiaddr: Ipv4Addr, interface: Ipv4Addr) -> !NetErr void {
-        var mreq: Array<u8, 8> = unsafe { builtin.mem.zeroed(Array<u8, 8>) }
-        let mo = multiaddr.octets();
-        let io = interface.octets();
-        let base = unsafe { builtin.mem.ptr_addr(mreq.ref) }
-        unsafe {
-            builtin.mem.raw_write(base, mo[0].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 1), mo[1].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 2), mo[2].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 3), mo[3].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 4), io[0].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 5), io[1].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 6), io[2].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 7), io[3].*);
-            sys_net.setsockopt_raw(self.raw_handle.*, sys_net.ipproto_ip_const(), sys_net.ip_add_membership_const(), base, 8u32)!;
-        }
+        var mreq = IpMreq { imr_multiaddr: multiaddr.octets(), imr_interface: interface.octets() }
+        unsafe { setsockopt_raw(self.as_fd(), ipproto_ip_const(), ip_add_membership_const(), builtin.mem.ptr_addr(mreq.ref), 8u32) }
     }
 
     pub fn leave_multicast_v4(*self, multiaddr: Ipv4Addr, interface: Ipv4Addr) -> !NetErr void {
-        var mreq: Array<u8, 8> = unsafe { builtin.mem.zeroed(Array<u8, 8>) }
-        let mo = multiaddr.octets();
-        let io = interface.octets();
-        let base = unsafe { builtin.mem.ptr_addr(mreq.ref) }
-        unsafe {
-            builtin.mem.raw_write(base, mo[0].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 1), mo[1].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 2), mo[2].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 3), mo[3].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 4), io[0].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 5), io[1].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 6), io[2].*);
-            builtin.mem.raw_write(builtin.math.wrapping_add(base, 7), io[3].*);
-            sys_net.setsockopt_raw(self.raw_handle.*, sys_net.ipproto_ip_const(), sys_net.ip_drop_membership_const(), base, 8u32)!;
-        }
+        var mreq = IpMreq { imr_multiaddr: multiaddr.octets(), imr_interface: interface.octets() }
+        unsafe { setsockopt_raw(self.as_fd(), ipproto_ip_const(), ip_drop_membership_const(), builtin.mem.ptr_addr(mreq.ref), 8u32) }
     }
 
-    pub fn set_read_timeout(*self, dur: ?Duration) -> !NetErr void {
-        set_sock_timeout(self.raw_handle.*, sys_net.so_rcvtimeo_const(), dur)
-    }
+    pub fn set_read_timeout(*self, dur: ?Duration) -> !NetErr void = set_sock_timeout(self.as_fd(), so_rcvtimeo_const(), dur);
 
-    pub fn set_write_timeout(*self, dur: ?Duration) -> !NetErr void {
-        set_sock_timeout(self.raw_handle.*, sys_net.so_sndtimeo_const(), dur)
-    }
+    pub fn set_write_timeout(*self, dur: ?Duration) -> !NetErr void = set_sock_timeout(self.as_fd(), so_sndtimeo_const(), dur);
 
-    pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
-        set_fd_nonblocking(self.raw_handle.*, nonblocking)
-    }
+    pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void = set_fd_nonblocking(self.as_fd(), nonblocking);
 }
 
+-- ── `UnixListener` & `UnixIncoming` ──────────────────────────────────────────
 impl UnixListener {
-    pub unsafe fn from_raw_fd(fd: i64) -> Self {
-        UnixListener { raw_handle: fd }
-    }
+    pub fn from_owned_fd(fd: OwnedFd) -> Self = UnixListener { fd: fd }
 
-    pub fn as_raw_fd(*self) -> i64 {
-        self.raw_handle.*
-    }
+    pub fn into_owned_fd(self) -> OwnedFd = self.fd;
 
-    pub fn bind(path: str) -> !NetErr Self {
-        let h = sys_net.open_socket(sys_net.af_unix_u16().as(i32), sys_net.sock_stream_const(), false)!;
-        var listener = UnixListener { raw_handle: h }
+    pub fn as_fd(*self) -> &self BorrowedFd = self.fd.borrow();
+
+    pub fn close(self) -> !IoErr void = self.fd.close();
+
+    pub unsafe fn from_raw_fd(fd: i64) -> Self = UnixListener { fd: owned_from_raw_i64(fd) }
+
+    pub fn as_raw_fd(*self) -> i64 = self.fd.as_raw().as_i64();
+
+    pub fn into_raw_fd(self) -> i64 = self.fd.into_raw().as_i64();
+
+    pub fn bind_addr(addr: *UnixSocketAddr) -> !NetErr Self {
+        let owned = open_socket_owned(af_unix_u16().as(i32), sock_stream_const(), false)!;
+        let listener = UnixListener { fd: owned }
         var raw = RawSockAddr.zeroed();
-        let raw_len = encode_unix_addr(path, raw.ref)!;
+        let raw_len = encode_unix_socket_addr(addr, raw.ref)!;
         unsafe {
-            sys_net.bind_socket(h, raw.as_addr(), raw_len)!;
+            bind_fd(listener.as_fd(), raw.as_addr(), raw_len)!;
         }
-        sys_net.listen_socket(h, 128)!;
+        listen_fd(listener.as_fd(), 128i32)!;
         listener
     }
 
-    pub fn accept(*self) -> ![NetErr, AllocErr] Tuple<UnixStream, String<.A = A, .allocator = allocator>>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
-    {
-        var peer = RawSockAddr.zeroed();
-        var peer_len: u32 = 128u32;
-        let peer_ptr = unsafe { peer.as_addr() }
-        let client_h = unsafe { sys_net.accept_socket(self.raw_handle.*, peer_ptr, peer_len.ref)! }
-        var stream = UnixStream { raw_handle: client_h }
-        var name_bytes = Vec<u8, .A = A, .allocator = allocator>.new();
-        if peer_len > 2u32 {
-            var i: u32 = 2u32;
-            while i < peer_len {
-                let off = builtin.compiler.try_u64_to_usize(i.as(u64)) match {
-                    v? => v,
-                    null => break,
-                }
-                let b = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(peer_ptr, off)) }
-                if b == 0u8 {
-                    break;
-                }
-                name_bytes.try_push(b)!;
-                i = i + 1u32;
-            }
-        }
-        let peer_str = String<.A = A, .allocator = allocator>.try_from_utf8_vec_lossy(name_bytes)!;
-        (stream, peer_str)
+    pub fn bind(path: str) -> !NetErr Self {
+        let addr = UnixSocketAddr.from_str(path)!;
+        UnixListener.bind_addr(addr.ref)
     }
 
-    pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
-        set_fd_nonblocking(self.raw_handle.*, nonblocking)
+    pub fn accept(*self) -> !NetErr Tuple<UnixStream, UnixSocketAddr> {
+        var peer = RawSockAddr.zeroed();
+        var peer_len: u32 = 128u32;
+        let client_fd = unsafe { accept_fd(self.as_fd(), peer.as_addr(), peer_len.ref)! }
+        let stream = UnixStream { fd: client_fd }
+        let addr = decode_unix_socket_addr(peer.ref, peer_len);
+        (stream, addr)
+    }
+
+    pub fn accept_nonblocking(*self) -> !NetErr ?Tuple<UnixStream, UnixSocketAddr> {
+        var peer = RawSockAddr.zeroed();
+        var peer_len: u32 = 128u32;
+        let client_opt = unsafe { accept_fd_nonblocking(self.as_fd(), peer.as_addr(), peer_len.ref)! }
+        let client_fd? = client_opt else { return null; }
+        let stream = UnixStream { fd: client_fd }
+        let addr = decode_unix_socket_addr(peer.ref, peer_len);
+        (stream, addr)
+    }
+
+    pub fn incoming(*self) -> &self UnixIncoming = UnixIncoming { listener: self }
+
+    pub fn local_addr(*self) -> !NetErr UnixSocketAddr = get_local_unix_addr(self.as_fd());
+
+    pub fn try_clone(*self) -> !NetErr Self {
+        UnixListener { fd: dup_fd_cloexec(self.as_fd())! }
+    }
+
+    pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void = set_fd_nonblocking(self.as_fd(), nonblocking);
+
+    pub fn take_error(*self) -> !NetErr ?NetErr = take_fd_error(self.as_fd());
+}
+
+impl Iterator for UnixIncoming {
+    assoc Item: Type = !NetErr Tuple<UnixStream, UnixSocketAddr>;
+
+    inline fn iterate(self) -> #emit_item<!NetErr Tuple<UnixStream, UnixSocketAddr>> void {
+        let listener = self.listener;
+        while true {
+            let item: !NetErr Tuple<UnixStream, UnixSocketAddr> = listener.accept();
+            emit_item<!NetErr Tuple<UnixStream, UnixSocketAddr>>(item)#;
+        }
     }
 }
 
+-- ── `UnixStream` ─────────────────────────────────────────────────────────────
 impl UnixStream {
-    pub unsafe fn from_raw_fd(fd: i64) -> Self {
-        UnixStream { raw_handle: fd }
-    }
+    pub fn from_owned_fd(fd: OwnedFd) -> Self = UnixStream { fd: fd }
 
-    pub fn as_raw_fd(*self) -> i64 {
-        self.raw_handle.*
-    }
+    pub fn into_owned_fd(self) -> OwnedFd = self.fd;
 
-    pub fn connect(path: str) -> !NetErr Self {
-        let h = sys_net.open_socket(sys_net.af_unix_u16().as(i32), sys_net.sock_stream_const(), false)!;
-        var stream = UnixStream { raw_handle: h }
+    pub fn as_fd(*self) -> &self BorrowedFd = self.fd.borrow();
+
+    pub fn close(self) -> !IoErr void = self.fd.close();
+
+    pub unsafe fn from_raw_fd(fd: i64) -> Self = UnixStream { fd: owned_from_raw_i64(fd) }
+
+    pub fn as_raw_fd(*self) -> i64 = self.fd.as_raw().as_i64();
+
+    pub fn into_raw_fd(self) -> i64 = self.fd.into_raw().as_i64();
+
+    pub fn connect_addr(addr: *UnixSocketAddr) -> !NetErr Self {
+        let owned = open_socket_owned(af_unix_u16().as(i32), sock_stream_const(), false)!;
+        let stream = UnixStream { fd: owned }
         var raw = RawSockAddr.zeroed();
-        let raw_len = encode_unix_addr(path, raw.ref)!;
+        let raw_len = encode_unix_socket_addr(addr, raw.ref)!;
         unsafe {
-            sys_net.connect_socket(h, raw.as_addr(), raw_len)!;
+            connect_fd(stream.as_fd(), raw.as_addr(), raw_len)!;
         }
         stream
     }
 
+    pub fn connect(path: str) -> !NetErr Self {
+        let addr = UnixSocketAddr.from_str(path)!;
+        UnixStream.connect_addr(addr.ref)
+    }
+
     pub fn pair() -> !NetErr Tuple<UnixStream, UnixStream> {
-        let (a_h, b_h) = sys_net.socketpair_unix()!;
-        (UnixStream { raw_handle: a_h }, UnixStream { raw_handle: b_h })
+        let (a_fd, b_fd) = socketpair_unix_owned(sock_stream_const())!;
+        (UnixStream { fd: a_fd }, UnixStream { fd: b_fd })
     }
 
-    pub fn shutdown(*self, how: Shutdown) -> !NetErr void {
-        shutdown_fd(self.raw_handle.*, how)
+    pub fn local_addr(*self) -> !NetErr UnixSocketAddr = get_local_unix_addr(self.as_fd());
+
+    pub fn peer_addr(*self) -> !NetErr UnixSocketAddr = get_peer_unix_addr(self.as_fd());
+
+    pub fn try_clone(*self) -> !NetErr Self {
+        UnixStream { fd: dup_fd_cloexec(self.as_fd())! }
     }
 
-    pub fn set_read_timeout(*self, dur: ?Duration) -> !NetErr void {
-        set_sock_timeout(self.raw_handle.*, sys_net.so_rcvtimeo_const(), dur)
-    }
+    pub fn shutdown(*self, how: Shutdown) -> !NetErr void = shutdown_fd(self.as_fd(), how);
 
-    pub fn set_write_timeout(*self, dur: ?Duration) -> !NetErr void {
-        set_sock_timeout(self.raw_handle.*, sys_net.so_sndtimeo_const(), dur)
-    }
+    pub fn set_read_timeout(*self, dur: ?Duration) -> !NetErr void = set_sock_timeout(self.as_fd(), so_rcvtimeo_const(), dur);
 
-    pub fn read_timeout(*self) -> !NetErr ?Duration {
-        get_sock_timeout(self.raw_handle.*, sys_net.so_rcvtimeo_const())
-    }
+    pub fn set_write_timeout(*self, dur: ?Duration) -> !NetErr void = set_sock_timeout(self.as_fd(), so_sndtimeo_const(), dur);
 
-    pub fn write_timeout(*self) -> !NetErr ?Duration {
-        get_sock_timeout(self.raw_handle.*, sys_net.so_sndtimeo_const())
-    }
+    pub fn read_timeout(*self) -> !NetErr ?Duration = get_sock_timeout(self.as_fd(), so_rcvtimeo_const());
 
-    pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void {
-        set_fd_nonblocking(self.raw_handle.*, nonblocking)
-    }
+    pub fn write_timeout(*self) -> !NetErr ?Duration = get_sock_timeout(self.as_fd(), so_sndtimeo_const());
 
-    pub fn take_error(*self) -> !NetErr ?NetErr {
-        take_fd_error(self.raw_handle.*)
-    }
+    pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void = set_fd_nonblocking(self.as_fd(), nonblocking);
+
+    pub fn take_error(*self) -> !NetErr ?NetErr = take_fd_error(self.as_fd());
 
     pub fn read(*self, buf: Slice<u8>) -> !IoErr usize {
-        let len = buf.len();
-        if len == 0 {
-            return 0;
-        }
-        unsafe { self.as(Reader).read_raw(buf.as_addr(), len) }
+        return 0usize while buf.is_empty();
+        unsafe { read_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
     }
 
     pub fn write(*self, buf: Slice<u8>) -> !IoErr usize {
-        let len = buf.len();
-        if len == 0 {
-            return 0;
-        }
-        unsafe { self.as(Write).write_raw(buf.as_addr(), len) }
+        return 0usize while buf.is_empty();
+        unsafe { write_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
     }
 
     pub fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void {
-        let len = buf.len();
-        if len == 0 {
-            return;
-        }
-        unsafe { self.as(Write).write_all_raw(buf.as_addr(), len) }
+        return while buf.is_empty();
+        unsafe { write_all_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
     }
 
     pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize {
-        unsafe { sys_net.write_socket_vectored(self.raw_handle.*, bufs) }
+        unsafe { write_fd_vectored(self.as_fd(), bufs) }
     }
 
     pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void {
-        unsafe { sys_net.write_all_socket_vectored(self.raw_handle.*, bufs) }
+        unsafe { write_all_fd_vectored(self.as_fd(), bufs) }
     }
 
     pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize {
-        unsafe { sys_net.read_socket_vectored(self.raw_handle.*, bufs) }
+        unsafe { read_fd_vectored(self.as_fd(), bufs) }
     }
 }
 
 impl Reader for UnixStream {
     assoc Err: Type = IoErr;
 
-    unsafe fn read_raw(*self, dst: usize, len: usize) -> !IoErr usize {
-        sys_net.read_socket_raw(self.raw_handle.*, dst, len)
+    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize {
+        return 0usize while buf.is_empty();
+        unsafe { read_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
     }
 
-    fn read_byte(*self) -> !IoErr ?u8 {
-        sys_net.read_socket_byte(self.raw_handle.*)
+    unsafe fn read_raw(*self, dst: usize, len: usize) -> !IoErr usize {
+        read_fd_raw(self.as_fd(), dst, len)
     }
+
+    fn read_byte(*self) -> !IoErr ?u8 = read_fd_byte(self.as_fd());
 }
 
 impl Write for UnixStream {
     assoc Err: Type = IoErr;
 
+    fn write_slice(*self, buf: Slice<u8>) -> !IoErr usize {
+        return 0usize while buf.is_empty();
+        unsafe { write_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
+    }
+
+    fn write_all_slice(*self, buf: Slice<u8>) -> !IoErr void {
+        return while buf.is_empty();
+        unsafe { write_all_fd_raw(self.as_fd(), buf.as_addr(), buf.len()) }
+    }
+
     unsafe fn write_raw(*self, src: usize, len: usize) -> !IoErr usize {
-        sys_net.write_socket_raw(self.raw_handle.*, src, len)
+        write_fd_raw(self.as_fd(), src, len)
     }
 
     unsafe fn write_all_raw(*self, src: usize, len: usize) -> !IoErr void {
-        sys_net.write_all_socket_raw(self.raw_handle.*, src, len)
+        write_all_fd_raw(self.as_fd(), src, len)
     }
 }
 
--- ── Non-Blocking Async I/O Wait Effect Bridge ────────────────────────────────
+-- ── `UnixDatagram` ───────────────────────────────────────────────────────────
+impl UnixDatagram {
+    pub fn from_owned_fd(fd: OwnedFd) -> Self = UnixDatagram { fd: fd }
+
+    pub fn into_owned_fd(self) -> OwnedFd = self.fd;
+
+    pub fn as_fd(*self) -> &self BorrowedFd = self.fd.borrow();
+
+    pub fn close(self) -> !IoErr void = self.fd.close();
+
+    pub unsafe fn from_raw_fd(fd: i64) -> Self = UnixDatagram { fd: owned_from_raw_i64(fd) }
+
+    pub fn as_raw_fd(*self) -> i64 = self.fd.as_raw().as_i64();
+
+    pub fn into_raw_fd(self) -> i64 = self.fd.into_raw().as_i64();
+
+    pub fn unbound() -> !NetErr Self {
+        let owned = open_socket_owned(af_unix_u16().as(i32), sock_dgram_const(), false)!;
+        UnixDatagram { fd: owned }
+    }
+
+    pub fn bind_addr(addr: *UnixSocketAddr) -> !NetErr Self {
+        let sock = UnixDatagram.unbound()!;
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_unix_socket_addr(addr, raw.ref)!;
+        unsafe {
+            bind_fd(sock.as_fd(), raw.as_addr(), raw_len)!;
+        }
+        sock
+    }
+
+    pub fn bind(path: str) -> !NetErr Self {
+        let addr = UnixSocketAddr.from_str(path)!;
+        UnixDatagram.bind_addr(addr.ref)
+    }
+
+    pub fn pair() -> !NetErr Tuple<UnixDatagram, UnixDatagram> {
+        let (a_fd, b_fd) = socketpair_unix_owned(sock_dgram_const())!;
+        (UnixDatagram { fd: a_fd }, UnixDatagram { fd: b_fd })
+    }
+
+    pub fn connect_addr(*self, addr: *UnixSocketAddr) -> !NetErr void {
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_unix_socket_addr(addr, raw.ref)!;
+        unsafe { connect_fd(self.as_fd(), raw.as_addr(), raw_len) }
+    }
+
+    pub fn connect(*self, path: str) -> !NetErr void {
+        let addr = UnixSocketAddr.from_str(path)!;
+        self.connect_addr(addr.ref)
+    }
+
+    pub fn send(*self, buf: Slice<u8>) -> !NetErr usize {
+        unsafe { sendto_fd(self.as_fd(), buf.as_addr(), buf.len(), msg_nosignal_const(), 0usize, 0u32) }
+    }
+
+    pub fn recv(*self, buf: Slice<u8>) -> !NetErr usize {
+        var dummy_len: u32 = 0u32;
+        unsafe { recvfrom_fd(self.as_fd(), buf.as_addr(), buf.len(), 0i32, 0usize, dummy_len.ref) }
+    }
+
+    pub fn send_to_addr(*self, buf: Slice<u8>, addr: *UnixSocketAddr) -> !NetErr usize {
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_unix_socket_addr(addr, raw.ref)!;
+        unsafe { sendto_fd(self.as_fd(), buf.as_addr(), buf.len(), msg_nosignal_const(), raw.as_addr(), raw_len) }
+    }
+
+    pub fn send_to(*self, buf: Slice<u8>, path: str) -> !NetErr usize {
+        let addr = UnixSocketAddr.from_str(path)!;
+        self.send_to_addr(buf, addr.ref)
+    }
+
+    pub fn recv_from(*self, buf: Slice<u8>) -> !NetErr Tuple<usize, UnixSocketAddr> {
+        var peer = RawSockAddr.zeroed();
+        var peer_len: u32 = 128u32;
+        let n = unsafe { recvfrom_fd(self.as_fd(), buf.as_addr(), buf.len(), 0i32, peer.as_addr(), peer_len.ref)! }
+        let addr = decode_unix_socket_addr(peer.ref, peer_len);
+        (n, addr)
+    }
+
+    pub fn local_addr(*self) -> !NetErr UnixSocketAddr = get_local_unix_addr(self.as_fd());
+
+    pub fn peer_addr(*self) -> !NetErr UnixSocketAddr = get_peer_unix_addr(self.as_fd());
+
+    pub fn try_clone(*self) -> !NetErr Self {
+        UnixDatagram { fd: dup_fd_cloexec(self.as_fd())! }
+    }
+
+    pub fn shutdown(*self, how: Shutdown) -> !NetErr void = shutdown_fd(self.as_fd(), how);
+
+    pub fn set_read_timeout(*self, dur: ?Duration) -> !NetErr void = set_sock_timeout(self.as_fd(), so_rcvtimeo_const(), dur);
+
+    pub fn set_write_timeout(*self, dur: ?Duration) -> !NetErr void = set_sock_timeout(self.as_fd(), so_sndtimeo_const(), dur);
+
+    pub fn set_nonblocking(*self, nonblocking: bool) -> !NetErr void = set_fd_nonblocking(self.as_fd(), nonblocking);
+
+    pub fn take_error(*self) -> !NetErr ?NetErr = take_fd_error(self.as_fd());
+}
+
+-- ── Non-Blocking Try-Then-Wait Async I/O Bridge (`NetIoWait`) ────────────────
 pub effect enum NetIoWait {
     async wait_readable(fd: i64) -> !NetErr void,
     async wait_writable(fd: i64) -> !NetErr void,
 }
 
-fn map_io_err_to_net(err: IoErr) -> NetErr {
-    NetErr.Io(err)
+fn try_recv_nonblocking_fd(fd: BorrowedFd, buf: Slice<u8>) -> !NetErr usize {
+    return 0usize while buf.is_empty();
+    var dummy_len: u32 = 0u32;
+    unsafe { recvfrom_fd(fd, buf.as_addr(), buf.len(), msg_dontwait_const(), 0usize, dummy_len.ref) }
+}
+
+fn try_send_nonblocking_fd(fd: BorrowedFd, buf: Slice<u8>) -> !NetErr usize {
+    return 0usize while buf.is_empty();
+    let flags = builtin.math.bit_or(msg_nosignal_const(), msg_dontwait_const());
+    unsafe { sendto_fd(fd, buf.as_addr(), buf.len(), flags, 0usize, 0u32) }
 }
 
 impl TcpStream {
     pub fn read_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
-        let fd = self.raw_handle.*;
-        NetIoWait.wait_readable(fd)#.await!;
-        self.read(buf) match {
-            n! => n,
-            error err => error map_io_err_to_net(err),
+        return 0usize while buf.is_empty();
+        let fd_i64 = self.as_raw_fd();
+        while true {
+            try_recv_nonblocking_fd(self.as_fd(), buf) match {
+                n! => return n,
+                error NetErr.WouldBlock => {
+                    NetIoWait.wait_readable(fd_i64)#.await!;
+                },
+                error err => return error err,
+            }
         }
+        0usize
     }
 
     pub fn write_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
-        let fd = self.raw_handle.*;
-        NetIoWait.wait_writable(fd)#.await!;
-        self.write(buf) match {
-            n! => n,
-            error err => error map_io_err_to_net(err),
+        return 0usize while buf.is_empty();
+        let fd_i64 = self.as_raw_fd();
+        while true {
+            try_send_nonblocking_fd(self.as_fd(), buf) match {
+                n! => return n,
+                error NetErr.WouldBlock => {
+                    NetIoWait.wait_writable(fd_i64)#.await!;
+                },
+                error err => return error err,
+            }
         }
+        0usize
     }
 }
 
 impl TcpListener {
     pub fn accept_async(*self) -> #[NetIoWait, AsyncRuntimeOps] !NetErr Tuple<TcpStream, SocketAddr> {
-        let fd = self.raw_handle.*;
-        NetIoWait.wait_readable(fd)#.await!;
+        let fd_i64 = self.as_raw_fd();
+        while true {
+            self.accept_nonblocking()! match {
+                pair? => return pair,
+                null => {
+                    NetIoWait.wait_readable(fd_i64)#.await!;
+                },
+            }
+        }
         self.accept()
     }
 }
 
 impl UdpSocket {
     pub fn recv_from_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr Tuple<usize, SocketAddr> {
-        let fd = self.raw_handle.*;
-        NetIoWait.wait_readable(fd)#.await!;
+        let fd_i64 = self.as_raw_fd();
+        while true {
+            self.recv_from_flags(buf, msg_dontwait_const()) match {
+                pair! => return pair,
+                error NetErr.WouldBlock => {
+                    NetIoWait.wait_readable(fd_i64)#.await!;
+                },
+                error err => return error err,
+            }
+        }
         self.recv_from(buf)
     }
 
-    pub fn send_to_async(*self, buf: Slice<u8>, addr: SocketAddr) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
-        let fd = self.raw_handle.*;
-        NetIoWait.wait_writable(fd)#.await!;
-        self.send_to(buf, addr)
+    pub fn send_to_async(*self, buf: Slice<u8>, addr: A) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize
+    where
+        A: Type,
+        requires A :- IntoSocketAddr,
+    {
+        let sa = addr.into_socket_addr()!;
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_socket_addr(sa, raw.ref);
+        let fd_i64 = self.as_raw_fd();
+        let flags = builtin.math.bit_or(msg_nosignal_const(), msg_dontwait_const());
+        while true {
+            unsafe { sendto_fd(self.as_fd(), buf.as_addr(), buf.len(), flags, raw.as_addr(), raw_len) } match {
+                n! => return n,
+                error NetErr.WouldBlock => {
+                    NetIoWait.wait_writable(fd_i64)#.await!;
+                },
+                error err => return error err,
+            }
+        }
+        0usize
     }
 }
 
 impl UnixStream {
     pub fn read_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
-        let fd = self.raw_handle.*;
-        NetIoWait.wait_readable(fd)#.await!;
-        self.read(buf) match {
-            n! => n,
-            error err => error map_io_err_to_net(err),
+        return 0usize while buf.is_empty();
+        let fd_i64 = self.as_raw_fd();
+        while true {
+            try_recv_nonblocking_fd(self.as_fd(), buf) match {
+                n! => return n,
+                error NetErr.WouldBlock => {
+                    NetIoWait.wait_readable(fd_i64)#.await!;
+                },
+                error err => return error err,
+            }
         }
+        0usize
     }
 
     pub fn write_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
-        let fd = self.raw_handle.*;
-        NetIoWait.wait_writable(fd)#.await!;
-        self.write(buf) match {
-            n! => n,
-            error err => error map_io_err_to_net(err),
+        return 0usize while buf.is_empty();
+        let fd_i64 = self.as_raw_fd();
+        while true {
+            try_send_nonblocking_fd(self.as_fd(), buf) match {
+                n! => return n,
+                error NetErr.WouldBlock => {
+                    NetIoWait.wait_writable(fd_i64)#.await!;
+                },
+                error err => return error err,
+            }
         }
+        0usize
     }
 }
 
 impl UnixListener {
-    pub fn accept_async(*self) -> #[NetIoWait, AsyncRuntimeOps] ![NetErr, AllocErr] Tuple<UnixStream, String<.A = A, .allocator = allocator>>
-    where
-        .A: Type = DefaultAllocator,
-        requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default,
-    {
-        let fd = self.raw_handle.*;
-        NetIoWait.wait_readable(fd)#.await!;
-        self.accept<.A = A, .allocator = allocator>()
+    pub fn accept_async(*self) -> #[NetIoWait, AsyncRuntimeOps] !NetErr Tuple<UnixStream, UnixSocketAddr> {
+        let fd_i64 = self.as_raw_fd();
+        while true {
+            self.accept_nonblocking()! match {
+                pair? => return pair,
+                null => {
+                    NetIoWait.wait_readable(fd_i64)#.await!;
+                },
+            }
+        }
+        self.accept()
+    }
+}
+
+impl UnixDatagram {
+    pub fn recv_from_async(*self, buf: Slice<u8>) -> #[NetIoWait, AsyncRuntimeOps] !NetErr Tuple<usize, UnixSocketAddr> {
+        let fd_i64 = self.as_raw_fd();
+        while true {
+            var peer = RawSockAddr.zeroed();
+            var peer_len: u32 = 128u32;
+            unsafe { recvfrom_fd(self.as_fd(), buf.as_addr(), buf.len(), msg_dontwait_const(), peer.as_addr(), peer_len.ref) } match {
+                n! => return (n, decode_unix_socket_addr(peer.ref, peer_len)),
+                error NetErr.WouldBlock => {
+                    NetIoWait.wait_readable(fd_i64)#.await!;
+                },
+                error err => return error err,
+            }
+        }
+        self.recv_from(buf)
+    }
+
+    pub fn send_to_async(*self, buf: Slice<u8>, addr: *UnixSocketAddr) -> #[NetIoWait, AsyncRuntimeOps] !NetErr usize {
+        var raw = RawSockAddr.zeroed();
+        let raw_len = encode_unix_socket_addr(addr, raw.ref)!;
+        let fd_i64 = self.as_raw_fd();
+        let flags = builtin.math.bit_or(msg_nosignal_const(), msg_dontwait_const());
+        while true {
+            unsafe { sendto_fd(self.as_fd(), buf.as_addr(), buf.len(), flags, raw.as_addr(), raw_len) } match {
+                n! => return n,
+                error NetErr.WouldBlock => {
+                    NetIoWait.wait_writable(fd_i64)#.await!;
+                },
+                error err => return error err,
+            }
+        }
+        0usize
     }
 }

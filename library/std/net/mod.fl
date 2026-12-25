@@ -1,2 +1,17 @@
-pub use addr.{AddrParseErr, IpAddr, Ipv4Addr, Ipv6Addr, NetErr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs}
-pub use socket.{Incoming, NetIoWait, TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream}
+pub use addr.{
+    AddrParseErr,
+    DnsResolve,
+    IntoSocketAddr,
+    IpAddr,
+    Ipv4Addr,
+    Ipv6Addr,
+    NetErr,
+    Shutdown,
+    SocketAddr,
+    SocketAddrV4,
+    SocketAddrV6,
+    UnixSocketAddr,
+    split_host_port,
+}
+pub use sockaddr.{RawSockAddr, decode_socket_addr, decode_unix_socket_addr, encode_socket_addr, encode_unix_socket_addr}
+pub use socket.{Incoming, NetIoWait, TcpListener, TcpStream, UdpSocket, UnixDatagram, UnixIncoming, UnixListener, UnixStream}

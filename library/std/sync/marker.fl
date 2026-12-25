@@ -1,3 +1,5 @@
+use builtin.mem.NonNull;
+use collections.binary_heap.BinaryHeap;
 use collections.hash_map.HashMap;
 use collections.hash_set.HashSet;
 use collections.vec.Vec;
@@ -13,25 +15,31 @@ use mem.arena.{ArenaAllocator, FixedBufferAllocator}
 use mem.boxed.Box;
 use mem.layout.Layout;
 use mem.rc.{Rc, RcRef}
+use panic.info.{CallerLocation, PanicInfo, PanicStrategy}
+use path.path.{Path, PathBuf}
 use process.command.{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio}
 use process.process.ExitCode;
 use runtime.continuation.TypedContinuation;
+use string.cow.CowStr;
 use string.string.{String, Utf8Err}
-use sync.locks.{MutexGuard, RwLockReadGuard, RwLockWriteGuard}
-use sync.thread.{CallerLocation, PanicInfo, PanicStrategy}
+use sync.locks.{MutexGuard, RwLockReadGuard, RwLockWriteGuard, SemaphorePermit}
 use time.duration.Duration;
 
 {-
     Thread-safety marker traits (DR-0014):
     - `Send`: ownership can be transferred safely across thread boundaries.
-    - `Sync`: shared access via `*T` is safe across threads.
+    - `Sync`: shared access via `*T` / `SharedRef<T>` is safe across threads.
 
     User structs and enums can obtain compiler-verified structural
     `derive Send, Sync`; hand-written implementations require `unsafe impl`.
-    Non-thread-safe primitives and wrappers (`*T`, `Slice<T>`, `Rc<T>`,
-    `RcRef<T>`, lock guards, `builtin.Continuation`, `TypedContinuation`)
-    declare explicit negative implementations (`impl not Send` / `impl not
-    Sync`) so coherence rejects downstream `unsafe impl` forgery.
+    Non-thread-safe primitives and wrappers (`*T`, `NonNull<T>`, `Slice<T>`,
+    `Rc<T>`, `RcRef<T>`, lock guards, `SemaphorePermit`, `builtin.Continuation`,
+    `TypedContinuation`) declare explicit negative implementations
+    (`impl not Send` / `impl not Sync`) so coherence rejects downstream
+    `unsafe impl` forgery.
+
+    Note: `hal.fd.{RawFd, BorrowedFd, OwnedFd}` and `mem.shared_ref.SharedRef<T>`
+    define their `Send`/`Sync` implementations alongside their definitions.
 -}
 pub unsafe trait Send {}
 
@@ -42,49 +50,1039 @@ unsafe impl Send for bool {}
 
 unsafe impl Sync for bool {}
 
+-- NOTE: Replacing these concrete integer impls with a single blanket
+-- `unsafe impl Send/Sync for T where requires Type.predicates.is_integer(T)`
+-- is currently blocked by stage0 `fcu_tyres/src/coherence.rs` (DR-0013 A1
+-- negative-impl overlap check does not yet prove `is_integer(T)` disjoint
+-- from generic negative impls like `impl not Send for *T`). Until that
+-- compiler coherence check lands, cover every builtin integer width here.
+unsafe impl Send for u1 {}
+
+unsafe impl Sync for u1 {}
+
+unsafe impl Send for u2 {}
+
+unsafe impl Sync for u2 {}
+
+unsafe impl Send for u3 {}
+
+unsafe impl Sync for u3 {}
+
+unsafe impl Send for u4 {}
+
+unsafe impl Sync for u4 {}
+
+unsafe impl Send for u5 {}
+
+unsafe impl Sync for u5 {}
+
+unsafe impl Send for u6 {}
+
+unsafe impl Sync for u6 {}
+
+unsafe impl Send for u7 {}
+
+unsafe impl Sync for u7 {}
+
 unsafe impl Send for u8 {}
 
 unsafe impl Sync for u8 {}
+
+unsafe impl Send for u9 {}
+
+unsafe impl Sync for u9 {}
+
+unsafe impl Send for u10 {}
+
+unsafe impl Sync for u10 {}
+
+unsafe impl Send for u11 {}
+
+unsafe impl Sync for u11 {}
+
+unsafe impl Send for u12 {}
+
+unsafe impl Sync for u12 {}
+
+unsafe impl Send for u13 {}
+
+unsafe impl Sync for u13 {}
+
+unsafe impl Send for u14 {}
+
+unsafe impl Sync for u14 {}
+
+unsafe impl Send for u15 {}
+
+unsafe impl Sync for u15 {}
 
 unsafe impl Send for u16 {}
 
 unsafe impl Sync for u16 {}
 
+unsafe impl Send for u17 {}
+
+unsafe impl Sync for u17 {}
+
+unsafe impl Send for u18 {}
+
+unsafe impl Sync for u18 {}
+
+unsafe impl Send for u19 {}
+
+unsafe impl Sync for u19 {}
+
+unsafe impl Send for u20 {}
+
+unsafe impl Sync for u20 {}
+
+unsafe impl Send for u21 {}
+
+unsafe impl Sync for u21 {}
+
+unsafe impl Send for u22 {}
+
+unsafe impl Sync for u22 {}
+
+unsafe impl Send for u23 {}
+
+unsafe impl Sync for u23 {}
+
+unsafe impl Send for u24 {}
+
+unsafe impl Sync for u24 {}
+
+unsafe impl Send for u25 {}
+
+unsafe impl Sync for u25 {}
+
+unsafe impl Send for u26 {}
+
+unsafe impl Sync for u26 {}
+
+unsafe impl Send for u27 {}
+
+unsafe impl Sync for u27 {}
+
+unsafe impl Send for u28 {}
+
+unsafe impl Sync for u28 {}
+
+unsafe impl Send for u29 {}
+
+unsafe impl Sync for u29 {}
+
+unsafe impl Send for u30 {}
+
+unsafe impl Sync for u30 {}
+
+unsafe impl Send for u31 {}
+
+unsafe impl Sync for u31 {}
+
 unsafe impl Send for u32 {}
 
 unsafe impl Sync for u32 {}
+
+unsafe impl Send for u33 {}
+
+unsafe impl Sync for u33 {}
+
+unsafe impl Send for u34 {}
+
+unsafe impl Sync for u34 {}
+
+unsafe impl Send for u35 {}
+
+unsafe impl Sync for u35 {}
+
+unsafe impl Send for u36 {}
+
+unsafe impl Sync for u36 {}
+
+unsafe impl Send for u37 {}
+
+unsafe impl Sync for u37 {}
+
+unsafe impl Send for u38 {}
+
+unsafe impl Sync for u38 {}
+
+unsafe impl Send for u39 {}
+
+unsafe impl Sync for u39 {}
+
+unsafe impl Send for u40 {}
+
+unsafe impl Sync for u40 {}
+
+unsafe impl Send for u41 {}
+
+unsafe impl Sync for u41 {}
+
+unsafe impl Send for u42 {}
+
+unsafe impl Sync for u42 {}
+
+unsafe impl Send for u43 {}
+
+unsafe impl Sync for u43 {}
+
+unsafe impl Send for u44 {}
+
+unsafe impl Sync for u44 {}
+
+unsafe impl Send for u45 {}
+
+unsafe impl Sync for u45 {}
+
+unsafe impl Send for u46 {}
+
+unsafe impl Sync for u46 {}
+
+unsafe impl Send for u47 {}
+
+unsafe impl Sync for u47 {}
+
+unsafe impl Send for u48 {}
+
+unsafe impl Sync for u48 {}
+
+unsafe impl Send for u49 {}
+
+unsafe impl Sync for u49 {}
+
+unsafe impl Send for u50 {}
+
+unsafe impl Sync for u50 {}
+
+unsafe impl Send for u51 {}
+
+unsafe impl Sync for u51 {}
+
+unsafe impl Send for u52 {}
+
+unsafe impl Sync for u52 {}
+
+unsafe impl Send for u53 {}
+
+unsafe impl Sync for u53 {}
+
+unsafe impl Send for u54 {}
+
+unsafe impl Sync for u54 {}
+
+unsafe impl Send for u55 {}
+
+unsafe impl Sync for u55 {}
+
+unsafe impl Send for u56 {}
+
+unsafe impl Sync for u56 {}
+
+unsafe impl Send for u57 {}
+
+unsafe impl Sync for u57 {}
+
+unsafe impl Send for u58 {}
+
+unsafe impl Sync for u58 {}
+
+unsafe impl Send for u59 {}
+
+unsafe impl Sync for u59 {}
+
+unsafe impl Send for u60 {}
+
+unsafe impl Sync for u60 {}
+
+unsafe impl Send for u61 {}
+
+unsafe impl Sync for u61 {}
+
+unsafe impl Send for u62 {}
+
+unsafe impl Sync for u62 {}
+
+unsafe impl Send for u63 {}
+
+unsafe impl Sync for u63 {}
 
 unsafe impl Send for u64 {}
 
 unsafe impl Sync for u64 {}
 
+unsafe impl Send for u65 {}
+
+unsafe impl Sync for u65 {}
+
+unsafe impl Send for u66 {}
+
+unsafe impl Sync for u66 {}
+
+unsafe impl Send for u67 {}
+
+unsafe impl Sync for u67 {}
+
+unsafe impl Send for u68 {}
+
+unsafe impl Sync for u68 {}
+
+unsafe impl Send for u69 {}
+
+unsafe impl Sync for u69 {}
+
+unsafe impl Send for u70 {}
+
+unsafe impl Sync for u70 {}
+
+unsafe impl Send for u71 {}
+
+unsafe impl Sync for u71 {}
+
+unsafe impl Send for u72 {}
+
+unsafe impl Sync for u72 {}
+
+unsafe impl Send for u73 {}
+
+unsafe impl Sync for u73 {}
+
+unsafe impl Send for u74 {}
+
+unsafe impl Sync for u74 {}
+
+unsafe impl Send for u75 {}
+
+unsafe impl Sync for u75 {}
+
+unsafe impl Send for u76 {}
+
+unsafe impl Sync for u76 {}
+
+unsafe impl Send for u77 {}
+
+unsafe impl Sync for u77 {}
+
+unsafe impl Send for u78 {}
+
+unsafe impl Sync for u78 {}
+
+unsafe impl Send for u79 {}
+
+unsafe impl Sync for u79 {}
+
+unsafe impl Send for u80 {}
+
+unsafe impl Sync for u80 {}
+
+unsafe impl Send for u81 {}
+
+unsafe impl Sync for u81 {}
+
+unsafe impl Send for u82 {}
+
+unsafe impl Sync for u82 {}
+
+unsafe impl Send for u83 {}
+
+unsafe impl Sync for u83 {}
+
+unsafe impl Send for u84 {}
+
+unsafe impl Sync for u84 {}
+
+unsafe impl Send for u85 {}
+
+unsafe impl Sync for u85 {}
+
+unsafe impl Send for u86 {}
+
+unsafe impl Sync for u86 {}
+
+unsafe impl Send for u87 {}
+
+unsafe impl Sync for u87 {}
+
+unsafe impl Send for u88 {}
+
+unsafe impl Sync for u88 {}
+
+unsafe impl Send for u89 {}
+
+unsafe impl Sync for u89 {}
+
+unsafe impl Send for u90 {}
+
+unsafe impl Sync for u90 {}
+
+unsafe impl Send for u91 {}
+
+unsafe impl Sync for u91 {}
+
+unsafe impl Send for u92 {}
+
+unsafe impl Sync for u92 {}
+
+unsafe impl Send for u93 {}
+
+unsafe impl Sync for u93 {}
+
+unsafe impl Send for u94 {}
+
+unsafe impl Sync for u94 {}
+
+unsafe impl Send for u95 {}
+
+unsafe impl Sync for u95 {}
+
+unsafe impl Send for u96 {}
+
+unsafe impl Sync for u96 {}
+
+unsafe impl Send for u97 {}
+
+unsafe impl Sync for u97 {}
+
+unsafe impl Send for u98 {}
+
+unsafe impl Sync for u98 {}
+
+unsafe impl Send for u99 {}
+
+unsafe impl Sync for u99 {}
+
+unsafe impl Send for u100 {}
+
+unsafe impl Sync for u100 {}
+
+unsafe impl Send for u101 {}
+
+unsafe impl Sync for u101 {}
+
+unsafe impl Send for u102 {}
+
+unsafe impl Sync for u102 {}
+
+unsafe impl Send for u103 {}
+
+unsafe impl Sync for u103 {}
+
+unsafe impl Send for u104 {}
+
+unsafe impl Sync for u104 {}
+
+unsafe impl Send for u105 {}
+
+unsafe impl Sync for u105 {}
+
+unsafe impl Send for u106 {}
+
+unsafe impl Sync for u106 {}
+
+unsafe impl Send for u107 {}
+
+unsafe impl Sync for u107 {}
+
+unsafe impl Send for u108 {}
+
+unsafe impl Sync for u108 {}
+
+unsafe impl Send for u109 {}
+
+unsafe impl Sync for u109 {}
+
+unsafe impl Send for u110 {}
+
+unsafe impl Sync for u110 {}
+
+unsafe impl Send for u111 {}
+
+unsafe impl Sync for u111 {}
+
+unsafe impl Send for u112 {}
+
+unsafe impl Sync for u112 {}
+
+unsafe impl Send for u113 {}
+
+unsafe impl Sync for u113 {}
+
+unsafe impl Send for u114 {}
+
+unsafe impl Sync for u114 {}
+
+unsafe impl Send for u115 {}
+
+unsafe impl Sync for u115 {}
+
+unsafe impl Send for u116 {}
+
+unsafe impl Sync for u116 {}
+
+unsafe impl Send for u117 {}
+
+unsafe impl Sync for u117 {}
+
+unsafe impl Send for u118 {}
+
+unsafe impl Sync for u118 {}
+
+unsafe impl Send for u119 {}
+
+unsafe impl Sync for u119 {}
+
+unsafe impl Send for u120 {}
+
+unsafe impl Sync for u120 {}
+
+unsafe impl Send for u121 {}
+
+unsafe impl Sync for u121 {}
+
+unsafe impl Send for u122 {}
+
+unsafe impl Sync for u122 {}
+
+unsafe impl Send for u123 {}
+
+unsafe impl Sync for u123 {}
+
+unsafe impl Send for u124 {}
+
+unsafe impl Sync for u124 {}
+
+unsafe impl Send for u125 {}
+
+unsafe impl Sync for u125 {}
+
+unsafe impl Send for u126 {}
+
+unsafe impl Sync for u126 {}
+
+unsafe impl Send for u127 {}
+
+unsafe impl Sync for u127 {}
+
 unsafe impl Send for u128 {}
 
 unsafe impl Sync for u128 {}
 
-unsafe impl Send for usize {}
+unsafe impl Send for i1 {}
 
-unsafe impl Sync for usize {}
+unsafe impl Sync for i1 {}
+
+unsafe impl Send for i2 {}
+
+unsafe impl Sync for i2 {}
+
+unsafe impl Send for i3 {}
+
+unsafe impl Sync for i3 {}
+
+unsafe impl Send for i4 {}
+
+unsafe impl Sync for i4 {}
+
+unsafe impl Send for i5 {}
+
+unsafe impl Sync for i5 {}
+
+unsafe impl Send for i6 {}
+
+unsafe impl Sync for i6 {}
+
+unsafe impl Send for i7 {}
+
+unsafe impl Sync for i7 {}
 
 unsafe impl Send for i8 {}
 
 unsafe impl Sync for i8 {}
 
+unsafe impl Send for i9 {}
+
+unsafe impl Sync for i9 {}
+
+unsafe impl Send for i10 {}
+
+unsafe impl Sync for i10 {}
+
+unsafe impl Send for i11 {}
+
+unsafe impl Sync for i11 {}
+
+unsafe impl Send for i12 {}
+
+unsafe impl Sync for i12 {}
+
+unsafe impl Send for i13 {}
+
+unsafe impl Sync for i13 {}
+
+unsafe impl Send for i14 {}
+
+unsafe impl Sync for i14 {}
+
+unsafe impl Send for i15 {}
+
+unsafe impl Sync for i15 {}
+
 unsafe impl Send for i16 {}
 
 unsafe impl Sync for i16 {}
+
+unsafe impl Send for i17 {}
+
+unsafe impl Sync for i17 {}
+
+unsafe impl Send for i18 {}
+
+unsafe impl Sync for i18 {}
+
+unsafe impl Send for i19 {}
+
+unsafe impl Sync for i19 {}
+
+unsafe impl Send for i20 {}
+
+unsafe impl Sync for i20 {}
+
+unsafe impl Send for i21 {}
+
+unsafe impl Sync for i21 {}
+
+unsafe impl Send for i22 {}
+
+unsafe impl Sync for i22 {}
+
+unsafe impl Send for i23 {}
+
+unsafe impl Sync for i23 {}
+
+unsafe impl Send for i24 {}
+
+unsafe impl Sync for i24 {}
+
+unsafe impl Send for i25 {}
+
+unsafe impl Sync for i25 {}
+
+unsafe impl Send for i26 {}
+
+unsafe impl Sync for i26 {}
+
+unsafe impl Send for i27 {}
+
+unsafe impl Sync for i27 {}
+
+unsafe impl Send for i28 {}
+
+unsafe impl Sync for i28 {}
+
+unsafe impl Send for i29 {}
+
+unsafe impl Sync for i29 {}
+
+unsafe impl Send for i30 {}
+
+unsafe impl Sync for i30 {}
+
+unsafe impl Send for i31 {}
+
+unsafe impl Sync for i31 {}
 
 unsafe impl Send for i32 {}
 
 unsafe impl Sync for i32 {}
 
+unsafe impl Send for i33 {}
+
+unsafe impl Sync for i33 {}
+
+unsafe impl Send for i34 {}
+
+unsafe impl Sync for i34 {}
+
+unsafe impl Send for i35 {}
+
+unsafe impl Sync for i35 {}
+
+unsafe impl Send for i36 {}
+
+unsafe impl Sync for i36 {}
+
+unsafe impl Send for i37 {}
+
+unsafe impl Sync for i37 {}
+
+unsafe impl Send for i38 {}
+
+unsafe impl Sync for i38 {}
+
+unsafe impl Send for i39 {}
+
+unsafe impl Sync for i39 {}
+
+unsafe impl Send for i40 {}
+
+unsafe impl Sync for i40 {}
+
+unsafe impl Send for i41 {}
+
+unsafe impl Sync for i41 {}
+
+unsafe impl Send for i42 {}
+
+unsafe impl Sync for i42 {}
+
+unsafe impl Send for i43 {}
+
+unsafe impl Sync for i43 {}
+
+unsafe impl Send for i44 {}
+
+unsafe impl Sync for i44 {}
+
+unsafe impl Send for i45 {}
+
+unsafe impl Sync for i45 {}
+
+unsafe impl Send for i46 {}
+
+unsafe impl Sync for i46 {}
+
+unsafe impl Send for i47 {}
+
+unsafe impl Sync for i47 {}
+
+unsafe impl Send for i48 {}
+
+unsafe impl Sync for i48 {}
+
+unsafe impl Send for i49 {}
+
+unsafe impl Sync for i49 {}
+
+unsafe impl Send for i50 {}
+
+unsafe impl Sync for i50 {}
+
+unsafe impl Send for i51 {}
+
+unsafe impl Sync for i51 {}
+
+unsafe impl Send for i52 {}
+
+unsafe impl Sync for i52 {}
+
+unsafe impl Send for i53 {}
+
+unsafe impl Sync for i53 {}
+
+unsafe impl Send for i54 {}
+
+unsafe impl Sync for i54 {}
+
+unsafe impl Send for i55 {}
+
+unsafe impl Sync for i55 {}
+
+unsafe impl Send for i56 {}
+
+unsafe impl Sync for i56 {}
+
+unsafe impl Send for i57 {}
+
+unsafe impl Sync for i57 {}
+
+unsafe impl Send for i58 {}
+
+unsafe impl Sync for i58 {}
+
+unsafe impl Send for i59 {}
+
+unsafe impl Sync for i59 {}
+
+unsafe impl Send for i60 {}
+
+unsafe impl Sync for i60 {}
+
+unsafe impl Send for i61 {}
+
+unsafe impl Sync for i61 {}
+
+unsafe impl Send for i62 {}
+
+unsafe impl Sync for i62 {}
+
+unsafe impl Send for i63 {}
+
+unsafe impl Sync for i63 {}
+
 unsafe impl Send for i64 {}
 
 unsafe impl Sync for i64 {}
 
+unsafe impl Send for i65 {}
+
+unsafe impl Sync for i65 {}
+
+unsafe impl Send for i66 {}
+
+unsafe impl Sync for i66 {}
+
+unsafe impl Send for i67 {}
+
+unsafe impl Sync for i67 {}
+
+unsafe impl Send for i68 {}
+
+unsafe impl Sync for i68 {}
+
+unsafe impl Send for i69 {}
+
+unsafe impl Sync for i69 {}
+
+unsafe impl Send for i70 {}
+
+unsafe impl Sync for i70 {}
+
+unsafe impl Send for i71 {}
+
+unsafe impl Sync for i71 {}
+
+unsafe impl Send for i72 {}
+
+unsafe impl Sync for i72 {}
+
+unsafe impl Send for i73 {}
+
+unsafe impl Sync for i73 {}
+
+unsafe impl Send for i74 {}
+
+unsafe impl Sync for i74 {}
+
+unsafe impl Send for i75 {}
+
+unsafe impl Sync for i75 {}
+
+unsafe impl Send for i76 {}
+
+unsafe impl Sync for i76 {}
+
+unsafe impl Send for i77 {}
+
+unsafe impl Sync for i77 {}
+
+unsafe impl Send for i78 {}
+
+unsafe impl Sync for i78 {}
+
+unsafe impl Send for i79 {}
+
+unsafe impl Sync for i79 {}
+
+unsafe impl Send for i80 {}
+
+unsafe impl Sync for i80 {}
+
+unsafe impl Send for i81 {}
+
+unsafe impl Sync for i81 {}
+
+unsafe impl Send for i82 {}
+
+unsafe impl Sync for i82 {}
+
+unsafe impl Send for i83 {}
+
+unsafe impl Sync for i83 {}
+
+unsafe impl Send for i84 {}
+
+unsafe impl Sync for i84 {}
+
+unsafe impl Send for i85 {}
+
+unsafe impl Sync for i85 {}
+
+unsafe impl Send for i86 {}
+
+unsafe impl Sync for i86 {}
+
+unsafe impl Send for i87 {}
+
+unsafe impl Sync for i87 {}
+
+unsafe impl Send for i88 {}
+
+unsafe impl Sync for i88 {}
+
+unsafe impl Send for i89 {}
+
+unsafe impl Sync for i89 {}
+
+unsafe impl Send for i90 {}
+
+unsafe impl Sync for i90 {}
+
+unsafe impl Send for i91 {}
+
+unsafe impl Sync for i91 {}
+
+unsafe impl Send for i92 {}
+
+unsafe impl Sync for i92 {}
+
+unsafe impl Send for i93 {}
+
+unsafe impl Sync for i93 {}
+
+unsafe impl Send for i94 {}
+
+unsafe impl Sync for i94 {}
+
+unsafe impl Send for i95 {}
+
+unsafe impl Sync for i95 {}
+
+unsafe impl Send for i96 {}
+
+unsafe impl Sync for i96 {}
+
+unsafe impl Send for i97 {}
+
+unsafe impl Sync for i97 {}
+
+unsafe impl Send for i98 {}
+
+unsafe impl Sync for i98 {}
+
+unsafe impl Send for i99 {}
+
+unsafe impl Sync for i99 {}
+
+unsafe impl Send for i100 {}
+
+unsafe impl Sync for i100 {}
+
+unsafe impl Send for i101 {}
+
+unsafe impl Sync for i101 {}
+
+unsafe impl Send for i102 {}
+
+unsafe impl Sync for i102 {}
+
+unsafe impl Send for i103 {}
+
+unsafe impl Sync for i103 {}
+
+unsafe impl Send for i104 {}
+
+unsafe impl Sync for i104 {}
+
+unsafe impl Send for i105 {}
+
+unsafe impl Sync for i105 {}
+
+unsafe impl Send for i106 {}
+
+unsafe impl Sync for i106 {}
+
+unsafe impl Send for i107 {}
+
+unsafe impl Sync for i107 {}
+
+unsafe impl Send for i108 {}
+
+unsafe impl Sync for i108 {}
+
+unsafe impl Send for i109 {}
+
+unsafe impl Sync for i109 {}
+
+unsafe impl Send for i110 {}
+
+unsafe impl Sync for i110 {}
+
+unsafe impl Send for i111 {}
+
+unsafe impl Sync for i111 {}
+
+unsafe impl Send for i112 {}
+
+unsafe impl Sync for i112 {}
+
+unsafe impl Send for i113 {}
+
+unsafe impl Sync for i113 {}
+
+unsafe impl Send for i114 {}
+
+unsafe impl Sync for i114 {}
+
+unsafe impl Send for i115 {}
+
+unsafe impl Sync for i115 {}
+
+unsafe impl Send for i116 {}
+
+unsafe impl Sync for i116 {}
+
+unsafe impl Send for i117 {}
+
+unsafe impl Sync for i117 {}
+
+unsafe impl Send for i118 {}
+
+unsafe impl Sync for i118 {}
+
+unsafe impl Send for i119 {}
+
+unsafe impl Sync for i119 {}
+
+unsafe impl Send for i120 {}
+
+unsafe impl Sync for i120 {}
+
+unsafe impl Send for i121 {}
+
+unsafe impl Sync for i121 {}
+
+unsafe impl Send for i122 {}
+
+unsafe impl Sync for i122 {}
+
+unsafe impl Send for i123 {}
+
+unsafe impl Sync for i123 {}
+
+unsafe impl Send for i124 {}
+
+unsafe impl Sync for i124 {}
+
+unsafe impl Send for i125 {}
+
+unsafe impl Sync for i125 {}
+
+unsafe impl Send for i126 {}
+
+unsafe impl Sync for i126 {}
+
+unsafe impl Send for i127 {}
+
+unsafe impl Sync for i127 {}
+
 unsafe impl Send for i128 {}
 
 unsafe impl Sync for i128 {}
+
+unsafe impl Send for usize {}
+
+unsafe impl Sync for usize {}
 
 unsafe impl Send for isize {}
 
@@ -126,7 +1124,524 @@ unsafe impl Send for NoReturn {}
 
 unsafe impl Sync for NoReturn {}
 
--- ── Generic Builtin Wrappers ─────────────────────────────────────────────────
+-- ── BitVec<N> ────────────────────────────────────────────────────────────────
+-- NOTE: Symbolic `impl Send/Sync for BitVec<N> where N: Integer` is blocked on
+-- `issues/0006` (symbolic `BitVec<N>` type formation at impl boundaries; see
+-- `library/builtin/numeric/bitvec.fl`). Cover every width 1..=128 concretely
+-- until symbolic `BitVec<N>` impl matching is enabled.
+unsafe impl Send for BitVec<1> {}
+
+unsafe impl Sync for BitVec<1> {}
+
+unsafe impl Send for BitVec<2> {}
+
+unsafe impl Sync for BitVec<2> {}
+
+unsafe impl Send for BitVec<3> {}
+
+unsafe impl Sync for BitVec<3> {}
+
+unsafe impl Send for BitVec<4> {}
+
+unsafe impl Sync for BitVec<4> {}
+
+unsafe impl Send for BitVec<5> {}
+
+unsafe impl Sync for BitVec<5> {}
+
+unsafe impl Send for BitVec<6> {}
+
+unsafe impl Sync for BitVec<6> {}
+
+unsafe impl Send for BitVec<7> {}
+
+unsafe impl Sync for BitVec<7> {}
+
+unsafe impl Send for BitVec<8> {}
+
+unsafe impl Sync for BitVec<8> {}
+
+unsafe impl Send for BitVec<9> {}
+
+unsafe impl Sync for BitVec<9> {}
+
+unsafe impl Send for BitVec<10> {}
+
+unsafe impl Sync for BitVec<10> {}
+
+unsafe impl Send for BitVec<11> {}
+
+unsafe impl Sync for BitVec<11> {}
+
+unsafe impl Send for BitVec<12> {}
+
+unsafe impl Sync for BitVec<12> {}
+
+unsafe impl Send for BitVec<13> {}
+
+unsafe impl Sync for BitVec<13> {}
+
+unsafe impl Send for BitVec<14> {}
+
+unsafe impl Sync for BitVec<14> {}
+
+unsafe impl Send for BitVec<15> {}
+
+unsafe impl Sync for BitVec<15> {}
+
+unsafe impl Send for BitVec<16> {}
+
+unsafe impl Sync for BitVec<16> {}
+
+unsafe impl Send for BitVec<17> {}
+
+unsafe impl Sync for BitVec<17> {}
+
+unsafe impl Send for BitVec<18> {}
+
+unsafe impl Sync for BitVec<18> {}
+
+unsafe impl Send for BitVec<19> {}
+
+unsafe impl Sync for BitVec<19> {}
+
+unsafe impl Send for BitVec<20> {}
+
+unsafe impl Sync for BitVec<20> {}
+
+unsafe impl Send for BitVec<21> {}
+
+unsafe impl Sync for BitVec<21> {}
+
+unsafe impl Send for BitVec<22> {}
+
+unsafe impl Sync for BitVec<22> {}
+
+unsafe impl Send for BitVec<23> {}
+
+unsafe impl Sync for BitVec<23> {}
+
+unsafe impl Send for BitVec<24> {}
+
+unsafe impl Sync for BitVec<24> {}
+
+unsafe impl Send for BitVec<25> {}
+
+unsafe impl Sync for BitVec<25> {}
+
+unsafe impl Send for BitVec<26> {}
+
+unsafe impl Sync for BitVec<26> {}
+
+unsafe impl Send for BitVec<27> {}
+
+unsafe impl Sync for BitVec<27> {}
+
+unsafe impl Send for BitVec<28> {}
+
+unsafe impl Sync for BitVec<28> {}
+
+unsafe impl Send for BitVec<29> {}
+
+unsafe impl Sync for BitVec<29> {}
+
+unsafe impl Send for BitVec<30> {}
+
+unsafe impl Sync for BitVec<30> {}
+
+unsafe impl Send for BitVec<31> {}
+
+unsafe impl Sync for BitVec<31> {}
+
+unsafe impl Send for BitVec<32> {}
+
+unsafe impl Sync for BitVec<32> {}
+
+unsafe impl Send for BitVec<33> {}
+
+unsafe impl Sync for BitVec<33> {}
+
+unsafe impl Send for BitVec<34> {}
+
+unsafe impl Sync for BitVec<34> {}
+
+unsafe impl Send for BitVec<35> {}
+
+unsafe impl Sync for BitVec<35> {}
+
+unsafe impl Send for BitVec<36> {}
+
+unsafe impl Sync for BitVec<36> {}
+
+unsafe impl Send for BitVec<37> {}
+
+unsafe impl Sync for BitVec<37> {}
+
+unsafe impl Send for BitVec<38> {}
+
+unsafe impl Sync for BitVec<38> {}
+
+unsafe impl Send for BitVec<39> {}
+
+unsafe impl Sync for BitVec<39> {}
+
+unsafe impl Send for BitVec<40> {}
+
+unsafe impl Sync for BitVec<40> {}
+
+unsafe impl Send for BitVec<41> {}
+
+unsafe impl Sync for BitVec<41> {}
+
+unsafe impl Send for BitVec<42> {}
+
+unsafe impl Sync for BitVec<42> {}
+
+unsafe impl Send for BitVec<43> {}
+
+unsafe impl Sync for BitVec<43> {}
+
+unsafe impl Send for BitVec<44> {}
+
+unsafe impl Sync for BitVec<44> {}
+
+unsafe impl Send for BitVec<45> {}
+
+unsafe impl Sync for BitVec<45> {}
+
+unsafe impl Send for BitVec<46> {}
+
+unsafe impl Sync for BitVec<46> {}
+
+unsafe impl Send for BitVec<47> {}
+
+unsafe impl Sync for BitVec<47> {}
+
+unsafe impl Send for BitVec<48> {}
+
+unsafe impl Sync for BitVec<48> {}
+
+unsafe impl Send for BitVec<49> {}
+
+unsafe impl Sync for BitVec<49> {}
+
+unsafe impl Send for BitVec<50> {}
+
+unsafe impl Sync for BitVec<50> {}
+
+unsafe impl Send for BitVec<51> {}
+
+unsafe impl Sync for BitVec<51> {}
+
+unsafe impl Send for BitVec<52> {}
+
+unsafe impl Sync for BitVec<52> {}
+
+unsafe impl Send for BitVec<53> {}
+
+unsafe impl Sync for BitVec<53> {}
+
+unsafe impl Send for BitVec<54> {}
+
+unsafe impl Sync for BitVec<54> {}
+
+unsafe impl Send for BitVec<55> {}
+
+unsafe impl Sync for BitVec<55> {}
+
+unsafe impl Send for BitVec<56> {}
+
+unsafe impl Sync for BitVec<56> {}
+
+unsafe impl Send for BitVec<57> {}
+
+unsafe impl Sync for BitVec<57> {}
+
+unsafe impl Send for BitVec<58> {}
+
+unsafe impl Sync for BitVec<58> {}
+
+unsafe impl Send for BitVec<59> {}
+
+unsafe impl Sync for BitVec<59> {}
+
+unsafe impl Send for BitVec<60> {}
+
+unsafe impl Sync for BitVec<60> {}
+
+unsafe impl Send for BitVec<61> {}
+
+unsafe impl Sync for BitVec<61> {}
+
+unsafe impl Send for BitVec<62> {}
+
+unsafe impl Sync for BitVec<62> {}
+
+unsafe impl Send for BitVec<63> {}
+
+unsafe impl Sync for BitVec<63> {}
+
+unsafe impl Send for BitVec<64> {}
+
+unsafe impl Sync for BitVec<64> {}
+
+unsafe impl Send for BitVec<65> {}
+
+unsafe impl Sync for BitVec<65> {}
+
+unsafe impl Send for BitVec<66> {}
+
+unsafe impl Sync for BitVec<66> {}
+
+unsafe impl Send for BitVec<67> {}
+
+unsafe impl Sync for BitVec<67> {}
+
+unsafe impl Send for BitVec<68> {}
+
+unsafe impl Sync for BitVec<68> {}
+
+unsafe impl Send for BitVec<69> {}
+
+unsafe impl Sync for BitVec<69> {}
+
+unsafe impl Send for BitVec<70> {}
+
+unsafe impl Sync for BitVec<70> {}
+
+unsafe impl Send for BitVec<71> {}
+
+unsafe impl Sync for BitVec<71> {}
+
+unsafe impl Send for BitVec<72> {}
+
+unsafe impl Sync for BitVec<72> {}
+
+unsafe impl Send for BitVec<73> {}
+
+unsafe impl Sync for BitVec<73> {}
+
+unsafe impl Send for BitVec<74> {}
+
+unsafe impl Sync for BitVec<74> {}
+
+unsafe impl Send for BitVec<75> {}
+
+unsafe impl Sync for BitVec<75> {}
+
+unsafe impl Send for BitVec<76> {}
+
+unsafe impl Sync for BitVec<76> {}
+
+unsafe impl Send for BitVec<77> {}
+
+unsafe impl Sync for BitVec<77> {}
+
+unsafe impl Send for BitVec<78> {}
+
+unsafe impl Sync for BitVec<78> {}
+
+unsafe impl Send for BitVec<79> {}
+
+unsafe impl Sync for BitVec<79> {}
+
+unsafe impl Send for BitVec<80> {}
+
+unsafe impl Sync for BitVec<80> {}
+
+unsafe impl Send for BitVec<81> {}
+
+unsafe impl Sync for BitVec<81> {}
+
+unsafe impl Send for BitVec<82> {}
+
+unsafe impl Sync for BitVec<82> {}
+
+unsafe impl Send for BitVec<83> {}
+
+unsafe impl Sync for BitVec<83> {}
+
+unsafe impl Send for BitVec<84> {}
+
+unsafe impl Sync for BitVec<84> {}
+
+unsafe impl Send for BitVec<85> {}
+
+unsafe impl Sync for BitVec<85> {}
+
+unsafe impl Send for BitVec<86> {}
+
+unsafe impl Sync for BitVec<86> {}
+
+unsafe impl Send for BitVec<87> {}
+
+unsafe impl Sync for BitVec<87> {}
+
+unsafe impl Send for BitVec<88> {}
+
+unsafe impl Sync for BitVec<88> {}
+
+unsafe impl Send for BitVec<89> {}
+
+unsafe impl Sync for BitVec<89> {}
+
+unsafe impl Send for BitVec<90> {}
+
+unsafe impl Sync for BitVec<90> {}
+
+unsafe impl Send for BitVec<91> {}
+
+unsafe impl Sync for BitVec<91> {}
+
+unsafe impl Send for BitVec<92> {}
+
+unsafe impl Sync for BitVec<92> {}
+
+unsafe impl Send for BitVec<93> {}
+
+unsafe impl Sync for BitVec<93> {}
+
+unsafe impl Send for BitVec<94> {}
+
+unsafe impl Sync for BitVec<94> {}
+
+unsafe impl Send for BitVec<95> {}
+
+unsafe impl Sync for BitVec<95> {}
+
+unsafe impl Send for BitVec<96> {}
+
+unsafe impl Sync for BitVec<96> {}
+
+unsafe impl Send for BitVec<97> {}
+
+unsafe impl Sync for BitVec<97> {}
+
+unsafe impl Send for BitVec<98> {}
+
+unsafe impl Sync for BitVec<98> {}
+
+unsafe impl Send for BitVec<99> {}
+
+unsafe impl Sync for BitVec<99> {}
+
+unsafe impl Send for BitVec<100> {}
+
+unsafe impl Sync for BitVec<100> {}
+
+unsafe impl Send for BitVec<101> {}
+
+unsafe impl Sync for BitVec<101> {}
+
+unsafe impl Send for BitVec<102> {}
+
+unsafe impl Sync for BitVec<102> {}
+
+unsafe impl Send for BitVec<103> {}
+
+unsafe impl Sync for BitVec<103> {}
+
+unsafe impl Send for BitVec<104> {}
+
+unsafe impl Sync for BitVec<104> {}
+
+unsafe impl Send for BitVec<105> {}
+
+unsafe impl Sync for BitVec<105> {}
+
+unsafe impl Send for BitVec<106> {}
+
+unsafe impl Sync for BitVec<106> {}
+
+unsafe impl Send for BitVec<107> {}
+
+unsafe impl Sync for BitVec<107> {}
+
+unsafe impl Send for BitVec<108> {}
+
+unsafe impl Sync for BitVec<108> {}
+
+unsafe impl Send for BitVec<109> {}
+
+unsafe impl Sync for BitVec<109> {}
+
+unsafe impl Send for BitVec<110> {}
+
+unsafe impl Sync for BitVec<110> {}
+
+unsafe impl Send for BitVec<111> {}
+
+unsafe impl Sync for BitVec<111> {}
+
+unsafe impl Send for BitVec<112> {}
+
+unsafe impl Sync for BitVec<112> {}
+
+unsafe impl Send for BitVec<113> {}
+
+unsafe impl Sync for BitVec<113> {}
+
+unsafe impl Send for BitVec<114> {}
+
+unsafe impl Sync for BitVec<114> {}
+
+unsafe impl Send for BitVec<115> {}
+
+unsafe impl Sync for BitVec<115> {}
+
+unsafe impl Send for BitVec<116> {}
+
+unsafe impl Sync for BitVec<116> {}
+
+unsafe impl Send for BitVec<117> {}
+
+unsafe impl Sync for BitVec<117> {}
+
+unsafe impl Send for BitVec<118> {}
+
+unsafe impl Sync for BitVec<118> {}
+
+unsafe impl Send for BitVec<119> {}
+
+unsafe impl Sync for BitVec<119> {}
+
+unsafe impl Send for BitVec<120> {}
+
+unsafe impl Sync for BitVec<120> {}
+
+unsafe impl Send for BitVec<121> {}
+
+unsafe impl Sync for BitVec<121> {}
+
+unsafe impl Send for BitVec<122> {}
+
+unsafe impl Sync for BitVec<122> {}
+
+unsafe impl Send for BitVec<123> {}
+
+unsafe impl Sync for BitVec<123> {}
+
+unsafe impl Send for BitVec<124> {}
+
+unsafe impl Sync for BitVec<124> {}
+
+unsafe impl Send for BitVec<125> {}
+
+unsafe impl Sync for BitVec<125> {}
+
+unsafe impl Send for BitVec<126> {}
+
+unsafe impl Sync for BitVec<126> {}
+
+unsafe impl Send for BitVec<127> {}
+
+unsafe impl Sync for BitVec<127> {}
+
+unsafe impl Send for BitVec<128> {}
+
+unsafe impl Sync for BitVec<128> {}
+
+-- ── Generic Builtin Containers & Wrappers ────────────────────────────────────
 unsafe impl Send for ?T where T :- Send {}
 
 unsafe impl Sync for ?T where T :- Sync {}
@@ -145,6 +1660,49 @@ where
     requires not Type.predicates.is_error(T),
 {}
 
+unsafe impl Send for Array<T, N> where T :- Send, N: usize {}
+
+unsafe impl Sync for Array<T, N> where T :- Sync, N: usize {}
+
+pure comptime fn tuple_non_empty(es: meta.List<Type>) -> bool {
+    es.len() > 0
+}
+
+pure comptime fn tuple_head_type(es: meta.List<Type>) -> Type {
+    es.get(0) match {
+        elem? => elem,
+        null => void,
+    }
+}
+
+pure comptime fn tuple_tail_types(es: meta.List<Type>) -> meta.List<Type> {
+    es.slice(1, es.len()) match {
+        sliced? => sliced,
+        null => [],
+    }
+}
+
+unsafe impl Send for Tuple<> {}
+
+unsafe impl Sync for Tuple<> {}
+
+unsafe impl Send for Tuple<.Es = Es>
+where
+    Es: meta.List<Type>,
+    requires tuple_non_empty(Es),
+    requires tuple_head_type(Es) :- Send,
+    requires Tuple<.Es = tuple_tail_types(Es)> :- Send,
+{}
+
+unsafe impl Sync for Tuple<.Es = Es>
+where
+    Es: meta.List<Type>,
+    requires tuple_non_empty(Es),
+    requires tuple_head_type(Es) :- Sync,
+    requires Tuple<.Es = tuple_tail_types(Es)> :- Sync,
+{}
+
+-- ── Captureless Function Pointers (0..=8 arguments) ──────────────────────────
 unsafe impl Send for fn() -> T where T {}
 
 unsafe impl Sync for fn() -> T where T {}
@@ -152,6 +1710,34 @@ unsafe impl Sync for fn() -> T where T {}
 unsafe impl Send for fn(A) -> T where A, T {}
 
 unsafe impl Sync for fn(A) -> T where A, T {}
+
+unsafe impl Send for fn(A, B) -> T where A, B, T {}
+
+unsafe impl Sync for fn(A, B) -> T where A, B, T {}
+
+unsafe impl Send for fn(A, B, C) -> T where A, B, C, T {}
+
+unsafe impl Sync for fn(A, B, C) -> T where A, B, C, T {}
+
+unsafe impl Send for fn(A, B, C, D) -> T where A, B, C, D, T {}
+
+unsafe impl Sync for fn(A, B, C, D) -> T where A, B, C, D, T {}
+
+unsafe impl Send for fn(A, B, C, D, E) -> T where A, B, C, D, E, T {}
+
+unsafe impl Sync for fn(A, B, C, D, E) -> T where A, B, C, D, E, T {}
+
+unsafe impl Send for fn(A, B, C, D, E, F) -> T where A, B, C, D, E, F, T {}
+
+unsafe impl Sync for fn(A, B, C, D, E, F) -> T where A, B, C, D, E, F, T {}
+
+unsafe impl Send for fn(A, B, C, D, E, F, G) -> T where A, B, C, D, E, F, G, T {}
+
+unsafe impl Sync for fn(A, B, C, D, E, F, G) -> T where A, B, C, D, E, F, G, T {}
+
+unsafe impl Send for fn(A, B, C, D, E, F, G, H) -> T where A, B, C, D, E, F, G, H, T {}
+
+unsafe impl Sync for fn(A, B, C, D, E, F, G, H) -> T where A, B, C, D, E, F, G, H, T {}
 
 -- ── Standard Library Core Types ──────────────────────────────────────────────
 unsafe impl Send for SystemAllocator {}
@@ -258,6 +1844,24 @@ unsafe impl Send for RandomState {}
 
 unsafe impl Sync for RandomState {}
 
+unsafe impl Send for Path {}
+
+unsafe impl Sync for Path {}
+
+unsafe impl Send for PathBuf<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
+unsafe impl Sync for PathBuf<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
 unsafe impl Send for Box<T, .A = A, .allocator = alloc>
 where
     T :- Send,
@@ -299,6 +1903,22 @@ where
 {}
 
 unsafe impl Sync for VecDeque<T, .A = A, .allocator = alloc>
+where
+    T :- Sync,
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
+unsafe impl Send for BinaryHeap<T, .A = A, .allocator = alloc>
+where
+    T :- Send,
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
+unsafe impl Sync for BinaryHeap<T, .A = A, .allocator = alloc>
 where
     T :- Sync,
     A: Type,
@@ -362,6 +1982,20 @@ where
     quote alloc: lift *A,
 {}
 
+unsafe impl Send for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
+unsafe impl Sync for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}
+
 unsafe impl Send for Cursor<.A = A, .allocator = alloc>
 where
     A: Type,
@@ -391,6 +2025,10 @@ where
 impl not Send for *T where T {}
 
 impl not Sync for *T where T {}
+
+impl not Send for NonNull<T> where T {}
+
+impl not Sync for NonNull<T> where T {}
 
 impl not Send for Slice<T> where T {}
 
@@ -459,3 +2097,7 @@ where
     T: Type,
     requires T :- Send + Sync,
 {}
+
+impl not Send for SemaphorePermit {}
+
+impl not Sync for SemaphorePermit {}

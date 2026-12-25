@@ -18,6 +18,11 @@ pub use channel.{
     mpsc_channel,
     mpsc_sync_channel,
     oneshot_channel,
+    try_broadcast_channel,
+    try_mpmc_channel,
+    try_mpsc_channel,
+    try_mpsc_sync_channel,
+    try_oneshot_channel,
 }
 pub use locks.{
     Barrier,
@@ -74,19 +79,49 @@ pub mod mpsc {
         TrySendErr,
         mpsc_channel as channel,
         mpsc_sync_channel as sync_channel,
+        try_mpsc_channel as try_channel,
+        try_mpsc_sync_channel as try_sync_channel,
     }
 }
 
 pub mod mpmc {
-    pub use .channel.{MpmcReceiver as Receiver, MpmcSender as Sender, RecvErr, SendErr, TryRecvErr, TrySendErr, mpmc_channel as channel}
+    pub use .channel.{
+        MpmcReceiver as Receiver,
+        MpmcSender as Sender,
+        RecvErr,
+        RecvTimeoutErr,
+        SendErr,
+        TryRecvErr,
+        TrySendErr,
+        mpmc_channel as channel,
+        try_mpmc_channel as try_channel,
+    }
 }
 
 pub mod oneshot {
-    pub use .channel.{OneshotReceiver as Receiver, OneshotSender as Sender, RecvErr, SendErr, TryRecvErr, oneshot_channel as channel}
+    pub use .channel.{
+        OneshotReceiver as Receiver,
+        OneshotSender as Sender,
+        RecvErr,
+        RecvTimeoutErr,
+        SendErr,
+        TryRecvErr,
+        oneshot_channel as channel,
+        try_oneshot_channel as try_channel,
+    }
 }
 
 pub mod broadcast {
-    pub use .channel.{BroadcastReceiver as Receiver, BroadcastSender as Sender, RecvErr, SendErr, TryRecvErr, broadcast_channel as channel}
+    pub use .channel.{
+        BroadcastReceiver as Receiver,
+        BroadcastSender as Sender,
+        RecvErr,
+        RecvTimeoutErr,
+        SendErr,
+        TryRecvErr,
+        broadcast_channel as channel,
+        try_broadcast_channel as try_channel,
+    }
 }
 
 pub mod thread;

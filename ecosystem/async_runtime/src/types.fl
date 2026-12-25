@@ -141,15 +141,15 @@ pub enum PollState where T {
 impl PollState<T> where T {
     pub fn is_ready(*self) -> bool {
         self match {
-            ref .ready(_) => true,
-            ref .pending => false,
+            .ready(_) => true,
+            .pending => false,
         }
     }
 
     pub fn is_pending(*self) -> bool {
         self match {
-            ref .ready(_) => false,
-            ref .pending => true,
+            .ready(_) => false,
+            .pending => true,
         }
     }
 

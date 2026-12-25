@@ -1,25 +1,25 @@
-use builtin.CloneValue;
 use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.drop as retire_value;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc, deliver_domain_alloc}
 use mem.layout.Layout;
-use sync.atomics.{AtomicBool, AtomicOrdering, AtomicU64, AtomicUsize}
+use sync.atomics.{AtomicOrdering, AtomicU32, AtomicUsize}
+use sync.futex.{futex_wait, futex_wait_timeout, futex_wake_all, futex_wake_one}
 use sync.locks.Mutex;
 use sync.marker.{Send, Sync}
-use sync.thread.panic;
 use time.duration.Duration;
+use time.instant.Instant;
 
 {-
-    Allocator-parameterized concurrent channels:
+    Allocator-parameterized concurrent channels with zero busy-wait spin loops:
     - `mpsc`: unbounded & bounded multi-producer single-consumer channels
     - `mpmc`: bounded multi-producer multi-consumer channels
-    - `oneshot`: single-shot value transfer channels
-    - `broadcast`: bounded multi-receiver broadcast channels
+    - `oneshot`: single-shot CAS state-machine value transfer channels
+    - `broadcast`: bounded multi-receiver broadcast channels supporting any
+      `Send + Clone` owned type (including `String` and `Arc`) and reporting
+      `Lagged(u64)` on slow receivers
 
-    Every channel allocates its shared control block and ring/node storage
-    via the runtime-dependent allocator clause (`.A`, `quote .allocator`) and
-    drops remaining unconsumed affine `T` payloads cleanly when the final
-    endpoint drops.
+    All blocking waits park on `std.hal.futex` and `recv_timeout` enforces real
+    monotonic deadlines via `std.time.Instant`.
 -}
 pub struct SendErr where T: Type {
     value: T,
@@ -75,6 +75,7 @@ unsafe impl Sync for TrySendErr<T> where T :- Sync {}
 
 pub enum RecvErr {
     Disconnected,
+    Lagged(u64),
 }
 
 derive Clone, Copy, Eq, Debug for RecvErr;
@@ -86,6 +87,7 @@ unsafe impl Sync for RecvErr {}
 pub enum TryRecvErr {
     Empty,
     Disconnected,
+    Lagged(u64),
 }
 
 derive Clone, Copy, Eq, Debug for TryRecvErr;
@@ -97,6 +99,7 @@ unsafe impl Sync for TryRecvErr {}
 pub enum RecvTimeoutErr {
     Timeout,
     Disconnected,
+    Lagged(u64),
 }
 
 derive Clone, Copy, Eq, Debug for RecvTimeoutErr;
@@ -105,25 +108,18 @@ unsafe impl Send for RecvTimeoutErr {}
 
 unsafe impl Sync for RecvTimeoutErr {}
 
--- ── Shared Ring Buffer Helpers ───────────────────────────────────────────────
+-- ── Shared Ring Buffer & Deadline Helpers ────────────────────────────────────
 fn slot_stride() -> ?usize where T {
     let size = Type.size_of(T);
-    if size == 0 {
-        return 0;
-    }
+    return 0usize while size == 0usize;
     builtin.mem.align_up_usize(size, Type.align_of(T))
 }
 
 fn slot_addr_at(base: usize, index: usize) -> usize where T {
     let stride? = slot_stride<T>() else { return Type.align_of(T); }
-    if stride == 0 {
-        return Type.align_of(T);
-    }
-    let off? = builtin.mem.checked_mul_usize(index, stride) else { return 0; }
-    builtin.mem.checked_add_usize(base, off) match {
-        a? => a,
-        null => 0,
-    }
+    return Type.align_of(T) while stride == 0usize;
+    let off? = builtin.mem.checked_mul_usize(index, stride) else { return 0usize; }
+    builtin.mem.checked_add_usize(base, off).unwrap_or(0usize)
 }
 
 fn ring_layout(cap: usize) -> ?Layout where T {
@@ -137,9 +133,7 @@ where
     A: Type,
     requires A :- Allocator,
 {
-    if cap == 0 or Type.size_of(T) == 0 {
-        return 0;
-    }
+    return 0usize while cap == 0usize or Type.size_of(T) == 0usize;
     let layout? = ring_layout<T>(cap) else { return error AllocErr.InvalidLayout; }
     let block = alloc.allocate(layout)!;
     block.address()
@@ -151,13 +145,38 @@ where
     A: Type,
     requires A :- Allocator,
 {
-    if cap == 0 or addr == 0 or Type.size_of(T) == 0 {
-        return;
-    }
+    return while cap == 0usize or addr == 0usize or Type.size_of(T) == 0usize;
     let layout? = ring_layout<T>(cap) else { return; }
     unsafe {
         alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
     }
+}
+
+fn alloc_shared_block(alloc: *A, layout: Layout) -> !AllocErr RawBlock
+where
+    A: Type,
+    requires A :- Allocator,
+{
+    alloc.allocate(layout)
+}
+
+pure fn chan_ring_index(head: usize, offset: usize, cap: usize) -> usize {
+    return 0usize while cap == 0usize or head >= cap or offset >= cap;
+    let rem = cap - head;
+    if offset < rem { head + offset } else { offset - rem }
+}
+
+pure fn chan_ring_inc(idx: usize, cap: usize) -> usize {
+    return 0usize while cap == 0usize;
+    let last = cap - 1usize;
+    if idx < last { idx + 1usize } else { 0usize }
+}
+
+fn remaining_until(deadline: ?Instant) -> ?Duration {
+    let end? = deadline else { return Duration.from_secs(3600u64); }
+    let rem? = end.checked_duration_since(Instant.now()) else { return null; }
+    return null while rem.is_zero();
+    rem
 }
 
 -- ── 1. MPSC Channel (Unbounded / Bounded) ────────────────────────────────────
@@ -177,6 +196,8 @@ where
     requires T :- Send,
 {
     queue: Mutex<MpscQueueState<T>>,
+    not_empty_seq: AtomicU32,
+    not_full_seq: AtomicU32,
     refs: AtomicUsize,
 }
 
@@ -186,22 +207,6 @@ unsafe impl Send for MpscShared<T> where T :- Send {}
 
 unsafe impl Sync for MpscShared<T> where T :- Send {}
 
-pure fn chan_ring_index(head: usize, offset: usize, cap: usize) -> usize {
-    if cap == 0 or head >= cap or offset >= cap {
-        return 0;
-    }
-    let rem = cap - head;
-    if offset < rem { head + offset } else { offset - rem }
-}
-
-pure fn chan_ring_inc(idx: usize, cap: usize) -> usize {
-    if cap == 0 {
-        return 0;
-    }
-    let last = cap - 1;
-    if idx < last { idx + 1 } else { 0 }
-}
-
 fn mpsc_drop_shared(alloc: *A, shared_addr: usize)
 where
     T: Type,
@@ -209,20 +214,16 @@ where
     A: Type,
     requires A :- Allocator + Sync,
 {
-    if shared_addr == 0 {
-        return;
-    }
+    return while shared_addr == 0usize;
     let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, shared_addr) }
-    let prev = shared.refs.fetch_sub(1, AtomicOrdering.acq_rel);
-    if prev == 1 {
+    let prev = shared.refs.fetch_sub(1usize, AtomicOrdering.acq_rel);
+    if prev == 1usize {
         let owned_shared = unsafe { builtin.mem.raw_read(MpscShared<T>, shared_addr) }
         let st = owned_shared.queue.into_inner();
-        var i: usize = 0;
-        while i < st.len {
+        for i in 0usize..st.len {
             let idx = chan_ring_index(st.head, i, st.cap);
             let elem = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(st.buf_addr, idx)) }
             retire_value(elem);
-            i = i + 1;
         }
         dealloc_ring_buffer<T, A>(alloc, st.buf_addr, st.cap);
         let layout? = Layout.of(MpscShared<T>) else { return; }
@@ -262,26 +263,27 @@ where
     requires A :- Allocator + Sync,
     quote allocator: lift *A,
 {
-    let init_cap: usize = if bound == 0 { 8 } else { bound }
+    let init_cap: usize = if bound == 0usize { 8usize } else { bound }
     let buf = alloc_ring_buffer<T, A>(allocator, init_cap)!;
-    let layout = Layout.of(MpscShared<T>) match {
-        l? => l,
-        null => {
-            dealloc_ring_buffer<T, A>(allocator, buf, init_cap);
-            return error AllocErr.InvalidLayout;
-        },
+    let layout? = Layout.of(MpscShared<T>) else {
+        dealloc_ring_buffer<T, A>(allocator, buf, init_cap);
+        return error AllocErr.InvalidLayout;
     }
-    let block = alloc_shared_block(allocator, layout) match {
-        b! => b,
-        error err => {
+    let block = alloc_shared_block(allocator, layout)! {
+        err => {
             dealloc_ring_buffer<T, A>(allocator, buf, init_cap);
             return error err;
         },
     }
     let shared = MpscShared<T> {
         queue: Mutex<MpscQueueState<T>>
-            .new(MpscQueueState<T> { buf_addr: buf, head: 0, len: 0, cap: init_cap, bound: bound, sender_count: 1, receiver_alive: true }),
-        refs: AtomicUsize.new(2),
+            .new(
+                MpscQueueState<
+                    T> { buf_addr: buf, head: 0usize, len: 0usize, cap: init_cap, bound: bound, sender_count: 1usize, receiver_alive: true },
+            ),
+        not_empty_seq: AtomicU32.new(0u32),
+        not_full_seq: AtomicU32.new(0u32),
+        refs: AtomicUsize.new(2usize),
     }
     unsafe {
         builtin.mem.raw_write(block.address(), shared);
@@ -289,14 +291,6 @@ where
     let tx = MpscSender<T, .A = A, .allocator = allocator> { shared_addr: block.address() }
     let rx = MpscReceiver<T, .A = A, .allocator = allocator> { shared_addr: block.address() };
     (tx, rx)
-}
-
-fn alloc_shared_block(alloc: *A, layout: Layout) -> !AllocErr RawBlock
-where
-    A: Type,
-    requires A :- Allocator,
-{
-    alloc.allocate(layout)
 }
 
 pub fn try_mpsc_channel() -> !AllocErr Tuple<MpscSender<T, .A = A, .allocator = allocator>, MpscReceiver<T, .A = A, .allocator = allocator>>
@@ -307,7 +301,7 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    mpsc_create<T, A, allocator>(0)
+    mpsc_create<T, A, allocator>(0usize)
 }
 
 pub fn mpsc_channel() -> !DecideAllocErr(
@@ -320,7 +314,7 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    deliver_alloc<allocator>(mpsc_create<T, A, allocator>(0))
+    deliver_alloc<allocator>(mpsc_create<T, A, allocator>(0usize))
 }
 
 pub fn try_mpsc_sync_channel(
@@ -333,7 +327,7 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let eff_bound: usize = if bound == 0 { 1 } else { bound }
+    let eff_bound: usize = if bound == 0usize { 1usize } else { bound }
     mpsc_create<T, A, allocator>(eff_bound)
 }
 
@@ -347,7 +341,7 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let eff_bound: usize = if bound == 0 { 1 } else { bound }
+    let eff_bound: usize = if bound == 0usize { 1usize } else { bound }
     deliver_alloc<allocator>(mpsc_create<T, A, allocator>(eff_bound))
 }
 
@@ -358,25 +352,23 @@ where
     requires A :- Allocator,
 {
     let old_cap = st.cap.*;
-    let new_cap? = builtin.mem.checked_mul_usize(old_cap, 2) else { return error AllocErr.InvalidLayout; }
+    let new_cap? = builtin.mem.checked_mul_usize(old_cap, 2usize) else { return error AllocErr.InvalidLayout; }
     let new_buf = alloc_ring_buffer<T, A>(alloc, new_cap)!;
     let len = st.len.*;
     let head = st.head.*;
     let old_buf = st.buf_addr.*;
-    if Type.size_of(T) != 0 {
-        var i: usize = 0;
-        while i < len {
+    if Type.size_of(T) != 0usize {
+        for i in 0usize..len {
             let src_idx = chan_ring_index(head, i, old_cap);
             let elem = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(old_buf, src_idx)) }
             unsafe {
                 builtin.mem.raw_write(slot_addr_at<T>(new_buf, i), elem);
             }
-            i = i + 1;
         }
     }
     dealloc_ring_buffer<T, A>(alloc, old_buf, old_cap);
     st.buf_addr.* = new_buf;
-    st.head.* = 0;
+    st.head.* = 0usize;
     st.cap.* = new_cap;
 }
 
@@ -388,7 +380,81 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn try_send(*self, value: T) -> &value ![TrySendErr<T>, AllocErr] void
+    fn try_send_with_seq(*self, value: T, out_seq: *u32) -> &value ![TrySendErr<T>, AllocErr] void
+    where
+        outcomes
+            modify(self, out_seq, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
+                and connect(value'cell, .external)
+                and system(),
+    {
+        let addr = self.shared_addr.*;
+        let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
+        var wake_consumer = false;
+        do {
+            let guard = shared.queue.lock();
+            let st = guard.as_ptr();
+            if not st.receiver_alive.* {
+                return error TrySendErr<T>.Disconnected(value);
+            }
+            let len = st.len.*;
+            let cap = st.cap.*;
+            let bound = st.bound.*;
+            if len == cap {
+                if bound != 0usize {
+                    out_seq.* = shared.not_full_seq.load(AtomicOrdering.acquire);
+                    return error TrySendErr<T>.Full(value);
+                }
+                mpsc_grow_ring<T, A>(alloc, st)!;
+            }
+            let tail = chan_ring_index(st.head.*, st.len.*, st.cap.*);
+            if Type.size_of(T) != 0usize {
+                unsafe {
+                    builtin.mem.raw_write(slot_addr_at<T>(st.buf_addr.*, tail), value);
+                }
+            } else {
+                builtin.mem.forget(value);
+            }
+            let cur_len = st.len.*;
+            st.len.* = builtin.mem.checked_add_usize(cur_len, 1usize).unwrap_or(cur_len);
+            let _ = shared.not_empty_seq.fetch_add(1u32, AtomicOrdering.release);
+            wake_consumer = true;
+        }
+        if wake_consumer {
+            futex_wake_one(shared.not_empty_seq);
+        }
+    }
+
+    pub fn try_send_alloc(*self, value: T) -> &value ![TrySendErr<T>, AllocErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
+                and connect(value'cell, .external)
+                and system(),
+    {
+        var seq: u32 = 0u32;
+        self.try_send_with_seq(value, seq.ref)
+    }
+
+    pub fn try_send(*self, value: T) -> &value !DecideAllocErr(alloc) !TrySendErr<T> void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(.heap, .external)
+                and connect(value'cell, .external)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(TrySendErr<T>, self.try_send_alloc(value))
+    }
+
+    pub fn send_alloc(*self, value: T) -> &value ![SendErr<T>, AllocErr] void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -400,39 +466,23 @@ where
     {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
-        let guard = shared.queue.lock();
-        let st = guard.as_ptr();
-        if not st.receiver_alive.* {
-            return error TrySendErr<T>.Disconnected(value);
-        }
-        let len = st.len.*;
-        let cap = st.cap.*;
-        let bound = st.bound.*;
-        if len == cap {
-            if bound != 0 {
-                return error TrySendErr<T>.Full(value);
+        var cur = value;
+        while true {
+            var seq: u32 = 0u32;
+            self.try_send_with_seq(cur, seq.ref) match {
+                _! => return,
+                error TrySendErr<T>.Full(v) => {
+                    cur = v;
+                    futex_wait(shared.not_full_seq, seq);
+                },
+                error TrySendErr<T>.Disconnected(v) => return error SendErr<T>.new(v),
+                error AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                error AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
             }
-            mpsc_grow_ring<T, A>(alloc, st) match {
-                _! => {},
-                error err => return error err,
-            }
-        }
-        let tail = chan_ring_index(st.head.*, st.len.*, st.cap.*);
-        if Type.size_of(T) != 0 {
-            unsafe {
-                builtin.mem.raw_write(slot_addr_at<T>(st.buf_addr.*, tail), value);
-            }
-        } else {
-            builtin.mem.forget(value);
-        }
-        let cur_len = st.len.*;
-        st.len.* = builtin.mem.checked_add_usize(cur_len, 1) match {
-            v? => v,
-            null => cur_len,
         }
     }
 
-    pub fn send(*self, value: T) -> &value ![SendErr<T>, AllocErr] void
+    pub fn send(*self, value: T) -> &value !DecideAllocErr(alloc) !SendErr<T> void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -442,37 +492,32 @@ where
                 and connect(value'cell, .external)
                 and system(),
     {
-        var cur = value;
-        while true {
-            self.try_send(cur) match {
-                _! => return,
-                error TrySendErr<T>.Full(v) => {
-                    cur = v;
-
-                    -- HOOK(@llvm-effects): yield/wait until consumer frees a slot.
-                },
-                error TrySendErr<T>.Disconnected(v) => {
-                    return error SendErr<T>.new(v);
-                },
-                error AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
-                error AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
-            }
-        }
+        deliver_domain_alloc<alloc>(SendErr<T>, self.send_alloc(value))
     }
 
     pub fn clone_sender(*self) -> Self {
         let addr = self.shared_addr.*;
-        if addr != 0 {
+        if addr != 0usize {
             let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
-            let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
+            let _ = shared.refs.fetch_add(1usize, AtomicOrdering.relaxed);
             let guard = shared.queue.lock();
             let st = guard.as_ptr();
-            st.sender_count.* = builtin.mem.checked_add_usize(st.sender_count.*, 1) match {
-                v? => v,
-                null => st.sender_count.*,
-            }
+            st.sender_count.* = builtin.mem.checked_add_usize(st.sender_count.*, 1usize).unwrap_or(st.sender_count.*);
         }
         MpscSender<T, .A = A, .allocator = alloc> { shared_addr: addr }
+    }
+}
+
+impl Clone for MpscSender<T, .A = A, .allocator = alloc>
+where
+    T: Type,
+    requires T :- Send,
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{
+    fn clone(*self) -> Self {
+        self.clone_sender()
     }
 }
 
@@ -484,47 +529,82 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn try_recv(*self) -> !TryRecvErr T {
+    fn try_recv_with_seq(*self, out_seq: *u32) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
-        let guard = shared.queue.lock();
-        let st = guard.as_ptr();
-        if st.len.* == 0 {
-            if st.sender_count.* == 0 {
-                return error TryRecvErr.Disconnected;
+        var wake_producer = false;
+        let item = do {
+            let guard = shared.queue.lock();
+            let st = guard.as_ptr();
+            if st.len.* == 0usize {
+                return error TryRecvErr.Disconnected while st.sender_count.* == 0usize;
+                out_seq.* = shared.not_empty_seq.load(AtomicOrdering.acquire);
+                return error TryRecvErr.Empty;
             }
-            return error TryRecvErr.Empty;
+            let head = st.head.*;
+            let got = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(st.buf_addr.*, head)) }
+            st.head.* = chan_ring_inc(head, st.cap.*);
+            let cur_len = st.len.*;
+            if cur_len > 0usize {
+                st.len.* = cur_len - 1usize;
+            }
+            if st.bound.* != 0usize {
+                let _ = shared.not_full_seq.fetch_add(1u32, AtomicOrdering.release);
+                wake_producer = true;
+            }
+            got
         }
-        let head = st.head.*;
-        let item = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(st.buf_addr.*, head)) }
-        st.head.* = chan_ring_inc(head, st.cap.*);
-        let cur_len = st.len.*;
-        if cur_len > 0 {
-            st.len.* = cur_len - 1;
+        if wake_producer {
+            futex_wake_one(shared.not_full_seq);
         }
         item
     }
 
+    pub fn try_recv(*self) -> !TryRecvErr T {
+        var seq: u32 = 0u32;
+        self.try_recv_with_seq(seq.ref)
+    }
+
     pub fn recv(*self) -> !RecvErr T {
+        let addr = self.shared_addr.*;
+        let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
         while true {
-            self.try_recv() match {
+            var seq: u32 = 0u32;
+            self.try_recv_with_seq(seq.ref) match {
                 item! => return item,
                 error TryRecvErr.Empty => {
-                    -- HOOK(@llvm-effects): futex_wait on non-empty signal.
+                    futex_wait(shared.not_empty_seq, seq);
                 },
                 error TryRecvErr.Disconnected => return error RecvErr.Disconnected,
+                error TryRecvErr.Lagged(n) => return error RecvErr.Lagged(n),
             }
         }
         error RecvErr.Disconnected
     }
 
     pub fn recv_timeout(*self, timeout: Duration) -> !RecvTimeoutErr T {
-        let _ = timeout;
-        self.try_recv() match {
-            item! => item,
-            error TryRecvErr.Empty => error RecvTimeoutErr.Timeout,
-            error TryRecvErr.Disconnected => error RecvTimeoutErr.Disconnected,
+        let addr = self.shared_addr.*;
+        let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
+        var seq: u32 = 0u32;
+        self.try_recv_with_seq(seq.ref) match {
+            item! => return item,
+            error TryRecvErr.Empty => {},
+            error TryRecvErr.Disconnected => return error RecvTimeoutErr.Disconnected,
+            error TryRecvErr.Lagged(n) => return error RecvTimeoutErr.Lagged(n),
         }
+        return error RecvTimeoutErr.Timeout while timeout.is_zero();
+        let deadline = Instant.now().checked_add(timeout);
+        while true {
+            let rem? = remaining_until(deadline) else { return error RecvTimeoutErr.Timeout; }
+            let _ = futex_wait_timeout(shared.not_empty_seq, seq, rem);
+            self.try_recv_with_seq(seq.ref) match {
+                item! => return item,
+                error TryRecvErr.Empty => {},
+                error TryRecvErr.Disconnected => return error RecvTimeoutErr.Disconnected,
+                error TryRecvErr.Lagged(n) => return error RecvTimeoutErr.Lagged(n),
+            }
+        }
+        error RecvTimeoutErr.Timeout
     }
 }
 
@@ -538,18 +618,24 @@ where
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
-        if addr == 0 {
-            return;
-        }
-        self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) };
+        return while addr == 0usize;
+        self.shared_addr.* = 0usize;
+        let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
+        var wake_all = false;
         do {
             let guard = shared.queue.lock();
             let st = guard.as_ptr();
             let cur_sc = st.sender_count.*;
-            if cur_sc > 0 {
-                st.sender_count.* = cur_sc - 1;
+            if cur_sc > 0usize {
+                st.sender_count.* = cur_sc - 1usize;
+                if cur_sc == 1usize {
+                    let _ = shared.not_empty_seq.fetch_add(1u32, AtomicOrdering.release);
+                    wake_all = true;
+                }
             }
+        }
+        if wake_all {
+            futex_wake_all(shared.not_empty_seq);
         }
         mpsc_drop_shared<T, A>(alloc, addr);
     }
@@ -565,15 +651,15 @@ where
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
-        if addr == 0 {
-            return;
-        }
-        self.shared_addr.* = 0;
+        return while addr == 0usize;
+        self.shared_addr.* = 0usize;
         let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) };
         do {
             let guard = shared.queue.lock();
             guard.as_ptr().receiver_alive.* = false;
+            let _ = shared.not_full_seq.fetch_add(1u32, AtomicOrdering.release);
         }
+        futex_wake_all(shared.not_full_seq);
         mpsc_drop_shared<T, A>(alloc, addr);
     }
 }
@@ -618,6 +704,8 @@ where
     requires T :- Send,
 {
     queue: Mutex<MpmcQueueState<T>>,
+    not_empty_seq: AtomicU32,
+    not_full_seq: AtomicU32,
     refs: AtomicUsize,
 }
 
@@ -634,20 +722,16 @@ where
     A: Type,
     requires A :- Allocator + Sync,
 {
-    if shared_addr == 0 {
-        return;
-    }
+    return while shared_addr == 0usize;
     let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, shared_addr) }
-    let prev = shared.refs.fetch_sub(1, AtomicOrdering.acq_rel);
-    if prev == 1 {
+    let prev = shared.refs.fetch_sub(1usize, AtomicOrdering.acq_rel);
+    if prev == 1usize {
         let owned_shared = unsafe { builtin.mem.raw_read(MpmcShared<T>, shared_addr) }
         let st = owned_shared.queue.into_inner();
-        var i: usize = 0;
-        while i < st.len {
+        for i in 0usize..st.len {
             let idx = chan_ring_index(st.head, i, st.cap);
             let elem = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(st.buf_addr, idx)) }
             retire_value(elem);
-            i = i + 1;
         }
         dealloc_ring_buffer<T, A>(alloc, st.buf_addr, st.cap);
         let layout? = Layout.of(MpmcShared<T>) else { return; }
@@ -689,25 +773,24 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let cap: usize = if capacity == 0 { 1 } else { capacity }
+    let cap: usize = if capacity == 0usize { 1usize } else { capacity }
     let buf = alloc_ring_buffer<T, A>(allocator, cap)!;
-    let layout = Layout.of(MpmcShared<T>) match {
-        l? => l,
-        null => {
-            dealloc_ring_buffer<T, A>(allocator, buf, cap);
-            return error AllocErr.InvalidLayout;
-        },
+    let layout? = Layout.of(MpmcShared<T>) else {
+        dealloc_ring_buffer<T, A>(allocator, buf, cap);
+        return error AllocErr.InvalidLayout;
     }
-    let block = alloc_shared_block(allocator, layout) match {
-        b! => b,
-        error err => {
+    let block = alloc_shared_block(allocator, layout)! {
+        err => {
             dealloc_ring_buffer<T, A>(allocator, buf, cap);
             return error err;
         },
     }
     let shared = MpmcShared<T> {
-        queue: Mutex<MpmcQueueState<T>>.new(MpmcQueueState<T> { buf_addr: buf, head: 0, len: 0, cap: cap, sender_count: 1, receiver_count: 1 }),
-        refs: AtomicUsize.new(2),
+        queue: Mutex<MpmcQueueState<T>>
+            .new(MpmcQueueState<T> { buf_addr: buf, head: 0usize, len: 0usize, cap: cap, sender_count: 1usize, receiver_count: 1usize }),
+        not_empty_seq: AtomicU32.new(0u32),
+        not_full_seq: AtomicU32.new(0u32),
+        refs: AtomicUsize.new(2usize),
     }
     unsafe {
         builtin.mem.raw_write(block.address(), shared);
@@ -725,6 +808,47 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
+    fn try_send_with_seq(*self, value: T, out_seq: *u32) -> &value !TrySendErr<T> void
+    where
+        outcomes
+            modify(self, out_seq, A.as(Allocator).alloc_state_view(alloc))
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and connect(value'cell, .external)
+                and system(),
+    {
+        let addr = self.shared_addr.*;
+        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
+        var wake_consumer = false;
+        do {
+            let guard = shared.queue.lock();
+            let st = guard.as_ptr();
+            if st.receiver_count.* == 0usize {
+                return error TrySendErr<T>.Disconnected(value);
+            }
+            if st.len.* >= st.cap.* {
+                out_seq.* = shared.not_full_seq.load(AtomicOrdering.acquire);
+                return error TrySendErr<T>.Full(value);
+            }
+            let tail = chan_ring_index(st.head.*, st.len.*, st.cap.*);
+            if Type.size_of(T) != 0usize {
+                unsafe {
+                    builtin.mem.raw_write(slot_addr_at<T>(st.buf_addr.*, tail), value);
+                }
+            } else {
+                builtin.mem.forget(value);
+            }
+            let cur_len = st.len.*;
+            st.len.* = builtin.mem.checked_add_usize(cur_len, 1usize).unwrap_or(cur_len);
+            let _ = shared.not_empty_seq.fetch_add(1u32, AtomicOrdering.release);
+            wake_consumer = true;
+        }
+        if wake_consumer {
+            futex_wake_one(shared.not_empty_seq);
+        }
+    }
+
     pub fn try_send(*self, value: T) -> &value !TrySendErr<T> void
     where
         outcomes
@@ -735,29 +859,8 @@ where
                 and connect(value'cell, .external)
                 and system(),
     {
-        let addr = self.shared_addr.*;
-        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
-        let guard = shared.queue.lock();
-        let st = guard.as_ptr();
-        if st.receiver_count.* == 0 {
-            return error TrySendErr<T>.Disconnected(value);
-        }
-        if st.len.* >= st.cap.* {
-            return error TrySendErr<T>.Full(value);
-        }
-        let tail = chan_ring_index(st.head.*, st.len.*, st.cap.*);
-        if Type.size_of(T) != 0 {
-            unsafe {
-                builtin.mem.raw_write(slot_addr_at<T>(st.buf_addr.*, tail), value);
-            }
-        } else {
-            builtin.mem.forget(value);
-        }
-        let cur_len = st.len.*;
-        st.len.* = builtin.mem.checked_add_usize(cur_len, 1) match {
-            v? => v,
-            null => cur_len,
-        }
+        var seq: u32 = 0u32;
+        self.try_send_with_seq(value, seq.ref)
     }
 
     pub fn send(*self, value: T) -> &value !SendErr<T> void
@@ -770,12 +873,16 @@ where
                 and connect(value'cell, .external)
                 and system(),
     {
+        let addr = self.shared_addr.*;
+        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
         var cur = value;
         while true {
-            self.try_send(cur) match {
+            var seq: u32 = 0u32;
+            self.try_send_with_seq(cur, seq.ref) match {
                 _! => return,
                 error TrySendErr<T>.Full(v) => {
                     cur = v;
+                    futex_wait(shared.not_full_seq, seq);
                 },
                 error TrySendErr<T>.Disconnected(v) => return error SendErr<T>.new(v),
             }
@@ -784,17 +891,27 @@ where
 
     pub fn clone_sender(*self) -> Self {
         let addr = self.shared_addr.*;
-        if addr != 0 {
+        if addr != 0usize {
             let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
-            let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
+            let _ = shared.refs.fetch_add(1usize, AtomicOrdering.relaxed);
             let guard = shared.queue.lock();
             let st = guard.as_ptr();
-            st.sender_count.* = builtin.mem.checked_add_usize(st.sender_count.*, 1) match {
-                v? => v,
-                null => st.sender_count.*,
-            }
+            st.sender_count.* = builtin.mem.checked_add_usize(st.sender_count.*, 1usize).unwrap_or(st.sender_count.*);
         }
         MpmcSender<T, .A = A, .allocator = alloc> { shared_addr: addr }
+    }
+}
+
+impl Clone for MpmcSender<T, .A = A, .allocator = alloc>
+where
+    T: Type,
+    requires T :- Send,
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{
+    fn clone(*self) -> Self {
+        self.clone_sender()
     }
 }
 
@@ -806,51 +923,105 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn try_recv(*self) -> !TryRecvErr T {
+    fn try_recv_with_seq(*self, out_seq: *u32) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
-        let guard = shared.queue.lock();
-        let st = guard.as_ptr();
-        if st.len.* == 0 {
-            if st.sender_count.* == 0 {
-                return error TryRecvErr.Disconnected;
+        var wake_producer = false;
+        let item = do {
+            let guard = shared.queue.lock();
+            let st = guard.as_ptr();
+            if st.len.* == 0usize {
+                return error TryRecvErr.Disconnected while st.sender_count.* == 0usize;
+                out_seq.* = shared.not_empty_seq.load(AtomicOrdering.acquire);
+                return error TryRecvErr.Empty;
             }
-            return error TryRecvErr.Empty;
+            let head = st.head.*;
+            let got = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(st.buf_addr.*, head)) }
+            st.head.* = chan_ring_inc(head, st.cap.*);
+            let cur_len = st.len.*;
+            if cur_len > 0usize {
+                st.len.* = cur_len - 1usize;
+            }
+            let _ = shared.not_full_seq.fetch_add(1u32, AtomicOrdering.release);
+            wake_producer = true;
+            got
         }
-        let head = st.head.*;
-        let item = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(st.buf_addr.*, head)) }
-        st.head.* = chan_ring_inc(head, st.cap.*);
-        let cur_len = st.len.*;
-        if cur_len > 0 {
-            st.len.* = cur_len - 1;
+        if wake_producer {
+            futex_wake_one(shared.not_full_seq);
         }
         item
     }
 
+    pub fn try_recv(*self) -> !TryRecvErr T {
+        var seq: u32 = 0u32;
+        self.try_recv_with_seq(seq.ref)
+    }
+
     pub fn recv(*self) -> !RecvErr T {
+        let addr = self.shared_addr.*;
+        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
         while true {
-            self.try_recv() match {
+            var seq: u32 = 0u32;
+            self.try_recv_with_seq(seq.ref) match {
                 item! => return item,
-                error TryRecvErr.Empty => {},
+                error TryRecvErr.Empty => {
+                    futex_wait(shared.not_empty_seq, seq);
+                },
                 error TryRecvErr.Disconnected => return error RecvErr.Disconnected,
+                error TryRecvErr.Lagged(n) => return error RecvErr.Lagged(n),
             }
         }
         error RecvErr.Disconnected
     }
 
-    pub fn clone_receiver(*self) -> Self {
+    pub fn recv_timeout(*self, timeout: Duration) -> !RecvTimeoutErr T {
         let addr = self.shared_addr.*;
-        if addr != 0 {
-            let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
-            let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
-            let guard = shared.queue.lock();
-            let st = guard.as_ptr();
-            st.receiver_count.* = builtin.mem.checked_add_usize(st.receiver_count.*, 1) match {
-                v? => v,
-                null => st.receiver_count.*,
+        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
+        var seq: u32 = 0u32;
+        self.try_recv_with_seq(seq.ref) match {
+            item! => return item,
+            error TryRecvErr.Empty => {},
+            error TryRecvErr.Disconnected => return error RecvTimeoutErr.Disconnected,
+            error TryRecvErr.Lagged(n) => return error RecvTimeoutErr.Lagged(n),
+        }
+        return error RecvTimeoutErr.Timeout while timeout.is_zero();
+        let deadline = Instant.now().checked_add(timeout);
+        while true {
+            let rem? = remaining_until(deadline) else { return error RecvTimeoutErr.Timeout; }
+            let _ = futex_wait_timeout(shared.not_empty_seq, seq, rem);
+            self.try_recv_with_seq(seq.ref) match {
+                item! => return item,
+                error TryRecvErr.Empty => {},
+                error TryRecvErr.Disconnected => return error RecvTimeoutErr.Disconnected,
+                error TryRecvErr.Lagged(n) => return error RecvTimeoutErr.Lagged(n),
             }
         }
+        error RecvTimeoutErr.Timeout
+    }
+
+    pub fn clone_receiver(*self) -> Self {
+        let addr = self.shared_addr.*;
+        if addr != 0usize {
+            let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
+            let _ = shared.refs.fetch_add(1usize, AtomicOrdering.relaxed);
+            let guard = shared.queue.lock();
+            let st = guard.as_ptr();
+            st.receiver_count.* = builtin.mem.checked_add_usize(st.receiver_count.*, 1usize).unwrap_or(st.receiver_count.*);
+        }
         MpmcReceiver<T, .A = A, .allocator = alloc> { shared_addr: addr }
+    }
+}
+
+impl Clone for MpmcReceiver<T, .A = A, .allocator = alloc>
+where
+    T: Type,
+    requires T :- Send,
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{
+    fn clone(*self) -> Self {
+        self.clone_receiver()
     }
 }
 
@@ -864,18 +1035,24 @@ where
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
-        if addr == 0 {
-            return;
-        }
-        self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) };
+        return while addr == 0usize;
+        self.shared_addr.* = 0usize;
+        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
+        var wake_all = false;
         do {
             let guard = shared.queue.lock();
             let st = guard.as_ptr();
             let cur_sc = st.sender_count.*;
-            if cur_sc > 0 {
-                st.sender_count.* = cur_sc - 1;
+            if cur_sc > 0usize {
+                st.sender_count.* = cur_sc - 1usize;
+                if cur_sc == 1usize {
+                    let _ = shared.not_empty_seq.fetch_add(1u32, AtomicOrdering.release);
+                    wake_all = true;
+                }
             }
+        }
+        if wake_all {
+            futex_wake_all(shared.not_empty_seq);
         }
         mpmc_drop_shared<T, A>(alloc, addr);
     }
@@ -891,18 +1068,24 @@ where
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
-        if addr == 0 {
-            return;
-        }
-        self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) };
+        return while addr == 0usize;
+        self.shared_addr.* = 0usize;
+        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
+        var wake_all = false;
         do {
             let guard = shared.queue.lock();
             let st = guard.as_ptr();
             let cur_rc = st.receiver_count.*;
-            if cur_rc > 0 {
-                st.receiver_count.* = cur_rc - 1;
+            if cur_rc > 0usize {
+                st.receiver_count.* = cur_rc - 1usize;
+                if cur_rc == 1usize {
+                    let _ = shared.not_full_seq.fetch_add(1u32, AtomicOrdering.release);
+                    wake_all = true;
+                }
             }
+        }
+        if wake_all {
+            futex_wake_all(shared.not_full_seq);
         }
         mpmc_drop_shared<T, A>(alloc, addr);
     }
@@ -940,11 +1123,17 @@ where
     quote alloc: lift *A,
 {}
 
--- ── 3. Oneshot Channel ───────────────────────────────────────────────────────
+-- ── 3. Oneshot Channel (CAS State Machine + Futex Wait) ──────────────────────
+const ONESHOT_EMPTY: u32 = 0u32;
+const ONESHOT_SENDING: u32 = 1u32;
+const ONESHOT_SENT: u32 = 2u32;
+const ONESHOT_SENDER_CLOSED: u32 = 3u32;
+const ONESHOT_RECEIVER_CLOSED: u32 = 4u32;
+const ONESHOT_TAKEN: u32 = 5u32;
+const ONESHOT_RECEIVER_CLOSED_WHILE_SENDING: u32 = 6u32;
 
--- state_tag: 0 = empty, 1 = sent, 2 = sender_closed, 3 = receiver_closed, 4 = taken
 struct OneshotShared where T: Type {
-    state_tag: AtomicUsize,
+    state_tag: AtomicU32,
     refs: AtomicUsize,
     value: ?T,
 }
@@ -957,12 +1146,10 @@ where
     A: Type,
     requires A :- Allocator + Sync,
 {
-    if shared_addr == 0 {
-        return;
-    }
+    return while shared_addr == 0usize;
     let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, shared_addr) }
-    let prev = shared.refs.fetch_sub(1, AtomicOrdering.acq_rel);
-    if prev == 1 {
+    let prev = shared.refs.fetch_sub(1usize, AtomicOrdering.acq_rel);
+    if prev == 1usize {
         let owned = unsafe { builtin.mem.raw_read(OneshotShared<T>, shared_addr) }
         retire_opt(owned.value);
         let layout? = Layout.of(OneshotShared<T>) else { return; }
@@ -1004,7 +1191,7 @@ where
 {
     let layout? = Layout.of(OneshotShared<T>) else { return error AllocErr.InvalidLayout; }
     let block = alloc_shared_block(allocator, layout)!;
-    let shared = OneshotShared<T> { state_tag: AtomicUsize.new(0), refs: AtomicUsize.new(2), value: null }
+    let shared = OneshotShared<T> { state_tag: AtomicU32.new(ONESHOT_EMPTY), refs: AtomicUsize.new(2usize), value: null }
     unsafe {
         builtin.mem.raw_write(block.address(), shared);
     }
@@ -1023,11 +1210,10 @@ where
 {
     pub fn is_closed(*self) -> bool {
         let addr = self.shared_addr.*;
-        if addr == 0 {
-            return true;
-        }
+        return true while addr == 0usize;
         let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
-        shared.state_tag.load(AtomicOrdering.acquire) == 3
+        let tag = shared.state_tag.load(AtomicOrdering.acquire);
+        tag == ONESHOT_RECEIVER_CLOSED or tag == ONESHOT_RECEIVER_CLOSED_WHILE_SENDING
     }
 
     pub fn send(self, value: T) -> &value !SendErr<T> void
@@ -1035,18 +1221,37 @@ where
         outcomes modify(self'cell) and read(.external) and write(.external) and kill(.external) and connect(value'cell, .external) and system(),
     {
         let addr = self.shared_addr;
-        if addr == 0 {
-            return error SendErr<T>.new(value);
-        }
+        return error SendErr<T>.new(value) while addr == 0usize;
         let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
-        if shared.state_tag.load(AtomicOrdering.acquire) == 3 {
-            return error SendErr<T>.new(value);
+
+        -- Atomically claim EMPTY -> SENDING via CAS so a concurrent receiver
+        -- drop can never be overwritten.
+        shared.state_tag.compare_exchange(ONESHOT_EMPTY, ONESHOT_SENDING, AtomicOrdering.acquire, AtomicOrdering.acquire) match {
+            _! => {},
+            error _ => return error SendErr<T>.new(value),
         }
         let wrapped: ?T = value;
         unsafe {
             builtin.mem.raw_write(builtin.mem.ptr_addr(shared.value), wrapped);
         }
-        shared.state_tag.store(1, AtomicOrdering.release);
+        shared.state_tag.compare_exchange(ONESHOT_SENDING, ONESHOT_SENT, AtomicOrdering.release, AtomicOrdering.acquire) match {
+            _! => {
+                futex_wake_one(shared.state_tag);
+            },
+            error _ => {
+                -- Receiver closed while we were writing the slot: reclaim `value`
+                -- cleanly and return `SendErr(value)` so nothing is leaked or raced.
+                let back = unsafe { builtin.mem.raw_read(?T, builtin.mem.ptr_addr(shared.value)) }
+                let empty: ?T = null;
+                unsafe {
+                    builtin.mem.raw_write(builtin.mem.ptr_addr(shared.value), empty);
+                }
+                back match {
+                    v? => return error SendErr<T>.new(v),
+                    null => {},
+                }
+            },
+        }
     }
 }
 
@@ -1060,18 +1265,15 @@ where
 {
     pub fn try_recv(*self) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
-        if addr == 0 {
-            return error TryRecvErr.Disconnected;
-        }
+        return error TryRecvErr.Disconnected while addr == 0usize;
         let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
         let tag = shared.state_tag.load(AtomicOrdering.acquire);
-        if tag == 0 {
-            return error TryRecvErr.Empty;
+        return error TryRecvErr.Empty while tag == ONESHOT_EMPTY or tag == ONESHOT_SENDING;
+        return error TryRecvErr.Disconnected while tag != ONESHOT_SENT;
+        shared.state_tag.compare_exchange(ONESHOT_SENT, ONESHOT_TAKEN, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
+            _! => {},
+            error _ => return error TryRecvErr.Disconnected,
         }
-        if tag != 1 {
-            return error TryRecvErr.Disconnected;
-        }
-        shared.state_tag.store(4, AtomicOrdering.release);
         let taken = unsafe { builtin.mem.raw_read(?T, builtin.mem.ptr_addr(shared.value)) }
         let empty: ?T = null;
         unsafe {
@@ -1084,14 +1286,52 @@ where
     }
 
     pub fn recv(self) -> !RecvErr T {
+        let addr = self.shared_addr;
+        return error RecvErr.Disconnected while addr == 0usize;
+        let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
         while true {
+            let tag = shared.state_tag.load(AtomicOrdering.acquire);
+            if tag == ONESHOT_EMPTY or tag == ONESHOT_SENDING {
+                futex_wait(shared.state_tag, tag);
+                continue;
+            }
             self.try_recv() match {
                 v! => return v,
                 error TryRecvErr.Empty => {},
                 error TryRecvErr.Disconnected => return error RecvErr.Disconnected,
+                error TryRecvErr.Lagged(n) => return error RecvErr.Lagged(n),
             }
         }
         error RecvErr.Disconnected
+    }
+
+    pub fn recv_timeout(self, timeout: Duration) -> !RecvTimeoutErr T {
+        let addr = self.shared_addr;
+        return error RecvTimeoutErr.Disconnected while addr == 0usize;
+        let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
+        self.try_recv() match {
+            v! => return v,
+            error TryRecvErr.Empty => {},
+            error TryRecvErr.Disconnected => return error RecvTimeoutErr.Disconnected,
+            error TryRecvErr.Lagged(n) => return error RecvTimeoutErr.Lagged(n),
+        }
+        return error RecvTimeoutErr.Timeout while timeout.is_zero();
+        let deadline = Instant.now().checked_add(timeout);
+        while true {
+            let tag = shared.state_tag.load(AtomicOrdering.acquire);
+            if tag == ONESHOT_EMPTY or tag == ONESHOT_SENDING {
+                let rem? = remaining_until(deadline) else { return error RecvTimeoutErr.Timeout; }
+                let _ = futex_wait_timeout(shared.state_tag, tag, rem);
+                continue;
+            }
+            self.try_recv() match {
+                v! => return v,
+                error TryRecvErr.Empty => {},
+                error TryRecvErr.Disconnected => return error RecvTimeoutErr.Disconnected,
+                error TryRecvErr.Lagged(n) => return error RecvTimeoutErr.Lagged(n),
+            }
+        }
+        error RecvTimeoutErr.Timeout
     }
 }
 
@@ -1105,12 +1345,15 @@ where
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
-        if addr == 0 {
-            return;
-        }
-        self.shared_addr.* = 0;
+        return while addr == 0usize;
+        self.shared_addr.* = 0usize;
         let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
-        let _ = shared.state_tag.compare_exchange(0, 2, AtomicOrdering.acq_rel, AtomicOrdering.acquire);
+        shared.state_tag.compare_exchange(ONESHOT_EMPTY, ONESHOT_SENDER_CLOSED, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
+            _! => {
+                futex_wake_one(shared.state_tag);
+            },
+            error _ => {},
+        }
         oneshot_drop_shared<T, A>(alloc, addr);
     }
 }
@@ -1125,12 +1368,32 @@ where
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
-        if addr == 0 {
-            return;
-        }
-        self.shared_addr.* = 0;
+        return while addr == 0usize;
+        self.shared_addr.* = 0usize;
         let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
-        let _ = shared.state_tag.compare_exchange(0, 3, AtomicOrdering.acq_rel, AtomicOrdering.acquire);
+        while true {
+            let cur = shared.state_tag.load(AtomicOrdering.acquire);
+            if cur == ONESHOT_EMPTY {
+                shared.state_tag.compare_exchange_weak(ONESHOT_EMPTY, ONESHOT_RECEIVER_CLOSED, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
+                    _! => break,
+                    error _ => continue,
+                }
+            } else if cur == ONESHOT_SENDING {
+                shared
+                    .state_tag
+                    .compare_exchange_weak(
+                        ONESHOT_SENDING,
+                        ONESHOT_RECEIVER_CLOSED_WHILE_SENDING,
+                        AtomicOrdering.acq_rel,
+                        AtomicOrdering.acquire,
+                    ) match {
+                    _! => break,
+                    error _ => continue,
+                }
+            } else {
+                break;
+            }
+        }
         oneshot_drop_shared<T, A>(alloc, addr);
     }
 }
@@ -1151,7 +1414,7 @@ where
     quote alloc: lift *A,
 {}
 
--- ── 4. Broadcast Channel ─────────────────────────────────────────────────────
+-- ── 4. Broadcast Channel (Full `Clone` Support + `Lagged(u64)` + Futex) ──────
 struct BroadcastSlot where T: Type {
     seq: u64,
     value: ?T,
@@ -1171,6 +1434,7 @@ where
     requires T :- Send,
 {
     state: Mutex<BroadcastState<T>>,
+    notify_seq: AtomicU32,
     refs: AtomicUsize,
 }
 
@@ -1189,19 +1453,15 @@ where
     A: Type,
     requires A :- Allocator + Sync,
 {
-    if shared_addr == 0 {
-        return;
-    }
+    return while shared_addr == 0usize;
     let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, shared_addr) }
-    let prev = shared.refs.fetch_sub(1, AtomicOrdering.acq_rel);
-    if prev == 1 {
+    let prev = shared.refs.fetch_sub(1usize, AtomicOrdering.acq_rel);
+    if prev == 1usize {
         let owned = unsafe { builtin.mem.raw_read(BroadcastShared<T>, shared_addr) }
         let st = owned.state.into_inner();
-        var i: usize = 0;
-        while i < st.cap {
+        for i in 0usize..st.cap {
             let slot = unsafe { builtin.mem.raw_read(BroadcastSlot<T>, slot_addr_at<BroadcastSlot<T>>(st.buf_addr, i)) }
             retire_opt(slot.value);
-            i = i + 1;
         }
         dealloc_ring_buffer<BroadcastSlot<T>, A>(alloc, st.buf_addr, st.cap);
         let layout? = Layout.of(BroadcastShared<T>) else { return; }
@@ -1244,39 +1504,35 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let cap: usize = if capacity == 0 { 1 } else { capacity }
+    let cap: usize = if capacity == 0usize { 1usize } else { capacity }
     let buf = alloc_ring_buffer<BroadcastSlot<T>, A>(allocator, cap)!;
-    var i: usize = 0;
-    while i < cap {
-        let empty = BroadcastSlot<T> { seq: 0, value: null }
+    for i in 0usize..cap {
+        let empty = BroadcastSlot<T> { seq: 0u64, value: null }
         unsafe {
             builtin.mem.raw_write(slot_addr_at<BroadcastSlot<T>>(buf, i), empty);
         }
-        i = i + 1;
     }
-    let layout = Layout.of(BroadcastShared<T>) match {
-        l? => l,
-        null => {
-            dealloc_ring_buffer<BroadcastSlot<T>, A>(allocator, buf, cap);
-            return error AllocErr.InvalidLayout;
-        },
+    let layout? = Layout.of(BroadcastShared<T>) else {
+        dealloc_ring_buffer<BroadcastSlot<T>, A>(allocator, buf, cap);
+        return error AllocErr.InvalidLayout;
     }
-    let block = alloc_shared_block(allocator, layout) match {
-        b! => b,
-        error err => {
+    let block = alloc_shared_block(allocator, layout)! {
+        err => {
             dealloc_ring_buffer<BroadcastSlot<T>, A>(allocator, buf, cap);
             return error err;
         },
     }
     let shared = BroadcastShared<T> {
-        state: Mutex<BroadcastState<T>>.new(BroadcastState<T> { buf_addr: buf, cap: cap, tail_seq: 0, sender_count: 1, receiver_count: 1 }),
-        refs: AtomicUsize.new(2),
+        state: Mutex<BroadcastState<T>>
+            .new(BroadcastState<T> { buf_addr: buf, cap: cap, tail_seq: 0u64, sender_count: 1usize, receiver_count: 1usize }),
+        notify_seq: AtomicU32.new(0u32),
+        refs: AtomicUsize.new(2usize),
     }
     unsafe {
         builtin.mem.raw_write(block.address(), shared);
     }
     let tx = BroadcastSender<T, .A = A, .allocator = allocator> { shared_addr: block.address() }
-    let rx = BroadcastReceiver<T, .A = A, .allocator = allocator> { shared_addr: block.address(), cursor: 0 };
+    let rx = BroadcastReceiver<T, .A = A, .allocator = allocator> { shared_addr: block.address(), cursor: 0u64 };
     (tx, rx)
 }
 
@@ -1294,110 +1550,187 @@ where
     {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
-        let guard = shared.state.lock();
-        let st = guard.as_ptr();
-        let receivers = st.receiver_count.*;
-        if receivers == 0 {
-            return error SendErr<T>.new(value);
+        let receivers = do {
+            let guard = shared.state.lock();
+            let st = guard.as_ptr();
+            let rx_count = st.receiver_count.*;
+            if rx_count == 0usize {
+                return error SendErr<T>.new(value);
+            }
+            let seq = st.tail_seq.*;
+            let cap_u64 = builtin.compiler.try_usize_to_u64(st.cap.*).unwrap_or(1u64);
+            let slot_u64: u64 = if cap_u64 == 0u64 { 0u64 } else { seq % cap_u64 }
+            let idx = builtin.compiler.try_u64_to_usize(slot_u64).unwrap_or(0usize);
+            let slot_addr = slot_addr_at<BroadcastSlot<T>>(st.buf_addr.*, idx);
+            let old = unsafe { builtin.mem.raw_read(BroadcastSlot<T>, slot_addr) }
+            retire_opt(old.value);
+            let next_seq = if seq < 18446744073709551615u64 { seq + 1u64 } else { 0u64 }
+            let next_slot = BroadcastSlot<T> { seq: next_seq, value: value }
+            unsafe {
+                builtin.mem.raw_write(slot_addr, next_slot);
+            }
+            st.tail_seq.* = next_seq;
+            let _ = shared.notify_seq.fetch_add(1u32, AtomicOrdering.release);
+            rx_count
         }
-        let seq = st.tail_seq.*;
-        let cap_u64 = builtin.compiler.try_usize_to_u64(st.cap.*) match {
-            c? => c,
-            null => 1,
-        }
-        let slot_u64: u64 = if cap_u64 == 0 { 0 } else { seq % cap_u64 }
-        let idx = builtin.compiler.try_u64_to_usize(slot_u64) match {
-            i? => i,
-            null => 0,
-        }
-        let slot_addr = slot_addr_at<BroadcastSlot<T>>(st.buf_addr.*, idx);
-        let old = unsafe { builtin.mem.raw_read(BroadcastSlot<T>, slot_addr) }
-        retire_opt(old.value);
-        let next_slot = BroadcastSlot<T> { seq: if seq < 18446744073709551615 { seq + 1 } else { 0 }, value: value }
-        unsafe {
-            builtin.mem.raw_write(slot_addr, next_slot);
-        }
-        st.tail_seq.* = if seq < 18446744073709551615 { seq + 1 } else { 0 }
+        futex_wake_all(shared.notify_seq);
         receivers
     }
 
     pub fn subscribe(*self) -> BroadcastReceiver<T, .A = A, .allocator = alloc> {
         let addr = self.shared_addr.*;
-        var start_cursor: u64 = 0;
-        if addr != 0 {
+        var start_cursor: u64 = 0u64;
+        if addr != 0usize {
             let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
-            let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
+            let _ = shared.refs.fetch_add(1usize, AtomicOrdering.relaxed);
             let guard = shared.state.lock();
             let st = guard.as_ptr();
-            st.receiver_count.* = builtin.mem.checked_add_usize(st.receiver_count.*, 1) match {
-                v? => v,
-                null => st.receiver_count.*,
-            }
+            st.receiver_count.* = builtin.mem.checked_add_usize(st.receiver_count.*, 1usize).unwrap_or(st.receiver_count.*);
             start_cursor = st.tail_seq.*;
         }
         BroadcastReceiver<T, .A = A, .allocator = alloc> { shared_addr: addr, cursor: start_cursor }
+    }
+
+    pub fn clone_sender(*self) -> Self {
+        let addr = self.shared_addr.*;
+        if addr != 0usize {
+            let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
+            let _ = shared.refs.fetch_add(1usize, AtomicOrdering.relaxed);
+            let guard = shared.state.lock();
+            let st = guard.as_ptr();
+            st.sender_count.* = builtin.mem.checked_add_usize(st.sender_count.*, 1usize).unwrap_or(st.sender_count.*);
+        }
+        BroadcastSender<T, .A = A, .allocator = alloc> { shared_addr: addr }
+    }
+}
+
+impl Clone for BroadcastSender<T, .A = A, .allocator = alloc>
+where
+    T: Type,
+    requires T :- Send + Clone,
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{
+    fn clone(*self) -> Self {
+        self.clone_sender()
     }
 }
 
 impl BroadcastReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
-    requires T :- Send + CloneValue,
+    requires T :- Send + Clone,
     A: Type,
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn try_recv(*self) -> !TryRecvErr T {
+    fn try_recv_with_seq(*self, out_seq: *u32) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
         let guard = shared.state.lock();
         let st = guard.as_ptr();
         let tail = st.tail_seq.*;
-        let cap_u64 = builtin.compiler.try_usize_to_u64(st.cap.*) match {
-            c? => c,
-            null => 1,
-        }
+        let cap_u64 = builtin.compiler.try_usize_to_u64(st.cap.*).unwrap_or(1u64);
         if tail > cap_u64 and self.cursor.* < tail - cap_u64 {
-            self.cursor.* = tail - cap_u64;
+            let oldest = tail - cap_u64;
+            let skipped = oldest - self.cursor.*;
+            self.cursor.* = oldest;
+            return error TryRecvErr.Lagged(skipped);
         }
         if self.cursor.* >= tail {
-            if st.sender_count.* == 0 {
-                return error TryRecvErr.Disconnected;
-            }
+            return error TryRecvErr.Disconnected while st.sender_count.* == 0usize;
+            out_seq.* = shared.notify_seq.load(AtomicOrdering.acquire);
             return error TryRecvErr.Empty;
         }
-        let slot_u64: u64 = if cap_u64 == 0 { 0 } else { self.cursor.* % cap_u64 }
-        let idx = builtin.compiler.try_u64_to_usize(slot_u64) match {
-            i? => i,
-            null => 0,
-        }
+        let slot_u64: u64 = if cap_u64 == 0u64 { 0u64 } else { self.cursor.* % cap_u64 }
+        let idx = builtin.compiler.try_u64_to_usize(slot_u64).unwrap_or(0usize);
         let slot_addr = slot_addr_at<BroadcastSlot<T>>(st.buf_addr.*, idx);
 
-        -- Clone while the ring slot is protected by the guard. A value
-        -- delivered to the receiver must survive reuse of this slot.
+        -- Clone in place via `builtin.Clone` while protected by the lock, supporting
+        -- owned non-`Copy` types such as `String` and `Arc<U>`.
         let slot = unsafe { builtin.mem.raw_ptr(BroadcastSlot<T>, slot_addr) }
-        let cloned_opt = slot.value match {
-            value? => T.as(CloneValue).clone_value(value),
+        let cloned = slot.value match {
+            value? => T.as(Clone).clone(value),
             null => return error TryRecvErr.Empty,
         }
-        if self.cursor.* < 18446744073709551615 {
-            let cur_cursor = self.cursor.*;
-            if cur_cursor < 18446744073709551615 {
-                self.cursor.* = cur_cursor + 1;
-            }
+        let cur_cursor = self.cursor.*;
+        if cur_cursor < 18446744073709551615u64 {
+            self.cursor.* = cur_cursor + 1u64;
         }
-        cloned_opt
+        cloned
+    }
+
+    pub fn try_recv(*self) -> !TryRecvErr T {
+        var seq: u32 = 0u32;
+        self.try_recv_with_seq(seq.ref)
     }
 
     pub fn recv(*self) -> !RecvErr T {
+        let addr = self.shared_addr.*;
+        let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
         while true {
-            self.try_recv() match {
+            var seq: u32 = 0u32;
+            self.try_recv_with_seq(seq.ref) match {
                 v! => return v,
-                error TryRecvErr.Empty => {},
+                error TryRecvErr.Empty => {
+                    futex_wait(shared.notify_seq, seq);
+                },
                 error TryRecvErr.Disconnected => return error RecvErr.Disconnected,
+                error TryRecvErr.Lagged(n) => return error RecvErr.Lagged(n),
             }
         }
         error RecvErr.Disconnected
+    }
+
+    pub fn recv_timeout(*self, timeout: Duration) -> !RecvTimeoutErr T {
+        let addr = self.shared_addr.*;
+        let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
+        var seq: u32 = 0u32;
+        self.try_recv_with_seq(seq.ref) match {
+            v! => return v,
+            error TryRecvErr.Empty => {},
+            error TryRecvErr.Disconnected => return error RecvTimeoutErr.Disconnected,
+            error TryRecvErr.Lagged(n) => return error RecvTimeoutErr.Lagged(n),
+        }
+        return error RecvTimeoutErr.Timeout while timeout.is_zero();
+        let deadline = Instant.now().checked_add(timeout);
+        while true {
+            let rem? = remaining_until(deadline) else { return error RecvTimeoutErr.Timeout; }
+            let _ = futex_wait_timeout(shared.notify_seq, seq, rem);
+            self.try_recv_with_seq(seq.ref) match {
+                v! => return v,
+                error TryRecvErr.Empty => {},
+                error TryRecvErr.Disconnected => return error RecvTimeoutErr.Disconnected,
+                error TryRecvErr.Lagged(n) => return error RecvTimeoutErr.Lagged(n),
+            }
+        }
+        error RecvTimeoutErr.Timeout
+    }
+
+    pub fn clone_receiver(*self) -> Self {
+        let addr = self.shared_addr.*;
+        if addr != 0usize {
+            let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
+            let _ = shared.refs.fetch_add(1usize, AtomicOrdering.relaxed);
+            let guard = shared.state.lock();
+            let st = guard.as_ptr();
+            st.receiver_count.* = builtin.mem.checked_add_usize(st.receiver_count.*, 1usize).unwrap_or(st.receiver_count.*);
+        }
+        BroadcastReceiver<T, .A = A, .allocator = alloc> { shared_addr: addr, cursor: self.cursor.* }
+    }
+}
+
+impl Clone for BroadcastReceiver<T, .A = A, .allocator = alloc>
+where
+    T: Type,
+    requires T :- Send + Clone,
+    A: Type,
+    requires A :- Allocator + Sync,
+    quote alloc: lift *A,
+{
+    fn clone(*self) -> Self {
+        self.clone_receiver()
     }
 }
 
@@ -1411,18 +1744,24 @@ where
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
-        if addr == 0 {
-            return;
-        }
-        self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) };
+        return while addr == 0usize;
+        self.shared_addr.* = 0usize;
+        let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
+        var wake_all = false;
         do {
             let guard = shared.state.lock();
             let st = guard.as_ptr();
             let cur_sc = st.sender_count.*;
-            if cur_sc > 0 {
-                st.sender_count.* = cur_sc - 1;
+            if cur_sc > 0usize {
+                st.sender_count.* = cur_sc - 1usize;
+                if cur_sc == 1usize {
+                    let _ = shared.notify_seq.fetch_add(1u32, AtomicOrdering.release);
+                    wake_all = true;
+                }
             }
+        }
+        if wake_all {
+            futex_wake_all(shared.notify_seq);
         }
         broadcast_drop_shared<T, A>(alloc, addr);
     }
@@ -1438,17 +1777,15 @@ where
 {
     fn drop(*self) {
         let addr = self.shared_addr.*;
-        if addr == 0 {
-            return;
-        }
-        self.shared_addr.* = 0;
+        return while addr == 0usize;
+        self.shared_addr.* = 0usize;
         let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) };
         do {
             let guard = shared.state.lock();
             let st = guard.as_ptr();
             let cur_rc = st.receiver_count.*;
-            if cur_rc > 0 {
-                st.receiver_count.* = cur_rc - 1;
+            if cur_rc > 0usize {
+                st.receiver_count.* = cur_rc - 1usize;
             }
         }
         broadcast_drop_shared<T, A>(alloc, addr);
