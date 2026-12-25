@@ -8,7 +8,7 @@
 -}
 use encode.CodeBuffer;
 use errors.{X86CodegenErr, X86EncodeErr}
-use fixup.LabelId;
+use fixup.{LabelId, RelocKind}
 use isel.{RematRecipe, X86MachOp, remat_recipe}
 use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowScalarConvKind}
 use luna_mach_ir.{MachFunc, MachInstId, MachOperand, PReg, PhysLoc, RegClass}
@@ -31,6 +31,88 @@ pub struct PendingInlineTable {
 }
 
 derive Clone, Copy, Eq, Debug for PendingInlineTable;
+
+pub struct CrossSectionFixup {
+    pub src_sec: u16,
+    pub dst_sec: u16,
+    pub reloc_idx: usize,
+    pub dst_label: LabelId,
+    pub extra_addend: i32,
+}
+
+derive Clone, Copy, Eq, Debug for CrossSectionFixup;
+
+fn try_emit_jmp_target(
+    cur_sec: u16,
+    dst_sec: u16,
+    dst_label: LabelId,
+    cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if cur_sec == dst_sec {
+        map_enc(code.try_jmp_label(dst_label))!;
+        return;
+    }
+    code.try_emit_u8(0xE9u8)!;
+    let patch_off = code.cur_offset_u32()! {
+        e => return error X86CodegenErr.EncodeFailure(e),
+    }
+    code.try_emit_i32(0i32)!;
+    let reloc_idx = code.fixup_table().reloc_count();
+    code.fixup_table().try_add_reloc(patch_off, u32.MAX, RelocKind.pc32, -4i32)!;
+    cross_fixups
+        .try_push(
+            CrossSectionFixup {
+                src_sec: cur_sec,
+                dst_sec: dst_sec,
+                reloc_idx: reloc_idx,
+                dst_label: dst_label,
+                extra_addend: -4i32,
+            },
+        )!;
+}
+
+fn try_emit_jcc_target(
+    cur_sec: u16,
+    dst_sec: u16,
+    cc: CondCode,
+    dst_label: LabelId,
+    cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if cur_sec == dst_sec {
+        map_enc(code.try_jcc_label(cc, dst_label))!;
+        return;
+    }
+    code.try_emit_u8(0x0Fu8)!;
+    code.try_emit_u8(0x80u8 + cc.raw_u8())!;
+    let patch_off = code.cur_offset_u32()! {
+        e => return error X86CodegenErr.EncodeFailure(e),
+    }
+    code.try_emit_i32(0i32)!;
+    let reloc_idx = code.fixup_table().reloc_count();
+    code.fixup_table().try_add_reloc(patch_off, u32.MAX, RelocKind.pc32, -4i32)!;
+    cross_fixups
+        .try_push(
+            CrossSectionFixup {
+                src_sec: cur_sec,
+                dst_sec: dst_sec,
+                reloc_idx: reloc_idx,
+                dst_label: dst_label,
+                extra_addend: -4i32,
+            },
+        )!;
+}
 
 pure fn preg_to_gpr(p: PReg) -> ?Gpr64 {
     p match {
@@ -1652,6 +1734,8 @@ derive Clone, Copy for ScalarScratch;
 fn try_emit_mach_inst(
     func: *MachFunc<.A = FA, .allocator = fa>,
     inst_id: MachInstId,
+    cur_sec: u16,
+    block_sec: Slice<u16>,
     bb_labels: Slice<LabelId>,
     saved_regs: Slice<Gpr64>,
     has_frame: bool,
@@ -1660,6 +1744,7 @@ fn try_emit_mach_inst(
     preserve_flags: bool,
     scratch: *ScalarScratch,
     pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
+    cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
 where
@@ -1753,7 +1838,8 @@ where
             let target_bb? = ops[0usize].*.as_block() else {
                 return error X86CodegenErr.InvalidMachOperand;
             }
-            map_enc(code.try_jmp_label(bb_labels[target_bb.index()].*))!;
+            let ti = target_bb.index();
+            try_emit_jmp_target(cur_sec, block_sec[ti].*, bb_labels[ti].*, cross_fixups, code)!;
         },
         .jmp_sym => {
             try_emit_epilogue_teardown(code, saved_regs, has_frame, emit_vzeroupper)!;
@@ -1833,7 +1919,8 @@ where
                 return error X86CodegenErr.InvalidMachOperand;
             }
             let cc = if op == .jcc_nz { CondCode.ne } else { CondCode.e }
-            map_enc(code.try_jcc_label(cc, bb_labels[target_bb.index()].*))!;
+            let ti = target_bb.index();
+            try_emit_jcc_target(cur_sec, block_sec[ti].*, cc, bb_labels[ti].*, cross_fixups, code)!;
         },
         .jcc_cc => {
             let target_bb? = ops[0usize].*.as_block() else {
@@ -1841,7 +1928,8 @@ where
             }
             let cc_raw = if ops.len() > 1usize { ops[1usize].*.payload.as(u8) } else { 4u8 }
             let cc = CondCode.from_u8(cc_raw).unwrap_or(CondCode.e);
-            map_enc(code.try_jcc_label(cc, bb_labels[target_bb.index()].*))!;
+            let ti = target_bb.index();
+            try_emit_jcc_target(cur_sec, block_sec[ti].*, cc, bb_labels[ti].*, cross_fixups, code)!;
         },
         .call_sym => {
             if emit_vzeroupper { code.try_vzeroupper()!; }
@@ -1881,6 +1969,35 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    var unused_fixups = Vec<CrossSectionFixup, .A = A, .allocator = alloc>.new();
+    try_emit_pending_inline_tables_in_sec(
+        func,
+        0u16,
+        Slice<u16>.empty(),
+        bb_labels,
+        pending_tables,
+        unused_fixups.ref,
+        code,
+    )
+}
+
+fn try_emit_pending_inline_tables_in_sec(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    cur_sec: u16,
+    block_sec: Slice<u16>,
+    bb_labels: Slice<LabelId>,
+    pending_tables: Slice<PendingInlineTable>,
+    cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     for ti in 0usize..pending_tables.len() {
         let tbl = pending_tables[ti].*;
         tbl.kind match {
@@ -1907,7 +2024,29 @@ where
                     let tbb? = ops[4usize + ei].*.as_block() else {
                         return error X86CodegenErr.InvalidMachOperand;
                     }
-                    map_enc(code.try_emit_label_rel32_from(bb_labels[tbb.index()].*, base_off))!;
+                    let ti = tbb.index();
+                    let dst_sec = if ti < block_sec.len() { block_sec[ti].* } else { cur_sec }
+                    if dst_sec == cur_sec {
+                        map_enc(code.try_emit_label_rel32_from(bb_labels[ti].*, base_off))!;
+                    } else {
+                        let patch_off = code.cur_offset_u32()! {
+                            e => return error X86CodegenErr.EncodeFailure(e),
+                        }
+                        code.try_emit_i32(0i32)!;
+                        let reloc_idx = code.fixup_table().reloc_count();
+                        let extra = (ei * 4usize).as(i32);
+                        code.fixup_table().try_add_reloc(patch_off, u32.MAX, RelocKind.pc32, extra)!;
+                        cross_fixups
+                            .try_push(
+                                CrossSectionFixup {
+                                    src_sec: cur_sec,
+                                    dst_sec: dst_sec,
+                                    reloc_idx: reloc_idx,
+                                    dst_label: bb_labels[ti].*,
+                                    extra_addend: extra,
+                                },
+                            )!;
+                    }
                 }
             },
             .key_table32 { pool_start, table_len } => {

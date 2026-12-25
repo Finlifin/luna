@@ -560,6 +560,9 @@ pub struct Elf64ImageLayout {
     pub text_vaddr: u64,
     pub text_file_off: u64,
     pub text_size: u64,
+    pub text_cold_vaddr: u64,
+    pub text_cold_file_off: u64,
+    pub text_cold_size: u64,
     pub rodata_vaddr: u64,
     pub rodata_file_off: u64,
     pub rodata_size: u64,
@@ -580,6 +583,7 @@ pub struct Elf64ImageLayout {
     pub shstrndx: u16,
     pub rodata_shndx: u16,
     pub text_shndx: u16,
+    pub text_cold_shndx: u16,
     pub data_shndx: u16,
     pub bss_shndx: u16,
 }
@@ -617,7 +621,10 @@ pub fn compute_elf64_layout(
     entry_offset_in_text: u64,
     is_pie: bool,
     .dyn_sizes: Elf64DynSizes = Elf64DynSizes.NONE,
+    .text_cold_offset: u64 = 0u64,
+    .text_cold_size: u64 = 0u64,
 ) -> Elf64ImageLayout {
+    let has_cold = text_cold_size > 0u64;
     if not dyn_sizes.is_enabled() {
         -- Program headers: 3 PT_LOAD (RO, RX, RW) + PT_NOTE (Build-ID) + PT_GNU_STACK = 5
         let phdr_count: u16 = 5u16;
@@ -634,6 +641,8 @@ pub fn compute_elf64_layout(
         -- RX segment on next 4 KiB page boundary (guard zero-size `.text` against RW overlap)
         let text_off = align_up(ro_seg_end, ELF_PAGE_SIZE);
         let text_vaddr = base_vaddr + text_off;
+        let text_cold_off = if has_cold { text_off + text_cold_offset } else { 0u64 }
+        let text_cold_vaddr = if has_cold { text_vaddr + text_cold_offset } else { 0u64 }
         let entry_vaddr = text_vaddr + entry_offset_in_text;
         let rx_seg_end = text_off + text_size.max(1u64);
 
@@ -653,8 +662,8 @@ pub fn compute_elf64_layout(
         let shstrtab_off = strtab_off + strtab_size;
         let shdr_off = align_up(shstrtab_off + shstrtab_size, 8u64);
 
-        -- Sections: 0=NULL, 1=.note.gnu.build-id, 2=.rodata, 3=.text, 4=.data, 5=.bss, 6=.symtab, 7=.strtab, 8=.shstrtab
-        let shdr_count: u16 = 9u16;
+        -- Sections: 0=NULL, 1=.note.gnu.build-id, 2=.rodata, 3=.text, [4=.text.cold], data, bss, symtab, strtab, shstrtab
+        let shdr_count: u16 = if has_cold { 10u16 } else { 9u16 }
         let total_file_bytes = shdr_off + shdr_count.as(u64) * SHDR_SIZE.as(u64);
 
         return Elf64ImageLayout {
@@ -687,6 +696,9 @@ pub fn compute_elf64_layout(
             text_vaddr: text_vaddr,
             text_file_off: text_off,
             text_size: text_size,
+            text_cold_vaddr: text_cold_vaddr,
+            text_cold_file_off: text_cold_off,
+            text_cold_size: text_cold_size,
             rodata_vaddr: rodata_vaddr,
             rodata_file_off: rodata_off,
             rodata_size: rodata_size,
@@ -704,11 +716,12 @@ pub fn compute_elf64_layout(
             shstrtab_size: shstrtab_size,
             shdr_file_off: shdr_off,
             shdr_count: shdr_count,
-            shstrndx: 8u16,
+            shstrndx: if has_cold { 9u16 } else { 8u16 },
             rodata_shndx: 2u16,
             text_shndx: 3u16,
-            data_shndx: 4u16,
-            bss_shndx: 5u16,
+            text_cold_shndx: if has_cold { 4u16 } else { 0u16 },
+            data_shndx: if has_cold { 5u16 } else { 4u16 },
+            bss_shndx: if has_cold { 6u16 } else { 5u16 },
         }
     }
 
@@ -732,11 +745,13 @@ pub fn compute_elf64_layout(
     let rodata_vaddr = base_vaddr + rodata_off;
     let ro_seg_end = rodata_off + rodata_size;
 
-    -- RX segment: `.plt` (16B-aligned) + `.text` (64B-aligned)
+    -- RX segment: `.plt` (16B-aligned) + `.text` (64B-aligned) [+ `.text.cold`]
     let plt_off = align_up(ro_seg_end, ELF_PAGE_SIZE);
     let plt_vaddr = base_vaddr + plt_off;
     let text_off = align_up(plt_off + dyn_sizes.plt_size, 64u64);
     let text_vaddr = base_vaddr + text_off;
+    let text_cold_off = if has_cold { text_off + text_cold_offset } else { 0u64 }
+    let text_cold_vaddr = if has_cold { text_vaddr + text_cold_offset } else { 0u64 }
     let entry_vaddr = text_vaddr + entry_offset_in_text;
     let rx_seg_end = text_off + text_size.max(1u64);
 
@@ -758,10 +773,8 @@ pub fn compute_elf64_layout(
     let shstrtab_off = strtab_off + strtab_size;
     let shdr_off = align_up(shstrtab_off + shstrtab_size, 8u64);
 
-    -- 16 sections: 0=NULL, 1=.interp, 2=.note.gnu.build-id, 3=.hash, 4=.dynsym, 5=.dynstr,
-    -- 6=.rela.dyn, 7=.rodata, 8=.plt, 9=.text, 10=.dynamic, 11=.data, 12=.bss,
-    -- 13=.symtab, 14=.strtab, 15=.shstrtab
-    let shdr_count: u16 = 16u16;
+    -- 16 sections (17 with `.text.cold`):
+    let shdr_count: u16 = if has_cold { 17u16 } else { 16u16 }
     let total_file_bytes = shdr_off + shdr_count.as(u64) * SHDR_SIZE.as(u64);
 
     Elf64ImageLayout {
@@ -794,6 +807,9 @@ pub fn compute_elf64_layout(
         text_vaddr: text_vaddr,
         text_file_off: text_off,
         text_size: text_size,
+        text_cold_vaddr: text_cold_vaddr,
+        text_cold_file_off: text_cold_off,
+        text_cold_size: text_cold_size,
         rodata_vaddr: rodata_vaddr,
         rodata_file_off: rodata_off,
         rodata_size: rodata_size,
@@ -811,11 +827,12 @@ pub fn compute_elf64_layout(
         shstrtab_size: shstrtab_size,
         shdr_file_off: shdr_off,
         shdr_count: shdr_count,
-        shstrndx: 15u16,
+        shstrndx: if has_cold { 16u16 } else { 15u16 },
         rodata_shndx: 7u16,
         text_shndx: 9u16,
-        data_shndx: 11u16,
-        bss_shndx: 12u16,
+        text_cold_shndx: if has_cold { 10u16 } else { 0u16 },
+        data_shndx: if has_cold { 12u16 } else { 11u16 },
+        bss_shndx: if has_cold { 13u16 } else { 12u16 },
     }
 }
 
@@ -874,9 +891,27 @@ pub fn build_standard_shstrtab() -> !AllocErr Vec<u8> {
     out
 }
 
+pub fn build_standard_shstrtab_with_cold() -> !AllocErr Vec<u8> {
+    let names =
+        "\0.note.gnu.build-id\0.rodata\0.text\0.text.cold\0.data\0.bss\0.symtab\0.strtab\0.shstrtab\0";
+    let raw = str_as_bytes(names);
+    var out = Vec<u8>.try_with_capacity(raw.len())!;
+    out.try_extend_from_slice(raw)!;
+    out
+}
+
 pub fn build_dynamic_shstrtab() -> !AllocErr Vec<u8> {
     let names =
         "\0.interp\0.note.gnu.build-id\0.hash\0.dynsym\0.dynstr\0.rela.dyn\0.rodata\0.plt\0.text\0.dynamic\0.data\0.bss\0.symtab\0.strtab\0.shstrtab\0";
+    let raw = str_as_bytes(names);
+    var out = Vec<u8>.try_with_capacity(raw.len())!;
+    out.try_extend_from_slice(raw)!;
+    out
+}
+
+pub fn build_dynamic_shstrtab_with_cold() -> !AllocErr Vec<u8> {
+    let names =
+        "\0.interp\0.note.gnu.build-id\0.hash\0.dynsym\0.dynstr\0.rela.dyn\0.rodata\0.plt\0.text\0.text.cold\0.dynamic\0.data\0.bss\0.symtab\0.strtab\0.shstrtab\0";
     let raw = str_as_bytes(names);
     var out = Vec<u8>.try_with_capacity(raw.len())!;
     out.try_extend_from_slice(raw)!;
@@ -1121,10 +1156,17 @@ fn write_elf64_section_headers(
     base_vaddr: u64,
 ) -> !ElfErr void {
     let note_off = layout.build_id_file_off - 16u64;
+    let has_cold = layout.text_cold_shndx != 0u16;
+    let hot_text_size = if has_cold {
+        layout.text_cold_file_off - layout.text_file_off
+    } else {
+        layout.text_size
+    }
 
     if not layout.is_dynamic {
-        -- Offsets inside build_standard_shstrtab():
-        -- 0: "", 1: ".note.gnu.build-id", 20: ".rodata", 28: ".text", 34: ".data", 40: ".bss", 45: ".symtab", 53: ".strtab", 61: ".shstrtab"
+        -- Offsets without `.text.cold`: 0="", 1=".note.gnu.build-id", 20=".rodata", 28=".text",
+        --   34=".data", 40=".bss", 45=".symtab", 53=".strtab", 61=".shstrtab"
+        -- Offsets with `.text.cold`:    34=".text.cold", 45=".data", 51=".bss", 56=".symtab", 64=".strtab", 72=".shstrtab"
         write_shdr_at(buf, sh, 0u32, SHT_NULL, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64)!;
         write_shdr_at(
             buf,
@@ -1162,16 +1204,36 @@ fn write_elf64_section_headers(
             builtin.math.bit_or(SHF_ALLOC, SHF_EXECINSTR),
             layout.text_vaddr,
             layout.text_file_off,
-            layout.text_size,
+            hot_text_size,
             0u32,
             0u32,
             64u64,
             0u64,
         )!;
+        var cur_sh = sh + 256usize;
+        if has_cold {
+            write_shdr_at(
+                buf,
+                cur_sh,
+                34u32,
+                SHT_PROGBITS,
+                builtin.math.bit_or(SHF_ALLOC, SHF_EXECINSTR),
+                layout.text_cold_vaddr,
+                layout.text_cold_file_off,
+                layout.text_cold_size,
+                0u32,
+                0u32,
+                16u64,
+                0u64,
+            )!;
+            cur_sh += 64usize;
+        }
+        let d_shift = if has_cold { 11u32 } else { 0u32 }
+        let strtab_link = if has_cold { 8u32 } else { 7u32 }
         write_shdr_at(
             buf,
-            sh + 256usize,
-            34u32,
+            cur_sh,
+            34u32 + d_shift,
             SHT_PROGBITS,
             builtin.math.bit_or(SHF_ALLOC, SHF_WRITE),
             layout.data_vaddr,
@@ -1184,8 +1246,8 @@ fn write_elf64_section_headers(
         )!;
         write_shdr_at(
             buf,
-            sh + 320usize,
-            40u32,
+            cur_sh + 64usize,
+            40u32 + d_shift,
             SHT_NOBITS,
             builtin.math.bit_or(SHF_ALLOC, SHF_WRITE),
             layout.bss_vaddr,
@@ -1198,22 +1260,22 @@ fn write_elf64_section_headers(
         )!;
         write_shdr_at(
             buf,
-            sh + 384usize,
-            45u32,
+            cur_sh + 128usize,
+            45u32 + d_shift,
             SHT_SYMTAB,
             0u64,
             0u64,
             layout.symtab_file_off,
             layout.symtab_size,
-            7u32,
+            strtab_link,
             1u32,
             8u64,
             24u64,
         )!;
         write_shdr_at(
             buf,
-            sh + 448usize,
-            53u32,
+            cur_sh + 192usize,
+            53u32 + d_shift,
             SHT_STRTAB,
             0u64,
             0u64,
@@ -1226,8 +1288,8 @@ fn write_elf64_section_headers(
         )!;
         write_shdr_at(
             buf,
-            sh + 512usize,
-            61u32,
+            cur_sh + 256usize,
+            61u32 + d_shift,
             SHT_STRTAB,
             0u64,
             0u64,
@@ -1241,10 +1303,7 @@ fn write_elf64_section_headers(
         return;
     }
 
-    -- Offsets inside build_dynamic_shstrtab():
-    -- 0: "", 1: ".interp", 9: ".note.gnu.build-id", 28: ".hash", 34: ".dynsym", 42: ".dynstr",
-    -- 50: ".rela.dyn", 60: ".rodata", 68: ".plt", 73: ".text", 79: ".dynamic", 88: ".data",
-    -- 94: ".bss", 99: ".symtab", 107: ".strtab", 115: ".shstrtab"
+    -- Offsets inside build_dynamic_shstrtab() (+11 after `.text` when `.text.cold` is present)
     write_shdr_at(buf, sh, 0u32, SHT_NULL, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64)!;
     write_shdr_at(
         buf,
@@ -1366,16 +1425,36 @@ fn write_elf64_section_headers(
         builtin.math.bit_or(SHF_ALLOC, SHF_EXECINSTR),
         layout.text_vaddr,
         layout.text_file_off,
-        layout.text_size,
+        hot_text_size,
         0u32,
         0u32,
         64u64,
         0u64,
     )!;
+    var cur_sh = sh + 640usize;
+    if has_cold {
+        write_shdr_at(
+            buf,
+            cur_sh,
+            79u32,
+            SHT_PROGBITS,
+            builtin.math.bit_or(SHF_ALLOC, SHF_EXECINSTR),
+            layout.text_cold_vaddr,
+            layout.text_cold_file_off,
+            layout.text_cold_size,
+            0u32,
+            0u32,
+            16u64,
+            0u64,
+        )!;
+        cur_sh += 64usize;
+    }
+    let d_shift = if has_cold { 11u32 } else { 0u32 }
+    let dyn_strtab_link = if has_cold { 15u32 } else { 14u32 }
     write_shdr_at(
         buf,
-        sh + 640usize,
-        79u32,
+        cur_sh,
+        79u32 + d_shift,
         SHT_DYNAMIC,
         builtin.math.bit_or(SHF_ALLOC, SHF_WRITE),
         layout.dynamic_vaddr,
@@ -1388,8 +1467,8 @@ fn write_elf64_section_headers(
     )!;
     write_shdr_at(
         buf,
-        sh + 704usize,
-        88u32,
+        cur_sh + 64usize,
+        88u32 + d_shift,
         SHT_PROGBITS,
         builtin.math.bit_or(SHF_ALLOC, SHF_WRITE),
         layout.data_vaddr,
@@ -1402,8 +1481,8 @@ fn write_elf64_section_headers(
     )!;
     write_shdr_at(
         buf,
-        sh + 768usize,
-        94u32,
+        cur_sh + 128usize,
+        94u32 + d_shift,
         SHT_NOBITS,
         builtin.math.bit_or(SHF_ALLOC, SHF_WRITE),
         layout.bss_vaddr,
@@ -1416,22 +1495,22 @@ fn write_elf64_section_headers(
     )!;
     write_shdr_at(
         buf,
-        sh + 832usize,
-        99u32,
+        cur_sh + 192usize,
+        99u32 + d_shift,
         SHT_SYMTAB,
         0u64,
         0u64,
         layout.symtab_file_off,
         layout.symtab_size,
-        14u32,
+        dyn_strtab_link,
         1u32,
         8u64,
         24u64,
     )!;
     write_shdr_at(
         buf,
-        sh + 896usize,
-        107u32,
+        cur_sh + 256usize,
+        107u32 + d_shift,
         SHT_STRTAB,
         0u64,
         0u64,
@@ -1444,8 +1523,8 @@ fn write_elf64_section_headers(
     )!;
     write_shdr_at(
         buf,
-        sh + 960usize,
-        115u32,
+        cur_sh + 320usize,
+        115u32 + d_shift,
         SHT_STRTAB,
         0u64,
         0u64,

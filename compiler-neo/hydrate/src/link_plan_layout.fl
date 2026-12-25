@@ -28,8 +28,10 @@ use elf64_emit.{
     SHDR_SIZE,
     align_up,
     build_dynamic_shstrtab,
+    build_dynamic_shstrtab_with_cold,
     build_plt_slot_bytes,
     build_standard_shstrtab,
+    build_standard_shstrtab_with_cold,
     compute_elf64_layout,
     push_u16_le,
     push_u32_le,
@@ -37,9 +39,10 @@ use elf64_emit.{
 }
 use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
+use layout_ext_tsp.{LayoutBlock, LayoutEdge, compute_function_ext_tsp_order}
 use link_plan_collect.{CollectedLinkGraph, LinkConfig}
 use luna_base.{Blake3Hasher, Digest256, StringPool, str_as_bytes}
-use luna_pipeline.{CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, SectionKind}
+use luna_pipeline.{BB_FLAG_COLD, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, SectionKind}
 use std.mem.AllocErr;
 use std.prelude.*;
 use symtab.{GlobalSymbolTable, RANK_UNDEF, RANK_WEAK}
@@ -94,6 +97,7 @@ fn section_align_bytes(headers: Slice<*CguProductHeader>, p: PlacedSection, min_
 }
 
 fn compute_hot_text_order(
+    headers: Slice<*CguProductHeader>,
     placed: Slice<PlacedSection>,
     cgu_sec_base: Slice<usize>,
     symtab: *GlobalSymbolTable,
@@ -101,13 +105,12 @@ fn compute_hot_text_order(
     entry_gid: ?GlobalSymId,
 ) -> !AllocErr Vec<usize> {
     let total_secs = placed.len();
-    var hot_visited = Vec<bool>.try_with_capacity(total_secs)!;
+    var gidx_to_hot = Vec<u32>.try_with_capacity(total_secs)!;
     for _ in 0usize..total_secs {
-        hot_visited.try_push(false)!;
+        gidx_to_hot.try_push(u32.MAX)!;
     }
-    var hot_order = Vec<usize>.new();
-    var hot_queue = Vec<usize>.new();
 
+    var entry_leader = usize.MAX;
     if entry_gid is eg? do {
         let eslot = symtab.slot_ref(eg).unwrap();
         if eslot.winner_cgu() is wc? do {
@@ -115,33 +118,106 @@ fn compute_hot_text_order(
             if root_gidx < total_secs {
                 let leader_idx = placed[root_gidx].*.leader_sec.index();
                 let lp = placed[leader_idx].*;
-                if lp.alive and (lp.kind matches .text_hot) and not hot_visited.get(leader_idx).unwrap() {
-                    hot_visited.set(leader_idx, true);
-                    hot_queue.try_push(leader_idx)!;
+                if lp.alive and (lp.kind matches .text_hot) {
+                    entry_leader = leader_idx;
                 }
             }
         }
     }
 
-    var qh: usize = 0usize;
-    while qh < hot_queue.len() {
-        let cur_gidx = hot_queue.get(qh).unwrap();
-        qh += 1usize;
-        hot_order.try_push(cur_gidx)!;
-        let cur_p = placed[cur_gidx].*;
-        let imp_ids = cgu_import_sym_ids.get_ref(cur_p.cgu_idx).unwrap();
-        for im_i in 0usize..imp_ids.len() {
-            let gid = imp_ids.get(im_i).unwrap();
+    var hot_gidxs = Vec<usize>.new();
+    var blocks = Vec<LayoutBlock>.new();
+    for gidx in 0usize..total_secs {
+        let p = placed[gidx].*;
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        continue while not (p.kind matches .text_hot);
+        let hid = hot_gidxs.len().as(u32);
+        gidx_to_hot.set(gidx, hid);
+        hot_gidxs.try_push(gidx)!;
+
+        -- Compute hot execution weight from Region 0 `bb_layout` (excluding cold BBs).
+        let h = headers[p.cgu_idx].*;
+        var w_sum = 0u64;
+        for bi in 0usize..h.bb_layout.len() {
+            let bb = h.bb_layout.get(bi).unwrap();
+            continue while bb.section_idx != p.local_sec_idx;
+            continue while builtin.math.bit_and(bb.flags, BB_FLAG_COLD) != 0u16;
+            w_sum = w_sum.saturating_add(bb.exec_weight.as(u64));
+        }
+        let exec_w = if w_sum == 0u64 {
+            1u32
+        } else if w_sum > u32.MAX.as(u64) {
+            u32.MAX
+        } else {
+            w_sum.as(u32)
+        }
+        blocks
+            .try_push(
+                LayoutBlock {
+                    id: hid,
+                    byte_len: p.byte_len,
+                    exec_weight: exec_w,
+                    is_cold: false,
+                    is_entry: gidx == entry_leader,
+                },
+            )!;
+    }
+
+    let n_hot = hot_gidxs.len();
+    return hot_gidxs while n_hot <= 1usize;
+
+    var edges = Vec<LayoutEdge>.new();
+    for hi in 0usize..n_hot {
+        let gidx = hot_gidxs.get(hi).unwrap();
+        let p = placed[gidx].*;
+        let h = headers[p.cgu_idx].*;
+        let imp_ids = cgu_import_sym_ids.get_ref(p.cgu_idx).unwrap();
+        var saw_imported_bb_edge = false;
+
+        for ei in 0usize..h.bb_edges.len() {
+            let e = h.bb_edges.get(ei).unwrap();
+            let .imported { index } = e.to_target else { continue; }
+            saw_imported_bb_edge = true;
+            continue while e.weight == 0u32;
+            let from_bb = e.from_bb.as(usize);
+            if from_bb < h.bb_layout.len() {
+                let bb = h.bb_layout.get(from_bb).unwrap();
+                continue while bb.section_idx != p.local_sec_idx
+                    or builtin.math.bit_and(bb.flags, BB_FLAG_COLD) != 0u16;
+            }
+            let imp_i = index.as(usize);
+            continue while imp_i >= imp_ids.len();
+            let gid = imp_ids.get(imp_i).unwrap();
             let slot = symtab.slot_ref(gid).unwrap();
             if slot.winner_cgu() is wc? do {
                 if slot.winner_rank() >= RANK_WEAK {
                     let tgt = cgu_sec_base[wc.index()].* + slot.def_section_idx.*.as(usize);
                     if tgt < total_secs {
                         let tl = placed[tgt].*.leader_sec.index();
-                        let tp = placed[tl].*;
-                        if tp.alive and (tp.kind matches .text_hot) and not hot_visited.get(tl).unwrap() {
-                            hot_visited.set(tl, true);
-                            hot_queue.try_push(tl)!;
+                        let dst_hot = gidx_to_hot.get(tl).unwrap();
+                        if dst_hot != u32.MAX and dst_hot != hi.as(u32) {
+                            edges.try_push(LayoutEdge { from: hi.as(u32), to: dst_hot, weight: e.weight })!;
+                        }
+                    }
+                }
+            }
+        }
+
+        -- Fallback for CGUs without recorded imported `bb_edges` (e.g. hand-built stubs):
+        -- add unit-weight edges from `cgu_import_sym_ids` to live `.text_hot` targets only.
+        if not saw_imported_bb_edge {
+            for im_i in 0usize..imp_ids.len() {
+                let gid = imp_ids.get(im_i).unwrap();
+                let slot = symtab.slot_ref(gid).unwrap();
+                if slot.winner_cgu() is wc? do {
+                    if slot.winner_rank() >= RANK_WEAK {
+                        let tgt = cgu_sec_base[wc.index()].* + slot.def_section_idx.*.as(usize);
+                        if tgt < total_secs {
+                            let tl = placed[tgt].*.leader_sec.index();
+                            let dst_hot = gidx_to_hot.get(tl).unwrap();
+                            if dst_hot != u32.MAX and dst_hot != hi.as(u32) {
+                                edges.try_push(LayoutEdge { from: hi.as(u32), to: dst_hot, weight: 1u32 })!;
+                            }
                         }
                     }
                 }
@@ -149,13 +225,10 @@ fn compute_hot_text_order(
         }
     }
 
-    for gidx in 0usize..total_secs {
-        let p = placed[gidx].*;
-        continue while not p.alive or p.leader_sec.index() != gidx;
-        continue while not (p.kind matches .text_hot);
-        continue while hot_visited.get(gidx).unwrap();
-        hot_visited.set(gidx, true);
-        hot_order.try_push(gidx)!;
+    let ordered_ids = compute_function_ext_tsp_order(blocks.as_slice(), edges.as_slice())!;
+    var hot_order = Vec<usize>.try_with_capacity(ordered_ids.len())!;
+    for i in 0usize..ordered_ids.len() {
+        hot_order.try_push(hot_gidxs.get(ordered_ids.get(i).unwrap().as(usize)).unwrap())!;
     }
     hot_order
 }
@@ -163,6 +236,8 @@ fn compute_hot_text_order(
 struct RelativeSectionOffsets {
     sec_rel_off: Vec<u64>,
     text_size: u64,
+    text_cold_offset: u64,
+    text_cold_size: u64,
     rodata_size: u64,
     data_size: u64,
     bss_size: u64,
@@ -188,10 +263,10 @@ fn assign_relative_section_offsets(
         sec_rel_off.try_push(0u64)!;
     }
 
-    -- Pass 1: text_hot (with deterministic Ext-TSP call-affinity clustering when enabled)
+    -- Pass 1: text_hot (with deterministic loop-weighted Ext-TSP call-affinity clustering when enabled)
     if run_ext_tsp and total_secs > 0usize {
         let hot_order =
-            compute_hot_text_order(placed, cgu_sec_base, symtab, cgu_import_sym_ids, entry_gid)!;
+            compute_hot_text_order(headers, placed, cgu_sec_base, symtab, cgu_import_sym_ids, entry_gid)!;
         for hi in 0usize..hot_order.len() {
             let gidx = hot_order.get(hi).unwrap();
             let p = placed[gidx].*;
@@ -212,22 +287,43 @@ fn assign_relative_section_offsets(
         }
     }
 
-    -- Pass 2: text_normal, Pass 3: text_cold
-    for tier in 1u8..3u8 {
+    -- Pass 2: text_normal
+    for gidx in 0usize..total_secs {
+        let p = placed[gidx].*;
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        continue while not (p.kind matches .text_normal);
+        let al = section_align_bytes(headers, p, 16u64);
+        text_cursor = align_up(text_cursor, al);
+        sec_rel_off.set(gidx, text_cursor);
+        text_cursor += p.byte_len.as(u64);
+    }
+
+    -- Pass 3: `.text.cold` — isolated on a 64B cache-line boundary (or 4 KiB page boundary
+    -- when hot+normal text >= 4 KiB) so cold tails never share L1i lines or iTLB pages with hot code.
+    var has_cold = false;
+    for gidx in 0usize..total_secs {
+        let p = placed[gidx].*;
+        if p.alive and p.leader_sec.index() == gidx and (p.kind matches .text_cold) and p.byte_len > 0u32 {
+            has_cold = true;
+            break;
+        }
+    }
+    var text_cold_offset: u64 = 0u64;
+    var text_cold_size: u64 = 0u64;
+    if has_cold {
+        let cold_boundary = if text_cursor >= ELF_PAGE_SIZE { ELF_PAGE_SIZE } else { 64u64 }
+        text_cursor = align_up(text_cursor, cold_boundary);
+        text_cold_offset = text_cursor;
         for gidx in 0usize..total_secs {
             let p = placed[gidx].*;
             continue while not p.alive or p.leader_sec.index() != gidx;
-            let matches_tier = if tier == 1u8 {
-                p.kind matches .text_normal
-            } else {
-                p.kind matches .text_cold
-            }
-            continue while not matches_tier;
-            let al = section_align_bytes(headers, p, 16u64);
+            continue while not (p.kind matches .text_cold);
+            let al = section_align_bytes(headers, p, 1u64);
             text_cursor = align_up(text_cursor, al);
             sec_rel_off.set(gidx, text_cursor);
             text_cursor += p.byte_len.as(u64);
         }
+        text_cold_size = text_cursor - text_cold_offset;
     }
 
     -- .rodata / .data / .bss
@@ -258,6 +354,8 @@ fn assign_relative_section_offsets(
     RelativeSectionOffsets {
         sec_rel_off: sec_rel_off,
         text_size: text_cursor,
+        text_cold_offset: text_cold_offset,
+        text_cold_size: text_cold_size,
         rodata_size: rodata_cursor,
         data_size: data_cursor,
         bss_size: bss_cursor,
@@ -364,6 +462,9 @@ fn pack_static_tables(layout: Elf64ImageLayout) -> Elf64ImageLayout {
             }
         }
         best.text_file_off = layout.text_file_off + shift;
+        if layout.text_cold_size > 0u64 {
+            best.text_cold_file_off = layout.text_cold_file_off + shift;
+        }
         best.data_file_off = if empty_rw { best.text_file_off } else { layout.data_file_off + shift }
         best.symtab_file_off = offsets[0usize].*;
         best.shdr_file_off = offsets[1usize].*;
@@ -549,7 +650,13 @@ pub fn layout_collected_link_graph(
         strtab.try_push(0u8)!;
     }
 
-    let shstrtab = if dyn_count > 0usize { build_dynamic_shstrtab()! } else { build_standard_shstrtab()! }
+    let has_text_cold = rels.text_cold_size > 0u64;
+    let shstrtab = when {
+        dyn_count > 0usize and has_text_cold => build_dynamic_shstrtab_with_cold()!,
+        dyn_count > 0usize => build_dynamic_shstrtab()!,
+        has_text_cold => build_standard_shstrtab_with_cold()!,
+        else => build_standard_shstrtab()!,
+    }
 
     var entry_offset_in_text: u64 = 0u64;
     if entry_gid is eg? do {
@@ -577,6 +684,8 @@ pub fn layout_collected_link_graph(
             entry_offset_in_text,
             config.is_pie,
             .dyn_sizes = dyn_sizes,
+            .text_cold_offset = rels.text_cold_offset,
+            .text_cold_size = rels.text_cold_size,
         );
 
     if pack_tables {
@@ -622,7 +731,12 @@ pub fn layout_collected_link_graph(
                     let p = placed.get(gidx).unwrap();
                     va = p.vaddr + slot.def_offset.*.as(u64);
                     shndx = p.kind match {
-                        .text_hot or .text_normal or .text_cold => elf_layout.text_shndx,
+                        .text_hot or .text_normal => elf_layout.text_shndx,
+                        .text_cold => if elf_layout.text_cold_shndx != 0u16 {
+                            elf_layout.text_cold_shndx
+                        } else {
+                            elf_layout.text_shndx
+                        },
                         .rodata or .eh_frame or .flurry_meta or .custom_named => elf_layout.rodata_shndx,
                         .data_rw => elf_layout.data_shndx,
                         .bss_zero => elf_layout.bss_shndx,
@@ -650,7 +764,8 @@ pub fn layout_collected_link_graph(
         }
         continue while sym_str_offs.get(i).unwrap() == 0u32;
         let info = when {
-            shndx == elf_layout.text_shndx => 0x12u8,
+            shndx == elf_layout.text_shndx
+                or (elf_layout.text_cold_shndx != 0u16 and shndx == elf_layout.text_cold_shndx) => 0x12u8,
             shndx == 0u16 => 0x10u8,
             else => 0x11u8,
         }

@@ -265,31 +265,32 @@ fn apply_ipra_patch_points(
     for i in 0usize..pp_len {
         let pp = patch_points[i].*;
 
-        -- Only approve balanced/self-contained caller-side patch points (`patch_kind == 0`).
+        -- Only approve balanced/self-contained caller-side patch points:
+        --   `patch_kind == 0`: caller-side GPR spill/reload (`reg_id` in 0..16)
+        --   `patch_kind == 2`: caller-side VEC spill/reload (`reg_id` in 0..16)
         -- Unpaired prologue `push` descriptors (`patch_kind == 1`) MUST NOT be NOP-elided
         -- independently of their matching epilogue `pop`, or RSP / callee-saved regs corrupt.
-        continue while pp.patch_kind != 0u8;
+        continue while pp.patch_kind != 0u8 and pp.patch_kind != 2u8;
         let f = patch_fn_owners[i].*.as(usize);
         continue while f >= n;
         var cur = out.get(f).unwrap();
         let is_fast = builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_FLURRY_FAST) != 0u8;
         continue while not is_fast;
 
-        -- Compute union of callees' GPR clobbers for `f` (conservatively including
-        -- full SysV caller-saved mask whenever `f` itself makes indirect or extern-C calls).
-        var callees_gpr: u16 = if
+        -- Compute union of callees' GPR/VEC clobbers for `f` (conservatively including
+        -- full SysV caller-saved masks whenever `f` itself makes indirect or extern-C calls).
+        let is_conservative =
             builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_INDIRECT_CALL) != 0u8
-                or builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_EXTERN_C) != 0u8
-        {
-            SYSV_CALLER_SAVED_GPR_MASK
-        } else {
-            0u16
-        }
+                or builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_EXTERN_C) != 0u8;
+        var callees_gpr: u16 = if is_conservative { SYSV_CALLER_SAVED_GPR_MASK } else { 0u16 }
+        var callees_vec: u16 = if is_conservative { SYSV_CALLER_SAVED_VEC_MASK } else { 0u16 }
         let (es, ee) = graph.callees_range(f);
         for e in es..ee {
             let callee = graph.edges.get(e).unwrap().as(usize);
             if callee < n {
-                callees_gpr = builtin.math.bit_or(callees_gpr, out.get(callee).unwrap().gpr_clobber_mask);
+                let cs = out.get(callee).unwrap();
+                callees_gpr = builtin.math.bit_or(callees_gpr, cs.gpr_clobber_mask);
+                callees_vec = builtin.math.bit_or(callees_vec, cs.vec_clobber_mask);
             }
         }
 
@@ -298,24 +299,28 @@ fn apply_ipra_patch_points(
         } else {
             0u16
         }
-        if reg_bit != 0u16 and builtin.math.bit_and(callees_gpr, reg_bit) == 0u16 {
+        let target_clobbers = if pp.patch_kind == 2u8 { callees_vec } else { callees_gpr }
+        if reg_bit != 0u16 and builtin.math.bit_and(target_clobbers, reg_bit) == 0u16 {
             let delta = pp.frame_delta_bytes.as(u32);
-            if delta > 0u32 and cur.actual_frame_bytes >= delta {
-                cur.actual_frame_bytes -= delta;
-                saved_total += delta.as(u64);
-                return error HydrateErr.CertifiedBoundExceeded while not cur.satisfies_bound();
-                out.set(f, cur);
-                if pp.byte_len > 0u16 {
-                    applied_patches
-                        .try_push(
-                            AppliedIpraPatch {
-                                cgu_idx: f,
-                                section_idx: pp.section_idx,
-                                offset: pp.offset,
-                                byte_len: pp.byte_len,
-                            },
-                        )!;
+            if delta > 0u32 {
+                let shrink = delta.min(cur.actual_frame_bytes);
+                if shrink > 0u32 {
+                    cur.actual_frame_bytes -= shrink;
+                    saved_total += shrink.as(u64);
+                    return error HydrateErr.CertifiedBoundExceeded while not cur.satisfies_bound();
+                    out.set(f, cur);
                 }
+            }
+            if pp.byte_len > 0u16 {
+                applied_patches
+                    .try_push(
+                        AppliedIpraPatch {
+                            cgu_idx: f,
+                            section_idx: pp.section_idx,
+                            offset: pp.offset,
+                            byte_len: pp.byte_len,
+                        },
+                    )!;
             }
         }
     }

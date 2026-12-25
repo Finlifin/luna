@@ -1,0 +1,778 @@
+use elf64_emit.{R_X86_64_PC32, R_X86_64_PLT32}
+use ipra.{CallGraphCsr, SYSV_CALLER_SAVED_GPR_MASK, run_bottom_up_ipra}
+use layout_ext_tsp.{LayoutBlock, LayoutEdge, compute_function_ext_tsp_order}
+use luna_base.{DeclId, Digest128, Digest256, DiskHandle, StringPool}
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
+use luna_pipeline.{
+    AtomKind,
+    BB_FLAG_COLD,
+    BbEdgeSummary,
+    BbLayoutEntry,
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    DomainId,
+    EntryRole,
+    ExportedSymbol,
+    FLPROD_PAGE_ALIGN,
+    HydrateGroupId,
+    IPRA_FLAG_FLURRY_FAST,
+    IPRA_FLAG_HAS_CERTIFIED_BOUND,
+    ImportedRef,
+    IpraFnSummary,
+    PatchPointEntry,
+    ProductPayload,
+    ProductPayloadKind,
+    SECTION_FLAG_EXECUTABLE,
+    SectionBlob,
+    SectionKind,
+    SectionToc,
+    SymbolVisibility,
+}
+use path_parallel.{LinkConfig, compute_global_link_plan, link_path_parallel, link_path_parallel_products}
+use path_streaming.{StreamingLinkConfig, link_path_streaming}
+use product_format.{compute_canonical_section_hash, encode_flprod}
+use std.prelude.*;
+
+fn read_u16_le(buf: Slice<u8>, off: usize) -> u16 {
+    let b0 = buf[off].*.as(u16);
+    let b1 = buf[off + 1usize].*.as(u16);
+    builtin.math.bit_or(b0, builtin.math.wrapping_shl(b1, 8u32))
+}
+
+fn read_i32_le(buf: Slice<u8>, off: usize) -> i32 {
+    let b0 = buf[off].*.as(u32);
+    let b1 = buf[off + 1usize].*.as(u32);
+    let b2 = buf[off + 2usize].*.as(u32);
+    let b3 = buf[off + 3usize].*.as(u32);
+    let u =
+        builtin
+            .math
+            .bit_or(
+                b0,
+                builtin
+                    .math
+                    .bit_or(
+                        builtin.math.wrapping_shl(b1, 8u32),
+                        builtin
+                            .math
+                            .bit_or(
+                                builtin.math.wrapping_shl(b2, 16u32),
+                                builtin.math.wrapping_shl(b3, 24u32),
+                            ),
+                    ),
+            );
+    u'bitvec.as(i32)
+}
+
+fn make_key(decl_raw: u32, .role: EntryRole = EntryRole.normal_fn) -> CguAtomKey {
+    CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: role,
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: PhysicalCodegenKey {
+            decl: DeclId.new(decl_raw).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            dispatch_hash: Digest128.ZERO,
+        },
+    }
+}
+
+fn build_single_sec_cgu(
+    strings: *StringPool,
+    decl_raw: u32,
+    name: str,
+    kind: SectionKind,
+    code: Slice<u8>,
+    imports: Slice<str>,
+    relocs: Slice<CompactReloc>,
+    ipra: IpraFnSummary,
+    bb_layout: Slice<BbLayoutEntry>,
+    bb_edges: Slice<BbEdgeSummary>,
+    patches: Slice<PatchPointEntry>,
+    .role: EntryRole = EntryRole.normal_fn,
+) -> CguProduct {
+    let sym = strings.intern(name).unwrap();
+    let sec_name = strings.intern(if kind == .text_cold { ".text.cold" } else { ".text" }).unwrap();
+    var bytes = Vec<u8>.new();
+    bytes.extend_from_slice(code);
+    let digest = compute_canonical_section_hash(kind, 4u8, SECTION_FLAG_EXECUTABLE, code, relocs);
+    let toc = SectionToc {
+        kind: kind,
+        align_log2: 4u8,
+        icf_flags: SECTION_FLAG_EXECUTABLE,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: bytes.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: relocs.len().as(u32),
+        canonical_content_hash: digest,
+    }
+    var hdr =
+        CguProductHeader.new(make_key(decl_raw, .role = role), HydrateGroupId.primary, .native_sections);
+    hdr.wire.region1_offset = FLPROD_PAGE_ALIGN;
+    hdr.wire.region1_bytes = bytes.len().as(u64);
+    hdr.wire.cgu_digest = digest;
+    hdr.wire.section_count = 1u16;
+    hdr.wire.export_count = 1u16;
+    hdr.wire.import_count = imports.len().as(u16);
+    hdr.wire.bb_count = bb_layout.len().as(u32);
+    hdr.wire.bb_edge_count = bb_edges.len().as(u32);
+    hdr.ipra = ipra;
+    hdr.section_tocs.push(toc);
+    hdr.section_names.push(sec_name);
+    hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: sym,
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: bytes.len().as(u32),
+                align: 16u32,
+            },
+        );
+    for i in 0usize..imports.len() {
+        hdr
+            .imports
+            .push(
+                ImportedRef {
+                    symbol: strings.intern(imports[i].*).unwrap(),
+                    expected_interface: null,
+                    is_extern_c: false,
+                    is_weak_extern: false,
+                },
+            );
+    }
+    for i in 0usize..bb_layout.len() {
+        hdr.bb_layout.push(bb_layout[i].*);
+    }
+    for i in 0usize..bb_edges.len() {
+        hdr.bb_edges.push(bb_edges[i].*);
+    }
+    for i in 0usize..patches.len() {
+        hdr.patch_points.push(patches[i].*);
+    }
+
+    var secs = Vec<SectionBlob>.new();
+    secs.push(SectionBlob { toc: toc, bytes: bytes });
+    var rvec = Vec<CompactReloc>.new();
+    rvec.extend_from_slice(relocs);
+    CguProduct {
+        header: hdr,
+        payload: ProductPayload.native_sections {
+            sections: secs,
+            relocs: rvec,
+            debug_bytes: Vec<u8>.new(),
+        },
+    }
+}
+
+test split_text_cold_section_links_with_pc32_relocs_and_path2_equals_path3 {
+    var strings = StringPool.new();
+    let sym_start = strings.intern("_start").unwrap();
+    let sec_hot = strings.intern(".text").unwrap();
+    let sec_cold = strings.intern(".text.cold").unwrap();
+
+    -- Section 0 (`.text_hot`): `0F 84 00 00 00 00` (jz rel32 -> cold+0) + `C3` (ret at hot+6)
+    let hot_bytes = [0x0Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+
+    -- Section 1 (`.text_cold`): `90 90 90 90 E9 00 00 00 00` (nop*4 + jmp rel32 -> hot+6)
+    let cold_bytes = [0x90u8, 0x90u8, 0x90u8, 0x90u8, 0xE9u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+    let relocs =
+        [
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_PC32,
+                _pad0: 0u8,
+                offset: 2u32,
+                target: DiskHandle.local_at(1u32).unwrap(),
+                addend: -4i32,
+            },
+            CompactReloc {
+                section_idx: 1u16,
+                kind: R_X86_64_PC32,
+                _pad0: 0u8,
+                offset: 5u32,
+                target: DiskHandle.local_at(0u32).unwrap(),
+                addend: 6i32 - 4i32,
+            },
+        ];
+    let d0 =
+        compute_canonical_section_hash(
+            .text_hot,
+            4u8,
+            SECTION_FLAG_EXECUTABLE,
+            hot_bytes.as_slice(),
+            relocs.as_slice().slice(0usize, 1usize).unwrap(),
+        );
+    let d1 =
+        compute_canonical_section_hash(
+            .text_cold,
+            0u8,
+            SECTION_FLAG_EXECUTABLE,
+            cold_bytes.as_slice(),
+            relocs.as_slice().slice(1usize, 2usize).unwrap(),
+        );
+    let toc0 = SectionToc {
+        kind: .text_hot,
+        align_log2: 4u8,
+        icf_flags: SECTION_FLAG_EXECUTABLE,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: hot_bytes.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: 1u32,
+        canonical_content_hash: d0,
+    }
+    let toc1 = SectionToc {
+        kind: .text_cold,
+        align_log2: 0u8,
+        icf_flags: SECTION_FLAG_EXECUTABLE,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: hot_bytes.len().as(u32),
+        byte_len: cold_bytes.len().as(u32),
+        reloc_start: 1u32,
+        reloc_count: 1u32,
+        canonical_content_hash: d1,
+    }
+    var hdr = CguProductHeader.new(make_key(101u32), HydrateGroupId.primary, .native_sections);
+    hdr.wire.region1_offset = FLPROD_PAGE_ALIGN;
+    hdr.wire.region1_bytes = (hot_bytes.len() + cold_bytes.len()).as(u64);
+    hdr.wire.cgu_digest = d0;
+    hdr.wire.section_count = 2u16;
+    hdr.wire.export_count = 1u16;
+    hdr.ipra = IpraFnSummary.empty();
+    hdr.section_tocs.push(toc0);
+    hdr.section_tocs.push(toc1);
+    hdr.section_names.push(sec_hot);
+    hdr.section_names.push(sec_cold);
+    hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: sym_start,
+                section_idx: 0u16,
+                visibility: .global_export,
+                offset: 0u32,
+                size: hot_bytes.len().as(u32),
+                align: 16u32,
+            },
+        );
+
+    var b0 = Vec<u8>.new();
+    b0.extend_from_slice(hot_bytes.as_slice());
+    var b1 = Vec<u8>.new();
+    b1.extend_from_slice(cold_bytes.as_slice());
+    var secs = Vec<SectionBlob>.new();
+    secs.push(SectionBlob { toc: toc0, bytes: b0 });
+    secs.push(SectionBlob { toc: toc1, bytes: b1 });
+    var rvec = Vec<CompactReloc>.new();
+    rvec.extend_from_slice(relocs.as_slice());
+    let prod = CguProduct {
+        header: hdr,
+        payload: ProductPayload.native_sections {
+            sections: secs,
+            relocs: rvec,
+            debug_bytes: Vec<u8>.new(),
+        },
+    }
+
+    let raw = encode_flprod(prod.ref, strings.ref).unwrap();
+    let cfg = LinkConfig.default_exec();
+    let out_direct = link_path_parallel_products([prod.ref].as_slice(), strings.ref, cfg)! {
+        _ => std.panic.panic("direct link failed"),
+    }
+    let out_p2 = link_path_parallel([raw.as_slice()].as_slice(), strings.ref, cfg)! {
+        _ => std.panic.panic("p2 link failed"),
+    }
+    let out_p3 = link_path_streaming(
+        [raw.as_slice()].as_slice(),
+        strings.ref,
+        StreamingLinkConfig { link: cfg, mem_budget_bytes: 16384usize, max_chunk_bytes: 8192usize },
+    )! {
+        _ => std.panic.panic("p3 link failed"),
+    }
+
+    -- 3-way bit identity + dedicated `.text.cold` ELF section header
+    std.panic.assert_eq(out_direct.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_p3.elf.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_p2.layout.shdr_count, 10u16);
+    std.panic.assert_eq(out_p2.layout.text_cold_shndx, 4u16);
+    std.panic.assert_eq(out_p2.layout.shstrndx, 9u16);
+    std.panic.assert_eq(out_p2.layout.text_cold_size, cold_bytes.len().as(u64));
+    std
+        .panic
+        .assert_eq(
+            out_p2.layout.text_cold_file_off - out_p2.layout.text_file_off,
+            out_p2.layout.text_cold_vaddr - out_p2.layout.text_vaddr,
+        );
+
+    -- Verify `.text.cold` is isolated at least 64B after `.text` start
+    let cold_delta = out_p2.layout.text_cold_vaddr - out_p2.layout.text_vaddr;
+    std.panic.assert(cold_delta >= 64u64);
+    std.panic.assert_eq(cold_delta % 64u64, 0u64);
+
+    -- Verify patched rel32 displacements in BOTH directions!
+    let img = out_p2.bytes.as_slice();
+    let hot_off = out_p2.layout.text_file_off.as(usize);
+    let cold_off = out_p2.layout.text_cold_file_off.as(usize);
+    let fwd_disp = read_i32_le(img, hot_off + 2usize);
+    std.panic.assert_eq(fwd_disp, (cold_delta - 6u64).as(i32));
+    let bwd_disp = read_i32_le(img, cold_off + 5usize);
+    std.panic.assert_eq(bwd_disp, (6i64 - (cold_delta + 9u64).as(i64)).as(i32));
+
+    -- Verify ELF header shnum matches 10
+    std.panic.assert_eq(read_u16_le(img, 60usize), 10u16);
+}
+
+test ext_tsp_loop_weighted_clustering_groups_hot_call_chain_before_cold_setup {
+    -- Unit check on `compute_function_ext_tsp_order`: hot loop cluster (2 -> 3) must stay adjacent
+    -- and precede cold setup cluster (1 -> 4) right after entry (0).
+    let blocks =
+        [
+            LayoutBlock { id: 0u32, byte_len: 32u32, exec_weight: 4u32, is_cold: false, is_entry: true },
+            LayoutBlock { id: 1u32, byte_len: 128u32, exec_weight: 4u32, is_cold: false, is_entry: false },
+            LayoutBlock { id: 2u32, byte_len: 64u32, exec_weight: 64u32, is_cold: false, is_entry: false },
+            LayoutBlock { id: 3u32, byte_len: 64u32, exec_weight: 64u32, is_cold: false, is_entry: false },
+            LayoutBlock { id: 4u32, byte_len: 128u32, exec_weight: 4u32, is_cold: false, is_entry: false },
+        ];
+    let edges =
+        [
+            LayoutEdge { from: 0u32, to: 1u32, weight: 4u32 },
+            LayoutEdge { from: 0u32, to: 2u32, weight: 4096u32 },
+            LayoutEdge { from: 2u32, to: 3u32, weight: 4096u32 },
+            LayoutEdge { from: 1u32, to: 4u32, weight: 4u32 },
+        ];
+    let order = compute_function_ext_tsp_order(blocks.as_slice(), edges.as_slice()).unwrap();
+    std.panic.assert_eq(order.len(), 5usize);
+    std.panic.assert_eq(order.get(0usize).unwrap(), 0u32);
+    std.panic.assert_eq(order.get(1usize).unwrap(), 2u32);
+    std.panic.assert_eq(order.get(2usize).unwrap(), 3u32);
+
+    -- Full `compute_global_link_plan` integration: `_start` calls `setup` (weight 4) and
+    -- `hot_loop` (weight 4096); `hot_loop` calls `hot_leaf` (weight 4096) and `panic_cold` (`.text.cold`).
+    var strings = StringPool.new();
+    let stub = [0x90u8, 0xC3u8];
+    let big_setup =
+        [
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0x90u8,
+            0xC3u8,
+        ];
+    let bb_hot =
+        [
+            BbLayoutEntry {
+                section_idx: 0u16,
+                flags: 0u16,
+                rel_offset: 0u32,
+                byte_len: 2u32,
+                exec_weight: 64u32,
+            },
+        ];
+    let bb_setup =
+        [
+            BbLayoutEntry {
+                section_idx: 0u16,
+                flags: 0u16,
+                rel_offset: 0u32,
+                byte_len: 32u32,
+                exec_weight: 4u32,
+            },
+        ];
+    let start_edges =
+        [
+            BbEdgeSummary {
+                from_bb: 0u32,
+                to_target: DiskHandle.imported_at(0u32).unwrap(),
+                weight: 4u32,
+                kind: 1u8,
+                _pad: [0u8, 0u8, 0u8],
+            },
+            BbEdgeSummary {
+                from_bb: 0u32,
+                to_target: DiskHandle.imported_at(1u32).unwrap(),
+                weight: 4096u32,
+                kind: 1u8,
+                _pad: [0u8, 0u8, 0u8],
+            },
+        ];
+    let loop_edges =
+        [
+            BbEdgeSummary {
+                from_bb: 0u32,
+                to_target: DiskHandle.imported_at(0u32).unwrap(),
+                weight: 4096u32,
+                kind: 1u8,
+                _pad: [0u8, 0u8, 0u8],
+            },
+            BbEdgeSummary {
+                from_bb: 0u32,
+                to_target: DiskHandle.imported_at(1u32).unwrap(),
+                weight: 0u32,
+                kind: 1u8,
+                _pad: [0u8, 0u8, 0u8],
+            },
+        ];
+    let empty_rel = Slice<CompactReloc>.empty();
+    let empty_imp = Slice<str>.empty();
+    let empty_bb = Slice<BbLayoutEntry>.empty();
+    let empty_edge = Slice<BbEdgeSummary>.empty();
+    let empty_pp = Slice<PatchPointEntry>.empty();
+
+    let p_start =
+        build_single_sec_cgu(
+            strings.ref,
+            200u32,
+            "_start",
+            .text_hot,
+            stub.as_slice(),
+            ["setup_fn", "hot_loop"].as_slice(),
+            empty_rel,
+            IpraFnSummary.empty(),
+            bb_hot.as_slice(),
+            start_edges.as_slice(),
+            empty_pp,
+        );
+    let p_setup =
+        build_single_sec_cgu(
+            strings.ref,
+            201u32,
+            "setup_fn",
+            .text_hot,
+            big_setup.as_slice(),
+            empty_imp,
+            empty_rel,
+            IpraFnSummary.empty(),
+            bb_setup.as_slice(),
+            empty_edge,
+            empty_pp,
+        );
+    let p_loop =
+        build_single_sec_cgu(
+            strings.ref,
+            202u32,
+            "hot_loop",
+            .text_hot,
+            stub.as_slice(),
+            ["hot_leaf", "panic_cold"].as_slice(),
+            empty_rel,
+            IpraFnSummary.empty(),
+            bb_hot.as_slice(),
+            loop_edges.as_slice(),
+            empty_pp,
+        );
+    let p_leaf =
+        build_single_sec_cgu(
+            strings.ref,
+            203u32,
+            "hot_leaf",
+            .text_hot,
+            stub.as_slice(),
+            empty_imp,
+            empty_rel,
+            IpraFnSummary.empty(),
+            bb_hot.as_slice(),
+            empty_edge,
+            empty_pp,
+        );
+    let p_cold =
+        build_single_sec_cgu(
+            strings.ref,
+            204u32,
+            "panic_cold",
+            .text_cold,
+            stub.as_slice(),
+            empty_imp,
+            empty_rel,
+            IpraFnSummary.empty(),
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+
+    let hdrs =
+        [p_start.header.ref, p_setup.header.ref, p_loop.header.ref, p_leaf.header.ref, p_cold.header.ref];
+    let plan = compute_global_link_plan(hdrs.as_slice(), strings.ref, LinkConfig.default_exec())! {
+        _ => std.panic.panic("plan failed"),
+    }
+    let va_start = plan.placed_sections.get(0usize).unwrap().vaddr;
+    let va_setup = plan.placed_sections.get(1usize).unwrap().vaddr;
+    let va_loop = plan.placed_sections.get(2usize).unwrap().vaddr;
+    let va_leaf = plan.placed_sections.get(3usize).unwrap().vaddr;
+    let va_cold = plan.placed_sections.get(4usize).unwrap().vaddr;
+
+    std.panic.assert_eq(va_start, plan.elf_layout.text_vaddr);
+
+    -- `hot_loop` and `hot_leaf` must be clustered immediately after `_start`, BEFORE `setup_fn`!
+    std.panic.assert(va_loop < va_setup);
+    std.panic.assert(va_leaf < va_setup);
+    std.panic.assert(va_cold >= plan.elf_layout.text_cold_vaddr);
+    std.panic.assert(va_cold > va_setup);
+}
+
+test ipra_end_to_end_elides_caller_save_restore_pair_and_guards_rt_primitives {
+    var strings = StringPool.new();
+
+    -- Caller (`_start`):
+    --   [0..4):  4B fake GPR r8 save (`4C 89 45 F8`)
+    --   [4..9):  5B fake VEC xmm2 save (`C5 FA 7F 55 E0`)
+    --   [9..14): 5B `call mid` (`E8 00 00 00 00`, reloc at 10)
+    --   [14..18): 4B fake GPR r8 restore (`4C 8B 45 F8`)
+    --   [18..23): 5B fake VEC xmm2 restore (`C5 FA 6F 55 E0`)
+    --   [23]:    `ret` (`C3`)
+    let caller_code =
+        [
+            0x4Cu8,
+            0x89u8,
+            0x45u8,
+            0xF8u8,
+            0xC5u8,
+            0xFAu8,
+            0x7Fu8,
+            0x55u8,
+            0xE0u8,
+            0xE8u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x4Cu8,
+            0x8Bu8,
+            0x45u8,
+            0xF8u8,
+            0xC5u8,
+            0xFAu8,
+            0x6Fu8,
+            0x55u8,
+            0xE0u8,
+            0xC3u8,
+        ];
+    let caller_relocs =
+        [
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_PLT32,
+                _pad0: 0u8,
+                offset: 10u32,
+                target: DiskHandle.imported_at(0u32).unwrap(),
+                addend: -4i32,
+            },
+        ];
+    let caller_patches =
+        [
+            PatchPointEntry {
+                section_idx: 0u16,
+                reg_id: 8u8,
+                patch_kind: 0u8,
+                offset: 0u32,
+                byte_len: 4u16,
+                frame_delta_bytes: 8u16,
+                _pad0: 0u32,
+            },
+            PatchPointEntry {
+                section_idx: 0u16,
+                reg_id: 2u8,
+                patch_kind: 2u8,
+                offset: 4u32,
+                byte_len: 5u16,
+                frame_delta_bytes: 16u16,
+                _pad0: 0u32,
+            },
+            PatchPointEntry {
+                section_idx: 0u16,
+                reg_id: 8u8,
+                patch_kind: 0u8,
+                offset: 14u32,
+                byte_len: 4u16,
+                frame_delta_bytes: 0u16,
+                _pad0: 0u32,
+            },
+            PatchPointEntry {
+                section_idx: 0u16,
+                reg_id: 2u8,
+                patch_kind: 2u8,
+                offset: 18u32,
+                byte_len: 5u16,
+                frame_delta_bytes: 0u16,
+                _pad0: 0u32,
+            },
+        ];
+    var caller_ipra = IpraFnSummary.empty();
+    caller_ipra.gpr_clobber_mask = 0x0101u16; -- rax, r8
+    caller_ipra.vec_clobber_mask = 0x0004u16; -- xmm2
+    caller_ipra.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_HAS_CERTIFIED_BOUND);
+    caller_ipra.actual_frame_bytes = 64u32;
+    caller_ipra.certified_bound_bytes = 64u32;
+
+    -- `mid`: calls `leaf`, own clobber = `rax | rdi` (0x0081), zero vec clobbers
+    let mid_code = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+    let mid_relocs =
+        [
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_PLT32,
+                _pad0: 0u8,
+                offset: 1u32,
+                target: DiskHandle.imported_at(0u32).unwrap(),
+                addend: -4i32,
+            },
+        ];
+    var mid_ipra = IpraFnSummary.empty();
+    mid_ipra.gpr_clobber_mask = 0x0081u16;
+    mid_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    mid_ipra.actual_frame_bytes = 16u32;
+
+    -- `leaf`: clobbers only `rax` (0x0001), zero vec clobbers
+    let leaf_code = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+    var leaf_ipra = IpraFnSummary.empty();
+    leaf_ipra.gpr_clobber_mask = 0x0001u16;
+    leaf_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+
+    let empty_bb = Slice<BbLayoutEntry>.empty();
+    let empty_edge = Slice<BbEdgeSummary>.empty();
+    let empty_pp = Slice<PatchPointEntry>.empty();
+    let p_caller =
+        build_single_sec_cgu(
+            strings.ref,
+            300u32,
+            "_start",
+            .text_hot,
+            caller_code.as_slice(),
+            ["mid_fn"].as_slice(),
+            caller_relocs.as_slice(),
+            caller_ipra,
+            empty_bb,
+            empty_edge,
+            caller_patches.as_slice(),
+        );
+    let p_mid =
+        build_single_sec_cgu(
+            strings.ref,
+            301u32,
+            "mid_fn",
+            .text_hot,
+            mid_code.as_slice(),
+            ["leaf_fn"].as_slice(),
+            mid_relocs.as_slice(),
+            mid_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+    let p_leaf =
+        build_single_sec_cgu(
+            strings.ref,
+            302u32,
+            "leaf_fn",
+            .text_hot,
+            leaf_code.as_slice(),
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            leaf_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+        );
+
+    let out = link_path_parallel_products(
+        [p_caller.ref, p_mid.ref, p_leaf.ref].as_slice(),
+        strings.ref,
+        LinkConfig.default_exec(),
+    )! {
+        _ => std.panic.panic("ipra link failed"),
+    }
+
+    -- Both GPR save/restore (8B) and VEC save/restore (16B) must be NOP-elided!
+    std.panic.assert_eq(out.ipra_saved_bytes, 24u64);
+    let t = out.layout.text_file_off.as(usize);
+    let b = out.bytes.as_slice();
+
+    -- [0..4): 4B NOP `0F 1F 40 00`
+    std.panic.assert_eq(b[t].*, 0x0Fu8);
+    std.panic.assert_eq(b[t + 1usize].*, 0x1Fu8);
+    std.panic.assert_eq(b[t + 2usize].*, 0x40u8);
+    std.panic.assert_eq(b[t + 3usize].*, 0x00u8);
+
+    -- [4..9): 5B NOP `0F 1F 44 00 00`
+    std.panic.assert_eq(b[t + 4usize].*, 0x0Fu8);
+    std.panic.assert_eq(b[t + 5usize].*, 0x1Fu8);
+    std.panic.assert_eq(b[t + 6usize].*, 0x44u8);
+
+    -- [14..18): 4B NOP `0F 1F 40 00` (restore half with frame_delta_bytes == 0!)
+    std.panic.assert_eq(b[t + 14usize].*, 0x0Fu8);
+    std.panic.assert_eq(b[t + 15usize].*, 0x1Fu8);
+    std.panic.assert_eq(b[t + 16usize].*, 0x40u8);
+
+    -- [18..23): 5B NOP `0F 1F 44 00 00` (vec restore half with frame_delta_bytes == 0!)
+    std.panic.assert_eq(b[t + 18usize].*, 0x0Fu8);
+    std.panic.assert_eq(b[t + 19usize].*, 0x1Fu8);
+    std.panic.assert_eq(b[t + 20usize].*, 0x44u8);
+
+    -- Soundness negative check: unannotated `rt_primitive` stub (`gpr_clobber_mask == 0`)
+    -- MUST be treated conservatively as clobbering all SysV caller-saved GPRs and VECs!
+    var rt_ipra = IpraFnSummary.empty();
+    rt_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    let p_rt =
+        build_single_sec_cgu(
+            strings.ref,
+            303u32,
+            "leaf_fn",
+            .text_hot,
+            leaf_code.as_slice(),
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            rt_ipra,
+            empty_bb,
+            empty_edge,
+            empty_pp,
+            .role = EntryRole.rt_primitive,
+        );
+    let out_rt = link_path_parallel_products(
+        [p_caller.ref, p_mid.ref, p_rt.ref].as_slice(),
+        strings.ref,
+        LinkConfig.default_exec(),
+    )! {
+        _ => std.panic.panic("ipra rt guard link failed"),
+    }
+    std.panic.assert_eq(out_rt.ipra_saved_bytes, 0u64);
+    let t2 = out_rt.layout.text_file_off.as(usize);
+    std.panic.assert_eq(out_rt.bytes.get(t2).unwrap(), 0x4Cu8);
+    std.panic.assert_eq(out_rt.bytes.get(t2 + 14usize).unwrap(), 0x4Cu8);
+}

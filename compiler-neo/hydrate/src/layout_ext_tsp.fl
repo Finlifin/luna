@@ -16,6 +16,7 @@ pub const EXT_TSP_SCORE_SCALE: i64 = 10000i64; -- W_ft = 1.0 -> 10000; W_fwd/W_b
 pub const EXT_TSP_FT_WEIGHT: i64 = 10000i64;
 pub const EXT_TSP_JUMP_WEIGHT: i64 = 1000i64;
 pub const EXT_TSP_MAX_SPLIT_LEN: usize = 64usize;
+pub const EXT_TSP_MAX_CLUSTER_BYTES: u64 = 32768u64; -- 32 KiB L1 I-cache cluster budget
 
 pub struct LayoutBlock {
     pub id: u32,
@@ -335,6 +336,238 @@ pub fn compute_ext_tsp_layout(
 
     let final_score = score_block_order(hot_order.as_slice(), blocks, edges)!;
     ExtTspLayoutResult { hot_order: hot_order, cold_order: cold_order, score: final_score }
+}
+
+{-
+    Scalable O(E log E + V log V) deterministic inter-function `Ext-TSP` / C3 call-affinity
+    clustering for whole-program `.text` layout (safe for 10,000+ CGU binaries).
+
+    1. Aggregates parallel directed call edges `(u -> v, weight)`, excluding self-loops and
+       zero-weight edges, and sorts them deterministically by `(weight desc, from asc, to asc)`.
+    2. Greedily merges function chains along hottest edges within the 32 KiB L1i cluster budget,
+       choosing `cu · cv` vs `cv · cu` using `ext_tsp_edge_score` while keeping the entry chain
+       pinned at head.
+    3. Orders final clusters with the entry cluster first, followed by descending execution
+       density (`total_weight / max(total_bytes, 1)`) and deterministic lowest-ID tie-breaking.
+-}
+pub fn compute_function_ext_tsp_order(
+    blocks: Slice<LayoutBlock>,
+    edges: Slice<LayoutEdge>,
+) -> !AllocErr Vec<u32> {
+    let n = blocks.len();
+    var out = Vec<u32>.try_with_capacity(n)!;
+    return out while n == 0usize;
+
+    -- 1. Aggregate parallel edges `(from -> to)` deterministically.
+    var raw_edges = Vec<LayoutEdge>.try_with_capacity(edges.len())!;
+    for i in 0usize..edges.len() {
+        let e = edges[i].*;
+        continue while e.weight == 0u32 or e.from == e.to;
+        continue while e.from.as(usize) >= n or e.to.as(usize) >= n;
+        raw_edges.try_push(e)!;
+    }
+    raw_edges.as_slice().sort_unstable_by(|a, b| {
+        let cf = a.from.*.cmp(b.from);
+        if cf matches .equal { a.to.*.cmp(b.to) } else { cf }
+    });
+    var agg = Vec<LayoutEdge>.try_with_capacity(raw_edges.len())!;
+    for i in 0usize..raw_edges.len() {
+        let e = raw_edges.get(i).unwrap();
+        if not agg.is_empty() {
+            let last_idx = agg.len() - 1usize;
+            var prev = agg.get(last_idx).unwrap();
+            if prev.from == e.from and prev.to == e.to {
+                prev.weight = prev.weight.saturating_add(e.weight);
+                agg.set(last_idx, prev);
+                continue;
+            }
+        }
+        agg.try_push(e)!;
+    }
+
+    -- Accumulate node incident weights so hot callees have high cluster density even if their
+    -- own local BB weight is small.
+    var node_weight = Vec<u64>.try_with_capacity(n)!;
+    var node_bytes = Vec<u64>.try_with_capacity(n)!;
+    var node_chain = Vec<usize>.try_with_capacity(n)!;
+    var node_off = Vec<u64>.try_with_capacity(n)!;
+    var next_node = Vec<usize>.try_with_capacity(n)!;
+    var chain_head = Vec<usize>.try_with_capacity(n)!;
+    var chain_tail = Vec<usize>.try_with_capacity(n)!;
+    var chain_bytes = Vec<u64>.try_with_capacity(n)!;
+    var chain_weight = Vec<u64>.try_with_capacity(n)!;
+    var chain_has_entry = Vec<bool>.try_with_capacity(n)!;
+    var chain_alive = Vec<bool>.try_with_capacity(n)!;
+
+    for i in 0usize..n {
+        let b = blocks[i].*;
+        let w = b.exec_weight.max(1u32).as(u64);
+        let blen = b.byte_len.as(u64);
+        node_weight.try_push(w)!;
+        node_bytes.try_push(blen)!;
+        node_chain.try_push(i)!;
+        node_off.try_push(0u64)!;
+        next_node.try_push(n)!;
+        chain_head.try_push(i)!;
+        chain_tail.try_push(i)!;
+        chain_bytes.try_push(blen)!;
+        chain_weight.try_push(w)!;
+        chain_has_entry.try_push(b.is_entry)!;
+        chain_alive.try_push(true)!;
+    }
+
+    for i in 0usize..agg.len() {
+        let e = agg.get(i).unwrap();
+        let u = e.from.as(usize);
+        let v = e.to.as(usize);
+        let w = e.weight.as(u64);
+        let nu = node_weight.get(u).unwrap().saturating_add(w);
+        let nv = node_weight.get(v).unwrap().saturating_add(w);
+        node_weight.set(u, nu);
+        node_weight.set(v, nv);
+        chain_weight.set(u, nu);
+        chain_weight.set(v, nv);
+    }
+
+    -- Build a fast lookup for reverse edge weights `(v -> u)` before sorting by weight desc.
+    var sorted_edges = Vec<LayoutEdge>.try_with_capacity(agg.len())!;
+    for i in 0usize..agg.len() {
+        sorted_edges.try_push(agg.get(i).unwrap())!;
+    }
+    sorted_edges.as_slice().sort_unstable_by(|a, b| {
+        let cw = b.weight.*.cmp(a.weight);
+        if not (cw matches .equal) { return cw; }
+        let cf = a.from.*.cmp(b.from);
+        if cf matches .equal { a.to.*.cmp(b.to) } else { cf }
+    });
+
+    -- 2. Greedy Ext-TSP / C3 chain merging along hottest call edges.
+    for ei in 0usize..sorted_edges.len() {
+        let e = sorted_edges.get(ei).unwrap();
+        let u = e.from.as(usize);
+        let v = e.to.as(usize);
+        let cu = node_chain.get(u).unwrap();
+        let cv = node_chain.get(v).unwrap();
+        continue while cu == cv;
+
+        let bytes_u = chain_bytes.get(cu).unwrap();
+        let bytes_v = chain_bytes.get(cv).unwrap();
+        let combined = bytes_u.saturating_add(bytes_v);
+        continue while combined > EXT_TSP_MAX_CLUSTER_BYTES
+            and bytes_u > 0u64 and bytes_v > 0u64;
+
+        let u_entry = chain_has_entry.get(cu).unwrap();
+        let v_entry = chain_has_entry.get(cv).unwrap();
+
+        -- Binary search reverse edge `v -> u` in `agg` (sorted by `(from, to)`).
+        var rev_w = 0u32;
+        var lo = 0usize;
+        var hi = agg.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let me = agg.get(mid).unwrap();
+            if me.from == e.to and me.to == e.from {
+                rev_w = me.weight;
+                break;
+            } else if me.from < e.to or (me.from == e.to and me.to < e.from) {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+
+        -- Evaluate both orientations: `cu · cv` vs `cv · cu` via `ext_tsp_edge_score`.
+        let off_u = node_off.get(u).unwrap();
+        let off_v = node_off.get(v).unwrap();
+        let len_u = node_bytes.get(u).unwrap();
+        let len_v = node_bytes.get(v).unwrap();
+
+        let dist_uv_fwd = (bytes_u + off_v).as(i64) - (off_u + len_u).as(i64);
+        let dist_vu_fwd = off_u.as(i64) - (bytes_u + off_v + len_v).as(i64);
+        let score_uv = ext_tsp_edge_score(e.weight, dist_uv_fwd) + ext_tsp_edge_score(rev_w, dist_vu_fwd);
+
+        let dist_uv_bwd = off_v.as(i64) - (bytes_v + off_u + len_u).as(i64);
+        let dist_vu_bwd = (bytes_v + off_u).as(i64) - (off_v + len_v).as(i64);
+        let score_vu = ext_tsp_edge_score(e.weight, dist_uv_bwd) + ext_tsp_edge_score(rev_w, dist_vu_bwd);
+
+        let (first, second) = when {
+            u_entry => (cu, cv),
+            v_entry => (cv, cu),
+            score_vu > score_uv => (cv, cu),
+            else => (cu, cv),
+        }
+
+        let first_bytes = chain_bytes.get(first).unwrap();
+        let second_bytes = chain_bytes.get(second).unwrap();
+        let second_weight = chain_weight.get(second).unwrap();
+        let second_head = chain_head.get(second).unwrap();
+        let second_tail = chain_tail.get(second).unwrap();
+        let first_tail = chain_tail.get(first).unwrap();
+
+        -- Splice `second` onto the tail of `first` and rebase its member offsets.
+        next_node.set(first_tail, second_head);
+        var cur = second_head;
+        while cur < n {
+            node_chain.set(cur, first);
+            node_off.set(cur, node_off.get(cur).unwrap().saturating_add(first_bytes));
+            cur = next_node.get(cur).unwrap();
+        }
+        chain_tail.set(first, second_tail);
+        chain_bytes.set(first, first_bytes.saturating_add(second_bytes));
+        chain_weight.set(first, chain_weight.get(first).unwrap().saturating_add(second_weight));
+        chain_has_entry.set(first, chain_has_entry.get(first).unwrap() or chain_has_entry.get(second).unwrap());
+        chain_alive.set(second, false);
+    }
+
+    -- 3. Sort live clusters: entry first, then descending execution density (weight / bytes),
+    --    then lowest head ID for 100% determinism.
+    var live = Vec<usize>.try_with_capacity(n)!;
+    for c in 0usize..n {
+        if chain_alive.get(c).unwrap() {
+            live.try_push(c)!;
+        }
+    }
+    let has_entry_s = chain_has_entry.as_slice();
+    let bytes_s = chain_bytes.as_slice();
+    let weight_s = chain_weight.as_slice();
+    let head_s = chain_head.as_slice();
+    live.as_slice().sort_unstable_by(|a, b| {
+        let ca = a.*;
+        let cb = b.*;
+        let ea = has_entry_s[ca].*;
+        let eb = has_entry_s[cb].*;
+        if ea and not eb { return .less; }
+        if eb and not ea { return .greater; }
+        let da = bytes_s[ca].*.max(1u64);
+        let db = bytes_s[cb].*.max(1u64);
+        let wa = weight_s[ca].*;
+        let wb = weight_s[cb].*;
+        -- Compare density `wb / db` vs `wa / da` safely without u64 overflow:
+        -- compare integer quotient first, then remainder cross-product.
+        let qa = wa / da;
+        let qb = wb / db;
+        if qb != qa { return qb.cmp(qa.ref); }
+        let ra = wa % da;
+        let rb = wb % db;
+        -- Scale down remainders if needed to prevent multiplication overflow.
+        let shift = if da > 0xFFFF_FFFFu64 or db > 0xFFFF_FFFFu64 { 32u32 } else { 0u32 }
+        let lhs = rb.wrapping_shr(shift).saturating_mul(da.wrapping_shr(shift));
+        let rhs = ra.wrapping_shr(shift).saturating_mul(db.wrapping_shr(shift));
+        if lhs != rhs { return lhs.cmp(rhs.ref); }
+        let ha = blocks[head_s[ca].*].*.id;
+        let hb = blocks[head_s[cb].*].*.id;
+        ha.cmp(hb.ref)
+    });
+
+    for li in 0usize..live.len() {
+        let c = live.get(li).unwrap();
+        var cur = chain_head.get(c).unwrap();
+        while cur < n {
+            out.try_push(blocks[cur].*.id)!;
+            cur = next_node.get(cur).unwrap();
+        }
+    }
+    out
 }
 
 {-

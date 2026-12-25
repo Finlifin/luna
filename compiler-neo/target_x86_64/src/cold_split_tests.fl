@@ -1,0 +1,533 @@
+use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use guard_sink.try_sink_frame_addresses;
+use isa.IsaFeatureMask;
+use isel.X86MachOp;
+use luna_base.{DiskHandle, SymId}
+use luna_mach_ir.{
+    EditMove,
+    MachBlockId,
+    MachFunc,
+    MachInstFlags,
+    MachInstId,
+    MachOperand,
+    MachSymId,
+    PReg,
+    PhysLoc,
+    RegTargetConfig,
+    SpillSlotDesc,
+    SpillSlotKind,
+    VReg,
+}
+use luna_pipeline.{HydrateGroupId, IPRA_FLAG_INDIRECT_CALL, SectionKind}
+use std.prelude.*;
+use tests.make_test_cgu_key;
+
+test cold_materialization_sinks_into_cold_block_only {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    let hot = f.add_block(.exec_weight = 16u32).unwrap();
+    let cold = f.add_block(.exec_weight = 1u32, .is_cold = true).unwrap();
+
+    let cond_v = f.new_vreg(.gpr64).unwrap();
+    let msg_ptr = f.new_vreg(.gpr64).unwrap();
+    let msg_len = f.new_vreg(.gpr64).unwrap();
+    let hot_val = f.new_vreg(.gpr64).unwrap();
+    let res = f.new_vreg(.gpr64).unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+
+    let lea_msg =
+        f
+            .push_inst(
+                X86MachOp.lea_rip_sym.code(),
+                [MachOperand.def_reg(msg_ptr, .gpr64), MachOperand.symbol_ref(MachSymId.new(0u32).unwrap())]
+                    .as_slice(),
+            )
+            .unwrap();
+    let mov_len =
+        f
+            .push_inst(
+                X86MachOp.mov_ri32.code(),
+                [MachOperand.def_reg(msg_len, .gpr64), MachOperand.imm_i32(24i32)].as_slice(),
+            )
+            .unwrap();
+    let mov_hot =
+        f
+            .push_inst(
+                X86MachOp.mov_ri32.code(),
+                [MachOperand.def_reg(hot_val, .gpr64), MachOperand.imm_i32(7i32)].as_slice(),
+            )
+            .unwrap();
+    var cmp_f = MachInstFlags.empty();
+    cmp_f.defs_flags = true;
+    let check =
+        f
+            .push_inst(
+                X86MachOp.test_rr64.code(),
+                [MachOperand.use_reg(cond_v, .gpr64), MachOperand.use_reg(cond_v, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    var cond = term;
+    cond.uses_flags = true;
+    let br =
+        f
+            .push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(cold)].as_slice(), .flags = cond)
+            .unwrap();
+    let jmp_hot =
+        f
+            .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(hot)].as_slice(), .flags = term)
+            .unwrap();
+
+    let hot_use =
+        f
+            .push_inst(
+                X86MachOp.test_rr64.code(),
+                [MachOperand.use_reg(hot_val, .gpr64), MachOperand.use_reg(hot_val, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    let ret_hot = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+
+    var call_f = MachInstFlags.empty();
+    call_f.is_call = true;
+    call_f.has_side_effect = true;
+    let panic_call =
+        f
+            .push_inst(
+                X86MachOp.call_sym.code(),
+                [
+                    MachOperand.fixed_def_reg(res, .gpr64, rax),
+                    MachOperand.symbol_ref(MachSymId.new(1u32).unwrap()),
+                    MachOperand.use_reg(msg_ptr, .gpr64),
+                    MachOperand.use_reg(msg_len, .gpr64),
+                ]
+                    .as_slice(),
+                .flags = call_f,
+            )
+            .unwrap();
+    let trap = f.push_inst(X86MachOp.ud2.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f
+        .set_block_contents(
+            entry,
+            [lea_msg, mov_len, mov_hot, check, br, jmp_hot].as_slice(),
+            [cond_v].as_slice(),
+            [cold, hot].as_slice(),
+            blocks,
+            regs,
+        )
+        .unwrap();
+    f
+        .set_block_contents(hot, [hot_use, ret_hot].as_slice(), regs, blocks, [entry].as_slice(), regs)
+        .unwrap();
+    f
+        .set_block_contents(cold, [panic_call, trap].as_slice(), regs, blocks, [entry].as_slice(), regs)
+        .unwrap();
+
+    let moved = try_sink_frame_addresses(f.ref)! {
+        _ => std.panic.panic("cold sink failed"),
+    }
+    std.panic.assert(moved);
+
+    -- `lea_msg` and `mov_len` moved to `cold`; `mov_hot` stays in `entry`.
+    std.panic.assert_eq(f.block_inst_slice(entry).len(), 4usize);
+    std.panic.assert_eq(f.block_inst_slice(entry)[0usize].*, mov_hot);
+    std.panic.assert_eq(f.block_inst_slice(cold).len(), 4usize);
+    std.panic.assert_eq(f.block_inst_slice(cold)[2usize].*, panic_call);
+    let again = try_sink_frame_addresses(f.ref)! {
+        _ => std.panic.panic("cold sink repeat failed"),
+    }
+    std.panic.assert(not again);
+}
+
+test cold_block_splitting_emits_text_cold_section_and_pc32_relocs {
+    -- Test both trap-ending cold path and cold slow-path that jumps back to hot continuation.
+    for rejoin_hot in [false, true] {
+        var f = MachFunc.new(SymId.empty);
+        let entry = f.add_block(.exec_weight = 64u32, .loop_depth = 2u16).unwrap();
+        let cold = f.add_block(.exec_weight = 1u32, .is_cold = true).unwrap();
+        let hot = f.add_block(.exec_weight = 64u32, .loop_depth = 2u16).unwrap();
+
+        let x = f.new_vreg(.gpr64).unwrap();
+        let r_rdi = f.new_vreg(.gpr64).unwrap();
+        let r_rsi = f.new_vreg(.gpr64).unwrap();
+        let r_rdx = f.new_vreg(.gpr64).unwrap();
+        let r_ret = f.new_vreg(.gpr64).unwrap();
+        let r_hot_ret = f.new_vreg(.gpr64).unwrap();
+        let rax = PReg.gp(0u8).unwrap();
+        let rdi = PReg.gp(7u8).unwrap();
+        let rsi = PReg.gp(6u8).unwrap();
+        let rdx = PReg.gp(2u8).unwrap();
+        f.assign_vreg(x, PhysLoc.from_reg(rax)).unwrap();
+        f.assign_vreg(r_rdi, PhysLoc.from_reg(rdi)).unwrap();
+        f.assign_vreg(r_rsi, PhysLoc.from_reg(rsi)).unwrap();
+        f.assign_vreg(r_rdx, PhysLoc.from_reg(rdx)).unwrap();
+        f.assign_vreg(r_ret, PhysLoc.from_reg(rax)).unwrap();
+        f.assign_vreg(r_hot_ret, PhysLoc.from_reg(rax)).unwrap();
+
+        var cmp_f = MachInstFlags.empty();
+        cmp_f.defs_flags = true;
+        let check =
+            f
+                .push_inst(
+                    X86MachOp.test_rr64.code(),
+                    [MachOperand.use_reg(x, .gpr64), MachOperand.use_reg(x, .gpr64)].as_slice(),
+                    .flags = cmp_f,
+                )
+                .unwrap();
+        var term = MachInstFlags.empty();
+        term.is_terminator = true;
+        var cond = term;
+        cond.uses_flags = true;
+        let br =
+            f
+                .push_inst(
+                    X86MachOp.jcc_z.code(),
+                    [MachOperand.branch_target(cold)].as_slice(),
+                    .flags = cond,
+                )
+                .unwrap();
+        let jmp_hot =
+            f
+                .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(hot)].as_slice(), .flags = term)
+                .unwrap();
+
+        var call_f = MachInstFlags.empty();
+        call_f.is_call = true;
+        call_f.has_side_effect = true;
+
+        -- Cold block >= 24 bytes: lea_rip_sym (7B) + mov_ri32 (5B) + mov_ri32 (5B) + call_sym (5B) + ud2/jmp (2-5B)
+        let c_lea =
+            f
+                .push_inst(
+                    X86MachOp.lea_rip_sym.code(),
+                    [
+                        MachOperand.def_reg(r_rdi, .gpr64),
+                        MachOperand.symbol_ref(MachSymId.new(0u32).unwrap()),
+                    ]
+                        .as_slice(),
+                )
+                .unwrap();
+        let c_len =
+            f
+                .push_inst(
+                    X86MachOp.mov_ri32.code(),
+                    [MachOperand.def_reg(r_rsi, .gpr64), MachOperand.imm_i32(42i32)].as_slice(),
+                )
+                .unwrap();
+        let c_line =
+            f
+                .push_inst(
+                    X86MachOp.mov_ri32.code(),
+                    [MachOperand.def_reg(r_rdx, .gpr64), MachOperand.imm_i32(128i32)].as_slice(),
+                )
+                .unwrap();
+        let c_call =
+            f
+                .push_inst(
+                    X86MachOp.call_sym.code(),
+                    [
+                        MachOperand.fixed_def_reg(r_ret, .gpr64, rax),
+                        MachOperand.symbol_ref(MachSymId.new(1u32).unwrap()),
+                    ]
+                        .as_slice(),
+                    .flags = call_f,
+                )
+                .unwrap();
+        let c_end = if rejoin_hot {
+            f
+                .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(hot)].as_slice(), .flags = term)
+                .unwrap()
+        } else {
+            f.push_inst(X86MachOp.ud2.code(), Slice<MachOperand>.empty(), .flags = term).unwrap()
+        }
+
+        let h_call =
+            f
+                .push_inst(
+                    X86MachOp.call_sym.code(),
+                    [
+                        MachOperand.fixed_def_reg(r_hot_ret, .gpr64, rax),
+                        MachOperand.symbol_ref(MachSymId.new(2u32).unwrap()),
+                    ]
+                        .as_slice(),
+                    .flags = call_f,
+                )
+                .unwrap();
+        let h_ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f
+            .set_block_contents(
+                entry,
+                [check, br, jmp_hot].as_slice(),
+                regs,
+                [cold, hot].as_slice(),
+                blocks,
+                regs,
+            )
+            .unwrap();
+        let cold_succs = [hot];
+        f
+            .set_block_contents(
+                cold,
+                [c_lea, c_len, c_line, c_call, c_end].as_slice(),
+                regs,
+                if rejoin_hot { cold_succs.as_slice() } else { blocks },
+                [entry].as_slice(),
+                regs,
+            )
+            .unwrap();
+        let hot_preds_rejoin = [entry, cold];
+        let hot_preds_entry = [entry];
+        f
+            .set_block_contents(
+                hot,
+                [h_call, h_ret].as_slice(),
+                regs,
+                blocks,
+                if rejoin_hot { hot_preds_rejoin.as_slice() } else { hot_preds_entry.as_slice() },
+                regs,
+            )
+            .unwrap();
+
+        let out =
+            emit_mach_func_x86(
+                f.ref,
+                EmitMachConfig {
+                    key: make_test_cgu_key(),
+                    hydrate_group: HydrateGroupId.primary,
+                    target: RegTargetConfig.x86_64_flurry_fast(),
+                    features: IsaFeatureMask.x86_64_v3(),
+                },
+            )
+                .unwrap();
+
+        std.panic.assert_eq(out.product.header.section_tocs.len(), 2usize);
+        std
+            .panic
+            .assert_eq(out.product.header.section_tocs.get(0usize).unwrap().kind, SectionKind.text_hot);
+        std
+            .panic
+            .assert_eq(out.product.header.section_tocs.get(1usize).unwrap().kind, SectionKind.text_cold);
+
+        let r_entry = out.product.header.bb_layout.get(entry.index()).unwrap();
+        let r_cold = out.product.header.bb_layout.get(cold.index()).unwrap();
+        let r_hot = out.product.header.bb_layout.get(hot.index()).unwrap();
+        std.panic.assert_eq(r_entry.section_idx, 0u16);
+        std.panic.assert_eq(r_hot.section_idx, 0u16);
+        std.panic.assert_eq(r_cold.section_idx, 1u16);
+        std.panic.assert_eq(r_entry.rel_offset + r_entry.byte_len, r_hot.rel_offset);
+
+        let .native_sections { sections, relocs, ... } = out.product.payload.ref else {
+            std.panic.panic("expected native_sections");
+        }
+        std.panic.assert_eq(sections.len(), 2usize);
+        std
+            .panic
+            .assert_eq(
+                out.product.header.exports.get(0usize).unwrap().size,
+                sections[0usize].bytes.len().as(u32),
+            );
+
+        var saw_hot_to_cold = false;
+        var saw_cold_to_hot = false;
+        let hot_bytes = sections[0usize].bytes.as_slice();
+        let cold_bytes = sections[1usize].bytes.as_slice();
+        for ri in 0usize..relocs.len() {
+            let rel = relocs.get(ri).unwrap();
+            if rel.section_idx == 0u16 and rel.target == DiskHandle.local_at(1u32).unwrap() {
+                std.panic.assert_eq(rel.kind, 2u8); -- R_X86_64_PC32
+                std.panic.assert_eq(rel.addend, r_cold.rel_offset.as(i32) - 4i32);
+                let off = rel.offset.as(usize);
+                std.panic.assert_eq(hot_bytes[off - 2usize].*, 0x0Fu8);
+                std.panic.assert_eq(hot_bytes[off - 1usize].*, 0x84u8); -- jz rel32
+                saw_hot_to_cold = true;
+            }
+            if rel.section_idx == 1u16 and rel.target == DiskHandle.local_at(0u32).unwrap() {
+                std.panic.assert_eq(rel.kind, 2u8); -- R_X86_64_PC32
+                std.panic.assert_eq(rel.addend, r_hot.rel_offset.as(i32) - 4i32);
+                let off = rel.offset.as(usize);
+                std.panic.assert_eq(cold_bytes[off - 1usize].*, 0xE9u8); -- jmp rel32
+                saw_cold_to_hot = true;
+            }
+        }
+        std.panic.assert(saw_hot_to_cold);
+        std.panic.assert_eq(saw_cold_to_hot, rejoin_hot);
+
+        -- Verify loop-weighted imported call edge is emitted for hot call (sym 2) and NOT for cold call (sym 1).
+        var saw_hot_call_edge = false;
+        var saw_cold_call_edge = false;
+        for ei in 0usize..out.product.header.bb_edges.len() {
+            let e = out.product.header.bb_edges.get(ei).unwrap();
+            if e.to_target is .imported { index } do {
+                let idx = index.as(u32);
+                if idx == 2u32 {
+                    std.panic.assert(e.weight >= 4096u32);
+                    saw_hot_call_edge = true;
+                }
+                if idx == 1u32 {
+                    saw_cold_call_edge = true;
+                }
+            }
+        }
+        std.panic.assert(saw_hot_call_edge);
+        std.panic.assert(not saw_cold_call_edge);
+    }
+}
+
+test direct_call_split_emits_balanced_ipra_patch_points_and_precise_clobbers {
+    var f = MachFunc.new(SymId.empty);
+    f.call_conv = .flurry_fast;
+    let entry = f.add_block().unwrap();
+    let slot =
+        f
+            .add_spill_slot(
+                SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: SpillSlotKind.spill },
+            )
+            .unwrap();
+
+    let v_keep = f.new_vreg(.gpr64).unwrap();
+    let v_saved = f.new_vreg(.gpr64).unwrap();
+    let v_res = f.new_vreg(.gpr64).unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+    let rbx = PReg.gp(3u8).unwrap();
+    let r8 = PReg.gp(8u8).unwrap();
+    f.assign_vreg(v_keep, PhysLoc.from_reg(r8)).unwrap();
+    f.assign_vreg(v_saved, PhysLoc.from_reg(rbx)).unwrap();
+    f.assign_vreg(v_res, PhysLoc.from_reg(rax)).unwrap();
+
+    let init_r8 =
+        f
+            .push_inst(
+                X86MachOp.mov_ri32.code(),
+                [MachOperand.def_reg(v_keep, .gpr64), MachOperand.imm_i32(11i32)].as_slice(),
+            )
+            .unwrap();
+    let init_rbx =
+        f
+            .push_inst(
+                X86MachOp.mov_ri32.code(),
+                [MachOperand.def_reg(v_saved, .gpr64), MachOperand.imm_i32(22i32)].as_slice(),
+            )
+            .unwrap();
+    var call_f = MachInstFlags.empty();
+    call_f.is_call = true;
+    call_f.has_side_effect = true;
+    let call_i =
+        f
+            .push_inst(
+                X86MachOp.call_sym.code(),
+                [
+                    MachOperand.fixed_def_reg(v_res, .gpr64, rax),
+                    MachOperand.symbol_ref(MachSymId.new(0u32).unwrap()),
+                ]
+                    .as_slice(),
+                .flags = call_f,
+            )
+            .unwrap();
+    let add_i =
+        f
+            .push_inst(
+                X86MachOp.add_rr64.code(),
+                [
+                    MachOperand.def_reg(v_res, .gpr64),
+                    MachOperand.use_reg(v_res, .gpr64),
+                    MachOperand.use_reg(v_keep, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    let ret_i = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f
+        .set_block_contents(
+            entry,
+            [init_r8, init_rbx, call_i, add_i, ret_i].as_slice(),
+            regs,
+            blocks,
+            blocks,
+            regs,
+        )
+        .unwrap();
+
+    -- Call-split save/restore pair for caller-saved `r8` across `call_sym` (pos 2)
+    f
+        .try_record_edit(
+            EditMove {
+                block: entry,
+                pos_in_block: 2u32,
+                before_inst: true,
+                src: PhysLoc.from_reg(r8),
+                dst: PhysLoc.from_stack(slot.raw_u32()).unwrap(),
+                reg_class: .gpr64,
+            },
+        )
+        .unwrap();
+    f
+        .try_record_edit(
+            EditMove {
+                block: entry,
+                pos_in_block: 2u32,
+                before_inst: false,
+                src: PhysLoc.from_stack(slot.raw_u32()).unwrap(),
+                dst: PhysLoc.from_reg(r8),
+                reg_class: .gpr64,
+            },
+        )
+        .unwrap();
+
+    let out =
+        emit_mach_func_x86(
+            f.ref,
+            EmitMachConfig {
+                key: make_test_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                target: RegTargetConfig.x86_64_flurry_fast(),
+                features: IsaFeatureMask.x86_64_v3(),
+            },
+        )
+            .unwrap();
+
+    -- Caller-visible clobber mask contains `rax` (bit 0) and `r8` (bit 8),
+    -- excludes prologue-saved `rbx` (bit 3), and does NOT blindly OR `r9`/`rcx`/`rdx`.
+    let mask = out.product.header.ipra.gpr_clobber_mask;
+    std.panic.assert(builtin.math.bit_and(mask, 0x0001u16) != 0u16);
+    std.panic.assert(builtin.math.bit_and(mask, 0x0100u16) != 0u16);
+    std.panic.assert_eq(builtin.math.bit_and(mask, 0x0008u16), 0u16);
+    std.panic.assert_eq(builtin.math.bit_and(mask, 0x0200u16), 0u16);
+    std
+        .panic
+        .assert_eq(builtin.math.bit_and(out.product.header.ipra.abi_flags, IPRA_FLAG_INDIRECT_CALL), 0u8);
+
+    -- Verify 1 prologue `patch_kind == 1` (rbx) + 2 balanced `patch_kind == 0` (r8 save & restore).
+    var k0_save = 0usize;
+    var k0_restore = 0usize;
+    var k1_pro = 0usize;
+    for pi in 0usize..out.product.header.patch_points.len() {
+        let pp = out.product.header.patch_points.get(pi).unwrap();
+        if pp.patch_kind == 1u8 {
+            k1_pro += 1usize;
+        } else if pp.patch_kind == 0u8 {
+            std.panic.assert_eq(pp.reg_id, 8u8);
+            std.panic.assert(pp.byte_len >= 4u16);
+            if pp.frame_delta_bytes == 8u16 {
+                k0_save += 1usize;
+            } else if pp.frame_delta_bytes == 0u16 {
+                k0_restore += 1usize;
+            }
+        }
+    }
+    std.panic.assert_eq(k1_pro, 1usize);
+    std.panic.assert_eq(k0_save, 1usize);
+    std.panic.assert_eq(k0_restore, 1usize);
+}

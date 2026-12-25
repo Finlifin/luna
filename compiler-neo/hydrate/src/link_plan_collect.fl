@@ -318,12 +318,19 @@ fn run_ipra_stage(
         if h.certified_max_frame() is bound? do {
             return error HydrateErr.CertifiedBoundExceeded while summary.actual_frame_bytes > bound;
         }
+        -- Hand-assembled `flurry_rt` primitives leave `gpr_clobber_mask == 0` when unannotated;
+        -- treat them conservatively as SysV clobbering so IPRA never elides live caller saves.
+        if h.key.role.* == .rt_primitive and summary.gpr_clobber_mask == 0u16 {
+            summary.abi_flags = builtin.math.bit_or(summary.abi_flags, IPRA_FLAG_EXTERN_C);
+        }
         let imp_ids = cgu_import_sym_ids.get_ref(cgu_i).unwrap();
         for im_i in 0usize..imp_ids.len() {
             let gid = imp_ids.get(im_i).unwrap();
             let slot = symtab.slot_ref(gid).unwrap();
             if slot.winner_rank() >= RANK_WEAK {
                 if slot.winner_cgu() is wc? do {
+                    let target_h = headers[wc.index()].*;
+                    continue while target_h.key.kind.* == .data_unit;
                     call_pairs.try_push((cgu_i.as(u32), wc.raw_u32()))!;
                 }
             } else if slot.is_extern_c_import.* {

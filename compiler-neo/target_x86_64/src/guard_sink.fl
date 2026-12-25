@@ -21,7 +21,7 @@ where
             and kill(func.state_view(), .heap)
             and system(),
 {
-    return false while func.block_count() < 2usize or func.spill_slot_count() == 0usize
+    return false while func.block_count() < 2usize
         or not func.ssa_valid.* or not func.edits.is_empty()
         or not func.edge_copies.is_empty() or not func.vreg_assigned.is_empty();
     -- MAX means unseen. Zero pins the value (entry or several blocks).
@@ -58,14 +58,26 @@ where
         for k in b.insts.start_usize()..b.insts.end_usize() {
             let inst = func.block_insts.get(k).unwrap();
             let row = func.inst_row(inst).unwrap();
-            continue while row.opcode != X86MachOp.lea_disp.code() or row.operands.len != 2u32
+            continue while row.operands.len != 2u32
                 or row.flags != MachInstFlags.empty() or row.mem_chain != 0u16;
             let ops = func.inst_operands(inst);
-            continue while ops[1usize].*.role != .mem_slot or ops[0usize].*.role != .def_vreg
-                or ops[0usize].*.reg_class != .gpr64;
+            continue while ops[0usize].*.role != .def_vreg;
+            let is_frame_lea = row.opcode == X86MachOp.lea_disp.code()
+                and ops[1usize].*.role == .mem_slot
+                and ops[0usize].*.reg_class == .gpr64;
+            let is_cold_const = not is_frame_lea and not b.is_cold and (
+                (row.opcode == X86MachOp.lea_rip_sym.code() and ops[1usize].*.role == .sym_ref
+                    and ops[0usize].*.reg_class == .gpr64)
+                or (row.opcode == X86MachOp.mov_ri32.code() and ops[1usize].*.role == .imm32
+                    and (ops[0usize].*.reg_class == .gpr64 or ops[0usize].*.reg_class == .gpr32))
+                or (row.opcode == X86MachOp.mov_ri64.code() and ops[1usize].*.role == .imm64_idx
+                    and ops[0usize].*.reg_class == .gpr64)
+            );
+            continue while not is_frame_lea and not is_cold_const;
             let site = sites.get(ops[0usize].*.as_vreg().unwrap().index()).unwrap();
             continue while site == 0u32 or site == u32.MAX or site.as(usize) == bi;
             let dst = func.blocks.get(site.as(usize)).unwrap();
+            continue while is_cold_const and not dst.is_cold;
             continue while dst.loop_depth > b.loop_depth or dst.exec_weight > b.exec_weight
                 or dst.is_loop_header or (b.is_cold and not dst.is_cold);
             let head = heads.get(site.as(usize)).unwrap();

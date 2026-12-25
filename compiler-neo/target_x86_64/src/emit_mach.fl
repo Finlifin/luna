@@ -13,16 +13,20 @@
 use direct_spill.direct_spill;
 use branch_load.{MemoryCompare, plan_memory_compare, try_emit_memory_compare}
 use emit_mach_inst.{
+    CrossSectionFixup,
     PendingInlineTable,
     ScalarScratch,
     map_enc,
+    try_emit_jcc_target,
+    try_emit_jmp_target,
     try_emit_mach_inst,
     try_emit_pending_inline_tables,
+    try_emit_pending_inline_tables_in_sec,
     try_emit_phys_move,
 }
 use encode.CodeBuffer;
 use errors.X86CodegenErr;
-use fixup.LabelId;
+use fixup.{LabelId, RelocKind}
 use isa.IsaFeatureMask;
 use isel.X86MachOp;
 use luna_base.{Digest128, DiskHandle, deliver_domain_alloc}
@@ -39,6 +43,7 @@ use luna_mach_ir.{
     PReg,
     PhysLoc,
     RegTargetConfig,
+    SpillSlotKind,
     compute_frame_layout,
     compute_ipra_summary,
     edit_range,
@@ -61,6 +66,7 @@ use luna_pipeline.{
     IPRA_FLAG_EXTERN_C,
     IPRA_FLAG_FLURRY_FAST,
     IPRA_FLAG_HAS_CERTIFIED_BOUND,
+    IPRA_FLAG_INDIRECT_CALL,
     IpraFnSummary,
     PatchPointEntry,
     ProductPayload,
@@ -104,9 +110,88 @@ where
     pub patch_point_count: usize,
 }
 
+-- Minimum estimated cold region size (bytes) before splitting into a
+-- dedicated `.text.cold` section. Smaller cold stubs (e.g. a lone `ret`,
+-- 7B `call + ud2`, or tiny `mov + jmp` catch/error-return stubs) cost more
+-- in `rel8 -> rel32` hot-branch widening and cross-section relocs than they
+-- save in hot I-cache footprint, so they stay detached at the function tail.
+const COLD_SPLIT_MIN_BYTES: usize = 24usize;
+
+-- Identify blocks that are provably cold: explicitly cold (`meta.is_cold`),
+-- ending in a trap (`ud2`), or non-entry/non-loop-header blocks whose every
+-- outgoing path terminates in a trap.
+fn try_classify_cold_blocks(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = func.block_count();
+    var trap = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var cold = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for bi in 0usize..n {
+        var is_trap = false;
+        let meta = func.blocks.get(bi).unwrap();
+        if bi > 0usize {
+            let id = MachBlockId.from_index(bi).unwrap();
+            let insts = func.block_inst_slice(id);
+            if not insts.is_empty() {
+                if func.inst_row(insts[insts.len() - 1usize].*) is row? do {
+                    if row.flags.is_terminator and row.opcode == X86MachOp.ud2.code() {
+                        is_trap = true;
+                    }
+                }
+            }
+        }
+        trap.try_push(is_trap)!;
+        cold.try_push(bi > 0usize and (meta.is_cold or is_trap))!;
+    }
+    let cap = n.min(32usize);
+    for _ in 0usize..cap {
+        var changed = false;
+        var bi = n;
+        while bi > 1usize {
+            bi -= 1usize;
+            continue while trap.get(bi).unwrap();
+            let meta = func.blocks.get(bi).unwrap();
+            continue while meta.is_loop_header or meta.align_bytes > 1u8;
+            let id = MachBlockId.from_index(bi).unwrap();
+            let succs = func.block_succ_slice(id);
+            continue while succs.is_empty();
+            var all_trap = true;
+            for si in 0usize..succs.len() {
+                let s = succs[si].*.index();
+                if s >= n or not trap.get(s).unwrap() {
+                    all_trap = false;
+                    break;
+                }
+            }
+            if all_trap {
+                trap.set(bi, true);
+                cold.set(bi, true);
+                changed = true;
+            }
+        }
+        break while not changed;
+    }
+    cold
+}
+
+pure fn is_explicit_nonfallthrough_term(op: X86MachOp) -> bool =
+    op matches .jmp or .ud2 or .ret or .jmp_sym or .jmp_r or .jmp_tbl;
+
 -- Moving a block must preserve both the incoming and outgoing control
 -- transfers. Keep implicitly entered blocks and loop headers in place.
-fn detached_path(func: *MachFunc<.A = FA, .allocator = fa>, bi: usize) -> bool
+fn detached_path(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    bi: usize,
+    truly_cold: Slice<bool>,
+) -> bool
 where
     FA: Type,
     requires FA :- Allocator,
@@ -121,19 +206,25 @@ where
     return false while not row.flags.is_terminator;
     let meta? = func.blocks.get(bi) else { return false; }
     return false while meta.align_bytes > 1u8 or meta.is_loop_header;
+    let is_cold = truly_cold[bi].*;
     if row.opcode == X86MachOp.jmp.code() {
-        return false while not meta.is_cold;
+        return false while not is_cold;
     } else {
         return false while not func.block_succ_slice(id).is_empty();
-        if row.opcode == X86MachOp.ret.code() {
-            -- A return inside a loop runs at most once per invocation.
-            if not meta.is_cold {
-                return false while meta.loop_depth == 0u16;
-                let next? = func.blocks.get(bi + 1usize) else { return false; }
-                return false while next.loop_depth < meta.loop_depth or next.is_cold;
-            }
-        } else {
-            return false while row.opcode != X86MachOp.ud2.code() or not (meta.is_cold or row.flags.is_cold);
+        when {
+            row.opcode == X86MachOp.ret.code() => {
+                -- A return inside a loop runs at most once per invocation.
+                if not is_cold {
+                    return false while meta.loop_depth == 0u16;
+                    let next? = func.blocks.get(bi + 1usize) else { return false; }
+                    return false while next.loop_depth < meta.loop_depth or next.is_cold;
+                }
+            },
+            row.opcode == X86MachOp.ud2.code() => {},
+            row.opcode == X86MachOp.jmp_sym.code() or row.opcode == X86MachOp.jmp_r.code() => {
+                return false while not is_cold;
+            },
+            else => return false,
         }
     }
     let prev? = MachBlockId.from_index(bi - 1usize) else { return false; }
@@ -141,7 +232,7 @@ where
     return false while before.is_empty();
     let tail? = func.inst_row(before[before.len() - 1usize].*) else { return false; }
     let end? = X86MachOp.from_code(tail.opcode) else { return false; }
-    return false while not tail.flags.is_terminator or not (end matches .jmp or .ud2 or .ret);
+    return false while not tail.flags.is_terminator or not is_explicit_nonfallthrough_term(end);
     for i in 0usize..last {
         let op? = func.inst_row(insts[i].*) else { return false; }
         continue while not op.flags.is_terminator;
@@ -150,6 +241,84 @@ where
         return false while not (branch matches .jcc_cc or .jcc_nz or .jcc_z);
     }
     true
+}
+
+fn estimate_block_bytes(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
+    bi: usize,
+) -> usize
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let id = MachBlockId.from_index(bi).unwrap();
+    let insts = func.block_inst_slice(id);
+    var total = 0usize;
+    for pos in 0usize..insts.len() {
+        let (start, end) = edit_range(index, bi, pos);
+        for ei in start..end {
+            let ed = func.edits.get(index[ei].*).unwrap();
+            if ed.src != ed.dst { total += 4usize; }
+        }
+        let row? = func.inst_row(insts[pos].*) else { continue; }
+        let op? = X86MachOp.from_code(row.opcode) else {
+            total += 4usize;
+            continue;
+        }
+        total += op match {
+            .nop or .osdc_drop_anchor => 0usize,
+            .ret => 1usize,
+            .ud2 or .jmp or .jcc_z or .jcc_nz or .jcc_cc => 2usize,
+            .call_sym or .jmp_sym or .mov_ri32 => 5usize,
+            .lea_rip_sym => 7usize,
+            .mov_ri64 => 10usize,
+            _ => 4usize,
+        }
+    }
+    total
+}
+
+-- Decide whether splitting truly cold blocks into `.text.cold` strictly
+-- reduces hot I-cache footprint after accounting for rel8 -> rel32 widening
+-- and bidirectional cross-section jump relocations.
+fn should_split_cold_section(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
+    placement: Slice<BlockPlacement>,
+    truly_cold: Slice<bool>,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let n = func.block_count();
+    return false while n < 2usize or func.blocks.get(0usize).unwrap().is_cold;
+    var cold_bytes = 0usize;
+    var cross_edges = 0usize;
+    for bi in 0usize..n {
+        let entry = placement[bi].*;
+        continue while entry.destination != bi;
+        let is_split = entry.detached and truly_cold[bi].*;
+        let est = estimate_block_bytes(func, index, bi);
+        if is_split {
+            cold_bytes += est;
+        }
+        let b_id = MachBlockId.from_index(bi).unwrap();
+        let succs = func.block_succ_slice(b_id);
+        for si in 0usize..succs.len() {
+            let s = succs[si].*.index();
+            continue while s >= n;
+            let dest = placement[s].*.destination;
+            let dst_split = placement[dest].*.detached and truly_cold[dest].*;
+            if is_split != dst_split {
+                cross_edges += 1usize;
+            }
+        }
+    }
+    cold_bytes >= COLD_SPLIT_MIN_BYTES and cold_bytes > cross_edges * 8usize
 }
 
 -- The next emitted block can differ from both the next MachIR block
@@ -193,7 +362,7 @@ where
     return null while previous.is_empty();
     let tail = func.inst_row(previous[previous.len() - 1usize].*).unwrap();
     let op? = X86MachOp.from_code(tail.opcode) else { return null; }
-    return null while not tail.flags.is_terminator or not (op matches .jmp or .ud2 or .ret)
+    return null while not tail.flags.is_terminator or not is_explicit_nonfallthrough_term(op)
         or has_non_noop_edit_at(func, index, block, 0usize, true)
         or has_non_noop_edit_at(func, index, block, 0usize, false);
     return LabelTarget.epilogue while returns;
@@ -652,6 +821,7 @@ fn place_branch_successors(
     func: *MachFunc<.A = FA, .allocator = fa>,
     index: Slice<usize>,
     placement: Slice<BlockPlacement>,
+    truly_cold: Slice<bool>,
 )
 where FA :- Allocator, quote fa: lift *FA
 {
@@ -672,7 +842,8 @@ where FA :- Allocator, quote fa: lift *FA
             let dst = if arm == 0usize { fall } else { taken }
             continue while dst <= bi;
             let moved = placement[dst].*;
-            continue while moved.detached != row.detached or moved.previous == n;
+            continue while moved.detached != row.detached or moved.previous == n
+                or truly_cold[dst].* != truly_cold[bi].*;
             let target = func.blocks.get(dst).unwrap();
             continue while target.align_bytes > 1u8 or target.is_loop_header or target.loop_depth != 0u16
                 or target.is_cold != source.is_cold;
@@ -809,10 +980,160 @@ where
 
 struct SharedEpilogue {
     anchor: usize,
+    sec: u16,
     label: LabelId,
 }
 
 derive Clone, Copy for SharedEpilogue;
+
+struct PendingCallPatch {
+    sec: u16,
+    reg_id: u8,
+    patch_kind: u8,
+    label: LabelId,
+    byte_len: u16,
+    frame_delta: u16,
+}
+
+derive Clone, Copy for PendingCallPatch;
+
+-- A spill slot is exclusively owned by a single call-split save/restore pair
+-- when its kind is `.spill`, no instruction or edge copy references it, and
+-- exactly two allocator edits touch it across the entire function.
+fn try_compute_exclusive_spill_slots(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n_slots = func.spill_slot_count();
+    var counts = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_slots)!;
+    for si in 0usize..n_slots {
+        let ok = func.spill_slots.get(si).unwrap().kind == SpillSlotKind.spill;
+        counts.try_push(if ok { 0u32 } else { u32.MAX })!;
+    }
+    for ii in 0usize..func.inst_count() {
+        let iid? = MachInstId.from_index(ii) else { continue; }
+        let ops = func.inst_operands(iid);
+        for oi in 0usize..ops.len() {
+            let op = ops[oi].*;
+            if op.role == .mem_slot {
+                let s = op.payload.as(usize);
+                if s < n_slots { counts.set(s, u32.MAX); }
+            }
+        }
+    }
+    for ci in 0usize..func.edge_copies.len() {
+        let ec = func.edge_copies.get(ci).unwrap();
+        if ec.src.as_stack_slot() is s? do {
+            if s.as(usize) < n_slots { counts.set(s.as(usize), u32.MAX); }
+        }
+        if ec.dst.as_stack_slot() is s? do {
+            if s.as(usize) < n_slots { counts.set(s.as(usize), u32.MAX); }
+        }
+    }
+    for ei in 0usize..func.edits.len() {
+        let ed = func.edits.get(ei).unwrap();
+        if ed.src.as_stack_slot() is s? do {
+            let idx = s.as(usize);
+            if idx < n_slots and counts.get(idx).unwrap() != u32.MAX {
+                counts.set(idx, counts.get(idx).unwrap() + 1u32);
+            }
+        }
+        if ed.dst.as_stack_slot() is s? do {
+            let idx = s.as(usize);
+            if idx < n_slots and counts.get(idx).unwrap() != u32.MAX {
+                counts.set(idx, counts.get(idx).unwrap() + 1u32);
+            }
+        }
+    }
+    var exclusive = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_slots)!;
+    for si in 0usize..n_slots {
+        exclusive.try_push(counts.get(si).unwrap() == 2u32)!;
+    }
+    exclusive
+}
+
+fn match_call_split_edit(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
+    start: usize,
+    end: usize,
+    edit_pos: usize,
+    inst_id: MachInstId,
+    target: RegTargetConfig,
+    exclusive_slots: Slice<bool>,
+) -> ?Tuple<u8, u8, u16>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let row? = func.inst_row(inst_id) else { return null; }
+    return null while not row.flags.is_call or row.opcode != X86MachOp.call_sym.code();
+    let ed = func.edits.get(index[edit_pos].*).unwrap();
+    let is_save = ed.before_inst;
+    let (reg, slot_u32) = if is_save {
+        (ed.src.as_reg()?, ed.dst.as_stack_slot()?)
+    } else {
+        (ed.dst.as_reg()?, ed.src.as_stack_slot()?)
+    }
+    let slot_idx = slot_u32.as(usize);
+    return null while slot_idx >= exclusive_slots.len() or not exclusive_slots[slot_idx].*;
+    let bank = reg.bank_bits();
+    let hw = reg.hw_index();
+    return null while hw >= 16u8 or (bank != 0u8 and bank != 1u8);
+    let bit = 1u32.wrapping_shl(hw.as(u32));
+    let is_caller_saved = if bank == 0u8 {
+        builtin.math.bit_and(target.gpr_caller_saved_mask, bit) != 0u32
+            and (ed.reg_class == .gpr64 or ed.reg_class == .gpr32)
+    } else {
+        builtin.math.bit_and(target.vec_caller_saved_mask, bit) != 0u32
+            and (ed.reg_class == .vec128 or ed.reg_class == .vec256)
+    }
+    return null while not is_caller_saved;
+
+    -- Reject if the call instruction itself defines or explicitly clobbers `reg`.
+    let ops = func.inst_operands(inst_id);
+    for oi in 0usize..ops.len() {
+        let op = ops[oi].*;
+        continue while not op.is_def() and op.role != .clobber_preg;
+        if operand_phys_reg(func, op) is dp? do {
+            return null while dp == reg;
+        }
+    }
+
+    -- Verify the matching opposite-side edit exists at the same call site and
+    -- no intervening edit overwrites `reg` between save -> call or call -> restore.
+    var found_partner = false;
+    for k in start..end {
+        continue while k == edit_pos;
+        let other = func.edits.get(index[k].*).unwrap();
+        if other.before_inst == is_save {
+            if is_save and k > edit_pos {
+                return null while other.dst == PhysLoc.from_reg(reg);
+            } else if not is_save and k < edit_pos {
+                return null while other.src == PhysLoc.from_reg(reg) or other.dst == PhysLoc.from_reg(reg);
+            }
+        } else {
+            let matches_pair = if is_save {
+                other.src == ed.dst and other.dst == ed.src and other.reg_class == ed.reg_class
+            } else {
+                other.dst == ed.src and other.src == ed.dst and other.reg_class == ed.reg_class
+            }
+            if matches_pair { found_partner = true; }
+        }
+    }
+    return null while not found_partner;
+    let pkind = if bank == 0u8 { 0u8 } else { 2u8 }
+    let delta = if is_save { ed.reg_class.byte_size().as(u16) } else { 0u16 }
+    return (hw, pkind, delta);
+}
 
 fn ends_in_return(
     func: *MachFunc<.A = FA, .allocator = fa>,
@@ -835,8 +1156,11 @@ fn try_handle_term_edge_split(
     pos: usize,
     inst_len: usize,
     inst_id: MachInstId,
+    cur_sec: u16,
+    block_sec: Slice<u16>,
     bb_labels: Slice<LabelId>,
     epilogue: ?SharedEpilogue,
+    cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
@@ -861,7 +1185,7 @@ where
             }
             return false;
         }
-        map_enc(code.try_jmp_label(shared.label))!;
+        try_emit_jmp_target(cur_sec, shared.sec, shared.label, cross_fixups, code)!;
         return true;
     }
     let ops = func.inst_operands(inst_id);
@@ -890,7 +1214,8 @@ where
         }
         map_enc(code.try_jcc_label(inv_cc, skip_lbl))!;
         try_emit_edge_copies_for(func, b_id, taken_bb, code)!;
-        map_enc(code.try_jmp_label(bb_labels[taken_bb.index()].*))!;
+        let ti = taken_bb.index();
+        try_emit_jmp_target(cur_sec, block_sec[ti].*, bb_labels[ti].*, cross_fixups, code)!;
         code.bind_label(skip_lbl)! {
             e => return error X86CodegenErr.EncodeFailure(e),
         }
@@ -1024,6 +1349,8 @@ fn try_emit_block_body(
     placement: Slice<BlockPlacement>,
     b_id: MachBlockId,
     bi: usize,
+    cur_sec: u16,
+    block_sec: Slice<u16>,
     bb_labels: Slice<LabelId>,
     live_in_gpr: Slice<u16>,
     live_in_vec: Slice<u32>,
@@ -1031,8 +1358,13 @@ fn try_emit_block_body(
     has_frame: bool,
     emit_vzeroupper: bool,
     use_vex: bool,
+    target_cfg: RegTargetConfig,
+    allow_call_patches: bool,
+    exclusive_slots: Slice<bool>,
     epilogue: ?SharedEpilogue,
     pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
+    pending_call_patches: *Vec<PendingCallPatch, .A = A, .allocator = alloc>,
+    cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
 where
@@ -1100,14 +1432,43 @@ where
                 continue;
             }
         }
+        let inst_id = inst_slice[pos].*;
         let (start, end) = edit_range(index, bi, pos);
         for i in start..end {
             let ed = func.edits.get(index[i].*).unwrap();
             continue while not ed.before_inst or ed.src == ed.dst;
-            let src = reloads.edit_source(ed);
+            let matched = if allow_call_patches {
+                match_call_split_edit(func, index, start, end, i, inst_id, target_cfg, exclusive_slots)
+            } else {
+                null
+            }
+            let src = if matched.is_some() {
+                reloads.known = 0u32;
+                ed.src
+            } else {
+                reloads.edit_source(ed)
+            }
             continue while src == ed.dst;
             scratch = ScalarScratch {}
-            try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+            if matched is (hw, pkind, delta)? do {
+                let lbl = map_enc(code.try_alloc_label())!;
+                code.bind_label(lbl)! { e => return error X86CodegenErr.EncodeFailure(e), }
+                let before_len = code.len();
+                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+                let patch_len = code.len() - before_len;
+                if patch_len > 0usize and patch_len <= u16.MAX.as(usize) {
+                    pending_call_patches.try_push(PendingCallPatch {
+                        sec: cur_sec,
+                        reg_id: hw,
+                        patch_kind: pkind,
+                        label: lbl,
+                        byte_len: patch_len.as(u16),
+                        frame_delta: delta,
+                    })!;
+                }
+            } else {
+                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+            }
         }
         if end == start + 1usize {
             let edit = func.edits.get(index[start].*).unwrap();
@@ -1133,7 +1494,8 @@ where
         var skip_split_for_hoisted_jcc = false;
         if pos + 2usize == n_inst {
             if plan is .invert { cc, next, target } do {
-                map_enc(code.try_jcc_label(cc, bb_labels[target.index()].*))!;
+                let ti = target.index();
+                try_emit_jcc_target(cur_sec, block_sec[ti].*, cc, bb_labels[ti].*, cross_fixups, code)!;
                 try_emit_edge_copies_for(func, b_id, next, code)!;
                 return;
             }
@@ -1148,12 +1510,24 @@ where
                 skip_split_for_hoisted_jcc = true;
             }
         }
-        let inst_id = inst_slice[pos].*;
         let handled = if skip_split_for_hoisted_jcc {
             false
         } else {
             try_handle_term_edge_split(
-                func, index, placement, b_id, bi, pos, n_inst, inst_id, bb_labels, epilogue, code,
+                func,
+                index,
+                placement,
+                b_id,
+                bi,
+                pos,
+                n_inst,
+                inst_id,
+                cur_sec,
+                block_sec,
+                bb_labels,
+                epilogue,
+                cross_fixups,
+                code,
             )!
         }
         if not handled {
@@ -1177,6 +1551,8 @@ where
                 try_emit_mach_inst(
                     func,
                     inst_id,
+                    cur_sec,
+                    block_sec,
                     bb_labels,
                     saved_regs,
                     has_frame,
@@ -1185,6 +1561,7 @@ where
                     preserve_flags,
                     scratch.ref,
                     pending_tables,
+                    cross_fixups,
                     code,
                 )!;
             }
@@ -1196,10 +1573,366 @@ where
         for i in start..end {
             let ed = func.edits.get(index[i].*).unwrap();
             continue while ed.before_inst or ed.src == ed.dst;
-            let src = reloads.edit_source(ed);
+            let matched = if allow_call_patches {
+                match_call_split_edit(func, index, start, end, i, inst_id, target_cfg, exclusive_slots)
+            } else {
+                null
+            }
+            let src = if matched.is_some() {
+                if ed.dst.as_reg() is dp? do {
+                    if dp.bank_bits() == 0u8 { reloads.forget(dp.hw_index()); }
+                }
+                ed.src
+            } else {
+                reloads.edit_source(ed)
+            }
             continue while src == ed.dst;
             scratch = ScalarScratch {}
-            try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+            if matched is (hw, pkind, delta)? do {
+                let lbl = map_enc(code.try_alloc_label())!;
+                code.bind_label(lbl)! { e => return error X86CodegenErr.EncodeFailure(e), }
+                let before_len = code.len();
+                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+                let patch_len = code.len() - before_len;
+                if patch_len > 0usize and patch_len <= u16.MAX.as(usize) {
+                    pending_call_patches.try_push(PendingCallPatch {
+                        sec: cur_sec,
+                        reg_id: hw,
+                        patch_kind: pkind,
+                        label: lbl,
+                        byte_len: patch_len.as(u16),
+                        frame_delta: delta,
+                    })!;
+                }
+            } else {
+                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+            }
+        }
+    }
+}
+
+fn mark_own_preg(p: PReg, gpr_mask: *u16, vec_mask: *u32, kmask: *u8) {
+    p match {
+        .gpr { hw } => {
+            let idx = hw.as(u8);
+            if idx < 16u8 {
+                gpr_mask.* = builtin.math.bit_or(gpr_mask.*, 1u16.wrapping_shl(idx.as(u32)));
+            }
+        },
+        .vec { hw } => {
+            let idx = hw.as(u8);
+            if idx < 32u8 {
+                vec_mask.* = builtin.math.bit_or(vec_mask.*, 1u32.wrapping_shl(idx.as(u32)));
+            }
+        },
+        .kmask { hw } => {
+            let idx = hw.as(u8);
+            if idx < 8u8 {
+                kmask.* = builtin.math.bit_or(kmask.*, 1u8.wrapping_shl(idx.as(u32)));
+            }
+        },
+        .flags { hw: _ } => {},
+    }
+}
+
+-- Compute own-body register clobbers (excluding conservative caller-saved unions
+-- for direct `call_sym` sites, which whole-program bottom-up IPRA propagates across
+-- SCCs). Indirect calls/tail-calls set `has_indirect_call = true` so callers remain
+-- strictly conservative.
+fn compute_own_clobber_masks(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+) -> Tuple<u16, u32, u8, bool>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    var gpr = 0u16;
+    var vec = 0u32;
+    var kmask = 0u8;
+    var has_indirect = false;
+    for i in 0usize..func.vreg_assigned.len() {
+        if func.vreg_assigned.get(i).unwrap() is loc? do {
+            if loc.as_reg() is p? do {
+                mark_own_preg(p, gpr.ref, vec.ref, kmask.ref);
+            }
+        }
+    }
+    for i in 0usize..func.edits.len() {
+        let ed = func.edits.get(i).unwrap();
+        if ed.dst.as_reg() is p? do {
+            mark_own_preg(p, gpr.ref, vec.ref, kmask.ref);
+        } else if ed.src.is_stack() and ed.dst.is_stack() {
+            if ed.reg_class == .vec128 or ed.reg_class == .vec256 or ed.reg_class == .vec512 {
+                vec = builtin.math.bit_or(vec, 0x8000u32);
+            } else {
+                gpr = (gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
+            }
+        }
+    }
+    for i in 0usize..func.edge_copies.len() {
+        let ec = func.edge_copies.get(i).unwrap();
+        if ec.dst.as_reg() is p? do {
+            mark_own_preg(p, gpr.ref, vec.ref, kmask.ref);
+        } else if ec.src.is_stack() and ec.dst.is_stack() {
+            if ec.reg_class == .vec128 or ec.reg_class == .vec256 or ec.reg_class == .vec512 {
+                vec = builtin.math.bit_or(vec, 0x8000u32);
+            } else {
+                gpr = (gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
+            }
+        }
+    }
+    for i in 0usize..func.operands.len() {
+        let op = func.operands.get(i).unwrap();
+        if op.role == .clobber_preg or op.role == .fixed_def {
+            if op.as_fixed_preg() is p? do {
+                mark_own_preg(p, gpr.ref, vec.ref, kmask.ref);
+            }
+        }
+    }
+    for ii in 0usize..func.inst_count() {
+        let iid? = MachInstId.from_index(ii) else { continue; }
+        let row? = func.inst_row(iid) else { continue; }
+        let mop? = X86MachOp.from_code(row.opcode) else { continue; }
+        if mop matches .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback
+            or .float_binary or .float_unary
+        {
+            let ops = func.inst_operands(iid);
+            if not ops.is_empty() and operand_phys_reg(func, ops[0usize].*) == PReg.gp(11u8) {
+                gpr = (gpr'bitvec or Gpr64.r10.bit_mask()).as(u16);
+            }
+        }
+        mop match {
+            .call_r => {
+                has_indirect = true;
+            },
+            .jmp_r => {
+                has_indirect = true;
+                gpr = (gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
+            },
+            .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback or .bit_bextr_fallback
+            or .shl_cl64 or .shr_cl64 or .sar_cl64 or .rol_cl64 or .ror_cl64
+            or .xchg_mr64 or .xchg_mr32 or .xchg_mr16 or .xchg_mr8
+            or .lock_xadd_mr64 or .lock_xadd_mr32 or .lock_xadd_mr16 or .lock_xadd_mr8 => {
+                gpr = (gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
+            },
+            .sdiv_rr64 or .udiv_rr64 or .srem_rr64 or .urem_rr64 => {
+                gpr = builtin.math.bit_or(gpr, 0x0805u16); -- rax, rdx, r11
+            },
+            .rdtsc => {
+                gpr = builtin.math.bit_or(gpr, 0x0005u16); -- rax, rdx
+            },
+            .copy_bytes => {
+                gpr = builtin.math.bit_or(gpr, 0x00C2u16); -- rcx, rsi, rdi
+            },
+            .jmp_tbl or .lut_load64 or .phf_tag_load32 => {
+                gpr = builtin.math.bit_or(gpr, 0x0C00u16); -- r10, r11
+            },
+            .float_binary or .float_unary or .float_cmp or .float_conv or .ucomiss_rr or .ucomisd_rr => {
+                gpr = (gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
+                vec = builtin.math.bit_or(vec, 0xC000u32);
+            },
+            .scalar_blend => {
+                vec = builtin.math.bit_or(vec, 0x4000u32);
+            },
+            .pclmul_prefix_xor => {
+                vec = builtin.math.bit_or(vec, 0xC000u32);
+            },
+            .vextract_byte_ryi => {
+                vec = builtin.math.bit_or(vec, 0x8000u32);
+            },
+            .simd_reduce_mem => {
+                gpr = builtin.math.bit_or(gpr, 0x0007u16); -- rax, rcx, rdx
+            },
+            .simd_masked_copy => {
+                gpr = builtin.math.bit_or(gpr, 0x0807u16); -- rax, rcx, rdx, r11
+            },
+            _ => {},
+        }
+    }
+    (gpr, vec, kmask, has_indirect)
+}
+
+fn try_append_section_relocs(
+    sec_idx: u16,
+    src_code: *CodeBuffer<.A = A, .allocator = alloc>,
+    hot_code: *CodeBuffer<.A = A, .allocator = alloc>,
+    cold_code: *CodeBuffer<.A = A, .allocator = alloc>,
+    cross_fixups: Slice<CrossSectionFixup>,
+    prod_relocs: *Vec<CompactReloc, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(src_code, hot_code, cold_code, prod_relocs, A.as(Allocator).alloc_state_view(alloc))
+            and read(cross_fixups, .heap)
+            and write(.heap)
+            and kill(prod_relocs.buffer(), .heap)
+            and system(),
+{
+    let raw_relocs = src_code.relocs();
+    var cross_map = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
+    for _ in 0usize..raw_relocs.len() {
+        cross_map.try_push(usize.MAX)!;
+    }
+    for ci in 0usize..cross_fixups.len() {
+        let cf = cross_fixups[ci].*;
+        if cf.src_sec == sec_idx and cf.reloc_idx < raw_relocs.len() {
+            cross_map.set(cf.reloc_idx, ci);
+        }
+    }
+    for i in 0usize..raw_relocs.len() {
+        let r = raw_relocs[i].*;
+        let cidx = cross_map.get(i).unwrap();
+        if cidx != usize.MAX {
+            let cf = cross_fixups[cidx].*;
+            let dst_off = if cf.dst_sec == 0u16 {
+                hot_code.fixup_table().label_offset(cf.dst_label).unwrap_or(0u32)
+            } else {
+                cold_code.fixup_table().label_offset(cf.dst_label).unwrap_or(0u32)
+            }
+            let target = DiskHandle.local_at(cf.dst_sec.as(u32)).unwrap();
+            prod_relocs
+                .try_push(
+                    CompactReloc {
+                        section_idx: sec_idx,
+                        kind: RelocKind.pc32.raw_u8(),
+                        _pad0: 0u8,
+                        offset: r.offset,
+                        target: target,
+                        addend: dst_off.as(i32) +% cf.extra_addend,
+                    },
+                )!;
+        } else {
+            let target = DiskHandle.imported_at(r.symbol_idx).unwrap_or(DiskHandle.local_at(0u32).unwrap());
+            prod_relocs
+                .try_push(
+                    CompactReloc {
+                        section_idx: sec_idx,
+                        kind: r.kind.raw_u8(),
+                        _pad0: 0u8,
+                        offset: r.offset,
+                        target: target,
+                        addend: r.addend,
+                    },
+                )!;
+        }
+    }
+}
+
+fn try_append_weighted_call_edges(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    truly_cold: Slice<bool>,
+    prod_relocs: Slice<CompactReloc>,
+    compact_imports: bool,
+    bb_edges: *Vec<BbEdgeSummary, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, bb_edges, A.as(Allocator).alloc_state_view(alloc))
+            and read(truly_cold, prod_relocs, .heap)
+            and write(.heap)
+            and kill(bb_edges.buffer(), .heap)
+            and system(),
+{
+    var unique_imps = Vec<u32, .A = A, .allocator = alloc>.new();
+    if compact_imports {
+        for ri in 0usize..prod_relocs.len() {
+            if prod_relocs[ri].*.target is .imported { index } do {
+                unique_imps.try_push(index.as(u32))!;
+            }
+        }
+        -- Sort ascending without calling Slice.sort_unstable (which currently declares `.external`).
+        var gap = unique_imps.len() / 2usize;
+        while gap > 0usize {
+            for i in gap..unique_imps.len() {
+                let key = unique_imps.get(i).unwrap();
+                var j = i;
+                while j >= gap and unique_imps.get(j - gap).unwrap() > key {
+                    unique_imps.set(j, unique_imps.get(j - gap).unwrap());
+                    j -= gap;
+                }
+                unique_imps.set(j, key);
+            }
+            gap /= 2usize;
+        }
+        var write = 0usize;
+        for i in 0usize..unique_imps.len() {
+            let v = unique_imps.get(i).unwrap();
+            if write == 0usize or unique_imps.get(write - 1usize).unwrap() != v {
+                unique_imps.set(write, v);
+                write += 1usize;
+            }
+        }
+        while unique_imps.len() > write {
+            let _ = unique_imps.pop();
+        }
+    }
+
+    let n_blocks = func.block_count();
+    for bi in 0usize..n_blocks {
+        let b_meta = func.blocks.get(bi).unwrap();
+        continue while b_meta.is_cold or truly_cold[bi].*;
+        let shift = (b_meta.loop_depth.min(4u16) * 3u16).as(u32);
+        let call_w = b_meta.exec_weight.max(1u32).saturating_mul(1u32.wrapping_shl(shift));
+        let b_id = MachBlockId.from_index(bi).unwrap();
+        let insts = func.block_inst_slice(b_id);
+        for pos in 0usize..insts.len() {
+            let row? = func.inst_row(insts[pos].*) else { continue; }
+            let op? = X86MachOp.from_code(row.opcode) else { continue; }
+            let (raw_sym, kind) = op match {
+                .call_sym => {
+                    let ops = func.inst_operands(insts[pos].*);
+                    continue while ops.len() < 2usize;
+                    (ops[1usize].*.payload, 1u8)
+                },
+                .jmp_sym => {
+                    let ops = func.inst_operands(insts[pos].*);
+                    continue while ops.is_empty();
+                    (ops[0usize].*.payload, 2u8)
+                },
+                _ => continue,
+            }
+            var imp_idx = raw_sym;
+            if compact_imports {
+                var lo = 0usize;
+                var hi = unique_imps.len();
+                var found = false;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2usize;
+                    let v = unique_imps.get(mid).unwrap();
+                    if v == raw_sym {
+                        imp_idx = mid.as(u32);
+                        found = true;
+                        break;
+                    } else if v < raw_sym {
+                        lo = mid + 1usize;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                continue while not found;
+            }
+            if DiskHandle.imported_at(imp_idx) is target_h? do {
+                bb_edges
+                    .try_push(
+                        BbEdgeSummary {
+                            from_bb: bi.as(u32),
+                            to_target: target_h,
+                            weight: call_w,
+                            kind: kind,
+                            _pad: [0u8, 0u8, 0u8],
+                        },
+                    )!;
+            }
         }
     }
 }
@@ -1209,12 +1942,18 @@ fn try_seal_mach_cgu_product(
     config: EmitMachConfig,
     layout: FrameLayout,
     ipra_mach: IpraSummary,
-    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    has_indirect_call: bool,
+    hot_code: *CodeBuffer<.A = A, .allocator = alloc>,
+    cold_code: *CodeBuffer<.A = A, .allocator = alloc>,
+    split_cold: bool,
+    cross_fixups: Slice<CrossSectionFixup>,
+    truly_cold: Slice<bool>,
     bb_layout: Slice<BbLayoutEntry>,
-    bb_edges: Slice<BbEdgeSummary>,
+    bb_edges_base: Slice<BbEdgeSummary>,
     patch_points: Slice<PatchPointEntry>,
     sec_align_log2: u8,
     sec_align_bytes: u32,
+    cold_align_log2: u8,
 ) -> !AllocErr EmitMachOutput<.A = A, .allocator = alloc>
 where
     FA: Type,
@@ -1223,66 +1962,95 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(func, hot_code, cold_code, A.as(Allocator).alloc_state_view(alloc))
+            and read(
+                cross_fixups,
+                truly_cold,
+                bb_layout,
+                bb_edges_base,
+                patch_points,
+                .heap,
+            )
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
-    let emitted = code.as_bytes();
-    var sec_bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(emitted.len())!;
-    sec_bytes.try_extend_from_slice(emitted)!;
+    let hot_emitted = hot_code.as_bytes();
+    var sec0_bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(hot_emitted.len())!;
+    sec0_bytes.try_extend_from_slice(hot_emitted)!;
 
-    let raw_relocs = code.relocs();
-    var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
-    for i in 0usize..raw_relocs.len() {
-        let r = raw_relocs[i].*;
-        let target = DiskHandle.imported_at(r.symbol_idx).unwrap_or(DiskHandle.local_at(0u32).unwrap());
-        prod_relocs
-            .try_push(
-                CompactReloc {
-                    section_idx: 0u16,
-                    kind: r.kind.raw_u8(),
-                    _pad0: 0u8,
-                    offset: r.offset,
-                    target: target,
-                    addend: r.addend,
-                },
-            )!;
+    let cold_emitted = cold_code.as_bytes();
+    let emit_cold = split_cold and not cold_emitted.is_empty();
+    var sec1_bytes = Vec<u8, .A = A, .allocator = alloc>.new();
+    if emit_cold {
+        sec1_bytes.try_reserve(cold_emitted.len())!;
+        sec1_bytes.try_extend_from_slice(cold_emitted)!;
     }
 
-    let icf_digest = compute_canonical_section_digest(sec_bytes.as_slice(), prod_relocs.as_slice());
+    let total_raw_relocs = hot_code.relocs().len() + if emit_cold { cold_code.relocs().len() } else { 0usize }
+    var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(total_raw_relocs)!;
+    try_append_section_relocs(0u16, hot_code, hot_code, cold_code, cross_fixups, prod_relocs.ref)!;
+    let sec0_reloc_count = prod_relocs.len();
+    if emit_cold {
+        try_append_section_relocs(1u16, cold_code, hot_code, cold_code, cross_fixups, prod_relocs.ref)!;
+    }
+    let sec1_reloc_count = prod_relocs.len() - sec0_reloc_count;
+
+    let sec0_all_relocs = prod_relocs.as_slice();
+    let sec0_reloc_slice = sec0_all_relocs.slice(0usize, sec0_reloc_count).unwrap();
+    let icf_digest = compute_canonical_section_digest(sec0_bytes.as_slice(), sec0_reloc_slice);
     var icf_flags = (SECTION_FLAG_EXECUTABLE'bitvec or SECTION_FLAG_ICF_ELIGIBLE'bitvec).as(u8);
     if config.is_address_taken {
         icf_flags = (icf_flags'bitvec or SECTION_FLAG_ADDRESS_TAKEN'bitvec).as(u8);
     }
-    let toc = SectionToc {
+    let toc0 = SectionToc {
         kind: SectionKind.text_hot,
         align_log2: sec_align_log2,
         icf_flags: icf_flags,
         _pad0: 0u8,
         name_str_off: 0u32,
         payload_rel_off: 0u32,
-        byte_len: sec_bytes.len().as(u32),
+        byte_len: sec0_bytes.len().as(u32),
         reloc_start: 0u32,
-        reloc_count: prod_relocs.len().as(u32),
+        reloc_count: sec0_reloc_count.as(u32),
         canonical_content_hash: icf_digest,
     }
+
+    var all_bb_edges = Vec<BbEdgeSummary, .A = A, .allocator = alloc>.try_with_capacity(bb_edges_base.len())!;
+    for ei in 0usize..bb_edges_base.len() {
+        all_bb_edges.try_push(bb_edges_base[ei].*)!;
+    }
+    try_append_weighted_call_edges(
+        func,
+        truly_cold,
+        prod_relocs.as_slice(),
+        not emit_cold,
+        all_bb_edges.ref,
+    )!;
 
     var header =
         CguProductHeader<.A = A, .allocator = alloc>
             .new(config.key, config.hydrate_group, ProductPayloadKind.native_sections);
     var wire = header.wire;
     wire.region1_offset = FLPROD_PAGE_ALIGN;
-    wire.region1_bytes = sec_bytes.len().as(u64);
+    wire.region1_bytes = (sec0_bytes.len() + sec1_bytes.len()).as(u64);
     wire.cgu_digest = icf_digest;
     wire.interface_hash = config.interface_hash;
     wire.target_feature_mask = config.features.to_u64();
-    wire.section_count = 1u16;
+    wire.section_count = if emit_cold { 2u16 } else { 1u16 }
     wire.export_count = 1u16;
     wire.bb_count = bb_layout.len().as(u32);
-    wire.bb_edge_count = bb_edges.len().as(u32);
+    wire.bb_edge_count = all_bb_edges.len().as(u32);
     header.wire = wire;
 
     var ipra_flags = when {
         func.call_conv.* == .flurry_fast => IPRA_FLAG_FLURRY_FAST,
         func.call_conv.* == .sysv64 or func.call_conv.* == .c_abi => IPRA_FLAG_EXTERN_C,
         else => 0u8,
+    }
+    if has_indirect_call {
+        ipra_flags = (ipra_flags'bitvec or IPRA_FLAG_INDIRECT_CALL'bitvec).as(u8);
     }
     var bound_bytes = 0u32;
     if ipra_mach.certified_bound_bytes is limit? do {
@@ -1304,8 +2072,35 @@ where
         actual_frame_bytes: ipra_mach.actual_frame_bytes,
         certified_bound_bytes: bound_bytes,
     }
-    header.section_tocs.try_push(toc)!;
+    header.section_tocs.try_push(toc0)!;
     header.section_names.try_push(func.name.*)!;
+
+    var sections = Vec<SectionBlob<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+    let total_code_bytes = sec0_bytes.len() + sec1_bytes.len();
+    let sec0_len = sec0_bytes.len();
+    sections.try_push(SectionBlob<.A = A, .allocator = alloc> { toc: toc0, bytes: sec0_bytes })!;
+
+    if emit_cold {
+        let sec1_all_relocs = prod_relocs.as_slice();
+        let sec1_reloc_slice = sec1_all_relocs.slice(sec0_reloc_count, prod_relocs.len()).unwrap();
+        let cold_digest = compute_canonical_section_digest(sec1_bytes.as_slice(), sec1_reloc_slice);
+        let toc1 = SectionToc {
+            kind: SectionKind.text_cold,
+            align_log2: cold_align_log2,
+            icf_flags: SECTION_FLAG_EXECUTABLE,
+            _pad0: 0u8,
+            name_str_off: 0u32,
+            payload_rel_off: sec0_len.as(u32),
+            byte_len: sec1_bytes.len().as(u32),
+            reloc_start: sec0_reloc_count.as(u32),
+            reloc_count: sec1_reloc_count.as(u32),
+            canonical_content_hash: cold_digest,
+        }
+        header.section_tocs.try_push(toc1)!;
+        header.section_names.try_push(func.name.*)!;
+        sections.try_push(SectionBlob<.A = A, .allocator = alloc> { toc: toc1, bytes: sec1_bytes })!;
+    }
+
     header
         .exports
         .try_push(
@@ -1314,22 +2109,19 @@ where
                 section_idx: 0u16,
                 visibility: SymbolVisibility.global_export,
                 offset: 0u32,
-                size: sec_bytes.len().as(u32),
+                size: sec0_len.as(u32),
                 align: sec_align_bytes,
             },
         )!;
     for bi in 0usize..bb_layout.len() {
         header.bb_layout.try_push(bb_layout[bi].*)!;
     }
-    for ei in 0usize..bb_edges.len() {
-        header.bb_edges.try_push(bb_edges[ei].*)!;
+    for ei in 0usize..all_bb_edges.len() {
+        header.bb_edges.try_push(all_bb_edges.get(ei).unwrap())!;
     }
     for pi in 0usize..patch_points.len() {
         header.patch_points.try_push(patch_points[pi].*)!;
     }
-
-    var sections = Vec<SectionBlob<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
-    sections.try_push(SectionBlob<.A = A, .allocator = alloc> { toc: toc, bytes: sec_bytes })!;
 
     let product = CguProduct<.A = A, .allocator = alloc> {
         header: header,
@@ -1345,7 +2137,7 @@ where
         .allocator = alloc> {
         product: product,
         layout: layout,
-        code_bytes: emitted.len(),
+        code_bytes: total_code_bytes,
         patch_point_count: patch_points.len(),
     }
 }
@@ -1353,7 +2145,9 @@ where
 {-
     Track 2 post-RA emission entry point:
     computes frame layout (enforcing `CertifiedBound`), encodes every `MachBlock`
-    with IPRA shrink patch points, and packages a canonical `.flprod` `CguProduct`.
+    (splitting non-trivial cold regions into `.text.cold` with cross-section PC32
+    relocations and emitting balanced caller-side IPRA patch points), and packages
+    a canonical `.flprod` `CguProduct`.
 -}
 pub fn try_emit_mach_func_x86(
     func: *MachFunc<.A = FA, .allocator = fa>,
@@ -1381,6 +2175,9 @@ where
         _ => return error X86CodegenErr.MachIrFailure,
     }
     var ipra_mach = compute_ipra_summary(func, layout, .target = config.target);
+    let (own_gpr_init, own_vec_init, own_kmask_init, has_indirect_call) = compute_own_clobber_masks(func);
+    var own_gpr = own_gpr_init;
+    var own_vec = own_vec_init;
 
     -- A wide AVX write can leave dirty upper lanes across an entire chain
     -- of scalar callees. RA spills live vector values at calls on SysV and
@@ -1450,6 +2247,10 @@ where
     -- sequences can be expensive to decode on older baseline CPUs.
     code.long_nops = config.features.avx2;
     code.avx512f = config.features.avx512f;
+    var cold_code = CodeBuffer<.A = A, .allocator = alloc>.new();
+    cold_code.long_nops = config.features.avx2;
+    cold_code.avx512f = config.features.avx512f;
+
     var patch_points = Vec<PatchPointEntry, .A = A, .allocator = alloc>.new();
     let has_frame = layout.total_frame_bytes > 0u32;
     var saved_regs = Vec<Gpr64, .A = A, .allocator = alloc>.new();
@@ -1460,6 +2261,7 @@ where
         code.try_push_r(Gpr64.rbp)!;
         code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
     }
+    var saved_mask: u16 = if has_frame { 0x0020u16 } else { 0u16 }
     for r_idx in 0usize..16usize {
         let r_bit = r_idx.as(u8);
         continue while r_bit == 5u8
@@ -1468,6 +2270,7 @@ where
         let pp_off = code.len().as(u32);
         code.try_push_r(gpr)!;
         saved_regs.try_push(gpr)!;
+        saved_mask = builtin.math.bit_or(saved_mask, 1u16.wrapping_shl(r_idx.as(u32)));
         patch_points
             .try_push(
                 PatchPointEntry {
@@ -1493,32 +2296,53 @@ where
         -- push patches are unpaired and cannot be removed by IPRA.
         if stable_frame and aligned_below_rbp > 128u32 and aligned_below_rbp <= i32.MAX.as(u32) {
             code.fixed_frame_depth = aligned_below_rbp.as(i32);
+            cold_code.fixed_frame_depth = aligned_below_rbp.as(i32);
         }
         let sub_imm = aligned_below_rbp - saved_bytes;
         if sub_imm >= 4096u32 {
             map_enc(code.try_emit_inline_stack_probe_r11(sub_imm))!;
             ipra_mach.gpr_clobber_mask =
                 (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r11.bit_mask()).as(u16);
+            own_gpr = (own_gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
         } else {
             code.try_sub_ri32(Gpr64.rsp, sub_imm.as(i32))!;
         }
     }
 
-    let n_blocks = func.block_count();
-    var bb_labels = Vec<LabelId, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
-    for _ in 0usize..n_blocks {
-        bb_labels.try_push(map_enc(code.try_alloc_label())!)!;
-    }
-
-    let index = try_index_edits<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
-    let (live_in_gpr, live_in_vec) =
-        try_compute_block_phys_live_in<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func, index.as_slice())!;
-
     let emit_vzeroupper = uses_wide and can_clear;
     if emit_vzeroupper {
         -- IPRA tracks whole registers, including the cleared upper lanes.
         ipra_mach.vec_clobber_mask = 0xFFFFu32;
+        own_vec = 0xFFFFu32;
     }
+
+    -- Publish exact caller-visible clobber summary for whole-program IPRA:
+    -- direct callees' clobbers are propagated bottom-up in `hydrate/ipra.fl`,
+    -- while prologue-saved callee-saved regs are preserved for callers.
+    var sealed_gpr = builtin.math.bit_and(own_gpr, builtin.math.bit_xor(0xFFFFu16, saved_mask));
+    var sealed_vec = own_vec;
+    var sealed_kmask = own_kmask_init;
+    if has_indirect_call {
+        sealed_gpr = builtin.math.bit_or(sealed_gpr, config.target.gpr_caller_saved_mask.as(u16));
+        sealed_vec = builtin.math.bit_or(sealed_vec, config.target.vec_caller_saved_mask);
+        sealed_kmask = 0xFFu8;
+    }
+    ipra_mach.gpr_clobber_mask = sealed_gpr;
+    ipra_mach.vec_clobber_mask = sealed_vec;
+    ipra_mach.kmask_clobber = sealed_kmask;
+
+    let n_blocks = func.block_count();
+    let index = try_index_edits<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
+    let (live_in_gpr, live_in_vec) =
+        try_compute_block_phys_live_in<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func, index.as_slice())!;
+    let truly_cold = try_classify_cold_blocks<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
+    let allow_call_patches = func.call_conv.* == .flurry_fast and not has_indirect_call;
+    let exclusive_slots = if allow_call_patches {
+        try_compute_exclusive_spill_slots<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!
+    } else {
+        Vec<bool, .A = A, .allocator = alloc>.new()
+    }
+
     var placement = Vec<BlockPlacement, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     for i in 0usize..n_blocks {
         placement.try_push(BlockPlacement { destination: i, following: n_blocks, previous: n_blocks, detached: false })!;
@@ -1541,26 +2365,33 @@ where
                     }
                 },
             }
-        } else if detached_path(func, bi) {
+        } else if detached_path(func, bi, truly_cold.as_slice()) {
             entry.detached = true;
         }
         placement.set(bi, entry);
     }
-    -- A cold branch that rejoins the hot path needs an explicit jump.
-    -- Its physical successor is the next detached block, not the next
-    -- hot label in MachIR order.
+    -- Build three disjoint chains: hot body (`following`), non-cold detached
+    -- tail returns (`next_tail`), and truly cold blocks (`next_cold`).
     var following = n_blocks;
+    var next_tail = n_blocks;
     var next_cold = n_blocks;
     var rev = n_blocks;
     while rev > 0usize {
         rev -= 1usize;
         var entry = placement.get(rev).unwrap();
-        entry.following = if entry.detached { next_cold } else { following }
+        let is_cold_detached = entry.detached and truly_cold.get(rev).unwrap();
+        let is_tail_detached = entry.detached and not is_cold_detached;
+        entry.following = when {
+            is_cold_detached => next_cold,
+            is_tail_detached => next_tail,
+            else => following,
+        }
         if entry.destination != rev {
             entry.destination = label_root(placement.ref, entry.destination);
-            bb_labels.set(rev, bb_labels.get(entry.destination).unwrap());
-        } else if entry.detached {
+        } else if is_cold_detached {
             next_cold = rev;
+        } else if is_tail_detached {
+            next_tail = rev;
         } else {
             following = rev;
         }
@@ -1569,14 +2400,57 @@ where
         }
         placement.set(rev, entry);
     }
-    place_branch_successors(func, index.as_slice(), placement.as_slice());
+    place_branch_successors(func, index.as_slice(), placement.as_slice(), truly_cold.as_slice());
+
+    let split_cold =
+        next_cold < n_blocks
+            and should_split_cold_section(func, index.as_slice(), placement.as_slice(), truly_cold.as_slice());
+
+    var block_sec = Vec<u16, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    for bi in 0usize..n_blocks {
+        let entry = placement.get(bi).unwrap();
+        let root = entry.destination;
+        let root_entry = placement.get(root).unwrap();
+        let sec = if split_cold and root_entry.detached and truly_cold.get(root).unwrap() {
+            1u16
+        } else {
+            0u16
+        }
+        block_sec.try_push(sec)!;
+    }
+
+    var bb_labels = Vec<LabelId, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    for bi in 0usize..n_blocks {
+        let entry = placement.get(bi).unwrap();
+        if entry.destination == bi {
+            let lbl = if block_sec.get(bi).unwrap() == 1u16 {
+                map_enc(cold_code.try_alloc_label())!
+            } else {
+                map_enc(code.try_alloc_label())!
+            }
+            bb_labels.try_push(lbl)!;
+        } else {
+            bb_labels.try_push(LabelId.new(0u32).unwrap())!;
+        }
+    }
+    for bi in 0usize..n_blocks {
+        let dest = placement.get(bi).unwrap().destination;
+        if dest != bi {
+            bb_labels.set(bi, bb_labels.get(dest).unwrap());
+        }
+    }
 
     var bb_layout = Vec<BbLayoutEntry, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     var bb_edges = Vec<BbEdgeSummary, .A = A, .allocator = alloc>.new();
     var pending_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();
+    var cold_pending_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();
+    var pending_call_patches = Vec<PendingCallPatch, .A = A, .allocator = alloc>.new();
+    var cross_fixups = Vec<CrossSectionFixup, .A = A, .allocator = alloc>.new();
     var edits = Vec<LayoutEdit, .A = A, .allocator = alloc>.new();
+    var cold_edits = Vec<LayoutEdit, .A = A, .allocator = alloc>.new();
     var sec_align_log2: u8 = 4u8;
     var sec_align_bytes: u32 = 16u32;
+    var cold_align_log2: u8 = 0u8;
 
     -- A frame with saved registers or VZEROUPPER has a teardown longer
     -- than even a near JMP. Keep the hottest return on the direct path.
@@ -1611,7 +2485,7 @@ where
                 )!;
         }
         bb_layout.try_push(BbLayoutEntry {
-            section_idx: 0u16,
+            section_idx: block_sec.get(bi).unwrap(),
             flags: 0u16,
             rel_offset: 0u32,
             byte_len: 0u32,
@@ -1620,91 +2494,246 @@ where
     }
 
     let epilogue: ?SharedEpilogue = if exits > 1usize {
-        SharedEpilogue { anchor: anchor, label: map_enc(code.try_alloc_label())! }
+        let a_sec = block_sec.get(anchor).unwrap();
+        let elbl = if a_sec == 1u16 {
+            map_enc(cold_code.try_alloc_label())!
+        } else {
+            map_enc(code.try_alloc_label())!
+        }
+        SharedEpilogue { anchor: anchor, sec: a_sec, label: elbl }
     } else { null }
-    -- Layout rows remain keyed by block ID. The late blocks run through
-    -- the same encoder as hot blocks so calls and fixups keep their offsets.
-    var cursor = following;
-    while cursor < n_blocks {
-        let bi = cursor;
-        let entry = placement.get(bi).unwrap();
-        let late = entry.detached;
-        cursor = if not late and entry.following == n_blocks { next_cold } else { entry.following }
-        let b_id = MachBlockId.from_index(bi).unwrap();
-        let b_meta = func.blocks.get(bi).unwrap();
-        let req_align = when {
-            b_meta.align_bytes >= 32u8 or (b_meta.is_loop_header and not b_meta.is_cold) => 32usize,
-            b_meta.align_bytes >= 16u8 => 16usize,
-            else => 1usize,
+
+    -- Emit hot chain -> non-cold tail chain -> cold chain (into `cold_code` when split,
+    -- or into the tail of `code` when below the splitting cost threshold).
+    let chain_heads = [following, next_tail, next_cold];
+    for phase in 0usize..3usize {
+        var cursor = chain_heads[phase].*;
+        while cursor < n_blocks {
+            let bi = cursor;
+            let entry = placement.get(bi).unwrap();
+            cursor = entry.following;
+            let cur_sec = block_sec.get(bi).unwrap();
+            let late = entry.detached;
+            let b_id = MachBlockId.from_index(bi).unwrap();
+            let b_meta = func.blocks.get(bi).unwrap();
+            let req_align = when {
+                b_meta.align_bytes >= 32u8 or (b_meta.is_loop_header and not b_meta.is_cold) => 32usize,
+                b_meta.align_bytes >= 16u8 => 16usize,
+                else => 1usize,
+            }
+            if cur_sec == 1u16 {
+                if req_align > 1usize {
+                    let start = cold_code.len().as(u32);
+                    cold_code.try_align_to(req_align)!;
+                    cold_edits.try_push(LayoutEdit.padding(start, cold_code.len().as(u32), req_align.as(u8)))!;
+                    if req_align >= 32usize { cold_align_log2 = 5u8; }
+                    else if cold_align_log2 < 4u8 { cold_align_log2 = 4u8; }
+                }
+                cold_code.bind_label(bb_labels.get(bi).unwrap())! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                let bb_start = cold_code.cur_offset_u32()! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                let first_fixup = cold_code.fixup_table().fixup_count();
+                try_emit_block_body(
+                    func,
+                    index.as_slice(),
+                    placement.as_slice(),
+                    b_id,
+                    bi,
+                    cur_sec,
+                    block_sec.as_slice(),
+                    bb_labels.as_slice(),
+                    live_in_gpr.as_slice(),
+                    live_in_vec.as_slice(),
+                    saved_regs.as_slice(),
+                    has_frame,
+                    emit_vzeroupper,
+                    config.features.avx2,
+                    config.target,
+                    allow_call_patches,
+                    exclusive_slots.as_slice(),
+                    epilogue,
+                    cold_pending_tables.ref,
+                    pending_call_patches.ref,
+                    cross_fixups.ref,
+                    cold_code.ref,
+                )!;
+                try_record_branches(cold_edits.ref, cold_code.fixup_table().fixups_slice(), first_fixup)!;
+                let bb_end = cold_code.cur_offset_u32()! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                var bb_flags = if entry.following == n_blocks { 0u16 } else { BB_FLAG_CAN_FALLTHROUGH }
+                bb_flags = (bb_flags'bitvec or BB_FLAG_COLD'bitvec).as(u16);
+                if b_meta.is_loop_header {
+                    bb_flags = (bb_flags'bitvec or BB_FLAG_LOOP_HEADER'bitvec).as(u16);
+                }
+                var row = bb_layout.get(bi).unwrap();
+                row.section_idx = 1u16;
+                row.flags = bb_flags;
+                row.rel_offset = bb_start;
+                row.byte_len = bb_end - bb_start;
+                bb_layout.set(bi, row);
+            } else {
+                if req_align > 1usize {
+                    let start = code.len().as(u32);
+                    code.try_align_to(req_align)!;
+                    edits.try_push(LayoutEdit.padding(start, code.len().as(u32), req_align.as(u8)))!;
+                }
+                if req_align >= 32usize {
+                    sec_align_log2 = 5u8;
+                    sec_align_bytes = 32u32;
+                }
+                code.bind_label(bb_labels.get(bi).unwrap())! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                let bb_start = code.cur_offset_u32()! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                let first_fixup = code.fixup_table().fixup_count();
+                try_emit_block_body(
+                    func,
+                    index.as_slice(),
+                    placement.as_slice(),
+                    b_id,
+                    bi,
+                    cur_sec,
+                    block_sec.as_slice(),
+                    bb_labels.as_slice(),
+                    live_in_gpr.as_slice(),
+                    live_in_vec.as_slice(),
+                    saved_regs.as_slice(),
+                    has_frame,
+                    emit_vzeroupper,
+                    config.features.avx2,
+                    config.target,
+                    allow_call_patches,
+                    exclusive_slots.as_slice(),
+                    epilogue,
+                    pending_tables.ref,
+                    pending_call_patches.ref,
+                    cross_fixups.ref,
+                    code.ref,
+                )!;
+                try_record_branches(edits.ref, code.fixup_table().fixups_slice(), first_fixup)!;
+                let bb_end = code.cur_offset_u32()! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                var bb_flags = if (late or split_cold) and entry.following == n_blocks {
+                    0u16
+                } else {
+                    BB_FLAG_CAN_FALLTHROUGH
+                }
+                if late or b_meta.is_cold {
+                    bb_flags = (bb_flags'bitvec or BB_FLAG_COLD'bitvec).as(u16);
+                }
+                if b_meta.is_loop_header {
+                    bb_flags = (bb_flags'bitvec or BB_FLAG_LOOP_HEADER'bitvec).as(u16);
+                }
+                var row = bb_layout.get(bi).unwrap();
+                row.section_idx = 0u16;
+                row.flags = bb_flags;
+                row.rel_offset = bb_start;
+                row.byte_len = bb_end - bb_start;
+                bb_layout.set(bi, row);
+            }
         }
-        if req_align > 1usize {
-            let start = code.len().as(u32);
-            code.try_align_to(req_align)!;
-            edits.try_push(LayoutEdit.padding(start, code.len().as(u32), req_align.as(u8)))!;
-        }
-        if req_align >= 32usize {
-            sec_align_log2 = 5u8;
-            sec_align_bytes = 32u32;
-        }
-        code.bind_label(bb_labels.get(bi).unwrap())! {
-            e => return error X86CodegenErr.EncodeFailure(e),
-        }
-        let bb_start = code.cur_offset_u32()! {
-            e => return error X86CodegenErr.EncodeFailure(e),
-        }
-        let first_fixup = code.fixup_table().fixup_count();
-        try_emit_block_body(
-            func,
-            index.as_slice(),
-            placement.as_slice(),
-            b_id,
-            bi,
-            bb_labels.as_slice(),
-            live_in_gpr.as_slice(),
-            live_in_vec.as_slice(),
-            saved_regs.as_slice(),
-            has_frame,
-            emit_vzeroupper,
-            config.features.avx2,
-            epilogue,
-            pending_tables.ref,
-            code.ref,
-        )!;
-        try_record_branches(edits.ref, code.fixup_table().fixups_slice(), first_fixup)!;
-        let bb_end = code.cur_offset_u32()! {
-            e => return error X86CodegenErr.EncodeFailure(e),
-        }
-        var bb_flags = if late and entry.following == n_blocks { 0u16 } else { BB_FLAG_CAN_FALLTHROUGH }
-        if late or b_meta.is_cold {
-            bb_flags = (bb_flags'bitvec or BB_FLAG_COLD'bitvec).as(u16);
-        }
-        if b_meta.is_loop_header {
-            bb_flags = (bb_flags'bitvec or BB_FLAG_LOOP_HEADER'bitvec).as(u16);
-        }
-        var row = bb_layout.get(bi).unwrap();
-        row.flags = bb_flags;
-        row.rel_offset = bb_start;
-        row.byte_len = bb_end - bb_start;
-        bb_layout.set(bi, row);
     }
 
-    -- Prologue save sites precede the first edit. Emit tables only after
-    -- branches, block boundaries, call relocations and RIP bases are final.
-    code.try_relax_mach_branches(edits.as_slice(), bb_layout.as_slice())!;
+    -- Relax branches independently per section so cross-section rel32 jumps
+    -- remain rel32 and hot/cold block offsets stay exact.
+    if split_cold {
+        var hot_rows = Vec<BbLayoutEntry, .A = A, .allocator = alloc>.new();
+        var hot_ids = Vec<usize, .A = A, .allocator = alloc>.new();
+        var cold_rows = Vec<BbLayoutEntry, .A = A, .allocator = alloc>.new();
+        var cold_ids = Vec<usize, .A = A, .allocator = alloc>.new();
+        for bi in 0usize..n_blocks {
+            let row = bb_layout.get(bi).unwrap();
+            if row.section_idx == 1u16 {
+                cold_rows.try_push(row)!;
+                cold_ids.try_push(bi)!;
+            } else {
+                hot_rows.try_push(row)!;
+                hot_ids.try_push(bi)!;
+            }
+        }
+        code.try_relax_mach_branches(edits.as_slice(), hot_rows.as_slice())!;
+        cold_code.try_relax_mach_branches(cold_edits.as_slice(), cold_rows.as_slice())!;
+        for i in 0usize..hot_ids.len() {
+            bb_layout.set(hot_ids.get(i).unwrap(), hot_rows.get(i).unwrap());
+        }
+        for i in 0usize..cold_ids.len() {
+            bb_layout.set(cold_ids.get(i).unwrap(), cold_rows.get(i).unwrap());
+        }
+    } else {
+        code.try_relax_mach_branches(edits.as_slice(), bb_layout.as_slice())!;
+    }
+
+    -- Resolve call-split IPRA patch points AFTER branch relaxation so every
+    -- recorded offset matches the final relaxed instruction stream.
+    for pi in 0usize..pending_call_patches.len() {
+        let p = pending_call_patches.get(pi).unwrap();
+        let off_opt = if p.sec == 1u16 {
+            cold_code.fixup_table().label_offset(p.label)
+        } else {
+            code.fixup_table().label_offset(p.label)
+        }
+        if off_opt is off? do {
+            patch_points
+                .try_push(
+                    PatchPointEntry {
+                        section_idx: p.sec,
+                        reg_id: p.reg_id,
+                        patch_kind: p.patch_kind,
+                        offset: off,
+                        byte_len: p.byte_len,
+                        frame_delta_bytes: p.frame_delta,
+                        _pad0: 0u32,
+                    },
+                )!;
+        }
+    }
 
     -- Retain the original block identifiers and edge summaries, with
     -- zero-sized forwarding rows at their resolved label offsets.
     for bi in 0usize..n_blocks {
         let dest = placement.get(bi).unwrap().destination;
         continue while bi == dest;
+        let dest_row = bb_layout.get(dest).unwrap();
         var row = bb_layout.get(bi).unwrap();
-        row.rel_offset = bb_layout.get(dest).unwrap().rel_offset;
+        row.section_idx = dest_row.section_idx;
+        row.rel_offset = dest_row.rel_offset;
         bb_layout.set(bi, row);
     }
-    try_emit_pending_inline_tables(func, bb_labels.as_slice(), pending_tables.as_slice(), code.ref)!;
+    try_emit_pending_inline_tables_in_sec(
+        func,
+        0u16,
+        block_sec.as_slice(),
+        bb_labels.as_slice(),
+        pending_tables.as_slice(),
+        cross_fixups.ref,
+        code.ref,
+    )!;
+    if split_cold {
+        try_emit_pending_inline_tables_in_sec(
+            func,
+            1u16,
+            block_sec.as_slice(),
+            bb_labels.as_slice(),
+            cold_pending_tables.as_slice(),
+            cross_fixups.ref,
+            cold_code.ref,
+        )!;
+    }
 
     code.resolve_fixups()! {
         e => return error X86CodegenErr.EncodeFailure(e),
+    }
+    if split_cold {
+        cold_code.resolve_fixups()! {
+            e => return error X86CodegenErr.EncodeFailure(e),
+        }
     }
 
     try_seal_mach_cgu_product(
@@ -1712,12 +2741,18 @@ where
         config,
         layout,
         ipra_mach,
+        has_indirect_call,
         code.ref,
+        cold_code.ref,
+        split_cold,
+        cross_fixups.as_slice(),
+        truly_cold.as_slice(),
         bb_layout.as_slice(),
         bb_edges.as_slice(),
         patch_points.as_slice(),
         sec_align_log2,
         sec_align_bytes,
+        cold_align_log2,
     )!
 }
 
