@@ -46,7 +46,7 @@ struct Walk where A :- Allocator, quote a: lift *A {
     source_slot: u32 = 0u32,
     flow: u8 = 0u8,
     result_local: ?luna_body_ir.LocalIdx = null,
-    result: ComptimeVal = ComptimeVal.UNINIT,
+    result: ?ComptimeVal = null,
     target: u32 = u32.MAX,
     loops: Vec<Loop>,
     exits: Vec<Tuple<u32, u32>>,
@@ -119,11 +119,8 @@ fn run(
         let ty = locals[i].ty.core.*;
 
         if vm is machine? do {
-            machine
-                .local(
-                    machine.specialize(f, ty)!,
-                    if i < args.len() { args[i].* } else { ComptimeVal.UNINIT },
-                )!;
+            let init: ?ComptimeVal = if i < args.len() { args[i].* } else { null }
+            machine.local(machine.specialize(f, ty)!, init)!;
         } else {
             bc.consts.push(ty);
         }
@@ -165,10 +162,11 @@ fn run(
     let result = walk.result;
     if vm is machine? do {
         machine.leave(f);
+        result.ok_or(ComptimeErr.InvalidBody)
     } else {
         let _ = walk.jump(HALT, 0u32, 0u32)!;
+        ComptimeVal.UNIT
     }
-    result
 }
 
 -- A let may share an arena aggregate with the incoming argument.
@@ -206,9 +204,10 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
 
     fn finish(*self, reg: u32) -> !ComptimeErr void {
         if self.vm.* is machine? do {
-            self.result.* = machine.get(self.frame.*, reg)!;
+            let val = machine.get(self.frame.*, reg)!;
+            self.result.* = val;
             if self.result_local.* is slot? do {
-                machine.slots.assign(self.frame.base.* + slot.index(), self.result.*)!;
+                machine.slots.assign(self.frame.base.* + slot.index(), val)!;
             }
             self.flow.* = RET;
         } else {

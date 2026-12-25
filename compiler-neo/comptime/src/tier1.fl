@@ -13,7 +13,7 @@ struct Progress {
     frame: Frame,
     pc: usize,
     fuel: u64,
-    result: ComptimeVal = ComptimeVal.UNINIT,
+    result: ?ComptimeVal = null,
 }
 
 derive Clone, Copy for Progress;
@@ -60,7 +60,7 @@ fn start(
     f.instance = instance;
     f.impl_prefix = bc.impl_prefix.*;
     for j in 1usize..bc.consts.len() {
-        let val = if j <= args.len() { args[j - 1usize].* } else { ComptimeVal.UNINIT }
+        let val: ?ComptimeVal = if j <= args.len() { args[j - 1usize].* } else { null }
         vm.local(vm.specialize(f, bc.consts.get(j).unwrap())!, val)!;
     }
     Progress { frame: f, pc: pc, fuel: fuel }
@@ -201,15 +201,16 @@ fn advance(
 
             op == SNAPSHOT => tier0.seal_snapshot(vm, f, x)!,
             op == RET => {
-                result = vm.get(f, x)!;
+                let val = vm.get(f, x)!;
+                result = val;
                 return error ComptimeErr.InvalidBody while tail.len() > 1usize;
                 if tail.get(0usize) is slot? do {
-                    vm.slots.assign(f.base + slot.as(usize), result)!;
+                    vm.slots.assign(f.base + slot.as(usize), val)!;
                 }
                 pc = y.as(usize);
             },
 
-            op == HALT => return Boundary.finished(result),
+            op == HALT => return Boundary.finished(result.ok_or(ComptimeErr.InvalidBody)!),
             op == 40u8 or op == 41u8 or op == 155u8 => {
                 let closure = vm.is_closure(f, inst)!;
                 let argv = vm.arguments(f, tail.as_slice())!;

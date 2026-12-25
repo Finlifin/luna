@@ -66,8 +66,7 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             return self.term(term, 0usize);
         }
 
-        return error ComptimeErr.EscapingReference while v == ComptimeVal.UNINIT
-            or v.as_slot_ref().is_some()
+        return error ComptimeErr.EscapingReference while v.as_slot_ref().is_some()
             or v.as_code().is_some()
             or v.as_abstract_param().is_some();
         if v.null_type() is ty? do {
@@ -108,7 +107,10 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 
         for j in 0usize..r.count {
-            self.inspect(self.arena.*.field(v, j)!, depth + 1usize)!;
+            let child? = self.arena.*.fields.get(r.fields + j).unwrap() else {
+                return error ComptimeErr.EscapingReference;
+            }
+            self.inspect(child, depth + 1usize)!;
         }
 
         let _ = self.valid.try_insert(v)! {
@@ -234,7 +236,9 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 words.push(self.arena.*.data.get(obj.words + i).unwrap());
             }
 
-            let child = self.arena.*.fields.get(obj.fields + i).unwrap();
+            let child? = self.arena.*.fields.get(obj.fields + i).unwrap() else {
+                return error ComptimeErr.EscapingReference;
+            }
             let field_ty = if obj.kind == ArenaObjKind.OBJECT {
                 TermId.from_raw(self.arena.*.data.get(obj.words + obj.count + i).unwrap()).unwrap()
             } else {

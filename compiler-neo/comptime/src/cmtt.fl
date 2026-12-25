@@ -377,7 +377,10 @@ impl:code Vm {
             return error ComptimeErr.InvalidQuote while row.count != 2usize and row.count != 3usize;
             var children = Vec<CodeWitness>.new();
             for j in 0usize..row.count {
-                let child = self.arena.fields.get(row.fields + j).ok_or(ComptimeErr.InvalidQuote)!;
+                let slot? = self.arena.fields.get(row.fields + j) else {
+                    return error ComptimeErr.InvalidQuote;
+                }
+                let child? = slot else { return error ComptimeErr.InvalidQuote; }
                 return error ComptimeErr.InvalidQuote while child.as_code().unwrap_or(index) >= index;
                 children.push(self.read_witness(child, depth + 1usize, remaining)!);
             }

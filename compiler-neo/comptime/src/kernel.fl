@@ -21,7 +21,7 @@ use val.ComptimeVal;
 struct Frame {
     impl_prefix: usize = 0usize,
     instance: ?TermId = null,
-    closure: ComptimeVal = ComptimeVal.UNINIT,
+    closure: ?ComptimeVal = null,
     base: usize,
     first: usize,
     count: usize,
@@ -35,7 +35,7 @@ struct Vm {
     arena: ComptimeArena,
     slots: ComptimeSlots,
     budget: VmBudget,
-    regs: Vec<ComptimeVal>,
+    regs: Vec<?ComptimeVal>,
     depth: u32 = 0u32,
     spent: u64 = 0u64,
     staged: Vec<reflection.Staged>,
@@ -87,7 +87,7 @@ impl Vm {
             arena: arena,
             slots: ComptimeSlots.new(),
             budget: budget,
-            regs: Vec<ComptimeVal>.new(),
+            regs: Vec<?ComptimeVal>.new(),
             staged: Vec<reflection.Staged>.new(),
         }
     }
@@ -163,13 +163,13 @@ impl Vm {
         self.depth.* += 1u32;
         let f = Frame { base: self.slots.len(), first: self.regs.len(), count: n }
         for _ in 0usize..n {
-            self.regs.push(ComptimeVal.UNINIT);
+            self.regs.push(null);
         }
         f
     }
 
-    fn local(*self, ty: TermId, value: ComptimeVal) -> !ComptimeErr void {
-        let cooked = self.unpack(value, ty)!;
+    fn local(*self, ty: TermId, value: ?ComptimeVal) -> !ComptimeErr void {
+        let cooked: ?ComptimeVal = if value is v? do { self.unpack(v, ty)! } else { null }
         let _ = self.slots.push(cooked, ty, self.depth.*.as(u16))!;
     }
 
@@ -196,9 +196,7 @@ impl Vm {
     fn get(*self, f: Frame, reg: u32) -> !ComptimeErr ComptimeVal {
         return ComptimeVal.UNIT while reg == u32.MAX;
         return error ComptimeErr.InvalidBody while reg.as(usize) >= f.count;
-        let v = self.regs.get(f.first + reg.as(usize)).unwrap();
-        return error ComptimeErr.UninitializedLocal while v == ComptimeVal.UNINIT;
-        v
+        self.regs.get(f.first + reg.as(usize)).unwrap().ok_or(ComptimeErr.UninitializedLocal)
     }
 
     fn truth(*self, f: Frame, reg: u32) -> !ComptimeErr bool {
@@ -697,10 +695,14 @@ impl Vm {
             153u8 or 154u8 => self.syntax(f, i, tail),
             173u8 or 174u8 => self.compose_code(f, i, tail),
             56u8 => self.capture(f, i, tail),
-            156u8 => self.arena.field(f.closure, x.as(usize)),
+            156u8 => {
+                let closure? = f.closure else { return error ComptimeErr.InvalidValue; }
+                self.arena.field(closure, x.as(usize))
+            },
             157u8 => {
+                let closure? = f.closure else { return error ComptimeErr.InvalidValue; }
                 let value = self.get(f, y)!;
-                self.arena.replace(f.closure, x.as(usize), value)!;
+                self.arena.replace(closure, x.as(usize), value)!;
                 ComptimeVal.UNIT
             },
 

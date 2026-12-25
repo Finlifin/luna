@@ -1,4 +1,6 @@
 use backend.{LLVM_BACKEND_ABI_VERSION, LlvmBackend}
+use cf_builder.BlockRef;
+use ir_helpers.{Operand, PtrRef, ValIdx, ValRef}
 use luna_base.Digest128;
 use std.prelude.*;
 
@@ -7,6 +9,43 @@ test llvm_backend_abi_identity {
     let backend = LlvmBackend.new();
     let id = backend.backend_abi_id();
     std.panic.assert(id != Digest128.ZERO);
+}
+
+test ir_handle_niche_sizes {
+    std.panic.assert_eq(Type.size_of(ValIdx), 4usize);
+    std.panic.assert_eq(Type.size_of(?ValIdx), 4usize);
+    std.panic.assert(Type.has_niche(ValIdx));
+
+    std.panic.assert_eq(Type.size_of(ValRef), 24usize);
+    std.panic.assert_eq(Type.size_of(Operand), 24usize);
+    std.panic.assert(Type.has_niche(ValRef));
+
+    std.panic.assert_eq(Type.size_of(PtrRef), 8usize);
+    std.panic.assert_eq(Type.size_of(?PtrRef), 8usize);
+    std.panic.assert(Type.has_niche(PtrRef));
+
+    std.panic.assert_eq(Type.size_of(BlockRef), 4usize);
+    std.panic.assert_eq(Type.size_of(?BlockRef), 4usize);
+    std.panic.assert(Type.has_niche(BlockRef));
+
+    let none_op: Operand = null;
+    let some_val = ValRef.new(.integer(32u32), ValIdx.from_index(0usize));
+    let some_op: Operand = some_val;
+    std.panic.assert(none_op.is_none());
+    std.panic.assert(some_op.is_some());
+    std.panic.assert_eq(some_op.unwrap().kind(), .integer(32u32));
+
+    let none_ptr: ?PtrRef = null;
+    let some_ptr: ?PtrRef = PtrRef.new(ValIdx.from_index(7usize), 8u32);
+    std.panic.assert(none_ptr.is_none());
+    std.panic.assert(some_ptr.is_some());
+    std.panic.assert_eq(some_ptr.unwrap().alignment(), 8u32);
+
+    let none_blk: ?BlockRef = null;
+    let some_blk: ?BlockRef = BlockRef.from_index(3usize);
+    std.panic.assert(none_blk.is_none());
+    std.panic.assert(some_blk.is_some());
+    std.panic.assert_eq(some_blk.unwrap().index(), 3usize);
 }
 
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, TargetSpec}

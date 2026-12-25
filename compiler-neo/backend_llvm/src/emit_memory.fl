@@ -98,7 +98,7 @@ impl:memory_intrinsics IntrinsicCall {
         {
             return null while k == .unit_type;
             let access = Access {
-                alignment: addr_of(addr).alignment,
+                alignment: addr_of(addr).alignment(),
                 is_volatile: op == .mem_volatile_read,
             }
             let v = w.ir.builder.load_with(w.ir.storage(addr_of(addr), k), access)! {
@@ -117,7 +117,7 @@ impl:memory_intrinsics IntrinsicCall {
             return error LlvmBackendErr.VerificationFailed while k != .unit_type;
             return null while kind_of(other) == .unit_type;
             let access = Access {
-                alignment: addr_of(addr).alignment,
+                alignment: addr_of(addr).alignment(),
                 is_volatile: op == .mem_volatile_write,
             }
             w

@@ -12,7 +12,7 @@ use val.ComptimeVal;
 
 struct Loan {
     slot: usize,
-    guard: ComptimeVal,
+    guard: ?ComptimeVal,
     parent: ComptimeVal,
     index: usize,
     prior: ComptimeVal,
@@ -52,8 +52,12 @@ impl:receivers Vm {
         return error ComptimeErr.RefPathDepthExceeded while path.len() / 2usize
             > self.budget.max_ref_path_depth.*.as(usize);
         let captured = i.y == 1u32;
-        var value = if captured { f.closure } else { self.slots.read(root)! }
-        var parent = ComptimeVal.UNINIT;
+        var value = if captured {
+            f.closure.ok_or(ComptimeErr.InvalidBody)!
+        } else {
+            self.slots.read(root)!
+        }
+        var parent: ?ComptimeVal = null;
         var index = 0usize;
 
         for j in 0usize..path.len() / 2usize {
@@ -63,7 +67,7 @@ impl:receivers Vm {
                     return error ComptimeErr.InvalidBody while captured;
                     self.slots.materialized(root, obj)!;
                 } else {
-                    self.arena.replace(parent, index, obj)!;
+                    self.arena.replace(parent.unwrap(), index, obj)!;
                 }
             }
 
@@ -79,9 +83,11 @@ impl:receivers Vm {
             value = self.arena.field(obj, index)!;
         }
         let cooked = self.unpack(value, i.ty)!;
-        let guard = if captured { ComptimeVal.UNINIT } else { self.slots.borrow(root)! }
+        let guard: ?ComptimeVal = if captured { null } else { self.slots.borrow(root)! }
         let slot = self.slots.push(cooked, i.ty, self.depth.*.as(u16))!.as(usize);
-        self.projected.push(Loan { slot: slot, guard: guard, parent: parent, index: index, prior: cooked });
+        self
+            .projected
+            .push(Loan { slot: slot, guard: guard, parent: parent.unwrap(), index: index, prior: cooked });
         self.slots.borrow(slot)
     }
 
@@ -95,8 +101,8 @@ impl:receivers Vm {
             if final_value != entry.prior {
                 self.arena.replace(entry.parent, entry.index, final_value)!;
             }
-            if entry.guard != ComptimeVal.UNINIT {
-                self.slots.release(entry.guard)!;
+            if entry.guard is guard? do {
+                self.slots.release(guard)!;
             }
             self.projected[i].active.* = false;
             break;

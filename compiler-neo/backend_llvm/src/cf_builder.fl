@@ -10,14 +10,32 @@ use luna_iir.{Binary, Branch, IirInstId, Loop}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
-struct BlockRef {
-    index: usize,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum BlockRef {
+    at: 0..0xFFFF_FFFF,
 }
 
-derive Clone, Copy, Eq for BlockRef;
+impl Clone for BlockRef {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for BlockRef {}
+
+impl Eq for BlockRef {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
 
 impl BlockRef {
-    fn offset(self, n: usize) -> Self = Self { index: self.index + n }
+    fn from_index(i: usize) -> Self {
+        std.panic.assert(i < 0xFFFF_FFFFusize);
+        Self.at(i.as(u32))
+    }
+
+    fn index(self) -> usize = self'bitvec.as(usize);
+
+    fn offset(self, n: usize) -> Self = Self.from_index(self.index() + n);
 }
 
 struct BlockTable {
@@ -28,7 +46,7 @@ struct BlockTable {
 impl BlockTable {
     fn new() -> Self = Self { blocks: Vec<llvm_kit.BasicBlock>.new(), incoming: Vec<bool>.new() }
 
-    fn next(*self) -> BlockRef = BlockRef { index: self.blocks.len() }
+    fn next(*self) -> BlockRef = BlockRef.from_index(self.blocks.len());
 
     fn append(*self, block: llvm_kit.BasicBlock) -> BlockRef {
         let label = self.next();
@@ -37,10 +55,10 @@ impl BlockTable {
         label
     }
 
-    fn block(*self, label: BlockRef) -> &self llvm_kit.BasicBlock = self.blocks.get(label.index).unwrap();
+    fn block(*self, label: BlockRef) -> &self llvm_kit.BasicBlock = self.blocks.get(label.index()).unwrap();
 
     fn record(*self, label: BlockRef) {
-        self.incoming.set(label.index, true);
+        self.incoming.set(label.index(), true);
     }
 }
 
@@ -49,7 +67,7 @@ impl:branches Writer {
 
     fn join(*self, label: BlockRef) {
         self.mark(label);
-        if not self.ir.flow.incoming.get(label.index).unwrap() {
+        if not self.ir.flow.incoming.get(label.index()).unwrap() {
             self.ir.builder.unreachable().unwrap();
             self.ir.terminated.* = true;
         }

@@ -6,7 +6,7 @@ use std.prelude.*;
 use val.ComptimeVal;
 
 pub struct SlotCell {
-    pub val: ComptimeVal,
+    pub val: ?ComptimeVal,
     pub ty: TermId,
     pub frame_depth: u16,
     pub locked: bool,
@@ -31,7 +31,7 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 
     pub fn len(*self) -> usize = self.cells.len();
 
-    pub fn push(*self, val: ComptimeVal, ty: TermId, depth: u16) -> !ComptimeErr u32
+    pub fn push(*self, val: ?ComptimeVal, ty: TermId, depth: u16) -> !ComptimeErr u32
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -52,7 +52,8 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         var i = slot;
         while true {
             let cell? = self.cells.get(i) else { return error ComptimeErr.IndexOutOfBounds; }
-            let next? = cell.val.as_slot_ref() else { return i; }
+            let val? = cell.val else { return i; }
+            let next? = val.as_slot_ref() else { return i; }
             return error ComptimeErr.EscapingReference while next.as(usize) >= i;
             i = next.as(usize);
             return error ComptimeErr.BorrowConflict while rebind and self.cells[i].fixed.*;
@@ -62,9 +63,7 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 
     pub fn read(*self, slot: usize) -> !ComptimeErr ComptimeVal {
         let i = self.resolve(slot)!;
-        let value = self.cells.get(i).unwrap().val;
-        return error ComptimeErr.UninitializedLocal while value == ComptimeVal.UNINIT;
-        value
+        self.cells.get(i).unwrap().val.ok_or(ComptimeErr.UninitializedLocal)
     }
 
     pub fn borrow(*self, slot: usize, .fixed: bool = false) -> !ComptimeErr ComptimeVal {
@@ -75,7 +74,8 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 
         -- Forwarded self parameters inherit the original permission. A
         -- nested borrow cannot relax the fixed root or lock a mutable one.
-        self.cells[slot].fixed.* = fixed and self.cells[slot].val.*.as_slot_ref().is_none();
+        let is_slot_ref = if self.cells[slot].val.* is v? do { v.as_slot_ref().is_some() } else { false }
+        self.cells[slot].fixed.* = fixed and not is_slot_ref;
         self.cells[slot].locked.* = true;
         ComptimeVal.from_slot_ref(slot.as(u32))
     }
@@ -127,7 +127,7 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         let _ = self.resolve(slot)!;
         return error ComptimeErr.BorrowConflict while self.cells[slot].locked.*;
         var current = self.read(slot)!;
-        var parent = ComptimeVal.UNINIT;
+        var parent: ?ComptimeVal = null;
         var last = 0usize;
         for i in 0usize..path.len() {
             if current.as_term_id() is id? do {
@@ -135,14 +135,14 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
                 if i == 0usize {
                     self.materialized(slot, current)!;
                 } else {
-                    arena.replace(parent, last, current)!;
+                    arena.replace(parent.unwrap(), last, current)!;
                 }
             }
             parent = current;
             last = path[i].*.as(usize);
-            current = arena.field(parent, last)!;
+            current = arena.field(parent.unwrap(), last)!;
         }
-        arena.replace(parent, last, value)
+        arena.replace(parent.unwrap(), last, value)
     }
 }
 

@@ -131,8 +131,7 @@ impl:reflection Vm {
         return error ComptimeErr.InvalidBody while pool.sort(domain) != .ty;
         self.check_phase(domain, domain)!;
         if i.x == RawOp.ERASE_ANY.as(u32) {
-            return error ComptimeErr.EscapingReference while input == ComptimeVal.UNINIT
-                or input.as_slot_ref().is_some();
+            return error ComptimeErr.EscapingReference while input.as_slot_ref().is_some();
             return input while domain == TermId.ty_any;
             return self.arena.aggregate(ArenaObjKind.ERASED, domain, 0u32, [input].as_slice());
         }
@@ -206,7 +205,7 @@ impl:reflection Vm {
             return self.gradual(f, i, input)#;
         }
         let mut_input = if input.as_abstract_param().is_some() {
-            var resolved = ComptimeVal.UNINIT;
+            var resolved: ?ComptimeVal = null;
 
             for j in 0usize..self.staged.len() {
                 let d = self.staged.get(j).unwrap();
@@ -216,8 +215,7 @@ impl:reflection Vm {
                 }
             }
 
-            return error ComptimeErr.InvalidValue while resolved == ComptimeVal.UNINIT;
-            resolved
+            resolved.ok_or(ComptimeErr.InvalidValue)!
         } else {
             input
         }

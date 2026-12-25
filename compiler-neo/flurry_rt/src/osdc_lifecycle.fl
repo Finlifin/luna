@@ -13,6 +13,7 @@ use abi_types.{
     CANCEL_MASK,
     ContFrame,
     ContState,
+    DropNode,
     EvidenceBinding,
     FRAME_RESERVE,
     KEEP_NON_CANCEL,
@@ -26,6 +27,7 @@ use abi_types.{
     StackReceipt,
     TaskContext,
 }
+use builtin.mem.NonNull;
 use mem_ops.flurry_memcpy;
 use osdc_stack.{flurry_current_thread_id, validate_stack_capacity}
 use osdc_switch.{AMD64_SWITCH_FRAME_BYTES, SwitchFrame64, flurry_ctx_seed_frame}
@@ -45,7 +47,7 @@ derive Clone, Copy, Eq, Debug for PreparedContLayout;
 
 pub enum AbortDisposition {
     handoff_to_parent { parent_sp: usize, cont_addr: usize },
-    unwind_root_stack { cleanup_head: usize },
+    unwind_root_stack { cleanup_head: ?NonNull<DropNode> },
 }
 
 derive Clone, Copy, Eq, Debug for AbortDisposition;
@@ -55,8 +57,8 @@ derive Clone, Copy, Eq, Debug for AbortDisposition;
 -}
 pub unsafe fn flurry_find_operation(ctx: *TaskContext, key: u64) -> !RtErr *EvidenceBinding {
     var cur = ctx.evidence_head.*;
-    while cur != 0usize {
-        let binding = builtin.mem.raw_ptr(EvidenceBinding, cur);
+    while cur is node? do {
+        let binding = builtin.mem.raw_ptr(EvidenceBinding, node.addr());
         return binding while binding.key.* == key;
         cur = binding.next.*;
     }
@@ -129,13 +131,13 @@ pub unsafe fn flurry_cap_init_frame(
     frame.stack_base.* = base_addr;
     frame.stack_bytes.* = stack_bytes.as(u64);
     frame.origin_thread.* = flurry_current_thread_id();
-    frame.inner.active_cont.* = layout.frame_addr;
+    frame.inner.active_cont.* = NonNull<ContFrame>.from_addr(layout.frame_addr);
     frame.inner.task_id.* = parent_ctx.task_id.*;
     frame.inner.evidence_head.* = parent_ctx.evidence_head.*;
     if custom_pool is pool_vt? do {
         frame.receipt.* = receipt;
         frame.pool.* = pool_vt;
-        frame.inner.pool.* = builtin.mem.ptr_addr(frame.pool);
+        frame.inner.pool.* = NonNull<StackPoolVtable>.from_addr(builtin.mem.ptr_addr(frame.pool));
     }
     frame
 }
@@ -151,9 +153,8 @@ pub unsafe fn flurry_cont_yield_save(
     answer_bytes: u64,
     op_id: u64,
 ) -> !RtErr Tuple<*ContFrame, usize> {
-    let k_addr = ctx.active_cont.*;
-    return error RtErr.MissingActiveContinuation while k_addr == 0usize;
-    let k = builtin.mem.raw_ptr(ContFrame, k_addr);
+    let active? = ctx.active_cont.* else { return error RtErr.MissingActiveContinuation; }
+    let k = builtin.mem.raw_ptr(ContFrame, active.addr());
     k.args.* = args_addr;
     k.answer.* = answer_slot_addr;
     k.answer_bytes.* = answer_bytes;
@@ -255,31 +256,31 @@ where
 {
     -- Reverse the singly-linked `child` chain in-place so we unwind deepest child -> parent
     -- iteratively with O(1) stack depth and zero closure-move recursion.
-    var prev_addr: usize = 0usize;
-    var cur_addr = builtin.mem.ptr_addr(k);
-    while cur_addr != 0usize {
-        let cur_ptr = builtin.mem.raw_ptr(ContFrame, cur_addr);
-        let next_addr = cur_ptr.child.*;
-        cur_ptr.child.* = prev_addr;
-        prev_addr = cur_addr;
-        cur_addr = next_addr;
+    var prev_frame: ?NonNull<ContFrame> = null;
+    var cur_frame = NonNull<ContFrame>.from_addr(builtin.mem.ptr_addr(k));
+    while cur_frame is frame_nn? do {
+        let cur_ptr = frame_nn.as_ptr();
+        let next_frame = cur_ptr.child.*;
+        cur_ptr.child.* = prev_frame;
+        prev_frame = cur_frame;
+        cur_frame = next_frame;
     }
 
     var unwound: usize = 0usize;
-    var walk = prev_addr;
-    while walk != 0usize {
-        let frame_ptr = builtin.mem.raw_ptr(ContFrame, walk);
-        let parent_addr = frame_ptr.child.*;
-        frame_ptr.child.* = 0usize;
+    var walk = prev_frame;
+    while walk is frame_nn? do {
+        let frame_ptr = frame_nn.as_ptr();
+        let parent_frame = frame_ptr.child.*;
+        frame_ptr.child.* = null;
         var cur_node = frame_ptr.inner.cleanup_head.*;
-        frame_ptr.inner.cleanup_head.* = 0usize;
-        while flurry_osdc_unwind_next(cur_node, 0usize)! is step? do {
+        frame_ptr.inner.cleanup_head.* = null;
+        while flurry_osdc_unwind_next(cur_node, null)! is step? do {
             invoke_thunk(step.thunk, step.frame, step.live_mask, ctx);
             unwound += 1usize;
             cur_node = step.next_node;
         }
         retire_fn(frame_ptr);
-        walk = parent_addr;
+        walk = parent_frame;
     }
     unwound
 }
@@ -322,15 +323,17 @@ where
     Enter abort propagation on `ctx` (`ABORT_MASK` double-abort guard, publishes `payload`,
     and determines whether to hand off to parent continuation or unwind the root stack).
 -}
-pub unsafe fn flurry_abort_enter_state(ctx: *TaskContext, payload_addr: usize) -> !RtErr AbortDisposition {
+pub unsafe fn flurry_abort_enter_state(
+    ctx: *TaskContext,
+    payload_addr: usize,
+) -> &ctx.cleanup_head !RtErr AbortDisposition {
     let prev_flags = ctx.state_flags.fetch_or(ABORT_MASK, AtomicOrdering.acq_rel);
     return error RtErr.DoubleAbort while builtin.math.bit_and(prev_flags, ABORT_MASK) != 0u32;
     ctx.abort_payload.* = payload_addr;
-    let active_addr = ctx.active_cont.*;
-    if active_addr != 0usize {
-        let k = builtin.mem.raw_ptr(ContFrame, active_addr);
+    if ctx.active_cont.* is active? do {
+        let k = active.as_ptr();
         k.state.store(STATE_ABORTED, AtomicOrdering.release);
-        return .handoff_to_parent { parent_sp: k.parent_sp.*, cont_addr: active_addr }
+        return .handoff_to_parent { parent_sp: k.parent_sp.*, cont_addr: active.addr() }
     }
     .unwind_root_stack { cleanup_head: ctx.cleanup_head.* }
 }

@@ -14,6 +14,7 @@ use abi_types.{
     StackReceipt,
     TaskContext,
 }
+use builtin.mem.NonNull;
 use start_linux_x86_64.flurry_page_size;
 use std.os.linux;
 use std.prelude.*;
@@ -56,9 +57,15 @@ pub fn flurry_current_thread_id() -> u64 {
 {-
     Swap the active stack pool pointer installed on `ctx`, returning the previous pointer.
 -}
-pub fn flurry_cont_swap_pool(ctx: *TaskContext, next_pool_addr: usize) -> usize {
+pub fn flurry_cont_swap_pool(
+    ctx: *TaskContext,
+    next_pool: ?NonNull<StackPoolVtable>,
+) -> &ctx.pool ?NonNull<StackPoolVtable>
+where
+    outcomes modify(ctx) and connect(next_pool'cell, ctx),
+{
     let old = ctx.pool.*;
-    ctx.pool.* = next_pool_addr;
+    ctx.pool.* = next_pool;
     old
 }
 

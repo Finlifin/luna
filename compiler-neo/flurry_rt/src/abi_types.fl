@@ -5,6 +5,8 @@
     so generated native code and pure-Flurry runtime primitives agree byte-for-byte
     with zero TLS slots and zero external libc dependencies.
 -}
+use builtin.OptionCase;
+use builtin.mem.NonNull;
 use std.prelude.*;
 use std.sync.{AtomicOrdering, AtomicU32, AtomicUsize, Send, Sync}
 
@@ -79,21 +81,42 @@ derive Clone, Copy, Eq, Debug for RtErr;
 {-
     Custom stack pool vtable (`24B`: acquire fn ptr, release fn ptr, owner ptr).
     Stored as raw addresses to keep `Copy` + zero-overhead C-compatible layout.
+
+    Soundness invariant (`OptionCase`):
+    - Every valid `StackPoolVtable` has `acquire_fn != 0usize` (enforced by private fields
+      and checked `StackPoolVtable.new`).
+    - `acquire_fn == 0usize` is strictly unreachable for live values and serves as the
+      zero-overhead `null` niche for `?StackPoolVtable` (24B, identical to C ABI).
 -}
 pub struct StackPoolVtable {
-    pub acquire_fn: usize,
-    pub release_fn: usize,
-    pub owner: usize,
+    acquire_fn: usize,
+    release_fn: usize,
+    owner: usize,
 }
 
 derive Clone, Copy, Eq, Debug for StackPoolVtable;
 
-impl StackPoolVtable {
-    pub pure fn zeroed() -> Self {
+unsafe impl OptionCase for StackPoolVtable {
+    ^attrs.compilation.inline_always
+    pure fn option_case_is_some(*self) -> bool = self.acquire_fn.* != 0usize;
+
+    ^attrs.compilation.inline_always
+    unsafe fn option_case_null() -> Self {
         Self { acquire_fn: 0usize, release_fn: 0usize, owner: 0usize }
     }
+}
 
-    pub pure fn is_custom(self) -> bool = self.acquire_fn != 0usize;
+impl StackPoolVtable {
+    pub pure fn new(acquire_fn: usize, release_fn: usize, owner: usize) -> ?Self {
+        return null while acquire_fn == 0usize;
+        Self { acquire_fn: acquire_fn, release_fn: release_fn, owner: owner }
+    }
+
+    pub pure fn acquire_fn(self) -> usize = self.acquire_fn;
+
+    pub pure fn release_fn(self) -> usize = self.release_fn;
+
+    pub pure fn owner(self) -> usize = self.owner;
 }
 
 {-
@@ -118,7 +141,7 @@ impl StackReceipt {
     Allocated on the owning continuation stack frame; linked into `TaskContext.cleanup_head`.
 -}
 pub struct DropNode {
-    pub prev: usize,
+    pub prev: ?NonNull<DropNode>,
     pub thunk: usize,
     pub frame: usize,
     pub live_mask: u32,
@@ -129,18 +152,18 @@ derive Clone, Copy, Eq, Debug for DropNode;
 
 impl DropNode {
     pub pure fn zeroed() -> Self {
-        Self { prev: 0usize, thunk: 0usize, frame: 0usize, live_mask: 0u32, kind: CLEANUP_DROP }
+        Self { prev: null, thunk: 0usize, frame: 0usize, live_mask: 0u32, kind: CLEANUP_DROP }
     }
 
-    pub pure fn new_drop(prev: usize, thunk: usize, frame: usize, live_mask: u32) -> Self {
+    pub pure fn new_drop(prev: ?NonNull<DropNode>, thunk: usize, frame: usize, live_mask: u32) -> &prev Self {
         Self { prev: prev, thunk: thunk, frame: frame, live_mask: live_mask, kind: CLEANUP_DROP }
     }
 
-    pub pure fn new_boundary(prev: usize) -> Self {
+    pub pure fn new_boundary(prev: ?NonNull<DropNode>) -> &prev Self {
         Self { prev: prev, thunk: 0usize, frame: 0usize, live_mask: 0u32, kind: CLEANUP_BOUNDARY }
     }
 
-    pub pure fn new_barrier(prev: usize) -> Self {
+    pub pure fn new_barrier(prev: ?NonNull<DropNode>) -> &prev Self {
         Self { prev: prev, thunk: 0usize, frame: 0usize, live_mask: 0u32, kind: CLEANUP_BARRIER }
     }
 }
@@ -149,19 +172,19 @@ impl DropNode {
     Direct-passing algebraic effect evidence node (`48B`: next, key, entry, env, prev, owner).
 -}
 pub struct EvidenceBinding {
-    pub next: usize,
+    pub next: ?NonNull<EvidenceBinding>,
     pub key: u64,
     pub entry: usize,
     pub env: usize,
-    pub prev: usize,
-    pub owner: usize,
+    pub prev: ?NonNull<EvidenceBinding>,
+    pub owner: ?NonNull<TaskContext>,
 }
 
 derive Clone, Copy, Eq, Debug for EvidenceBinding;
 
 impl EvidenceBinding {
     pub pure fn zeroed() -> Self {
-        Self { next: 0usize, key: 0u64, entry: 0usize, env: 0usize, prev: 0usize, owner: 0usize }
+        Self { next: null, key: 0u64, entry: 0usize, env: 0usize, prev: null, owner: null }
     }
 }
 
@@ -170,15 +193,15 @@ impl EvidenceBinding {
     in register through effectful call chains — zero `%fs` / TLS consumption).
 -}
 pub struct TaskContext {
-    pub cleanup_head: usize,
-    pub active_cont: usize,
-    pub pool: usize,
+    pub cleanup_head: ?NonNull<DropNode>,
+    pub active_cont: ?NonNull<ContFrame>,
+    pub pool: ?NonNull<StackPoolVtable>,
     pub state_flags: AtomicU32,
     pub generation: u32,
     pub abort_payload: usize,
     pub task_id: u64,
-    pub evidence_head: usize,
-    pub ancestor: usize,
+    pub evidence_head: ?NonNull<EvidenceBinding>,
+    pub ancestor: ?NonNull<TaskContext>,
 }
 
 unsafe impl Send for TaskContext {}
@@ -188,15 +211,15 @@ unsafe impl Sync for TaskContext {}
 impl TaskContext {
     pub fn zeroed() -> Self {
         Self {
-            cleanup_head: 0usize,
-            active_cont: 0usize,
-            pool: 0usize,
+            cleanup_head: null,
+            active_cont: null,
+            pool: null,
             state_flags: AtomicU32.new(0u32),
             generation: 0u32,
             abort_payload: 0usize,
             task_id: 0u64,
-            evidence_head: 0usize,
-            ancestor: 0usize,
+            evidence_head: null,
+            ancestor: null,
         }
     }
 
@@ -222,7 +245,7 @@ pub struct ContFrame {
     pub output_bytes: u64,
     pub stack_base: usize,
     pub stack_bytes: u64,
-    pub pool: StackPoolVtable,
+    pub pool: ?StackPoolVtable,
     pub inner: TaskContext,
     pub state: AtomicU32,
     pub _pad_state: u32,
@@ -230,7 +253,7 @@ pub struct ContFrame {
     pub answer: usize,
     pub answer_bytes: u64,
     pub operation: u64,
-    pub child: usize,
+    pub child: ?NonNull<ContFrame>,
     pub receipt: StackReceipt,
     pub origin_thread: u64,
 }
@@ -250,7 +273,7 @@ impl ContFrame {
             output_bytes: 0u64,
             stack_base: 0usize,
             stack_bytes: 0u64,
-            pool: StackPoolVtable.zeroed(),
+            pool: null,
             inner: TaskContext.zeroed(),
             state: AtomicU32.new(STATE_RUNNING),
             _pad_state: 0u32,
@@ -258,7 +281,7 @@ impl ContFrame {
             answer: 0usize,
             answer_bytes: 0u64,
             operation: 0u64,
-            child: 0usize,
+            child: null,
             receipt: StackReceipt.zeroed(),
             origin_thread: 0u64,
         }

@@ -1,4 +1,5 @@
 use backend.LlvmBackendErr;
+use builtin.OptionCase;
 
 {-
     Values live in one function. Only retention allocates an index. Unit
@@ -9,31 +10,111 @@ use emit_fn.Writer;
 use std.prelude.*;
 use types.LlvmTypeKind;
 
-struct ValIdx {
-    index: usize,
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum ValIdx {
+    at: 0..0xFFFF_FFFF,
 }
 
-derive Clone, Copy, Eq for ValIdx;
+impl Clone for ValIdx {
+    fn clone(*self) -> Self = self.*;
+}
 
+impl Copy for ValIdx {}
+
+impl Eq for ValIdx {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
+
+impl ValIdx {
+    fn from_index(i: usize) -> Self {
+        std.panic.assert(i < 0xFFFF_FFFFusize);
+        Self.at(i.as(u32))
+    }
+
+    fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+{-
+    Soundness invariant (`OptionCase`):
+    - Every valid `ValRef` has `ty != .unit_type` and `alignment >= 1u32`, enforced by
+      module-private fields and checked `ValRef.new`.
+    - `ty == .unit_type` is strictly unreachable for live values and serves as the
+      zero-overhead `null` niche for `Operand = ?ValRef` (24B).
+-}
 struct ValRef {
-    ty: LlvmTypeKind,
-    id: ValIdx,
-    alignment: u32 = 1u32,
+    private ty: LlvmTypeKind,
+    private id: ValIdx,
+    private alignment: u32 = 1u32,
 }
 
 derive Clone, Copy for ValRef;
 
+unsafe impl OptionCase for ValRef {
+    ^attrs.compilation.inline_always
+    pure fn option_case_is_some(*self) -> bool = not (self.ty.* matches .unit_type);
+
+    ^attrs.compilation.inline_always
+    unsafe fn option_case_null() -> Self {
+        Self { ty: .unit_type, id: ValIdx.at(0u32), alignment: 0u32 }
+    }
+}
+
+impl ValRef {
+    fn new(ty: LlvmTypeKind, id: ValIdx, .alignment: u32 = 1u32) -> Self {
+        std.panic.assert(ty != .unit_type);
+        std.panic.assert(alignment >= 1u32);
+        Self { ty: ty, id: id, alignment: alignment }
+    }
+
+    fn kind(self) -> LlvmTypeKind = self.ty;
+
+    fn val_id(self) -> ValIdx = self.id;
+
+    fn alignment(self) -> u32 = self.alignment;
+}
+
 typealias Operand = ?ValRef;
 
+{-
+    Soundness invariant (`OptionCase`):
+    - Every valid `PtrRef` has `alignment >= 1u32`, enforced by module-private fields
+      and checked `PtrRef.new` / `PtrRef.with_alignment`.
+    - `alignment == 0u32` is strictly unreachable for live values and serves as the
+      zero-overhead `null` niche for `?PtrRef` (8B).
+-}
 struct PtrRef {
-    id: ValIdx,
-    alignment: u32,
+    private id: ValIdx,
+    private alignment: u32,
 }
 
 derive Clone, Copy for PtrRef;
 
+unsafe impl OptionCase for PtrRef {
+    ^attrs.compilation.inline_always
+    pure fn option_case_is_some(*self) -> bool = self.alignment.* != 0u32;
+
+    ^attrs.compilation.inline_always
+    unsafe fn option_case_null() -> Self {
+        Self { id: ValIdx.at(0u32), alignment: 0u32 }
+    }
+}
+
 impl PtrRef {
-    fn value(self) -> ValRef = ValRef { ty: .pointer, id: self.id, alignment: self.alignment }
+    fn new(id: ValIdx, alignment: u32) -> Self {
+        std.panic.assert(alignment >= 1u32);
+        Self { id: id, alignment: alignment }
+    }
+
+    fn alignment(self) -> u32 = self.alignment;
+
+    fn with_alignment(self, alignment: u32) -> Self {
+        std.panic.assert(alignment >= 1u32);
+        Self { id: self.id, alignment: alignment }
+    }
+
+    fn value(self) -> ValRef = ValRef.new(.pointer, self.id, .alignment = self.alignment);
 }
 
 struct SlotRef {
@@ -48,12 +129,12 @@ fn kind_of(v: Operand) -> LlvmTypeKind = if v is val? do { val.ty } else { .unit
 fn addr_of(v: Operand) -> PtrRef {
     let val = v.unwrap();
     std.panic.assert(val.ty == .pointer);
-    PtrRef { id: val.id, alignment: val.alignment }
+    PtrRef.new(val.id, val.alignment)
 }
 
 fn retype(v: Operand, ty: LlvmTypeKind) -> ValRef {
     let src = v.unwrap();
-    ValRef { ty: ty, id: src.id }
+    ValRef.new(ty, src.id)
 }
 
 struct IrEmit {
@@ -82,12 +163,12 @@ impl IrEmit {
 
     fn retain(*self, ty: LlvmTypeKind, value: llvm_kit.Value, alignment: u32) -> ValRef {
         std.panic.assert(ty != .unit_type);
-        let id = ValIdx { index: self.values.len() }
+        let id = ValIdx.from_index(self.values.len());
         self.values.push(value);
-        ValRef { ty: ty, id: id, alignment: alignment }
+        ValRef.new(ty, id, .alignment = alignment)
     }
 
-    fn resolve(*self, id: ValIdx) -> &self llvm_kit.Value = self.values.get(id.index).unwrap();
+    fn resolve(*self, id: ValIdx) -> &self llvm_kit.Value = self.values.get(id.index()).unwrap();
 }
 
 impl IrEmit {
@@ -333,12 +414,11 @@ impl IrEmit {
     fn at_offset(*self, base: PtrRef, index: u32) -> PtrRef {
         return base while index == 0u32;
         let result = self.gep(base, self.number(.integer(64u32), index.as(u64)));
-        var ptr = addr_of(result);
-        ptr.alignment = base.alignment;
-        while index % ptr.alignment != 0u32 {
-            ptr.alignment /= 2u32;
+        var align = base.alignment;
+        while index % align != 0u32 {
+            align /= 2u32;
         }
-        ptr
+        addr_of(result).with_alignment(align)
     }
 }
 
@@ -371,10 +451,10 @@ fn emit_slot_probe(context: *llvm_kit.Context, module: *llvm_kit.Module, cfg: lu
         var w = Writer.new(group.units[0usize], program.ref, f);
         let word = LlvmTypeKind.integer(32u32);
         let data = w.ir.alloc_slot(word);
-        std.panic.assert_eq(data.ptr.id.index, 0usize);
-        std.panic.assert_eq(data.ptr.alignment, 4u32);
-        std.panic.assert_eq(w.ir.at_offset(data.ptr, 2u32).alignment, 2u32);
-        std.panic.assert_eq(w.ir.at_offset(data.ptr, 3u32).alignment, 1u32);
+        std.panic.assert_eq(data.ptr.id.index(), 0usize);
+        std.panic.assert_eq(data.ptr.alignment(), 4u32);
+        std.panic.assert_eq(w.ir.at_offset(data.ptr, 2u32).alignment(), 2u32);
+        std.panic.assert_eq(w.ir.at_offset(data.ptr, 3u32).alignment(), 1u32);
         std.panic.assert(w.ir.load_slot(w.ir.alloc_slot(.unit_type)).is_none());
         w.ir.store_slot(data, w.ir.number(word, 42u64));
         w.finish(w.ir.load_slot(data));

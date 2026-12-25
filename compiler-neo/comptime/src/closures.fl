@@ -88,7 +88,7 @@ impl:closures Walk<A, a> where A :- Allocator, quote a: lift *A {
         f.closure = closure;
 
         for i in 0usize..locals.len() {
-            vm.local(locals[i].ty.core.*, ComptimeVal.UNINIT)!;
+            vm.local(locals[i].ty.core.*, null)!;
         }
 
         let _ = vm.bind(f, args)!;
@@ -110,17 +110,17 @@ impl:closures Walk<A, a> where A :- Allocator, quote a: lift *A {
 
         return error ComptimeErr.InvalidBody while sub.flow != RET;
         vm.leave(f);
-        sub.result
+        sub.result.ok_or(ComptimeErr.InvalidBody)
     }
 }
 
 impl:environment Vm {
     fn capture_source(*self, f: Frame, local: u32) -> !ComptimeErr ComptimeVal {
-        if f.closure != ComptimeVal.UNINIT {
-            let upper = self.arena.row(f.closure)!;
+        if f.closure is closure? do {
+            let upper = self.arena.row(closure)!;
             for i in 0usize..upper.count {
                 if self.arena.data.get(upper.words + upper.width - upper.count + i) == local {
-                    return self.arena.field(f.closure, i);
+                    return self.arena.field(closure, i);
                 }
             }
         }
@@ -166,7 +166,8 @@ impl:environment Vm {
     }
 
     fn bind(*self, f: Frame, args: Slice<ComptimeVal>) -> !ComptimeErr u32 {
-        let r = self.arena.row(f.closure)!;
+        let closure? = f.closure else { return error ComptimeErr.InvalidBody; }
+        let r = self.arena.row(closure)!;
         return error ComptimeErr.InvalidBody while r.width != 2usize + args.len() + r.count;
         for j in 0usize..args.len() {
             let local = self.arena.data.get(r.words + 2usize + j).unwrap();
@@ -200,7 +201,7 @@ impl:environment Vm {
         var f = self.enter(bc.frame_slots.*.as(usize))!;
         f.closure = v;
         for i in 1usize..bc.consts.len() {
-            self.local(bc.consts.get(i).unwrap(), ComptimeVal.UNINIT)!;
+            self.local(bc.consts.get(i).unwrap(), null)!;
         }
         let expr = self.bind(f, args)!;
         var pc = 1usize;

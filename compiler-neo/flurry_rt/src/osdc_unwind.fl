@@ -5,24 +5,31 @@
     in pure Flurry so cleanup thunks run deterministically on the host stack `S0`.
 -}
 use abi_types.{CLEANUP_BARRIER, CLEANUP_BOUNDARY, CLEANUP_DROP, ContFrame, DropNode, RtErr, TaskContext}
+use builtin.mem.NonNull;
 use std.prelude.*;
 
 {-
     Push an FFI C-frame barrier onto `ctx.cleanup_head`. Any continuation unwind
     or yield crossing this barrier is detected and rejected.
 -}
-pub fn flurry_c_barrier_push(ctx: *TaskContext, node: *DropNode) {
+pub fn flurry_c_barrier_push(ctx: *TaskContext, node: *DropNode)
+where
+    outcomes modify(ctx, node) and connect(ctx.cleanup_head.*'cell, node),
+{
     let prev = ctx.cleanup_head.*;
     node.* = DropNode.new_barrier(prev);
-    ctx.cleanup_head.* = unsafe { builtin.mem.ptr_addr(node) }
+    ctx.cleanup_head.* = NonNull<DropNode>.from_addr(unsafe { builtin.mem.ptr_addr(node) });
 }
 
 {-
     Pop a matching C-frame barrier from `ctx.cleanup_head`.
     Returns `RtErr.BarrierMismatch` if the cleanup stack was corrupted or unbalanced.
 -}
-pub fn flurry_c_barrier_pop(ctx: *TaskContext, node: *DropNode) -> !RtErr void {
-    let expected = unsafe { builtin.mem.ptr_addr(node) }
+pub fn flurry_c_barrier_pop(ctx: *TaskContext, node: *DropNode) -> !RtErr void
+where
+    outcomes modify(ctx) and read(node) and connect(node.prev.*'cell, ctx),
+{
+    let expected = NonNull<DropNode>.from_addr(unsafe { builtin.mem.ptr_addr(node) });
     return error RtErr.BarrierMismatch while ctx.cleanup_head.* != expected;
     ctx.cleanup_head.* = node.prev.*;
 }
@@ -31,21 +38,24 @@ pub struct UnwindStep {
     pub thunk: usize,
     pub frame: usize,
     pub live_mask: u32,
-    pub next_node: usize,
+    pub next_node: ?NonNull<DropNode>,
 }
 
 derive Clone, Copy, Eq, Debug for UnwindStep;
 
 {-
-    Advance one step along the intrusive `DropNode` chain starting at `cur_addr` until
-    reaching `stop_addr` or `CLEANUP_BOUNDARY`. Clears `live_mask` before returning so
+    Advance one step along the intrusive `DropNode` chain starting at `cur_node` until
+    reaching `stop_node` or `CLEANUP_BOUNDARY`. Clears `live_mask` before returning so
     double-drop is impossible; returns `RtErr.UnwindCrossedCBarrier` on a C barrier.
 -}
-pub unsafe fn flurry_osdc_unwind_next(cur_addr: usize, stop_addr: usize) -> !RtErr ?UnwindStep {
-    var cur = cur_addr;
-    while cur != stop_addr {
-        return error RtErr.MissingCleanupNode while cur == 0usize;
-        let node_ptr = builtin.mem.raw_ptr(DropNode, cur);
+pub unsafe fn flurry_osdc_unwind_next(
+    cur_node: ?NonNull<DropNode>,
+    stop_node: ?NonNull<DropNode>,
+) -> !RtErr ?UnwindStep {
+    var cur = cur_node;
+    while cur != stop_node {
+        let node? = cur else { return error RtErr.MissingCleanupNode; }
+        let node_ptr = builtin.mem.raw_ptr(DropNode, node.addr());
         let prev = node_ptr.prev.*;
         let kind = node_ptr.kind.*;
         when {
@@ -71,15 +81,15 @@ pub unsafe fn flurry_osdc_unwind_next(cur_addr: usize, stop_addr: usize) -> !RtE
 }
 
 {-
-    Walk the intrusive `DropNode` chain starting at `head_addr` until reaching `stop_addr`
+    Walk the intrusive `DropNode` chain starting at `head` until reaching `stop`
     or a `CLEANUP_BOUNDARY` marker, clearing each node's `live_mask` before invoking
     `invoke_thunk(thunk_addr, frame_addr, live_mask, ctx)` so double-drop is impossible.
     Aborts with `RtErr.UnwindCrossedCBarrier` if a `CLEANUP_BARRIER` is encountered.
 -}
 pub unsafe fn flurry_osdc_unwind_with(
     ctx: *TaskContext,
-    head_addr: usize,
-    stop_addr: usize,
+    head: ?NonNull<DropNode>,
+    stop: ?NonNull<DropNode>,
     invoke_thunk: %c fn(usize, usize, u32, *TaskContext),
 ) -> !RtErr usize
 where
@@ -87,9 +97,9 @@ where
     requires repeatable(invoke_thunk),
     requires nonescaping_args(invoke_thunk),
 {
-    var cur = head_addr;
+    var cur = head;
     var executed: usize = 0usize;
-    while flurry_osdc_unwind_next(cur, stop_addr)! is step? do {
+    while flurry_osdc_unwind_next(cur, stop)! is step? do {
         invoke_thunk(step.thunk, step.frame, step.live_mask, ctx);
         executed += 1usize;
         cur = step.next_node;
@@ -102,21 +112,21 @@ where
     or moving `k` would cross an active C FFI barrier (`CLEANUP_BARRIER`).
 -}
 pub unsafe fn flurry_cont_crosses_c_frame(k: *ContFrame) -> bool {
-    var frame_addr = builtin.mem.ptr_addr(k);
-    while frame_addr != 0usize {
-        let frame_ptr = builtin.mem.raw_ptr(ContFrame, frame_addr);
-        var node_addr = frame_ptr.inner.cleanup_head.*;
-        while node_addr != 0usize {
-            let node_ptr = builtin.mem.raw_ptr(DropNode, node_addr);
+    var frame_opt = NonNull<ContFrame>.from_addr(builtin.mem.ptr_addr(k));
+    while frame_opt is frame_nn? do {
+        let frame_ptr = frame_nn.as_ptr();
+        var node_opt = frame_ptr.inner.cleanup_head.*;
+        while node_opt is node_nn? do {
+            let node_ptr = node_nn.as_ptr();
             let kind = node_ptr.kind.*;
             let prev = node_ptr.prev.*;
             when {
-                kind == CLEANUP_DROP => node_addr = prev,
+                kind == CLEANUP_DROP => node_opt = prev,
                 kind == CLEANUP_BOUNDARY => break,
                 else => return true,
             }
         }
-        frame_addr = frame_ptr.child.*;
+        frame_opt = frame_ptr.child.*;
     }
     false
 }

@@ -23,6 +23,7 @@ use abi_types.{
     TaskContext,
 }
 use atomics.{Atomic128StripeTable, PaddedStripeLock, U128Word}
+use builtin.mem.NonNull;
 use mem_ops.{
     compare_slices,
     copy_slice,
@@ -99,6 +100,7 @@ use osdc_switch.{
     flurry_osdc_unwind_x86_64_bytes,
 }
 use osdc_unwind.{
+    UnwindStep,
     flurry_c_barrier_pop,
     flurry_c_barrier_push,
     flurry_cont_crosses_c_frame,
@@ -172,15 +174,85 @@ use std.os.linux;
 use std.prelude.*;
 
 test abi_struct_sizes_match_proposal_0004 {
+    std.panic.assert_eq(Type.size_of(?NonNull<DropNode>), 8usize);
+    std.panic.assert_eq(Type.size_of(?NonNull<TaskContext>), 8usize);
+    std.panic.assert_eq(Type.size_of(?NonNull<EvidenceBinding>), 8usize);
+    std.panic.assert_eq(Type.size_of(?NonNull<ContFrame>), 8usize);
+    std.panic.assert_eq(Type.size_of(?NonNull<StackPoolVtable>), 8usize);
     std.panic.assert_eq(Type.size_of(SwitchFrame64), AMD64_SWITCH_FRAME_BYTES);
     std.panic.assert_eq(Type.size_of(StackPoolVtable), 24usize);
+    std.panic.assert_eq(Type.size_of(?StackPoolVtable), 24usize);
+    std.panic.assert(Type.has_niche(StackPoolVtable));
     std.panic.assert_eq(Type.size_of(StackReceipt), 24usize);
     std.panic.assert_eq(Type.size_of(DropNode), 32usize);
     std.panic.assert_eq(Type.size_of(EvidenceBinding), 48usize);
+    std.panic.assert_eq(Type.size_of(TaskContext), 64usize);
+    std.panic.assert_eq(Type.size_of(ContFrame), 232usize);
+    std.panic.assert_eq(Type.size_of(UnwindStep), 32usize);
     std.panic.assert_eq(Type.size_of(PaddedStripeLock), 64usize);
     std.panic.assert_eq(flurry_start_stub_bytes().len(), 36usize);
     std.panic.assert_eq(flurry_ctx_switch_x86_64_bytes().len(), 51usize);
     std.panic.assert_eq(flurry_ctx_trampoline_x86_64_bytes().len(), 8usize);
+
+    -- Verify StackPoolVtable OptionCase sentinel invariant and checked construction
+    std.panic.assert(StackPoolVtable.new(0usize, 0x100usize, 0x200usize).is_none());
+    let valid_vt = StackPoolVtable.new(0x1000usize, 0x2000usize, 0x3000usize).unwrap();
+    let some_vt: ?StackPoolVtable = valid_vt;
+    let none_vt: ?StackPoolVtable = null;
+    std.panic.assert(some_vt.is_some());
+    std.panic.assert(none_vt.is_none());
+    std.panic.assert_eq(some_vt.unwrap().acquire_fn(), 0x1000usize);
+    std.panic.assert_eq(some_vt.unwrap().release_fn(), 0x2000usize);
+    std.panic.assert_eq(some_vt.unwrap().owner(), 0x3000usize);
+    std.panic.assert(ContFrame.zeroed().pool.is_none());
+
+    -- Verify exact field byte offsets across all OSDC ABI structs matching osdc_switch.fl & runtime_abi.fl
+    std.panic.assert_eq(Type.field_offset_of(DropNode, .prev), 0x00usize);
+    std.panic.assert_eq(Type.field_offset_of(DropNode, .thunk), 0x08usize);
+    std.panic.assert_eq(Type.field_offset_of(DropNode, .frame), 0x10usize);
+    std.panic.assert_eq(Type.field_offset_of(DropNode, .live_mask), 0x18usize);
+    std.panic.assert_eq(Type.field_offset_of(DropNode, .kind), 0x1Cusize);
+
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .cleanup_head), 0x00usize);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .active_cont), 0x08usize);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .pool), 0x10usize);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .state_flags), 0x18usize);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .generation), 0x1Cusize);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .abort_payload), 0x20usize);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .task_id), 0x28usize);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .evidence_head), 0x30usize);
+    std.panic.assert_eq(Type.field_offset_of(TaskContext, .ancestor), 0x38usize);
+
+    std.panic.assert_eq(Type.field_offset_of(EvidenceBinding, .next), 0x00usize);
+    std.panic.assert_eq(Type.field_offset_of(EvidenceBinding, .key), 0x08usize);
+    std.panic.assert_eq(Type.field_offset_of(EvidenceBinding, .entry), 0x10usize);
+    std.panic.assert_eq(Type.field_offset_of(EvidenceBinding, .env), 0x18usize);
+    std.panic.assert_eq(Type.field_offset_of(EvidenceBinding, .prev), 0x20usize);
+    std.panic.assert_eq(Type.field_offset_of(EvidenceBinding, .owner), 0x28usize);
+
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .saved_sp), 0x00usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .parent_sp), 0x08usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .entry), 0x10usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .env), 0x18usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .output), 0x20usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .output_bytes), 0x28usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .stack_base), 0x30usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .stack_bytes), 0x38usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .pool), 0x40usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .inner), 0x58usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .state), 0x98usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .args), 0xA0usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .answer), 0xA8usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .answer_bytes), 0xB0usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .operation), 0xB8usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .child), 0xC0usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .receipt), 0xC8usize);
+    std.panic.assert_eq(Type.field_offset_of(ContFrame, .origin_thread), 0xE0usize);
+
+    std.panic.assert_eq(Type.field_offset_of(UnwindStep, .thunk), 0x00usize);
+    std.panic.assert_eq(Type.field_offset_of(UnwindStep, .frame), 0x08usize);
+    std.panic.assert_eq(Type.field_offset_of(UnwindStep, .live_mask), 0x10usize);
+    std.panic.assert_eq(Type.field_offset_of(UnwindStep, .next_node), 0x18usize);
 }
 
 test start_linux_auxv_and_stack_probe {
@@ -224,7 +296,7 @@ test start_linux_auxv_and_stack_probe {
             0usize,
             |ctx| {
                 std.panic.assert(ctx.task_id.* != 0u64);
-                std.panic.assert_eq(ctx.cleanup_head.*, 0usize);
+                std.panic.assert(ctx.cleanup_head.*.is_none());
                 42i32
             },
         );
@@ -292,22 +364,22 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
 
     -- Evidence chain lookup
     var ev1 = EvidenceBinding {
-        next: 0usize,
+        next: null,
         key: 1001u64,
         entry: 0x1111usize,
         env: 0x2222usize,
-        prev: 0usize,
-        owner: 0usize,
+        prev: null,
+        owner: null,
     }
     var ev2 = EvidenceBinding {
-        next: unsafe { builtin.mem.ptr_addr(ev1.ref) },
+        next: NonNull<EvidenceBinding>.from_addr(unsafe { builtin.mem.ptr_addr(ev1.ref) }),
         key: 2002u64,
         entry: 0x3333usize,
         env: 0x4444usize,
-        prev: 0usize,
-        owner: 0usize,
+        prev: null,
+        owner: null,
     }
-    ctx.evidence_head = unsafe { builtin.mem.ptr_addr(ev2.ref) }
+    ctx.evidence_head = NonNull<EvidenceBinding>.from_addr(unsafe { builtin.mem.ptr_addr(ev2.ref) });
 
     let found1 = unsafe { flurry_find_operation(ctx.ref, 1001u64) }.unwrap();
     std.panic.assert_eq(found1.entry.*, 0x1111usize);
@@ -317,17 +389,28 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
     std.panic.assert(missing matches error RtErr.MissingOperationEvidence);
 
     -- Cleanup chain unwind with boundary + idempotent live_mask clearing
-    var boundary = DropNode.new_boundary(0usize);
+    var boundary = DropNode.new_boundary(null);
     var d1 =
-        DropNode.new_drop(unsafe { builtin.mem.ptr_addr(boundary.ref) }, 0xAAusize, 0x10usize, 0b101u32);
-    var d2 = DropNode.new_drop(unsafe { builtin.mem.ptr_addr(d1.ref) }, 0xBBusize, 0x20usize, 0b010u32);
+        DropNode.new_drop(
+            NonNull<DropNode>.from_addr(unsafe { builtin.mem.ptr_addr(boundary.ref) }),
+            0xAAusize,
+            0x10usize,
+            0b101u32,
+        );
+    var d2 =
+        DropNode.new_drop(
+            NonNull<DropNode>.from_addr(unsafe { builtin.mem.ptr_addr(d1.ref) }),
+            0xBBusize,
+            0x20usize,
+            0b010u32,
+        );
     var log_sum: usize = 0usize;
     let count =
         unsafe {
             flurry_osdc_unwind_with(
                 ctx.ref,
-                builtin.mem.ptr_addr(d2.ref),
-                0usize,
+                NonNull<DropNode>.from_addr(builtin.mem.ptr_addr(d2.ref)),
+                null,
                 |thunk, frame, mask, _ctx| {
                     log_sum += thunk + frame + mask.as(usize);
                 },
@@ -343,11 +426,11 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
     var barrier = DropNode.zeroed();
     flurry_c_barrier_push(ctx.ref, barrier.ref);
     let bad_unwind = unsafe {
-        flurry_osdc_unwind_with(ctx.ref, ctx.cleanup_head, 0usize, |_a, _b, _c, _d| {})
+        flurry_osdc_unwind_with(ctx.ref, ctx.cleanup_head, null, |_a, _b, _c, _d| {})
     }
     std.panic.assert(bad_unwind matches error RtErr.UnwindCrossedCBarrier);
     flurry_c_barrier_pop(ctx.ref, barrier.ref).unwrap();
-    std.panic.assert_eq(ctx.cleanup_head, 0usize);
+    std.panic.assert(ctx.cleanup_head.is_none());
 
     -- Continuation stack layout + seed + yield -> prepare -> continue -> complete lifecycle
     var backing = Vec<u8>.with_capacity(8192usize);
@@ -409,12 +492,13 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
     std.panic.assert_eq(k.load_state(), ContState.completed);
 
     -- Swap pool & abort disposition
-    let old_pool = flurry_cont_swap_pool(ctx.ref, 0x9999usize);
-    std.panic.assert_eq(old_pool, 0usize);
-    std.panic.assert_eq(flurry_cont_swap_pool(ctx.ref, 0usize), 0x9999usize);
+    let pool_ptr = NonNull<StackPoolVtable>.from_addr(0x9999usize);
+    let old_pool = flurry_cont_swap_pool(ctx.ref, pool_ptr);
+    std.panic.assert(old_pool.is_none());
+    std.panic.assert_eq(flurry_cont_swap_pool(ctx.ref, null), pool_ptr);
 
     let disp = unsafe { flurry_abort_enter_state(ctx.ref, 0x7777usize) }.unwrap();
-    std.panic.assert(disp matches .unwind_root_stack { cleanup_head: 0usize });
+    std.panic.assert(disp matches .unwind_root_stack { cleanup_head: null });
     std
         .panic
         .assert(unsafe { flurry_abort_enter_state(ctx.ref, 0x8888usize) } matches error RtErr.DoubleAbort);

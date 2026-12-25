@@ -5,7 +5,19 @@ use val.ComptimeVal;
 
 test comptime_val_64bit_and_bc_inst_32bit_layouts {
     std.panic.assert_eq(Type.size_of(ComptimeVal), 8usize);
+    std.panic.assert_eq(Type.size_of(?ComptimeVal), 8usize);
+    std.panic.assert(Type.has_niche(ComptimeVal));
     std.panic.assert_eq(Type.size_of(BcInst), 4usize);
+
+    -- Verify OptionCase null niche (bits == 0) is strictly orthogonal to ComptimeVal.NULL_VAL (0x29).
+    let opt_none: ?ComptimeVal = null;
+    let opt_null_val: ?ComptimeVal = ComptimeVal.NULL_VAL;
+    std.panic.assert(opt_none.is_none());
+    std.panic.assert(opt_null_val.is_some());
+    std.panic.assert_eq(opt_null_val.unwrap(), ComptimeVal.NULL_VAL);
+    std.panic.assert_eq(ComptimeVal.NULL_VAL.raw_bits(), 0x29u64);
+    std.panic.assert(ComptimeVal.from_arena_handle(0u8, 0u32).is_none());
+    std.panic.assert(ComptimeVal.from_f64_bits(0u64).unwrap().raw_bits() != 0u64);
 
     std.panic.assert_eq(ComptimeVal.from_bool(true).as_bool(), true);
     std.panic.assert_eq(ComptimeVal.from_bool(false).as_bool(), false);

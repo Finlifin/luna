@@ -67,7 +67,7 @@ where
     pub live_bytes: usize = 0usize,
     limit: usize,
     rows: Vec<Object, .A = A, .allocator = allocator>,
-    fields: Vec<ComptimeVal, .A = A, .allocator = allocator>,
+    fields: Vec<?ComptimeVal, .A = A, .allocator = allocator>,
     data: Vec<u32, .A = A, .allocator = allocator>,
     objects: usize = 0usize,
     values: usize = 0usize,
@@ -82,7 +82,7 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         Self {
             limit: limit,
             rows: Vec<Object, .A = A, .allocator = alloc>.new(),
-            fields: Vec<ComptimeVal, .A = A, .allocator = alloc>.new(),
+            fields: Vec<?ComptimeVal, .A = A, .allocator = alloc>.new(),
             data: Vec<u32, .A = A, .allocator = alloc>.new(),
         }
     }
@@ -147,9 +147,9 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 
         for i in row.fields..nf {
             if i < self.fields.len() {
-                self.fields[i].* = ComptimeVal.UNINIT;
+                self.fields[i].* = null;
             } else {
-                self.fields.try_push(ComptimeVal.UNINIT)! {
+                self.fields.try_push(null)! {
                     _ => return error ComptimeErr.AllocationFailed,
                 }
             }
@@ -206,7 +206,7 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     pub fn field(*self, value: ComptimeVal, index: usize) -> !ComptimeErr ComptimeVal {
         let obj = self.row(value)!;
         return error ComptimeErr.IndexOutOfBounds while index >= obj.count;
-        self.fields.get(obj.fields + index).unwrap()
+        self.fields.get(obj.fields + index).unwrap().ok_or(ComptimeErr.UninitializedLocal)
     }
 
     fn replace(*self, value: ComptimeVal, index: usize, item: ComptimeVal) -> !ComptimeErr void {

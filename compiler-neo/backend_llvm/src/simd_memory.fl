@@ -10,7 +10,7 @@ fn access(w: *Writer, op: IntrinsicOperation, shape: VectorShape, args: Slice<Op
     var address = addr_of(ir.convert(.inttoptr, args[0usize].*, .pointer));
     let stride = shape.width / 8u32;
     if op matches .simd_load_aligned or .simd_store_aligned {
-        address.alignment = (stride * shape.lanes).min(64u32);
+        address = address.with_alignment((stride * shape.lanes).min(64u32).max(1u32));
     }
     if op matches .simd_load_aligned or .simd_load_unaligned {
         return ir.load(.vector(shape), address);

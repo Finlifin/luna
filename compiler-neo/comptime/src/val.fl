@@ -5,20 +5,24 @@
     - `bits[2:0] == 0b000`：`ArenaHandle`（`[63:56]` `ArenaObjKind`，`[34:3]` 1-based `arena_idx`）
     - `bits[2:0] == 0b001`：`Immediate`（`[6:3]` 4-bit 子标签 `IMM_*`，`[63:7]` 57-bit 载荷）
       * `0x0` `IMM_I64_SMALL`、`0x1` `IMM_U64_SMALL`、`0x2` `IMM_F64`、`0x3` `IMM_BOOL`、
-        `0x4` `IMM_UNINIT`、`0x5` `IMM_NULL`、`0x6` `IMM_UNIT`、`0x7` `IMM_CHAR`、
+        `0x4`（保留未用）、`0x5` `IMM_NULL`、`0x6` `IMM_UNIT`、`0x7` `IMM_CHAR`、
         `0x8` `IMM_TERM_ID`、`0x9` `IMM_SLOT_REF`、`0xA` `IMM_CODE`、`0xB` `IMM_USIZE_SMALL`、
         `0xC` `IMM_ISIZE_SMALL`、`0xD` `IMM_NARROW`、`0xE` `IMM_ABSTRACT_PARAM`
     - `bits[2:0] == 0b010..=0b111`：`RotatedF64`（`f64_bits.rotate_left(4)`，覆盖常规/Inf/NaN）
 
     核心不变量：
+    - `bits == 0u64` 严格不可达（`ArenaHandle` 强制 1-based `arena_idx != 0`、`Immediate` 低位为 `0b001`、
+      `RotatedF64` 低位 `>= 0b010`），因此作为 `OptionCase` 零开销 `null` niche，与语言级空值
+      `ComptimeVal.NULL_VAL (0x29)` 完全正交。
     - `ArenaHandle` 与 `IMM_SLOT_REF` 严禁泄露至 `SemanticPool`；跨边界必须经 `freeze_to_term`。
 -}
+use builtin.OptionCase;
 use luna_pool.TermId;
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
 pub struct ComptimeVal {
-    pub bits: u64,
+    bits: u64,
 }
 
 derive Clone, Copy, Eq, Hash, Debug for ComptimeVal;
@@ -26,6 +30,14 @@ derive Clone, Copy, Eq, Hash, Debug for ComptimeVal;
 unsafe impl Send for ComptimeVal {}
 
 unsafe impl Sync for ComptimeVal {}
+
+unsafe impl OptionCase for ComptimeVal {
+    ^attrs.compilation.inline_always
+    pure fn option_case_is_some(*self) -> bool = self.bits.* != 0u64;
+
+    ^attrs.compilation.inline_always
+    unsafe fn option_case_null() -> Self = Self { bits: 0u64 };
+}
 
 impl ComptimeVal {
     pub const TAG_ARENA: u3 = 0u3;
@@ -35,7 +47,6 @@ impl ComptimeVal {
     pub const IMM_U64_SMALL: u4 = 1u4;
     pub const IMM_F64: u4 = 2u4;
     pub const IMM_BOOL: u4 = 3u4;
-    pub const IMM_UNINIT: u4 = 4u4;
     pub const IMM_NULL: u4 = 5u4;
     pub const IMM_UNIT: u4 = 6u4;
     pub const IMM_CHAR: u4 = 7u4;
@@ -49,9 +60,10 @@ impl ComptimeVal {
 
     pub const UNIT: Self = Self { bits: 0x31u64 } -- (IMM_UNIT << 3) | TAG_IMM
     pub const NULL_VAL: Self = Self { bits: 0x29u64 } -- (IMM_NULL << 3) | TAG_IMM
-    pub const UNINIT: Self = Self { bits: 0x21u64 }   -- (IMM_UNINIT << 3) | TAG_IMM
     pub const FALSE: Self = Self { bits: 0x19u64 }    -- (0 << 7) | (IMM_BOOL << 3) | TAG_IMM
     pub const TRUE: Self = Self { bits: 0x99u64 }     -- (1 << 7) | (IMM_BOOL << 3) | TAG_IMM
+
+    pub pure fn raw_bits(self) -> u64 = self.bits;
 
     pub pure fn tag(self) -> u3 = self.bits'bitvec[0..3].as(u3);
 
@@ -190,8 +202,8 @@ impl ComptimeVal {
     }
 
     pub pure fn from_f64_bits(bits: u64) -> ?Self {
-        let rotated = Self { bits: bits.rotate_left(4u32) }
-        return rotated while rotated.is_rotated_f64();
+        let rot = bits.rotate_left(4u32);
+        return Self { bits: rot } while rot'bitvec[0..3].as(u8) >= 2u8;
         return null while bits % 128u64 != 0u64;
         Self.imm(Self.IMM_F64, bits / 128u64)
     }
