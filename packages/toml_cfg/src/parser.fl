@@ -16,6 +16,7 @@ use lexer.{
     scan_clean_literal_string,
 }
 use scan_simd.find_byte_from;
+use simd.lex.skip_ws_fast;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, is_default_allocator}
 use std.prelude.*;
 use types.{TomlNode, TomlNodeId, TomlSpan, TomlTableData}
@@ -66,14 +67,12 @@ impl TomlCursor {
     }
 
     fn skip_ws_and_comments(*self) {
-        while self.pos.* < self.len.* {
-            self.skip_hws();
-            let b? = self.peek() else { break; }
-            b match {
-                35u8 => self.skip_comment(), -- '#'
-                10u8 or 13u8 => self.advance(1usize), -- '\n' or '\r'
-                _ => break,
-            }
+        let base = unsafe { self.input.*.ptr() }
+        let len = self.len.*;
+        while self.pos.* < len {
+            self.pos.* = unsafe { skip_ws_fast(base, self.pos.*, len) }
+            break while not (self.peek() matches 35u8?);
+            self.skip_comment();
         }
     }
 

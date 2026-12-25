@@ -24,7 +24,7 @@ use http1_types.{
 }
 use scan_simd.{find_byte_range_raw, find_cr_or_lf}
 use std.collections.Vec;
-use std.io.IoSlice;
+use std.io.{IoSlice, VecByteSink}
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
 use wire.WireErr;
@@ -481,7 +481,9 @@ where
     quote balloc: lift *BA,
 {
     let start_len = head_buf.len();
-    write_response_head(status, headers, head_buf, .version = version, .reason = reason)!;
+    var sink = VecByteSink.from_vec(head_buf);
+    write_response_head(status, headers, sink.ref, .version = version, .reason = reason)!;
+    let _ = sink.finish();
     let bytes = head_buf.as_slice();
     let head? = bytes.subslice_from(start_len) else { return error WireErr.MalformedFrame; }
     response_slices(IoSlice.from_slice(head), body)
@@ -507,19 +509,21 @@ where
 {
     validate_header_value(content_type)!;
     let start_len = head_buf.len();
-    head_buf.write_str("HTTP/1.1 ")!;
-    write_u16_3digits(status.as_u16(), head_buf)!;
-    head_buf.write_byte(32u8)!;
-    head_buf.write_str(status.canonical_reason())!;
-    head_buf.write_str("\r\nContent-Type: ")!;
-    head_buf.write_str(content_type)!;
-    head_buf.write_str("\r\nContent-Length: ")!;
-    write_usize_decimal(body.len(), head_buf)!;
+    var sink = VecByteSink.from_vec(head_buf);
+    sink.ref.write_str("HTTP/1.1 ")!;
+    write_u16_3digits(status.as_u16(), sink.ref)!;
+    sink.ref.write_byte(32u8)!;
+    sink.ref.write_str(status.canonical_reason())!;
+    sink.ref.write_str("\r\nContent-Type: ")!;
+    sink.ref.write_str(content_type)!;
+    sink.ref.write_str("\r\nContent-Length: ")!;
+    write_usize_decimal(body.len(), sink.ref)!;
     if keep_alive {
-        head_buf.write_str("\r\nConnection: keep-alive\r\n\r\n")!;
+        sink.ref.write_str("\r\nConnection: keep-alive\r\n\r\n")!;
     } else {
-        head_buf.write_str("\r\nConnection: close\r\n\r\n")!;
+        sink.ref.write_str("\r\nConnection: close\r\n\r\n")!;
     }
+    let _ = sink.finish();
     let bytes = head_buf.as_slice();
     let head? = bytes.subslice_from(start_len) else { return error WireErr.MalformedFrame; }
     response_slices(IoSlice.from_slice(head), body)

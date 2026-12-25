@@ -1,8 +1,9 @@
 {-
-    SIMD/SWAR byte scanners for TOML v1.0 lexing and parsing.
+    SIMD/SWAR byte scanners for TOML v1.0 lexing and parsing, built on `simd.lex`.
 -}
+use simd.lex.{DelimAndCtrlPolicy, find_byte_fast, find_special_fast}
 use std.prelude.*;
-use std.simd.{NativeSimd, bytes, native_lanes, swar}
+use std.simd.bytes;
 
 const BYTE_SQ: u8 = 0x27u8; -- '\''
 const BYTE_LF: u8 = 0x0Au8; -- '\n'
@@ -13,12 +14,7 @@ where
     outcomes read(base, .heap) and system(),
 {
     return len while start >= len;
-    let rem = len -% start;
-    let rel = bytes.find_byte_raw(base.padding_add(start), rem, needle) match {
-        idx? => idx,
-        null => rem,
-    }
-    start +% rel
+    start +% find_byte_fast(base.padding_add(start), len -% start, needle)
 }
 
 -- Scans `base[start..len]` for TOML basic-string stops: `"` (0x22), `\` (0x5C), or `< 0x20`.
@@ -27,31 +23,7 @@ where
     outcomes read(base, .heap) and system(),
 {
     return len while start >= len;
-    let addr = base.padding_add(start).addr();
-    let rem = len -% start;
-    let q = std.simd.u8x16.splat(34u8);
-    let bs = std.simd.u8x16.splat(92u8);
-    let ctrl = std.simd.u8x16.splat(32u8);
-    var off: usize = 0usize;
-    while off + 16usize <= rem {
-        let v = std.simd.u8x16.load_unaligned_addr(addr +% off);
-        let m = v.eq(q).bit_or(v.eq(bs)).bit_or(v.lt(ctrl));
-        m.first_set() match {
-            idx? => return start +% off +% idx,
-            null => {},
-        }
-        off += 16usize;
-    }
-    if off < rem {
-        let tail = std.simd.Mask<16>.first_n(rem - off);
-        let v = std.simd.u8x16.load_masked_addr(addr +% off, tail, std.simd.u8x16.splat(65u8));
-        let m = v.eq(q).bit_or(v.eq(bs)).bit_or(v.lt(ctrl)).bit_and(tail);
-        m.first_set() match {
-            idx? => return start +% off +% idx,
-            null => {},
-        }
-    }
-    len
+    start +% find_special_fast(DelimAndCtrlPolicy<34u8, 92u8, 32u8>, base.padding_add(start), len -% start)
 }
 
 -- Scans `base[start..len]` for literal-string stop bytes: `'` (0x27), `\n` (0x0A), `\r` (0x0D).

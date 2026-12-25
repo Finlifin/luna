@@ -24,48 +24,6 @@ pub pure fn is_rfc3986_unreserved(b: u8) -> bool {
     (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8) or b == 45u8 or b == 46u8 or b == 95u8 or b == 126u8
 }
 
-pure comptime fn row(data: meta.List<u8>, i: Integer) -> Array<u8, 16> {
-    [
-        data[i + 0],
-        data[i + 1],
-        data[i + 2],
-        data[i + 3],
-        data[i + 4],
-        data[i + 5],
-        data[i + 6],
-        data[i + 7],
-        data[i + 8],
-        data[i + 9],
-        data[i + 10],
-        data[i + 11],
-        data[i + 12],
-        data[i + 13],
-        data[i + 14],
-        data[i + 15],
-    ]
-}
-
-pure comptime fn pack(data: meta.List<u8>) -> Array<Array<u8, 16>, 16> {
-    [
-        row(data, 0),
-        row(data, 16),
-        row(data, 32),
-        row(data, 48),
-        row(data, 64),
-        row(data, 80),
-        row(data, 96),
-        row(data, 112),
-        row(data, 128),
-        row(data, 144),
-        row(data, 160),
-        row(data, 176),
-        row(data, 192),
-        row(data, 208),
-        row(data, 224),
-        row(data, 240),
-    ]
-}
-
 enum Alphabet {
     hex,
     b32,
@@ -96,7 +54,7 @@ pure comptime fn decode_byte(b: u8, alphabet: Alphabet, digits: str) -> u8 {
     INVALID
 }
 
-pure comptime fn decode_table(alphabet: Alphabet) -> Array<Array<u8, 16>, 16> {
+pure comptime fn decode_table(alphabet: Alphabet) -> Array<u8, 256> {
     let digits = alphabet match {
         .hex => HEX_UPPER_DIGITS,
         .b32 => B32_RFC,
@@ -110,57 +68,50 @@ pure comptime fn decode_table(alphabet: Alphabet) -> Array<Array<u8, 16>, 16> {
         values.push(decode_byte(i.as(u8), alphabet, digits));
         i = i + 1;
     }
-    pack(values)
+    Array<u8, 256>.from_comptime_list(values)
 }
 
-pure comptime fn hex_pairs(digits: str, start: u64) -> Array<Array<u8, 16>, 16> {
+pure comptime fn hex_pairs(digits: str) -> Array<u8, 512> {
     var values: meta.List<u8> = [];
-    var i = start;
-    while i < start + 128u64 {
-        let high = digits.byte(i / 16u64) match {
-            b? => b,
-            null => INVALID,
-        }
-        let low = digits.byte(i % 16u64) match {
-            b? => b,
-            null => INVALID,
-        }
+    var i: u64 = 0u64;
+    while i < 256u64 {
+        let high = digits.byte(i / 16u64).unwrap_or(INVALID);
+        let low = digits.byte(i % 16u64).unwrap_or(INVALID);
         values.push(high);
         values.push(low);
         i = i + 1u64;
     }
-    pack(values)
+    Array<u8, 512>.from_comptime_list(values)
 }
 
-pure comptime fn unreserved_table() -> Array<Array<u8, 16>, 16> {
-    var values: meta.List<u8> = [];
-    var i: Integer = 0;
-    while i < 256 {
-        values.push(if is_rfc3986_unreserved_ct(i.as(u8)) { 1u8 } else { 0u8 });
-        i = i + 1;
-    }
-    pack(values)
+pure comptime fn unreserved_table() -> Array<u8, 256> {
+    Array<u8, 256>
+        .comptime_from_fn(
+            |i: usize| -> u8 {
+                if is_rfc3986_unreserved_ct(i.as(u8)) { 1u8 } else { 0u8 }
+            },
+        )
 }
 
-static HEX_LOWER_PAIR_LUT: Array<Array<Array<u8, 16>, 16>, 2> = [hex_pairs(HEX_LOWER_DIGITS, 0u64), hex_pairs(HEX_LOWER_DIGITS, 128u64)];
-static HEX_UPPER_PAIR_LUT: Array<Array<Array<u8, 16>, 16>, 2> = [hex_pairs(HEX_UPPER_DIGITS, 0u64), hex_pairs(HEX_UPPER_DIGITS, 128u64)];
-static HEX_DEC_LUT: Array<Array<u8, 16>, 16> = decode_table(.hex);
-static B64_STD_DEC_LUT: Array<Array<u8, 16>, 16> = decode_table(.b64);
-static B64_URL_DEC_LUT: Array<Array<u8, 16>, 16> = decode_table(.url);
-static B32_RFC_DEC_LUT: Array<Array<u8, 16>, 16> = decode_table(.b32);
-static B32_CROCKFORD_DEC_LUT: Array<Array<u8, 16>, 16> = decode_table(.crockford);
-static RFC3986_UNRESERVED_LUT: Array<Array<u8, 16>, 16> = unreserved_table();
+static HEX_LOWER_PAIR_LUT: Array<u8, 512> = hex_pairs(HEX_LOWER_DIGITS);
+static HEX_UPPER_PAIR_LUT: Array<u8, 512> = hex_pairs(HEX_UPPER_DIGITS);
+static HEX_DEC_LUT: Array<u8, 256> = decode_table(.hex);
+static B64_STD_DEC_LUT: Array<u8, 256> = decode_table(.b64);
+static B64_URL_DEC_LUT: Array<u8, 256> = decode_table(.url);
+static B32_RFC_DEC_LUT: Array<u8, 256> = decode_table(.b32);
+static B32_CROCKFORD_DEC_LUT: Array<u8, 256> = decode_table(.crockford);
+static RFC3986_UNRESERVED_LUT: Array<u8, 256> = unreserved_table();
 
 pub fn hex_lower_pair_lut() -> *u8 {
-    unsafe { HEX_LOWER_PAIR_LUT.as_ptr().cast_ptr(u8) }
+    unsafe { HEX_LOWER_PAIR_LUT.as_ptr() }
 }
 
 pub fn hex_upper_pair_lut() -> *u8 {
-    unsafe { HEX_UPPER_PAIR_LUT.as_ptr().cast_ptr(u8) }
+    unsafe { HEX_UPPER_PAIR_LUT.as_ptr() }
 }
 
 pub fn hex_dec_lut() -> *u8 {
-    unsafe { HEX_DEC_LUT.as_ptr().cast_ptr(u8) }
+    unsafe { HEX_DEC_LUT.as_ptr() }
 }
 
 pub fn b64_std_enc_lut() -> *u8 {
@@ -172,11 +123,11 @@ pub fn b64_url_enc_lut() -> *u8 {
 }
 
 pub fn b64_std_dec_lut() -> *u8 {
-    unsafe { B64_STD_DEC_LUT.as_ptr().cast_ptr(u8) }
+    unsafe { B64_STD_DEC_LUT.as_ptr() }
 }
 
 pub fn b64_url_dec_lut() -> *u8 {
-    unsafe { B64_URL_DEC_LUT.as_ptr().cast_ptr(u8) }
+    unsafe { B64_URL_DEC_LUT.as_ptr() }
 }
 
 pub fn b32_rfc_enc_lut() -> *u8 {
@@ -188,15 +139,15 @@ pub fn b32_crockford_enc_lut() -> *u8 {
 }
 
 pub fn b32_rfc_dec_lut() -> *u8 {
-    unsafe { B32_RFC_DEC_LUT.as_ptr().cast_ptr(u8) }
+    unsafe { B32_RFC_DEC_LUT.as_ptr() }
 }
 
 pub fn b32_crockford_dec_lut() -> *u8 {
-    unsafe { B32_CROCKFORD_DEC_LUT.as_ptr().cast_ptr(u8) }
+    unsafe { B32_CROCKFORD_DEC_LUT.as_ptr() }
 }
 
 pub fn rfc3986_unreserved_lut() -> *u8 {
-    unsafe { RFC3986_UNRESERVED_LUT.as_ptr().cast_ptr(u8) }
+    unsafe { RFC3986_UNRESERVED_LUT.as_ptr() }
 }
 
 test codec_hex_and_url_classes_cover_every_byte {
@@ -206,8 +157,8 @@ test codec_hex_and_url_classes_cover_every_byte {
             value? => value.as(u8),
             null => INVALID,
         }
-        std.panic.assert(HEX_DEC_LUT[i / 16usize][i % 16usize].* == digit);
-        let unreserved = RFC3986_UNRESERVED_LUT[i / 16usize][i % 16usize].* != 0u8;
+        std.panic.assert(HEX_DEC_LUT[i].* == digit);
+        let unreserved = RFC3986_UNRESERVED_LUT[i].* != 0u8;
         assumes unreserved == is_rfc3986_unreserved(byte);
     }
 }

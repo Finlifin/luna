@@ -3,7 +3,9 @@
     views (`HeaderView`, `HeadersView`, `RequestView`, `ResponseView`),
     owned `HeaderList`, and LUT-accelerated RFC 9110 field validators.
 -}
+use meta;
 use scan_simd.is_tchar_lut;
+use staged_lookup.lookup_exact_str;
 use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
@@ -24,49 +26,22 @@ pub enum Method {
 
 derive Copy, Clone, Eq, Debug for Method;
 
+const HTTP_METHOD_KEYS: meta.List<str> = ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"];
+
 impl Method {
     pub fn from_str(raw: str) -> !WireErr Self {
-        -- Fast length-first dispatch avoids unnecessary string scans
-        let n = raw.len();
-        if n == 3usize {
-            if raw == "GET" {
-                return Method.get;
-            }
-            if raw == "PUT" {
-                return Method.put;
-            }
-            return error WireErr.ProtocolViolation;
+        lookup_exact_str(HTTP_METHOD_KEYS, raw) match {
+            0usize? => Method.get,
+            1usize? => Method.head,
+            2usize? => Method.post,
+            3usize? => Method.put,
+            4usize? => Method.delete,
+            5usize? => Method.connect,
+            6usize? => Method.options,
+            7usize? => Method.trace,
+            8usize? => Method.patch,
+            _ => error WireErr.ProtocolViolation,
         }
-        if n == 4usize {
-            if raw == "POST" {
-                return Method.post;
-            }
-            if raw == "HEAD" {
-                return Method.head;
-            }
-            return error WireErr.ProtocolViolation;
-        }
-        if n == 5usize {
-            if raw == "PATCH" {
-                return Method.patch;
-            }
-            if raw == "TRACE" {
-                return Method.trace;
-            }
-            return error WireErr.ProtocolViolation;
-        }
-        if n == 6usize and raw == "DELETE" {
-            return Method.delete;
-        }
-        if n == 7usize {
-            if raw == "OPTIONS" {
-                return Method.options;
-            }
-            if raw == "CONNECT" {
-                return Method.connect;
-            }
-        }
-        error WireErr.ProtocolViolation
     }
 
     pub pure fn as_str(self) -> str {
@@ -91,15 +66,15 @@ pub enum HttpVersion {
 
 derive Copy, Clone, Eq, Debug for HttpVersion;
 
+const HTTP_VERSION_KEYS: meta.List<str> = ["HTTP/1.0", "HTTP/1.1"];
+
 impl HttpVersion {
     pub fn from_str(raw: str) -> !WireErr Self {
-        if raw == "HTTP/1.1" {
-            return HttpVersion.http11;
+        lookup_exact_str(HTTP_VERSION_KEYS, raw) match {
+            0usize? => HttpVersion.http10,
+            1usize? => HttpVersion.http11,
+            _ => error WireErr.ProtocolViolation,
         }
-        if raw == "HTTP/1.0" {
-            return HttpVersion.http10;
-        }
-        error WireErr.ProtocolViolation
     }
 
     pub pure fn as_str(self) -> str {

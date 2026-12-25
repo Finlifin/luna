@@ -1,14 +1,13 @@
 use datetime.DateTimeErr;
+use fast_num.write_two_digits_u16;
 use std.prelude.*;
 
 {-
     Fast branchless fixed-width decimal parsing & 2-digit/4-digit LUT formatting
     primitives for RFC 3339 and ISO-8601 timestamps. Uses direct raw-pointer reads
-    and unaligned 16-bit LUT stores with zero heap allocations.
+    and `fast_num.DIGITS_100_U16` unaligned 16-bit LUT stores with zero heap
+    allocations.
 -}
-const DIGITS_200: str =
-    "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
-
 static POW10_U32: Array<u32, 10usize> = [1u32, 10u32, 100u32, 1000u32, 10000u32, 100000u32, 1000000u32, 10000000u32, 100000000u32, 1000000000u32];
 
 {-
@@ -76,13 +75,10 @@ pub unsafe fn parse_frac_nanos_raw(base: *u8, start: usize, len: usize) -> !Date
 
 {-
     Writes 2 zero-padded decimal digits for `val < 100` using a single unaligned
-    16-bit load from `DIGITS_200` and a single 16-bit store into `dst`.
+    16-bit LUT store via `fast_num.write_two_digits_u16`.
     Safety: caller guarantees `val < 100` and `dst` has >= 2 writable bytes.
 -}
-pub unsafe fn write_2_digits_raw(dst: *u8, val: u32) {
-    let pair = DIGITS_200.ptr().read_padding(val.as(usize).wrapping_shl(1u32), u16, .aligned = false);
-    dst.cast_ptr(u16).write_ptr(pair, .aligned = false);
-}
+pub unsafe fn write_2_digits_raw(dst: *u8, val: u32) = write_two_digits_u16(dst, val);
 
 {-
     Writes 4 zero-padded decimal digits for `val < 10000` using two 16-bit LUT stores.

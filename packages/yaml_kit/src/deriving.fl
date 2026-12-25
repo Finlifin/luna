@@ -5,7 +5,7 @@ use dom.YamlDoc;
 use emitter.write_yaml_scalar_str;
 use errors.yaml_err_to_deserialize_err;
 use grammar.YamlByte;
-use meta;
+use meta.FieldOf;
 use parser.parse_yaml_slice;
 use serialization.{ComptimeSchemaFieldOps, Deserialize, DeserializeErr, Schema, SchemaErr, SchemaField, SchemaKind, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, MaybeUninit}
@@ -16,49 +16,52 @@ use types.{YamlNodeId, YamlOptions}
     Named Tier 3 derivation strategies for Tier 2 `serialization` and `config`:
 
     - `serialize_yaml(.indent = 2usize)` for `Serialize<.yaml>`
-    - `deserialize_yaml(.deny_unknown_fields = false, .options = YamlOptions {})` for `Deserialize<.yaml>`
+    - `deserialize_yaml(.deny_unknown_fields = false, ...)` for `Deserialize<.yaml>`
     - `yaml_schema` for `Schema<.yaml>`
     - `config_load_yaml` for `ConfigLoad<.yaml>`
 
-    Uses true `meta.reflection` (`struct_field_names`, `struct_field_types`,
-    `struct_field_attributes`) and an exception-safe RAII `PartialStructGuard`
-    that automatically drops initialized fields on any early return, supporting
-    arbitrary runtime-dependent allocator fields (`String<.A, .allocator>`,
+    Uses proof-carrying `meta.FieldOf<Self>` reflection with declarative
+    `meta.Object.decode_attrs(..., .domain_prefix = "serialization_")` validation
+    (matching `serialization.FieldAttrs`) and an exception-safe RAII
+    `PartialStructGuard` that automatically drops initialized fields on early
+    return, supporting runtime-dependent allocator fields (`String<.A, .allocator>`,
     `Vec<String<.A, .allocator>>`, etc.).
 -}
 
 -- ============================================================================
--- Comptime Attribute & Bitmask Helpers (`serialization.attrs.*`)
+-- Comptime Attribute Schema & Typed Field Helpers (`serialization.attrs.*`)
 -- ============================================================================
-pub pure comptime fn field_attr_obj(attrs: meta.List<meta.Object>, idx: Integer) -> meta.Object {
-    attrs.get(idx).unwrap_or({})
+-- Mirrors `serialization.FieldAttrs` locally until cross-package
+-- `FieldOf<S>.default_entry()` preserves struct field defaults across crate
+-- boundaries.
+pub struct YamlFieldAttrs {
+    pub rename: ?str = null,
+    pub skip: bool = false,
+    pub skip_if_null: bool = false,
+    pub flatten: bool = false,
+    pub default_fn: ?str = null,
 }
 
-pub pure comptime fn field_wire_name(obj: meta.Object, fallback: Symbol) -> str {
-    obj.get(.serialization_rename, str).unwrap_or(fallback'tag_name)
+pub pure comptime fn field_at(fields: meta.List<FieldOf<S>>, idx: Integer) -> FieldOf<S> where S: Type = fields[idx];
+
+pub pure comptime fn decode_yaml_field_attrs(obj: meta.Object, implicit __src__: meta.SourceSpan) -> YamlFieldAttrs {
+    obj.decode_attrs(YamlFieldAttrs, .domain_prefix = "serialization_")
 }
 
-pub pure comptime fn field_is_skipped(obj: meta.Object) -> bool {
-    obj.get(.serialization_skip, bool).unwrap_or(false)
+pub pure comptime fn field_wire_name(f: FieldOf<S>, implicit __src__: meta.SourceSpan) -> str where S: Type {
+    decode_yaml_field_attrs(f.attrs()).rename.unwrap_or(f.name()'tag_name)
 }
 
-pub pure comptime fn field_skip_if_null(obj: meta.Object) -> bool {
-    obj.get(.serialization_skip_if_null, bool).unwrap_or(false)
+pub pure comptime fn field_is_skipped(f: FieldOf<S>, implicit __src__: meta.SourceSpan) -> bool where S: Type {
+    decode_yaml_field_attrs(f.attrs()).skip
 }
 
-pub pure comptime fn field_bit_u64(idx: Integer) -> u64 {
-    var acc: u64 = 1u64;
-    var i: Integer = 0;
-    while i < idx {
-        acc = acc * 2u64;
-        i = i + 1;
-    }
-    acc
+pub pure comptime fn field_skip_if_null(f: FieldOf<S>, implicit __src__: meta.SourceSpan) -> bool where S: Type {
+    decode_yaml_field_attrs(f.attrs()).skip_if_null
 }
 
--- ============================================================================
--- Exception-Safe RAII Guard for Partial Struct Initialization
--- ============================================================================
+pub pure comptime fn field_bit_u64(idx: Integer) -> u64 = meta.math.wrapping_shl<u64>(1u64, idx.as(u32));
+
 pub struct PartialStructGuard where T {
     addr: usize,
     init_mask: u64,
@@ -69,12 +72,11 @@ impl Drop for PartialStructGuard<T> where T {
     fn drop(*self) {
         return while not self.active.*;
         const field_names = meta.reflection.struct_field_names(T);
-        const field_count = field_names.len();
         let mask = self.init_mask.*;
 
         -- SAFETY: `addr` came from `out.as_mut_ptr().addr()` for live stack `MaybeUninit<T>`.
         let base_ptr = unsafe { builtin.mem.raw_ptr(T, self.addr.*) }
-        inline for i in 0..field_count {
+        inline for i in 0..field_names.len() {
             const sym: Symbol = field_names[i];
             const bit: u64 = field_bit_u64(i);
             inline if Type.predicates.has_field(T, sym) {
@@ -182,19 +184,17 @@ pub derive fn serialize_yaml(.indent: usize = 2usize) for Serialize<.yaml> {
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("yaml_kit.serialize_yaml only supports structs")
         } else {
-            const field_names = meta.reflection.struct_field_names(Self);
-            const field_attrs = meta.reflection.struct_field_attributes(Self);
-            const field_count = field_names.len();
+            const fields = Self.fields(.include_private = true);
             let step = if indent == 0usize { 2usize } else { indent }
             var emitted_any = false;
 
-            inline for i in 0..field_count {
-                const sym: Symbol = field_names[i];
-                const fa: meta.Object = field_attr_obj(field_attrs, i);
-                inline if not field_is_skipped(fa) {
+            inline for i in 0..fields.len() {
+                const f = field_at(fields, i);
+                const sym: Symbol = f.name();
+                inline if not field_is_skipped(f) {
                     inline if Type.predicates.has_field(Self, sym) {
-                        const wire_key: str = field_wire_name(fa, sym);
-                        const skip_null: bool = field_skip_if_null(fa);
+                        const wire_key: str = field_wire_name(f);
+                        const skip_null: bool = field_skip_if_null(f);
                         let fptr = meta.structs.field_ptr(self, sym);
                         emit_struct_field(writer, wire_key, fptr, emitted_any.ref, step, skip_null)!;
                     }
@@ -228,9 +228,8 @@ pub derive fn deserialize_yaml(
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("yaml_kit.deserialize_yaml only supports structs")
         } else {
-            const field_names = meta.reflection.struct_field_names(Self);
-            const field_attrs = meta.reflection.struct_field_attributes(Self);
-            const field_count = field_names.len();
+            const fields = Self.fields(.include_private = true);
+            const field_count = fields.len();
             inline if field_count > 64 {
                 meta.compilation.err("yaml_kit.deserialize_yaml supports structs with at most 64 fields")
             } else {
@@ -261,13 +260,13 @@ pub derive fn deserialize_yaml(
                         let (key_str, val_id)? = doc_ptr.map_entry(root, idx) else { return error DeserializeErr.SyntaxError; }
                         var matched = false;
                         inline for i in 0..field_count {
-                            const sym: Symbol = field_names[i];
-                            const fa: meta.Object = field_attr_obj(field_attrs, i);
+                            const f = field_at(fields, i);
+                            const sym: Symbol = f.name();
                             const bit: u64 = field_bit_u64(i);
-                            inline if not field_is_skipped(fa) {
+                            inline if not field_is_skipped(f) {
                                 inline if Type.predicates.has_field(Self, sym) {
                                     if not matched {
-                                        const wire_key: str = field_wire_name(fa, sym);
+                                        const wire_key: str = field_wire_name(f);
                                         if key_str == wire_key {
                                             let fptr = meta.structs.field_ptr(out_ptr, sym);
                                             init_field_from_yaml(doc_ptr, val_id, fptr, guard.ref.init_mask, bit)!;
@@ -286,13 +285,13 @@ pub derive fn deserialize_yaml(
 
                     -- Populate skipped fields via `Default` and missing fields via `default_when_missing`
                     inline for i in 0..field_count {
-                        const sym: Symbol = field_names[i];
-                        const fa: meta.Object = field_attr_obj(field_attrs, i);
+                        const f = field_at(fields, i);
+                        const sym: Symbol = f.name();
                         const bit: u64 = field_bit_u64(i);
                         inline if Type.predicates.has_field(Self, sym) {
                             if builtin.math.bit_and(guard.init_mask, bit) == 0u64 {
                                 let fptr = meta.structs.field_ptr(out_ptr, sym);
-                                inline if field_is_skipped(fa) {
+                                inline if field_is_skipped(f) {
                                     init_field_default(fptr, guard.ref.init_mask, bit);
                                 } else {
                                     init_field_missing(fptr, guard.ref.init_mask, bit)!;
@@ -311,22 +310,21 @@ pub derive fn deserialize_yaml(
     }
 }
 
-pure comptime fn yaml_struct_schema_fields(T: Type) -> meta.List<SchemaField> {
-    let field_names = meta.reflection.struct_field_names(T);
-    let field_types = meta.reflection.struct_field_types(T);
-    let field_attrs = meta.reflection.struct_field_attributes(T);
+pure comptime fn yaml_struct_schema_fields(comptime T: Type, implicit __src__: meta.SourceSpan) -> meta.List<SchemaField> {
+    let fields = T.fields(.include_private = true);
     var out: meta.List<SchemaField> = [];
-    var it = field_names.iter().enumerate();
-    while true {
-        let e? = it.next() else { break; }
-        let (idx, sym) = e;
-        let fa = field_attr_obj(field_attrs, idx);
-        if not field_is_skipped(fa) {
-            let wire = field_wire_name(fa, sym);
-            let fty = field_types[idx];
-            let required = not Type.predicates.is_optional(fty) and not field_skip_if_null(fa);
+    var idx: Integer = 0;
+    while idx < fields.len() {
+        let f = fields[idx];
+        let fa = decode_yaml_field_attrs(f.attrs());
+        if not fa.skip {
+            let wire = fa.rename.unwrap_or(f.name()'tag_name);
+            let fty = f.Type();
+            let has_default = fa.default_fn matches _?;
+            let required = not fa.skip_if_null and not has_default and not Type.predicates.is_optional(fty);
             out.push(SchemaField.new(wire, required, meta.reflection.type_name(fty)));
         }
+        idx += 1;
     }
     out
 }

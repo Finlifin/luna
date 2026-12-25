@@ -9,5 +9,6 @@ pub const PACKAGE = {
         std: { namespace: "lang.flurry" },
         wire: { namespace: "lang.flurry", version: "^0.1.0", path: "../../ecosystem/wire" },
         simd: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../simd" },
+        staged_lookup: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../staged_lookup" },
     },
 }

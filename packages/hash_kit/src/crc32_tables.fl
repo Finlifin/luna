@@ -31,54 +31,13 @@ pub const CRC32_IEEE_COMPTIME_TABLE: meta.List<u32> = comptime_crc32_table(CRC32
 pub const CRC32C_COMPTIME_TABLE: meta.List<u32> = comptime_crc32_table(CRC32C_POLY);
 
 {-
-    Each plane advances the preceding CRC by one zero byte. Rows and
-    planes are nested arrays, so the eight 256-word tables stay contiguous.
+    Each plane advances the preceding CRC by one zero byte. Planes are flat
+    256-word arrays, so the eight tables stay contiguous in `.rodata`.
 -}
-typealias Row = Array<u32, 16>;
-typealias Plane = Array<Row, 16>;
+typealias Plane = Array<u32, 256>;
 typealias Slice8 = Array<Plane, 8>;
 
-pure comptime fn row(words: meta.List<u32>, i: Integer) -> Row {
-    [
-        words[i],
-        words[i + 1],
-        words[i + 2],
-        words[i + 3],
-        words[i + 4],
-        words[i + 5],
-        words[i + 6],
-        words[i + 7],
-        words[i + 8],
-        words[i + 9],
-        words[i + 10],
-        words[i + 11],
-        words[i + 12],
-        words[i + 13],
-        words[i + 14],
-        words[i + 15],
-    ]
-}
-
-pure comptime fn plane(words: meta.List<u32>) -> Plane {
-    [
-        row(words, 0),
-        row(words, 16),
-        row(words, 32),
-        row(words, 48),
-        row(words, 64),
-        row(words, 80),
-        row(words, 96),
-        row(words, 112),
-        row(words, 128),
-        row(words, 144),
-        row(words, 160),
-        row(words, 176),
-        row(words, 192),
-        row(words, 208),
-        row(words, 224),
-        row(words, 240),
-    ]
-}
+pure comptime fn plane(words: meta.List<u32>) -> Plane = Array<u32, 256>.from_comptime_list(words);
 
 pure comptime fn advance(words: meta.List<u32>, base: meta.List<u32>) -> meta.List<u32> {
     var next: meta.List<u32> = [];
