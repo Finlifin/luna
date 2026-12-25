@@ -4,7 +4,16 @@
     or after the source order, build configuration or expansion inputs change.
 -}
 use luna_base.{CompilerDiag, DeclId, Digest128, Digest256, PackageId, SymId}
-use luna_fcu.{AnalUnit, Dependee, Fcu, Observation, PerThread, UnitResult}
+use luna_fcu.{
+    AnalUnit,
+    CapacityTelemetry,
+    Dependee,
+    Fcu,
+    Observation,
+    PerThread,
+    SLOT_EPOCH_HIGH_WATER,
+    UnitResult,
+}
 use project.Project;
 use requests.{DriverCommand, DriverErr, SemanticRequest}
 use revisions.Revision;
@@ -21,9 +30,33 @@ pub struct CheckStats {
     pub traced_files: usize = 0usize,
     pub reused_bodies: usize = 0usize,
     pub reused_indices: usize = 0usize,
+    pub watermark_rebuilds: usize = 0usize,
 }
 
 derive Copy, Clone, Eq, Debug for CheckStats;
+
+pub struct ResidentWatermarks {
+    pub max_local_terms: usize = 8_000_000usize,
+    pub max_string_bytes: usize = 536_870_912usize,
+    pub max_body_ratio: usize = 4usize,
+    pub max_warm_revisions: usize = 256usize,
+    pub max_slot_epoch: u32 = SLOT_EPOCH_HIGH_WATER,
+}
+
+derive Copy, Clone, Eq, Debug for ResidentWatermarks;
+
+impl ResidentWatermarks {
+    pub pure fn default_watermarks() -> Self = Self {}
+
+    pub pure fn exceeded(self, telemetry: CapacityTelemetry, warm_revisions: usize) -> bool {
+        return true while telemetry.local_terms > self.max_local_terms;
+        return true while telemetry.string_bytes > self.max_string_bytes;
+        let body_limit = telemetry.decl_count.saturating_mul(self.max_body_ratio);
+        return true while telemetry.decl_bodies > body_limit and telemetry.decl_bodies > 0usize;
+        return true while warm_revisions >= self.max_warm_revisions;
+        telemetry.max_slot_epoch >= self.max_slot_epoch
+    }
+}
 
 enum Product {
     checked,
@@ -44,6 +77,7 @@ struct Epoch {
     expanded: bool,
     root: AnalUnit,
     world: Fcu,
+    warm_revisions: usize = 0usize,
     code: i32,
     messages: Vec<CompilerDiag>,
 }
@@ -57,6 +91,7 @@ struct Hit {
 struct Session {
     epochs: Vec<Epoch>,
     stats: CheckStats,
+    watermarks: ResidentWatermarks = ResidentWatermarks.default_watermarks(),
 }
 
 fn copy_diagnostics(from: *Vec<CompilerDiag>, to: *Vec<CompilerDiag>) {
@@ -183,6 +218,7 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
     rev.collect(epoch.ref.world, map.len());
     rev.previous.* = epoch.index;
     rev.previous_keys.* = epoch.index_keys;
+    rev.warm_revisions.* = epoch.warm_revisions;
     fc.* = epoch.world;
 }
 
@@ -194,7 +230,7 @@ fn compatible(prev: *Epoch, project: *Project, fc: *Fcu) -> bool {
     -- read_project has interned the package names and import aliases.
     -- Only reuse the interner if those symbols have identical IDs.
     for i in 0usize..fc.strings.len() {
-        let sym = SymId.new(i.as(u32)).unwrap();
+        let sym? = SymId.from_index(i) else { return false; }
         return false while fc.strings.get(sym) != prev.world.strings.get(sym);
     }
     true
@@ -203,7 +239,7 @@ fn compatible(prev: *Epoch, project: *Project, fc: *Fcu) -> bool {
 fn local_summary(world: *Fcu, primary: PackageId, name: str) -> !DriverErr ?String {
     var found: ?DeclId = null;
     for i in 0usize..world.decls.len() {
-        let id = DeclId.new(i.as(u32)).unwrap();
+        let id? = DeclId.from_index(i) else { break; }
         let source? = world.decls.source(id) else { continue; }
         continue while source.pkg != primary or world.strings.get(source.owner.name).unwrap_or("") != name;
         return null while found.is_some();
@@ -259,6 +295,10 @@ impl Session {
             continue while prev.product.* != need;
             let epoch = self.epochs.remove(next).unwrap();
             self.stats.invalidations.* += 1usize;
+            if self.watermarks.*.exceeded(epoch.ref.world.capacity_telemetry(), epoch.warm_revisions) {
+                self.stats.watermark_rebuilds.* += 1usize;
+                return null;
+            }
             let inputs = dependencies(project.configuration.*, map);
             let _ = epoch.world.verify_or_invalidate(epoch.root, inputs.as_slice());
             return epoch;
@@ -346,6 +386,7 @@ impl Session {
             let _ = self.epochs.remove(0usize);
         }
 
+        let next_warm = if revision.incremental { revision.warm_revisions + 1usize } else { 0usize }
         self
             .epochs
             .push(
@@ -360,9 +401,84 @@ impl Session {
                     expanded: map.len() != project.original_files.*,
                     root: root,
                     world: fc,
+                    warm_revisions: next_warm,
                     code: code,
                     messages: messages,
                 },
             );
     }
+}
+
+test resident_watermarks_trigger_cold_rebuild_and_reuse_body_slots {
+    let w = ResidentWatermarks.default_watermarks();
+    let baseline = CapacityTelemetry {
+        local_terms: 1000usize,
+        string_count: 100usize,
+        string_bytes: 4096usize,
+        decl_count: 10usize,
+        decl_bodies: 10usize,
+        summary_extra_words: 64usize,
+        max_slot_epoch: 1u32,
+    }
+    std.panic.assert(not w.exceeded(baseline, 0usize));
+    std.panic.assert(w.exceeded(baseline, 256usize));
+
+    var high_terms = baseline;
+    high_terms.local_terms = 8_000_001usize;
+    std.panic.assert(w.exceeded(high_terms, 0usize));
+
+    var high_strings = baseline;
+    high_strings.string_bytes = 536_870_913usize;
+    std.panic.assert(w.exceeded(high_strings, 0usize));
+
+    var high_bodies = baseline;
+    high_bodies.decl_bodies = 41usize;
+    std.panic.assert(w.exceeded(high_bodies, 0usize));
+
+    var high_epoch = baseline;
+    high_epoch.max_slot_epoch = SLOT_EPOCH_HIGH_WATER;
+    std.panic.assert(w.exceeded(high_epoch, 0usize));
+
+    -- End-to-end resident edits: verify in-place body slot reuse keeps decl_bodies
+    -- steady and hitting max_warm_revisions triggers a clean cold rebuild.
+    let root = "compiler-neo/driver/fixtures/wave65_edit";
+    let api = "compiler-neo/driver/fixtures/wave65_edit/src/api.fl";
+    let req = SemanticRequest { path: root, file: api, offset: 32usize }
+    var eng = engine.DriverEngine.new(requests.SessionOptions.default_options());
+    eng.ref.state.watermarks.* = ResidentWatermarks { max_warm_revisions: 2usize }
+
+    -- Cold build (warm_revisions = 0).
+    let r0 = eng.ref.execute_semantic(.query_cmd(.type_q), req).unwrap();
+    std.panic.assert_eq(r0.exit_code, 0i32);
+    let initial_bodies = eng.ref.state.epochs[0usize].world.capacity_telemetry().decl_bodies;
+    std.panic.assert(initial_bodies > 0usize);
+    std.panic.assert_eq(eng.ref.state.epochs[0usize].warm_revisions.*, 0usize);
+
+    -- Edit 1 (warm_revisions = 1): incremental refresh reuses body slots in place.
+    eng.ref.set_overlay(api, "pub fn load(value: u32) -> u32 { value + 1u32 }").unwrap();
+    let r1 = eng.ref.execute_semantic(.query_cmd(.type_q), req).unwrap();
+    std.panic.assert_eq(r1.exit_code, 0i32);
+    std.panic.assert_eq(eng.ref.state.epochs[0usize].warm_revisions.*, 1usize);
+    std
+        .panic
+        .assert_eq(eng.ref.state.epochs[0usize].world.capacity_telemetry().decl_bodies, initial_bodies);
+
+    -- Edit 2 (warm_revisions = 2): still incremental and steady body count.
+    eng.ref.set_overlay(api, "pub fn load(value: u32) -> u32 { value + 2u32 }").unwrap();
+    let r2 = eng.ref.execute_semantic(.query_cmd(.type_q), req).unwrap();
+    std.panic.assert_eq(r2.exit_code, 0i32);
+    std.panic.assert_eq(eng.ref.state.epochs[0usize].warm_revisions.*, 2usize);
+    std
+        .panic
+        .assert_eq(eng.ref.state.epochs[0usize].world.capacity_telemetry().decl_bodies, initial_bodies);
+
+    -- Edit 3: warm_revisions == 2 hits max_warm_revisions -> clean cold rebuild.
+    eng.ref.set_overlay(api, "pub fn load(value: u32) -> u32 { value + 3u32 }").unwrap();
+    let r3 = eng.ref.execute_semantic(.query_cmd(.type_q), req).unwrap();
+    std.panic.assert_eq(r3.exit_code, 0i32);
+    std.panic.assert_eq(eng.ref.check_stats().watermark_rebuilds, 1usize);
+    std.panic.assert_eq(eng.ref.state.epochs[0usize].warm_revisions.*, 0usize);
+    std
+        .panic
+        .assert_eq(eng.ref.state.epochs[0usize].world.capacity_telemetry().decl_bodies, initial_bodies);
 }

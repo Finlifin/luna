@@ -47,7 +47,10 @@ pub enum ComptimeErr {
     UnsupportedFlatValue,
     FlatValueTooDeep,
     FlatValueTooLarge,
+    BodyTooLarge,
 }
+
+pub const MAX_COMPTIME_FRAME_SLOTS: usize = 4_194_304usize;
 
 derive Clone, Copy, Eq, Debug for ComptimeErr;
 
@@ -101,8 +104,7 @@ where
 
     -- Nested methods keep the parent argument prefix at binder depth one.
     pub impl_prefix: usize = 0usize,
-    pub num_regs: u8,
-    pub spill_slots: u16,
+    pub frame_slots: u32,
     pub code: Vec<BcInst, .A = A, .allocator = allocator>,
     pub consts: Vec<TermId, .A = A, .allocator = allocator>,
     pub cold_spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
@@ -281,4 +283,50 @@ pub fn compile_body_to_bc(
             comptime_side_effect(_op) => error ComptimeErr.InvalidBody,
         })!;
     code
+}
+
+test comptime_supports_over_65790_frame_slots_and_rejects_u22_overflow {
+    var pool = SemanticPool.new();
+    let owner = DeclId.new(1u32).unwrap();
+    var builder = luna_body_ir.BodyIrBuilder.new(owner);
+    var last = builder.push_expr(luna_body_ir.RawOp.lit_u64, 0u64, TypeRef.pure_core(TermId.ty_u32));
+    for i in 1usize..70_000usize {
+        last = builder.push_expr(luna_body_ir.RawOp.lit_u64, i.as(u64), TypeRef.pure_core(TermId.ty_u32));
+    }
+    let body = builder.finish(last).unwrap();
+    std.panic.assert_eq(body.expr_count(), 70_000usize);
+
+    let bc = compile_body_to_bc(body.ref).unwrap();
+    std.panic.assert_eq(bc.frame_slots, 70_000u32);
+
+    var budget = VmBudget.default_budget();
+    let result =
+        (eval_bytecode(pool.ref, bc.ref, Slice<TermId>.empty(), budget.ref)# {
+            comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+            comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+        })
+            .unwrap();
+    std.panic.assert_eq(pool.ref.data_of(result), 69_999u32);
+
+    -- Reject bytecode whose frame_slots exceed the 22-bit payload capacity.
+    var huge = bc;
+    huge.frame_slots = (MAX_COMPTIME_FRAME_SLOTS + 1usize).as(u32);
+    var budget2 = VmBudget.default_budget();
+    let rejected =
+        eval_bytecode(pool.ref, huge.ref, Slice<TermId>.empty(), budget2.ref)# {
+            comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+            comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+        }
+    std.panic.assert(rejected matches error ComptimeErr.BodyTooLarge);
+
+    -- Reject bytecode emission targeting a destination register >= 2^22.
+    var bad_bc = bytecode.create(owner);
+    let bad_emit =
+        bytecode
+            .emit(
+                bad_bc.ref,
+                bytecode.Inst { op: bytecode.COPY, dst: MAX_COMPTIME_FRAME_SLOTS.as(u32) },
+                Slice<u32>.empty(),
+            );
+    std.panic.assert(bad_emit matches error ComptimeErr.BodyTooLarge);
 }

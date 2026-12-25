@@ -71,6 +71,11 @@ unsafe impl Sync for HirItemId {}
 impl HirExprId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
 
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
+    }
+
     pub pure fn raw_u32(self) -> u32 = self.as(u32);
 
     pub pure fn index(self) -> usize = self.raw_u32().as(usize);
@@ -79,6 +84,11 @@ impl HirExprId {
 impl HirPatId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
 
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
+    }
+
     pub pure fn raw_u32(self) -> u32 = self.as(u32);
 
     pub pure fn index(self) -> usize = self.raw_u32().as(usize);
@@ -86,6 +96,11 @@ impl HirPatId {
 
 impl HirItemId {
     pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
+    }
 
     pub pure fn raw_u32(self) -> u32 = self.as(u32);
 
@@ -551,7 +566,7 @@ where
                 and system(),
     {
         let idx = self.exprs.len();
-        let id? = HirExprId.new(idx.as(u32)) else { return error AllocErr.OutOfMemory; }
+        let id? = HirExprId.from_index(idx) else { return error AllocErr.OutOfMemory; }
         self.exprs.try_push(HirExprRow { tag: tag, data: data })!;
         self.expr_spans.try_push(span)! {
             _ as e => {
@@ -604,4 +619,27 @@ impl HirTakeViewKind {
             .take_drop_outcomes => 16u8,
         }
     }
+}
+
+test hir_discrete_ids_reject_sentinel_and_wide_overflow {
+    let max_valid = u32.MAX.as(usize) - 1usize;
+    let at_sentinel = u32.MAX.as(usize);
+    let wrapped = u32.MAX.as(usize) + 1usize;
+
+    std.panic.assert_eq(HirExprId.from_index(0usize).unwrap().index(), 0usize);
+    std.panic.assert_eq(HirExprId.from_index(max_valid).unwrap().index(), max_valid);
+    std.panic.assert(HirExprId.from_index(at_sentinel).is_none());
+    std.panic.assert(HirExprId.from_index(wrapped).is_none());
+
+    std.panic.assert_eq(HirPatId.from_index(max_valid).unwrap().index(), max_valid);
+    std.panic.assert(HirPatId.from_index(at_sentinel).is_none());
+    std.panic.assert(HirPatId.from_index(wrapped).is_none());
+
+    std.panic.assert_eq(HirItemId.from_index(max_valid).unwrap().index(), max_valid);
+    std.panic.assert(HirItemId.from_index(at_sentinel).is_none());
+    std.panic.assert(HirItemId.from_index(wrapped).is_none());
+
+    std.panic.assert_eq(HirNodeId.from_index(max_valid).unwrap().index(), max_valid);
+    std.panic.assert(HirNodeId.from_index(at_sentinel).is_none());
+    std.panic.assert(HirNodeId.from_index(wrapped).is_none());
 }

@@ -20,9 +20,11 @@ derive Clone, Copy, Eq, Ord, Hash, Debug for HirNodeId;
 
 impl HirNodeId {
     pub pure fn new(index: usize) -> ?Self {
-        return null while index > u32.MAX.as(usize);
+        return null while index >= u32.MAX.as(usize);
         Self.try_from(index.as(u32))
     }
+
+    pub pure fn from_index(index: usize) -> ?Self = Self.new(index);
 
     pub pure fn index(self) -> usize = self.raw_u32().as(usize);
 
@@ -111,16 +113,25 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
     pub fn node_count(*self) -> usize = self.nodes.len();
 
     fn push_link(*self, node: HirNode) -> !AllocErr void {
+        return error AllocErr.OutOfMemory while HirNodeId.from_index(self.nodes.len()).is_none();
         var cold = u32.MAX;
+        var pushed_view = false;
+        var pushed_span = false;
         if node.view is view? do {
-            cold = self.views.len().as(u32);
+            let idx = self.views.len();
+            return error AllocErr.OutOfMemory while idx >= u32.MAX.as(usize);
+            cold = idx.as(u32);
             self.views.try_push(view)!;
+            pushed_view = true;
         } else {
             node.element match {
                 .expr(_) or .pattern(_) => {},
                 _ => {
-                    cold = self.other_spans.len().as(u32);
+                    let idx = self.other_spans.len();
+                    return error AllocErr.OutOfMemory while idx >= u32.MAX.as(usize);
+                    cold = idx.as(u32);
                     self.other_spans.try_push(node.span)!;
+                    pushed_span = true;
                 },
             }
         }
@@ -136,7 +147,17 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
                     flags: node.flags,
                     cold: cold,
                 },
-            )
+            )! {
+            _ as e => {
+                if pushed_view {
+                    self.views.truncate(cold.as(usize));
+                }
+                if pushed_span {
+                    self.other_spans.truncate(cold.as(usize));
+                }
+                return error e;
+            },
+        }
     }
 
     ^attrs.compilation.inline_always
@@ -192,7 +213,7 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
     ^attrs.compilation.inline_always
     pub fn edge(*self, range: ExtraSlice, index: usize) -> ?HirNodeId {
         return null while index >= range.len_usize();
-        HirNodeId.new(self.extra.get(range.start_usize() + index)?.as(usize))
+        HirNodeId.from_index(self.extra.get(range.start_usize() + index)?.as(usize))
     }
 
     pub fn kind_name(*self, id: HirNodeId) -> str {

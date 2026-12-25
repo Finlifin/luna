@@ -9,7 +9,7 @@ use luna_body_ir.{BodyIr, ExprId, RawOp}
 use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, SemanticPool, TermId, TypeLayout, TypeRef}
 use source_map.FileId;
-use std.mem.{Allocator, DefaultAllocator, Layout, RawBlock}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, Layout, RawBlock, deliver_alloc}
 use std.prelude.*;
 use std.sync.{RwLock, RwLockReadGuard, Send, Sync}
 use verify_summary.{FnVerificationSummary, SummaryErr}
@@ -188,19 +188,38 @@ impl DenseDeclTable {
         unsafe { guard.as_ptr() }.len()
     }
 
+    pub fn body_count(*self) -> usize {
+        let guard = self.storage.read();
+        unsafe { guard.as_ptr() }.body_count()
+    }
+
+    pub fn summary_extra_words(*self) -> usize {
+        let guard = self.storage.read();
+        unsafe { guard.as_ptr() }.summary_extra_len()
+    }
+
+    pub fn capacity_counts(*self) -> Tuple<usize, usize, usize> {
+        let guard = self.storage.read();
+        let cols = unsafe { guard.as_ptr() }
+        let decl_count = cols.len();
+        let decl_bodies = cols.body_count();
+        let summary_words = cols.summary_extra_len();
+        (decl_count, decl_bodies, summary_words)
+    }
+
     pub fn local_index(*self, id: DeclId) -> ?usize {
         let guard = self.storage.read();
         unsafe { guard.as_ptr() }.local_index(id)
     }
 
-    pub fn add(
+    pub fn try_add(
         *self,
         .name: SymId = SymId.empty,
         .module: u32 = 0u32,
         .exported: bool = false,
         .transparent: bool = false,
         .public_member: bool = false,
-    ) -> DeclId
+    ) -> !AllocErr DeclId
     where
         outcomes
             modify(self)
@@ -219,9 +238,58 @@ impl DenseDeclTable {
                     .exported = exported,
                     .transparent = transparent,
                     .public_member = public_member,
-                );
+                )!;
         self.published.publish(cols, id);
         id
+    }
+
+    pub fn add(
+        *self,
+        .name: SymId = SymId.empty,
+        .module: u32 = 0u32,
+        .exported: bool = false,
+        .transparent: bool = false,
+        .public_member: bool = false,
+    ) -> DeclId
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
+    {
+        deliver_alloc<DefaultAllocator.default>(
+            self
+                .try_add(
+                    .name = name,
+                    .module = module,
+                    .exported = exported,
+                    .transparent = transparent,
+                    .public_member = public_member,
+                ),
+        )
+    }
+
+    pub fn try_register_hir(*self, hir: *FileHir<.A = A, .allocator = a>) -> !AllocErr ExtraSlice
+    where
+        A :- Allocator,
+        quote a: lift *A,
+        outcomes
+            modify(self, hir)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
+    {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let range = cols.register_hir(hir)!;
+        for j in 0usize..range.len_usize() {
+            let id = DeclId.from_index(range.start_usize() + j).ok_or(AllocErr.OutOfMemory)!;
+            self.published.publish(cols, id);
+        }
+        range
     }
 
     pub fn register_hir(*self, hir: *FileHir<.A = A, .allocator = a>) -> ExtraSlice
@@ -235,13 +303,7 @@ impl DenseDeclTable {
                 and kill(self.storage, .heap, .external)
                 and system(),
     {
-        let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        let range = cols.register_hir(hir);
-        for j in 0usize..range.len_usize() {
-            self.published.publish(cols, DeclId.new((range.start_usize() + j).as(u32)).unwrap());
-        }
-        range
+        deliver_alloc<DefaultAllocator.default>(self.try_register_hir(hir))
     }
 
     pub fn metadata(*self, id: DeclId) -> ?DeclMeta {
@@ -485,7 +547,7 @@ impl DenseDeclTable {
         unsafe { guard.as_ptr() }.summary(id)
     }
 
-    pub fn append_extra(*self, words: Slice<u32>) -> ExtraSlice
+    pub fn try_append_extra(*self, words: Slice<u32>) -> !AllocErr ExtraSlice
     where
         outcomes
             modify(self)
@@ -496,6 +558,18 @@ impl DenseDeclTable {
     {
         let guard = self.storage.write();
         guard.as_ptr().append_extra(words)
+    }
+
+    pub fn append_extra(*self, words: Slice<u32>) -> ExtraSlice
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage, .heap, .external)
+                and system(),
+    {
+        deliver_alloc<DefaultAllocator.default>(self.try_append_extra(words))
     }
 
     pub fn seal_summary(
@@ -531,7 +605,13 @@ impl DenseDeclTable {
         BodyRead { guard: guard, slot: slot.as(usize) }
     }
 
-    pub fn set_body(*self, id: DeclId, body: BodyIr, .transparent: bool = false) -> bool
+    pub fn try_set_body(
+        *self,
+        id: DeclId,
+        body: BodyIr,
+        .transparent: bool = false,
+        .replace: bool = false,
+    ) -> !AllocErr bool
     where
         outcomes
             modify(self, body'cell)
@@ -543,9 +623,43 @@ impl DenseDeclTable {
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
-        return false while not cols.set_body(id, body, .transparent = transparent);
+        return false while not cols.set_body(id, body, .transparent = transparent, .replace = replace)!;
         self.published.publish(cols, id);
         true
+    }
+
+    pub fn set_body(
+        *self,
+        id: DeclId,
+        body: BodyIr,
+        .transparent: bool = false,
+        .replace: bool = false,
+    ) -> bool
+    where
+        outcomes
+            modify(self, body'cell)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and connect(body'cell, self)
+                and kill(self.storage, .heap, .external)
+                and system(),
+    {
+        self.try_set_body(id, body, .transparent = transparent, .replace = replace)! {
+            _ => return false,
+        }
+    }
+
+    pub fn replace_body(*self, id: DeclId, body: BodyIr, .transparent: bool = false) -> bool
+    where
+        outcomes
+            modify(self, body'cell)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and connect(body'cell, self)
+                and kill(self.storage, .heap, .external)
+                and system(),
+    {
+        self.set_body(id, body, .transparent = transparent, .replace = true)
     }
 }
 

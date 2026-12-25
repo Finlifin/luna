@@ -24,6 +24,18 @@ use dep_graph.DepGraph;
 use slot.UnitTable;
 use wait_graph.WaitGraph;
 
+pub struct CapacityTelemetry {
+    pub local_terms: usize,
+    pub string_count: usize,
+    pub string_bytes: usize,
+    pub decl_count: usize,
+    pub decl_bodies: usize,
+    pub summary_extra_words: usize,
+    pub max_slot_epoch: u32,
+}
+
+derive Clone, Copy, Eq, Debug for CapacityTelemetry;
+
 pub struct Fcu
 where
     .A: Type = DefaultAllocator,
@@ -76,6 +88,19 @@ where
     }
 
     pub fn mounted_image_count(*self) -> usize = self.mounted_images.len();
+
+    pub fn capacity_telemetry(*self) -> CapacityTelemetry {
+        let (decl_count, decl_bodies, summary_extra_words) = self.decls.capacity_counts();
+        CapacityTelemetry {
+            local_terms: self.pool.total_local_term_count(),
+            string_count: self.strings.len(),
+            string_bytes: self.strings.byte_len(),
+            decl_count: decl_count,
+            decl_bodies: decl_bodies,
+            summary_extra_words: summary_extra_words,
+            max_slot_epoch: self.units.max_slot_epoch(),
+        }
+    }
 }
 
 -- Path blocks never move or retire live entries during a query. The

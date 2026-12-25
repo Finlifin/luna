@@ -129,6 +129,14 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     pub fn local_term_count(*self) -> usize = self.lane_len(0u8);
 
+    pub fn total_local_term_count(*self) -> usize {
+        var total = 0usize;
+        for lane in 0u8..128u8 {
+            total += self.lane_len(lane);
+        }
+        total
+    }
+
     ^attrs.compilation.inline_always
     fn mounted_lane(*self, lane: u8) -> &self ?*ReadonlyLane {
         return null while lane < 128u8 or lane == 255u8;
@@ -550,10 +558,35 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             return hit;
         }
         shard.reserve()!;
-        let lane = self.lanes.get_ref(local.lane.as(usize)).unwrap();
-        let id = lane.append(local.lane, tag, data, words, hash, head)!;
+        let id = self.append_local_with_rollover(local.lane, tag, data, words, hash, head)!;
         shard.install(hash, id)!;
         id
+    }
+
+    -- Temporary Phase 1 guard under 8+24 TermId layout: if the preferred
+    -- writable lane (e.g. lane 0 at 16,777,152 local terms) is full, roll
+    -- over to the next free writable local lane (0..127) instead of failing.
+    fn append_local_with_rollover(
+        *self,
+        preferred: u8,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        hash: u64,
+        head: ?TermId,
+    ) -> !AllocErr TermId {
+        let start = if preferred < 128u8 { preferred.as(usize) } else { 0usize }
+        for step in 0usize..128usize {
+            let candidate = ((start + step) % 128usize).as(u8);
+            let lane = self.lanes.get_ref(candidate.as(usize)).unwrap();
+            continue while lane.length(candidate) >= LANE_TERM_CAPACITY;
+            lane.append(candidate, tag, data, words, hash, head) match {
+                id! => return id,
+                error (AllocErr.OutOfMemory if lane.length(candidate) >= LANE_TERM_CAPACITY) => continue,
+                error e => return error e,
+            }
+        }
+        error AllocErr.OutOfMemory
     }
 
     pub fn intern(
@@ -726,3 +759,31 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 }
 
 pub const CODE_EXPR_UNSAFE_BIT: u32 = 0x8000_0000u32;
+
+const LANE_TERM_CAPACITY: usize = 16_777_216usize;
+
+test local_lane_overflow_rolls_over_to_next_writable_lane {
+    var pool = SemanticPool.new();
+
+    -- Saturate lane 0 at its 8+24 local capacity (16,777,216 - 64 preinterned).
+    pool.ref.lanes[0usize].published.store(LANE_TERM_CAPACITY - 64usize, .release);
+
+    let first = pool.ref.try_intern(RawTermTag.nominal_nullary, 777u32, Slice<u32>.empty()).unwrap();
+    std.panic.assert_eq(first.lane(), 1u8);
+    std.panic.assert_eq(first.local_idx(), 0u32);
+    std.panic.assert(pool.ref.contains(first));
+    std.panic.assert_eq(pool.ref.tag_of(first), RawTermTag.nominal_nullary);
+    std.panic.assert_eq(pool.ref.data_of(first), 777u32);
+    std.panic.assert_eq(pool.ref.total_local_term_count(), LANE_TERM_CAPACITY + 1usize);
+
+    -- Deduplication still hits the rolled-over term in lane 1.
+    let dup = pool.ref.try_intern(RawTermTag.nominal_nullary, 777u32, Slice<u32>.empty()).unwrap();
+    std.panic.assert_eq(dup, first);
+
+    -- Saturate all remaining writable lanes (1..127) and verify clean OOM.
+    for l in 1usize..128usize {
+        pool.ref.lanes[l].published.store(LANE_TERM_CAPACITY, .release);
+    }
+    let full = pool.ref.try_intern(RawTermTag.nominal_nullary, 778u32, Slice<u32>.empty());
+    std.panic.assert(full matches error AllocErr.OutOfMemory);
+}

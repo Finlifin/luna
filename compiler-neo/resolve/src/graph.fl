@@ -129,7 +129,7 @@ impl Graph {
 
     fn insert(*self, node: Node) -> !ManifestErr usize {
         let idx = self.nodes.len();
-        return error ManifestErr.ExpansionLimit while idx >= u16.MAX.as(usize);
+        return error ManifestErr.ExpansionLimit while PackageId.from_index(idx).is_none();
         let _ = self.roots.insert(node.root, idx);
         self.nodes.push(node);
         idx
@@ -315,7 +315,8 @@ impl Graph {
         }
 
         for i in 0usize..self.sysroot_count.* {
-            self.nodes[i].id.* = PackageId.new(i.as(u16));
+            let id? = PackageId.from_index(i) else { return error ManifestErr.ExpansionLimit; }
+            self.nodes[i].id.* = id;
             sorted.push(i);
         }
 
@@ -336,7 +337,10 @@ impl Graph {
             }
 
             if best is idx? do {
-                self.nodes[idx].id.* = PackageId.new(sorted.len().as(u16));
+                let id? = PackageId.from_index(sorted.len()) else {
+                    return error ManifestErr.ExpansionLimit;
+                }
+                self.nodes[idx].id.* = id;
                 sorted.push(idx);
                 continue;
             }
@@ -409,4 +413,24 @@ impl Graph {
             umbrella_file: file,
         }
     }
+}
+
+test resolve_graph_order_rejects_package_id_overflow {
+    var g = Graph.new();
+    let empty = SymId.empty;
+    for _ in 0usize..0xFFFFusize {
+        var n = Node.new(empty, empty, empty);
+        n.selected = true;
+        g.ref.nodes.push(n);
+    }
+
+    -- Direct insert past the 16-bit PackageId niche boundary fails cleanly.
+    std.panic.assert(g.ref.insert(Node.new(empty, empty, empty)) matches error ManifestErr.ExpansionLimit);
+
+    -- Even if an extra node were present, order() stops with ExpansionLimit instead of looping.
+    var extra = Node.new(empty, empty, empty);
+    extra.selected = true;
+    g.ref.nodes.push(extra);
+    g.ref.sysroot_count.* = 0xFFFFusize;
+    std.panic.assert(g.ref.order(null) matches error ManifestErr.ExpansionLimit);
 }

@@ -59,8 +59,7 @@ fn raw(w: BcInst) -> u32 = (w.op'bitvec ++ w.mode'bitvec ++ w.payload'bitvec).as
 fn create(owner: DeclId) -> ComptimeBc {
     ComptimeBc {
         owner: owner,
-        num_regs: 0u8,
-        spill_slots: 0u16,
+        frame_slots: 0u32,
         code: Vec<BcInst>.new(),
         consts: Vec<TermId>.new(),
         cold_spans: Vec<ItemRelSpan>.new(),
@@ -68,7 +67,7 @@ fn create(owner: DeclId) -> ComptimeBc {
 }
 
 fn emit(bc: *ComptimeBc, op: Inst, tail: Slice<u32>) -> !ComptimeErr void {
-    return error ComptimeErr.InvalidBody while op.dst >= 4194304u32
+    return error ComptimeErr.BodyTooLarge while op.dst >= engine.MAX_COMPTIME_FRAME_SLOTS.as(u32)
         or bc.code.len() + tail.len() + 5usize >= u32.MAX.as(usize);
     bc.code.push(BcInst { op: op.op, mode: 0u2, payload: op.dst.as(u22) });
     bc.code.push(word(op.x));

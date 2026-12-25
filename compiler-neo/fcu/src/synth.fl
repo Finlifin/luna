@@ -232,7 +232,9 @@ where
 {
     return false while body.owner != id or cols.local_index(id).is_none() or cols.body(id).is_some();
     return false while not publish(cols, id, keys);
-    cols.set_body(id, body, .transparent = transparent)
+    cols.set_body(id, body, .transparent = transparent)! {
+        _ => return false,
+    }
 }
 
 fn materialize(
@@ -260,7 +262,9 @@ fn materialize(
     let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
     return null while not publish(cols, owner, keys);
 
-    let id = cols.add(.name = descriptor.name, .module = module);
+    let id = cols.add(.name = descriptor.name, .module = module)! {
+        _ => return null,
+    }
     std.panic.assert_eq(id, next);
     let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
     std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));

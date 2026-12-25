@@ -54,7 +54,9 @@ fn start(
     if vm.depth.* == 0u32 {
         vm.owner.* = bc.owner.*.raw_u32();
     }
-    var f = vm.enter(bc.num_regs.*.as(usize) + bc.spill_slots.*.as(usize))!;
+    return error ComptimeErr.BodyTooLarge while bc.frame_slots.*.as(usize)
+        > engine.MAX_COMPTIME_FRAME_SLOTS;
+    var f = vm.enter(bc.frame_slots.*.as(usize))!;
     f.instance = instance;
     f.impl_prefix = bc.impl_prefix.*;
     for j in 1usize..bc.consts.len() {

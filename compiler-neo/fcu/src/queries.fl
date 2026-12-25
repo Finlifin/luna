@@ -15,7 +15,7 @@ use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_body_ir.{BodyIr, BodyWordSource}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeLayout}
 use std.collections.HashMap;
-use std.mem.Allocator;
+use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use verify_summary.FnVerificationSummary;
 
@@ -343,7 +343,7 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         BodyRead { guard: guard, slot: slot.as(usize) }
     }
 
-    fn install_upstream_body(*self, id: DeclId, body: BodyIr) -> u32
+    fn install_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr u32
     where
         outcomes
             modify(self, body'cell)
@@ -405,7 +405,9 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             body
         }
 
-        let _ = self.install_upstream_body(id, decoded);
+        let _ = self.install_upstream_body(id, decoded)! {
+            _ => return error FlimgErr.ImageTooLarge,
+        }
         self.cached_body(id).ok_or(FlimgErr.InvalidRecord)!
     }
 }

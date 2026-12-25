@@ -51,22 +51,34 @@ where
         modify(cols)
             and read(.heap, .external)
             and write(.heap, .external)
-            and kill(cols.bodies.buffer(), .heap, .external)
+            and kill(cols.bodies.buffer(), cols.reusable_body_slots.buffer(), .heap, .external)
             and system(),
 {
     let i? = cols.local_index(id) else { return false; }
     let slot? = cols.body_indices.get(i).unwrap() else { return false; }
     let _? = cols.bodies.swap_remove(slot.as(usize)) else { return false; }
     cols.body_indices[i].* = null;
-    if slot.as(usize) < cols.bodies.len() {
-        let moved = cols.bodies[slot.as(usize)].owner.*;
-        -- The dense arena is shared. Repair the moved owner's original
-        -- index even when the last row was demand-loaded from an image.
-        if moved.raw_u32() < cols.first_local() {
-            cols.upstream_body_indices[moved.index()].* = slot;
-        } else {
-            let index = cols.local_index(moved).unwrap();
-            cols.body_indices[index].* = slot;
+    let moved_from = cols.bodies.len();
+    if slot.as(usize) < moved_from {
+        let old_tail = moved_from.as(u32);
+        var repaired_free = false;
+        for k in 0usize..cols.reusable_body_slots.len() {
+            if cols.reusable_body_slots[k].* == old_tail {
+                cols.reusable_body_slots[k].* = slot;
+                repaired_free = true;
+                break;
+            }
+        }
+        if not repaired_free {
+            let moved = cols.bodies[slot.as(usize)].owner.*;
+            -- The dense arena is shared. Repair the moved owner's original
+            -- index even when the last row was demand-loaded from an image.
+            if moved.raw_u32() < cols.first_local() {
+                cols.upstream_body_indices[moved.index()].* = slot;
+            } else {
+                let index = cols.local_index(moved).unwrap();
+                cols.body_indices[index].* = slot;
+            }
         }
     }
     true
@@ -427,7 +439,12 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
     -- The caller exclusively owns this epoch and has checked dense
     -- identities for every file. Reset the provider and payload together
     -- before admitting any jobs. Unaffected signatures remain available.
-    pub fn refresh_source(*self, id: DeclId, next: decl_table.DeclSource) -> bool
+    pub fn refresh_source(
+        *self,
+        id: DeclId,
+        next: decl_table.DeclSource,
+        .reuse_body_slot: bool = false,
+    ) -> bool
     where
         outcomes
             modify(self)
@@ -474,7 +491,12 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
         cols.contracts[i].* = null;
         cols.summaries[i].* = null;
         cols.effect_members[i].* = ExtraSlice.EMPTY;
-        cols.body_indices.get(i).unwrap().is_none() or commit_discard_body(cols, id)
+        return true while cols.body_indices.get(i).unwrap().is_none();
+        if reuse_body_slot {
+            cols.vacate_body_for_reuse(id)
+        } else {
+            commit_discard_body(cols, id)
+        }
     }
 
     -- Materialize only the requested function's seven ranges. The original

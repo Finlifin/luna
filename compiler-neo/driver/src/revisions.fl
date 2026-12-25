@@ -20,6 +20,7 @@ struct Revision {
     traced_files: usize = 0usize,
     reused_bodies: usize = 0usize,
     reused_indices: usize = 0usize,
+    warm_revisions: usize = 0usize,
     incremental: bool = false,
 }
 
@@ -86,11 +87,12 @@ impl Revision {
         var cursor = 0usize;
         for i in 0usize..files.len() {
             let file = files[i];
-            return false while file.file.* != source_map.FileId.from_raw(i.as(u32)).unwrap();
+            let expected_file? = source_map.FileId.from_raw(i.as(u32)) else { return false; }
+            return false while i >= u32.MAX.as(usize) or file.file.* != expected_file;
 
             let owners = file.owners_slice();
             for j in 0usize..owners.len() {
-                let id = DeclId.new(cursor.as(u32)).unwrap();
+                let id? = DeclId.from_index(cursor) else { return false; }
                 cursor += 1usize;
 
                 let prior? = fc.decls.source(id) else { return false; }
@@ -174,8 +176,10 @@ impl Revision {
             sources.push(source);
         }
         for j in 0usize..sources.len() {
-            let id = DeclId.new(range.start + j.as(u32)).unwrap();
-            return false while not fc.refresh_source(id, sources.get(j).unwrap());
+            return false while j > u32.MAX.as(usize);
+            let raw? = range.start.checked_add(j.as(u32)) else { return false; }
+            let id? = DeclId.new(raw) else { return false; }
+            return false while not fc.refresh_source(id, sources.get(j).unwrap(), .reuse_body_slot = true);
         }
         true
     }

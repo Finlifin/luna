@@ -195,7 +195,9 @@ impl:environment Vm {
         args: Slice<ComptimeVal>,
     ) -> !ComptimeErr Tuple<Frame, usize> {
         return error ComptimeErr.InvalidBody while self.closure_owner(v)! != bc.owner.*;
-        var f = self.enter(bc.num_regs.*.as(usize) + bc.spill_slots.*.as(usize))!;
+        return error ComptimeErr.BodyTooLarge while bc.frame_slots.*.as(usize)
+            > engine.MAX_COMPTIME_FRAME_SLOTS;
+        var f = self.enter(bc.frame_slots.*.as(usize))!;
         f.closure = v;
         for i in 1usize..bc.consts.len() {
             self.local(bc.consts.get(i).unwrap(), ComptimeVal.UNINIT)!;

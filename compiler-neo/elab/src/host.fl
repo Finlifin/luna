@@ -555,6 +555,7 @@ fn failure(err: ComptimeErr) -> str {
         .UnsupportedFlatValue => "value cannot be represented in an FLV1 comptime snapshot",
         .FlatValueTooDeep => "FLV1 snapshot exceeds the maximum nesting depth of 64",
         .FlatValueTooLarge => "FLV1 snapshot exceeds the 64 MiB encoding budget",
+        .BodyTooLarge => "comptime function body exceeds the maximum expression limit",
     }
 }
 

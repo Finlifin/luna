@@ -255,6 +255,7 @@ impl TermPlan {
         if self.external.get(id) is saved? do {
             return saved;
         }
+        return error FlimgErr.ImageTooLarge while self.external.len() > DiskHandle.MAX_INDEX.as(usize);
         let handle? = DiskHandle.imported_at(self.external.len().as(u32)) else {
             return error FlimgErr.ImageTooLarge;
         }
@@ -277,6 +278,7 @@ impl TermPlan {
         if self.symbols.get(raw) is slot? do {
             return slot;
         }
+        return error FlimgErr.ImageTooLarge while self.symbols.len() >= 0x8000_0000usize;
         let slot = self.symbols.len().as(u32);
         let _ = self.symbols.insert(raw, slot);
         slot
@@ -300,6 +302,7 @@ impl TermPlan {
         if self.decls.get(raw) is saved? do {
             return saved;
         }
+        return error FlimgErr.ImageTooLarge while self.decls.len() > DiskHandle.MAX_INDEX.as(usize);
         let handle? = DiskHandle.imported_at(self.decls.len().as(u32)) else {
             return error FlimgErr.ImageTooLarge;
         }

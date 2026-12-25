@@ -3,7 +3,7 @@
 -}
 pub use anal_unit.{AnalUnit, AnalUnitKind, DependeeKind}
 pub use dep_graph.{DepGraph, Dependee, FrozenDeps, Observation}
-pub use fcu.{Fcu, PerThread}
+pub use fcu.{CapacityTelemetry, Fcu, PerThread}
 pub use flimg.{
     FLIMG_FORMAT_VERSION,
     FLIMG_MAGIC,
@@ -15,7 +15,16 @@ pub use flimg.{
     FlimgSectionId,
     FlimgSectionWriter,
 }
-pub use slot.{InFlightGuard, QueryErr, UnitResult, UnitSlot, UnitState, UnitTable}
+pub use slot.{
+    InFlightGuard,
+    MAX_SLOT_EPOCH,
+    QueryErr,
+    SLOT_EPOCH_HIGH_WATER,
+    UnitResult,
+    UnitSlot,
+    UnitState,
+    UnitTable,
+}
 pub use verify_summary.{FnVerificationSummary, SummaryErr, VerifyFlags}
 pub use wait_graph.{LayoutEdge, WaitGraph, layout_cycle}
 

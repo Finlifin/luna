@@ -8,7 +8,7 @@ use luna_base.{DeclId, DiagSpan, ExtraSlice, SymId, Visibility}
 use luna_body_ir.BodyIr;
 use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, TermId, TypeLayout}
-use std.mem.{Allocator, Box}
+use std.mem.{AllocErr, Allocator, Box}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use synth.SynthDefinition;
@@ -54,6 +54,8 @@ struct RegisteredOwner {
 
 derive Clone, Copy for RegisteredOwner;
 
+const MAX_LOCAL_DECLS: usize = 0x8000_0000usize;
+
 struct DeclColumns {
     base: u32,
     headers: Vec<Box<headers.Row>>,
@@ -75,6 +77,7 @@ struct DeclColumns {
     offsets: Vec<u64>,
     body_indices: Vec<?u32>,
     bodies: Vec<BodyIr>,
+    reusable_body_slots: Vec<u32>,
     upstream_body_indices: Vec<?u32>,
     fields: Vec<TermId>,
     field_names: Vec<SymId>,
@@ -102,6 +105,7 @@ impl DeclColumns {
             offsets: Vec<u64>.new(),
             body_indices: Vec<?u32>.new(),
             bodies: Vec<BodyIr>.new(),
+            reusable_body_slots: Vec<u32>.new(),
             upstream_body_indices: Vec<?u32>.new(),
             fields: Vec<TermId>.new(),
             field_names: Vec<SymId>.new(),
@@ -113,6 +117,10 @@ impl DeclColumns {
     fn first_local(*self) -> u32 = self.base.*;
 
     fn len(*self) -> usize = self.meta.len();
+
+    fn body_count(*self) -> usize = self.bodies.len();
+
+    fn summary_extra_len(*self) -> usize = self.summary_extra.len();
 
     fn local_index(*self, id: DeclId) -> ?usize {
         return null while id.raw_u32() < self.base.*;
@@ -142,11 +150,23 @@ impl DeclColumns {
         .exported: bool = false,
         .transparent: bool = false,
         .public_member: bool = false,
-    ) -> DeclId
+    ) -> !AllocErr DeclId
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.columns(), .heap) and system(),
     {
-        let id = DeclId.new(self.base.* + self.len().as(u32)).unwrap();
+        let local_idx = self.len();
+        return error AllocErr.OutOfMemory while local_idx >= MAX_LOCAL_DECLS;
+        let raw? = self.base.*.checked_add(local_idx.as(u32)) else { return error AllocErr.OutOfMemory; }
+        let id? = DeclId.new(raw) else { return error AllocErr.OutOfMemory; }
+        self.meta.try_reserve(1usize)!;
+        self.sources.try_reserve(1usize)!;
+        self.signatures.try_reserve(1usize)!;
+        self.values.try_reserve(1usize)!;
+        self.summaries.try_reserve(1usize)!;
+        self.effect_members.try_reserve(1usize)!;
+        self.contracts.try_reserve(1usize)!;
+        self.layouts.try_reserve(1usize)!;
+        self.body_indices.try_reserve(1usize)!;
         self
             .meta
             .push(
@@ -169,29 +189,41 @@ impl DeclColumns {
         id
     }
 
-    fn register_hir(*self, hir: *FileHir<.A = A, .allocator = a>) -> ExtraSlice
+    fn register_hir(*self, hir: *FileHir<.A = A, .allocator = a>) -> !AllocErr ExtraSlice
     where
         A :- Allocator,
         quote a: lift *A,
         outcomes
             modify(self, hir) and read(.heap) and write(.heap) and kill(self.columns(), .heap) and system(),
     {
-        let start = self.base.* + self.len().as(u32);
+        let local_start = self.len();
         let file = hir.file.*;
         let pkg = hir.pkg.*;
         let owners = hir.owners_slice();
         let count = owners.len();
+        return error AllocErr.OutOfMemory while count > MAX_LOCAL_DECLS
+            or local_start > MAX_LOCAL_DECLS - count;
+        let start? = self.base.*.checked_add(local_start.as(u32)) else {
+            return error AllocErr.OutOfMemory;
+        }
+        let range? = ExtraSlice.new(start, count.as(u32)) else { return error AllocErr.OutOfMemory; }
+        if count > 0usize {
+            return error AllocErr.OutOfMemory while DeclId
+                .from_index(start.as(usize) + count - 1usize)
+                .is_none();
+        }
 
         -- Snapshot all HIR metadata and impl-member links before growing `self`
         -- so no borrow of `hir` remains live across column reallocations.
-        var entries = Vec<RegisteredOwner>.with_capacity(count);
+        var entries = Vec<RegisteredOwner>.try_with_capacity(count)!;
         for i in 0usize..count {
             let owner = owners[i].*;
             let declaration = hir.diag_span(owner.node);
             let span_start = declaration.unwrap().start;
             let rel = hir.node(owner.node).unwrap().span;
             let origin = if rel.is_expansion() { span_start } else { span_start - rel.rel_start }
-            entries.push(RegisteredOwner { owner: owner, byte_origin: origin, declaration: declaration });
+            entries
+                .try_push(RegisteredOwner { owner: owner, byte_origin: origin, declaration: declaration })!;
         }
 
         -- HIR declaration identities are resolver keys, not row offsets.
@@ -232,7 +264,7 @@ impl DeclColumns {
                         .module = owner.module.raw_u32(),
                         .exported = owner.visibility == Visibility.public and not member,
                         .public_member = entry.public_member,
-                    );
+                    )!;
             let index = self.local_index(id).unwrap();
             self.meta[index].inherent_member.* = entry.inherent_member;
             self.meta[index].is_module.* = owner.item_tag matches .mod_def or .mod_decl;
@@ -244,7 +276,10 @@ impl DeclColumns {
                 self.meta[index].is_uninit_static.* = owner.body.is_none();
             }
             let trait_impl: ?DeclId = entry.trait_impl_offset match {
-                offset? => DeclId.new(start + offset).unwrap(),
+                offset? => {
+                    let raw? = start.checked_add(offset) else { return error AllocErr.OutOfMemory; }
+                    DeclId.new(raw).ok_or(AllocErr.OutOfMemory)!
+                },
                 null => null,
             }
             self
@@ -261,7 +296,7 @@ impl DeclColumns {
                     },
                 );
         }
-        ExtraSlice.new(start, count.as(u32)).unwrap()
+        range
     }
 
     fn metadata(*self, id: DeclId) -> ?DeclMeta {
@@ -305,6 +340,8 @@ impl DeclColumns {
         let i? = self.local_index(id) else { return false; }
         return false while not names.is_empty() and names.len() != fields.len();
         return false while encoding.is_some() and kind != .enumeration;
+        return false while self.fields.len() > u32.MAX.as(usize)
+            or fields.len() > u32.MAX.as(usize) - self.fields.len();
         let r? = ExtraSlice.new(self.fields.len().as(u32), fields.len().as(u32)) else { return false; }
 
         -- A trusted storage role cannot be shadowed or repurposed.
@@ -340,6 +377,8 @@ impl DeclColumns {
                 and system(),
     {
         let i? = self.local_index(id) else { return false; }
+        return false while self.associated.len() > u32.MAX.as(usize)
+            or items.len() > u32.MAX.as(usize) - self.associated.len();
         let r? = ExtraSlice.new(self.associated.len().as(u32), items.len().as(u32)) else { return false; }
         self.associated.extend_from_slice(items);
         self.meta[i].associated.* = r;
@@ -357,6 +396,8 @@ impl DeclColumns {
     {
         let i? = self.local_index(id) else { return false; }
         return false while offsets.len() != value.fields.len_usize();
+        return false while self.offsets.len() > u32.MAX.as(usize)
+            or offsets.len() > u32.MAX.as(usize) - self.offsets.len();
         let r? = ExtraSlice.new(self.offsets.len().as(u32), offsets.len().as(u32)) else { return false; }
         var layout = value;
         layout.fields = r;
@@ -380,7 +421,7 @@ impl DeclColumns {
         self.summaries.get(i).unwrap()
     }
 
-    fn append_extra(*self, words: Slice<u32>) -> ExtraSlice
+    fn append_extra(*self, words: Slice<u32>) -> !AllocErr ExtraSlice
     where
         outcomes
             modify(self)
@@ -389,7 +430,14 @@ impl DeclColumns {
                 and kill(self.summary_extra.buffer(), .heap)
                 and system(),
     {
-        let r = ExtraSlice.new(self.summary_extra.len().as(u32), words.len().as(u32)).unwrap();
+        let start_len = self.summary_extra.len();
+        let add_len = words.len();
+        return error AllocErr.OutOfMemory while start_len > u32.MAX.as(usize)
+            or add_len > u32.MAX.as(usize) - start_len;
+        let r? = ExtraSlice.new(start_len.as(u32), add_len.as(u32)) else {
+            return error AllocErr.OutOfMemory;
+        }
+        self.summary_extra.try_reserve(add_len)!;
         self.summary_extra.extend_from_slice(words);
         r
     }
@@ -412,21 +460,61 @@ impl DeclColumns {
         self.bodies.get_ref(k.as(usize))
     }
 
-    fn set_body(*self, id: DeclId, body: BodyIr, .transparent: bool = false) -> bool
+    -- Vacate a dirty body slot for in-place overwrite on incremental refresh.
+    -- Frees old BodyIr buffers immediately while preserving dense slot indices
+    -- for unaffected declarations.
+    fn vacate_body_for_reuse(*self, id: DeclId) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.bodies.buffer(), self.reusable_body_slots.buffer(), .heap, .external)
+                and system(),
+    {
+        let i? = self.local_index(id) else { return false; }
+        let slot? = self.body_indices.get(i).unwrap() else { return true; }
+        self.bodies[slot.as(usize)].* = BodyIr.new(id);
+        self.body_indices[i].* = null;
+        self.reusable_body_slots.push(slot);
+        true
+    }
+
+    fn set_body(
+        *self,
+        id: DeclId,
+        body: BodyIr,
+        .transparent: bool = false,
+        .replace: bool = false,
+    ) -> !AllocErr bool
     where
         outcomes
             modify(self, body'cell)
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and connect(body'cell, self)
-                and kill(self.bodies.buffer(), .heap, .external)
+                and kill(self.bodies.buffer(), self.reusable_body_slots.buffer(), .heap, .external)
                 and system(),
     {
         let i? = self.local_index(id) else { return false; }
-        return false while body.owner != id or self.body_indices.get(i).unwrap() matches _?;
-        self.body_indices[i].* = self.bodies.len().as(u32);
+        return false while body.owner != id;
+        if self.body_indices.get(i).unwrap() is existing? do {
+            return false while not replace;
+            self.bodies[existing.as(usize)].* = body;
+            self.meta[i].transparent.* = transparent;
+            return true;
+        }
+        if self.reusable_body_slots.pop() is slot? do {
+            self.bodies[slot.as(usize)].* = body;
+            self.body_indices[i].* = slot;
+            self.meta[i].transparent.* = transparent;
+            return true;
+        }
+        let len = self.bodies.len();
+        return error AllocErr.OutOfMemory while len >= u32.MAX.as(usize);
+        self.bodies.try_push(body)!;
+        self.body_indices[i].* = len.as(u32);
         self.meta[i].transparent.* = transparent;
-        self.bodies.push(body);
         true
     }
 
@@ -439,26 +527,74 @@ impl DeclColumns {
 
     -- Demand-decoded upstream bodies share the body arena without entering
     -- local body_indices, so local export_flimg never republishes them.
-    fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> u32
+    fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr u32
     where
         outcomes
             modify(self, body'cell)
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and connect(body'cell, self)
-                and kill(self.bodies.buffer(), self.upstream_body_indices.buffer(), .heap, .external)
+                and kill(
+                    self.bodies.buffer(),
+                    self.reusable_body_slots.buffer(),
+                    self.upstream_body_indices.buffer(),
+                    .heap,
+                    .external,
+                )
                 and system(),
     {
+        return error AllocErr.OutOfMemory while id.raw_u32() >= self.base.*;
         let i = id.index();
         while self.upstream_body_indices.len() <= i {
-            self.upstream_body_indices.push(null);
+            self.upstream_body_indices.try_push(null)!;
         }
         if self.upstream_body_indices.get(i).unwrap() is existing? do {
             return existing;
         }
-        let slot = self.bodies.len().as(u32);
-        self.bodies.push(body);
+        if self.reusable_body_slots.pop() is slot? do {
+            self.bodies[slot.as(usize)].* = body;
+            self.upstream_body_indices[i].* = slot;
+            return slot;
+        }
+        let len = self.bodies.len();
+        return error AllocErr.OutOfMemory while len >= u32.MAX.as(usize);
+        self.bodies.try_push(body)!;
+        let slot = len.as(u32);
         self.upstream_body_indices[i].* = slot;
         slot
     }
+}
+
+test decl_columns_checked_bounds_and_inplace_body_reuse {
+    var cols = DeclColumns.new();
+    let d0 = cols.ref.add().unwrap();
+    let d1 = cols.ref.add().unwrap();
+    std.panic.assert(cols.ref.set_body(d0, BodyIr.new(d0)).unwrap());
+    std.panic.assert(cols.ref.set_body(d1, BodyIr.new(d1)).unwrap());
+    std.panic.assert_eq(cols.ref.body_count(), 2usize);
+
+    -- Duplicate set_body without .replace = true is still rejected.
+    std.panic.assert(not cols.ref.set_body(d0, BodyIr.new(d0)).unwrap());
+
+    -- Direct in-place overwrite keeps bodies.len() constant.
+    std.panic.assert(cols.ref.set_body(d0, BodyIr.new(d0), .replace = true).unwrap());
+    std.panic.assert_eq(cols.ref.body_count(), 2usize);
+
+    -- Incremental refresh vacate + re-set reuses the exact vacated slot in place.
+    std.panic.assert(cols.ref.vacate_body_for_reuse(d0));
+    std.panic.assert(cols.ref.body(d0).is_none());
+    std.panic.assert(cols.ref.set_body(d0, BodyIr.new(d0)).unwrap());
+    std.panic.assert_eq(cols.ref.body_count(), 2usize);
+    std.panic.assert(cols.ref.body(d0).is_some());
+
+    -- Base near u32.MAX catches checked_add / DeclId niche overflow cleanly.
+    var near_max = DeclColumns.new();
+    near_max.base = u32.MAX - 1u32;
+    let last_valid = near_max.ref.add().unwrap();
+    std.panic.assert_eq(last_valid.raw_u32(), u32.MAX - 1u32);
+    std.panic.assert(near_max.ref.add() matches error AllocErr.OutOfMemory);
+
+    -- cache_upstream_body rejects local ids (>= base).
+    let local_bad = near_max.ref.cache_upstream_body(last_valid, BodyIr.new(last_valid));
+    std.panic.assert(local_bad matches error AllocErr.OutOfMemory);
 }

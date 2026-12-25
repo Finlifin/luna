@@ -87,7 +87,8 @@ fn run(
     }
 
     let n = body.expr_count();
-    return error ComptimeErr.InvalidBody while n > 65790usize or root.index() >= n;
+    return error ComptimeErr.BodyTooLarge while n > engine.MAX_COMPTIME_FRAME_SLOTS;
+    return error ComptimeErr.InvalidBody while root.index() >= n;
     var f = Frame { base: 0usize, first: 0usize, count: n }
 
     var prefix = 0usize;
@@ -108,8 +109,7 @@ fn run(
         f.impl_prefix = prefix;
     } else {
         bc.impl_prefix.* = prefix;
-        bc.num_regs.* = n.min(255usize).as(u8);
-        bc.spill_slots.* = (n - bc.num_regs.*.as(usize)).as(u16);
+        bc.frame_slots.* = n.as(u32);
         bc.consts.push(body.ty_of(root).unwrap().core);
         bc.code.push(word(body.param_count.*.as(u32)));
     }
@@ -363,7 +363,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             let span = b.spans_slice()[id.index()].*;
             let _ = self.jump(CHARGE, ty.raw_u32(), source.raw_u32())!;
             self.bc.*.cold_spans.push(span);
-            return error ComptimeErr.InvalidBody while self.bc.*.code.len() >= 16777216usize;
+            return error ComptimeErr.BodyTooLarge while self.bc.*.code.len() >= 67_108_864usize;
         }
 
         i.op match {
