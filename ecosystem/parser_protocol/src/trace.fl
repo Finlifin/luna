@@ -1,0 +1,291 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{Type, bool, str, u64, u8, usize, void}
+use errors.ParseErr;
+use location.TextLocation;
+use traits.DiagnosticCursor;
+use types.{ParseDiagnostic, ParseSpan}
+
+{-
+    Zero-allocation expectation label captured at a grammar checkpoint when
+    running in diagnostic replay mode (`comptime trace = true`).
+-}
+pub enum ExpectedToken {
+    none,
+    end_of_input,
+    literal(str),
+    description(str),
+}
+
+derive Clone, Copy, Eq, Debug for ExpectedToken;
+
+impl AsCell for ExpectedToken {
+    spec fn as_cell(self) -> MemoryView {
+        self match {
+            .literal(s) => s,
+            .description(s) => s,
+            _ => empty_view(),
+        }
+    }
+}
+
+impl ExpectedToken {
+    pub pure fn label(self) -> &self str {
+        self match {
+            .none => "",
+            .end_of_input => "end of input",
+            .literal(text) => text,
+            .description(desc) => desc,
+        }
+    }
+
+    pub pure fn is_none(self) -> bool {
+        self matches .none
+    }
+}
+
+impl Display for ExpectedToken {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.label())
+    }
+}
+
+{-
+    Resolved diagnostic snapshot produced by `TraceRecorder.finish(input)`.
+    Carries the CRLF-aware `TextLocation`, expected token/grammar rule, and
+    the offending byte / optional token slice without allocating or coupling
+    to any single parser's error enum.
+-}
+pub struct DiagnosticTrace {
+    pub location: TextLocation,
+    pub expected: ExpectedToken,
+    pub found_byte: ?u8,
+    pub found_slice: ?str,
+}
+
+derive Clone, Copy, Eq, Debug for DiagnosticTrace;
+
+impl AsCell for DiagnosticTrace {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.expected, self.found_slice)
+    }
+}
+
+impl DiagnosticTrace {
+    pub pure fn span(self) -> ParseSpan {
+        let len = self.found_slice match {
+            slice? => slice.byte_length().as(usize),
+            null => if self.found_byte matches _? { 1usize } else { 0usize },
+        }
+        let end = self.location.offset.checked_add(len) match {
+            end_pos? => end_pos,
+            null => self.location.offset,
+        }
+        ParseSpan.new(self.location.offset, end)
+    }
+
+    pub pure fn to_parse_diagnostic(self, code: ParseErr) -> &self ParseDiagnostic {
+        ParseDiagnostic.new(self.span(), self.expected.label(), self.found_slice, code)
+    }
+}
+
+impl Display for DiagnosticTrace {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        self.location.fmt(output)!;
+        if self.expected.*.is_none() {
+            output.write_str(": syntax error")!;
+        } else {
+            output.write_str(": expected ")!;
+            self.expected.fmt(output)!;
+        }
+        self.found_slice.* match {
+            found? => {
+                output.write_str(", found `")!;
+                output.write_str(found)!;
+                output.write_str("`")!;
+            },
+            null => {
+                if self.found_byte.*.is_none() {
+                    output.write_str(", found end of input")!;
+                }
+            },
+        }
+    }
+}
+
+{-
+    Dual-mode (`comptime trace: bool`) diagnostic checkpoint recorder.
+
+    When passed to a grammar skeleton with `trace = false`, every recording
+    method compiles away to an empty block so hot parsing incurs zero line
+    counting, zero expected-string stores, and zero overhead. On failure,
+    replaying the same grammar with `trace = true` captures the exact fault
+    offset and expectation, then resolves `TextLocation` once via `finish`.
+-}
+pub struct TraceRecorder {
+    offset: usize,
+    expected: ExpectedToken,
+    found_len: usize,
+    recorded: bool,
+}
+
+derive Clone, Copy, Eq, Debug for TraceRecorder;
+
+impl AsCell for TraceRecorder {
+    spec fn as_cell(self) -> MemoryView {
+        self.expected
+    }
+}
+
+impl TraceRecorder {
+    pub pure fn new() -> Self {
+        TraceRecorder { offset: 0usize, expected: ExpectedToken.none, found_len: 0usize, recorded: false }
+    }
+
+    pub inline fn mark(*self, comptime trace: bool, offset: usize, expected: ExpectedToken)
+    where
+        outcomes modify(self) and connect(expected'cell, self),
+    {
+        inline if trace {
+            self.offset.* = offset;
+            self.expected.* = expected;
+            self.found_len.* = 0usize;
+            self.recorded.* = true;
+        }
+    }
+
+    pub inline fn mark_expected(*self, comptime trace: bool, offset: usize, expected: str)
+    where
+        outcomes modify(self) and connect(expected, self),
+    {
+        inline if trace {
+            self.offset.* = offset;
+            self.expected.* = ExpectedToken.description(expected);
+            self.found_len.* = 0usize;
+            self.recorded.* = true;
+        }
+    }
+
+    pub inline fn mark_literal(*self, comptime trace: bool, offset: usize, literal: str)
+    where
+        outcomes modify(self) and connect(literal, self),
+    {
+        inline if trace {
+            self.offset.* = offset;
+            self.expected.* = ExpectedToken.literal(literal);
+            self.found_len.* = 0usize;
+            self.recorded.* = true;
+        }
+    }
+
+    pub inline fn mark_eof(*self, comptime trace: bool, offset: usize)
+    where
+        outcomes modify(self),
+    {
+        inline if trace {
+            self.offset.* = offset;
+            self.expected.* = ExpectedToken.end_of_input;
+            self.found_len.* = 0usize;
+            self.recorded.* = true;
+        }
+    }
+
+    pub inline fn mark_cursor(*self, comptime trace: bool, cursor: *C, expected: ExpectedToken)
+    where
+        C :- DiagnosticCursor,
+        outcomes modify(self) and modify(cursor) and connect(expected'cell, self) and system(),
+    {
+        inline if trace {
+            cursor.skip_trivia();
+            self.mark(true, cursor.cursor_offset(), expected);
+        }
+    }
+
+    pub inline fn refine_fault(*self, comptime trace: bool, fault_offset: usize, .found_len: usize = 0usize)
+    where
+        outcomes modify(self),
+    {
+        inline if trace {
+            self.offset.* = fault_offset;
+            self.found_len.* = found_len;
+            self.recorded.* = true;
+        }
+    }
+
+    pub inline fn override_expected(*self, comptime trace: bool, expected: ExpectedToken)
+    where
+        outcomes modify(self) and connect(expected'cell, self),
+    {
+        inline if trace {
+            self.expected.* = expected;
+        }
+    }
+
+    pub fn offset(*self) -> usize = self.offset.*;
+
+    pub fn expected(*self) -> &self.expected.* ExpectedToken = self.expected.*;
+
+    pub fn found_len(*self) -> usize = self.found_len.*;
+
+    pub fn is_recorded(*self) -> bool = self.recorded.*;
+
+    pub fn finish(*self, input: str) -> &(self, input) DiagnosticTrace {
+        let loc = TextLocation.at(input, self.offset.*);
+        let found_b = loc.found_byte(input);
+        let found_s: ?str = if self.found_len.* > 0usize {
+            loc.offset.checked_add(self.found_len.*) match {
+                end_pos? => input.slice(loc.offset.as(u64), end_pos.as(u64)),
+                null => null,
+            }
+        } else {
+            null
+        }
+        DiagnosticTrace { location: loc, expected: self.expected.*, found_byte: found_b, found_slice: found_s }
+    }
+}
+
+{-
+    Executes a single grammar step while recording `(offset, expected)` only
+    when `comptime trace = true`.
+-}
+pub inline fn trace_step(
+    comptime trace: bool,
+    recorder: *TraceRecorder,
+    offset: usize,
+    expected: ExpectedToken,
+    lambda step: %c fn() -> !E T,
+) -> &step !E T
+where
+    T: Type,
+    E: Type,
+    c: Type.vars.Closure,
+    outcomes modify(recorder) and connect(expected'cell, recorder) and system(),
+{
+    inline if trace {
+        recorder.mark(true, offset, expected);
+    }
+    step()
+}
+
+{-
+    Executes a single cursor-driven grammar step, skipping trivia and
+    recording the cursor's offset + expected token only when `trace = true`.
+-}
+pub inline fn trace_cursor_step(
+    comptime trace: bool,
+    recorder: *TraceRecorder,
+    cursor: *C,
+    expected: ExpectedToken,
+    lambda step: %c fn() -> !E T,
+) -> &step !E T
+where
+    C :- DiagnosticCursor,
+    T: Type,
+    E: Type,
+    c: Type.vars.Closure,
+    outcomes modify(recorder) and modify(cursor) and connect(expected'cell, recorder) and system(),
+{
+    inline if trace {
+        recorder.mark_cursor(true, cursor, expected);
+    }
+    step()
+}

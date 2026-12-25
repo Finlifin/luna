@@ -1,6 +1,7 @@
 use builtin.fmt.ByteWriter;
-use builtin.{Slice, Symbol, Type, u8, void}
-use descriptors.{SchemaField, SchemaKind, StreamStep}
+use builtin.mem.MaybeUninit;
+use builtin.{Slice, Symbol, Type, bool, u8, usize, void}
+use descriptors.{BatchDecodeStatus, DecodeBudget, SchemaField, SchemaKind, StreamStep}
 use errors.{DeserializeErr, SchemaErr, SerializeErr}
 use meta.List;
 use std.collections.Vec;
@@ -73,4 +74,76 @@ pub trait ZeroCopyDeserialize where format: Symbol {
 pub trait Schema where format: Symbol {
     pure comptime fn schema_kind() -> !SchemaErr SchemaKind;
     pure comptime fn schema_fields() -> !SchemaErr List<SchemaField>;
+}
+
+{-
+    Optional byte-cursor capability protocol implemented by wire readers
+    (such as JSON, YAML, TOML, or binary cursors) for generic offset and
+    EOF inspection.
+-}
+pub trait DecodeCursor {
+    fn byte_offset(*self) -> usize;
+    fn remaining_bytes(*self) -> usize;
+
+    fn is_eof(*self) -> bool {
+        self.remaining_bytes() == 0usize
+    }
+}
+
+{-
+    Single-pass cursor-driven deserialization protocol parameterized
+    orthogonally by wire `format`, concrete format `Cursor`, and the target
+    value's real runtime-dependent allocator (`A`, `allocator`).
+
+    Separates cursor advancement and nesting depth enforcement from
+    allocation so allocator-bearing types can decode directly from a
+    streaming format cursor without fake-allocator tunneling.
+-}
+pub trait CursorDeserialize where format: Symbol, Cursor: Type {
+    fn deserialize_cursor(cursor: *Cursor, budget: DecodeBudget) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default;
+}
+
+{-
+    In-place cursor deserialization protocol writing directly into
+    caller-owned uninitialized storage (`*MaybeUninit<Self>`).
+
+    Contract:
+    - On success, `out` is fully initialized with a valid `Self` and `cursor`
+      advances past the decoded wire value.
+    - On error, `out` MUST remain uninitialized (any partially initialized
+      sub-fields are dropped before returning error).
+-}
+pub trait InPlaceDeserialize where format: Symbol, Cursor: Type {
+    fn deserialize_into(cursor: *Cursor, budget: DecodeBudget, out: *MaybeUninit<Self>) -> !DecideAllocErr(allocator) !DeserializeErr void
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default;
+}
+
+{-
+    Contiguous multi-slot batch deserialization protocol decoding up to
+    `slots.len()` sequence elements directly into uninitialized spare
+    capacity without per-element return copies.
+
+    Contract:
+    - On success, `slots[0..status.written()]` are initialized and
+      `status.step()` indicates whether additional elements remain.
+    - On error, all slots initialized during this call MUST be dropped before
+      returning error so `slots` remains uninitialized.
+-}
+pub trait BatchDeserialize where format: Symbol, Cursor: Type {
+    fn deserialize_batch(
+        cursor: *Cursor,
+        budget: DecodeBudget,
+        slots: Slice<MaybeUninit<Self>>,
+    ) -> !DecideAllocErr(allocator) !DeserializeErr BatchDecodeStatus
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default;
 }

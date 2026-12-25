@@ -1,4 +1,4 @@
-use builtin.{Slice, Symbol, Type, bool, emit_item, str, u8, void}
+use builtin.{Slice, Symbol, Type, bool, emit_item, str, u8, usize, void}
 use errors.ParseErr;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use types.{ParseCursor, ParseDiagnostic, ParseSpan, ParseStep}
@@ -70,4 +70,17 @@ pub trait ErrorRecoveringParser where grammar: Symbol {
     assoc Output: Type;
 
     inline fn parse_recovering(*self, input: str) -> #emit_item<ParseDiagnostic> ?Output;
+}
+
+{-
+    Minimal cursor observation protocol for dual-mode (`comptime trace: bool`)
+    diagnostic replay. Parsers implementing `DiagnosticCursor` can run a single
+    grammar skeleton with zero tracing overhead when `trace = false` and record
+    exact trivia-skipped offsets when `trace = true`.
+-}
+pub trait DiagnosticCursor {
+    fn source_text(*self) -> &self str;
+    fn cursor_offset(*self) -> usize;
+
+    fn skip_trivia(*self) {}
 }

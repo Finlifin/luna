@@ -1,6 +1,8 @@
 use builtin.fmt.Debug;
 use builtin.{bool, str, u16, usize}
 use errors.ParseErr;
+use location.TextLocation;
+use traits.DiagnosticCursor;
 
 {-
     Half-open byte span `[start_byte, end_byte)` within a parsed input buffer.
@@ -17,12 +19,24 @@ impl ParseSpan {
         ParseSpan { start_byte: start_byte, end_byte: end_byte }
     }
 
+    pub pure fn start_byte(self) -> usize = self.start_byte;
+
+    pub pure fn end_byte(self) -> usize = self.end_byte;
+
     pub fn len(self) -> usize {
         if self.end_byte >= self.start_byte { self.end_byte - self.start_byte } else { 0usize }
     }
 
     pub pure fn is_empty(self) -> bool {
         self.start_byte >= self.end_byte
+    }
+
+    pub pure fn start_location(self, input: str) -> TextLocation {
+        TextLocation.at(input, self.start_byte)
+    }
+
+    pub pure fn end_location(self, input: str) -> TextLocation {
+        TextLocation.at(input, self.end_byte)
     }
 }
 
@@ -94,6 +108,20 @@ impl ParseCursor {
     pub fn advance_bytes(*self, delta: usize) {
         self.byte_offset.* = self.byte_offset.* + delta;
     }
+
+    pub fn location(*self) -> TextLocation {
+        TextLocation.at(self.input.*, self.byte_offset.*)
+    }
+}
+
+impl DiagnosticCursor for ParseCursor {
+    fn source_text(*self) -> &self str {
+        self.input.*
+    }
+
+    fn cursor_offset(*self) -> usize {
+        self.byte_offset.*
+    }
 }
 
 {-
@@ -139,4 +167,24 @@ pub struct ParseDiagnostic {
     code: ParseErr,
 }
 
-derive Clone, Copy for ParseDiagnostic;
+derive Clone, Copy, Eq, Debug for ParseDiagnostic;
+
+impl AsCell for ParseDiagnostic {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.expected, self.found)
+    }
+}
+
+impl ParseDiagnostic {
+    pub pure fn new(span: ParseSpan, expected: str, found: ?str, code: ParseErr) -> &(expected, found) Self {
+        ParseDiagnostic { span: span, expected: expected, found: found, code: code }
+    }
+
+    pub pure fn span(self) -> ParseSpan = self.span;
+
+    pub pure fn expected(self) -> &self str = self.expected;
+
+    pub pure fn found(self) -> &self ?str = self.found;
+
+    pub pure fn code(self) -> ParseErr = self.code;
+}

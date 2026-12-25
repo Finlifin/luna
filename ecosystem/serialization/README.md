@@ -15,13 +15,21 @@ Official **Tier 2 thin protocol package** defining format-parameterized serializ
 ## Exported API
 
 - **Errors**: `SerializeErr`, `DeserializeErr`, `SchemaErr`
-- **Descriptors**: `SchemaKind`, `SchemaField`, `SchemaDescriptor<.A, .allocator>`, `StreamStep`
+- **Descriptors**: `SchemaKind`, `SchemaField`, `SchemaDescriptor<.A, .allocator>`, `StreamStep`, `DecodeBudget`, `BatchDecodeStatus`
 - **Runtime Traits**:
   - `Serialize<format: Symbol>` (`serialize_into` zero-allocation `ByteWriter` entry + default allocator-parameterized `serialize`)
   - `StreamingSerialize<format: Symbol>` (`begin_stream`, `step_stream`, `finish_stream`, default `write_all_stream`)
   - `Deserialize<format: Symbol>` (allocator-parameterized `deserialize`)
   - `ZeroCopyDeserialize<format: Symbol>` (borrowing `deserialize_borrowed`, zero allocator requirement)
+  - `DecodeCursor` (optional byte-offset/remaining/EOF inspection for format cursors)
+  - `CursorDeserialize<format: Symbol, Cursor: Type>` (single-pass cursor decoding with orthogonal real allocator + `DecodeBudget`)
+  - `InPlaceDeserialize<format: Symbol, Cursor: Type>` (in-place decoding into `*MaybeUninit<Self>`)
+  - `BatchDeserialize<format: Symbol, Cursor: Type>` (contiguous multi-slot sequence decoding into `Slice<MaybeUninit<Self>>`)
   - `Schema<format: Symbol>` (`pure comptime fn schema_kind`, `pure comptime fn schema_fields`)
+- **Comptime Attribute Schema & Reflection Helpers** (`reflect_schema`, re-exported at root):
+  - `FieldAttrs`, `EnumAttrs`, `EnumReprMode` (`external`, `internal`, `adjacent`, `untagged`)
+  - `decode_field_attrs`, `decode_enum_attrs`, `enum_attrs_of`, `field_wire_name`, `field_is_skipped`, `field_skip_if_null`, `field_is_flattened`, `field_default_fn`, `variant_wire_name`, `variant_is_skipped`, `enum_repr_mode`, `enum_repr_mode_from_attrs`, `enum_tag_key`, `enum_content_key`
+  - `struct_schema_fields`, `enum_schema_fields`, `type_schema_kind`, `type_schema_fields`
 - **Comptime Duals** (same method names, `self` value-reference semantics, zero comptime pointers):
   - `ComptimeSerialize<format: Symbol>`
   - `ComptimeDeserialize<format: Symbol>`

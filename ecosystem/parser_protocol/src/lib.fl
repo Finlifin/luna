@@ -7,12 +7,16 @@
 use comptime_traits;
 use domain_attrs;
 use errors;
+use location;
+use trace;
 use traits;
 use types;
 
 pub use comptime_traits.{CompiledParserCode, ComptimeParser, ComptimeParserCompiler}
 pub use errors.ParseErr;
-pub use traits.{AllocParser, ErrorRecoveringParser, Parser, StreamingParser, TokenSource}
+pub use location.TextLocation;
+pub use trace.{DiagnosticTrace, ExpectedToken, TraceRecorder, trace_cursor_step, trace_step}
+pub use traits.{AllocParser, DiagnosticCursor, ErrorRecoveringParser, Parser, StreamingParser, TokenSource}
 pub use types.{Associativity, CursorCheckpoint, ParseCursor, ParseDiagnostic, ParseSpan, ParseStep, PrecedenceLevel}
 
 pub mod attrs {

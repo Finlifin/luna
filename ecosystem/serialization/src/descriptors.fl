@@ -1,5 +1,6 @@
 use builtin.fmt.Debug;
 use builtin.{Slice, Type, bool, str, u16, usize, void}
+use errors.DeserializeErr;
 use std.collections.Vec;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 
@@ -158,3 +159,74 @@ pub enum StreamStep {
 }
 
 derive Clone, Copy, Eq, Debug for StreamStep;
+
+{-
+    Immutable nesting depth budget threaded through cursor-based, in-place,
+    and batch deserializers to guard against deeply nested wire payloads
+    without mutating shared reader state or allocating.
+-}
+pub struct DecodeBudget {
+    depth: usize,
+    max_depth: usize,
+}
+
+derive Clone, Copy, Eq, Debug for DecodeBudget;
+
+impl DecodeBudget {
+    pub pure fn new(.max_depth: usize = 64usize) -> Self {
+        DecodeBudget { depth: 0usize, max_depth: max_depth }
+    }
+
+    pub pure fn at(depth: usize, max_depth: usize) -> Self {
+        DecodeBudget { depth: depth, max_depth: max_depth }
+    }
+
+    pub pure fn depth(self) -> usize = self.depth;
+
+    pub pure fn max_depth(self) -> usize = self.max_depth;
+
+    pub pure fn remaining(self) -> usize {
+        if self.depth < self.max_depth { self.max_depth - self.depth } else { 0usize }
+    }
+
+    pub pure fn is_exhausted(self) -> bool = self.depth >= self.max_depth;
+
+    pub pure fn enter(self) -> !DeserializeErr Self {
+        return error DeserializeErr.DepthLimitExceeded while self.depth >= self.max_depth;
+        DecodeBudget { depth: self.depth + 1usize, max_depth: self.max_depth }
+    }
+}
+
+{-
+    Progress summary returned by `BatchDeserialize.deserialize_batch`:
+    reports how many contiguous element slots were initialized in the caller's
+    uninitialized buffer and whether more elements remain in the sequence.
+-}
+pub struct BatchDecodeStatus {
+    written: usize,
+    step: StreamStep,
+}
+
+derive Clone, Copy, Eq, Debug for BatchDecodeStatus;
+
+impl BatchDecodeStatus {
+    pub pure fn new(written: usize, step: StreamStep) -> Self {
+        BatchDecodeStatus { written: written, step: step }
+    }
+
+    pub pure fn completed(written: usize) -> Self {
+        BatchDecodeStatus { written: written, step: StreamStep.completed }
+    }
+
+    pub pure fn more_needed(written: usize) -> Self {
+        BatchDecodeStatus { written: written, step: StreamStep.more_needed }
+    }
+
+    pub pure fn written(self) -> usize = self.written;
+
+    pub pure fn step(self) -> StreamStep = self.step;
+
+    pub pure fn is_completed(self) -> bool {
+        self.step matches StreamStep.completed
+    }
+}

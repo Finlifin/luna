@@ -5,9 +5,42 @@
     metadata attributes.
 -}
 pub use comptime_traits.{ComptimeDeserialize, ComptimeSerialize}
-pub use descriptors.{ComptimeSchemaFieldOps, SchemaDescriptor, SchemaField, SchemaFieldOps, SchemaKind, StreamStep}
+pub use descriptors.{BatchDecodeStatus, ComptimeSchemaFieldOps, DecodeBudget, SchemaDescriptor, SchemaField, SchemaFieldOps, SchemaKind, StreamStep}
 pub use errors.{DeserializeErr, SchemaErr, SerializeErr}
-pub use traits.{Deserialize, Schema, Serialize, StreamingSerialize, ZeroCopyDeserialize}
+pub use reflect_schema.{
+    EnumAttrs,
+    EnumReprMode,
+    FieldAttrs,
+    decode_enum_attrs,
+    decode_field_attrs,
+    enum_attrs_of,
+    enum_content_key,
+    enum_repr_mode,
+    enum_repr_mode_from_attrs,
+    enum_schema_fields,
+    enum_tag_key,
+    field_default_fn,
+    field_is_flattened,
+    field_is_skipped,
+    field_skip_if_null,
+    field_wire_name,
+    struct_schema_fields,
+    type_schema_fields,
+    type_schema_kind,
+    variant_is_skipped,
+    variant_wire_name,
+}
+pub use traits.{
+    BatchDeserialize,
+    CursorDeserialize,
+    DecodeCursor,
+    Deserialize,
+    InPlaceDeserialize,
+    Schema,
+    Serialize,
+    StreamingSerialize,
+    ZeroCopyDeserialize,
+}
 
 pub mod attrs {
     pub use .attrs_impl.{content_field, default_with, flatten, rename, skip, skip_if_null, tag_field, untagged}

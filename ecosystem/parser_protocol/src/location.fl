@@ -1,0 +1,79 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.{bool, str, u64, u8, usize, void}
+use std.text.utf8.Utf8Byte;
+
+const BYTE_LF: u8 = 0x0Au8;
+const BYTE_CR: u8 = 0x0Du8;
+
+{-
+    Zero-allocation 1-based line/column and 0-based byte-offset location in a
+    UTF-8 text source.
+
+    Offsets count UTF-8 bytes from zero. Columns count Unicode scalar values
+    (leading UTF-8 bytes, skipping continuation bytes) from one. Line breaks
+    recognize `\n`, `\r`, and `\r\n` (CRLF counts as a single line break).
+-}
+pub struct TextLocation {
+    pub line: usize,
+    pub column: usize,
+    pub offset: usize,
+}
+
+derive Clone, Copy, Eq, Debug for TextLocation;
+
+impl Display for TextLocation {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        self.line.fmt(output)!;
+        output.write_str(":")!;
+        self.column.fmt(output)
+    }
+}
+
+impl TextLocation {
+    pub pure fn start() -> Self {
+        TextLocation { line: 1usize, column: 1usize, offset: 0usize }
+    }
+
+    pub pure fn new(line: usize, column: usize, offset: usize) -> Self {
+        TextLocation { line: line, column: column, offset: offset }
+    }
+
+    pub pure fn at(input: str, offset: usize) -> Self {
+        let total = input.byte_length().as(usize);
+        let end = if offset < total { offset } else { total }
+        var i: usize = 0usize;
+        var line: usize = 1usize;
+        var column: usize = 1usize;
+        var prev_cr = false;
+        while i < end {
+            let b? = input.byte(i.as(u64)) else { break; }
+            when {
+                b == BYTE_CR => {
+                    line += 1usize;
+                    column = 1usize;
+                    prev_cr = true;
+                },
+                b == BYTE_LF => {
+                    if not prev_cr {
+                        line += 1usize;
+                    }
+                    column = 1usize;
+                    prev_cr = false;
+                },
+                else => {
+                    b.as(Utf8Byte) match {
+                        .cont { bits: _ } => {},
+                        _ => {
+                            column += 1usize;
+                        },
+                    }
+                    prev_cr = false;
+                },
+            }
+            i += 1usize;
+        }
+        TextLocation { line: line, column: column, offset: end }
+    }
+
+    pub pure fn found_byte(self, input: str) -> ?u8 = input.byte(self.offset.as(u64));
+}

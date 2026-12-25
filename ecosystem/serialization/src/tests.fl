@@ -1,0 +1,491 @@
+use attrs_impl.{content_field, default_with, flatten, rename, skip, skip_if_null, tag_field, untagged}
+use builtin.mem.MaybeUninit;
+use descriptors.{BatchDecodeStatus, ComptimeSchemaFieldOps, DecodeBudget, SchemaField, SchemaKind, StreamStep}
+use errors.{DeserializeErr, SchemaErr}
+use meta;
+use reflect_schema.{
+    EnumAttrs,
+    EnumReprMode,
+    FieldAttrs,
+    decode_enum_attrs,
+    decode_field_attrs,
+    enum_attrs_of,
+    enum_content_key,
+    enum_repr_mode,
+    enum_repr_mode_from_attrs,
+    enum_schema_fields,
+    enum_tag_key,
+    field_default_fn,
+    field_is_flattened,
+    field_is_skipped,
+    field_skip_if_null,
+    field_wire_name,
+    struct_schema_fields,
+    type_schema_fields,
+    type_schema_kind,
+    variant_is_skipped,
+    variant_wire_name,
+}
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, FixedBufferAllocator, deliver_alloc}
+use std.prelude.*;
+use traits.{BatchDeserialize, CursorDeserialize, DecodeCursor, InPlaceDeserialize}
+
+-- ============================================================================
+-- Fixture types for comptime reflection & schema tests
+-- ============================================================================
+struct SampleRecord {
+    ^rename("user_id")
+    id: u64,
+
+    ^skip
+    internal_cache: u32,
+
+    ^skip_if_null
+    nickname: ?str,
+
+    ^flatten
+    meta_block: u32,
+
+    ^default_with("default_role")
+    role: str,
+
+    active: bool,
+}
+
+enum ExternalEnum {
+    alpha,
+    ^rename("BETA")
+    beta(u32),
+    ^skip
+    hidden,
+}
+
+^tag_field("kind")
+enum InternalEnum {
+    ping,
+    pong,
+}
+
+^tag_field("type")
+^content_field("payload")
+enum AdjacentEnum {
+    text(str),
+    code(u32),
+}
+
+^untagged
+^rename("AnyValue")
+enum UntaggedEnum {
+    num(u64),
+    flag(bool),
+}
+
+-- ============================================================================
+-- Fixture cursor & allocator-bearing decoded value for cursor/in-place/batch
+-- ============================================================================
+struct ByteCursor {
+    input: str,
+    pos: usize,
+}
+
+impl DecodeCursor for ByteCursor {
+    fn byte_offset(*self) -> usize = self.pos.*;
+
+    fn remaining_bytes(*self) -> usize {
+        let len = self.input.*.byte_length().as(usize);
+        if self.pos.* < len { len - self.pos.* } else { 0usize }
+    }
+}
+
+impl ByteCursor {
+    fn new(input: str) -> &input Self {
+        ByteCursor { input: input, pos: 0usize }
+    }
+
+    fn peek_byte(*self) -> ?u8 = self.input.*.byte(self.pos.*.as(u64));
+
+    fn next_byte(*self) -> !DeserializeErr u8 {
+        let b? = self.peek_byte() else { return error DeserializeErr.UnexpectedEof; }
+        self.pos.* += 1usize;
+        b
+    }
+
+    fn read_digit_u8(*self) -> !DeserializeErr u8 {
+        let b = self.next_byte()!;
+        return error DeserializeErr.SyntaxError while b < 0x30u8 or b > 0x39u8;
+        b - 0x30u8
+    }
+}
+
+struct OwnedLabel
+where
+    .OA: Type = DefaultAllocator,
+    requires OA :- Allocator,
+    quote .oalloc: lift *OA = DefaultAllocator.default,
+{
+    tag: u8,
+    bytes: Vec<u8, .A = OA, .allocator = oalloc>,
+}
+
+impl CursorDeserialize<.mock, ByteCursor> for OwnedLabel<.OA = OA, .oalloc = oalloc>
+where
+    OA: Type,
+    requires OA :- Allocator,
+    quote oalloc: lift *OA,
+{
+    fn deserialize_cursor(cursor: *ByteCursor, budget: DecodeBudget) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        -- Target's own allocator `oalloc` is passed directly, orthogonal to `cursor`!
+        let _ = budget.enter()!;
+        let tag = cursor.read_digit_u8()!;
+        let len = cursor.read_digit_u8()!.as(usize);
+        var bytes = Vec<u8, .A = OA, .allocator = oalloc>.new();
+        for _ in 0usize..len {
+            let b = cursor.next_byte()!;
+            bytes.try_push(b)! {
+                _ => return error DeserializeErr.AllocFailed,
+            }
+        }
+        OwnedLabel<.OA = OA, .oalloc = oalloc> { tag: tag, bytes: bytes }
+    }
+}
+
+-- Direct custom-allocator-forwarding decoder where method's own `A`/`allocator`
+-- drives temporary buffer allocation (zero conflict with `cursor: *ByteCursor`).
+struct AllocCursorBox {
+    len: usize,
+    first: u8,
+}
+
+impl CursorDeserialize<.mock, ByteCursor> for AllocCursorBox {
+    fn deserialize_cursor(cursor: *ByteCursor, budget: DecodeBudget) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let _ = budget.enter()!;
+        let count = cursor.read_digit_u8()!.as(usize);
+        var buf = Vec<u8, .A = A, .allocator = allocator>.new();
+        for _ in 0usize..count {
+            let ch = cursor.next_byte()!;
+            deliver_alloc<allocator>(buf.try_push(ch))!;
+        }
+        let first = buf.get(0usize).unwrap_or(0u8);
+        AllocCursorBox { len: buf.len(), first: first }
+    }
+}
+
+impl InPlaceDeserialize<.mock, ByteCursor> for AllocCursorBox {
+    fn deserialize_into(cursor: *ByteCursor, budget: DecodeBudget, out: *MaybeUninit<Self>) -> !DecideAllocErr(allocator) !DeserializeErr void
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let val = AllocCursorBox.as(CursorDeserialize<.mock, ByteCursor>).deserialize_cursor<.A = A, .allocator = allocator>(cursor, budget)!;
+        unsafe {
+            out.write(val);
+        }
+    }
+}
+
+struct Digit {
+    val: u8,
+}
+
+-- Batch decoder for comma-separated digits terminated by `]` (or EOF).
+impl BatchDeserialize<.mock, ByteCursor> for Digit {
+    fn deserialize_batch(
+        cursor: *ByteCursor,
+        budget: DecodeBudget,
+        slots: Slice<MaybeUninit<Self>>,
+    ) -> !DecideAllocErr(allocator) !DeserializeErr BatchDecodeStatus
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let _ = budget.enter()!;
+        let cap = slots.len();
+        var written: usize = 0usize;
+        while written < cap {
+            cursor.peek_byte() match {
+                null => return BatchDecodeStatus.completed(written),
+                b? => {
+                    if b == 0x5Du8 {
+                        let _ = cursor.next_byte()!;
+                        return BatchDecodeStatus.completed(written);
+                    }
+                    if b == 0x2Cu8 {
+                        let _ = cursor.next_byte()!;
+                    }
+                    let val = cursor.read_digit_u8()!;
+                    let slot = unsafe { slots.as_ptr().padding_add(written) }
+                    unsafe {
+                        slot.write(Digit { val: val });
+                    }
+                    written += 1usize;
+                },
+            }
+        }
+        cursor.peek_byte() match {
+            null => BatchDecodeStatus.completed(written),
+            b? => {
+                if b == 0x5Du8 {
+                    let _ = cursor.next_byte()!;
+                    BatchDecodeStatus.completed(written)
+                } else {
+                    BatchDecodeStatus.more_needed(written)
+                }
+            },
+        }
+    }
+}
+
+-- ============================================================================
+-- Tests
+-- ============================================================================
+test {
+    -- 1. FieldAttrs & EnumAttrs decoding from raw attribute objects
+    const empty_fa: FieldAttrs = decode_field_attrs({});
+    assert(empty_fa.rename.is_none());
+    assert(not empty_fa.skip);
+    assert(not empty_fa.skip_if_null);
+    assert(not empty_fa.flatten);
+    assert(empty_fa.default_fn.is_none());
+
+    const full_fa: FieldAttrs =
+        decode_field_attrs(
+            {
+                serialization_rename: "wire_x",
+                serialization_skip: true,
+                serialization_skip_if_null: true,
+                serialization_flatten: true,
+                serialization_default_fn: "mk_x",
+            },
+        );
+    assert(full_fa.rename matches "wire_x"?);
+    assert(full_fa.skip);
+    assert(full_fa.skip_if_null);
+    assert(full_fa.flatten);
+    assert(full_fa.default_fn matches "mk_x"?);
+
+    const ea_default: EnumAttrs = decode_enum_attrs({});
+    assert(enum_repr_mode_from_attrs(ea_default) == EnumReprMode.external);
+
+    const ea_internal: EnumAttrs = decode_enum_attrs({ serialization_tag_field: "k" });
+    assert(enum_repr_mode_from_attrs(ea_internal) == EnumReprMode.internal);
+
+    const ea_adjacent: EnumAttrs = decode_enum_attrs({ serialization_tag_field: "t", serialization_content_field: "c" });
+    assert(enum_repr_mode_from_attrs(ea_adjacent) == EnumReprMode.adjacent);
+
+    const ea_untagged: EnumAttrs = decode_enum_attrs({ serialization_untagged: true });
+    assert(enum_repr_mode_from_attrs(ea_untagged) == EnumReprMode.untagged);
+}
+
+test {
+    -- 2. Field reflection helpers on annotated struct
+    const fields = SampleRecord.fields(.include_private = true);
+    const f0_wire = field_wire_name(fields[0]);
+    const f1_skip = field_is_skipped(fields[1]);
+    const f2_sin = field_skip_if_null(fields[2]);
+    const f3_flat = field_is_flattened(fields[3]);
+    const f4_def = field_default_fn(fields[4]);
+    const f5_wire = field_wire_name(fields[5]);
+
+    assert(f0_wire == "user_id");
+    assert(f1_skip);
+    assert(f2_sin);
+    assert(f3_flat);
+    assert(f4_def matches "default_role"?);
+    assert(f5_wire == "active");
+
+    -- 3. Enum reflection helpers & EnumReprMode on annotated enums
+    const m_ext = enum_repr_mode(ExternalEnum);
+    const m_int = enum_repr_mode(InternalEnum);
+    const m_adj = enum_repr_mode(AdjacentEnum);
+    const m_unt = enum_repr_mode(UntaggedEnum);
+    assert(m_ext == EnumReprMode.external);
+    assert(m_int == EnumReprMode.internal);
+    assert(m_adj == EnumReprMode.adjacent);
+    assert(m_unt == EnumReprMode.untagged);
+
+    const ext_tag = enum_tag_key(ExternalEnum);
+    const int_tag = enum_tag_key(InternalEnum);
+    const adj_tag = enum_tag_key(AdjacentEnum);
+    const adj_content = enum_content_key(AdjacentEnum);
+    const unt_attrs = enum_attrs_of(UntaggedEnum);
+    assert(ext_tag.is_none());
+    assert(int_tag matches "kind"?);
+    assert(adj_tag matches "type"?);
+    assert(adj_content matches "payload"?);
+    assert(unt_attrs.untagged);
+    assert(unt_attrs.rename matches "AnyValue"?);
+
+    const ext_variants = ExternalEnum.variants();
+    const v0_name = variant_wire_name(ext_variants[0]);
+    const v1_name = variant_wire_name(ext_variants[1]);
+    const v2_skip = variant_is_skipped(ext_variants[2]);
+    assert(v0_name == "alpha");
+    assert(v1_name == "BETA");
+    assert(v2_skip);
+}
+
+test {
+    -- 4. struct_schema_fields, enum_schema_fields, type_schema_kind, type_schema_fields
+    const s_fields: meta.List<SchemaField> = struct_schema_fields(SampleRecord);
+    const s_count: usize = s_fields.len().as(usize);
+    assert(s_count == 5usize);
+    const sf0 = s_fields[0];
+    const sf1 = s_fields[1];
+    const sf2 = s_fields[2];
+    const sf3 = s_fields[3];
+    const sf4 = s_fields[4];
+    assert(sf0.wire_name() == "user_id");
+    assert(sf0.is_required());
+    assert(sf1.wire_name() == "nickname");
+    assert(not sf1.is_required());
+    assert(sf2.wire_name() == "meta_block");
+    assert(sf2.is_required());
+    assert(sf3.wire_name() == "role");
+    assert(not sf3.is_required());
+    assert(sf4.wire_name() == "active");
+    assert(sf4.is_required());
+
+    const e_fields: meta.List<SchemaField> = enum_schema_fields(ExternalEnum);
+    const e_count: usize = e_fields.len().as(usize);
+    assert(e_count == 2usize);
+    const ef0 = e_fields[0];
+    const ef1 = e_fields[1];
+    assert(ef0.wire_name() == "alpha");
+    assert(not ef0.is_required());
+    assert(ef1.wire_name() == "BETA");
+    assert(not ef1.is_required());
+
+    const k_struct = type_schema_kind(SampleRecord);
+    const k_enum = type_schema_kind(ExternalEnum);
+    const k_prim = type_schema_kind(u32);
+    assert(k_struct matches SchemaKind.struct_kind!);
+    assert(k_enum matches SchemaKind.enum_kind!);
+    assert(k_prim matches error SchemaErr.UnsupportedType);
+
+    const tf_struct = type_schema_fields(SampleRecord);
+    assert(tf_struct matches _!);
+}
+
+test {
+    -- 5. DecodeBudget & BatchDecodeStatus
+    let b0 = DecodeBudget.new();
+    assert(b0.depth() == 0usize);
+    assert(b0.max_depth() == 64usize);
+    assert(b0.remaining() == 64usize);
+    assert(not b0.is_exhausted());
+
+    let b_small = DecodeBudget.new(.max_depth = 2usize);
+    let b1 = b_small.enter().unwrap();
+    assert(b1.depth() == 1usize);
+    assert(b1.remaining() == 1usize);
+    let b2 = b1.enter().unwrap();
+    assert(b2.depth() == 2usize);
+    assert(b2.remaining() == 0usize);
+    assert(b2.is_exhausted());
+    assert(b2.enter() matches error DeserializeErr.DepthLimitExceeded);
+
+    let st_more = BatchDecodeStatus.more_needed(3usize);
+    assert(st_more.written() == 3usize);
+    assert(not st_more.is_completed());
+    let st_done = BatchDecodeStatus.completed(2usize);
+    assert(st_done.written() == 2usize);
+    assert(st_done.is_completed());
+}
+
+test {
+    -- 6. CursorDeserialize + InPlaceDeserialize with BOTH default and custom allocator
+    let raw = "3abc2xy";
+    var cursor = ByteCursor.new(raw);
+    let budget = DecodeBudget.new(.max_depth = 8usize);
+
+    -- Default allocator path (zero AllocErr in error row!)
+    let first = AllocCursorBox.as(CursorDeserialize<.mock, ByteCursor>).deserialize_cursor(cursor.ref, budget).unwrap();
+    assert(first.len == 3usize);
+    assert(first.first == 0x61u8);
+    assert(cursor.byte_offset() == 4usize);
+    assert(cursor.remaining_bytes() == 3usize);
+    assert(not cursor.is_eof());
+
+    -- Real custom FixedBufferAllocator path (completely orthogonal to ByteCursor!)
+    var backing = Array<u8, 64>.from_repeat(0u8);
+    var fba = FixedBufferAllocator.from_array(backing.ref);
+    var slot = unsafe { MaybeUninit<AllocCursorBox>.uninit() }
+    let into_res =
+        AllocCursorBox
+            .as(InPlaceDeserialize<.mock, ByteCursor>)
+            .deserialize_into<.A = FixedBufferAllocator, .allocator = fba.ref>(cursor.ref, budget, slot.ref);
+    assert(into_res matches _!);
+    let second = unsafe { slot.assume_init() }
+    assert(second.len == 2usize);
+    assert(second.first == 0x78u8);
+    assert(cursor.is_eof());
+
+    -- Tiny FBA triggers genuine AllocErr.OutOfMemory without touching cursor protocol
+    var tiny = Array<u8, 1>.from_repeat(0u8);
+    var tiny_fba = FixedBufferAllocator.from_array(tiny.ref);
+    var cursor2 = ByteCursor.new("5hello");
+    let oom =
+        AllocCursorBox
+            .as(CursorDeserialize<.mock, ByteCursor>)
+            .deserialize_cursor<.A = FixedBufferAllocator, .allocator = tiny_fba.ref>(cursor2.ref, budget);
+    assert(oom matches error AllocErr.OutOfMemory);
+
+    -- Depth exhaustion returns DeserializeErr.DepthLimitExceeded
+    var cursor3 = ByteCursor.new("1a");
+    let exhausted = DecodeBudget.at(4usize, 4usize);
+    let deep_err = AllocCursorBox.as(CursorDeserialize<.mock, ByteCursor>).deserialize_cursor(cursor3.ref, exhausted);
+    assert(deep_err matches error DeserializeErr.DepthLimitExceeded);
+
+    -- Allocator-bearing struct with its own FixedBufferAllocator + ByteCursor
+    var backing2 = Array<u8, 64>.from_repeat(0u8);
+    var fba2 = FixedBufferAllocator.from_array(backing2.ref);
+    var cursor4 = ByteCursor.new("73cat");
+    let owned =
+        OwnedLabel<.OA = FixedBufferAllocator, .oalloc = fba2.ref>
+            .as(CursorDeserialize<.mock, ByteCursor>)
+            .deserialize_cursor(cursor4.ref, budget)
+            .unwrap();
+    assert(owned.tag == 7u8);
+    assert(owned.bytes.len() == 3usize);
+    assert(owned.bytes.get(0usize).unwrap() == 0x63u8);
+    assert(cursor4.is_eof());
+}
+
+test {
+    -- 7. BatchDeserialize decoding 5 elements across two 3-slot chunks
+    var cursor = ByteCursor.new("1,2,3,4,5]");
+    let budget = DecodeBudget.new(.max_depth = 8usize);
+    var buf = unsafe { MaybeUninit<Digit>.uninit_array<3>() }
+
+    let s1 = Digit.as(BatchDeserialize<.mock, ByteCursor>).deserialize_batch(cursor.ref, budget, buf.as_slice()).unwrap();
+    assert(s1.written() == 3usize);
+    assert(not s1.is_completed());
+    assert(unsafe { buf[0usize].assume_init_read() }.val == 1u8);
+    assert(unsafe { buf[1usize].assume_init_read() }.val == 2u8);
+    assert(unsafe { buf[2usize].assume_init_read() }.val == 3u8);
+
+    let s2 = Digit.as(BatchDeserialize<.mock, ByteCursor>).deserialize_batch(cursor.ref, budget, buf.as_slice()).unwrap();
+    assert(s2.written() == 2usize);
+    assert(s2.is_completed());
+    assert(unsafe { buf[0usize].assume_init_read() }.val == 4u8);
+    assert(unsafe { buf[1usize].assume_init_read() }.val == 5u8);
+    assert(cursor.is_eof());
+
+    -- Syntax error mid-batch propagates cleanly
+    var bad_cursor = ByteCursor.new("1,x]");
+    let bad = Digit.as(BatchDeserialize<.mock, ByteCursor>).deserialize_batch(bad_cursor.ref, budget, buf.as_slice());
+    assert(bad matches error DeserializeErr.SyntaxError);
+}

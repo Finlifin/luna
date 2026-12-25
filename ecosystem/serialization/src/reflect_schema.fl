@@ -1,0 +1,155 @@
+use builtin.fmt.Debug;
+use builtin.{Integer, Type, bool, str}
+use descriptors.{ComptimeSchemaFieldOps, SchemaField, SchemaKind}
+use errors.SchemaErr;
+use meta;
+
+{-
+    Shared compile-time attribute schemas, enum representation classification,
+    and structural reflection helpers for Tier 3 serialization derivers.
+
+    All attribute decoding uses `meta.Object.decode_attrs(..., .domain_prefix =
+    "serialization_")`, ensuring every key declared in `serialization.attrs` is
+    validated statically and unknown or misspelled `serialization_*` keys are
+    rejected at compile time.
+-}
+pub struct FieldAttrs {
+    pub rename: ?str = null,
+    pub skip: bool = false,
+    pub skip_if_null: bool = false,
+    pub flatten: bool = false,
+    pub default_fn: ?str = null,
+}
+
+derive Clone, Copy, Eq, Debug for FieldAttrs;
+
+pub struct EnumAttrs {
+    pub tag_field: ?str = null,
+    pub content_field: ?str = null,
+    pub untagged: bool = false,
+    pub rename: ?str = null,
+}
+
+derive Clone, Copy, Eq, Debug for EnumAttrs;
+
+pub enum EnumReprMode {
+    external,
+    internal,
+    adjacent,
+    untagged,
+}
+
+derive Clone, Copy, Eq, Debug for EnumReprMode;
+
+pub pure comptime fn decode_field_attrs(attrs: meta.Object, implicit __src__: meta.SourceSpan) -> FieldAttrs {
+    attrs.decode_attrs(FieldAttrs, .domain_prefix = "serialization_")
+}
+
+pub pure comptime fn decode_enum_attrs(attrs: meta.Object, implicit __src__: meta.SourceSpan) -> EnumAttrs {
+    attrs.decode_attrs(EnumAttrs, .domain_prefix = "serialization_")
+}
+
+pub pure comptime fn enum_attrs_of(comptime E: Type, implicit __src__: meta.SourceSpan) -> EnumAttrs {
+    decode_enum_attrs(E'attribute)
+}
+
+pub pure comptime fn field_wire_name(f: meta.FieldOf<S>, implicit __src__: meta.SourceSpan) -> str where S: Type {
+    decode_field_attrs(f.attrs()).rename.unwrap_or(f.name()'tag_name)
+}
+
+pub pure comptime fn field_is_skipped(f: meta.FieldOf<S>, implicit __src__: meta.SourceSpan) -> bool where S: Type {
+    decode_field_attrs(f.attrs()).skip
+}
+
+pub pure comptime fn field_skip_if_null(f: meta.FieldOf<S>, implicit __src__: meta.SourceSpan) -> bool where S: Type {
+    decode_field_attrs(f.attrs()).skip_if_null
+}
+
+pub pure comptime fn field_is_flattened(f: meta.FieldOf<S>, implicit __src__: meta.SourceSpan) -> bool where S: Type {
+    decode_field_attrs(f.attrs()).flatten
+}
+
+pub pure comptime fn field_default_fn(f: meta.FieldOf<S>, implicit __src__: meta.SourceSpan) -> ?str where S: Type {
+    decode_field_attrs(f.attrs()).default_fn
+}
+
+pub pure comptime fn variant_wire_name(v: meta.VariantOf<E>, implicit __src__: meta.SourceSpan) -> str where E: Type {
+    decode_field_attrs(v.attrs()).rename.unwrap_or(v.name()'tag_name)
+}
+
+pub pure comptime fn variant_is_skipped(v: meta.VariantOf<E>, implicit __src__: meta.SourceSpan) -> bool where E: Type {
+    decode_field_attrs(v.attrs()).skip
+}
+
+pub pure comptime fn enum_repr_mode_from_attrs(cfg: EnumAttrs) -> EnumReprMode {
+    if cfg.untagged {
+        EnumReprMode.untagged
+    } else if cfg.tag_field matches _? {
+        if cfg.content_field matches _? { EnumReprMode.adjacent } else { EnumReprMode.internal }
+    } else {
+        EnumReprMode.external
+    }
+}
+
+pub pure comptime fn enum_repr_mode(comptime E: Type, implicit __src__: meta.SourceSpan) -> EnumReprMode {
+    enum_repr_mode_from_attrs(decode_enum_attrs(E'attribute))
+}
+
+pub pure comptime fn enum_tag_key(comptime E: Type, implicit __src__: meta.SourceSpan) -> ?str {
+    decode_enum_attrs(E'attribute).tag_field
+}
+
+pub pure comptime fn enum_content_key(comptime E: Type, implicit __src__: meta.SourceSpan) -> ?str {
+    decode_enum_attrs(E'attribute).content_field
+}
+
+pub pure comptime fn struct_schema_fields(comptime S: Type, implicit __src__: meta.SourceSpan) -> meta.List<SchemaField> {
+    let fields = S.fields(.include_private = true);
+    var out: meta.List<SchemaField> = [];
+    var idx: Integer = 0;
+    while idx < fields.len() {
+        let f = fields[idx];
+        let fa = decode_field_attrs(f.attrs());
+        if not fa.skip {
+            let wire_key = fa.rename.unwrap_or(f.name()'tag_name);
+            let field_ty = f.Type();
+            let has_default = fa.default_fn matches _?;
+            let required = not fa.skip_if_null and not has_default and not Type.predicates.is_optional(field_ty);
+            out.push(SchemaField.new(wire_key, required, meta.reflection.type_name(field_ty)));
+        }
+        idx = idx + 1;
+    }
+    out
+}
+
+pub pure comptime fn enum_schema_fields(comptime E: Type, implicit __src__: meta.SourceSpan) -> meta.List<SchemaField> {
+    let variants = E.variants();
+    var out: meta.List<SchemaField> = [];
+    var idx: Integer = 0;
+    while idx < variants.len() {
+        let v = variants[idx];
+        let va = decode_field_attrs(v.attrs());
+        if not va.skip {
+            let wire_key = va.rename.unwrap_or(v.name()'tag_name);
+            out.push(SchemaField.new(wire_key, false, meta.reflection.type_name(E)));
+        }
+        idx = idx + 1;
+    }
+    out
+}
+
+pub pure comptime fn type_schema_kind(comptime T: Type) -> !SchemaErr SchemaKind {
+    when {
+        Type.predicates.is_struct(T) => SchemaKind.struct_kind,
+        Type.predicates.is_enum(T) => SchemaKind.enum_kind,
+        else => error SchemaErr.UnsupportedType,
+    }
+}
+
+pub pure comptime fn type_schema_fields(comptime T: Type, implicit __src__: meta.SourceSpan) -> !SchemaErr meta.List<SchemaField> {
+    when {
+        Type.predicates.is_struct(T) => struct_schema_fields(T),
+        Type.predicates.is_enum(T) => enum_schema_fields(T),
+        else => error SchemaErr.UnsupportedType,
+    }
+}

@@ -1,0 +1,281 @@
+use errors.ParseErr;
+use location.TextLocation;
+use std.prelude.*;
+use std.string.String;
+use trace.{DiagnosticTrace, ExpectedToken, TraceRecorder, trace_cursor_step, trace_step}
+use traits.DiagnosticCursor;
+use types.{ParseCursor, ParseSpan}
+
+const BYTE_SPACE: u8 = 0x20u8;
+const BYTE_TAB: u8 = 0x09u8;
+const BYTE_LF: u8 = 0x0Au8;
+const BYTE_CR: u8 = 0x0Du8;
+const BYTE_EQ: u8 = 0x3Du8;
+
+-- ============================================================================
+-- Minimal dual-mode (`comptime trace: bool`) grammar fixture
+-- ============================================================================
+struct KvScanner {
+    input: str,
+    pos: usize,
+}
+
+impl KvScanner {
+    fn new(input: str) -> &input Self {
+        KvScanner { input: input, pos: 0usize }
+    }
+
+    fn peek(*self) -> ?u8 = self.input.*.byte(self.pos.*.as(u64));
+
+    fn skip_ws(*self) {
+        while true {
+            let b? = self.peek() else { break; }
+            break while b != BYTE_SPACE and b != BYTE_TAB and b != BYTE_LF and b != BYTE_CR;
+            self.pos.* += 1usize;
+        }
+    }
+
+    fn scan_word(*self) -> &self.input.* !ParseErr str {
+        self.skip_ws();
+        let start = self.pos.*;
+        while true {
+            let b? = self.peek() else { break; }
+            let is_alpha = (b >= 0x61u8 and b <= 0x7Au8) or (b >= 0x41u8 and b <= 0x5Au8);
+            let is_digit = b >= 0x30u8 and b <= 0x39u8;
+            break while not is_alpha and not is_digit;
+            self.pos.* += 1usize;
+        }
+        return error ParseErr.UnexpectedEof while self.pos.* == start and self.peek().is_none();
+        return error ParseErr.UnexpectedToken while self.pos.* == start;
+        let word? = self.input.*.slice(start.as(u64), self.pos.*.as(u64)) else { return error ParseErr.InvalidSyntax; }
+        word
+    }
+
+    -- Single grammar skeleton shared by fast path (`trace = false`) and
+    -- diagnostic replay path (`trace = true`).
+    fn parse_assignment(*self, comptime trace: bool, rec: *TraceRecorder) -> &self !ParseErr Tuple<str, str> {
+        let key_res = trace_cursor_step(trace, rec, self, ExpectedToken.description("a key")) do { self.scan_word() }
+        let key = key_res! {
+            err => {
+                rec.refine_fault(trace, self.pos.*, .found_len = if self.peek().is_some() { 1usize } else { 0usize });
+                return error err;
+            },
+        }
+
+        rec.mark_cursor(trace, self, ExpectedToken.literal("="));
+        self.skip_ws();
+        let eq? = self.peek() else { return error ParseErr.UnexpectedEof; }
+        if eq != BYTE_EQ {
+            rec.refine_fault(trace, self.pos.*, .found_len = 1usize);
+            return error ParseErr.UnexpectedToken;
+        }
+        self.pos.* += 1usize;
+
+        let val_res = trace_cursor_step(trace, rec, self, ExpectedToken.description("a value")) do { self.scan_word() }
+        let val = val_res! {
+            err => {
+                rec.refine_fault(trace, self.pos.*, .found_len = if self.peek().is_some() { 1usize } else { 0usize });
+                return error err;
+            },
+        };
+        (key, val)
+    }
+
+    fn parse_all(*self, comptime trace: bool, rec: *TraceRecorder) -> !ParseErr usize {
+        var count: usize = 0usize;
+        while true {
+            self.skip_ws();
+            break while self.peek().is_none();
+            let _ = self.parse_assignment(trace, rec)!;
+            count += 1usize;
+        }
+        count
+    }
+}
+
+impl DiagnosticCursor for KvScanner {
+    fn source_text(*self) -> &self str = self.input.*;
+
+    fn cursor_offset(*self) -> usize = self.pos.*;
+
+    fn skip_trivia(*self) {
+        self.skip_ws();
+    }
+}
+
+fn format_display(val: *T) -> String where T :- Display {
+    var out = String.new();
+    val.fmt(out.ref).unwrap();
+    out
+}
+
+-- ============================================================================
+-- Tests
+-- ============================================================================
+test {
+    -- 1. TextLocation.at: empty, single-line, EOF, out-of-bounds clamping
+    let empty_loc = TextLocation.at("", 0usize);
+    assert(empty_loc == TextLocation.start());
+    assert(empty_loc.line == 1usize);
+    assert(empty_loc.column == 1usize);
+    assert(empty_loc.offset == 0usize);
+    assert(empty_loc.found_byte("").is_none());
+
+    let empty_clamped = TextLocation.at("", 10usize);
+    assert(empty_clamped == TextLocation.new(1usize, 1usize, 0usize));
+
+    let ascii = "hello";
+    assert(TextLocation.at(ascii, 0usize) == TextLocation.new(1usize, 1usize, 0usize));
+    assert(TextLocation.at(ascii, 2usize) == TextLocation.new(1usize, 3usize, 2usize));
+    assert(TextLocation.at(ascii, 5usize) == TextLocation.new(1usize, 6usize, 5usize));
+    assert(TextLocation.at(ascii, 99usize) == TextLocation.new(1usize, 6usize, 5usize));
+    assert(TextLocation.at(ascii, 2usize).found_byte(ascii).unwrap() == 0x6Cu8);
+    assert(TextLocation.at(ascii, 5usize).found_byte(ascii).is_none());
+
+    -- Display formatting (`line:column`)
+    let loc_fmt = format_display(TextLocation.new(12usize, 34usize, 100usize).ref);
+    assert(loc_fmt.as_str() == "12:34");
+}
+
+test {
+    -- 2. TextLocation.at: LF, CRLF, consecutive CRLF, bare CR, and multi-byte UTF-8
+    let lf = "a\nb\nc";
+    assert(TextLocation.at(lf, 0usize) == TextLocation.new(1usize, 1usize, 0usize));
+    assert(TextLocation.at(lf, 1usize) == TextLocation.new(1usize, 2usize, 1usize));
+    assert(TextLocation.at(lf, 2usize) == TextLocation.new(2usize, 1usize, 2usize));
+    assert(TextLocation.at(lf, 4usize) == TextLocation.new(3usize, 1usize, 4usize));
+    assert(TextLocation.at(lf, 5usize) == TextLocation.new(3usize, 2usize, 5usize));
+
+    -- CRLF counts as a single line break
+    let crlf = "a\r\nb\r\nc";
+    assert(TextLocation.at(crlf, 0usize) == TextLocation.new(1usize, 1usize, 0usize));
+    assert(TextLocation.at(crlf, 1usize) == TextLocation.new(1usize, 2usize, 1usize));
+    assert(TextLocation.at(crlf, 2usize) == TextLocation.new(2usize, 1usize, 2usize));
+    assert(TextLocation.at(crlf, 3usize) == TextLocation.new(2usize, 1usize, 3usize));
+    assert(TextLocation.at(crlf, 4usize) == TextLocation.new(2usize, 2usize, 4usize));
+    assert(TextLocation.at(crlf, 6usize) == TextLocation.new(3usize, 1usize, 6usize));
+    assert(TextLocation.at(crlf, 7usize) == TextLocation.new(3usize, 2usize, 7usize));
+
+    -- Consecutive CRLF & bare CR
+    let dbl_crlf = "a\r\n\r\nb";
+    assert(TextLocation.at(dbl_crlf, 5usize) == TextLocation.new(3usize, 1usize, 5usize));
+
+    let bare_cr = "a\rb\r\rc";
+    assert(TextLocation.at(bare_cr, 2usize) == TextLocation.new(2usize, 1usize, 2usize));
+    assert(TextLocation.at(bare_cr, 5usize) == TextLocation.new(4usize, 1usize, 5usize));
+
+    -- Multi-byte UTF-8 scalar columns ('a'=1B, '中'=3B, '😀'=4B, 'b'=1B)
+    let utf8_text = "a中😀b";
+    assert(TextLocation.at(utf8_text, 0usize) == TextLocation.new(1usize, 1usize, 0usize));
+    assert(TextLocation.at(utf8_text, 1usize) == TextLocation.new(1usize, 2usize, 1usize));
+    assert(TextLocation.at(utf8_text, 4usize) == TextLocation.new(1usize, 3usize, 4usize));
+    assert(TextLocation.at(utf8_text, 8usize) == TextLocation.new(1usize, 4usize, 8usize));
+    assert(TextLocation.at(utf8_text, 9usize) == TextLocation.new(1usize, 5usize, 9usize));
+
+    -- ParseSpan & ParseCursor location helpers
+    let span = ParseSpan.new(3usize, 6usize);
+    assert(span.start_byte() == 3usize);
+    assert(span.end_byte() == 6usize);
+    assert(span.start_location(crlf) == TextLocation.new(2usize, 1usize, 3usize));
+    assert(span.end_location(crlf) == TextLocation.new(3usize, 1usize, 6usize));
+
+    var pcursor = ParseCursor.new(crlf);
+    pcursor.advance_bytes(6usize);
+    assert(pcursor.location() == TextLocation.new(3usize, 1usize, 6usize));
+    assert(pcursor.cursor_offset() == 6usize);
+    assert(pcursor.source_text() == crlf);
+}
+
+test {
+    -- 3. ExpectedToken, TraceRecorder helpers, and DiagnosticTrace formatting
+    let t_none = ExpectedToken.none;
+    let t_eof = ExpectedToken.end_of_input;
+    let t_lit = ExpectedToken.literal("=");
+    let t_desc = ExpectedToken.description("an identifier");
+    assert(t_none.is_none());
+    assert(t_none.label() == "");
+    assert(not t_eof.is_none());
+    assert(t_eof.label() == "end of input");
+    assert(t_lit.label() == "=");
+    assert(t_desc.label() == "an identifier");
+    assert(format_display(t_eof.ref).as_str() == "end of input");
+    assert(format_display(t_lit.ref).as_str() == "=");
+
+    var rec = TraceRecorder.new();
+    assert(not rec.is_recorded());
+
+    -- `trace = false` leaves recorder completely untouched
+    rec.mark_expected(false, 5usize, "ignored");
+    rec.mark_literal(false, 6usize, ";");
+    rec.mark_eof(false, 7usize);
+    rec.refine_fault(false, 8usize, .found_len = 2usize);
+    rec.override_expected(false, ExpectedToken.literal("!"));
+    assert(not rec.is_recorded());
+    assert(rec.offset() == 0usize);
+    assert(rec.expected().is_none());
+
+    -- `trace = true` records and formats cleanly
+    let step_ok = trace_step(true, rec.ref, 2usize, ExpectedToken.description("a digit")) do {
+        let r: !ParseErr u32 = 7u32;
+        r
+    }
+    assert(step_ok matches 7u32!);
+    assert(rec.is_recorded());
+    assert(rec.offset() == 2usize);
+    rec.override_expected(true, ExpectedToken.literal("0..9"));
+    assert(rec.expected() == ExpectedToken.literal("0..9"));
+}
+
+test {
+    -- 4. Dual-mode (`comptime trace: bool`) grammar skeleton: fast pass + replay pass
+    let valid_src = "  alpha = 42 \r\n beta = 99 \r\n";
+    var fast_ok_rec = TraceRecorder.new();
+    var fast_ok_scanner = KvScanner.new(valid_src);
+    let pairs = fast_ok_scanner.parse_all(false, fast_ok_rec.ref).unwrap();
+    assert(pairs == 2usize);
+    assert(not fast_ok_rec.is_recorded());
+
+    -- Malformed input on line 2 after CRLF: `bad : 2` (expected `=`, found `:`)
+    let bad_src = "ok = 1\r\nbad : 2";
+
+    -- Fast mode (`trace = false`): returns error without touching recorder
+    var fast_rec = TraceRecorder.new();
+    var fast_scanner = KvScanner.new(bad_src);
+    let fast_res = fast_scanner.parse_all(false, fast_rec.ref);
+    assert(fast_res matches error ParseErr.UnexpectedToken);
+    assert(not fast_rec.is_recorded());
+
+    -- Replay mode (`trace = true`): exact CRLF-aware TextLocation + expected/found
+    var replay_rec = TraceRecorder.new();
+    var replay_scanner = KvScanner.new(bad_src);
+    let replay_res = replay_scanner.parse_all(true, replay_rec.ref);
+    assert(replay_res matches error ParseErr.UnexpectedToken);
+    assert(replay_rec.is_recorded());
+
+    let diag: DiagnosticTrace = replay_rec.finish(bad_src);
+    assert(diag.location == TextLocation.new(2usize, 5usize, 12usize));
+    assert(diag.expected == ExpectedToken.literal("="));
+    assert(diag.found_byte.unwrap() == 0x3Au8);
+    assert(diag.found_slice matches ":"?);
+    assert(diag.span() == ParseSpan.new(12usize, 13usize));
+    assert(format_display(diag.ref).as_str() == "2:5: expected =, found `:`");
+
+    let parse_diag = diag.to_parse_diagnostic(ParseErr.UnexpectedToken);
+    assert(parse_diag.span() == ParseSpan.new(12usize, 13usize));
+    assert(parse_diag.expected() == "=");
+    assert(parse_diag.found() matches ":"?);
+    assert(parse_diag.code() == ParseErr.UnexpectedToken);
+
+    -- Unexpected EOF replay after `=` and CRLF
+    let eof_src = "k =\r\n";
+    var eof_rec = TraceRecorder.new();
+    var eof_scanner = KvScanner.new(eof_src);
+    let eof_res = eof_scanner.parse_all(true, eof_rec.ref);
+    assert(eof_res matches error ParseErr.UnexpectedEof);
+    let eof_diag = eof_rec.finish(eof_src);
+    assert(eof_diag.location == TextLocation.new(2usize, 1usize, 5usize));
+    assert(eof_diag.expected == ExpectedToken.description("a value"));
+    assert(eof_diag.found_byte.is_none());
+    assert(eof_diag.found_slice.is_none());
+    assert(format_display(eof_diag.ref).as_str() == "2:1: expected a value, found end of input");
+}

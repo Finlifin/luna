@@ -17,8 +17,9 @@ Tier 1 `builtin` and `std` intentionally restrict parsing to primitive `FromStr`
 ## Exported APIs
 
 - **Errors**: `ParseErr`
-- **Value Descriptors**: `ParseSpan`, `CursorCheckpoint`, `ParseCursor`, `Associativity`, `PrecedenceLevel`, `ParseStep`, `ParseDiagnostic`
-- **Runtime Traits**: `TokenSource`, `Parser<grammar: Symbol>`, `AllocParser<grammar: Symbol>`, `StreamingParser<grammar: Symbol>`, `ErrorRecoveringParser<grammar: Symbol>`
+- **Value Descriptors & Location**: `TextLocation` (zero-alloc CRLF-aware line/column/offset with `Display`), `ParseSpan`, `CursorCheckpoint`, `ParseCursor`, `Associativity`, `PrecedenceLevel`, `ParseStep`, `ParseDiagnostic`
+- **Dual-Mode Staged Diagnostic Tracing (`comptime trace: bool`)**: `ExpectedToken`, `DiagnosticTrace`, `TraceRecorder`, `DiagnosticCursor`, `trace_step`, `trace_cursor_step`
+- **Runtime Traits**: `TokenSource`, `Parser<grammar: Symbol>`, `AllocParser<grammar: Symbol>`, `StreamingParser<grammar: Symbol>`, `ErrorRecoveringParser<grammar: Symbol>`, `DiagnosticCursor`
 - **Compile-Time / CMTT Protocols**: `CompiledParserCode`, `ComptimeParser<grammar: Symbol>`, `ComptimeParserCompiler<grammar: Symbol>`
 - **Domain Attributes** (`parser_protocol.attrs`, plain non-`__flurry_*` keys): `grammar`, `precedence`, `token_alias`, `skip_whitespace`
 
