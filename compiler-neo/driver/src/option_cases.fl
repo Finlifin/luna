@@ -2,11 +2,11 @@
     Discover the two implicit calls of an optional representation after
     substitution. Keep specialization and trait selection outside LLVM.
 -}
-use luna_base.DeclId;
-use luna_body_ir.{BodyIrBuilder, InstanceArgs}
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyIrBuilder, InstanceArgs, LocalMeta, RuntimeDelivery}
 use luna_fcu.{Fcu, PerThread}
-use luna_iir.{CodegenOptionCase, IirInstId, IirUnit, MonoQueue, PhysicalCodegenKey}
-use luna_pool.{InferenceArena, RawTermTag, RuntimeEnvId, TermId, TypeRef}
+use luna_iir.{CodegenOptionCase, IirInstId, IirInstView, IirUnit, MonoQueue, PhysicalCodegenKey}
+use luna_pool.{InferenceArena, RawTermTag, RuntimeAtom, RuntimeEnvId, TermId, TypeRef}
 use luna_resolution.{ImplOverlay, PtcSolver, select_trait_impl}
 use requests.DriverErr;
 use std.collections.HashSet;
@@ -17,6 +17,7 @@ fn member(
     owner: DeclId,
     name: str,
     args: Slice<TypeRef>,
+    carriers: Slice<TypeRef>,
 ) -> !DriverErr PhysicalCodegenKey where quote fc: *Fcu {
     let impl_meta = fc.metadata(owner)! {
         _ => return error DriverErr.CacheCorrupted,
@@ -29,12 +30,64 @@ fn member(
             _ => return error DriverErr.CacheCorrupted,
         }
         continue while fc.strings.get(meta.name) != name;
-        let method = queue.root(id, .arguments = args)! {
+        let carrier_opt: ?Slice<TypeRef> = if carriers.is_empty() { null } else { carriers }
+        let method = queue.root(id, .arguments = args, .carriers = carrier_opt)! {
             e => return error codegen.failure(fc, id, "optional method discovery", e'tag_name),
         }
         return method.physical;
     }
     error codegen.failure(fc, owner, "optional method discovery", name)
+}
+
+fn unit_atom_carrier(fc: *Fcu, unit: *IirUnit, atom: RuntimeAtom) -> ?TypeRef {
+    atom.kind match {
+        .rigid_param => {
+            let ep = unit.env_params.get(atom.payload_b.as(usize))?;
+            TypeRef.pure_core(ep.ty)
+        },
+        .local_slot => {
+            let owner = unit.locals.get(atom.payload_a.as(usize))?;
+            if atom.payload_b == 0u32 {
+                TypeRef.pure_core(owner.core)
+            } else if atom.payload_b == 1u32 {
+                TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, owner.core.raw_u32()))
+            } else {
+                null
+            }
+        },
+        .field_proj => {
+            let owner = unit.locals.get(atom.payload_a.as(usize))?;
+            let fields = luna_resolution.resource_fields(fc, owner, .all_layouts = true)! {
+                _ => return null,
+            }
+            let f = fields.get(atom.payload_b.as(usize))?;
+            TypeRef.pure_core(f.core)
+        },
+        _ => null,
+    }
+}
+
+fn env_params_used_at_runtime(u: *IirUnit) -> bool {
+    return false while u.env_params.is_empty();
+    return true while not u.deliveries.is_empty();
+    for ii in 0usize..u.inst_count() {
+        let iid = IirInstId.new(ii.as(u32)).unwrap();
+        let view = IirInstView<.unit = u> { id: iid }
+        let referenced: ?u32 = view match {
+            .local(slot) => slot.raw_u32(),
+            .let_local(s) or .assign_local(s) or .assign_place(s) => s.target.raw_u32(),
+            .bit_assign(b) or .bit_update(b) => b.local.raw_u32(),
+            _ => null,
+        }
+        if referenced is slot? do {
+            for ei in 0usize..u.env_params.len() {
+                if u.env_params.get(ei).unwrap().local.raw_u32() == slot {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 struct Discovery {
@@ -49,17 +102,50 @@ impl Discovery {
         overlay: *ImplOverlay,
         iface: DeclId,
         owner: DeclId,
-        t: TermId,
+        unit: *IirUnit,
+        subject: TypeRef,
     ) -> !DriverErr void where quote fc: *Fcu {
         var pt = PerThread<fc>.new(0u16);
         var inf = InferenceArena.new();
         var ptc = PtcSolver.new();
         var builder = BodyIrBuilder.new(owner);
         let empty = Vec<TypeRef>.new();
+        let empty_opt = Vec<?TypeRef>.new();
+        let (_, canon_env) =
+            fc
+                .pool
+                .canonicalize_open_key(
+                    iface,
+                    empty.as_slice(),
+                    empty_opt.as_slice(),
+                    subject,
+                    empty.as_slice(),
+                );
+        let n_env = if canon_env.is_empty() { 0usize } else { fc.pool.env_len(canon_env) }
+        var deliveries = Vec<RuntimeDelivery>.with_capacity(n_env);
+        if n_env > 0usize {
+            let _ =
+                builder
+                    .push_local(
+                        LocalMeta {
+                            name: SymId.empty,
+                            ty: TypeRef.pure_core(TermId.ty_unit),
+                            is_mutable: false,
+                            is_comptime: false,
+                            is_param: false,
+                            is_env_param: false,
+                        },
+                    )! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+        }
+        for di in 0usize..n_env {
+            deliveries.push(RuntimeDelivery { target_hole: di.as(u16), source: .from_local_value(0u32) });
+        }
         let hit =
             select_trait_impl(
                 pt.ref,
-                TypeRef.pure_core(t),
+                subject,
                 iface,
                 empty.as_slice(),
                 .runtime_phase,
@@ -67,6 +153,7 @@ impl Discovery {
                 inf.ref,
                 ptc.ref,
                 .builder = builder.ref,
+                .delivery = if deliveries.is_empty() { null } else { deliveries.as_slice() },
             );
         return while hit matches .no_matching_impl;
 
@@ -77,35 +164,71 @@ impl Discovery {
         let .frozen_impl(implementation) = w.kind else { return error DriverErr.CompilationFailed; }
         let args = InstanceArgs { types: w.impl_subst, runtime: RuntimeEnvId.empty }
         var actuals = Vec<TypeRef>.new();
+        var seen_atoms = Vec<RuntimeAtom>.new();
+        var carriers = Vec<TypeRef>.new();
 
         for i in 0usize..args.len() {
-            actuals.push(args.get(builder.body.extra_slice(), i).ok_or(DriverErr.CompilationFailed)!);
+            let arg = args.get(builder.body.extra_slice(), i).ok_or(DriverErr.CompilationFailed)!;
+            actuals.push(arg);
+            if not arg.env.is_empty() {
+                for j in 0usize..fc.pool.env_len(arg.env) {
+                    let atom = fc.pool.env_atom(arg.env, j).ok_or(DriverErr.CompilationFailed)!;
+                    continue while atom.kind == .global_singleton;
+                    var dup = false;
+                    for k in 0usize..seen_atoms.len() {
+                        if seen_atoms.get(k).unwrap() == atom {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    continue while dup;
+                    seen_atoms.push(atom);
+                    let ct = unit_atom_carrier(fc, unit, atom).ok_or(DriverErr.CompilationFailed)!;
+                    carriers.push(ct);
+                }
+            }
         }
 
-        let presence = member(queue, implementation, "option_case_is_some", actuals.as_slice())!;
-        let absent = member(queue, implementation, "option_case_null", actuals.as_slice())!;
-        self.entries.push(CodegenOptionCase { subject: t, is_some: presence, make_null: absent });
+        let presence =
+            member(queue, implementation, "option_case_is_some", actuals.as_slice(), carriers.as_slice())!;
+        let absent =
+            member(queue, implementation, "option_case_null", actuals.as_slice(), carriers.as_slice())!;
+        self
+            .entries
+            .push(
+                CodegenOptionCase {
+                    subject: subject.core,
+                    is_some: presence,
+                    make_null: absent,
+                    env_count: carriers.len().as(u16),
+                },
+            );
     }
 
-    fn subjects(*self, unit: *IirUnit) -> !DriverErr Vec<TermId> where quote fc: *Fcu {
-        var result = Vec<TermId>.new();
+    fn subjects(*self, unit: *IirUnit) -> !DriverErr Vec<TypeRef> where quote fc: *Fcu {
+        var result = Vec<TypeRef>.new();
         let pool = fc.pool;
-        var pending = Vec<TermId>.new();
-        pending.push(unit.return_ty.*.term());
+        var pending = Vec<TypeRef>.new();
+        pending.push(TypeRef.with_env(unit.return_ty.*.term(), unit.return_env.*));
 
         for i in 0usize..unit.params.len() {
-            pending.push(unit.params.get(i).unwrap().ty.term());
+            let p = unit.params.get(i).unwrap();
+            pending.push(TypeRef.with_env(p.ty.term(), p.env));
         }
 
         for i in 0usize..unit.locals.len() {
-            pending.push(unit.locals.get(i).unwrap().core);
+            pending.push(unit.locals.get(i).unwrap());
         }
 
         for i in 0usize..unit.inst_count() {
-            pending.push(unit.ty_of(IirInstId.new(i.as(u32)).unwrap()).unwrap().term());
+            let iid = IirInstId.new(i.as(u32)).unwrap();
+            let env = unit.env_of(iid).unwrap_or(RuntimeEnvId.empty);
+            pending.push(TypeRef.with_env(unit.ty_of(iid).unwrap().term(), env));
         }
 
-        while pending.pop() is core? do {
+        while pending.pop() is cur? do {
+            let core = cur.core;
+            let env = cur.env;
             continue while self.seen.contains(core);
             return error DriverErr.CompilationFailed while self.seen.len() >= 1048576usize;
 
@@ -113,33 +236,33 @@ impl Discovery {
             let tag = pool.tag_of(core);
             if luna_pool.data_is_term(tag) {
                 let child = TermId.from_raw(pool.data_of(core)).ok_or(DriverErr.CompilationFailed)!;
+                let child_ref = TypeRef.with_env(child, env);
 
                 if tag == RawTermTag.optional {
-                    result.push(child);
+                    result.push(child_ref);
                 }
 
-                pending.push(child);
+                pending.push(child_ref);
             }
             for i in 0usize..pool.extra_slice(core).len_usize() {
                 continue while not pool.extra_is_term(core, i);
-                pending
-                    .push(
-                        TermId
-                            .from_raw(pool.extra_word(core, i).unwrap())
-                            .ok_or(DriverErr.CompilationFailed)!,
-                    );
+                let child =
+                    TermId
+                        .from_raw(pool.extra_word(core, i).unwrap())
+                        .ok_or(DriverErr.CompilationFailed)!;
+                pending.push(TypeRef.with_env(child, env));
             }
 
             continue while tag != RawTermTag.nominal
                 and tag != RawTermTag.nominal_nullary
                 and tag != RawTermTag.normal_form_type;
             let fields = luna_resolution
-                .resource_fields(fc, TypeRef.pure_core(core), .all_layouts = true)! {
+                .resource_fields(fc, cur, .all_layouts = true)! {
                 _ => return error DriverErr.CompilationFailed,
             }
 
             for i in 0usize..fields.len() {
-                pending.push(fields.get(i).unwrap().core);
+                pending.push(fields.get(i).unwrap());
             }
         }
         result
@@ -165,7 +288,8 @@ fn check_targets(fc: *Fcu, units: Slice<IirUnit>, row: CodegenOptionCase) -> !Dr
                 "optional method",
                 "incompatible calling convention",
             ) while u.link_attrs.call_conv.* != .flurry_fast
-            or not u.env_params.is_empty()
+            or u.env_params.len() != row.env_count.as(usize)
+            or env_params_used_at_runtime(u)
             or u.error_row.*.term() != TermId.val_empty_error_row
             or u.effect_row.*.term() != TermId.val_empty_effect_row;
         if key == row.make_null {

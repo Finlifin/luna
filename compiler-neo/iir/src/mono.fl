@@ -475,6 +475,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         .caller: ?*BodyIr = null,
         .parent: ?Instance = null,
         .receiver: ?MethodReceiver = null,
+        .carriers: ?Slice<TypeRef> = null,
     ) -> !MonoErr Instance {
         let decl = body.owner.*;
 
@@ -618,6 +619,15 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 }
             }
 
+            if carriers is explicit? do {
+                if explicit.get(i) is ct? do {
+                    var carrier = ct;
+                    return error MonoErr.InvalidArgument while carrier.core == TermId.ty_any;
+                    carrier.env = shape.normalize<fc>(carrier.env, .existing = true)!;
+                    shape.add_carrier<fc>(carrier)!;
+                    continue;
+                }
+            }
             let from = caller.ok_or(MonoErr.DanglingEnvironment)!;
             var carrier = self.carrier(from, parent, atom)!;
             return error MonoErr.InvalidArgument while carrier.core == TermId.ty_any;
@@ -685,7 +695,12 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         row
     }
 
-    pub fn root(*self, decl: DeclId, .arguments: ?Slice<TypeRef> = null) -> !MonoErr Instance
+    pub fn root(
+        *self,
+        decl: DeclId,
+        .arguments: ?Slice<TypeRef> = null,
+        .carriers: ?Slice<TypeRef> = null,
+    ) -> !MonoErr Instance
     where
         outcomes
             modify(self, fc)
@@ -699,7 +714,12 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         }
         let guard = loaded.ok_or(MonoErr.MissingBody)!;
         let empty = Vec<TypeRef>.new();
-        self.enqueue(guard.view(), arguments.unwrap_or(empty.as_slice()), RuntimeEnvId.empty)
+        self.enqueue(
+            guard.view(),
+            arguments.unwrap_or(empty.as_slice()),
+            RuntimeEnvId.empty,
+            .carriers = carriers,
+        )
     }
 }
 

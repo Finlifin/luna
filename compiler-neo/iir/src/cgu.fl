@@ -84,6 +84,7 @@ where
             hash.write_u64(term_content_hash(pool, entry.subject));
             dependency(hash.ref, entry.is_some);
             dependency(hash.ref, entry.make_null);
+            hash.write_u32(entry.env_count.as(u32));
         }
 
         hash.write_u64(data.methods.len().as(u64));

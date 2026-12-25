@@ -37,6 +37,9 @@ impl:tagged Writer {
                 self.ir.store(slot, v);
                 args.push(emit_fn.pointer(slot));
             }
+            for _ in 0u16..row.env_count {
+                args.push(self.ir.number(.pointer, 0u64));
+            }
             return self.simple(k, symbol.as_str(), args.as_slice(), .fast);
         }
         error LlvmBackendErr.VerificationFailed

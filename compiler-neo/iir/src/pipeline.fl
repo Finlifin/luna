@@ -184,6 +184,7 @@ pub struct CodegenOptionCase {
     pub subject: TermId,
     pub is_some: keys.PhysicalCodegenKey,
     pub make_null: keys.PhysicalCodegenKey,
+    pub env_count: u16 = 0u16,
 }
 
 derive Clone, Copy, Eq, Debug for CodegenOptionCase;

@@ -662,7 +662,8 @@ fn instances(
         if bindings.world.lookup(.option_case) is iface? do {
             let subjects = options.subjects<fc>(unit.ref)!;
             for i in 0usize..subjects.len() {
-                options.bind(queue.ref, bindings.world, iface, item.key.decl, subjects.get(i).unwrap())!;
+                options
+                    .bind(queue.ref, bindings.world, iface, item.key.decl, unit.ref, subjects.get(i).unwrap())!;
             }
         }
 

@@ -351,15 +351,18 @@ impl:aggregates FlowLowerer {
             } else {
                 TypeId.from_term(pool, child).unwrap_or(self.ty_u64.*)
             }
+            var args = Vec<FlowValId>.new();
             if observed is v? do {
                 let child_ty = TypeId.from_term(pool, child).unwrap_or(self.ty_u64.*);
                 let child_sz = flow_value_size_bytes(pool, self.layouts.*, child);
                 let slot = self.alloc_root_stack_slot(child_sz, span);
                 self.emit_mem_store(rid, slot, v, child_ty, 0i32, false, span, origin);
-                let args = [slot];
-                return self.emit_apply_direct(rid, sym, ret_ty, args.as_slice(), span, origin);
+                args.push(slot);
             }
-            return self.emit_apply_direct(rid, sym, ret_ty, Slice<FlowValId>.empty(), span, origin);
+            for _ in 0u16..row.env_count {
+                args.push(self.emit_const_int(rid, self.ty_u64.*, 0u64, span));
+            }
+            return self.emit_apply_direct(rid, sym, ret_ty, args.as_slice(), span, origin);
         }
         error DriverErr.CompilationFailed
     }
