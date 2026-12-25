@@ -484,20 +484,6 @@ impl List<T> where T {
         self.partition_point(|value| not less(needle, value))
     }
 
-    -- Temporary compatibility shims retained solely while Wave 3A migrates
-    -- `library/meta/deriving/to_tokens.fl` and `packages/json_kit/src/deriving.fl`
-    -- concurrently; removed immediately after Wave 3A + Wave 3B merge.
-    pub comptime fn append(self, value: T) {
-        self.push(value);
-    }
-
-    pub comptime fn replace(self, index: Integer, value: T) -> bool {
-        self.set(index, value) match {
-            _! => true,
-            error _ => false,
-        }
-    }
-
     -- Callers establish the half-open interval bounds before this traversal.
     comptime fn append_range(self, values: List<T>, start: Integer, end: Integer) {
         for index in start..end {
