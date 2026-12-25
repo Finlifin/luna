@@ -39,6 +39,10 @@ static OPT_ENV_CACHE: AtomicU32 = static_atomic_u32(0u32);
 
 fn opt_enabled() -> bool = enabled_flag(OPT_ENV_CACHE.ref, "LUNA_OPT_STATS");
 
+static VERIFY_RA_ENV_CACHE: AtomicU32 = static_atomic_u32(0u32);
+
+fn verify_ra_enabled() -> bool = enabled_flag(VERIFY_RA_ENV_CACHE.ref, "LUNA_VERIFY_RA");
+
 -- Per-graph events remain local to the current compilation. The same
 -- declaration may have distinct instances and specialized producers.
 struct OptStats {

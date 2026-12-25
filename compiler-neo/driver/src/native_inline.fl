@@ -63,6 +63,7 @@ use luna_flow_ir.{
     optimize_tail_calls_and_tre,
     promote_stack_slots_to_ssa,
     reduce_loop_strides,
+    refine_ho_dosl_chains,
     rotate_pretested_loops,
     run_flow_sccp_and_copy_prop,
     slp_vectorize_graph,
@@ -3715,6 +3716,13 @@ fn optimize_flow_midend(
         e => {
             let dmsg = std.fmt.format("promote_stack_slots_to_ssa failed: {}", e'tag_name);
             return error fail_midend(fc, decl, "max-opt mem2reg", dmsg.as_str());
+        },
+    }
+
+    let _ho_dosl = refine_ho_dosl_chains(graph)! {
+        e => {
+            let dmsg = std.fmt.format("refine_ho_dosl_chains failed: {}", e'tag_name);
+            return error fail_midend(fc, decl, "max-opt ho_dosl", dmsg.as_str());
         },
     }
 

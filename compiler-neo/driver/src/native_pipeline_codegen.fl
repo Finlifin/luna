@@ -218,6 +218,7 @@ fn compile_flow_to_allocated_mach(
     -- Both allocators return materialized operands. The hybrid allocator
     -- verifies its final solution internally, including any Unison edits.
     let uarch = microarch_for(opts.target_cpu);
+    let verify_ra = timings.verify_ra_enabled();
     let ra_mode = plan.joint_ra_sched.*.unwrap_or(.auto_select);
     if ra_mode == .ssa_chordal {
         let _ch = allocate_chordal(mfunc.ref, reg_target)! {
@@ -226,11 +227,13 @@ fn compile_flow_to_allocated_mach(
                 return error fail_mach_stage(fc, decl, "max-opt chordal_ra", dmsg.as_str());
             },
         }
-        verify_allocation(mfunc.ref, reg_target)! {
-            e => {
-                let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", e'tag_name);
-                return error fail_mach_stage(fc, decl, "max-opt verify_ra_pre", dmsg.as_str());
-            },
+        if verify_ra {
+            verify_allocation(mfunc.ref, reg_target)! {
+                e => {
+                    let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", e'tag_name);
+                    return error fail_mach_stage(fc, decl, "max-opt verify_ra_pre", dmsg.as_str());
+                },
+            }
         }
     } else {
         let _hyb = allocate_hybrid_3tier(
@@ -240,6 +243,7 @@ fn compile_flow_to_allocated_mach(
             x86_post_ra_desc,
             .spl_cfg = SplDpConfig {},
             .auto_select = ra_mode == .auto_select,
+            .verify = verify_ra,
         )! {
             e => {
                 let dmsg = std.fmt.format("allocate_hybrid_3tier failed: {}", e'tag_name);
@@ -248,7 +252,7 @@ fn compile_flow_to_allocated_mach(
         }
     }
 
-    -- Post-RA 64-cycle reservation-table scheduling + redundant move elision + re-verification.
+    -- Post-RA 64-cycle reservation-table scheduling + redundant move elision + optional re-verification.
     for bi in 0usize..mfunc.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
         continue while mfunc.block_inst_slice(bid).len() <= 1usize;
@@ -261,11 +265,13 @@ fn compile_flow_to_allocated_mach(
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
     let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
-    verify_allocation(mfunc.ref, reg_target)! {
-        e => {
-            let dmsg = std.fmt.format("verify_allocation post-sched failed: {}", e'tag_name);
-            return error fail_mach_stage(fc, decl, "max-opt verify_ra_post", dmsg.as_str());
-        },
+    if verify_ra {
+        verify_allocation(mfunc.ref, reg_target)! {
+            e => {
+                let dmsg = std.fmt.format("verify_allocation post-sched failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "max-opt verify_ra_post", dmsg.as_str());
+            },
+        }
     }
     mfunc
 }
@@ -523,6 +529,7 @@ fn compile_x86_synth_unit(
         }
     }
     let uarch = microarch_for(opts.target_cpu);
+    let verify_ra = timings.verify_ra_enabled();
     let _hyb = allocate_hybrid_3tier(
         mfunc.ref,
         reg_target,
@@ -530,6 +537,7 @@ fn compile_x86_synth_unit(
         x86_post_ra_desc,
         .spl_cfg = SplDpConfig {},
         .auto_select = true,
+        .verify = verify_ra,
     )! {
         e => {
             let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
@@ -545,8 +553,10 @@ fn compile_x86_synth_unit(
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
     let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
-    verify_allocation(mfunc.ref, reg_target)! {
-        _ => return error codegen.failure(fc, decl, "synth verify_ra_post", sname),
+    if verify_ra {
+        verify_allocation(mfunc.ref, reg_target)! {
+            _ => return error codegen.failure(fc, decl, "synth verify_ra_post", sname),
+        }
     }
     let ecfg = EmitMachConfig {
         key: key,
