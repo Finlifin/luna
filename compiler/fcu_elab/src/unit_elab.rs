@@ -1176,17 +1176,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             );
             vm.eval_body_step(body, args)
         };
-        for d in vm_diags {
-            let sev = match d.severity {
-                comptime_vm::DiagnosticSeverity::Note => Severity::Note,
-                comptime_vm::DiagnosticSeverity::Warning => Severity::Warning,
-                comptime_vm::DiagnosticSeverity::Error => Severity::Error,
-            };
-            self.pt
-                .fcu
-                .diags
-                .emit(self.unit, self.file, span, sev, None, d.message);
-        }
+        flush_vm_diagnostics(self.pt.fcu, self.unit, self.file, span, vm_diags);
         match outcome? {
             VmStepOutcome::Completed(term) => {
                 if let Some(slot) = result_slot {
@@ -1313,17 +1303,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
                 );
                 vm.resume_step(frame, reply)
             };
-            for d in vm_diags {
-                let sev = match d.severity {
-                    comptime_vm::DiagnosticSeverity::Note => Severity::Note,
-                    comptime_vm::DiagnosticSeverity::Warning => Severity::Warning,
-                    comptime_vm::DiagnosticSeverity::Error => Severity::Error,
-                };
-                self.pt
-                    .fcu
-                    .diags
-                    .emit(self.unit, self.file, span, sev, None, d.message);
-            }
+            flush_vm_diagnostics(self.pt.fcu, self.unit, self.file, span, vm_diags);
 
             match outcome {
                 Ok(VmStepOutcome::Completed(term)) => {
@@ -1739,4 +1719,37 @@ impl ComptimeHost for UnitComptimeHost<'_, '_, '_, '_> {
             HostObserve::Suspend(request.clone())
         }
     }
+}
+
+/// Forward comptime VM diagnostics (`emit_diagnostic`) into `Fcu::diags`, honoring
+/// each diagnostic's explicit `SourceRange` when present and falling back to
+/// `fallback_span` otherwise. Returns the first emitted error `DiagId`, if any.
+pub(crate) fn flush_vm_diagnostics(
+    fcu: &fcu::Fcu,
+    unit: AnalUnit,
+    file: FileId,
+    fallback_span: SourceSpan,
+    diags: Vec<comptime_vm::EmittedDiagnostic>,
+) -> Option<fcu::DiagId> {
+    let mut first_err: Option<fcu::DiagId> = None;
+    for d in diags {
+        let sev = match d.severity {
+            comptime_vm::DiagnosticSeverity::Error => Severity::Error,
+            comptime_vm::DiagnosticSeverity::Warning => Severity::Warning,
+            comptime_vm::DiagnosticSeverity::Note => Severity::Note,
+        };
+        let diag_span = if d.span != body_ir::SourceRange::DUMMY
+            && (d.span.start > 0 || d.span.end > 0)
+            && d.span.start <= d.span.end
+        {
+            SourceSpan::new(d.span.start, d.span.end)
+        } else {
+            fallback_span
+        };
+        let id = fcu.diags.emit(unit, file, diag_span, sev, None, d.message);
+        if sev == Severity::Error && first_err.is_none() {
+            first_err = Some(id);
+        }
+    }
+    first_err
 }

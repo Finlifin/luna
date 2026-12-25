@@ -8594,17 +8594,34 @@ fn tpv_invoke_hook(
 
     let mut first_err = None;
     for d in vm_diags {
+        let diag_span = if d.span != body_ir::SourceRange::DUMMY
+            && (d.span.start > 0 || d.span.end > 0)
+            && d.span.start <= d.span.end
+        {
+            SourceSpan::new(d.span.start, d.span.end)
+        } else {
+            pat_span
+        };
         match d.severity {
             comptime_vm::DiagnosticSeverity::Error => {
-                let id = elab.emit_error(pat_span, Some(2503), d.message);
+                let id = elab.emit_error(diag_span, Some(2503), d.message);
                 if first_err.is_none() {
                     first_err = Some(id);
                 }
             }
             comptime_vm::DiagnosticSeverity::Warning => {
-                elab.emit_warning(pat_span, Some(2503), d.message);
+                elab.emit_warning(diag_span, Some(2503), d.message);
             }
-            comptime_vm::DiagnosticSeverity::Note => {}
+            comptime_vm::DiagnosticSeverity::Note => {
+                elab.pt.fcu.diags.emit(
+                    elab.unit,
+                    elab.file,
+                    diag_span,
+                    fcu::Severity::Note,
+                    None,
+                    d.message,
+                );
+            }
         }
     }
     if let Some(id) = first_err {

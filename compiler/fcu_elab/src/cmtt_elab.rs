@@ -1149,20 +1149,39 @@ pub fn eval_code_producing_comptime_call(
 
     let mut first_err_diag = None;
     for d in diags {
+        let diag_span = if d.span != body_ir::SourceRange::DUMMY
+            && (d.span.start > 0 || d.span.end > 0)
+            && d.span.start <= d.span.end
+        {
+            SourceSpan::new(d.span.start, d.span.end)
+        } else {
+            span
+        };
         match d.severity {
             comptime_vm::DiagnosticSeverity::Error => {
                 if elab.undo.in_speculative_probe() {
                     return Err(ElabError::TransitiveFail);
                 }
-                let id = elab.emit_error(span, Some(2503), d.message);
+                let id = elab.emit_error(diag_span, Some(2503), d.message);
                 first_err_diag.get_or_insert(id);
             }
             comptime_vm::DiagnosticSeverity::Warning => {
                 if !elab.undo.in_speculative_probe() {
-                    elab.emit_warning(span, Some(2503), d.message);
+                    elab.emit_warning(diag_span, Some(2503), d.message);
                 }
             }
-            comptime_vm::DiagnosticSeverity::Note => {}
+            comptime_vm::DiagnosticSeverity::Note => {
+                if !elab.undo.in_speculative_probe() {
+                    elab.pt.fcu.diags.emit(
+                        elab.unit,
+                        elab.file,
+                        diag_span,
+                        fcu::Severity::Note,
+                        None,
+                        d.message,
+                    );
+                }
+            }
         }
     }
     if let Some(id) = first_err_diag {

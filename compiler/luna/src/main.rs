@@ -402,8 +402,10 @@ fn run_fcu_check(options: &cli::Options) -> Result<(), String> {
         }
         return Ok(());
     }
-    if report.has_errors() {
+    if !report.diagnostics.is_empty() {
         luna::fcu_driver::emit_fcu_diagnostics_to_stderr(&report.diagnostics);
+    }
+    if report.has_errors() {
         return Err(if report.diagnostics.is_empty() {
             "compilation failed".into()
         } else {

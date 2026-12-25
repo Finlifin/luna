@@ -361,6 +361,11 @@ impl FcuElabExecutor {
             );
             vm.call_decl(decl, args)
         };
+        let fallback_span = self
+            .load_decl_hir(pt.fcu, decl)
+            .map_or(fcu::SourceSpan::DUMMY, |(_, item)| item.span);
+        let first_err =
+            crate::unit_elab::flush_vm_diagnostics(pt.fcu, unit, file, fallback_span, diags);
         match res {
             Ok(term) => {
                 let commit = staged.commit_to_fcu(pt.fcu, pt.tid);
@@ -377,15 +382,17 @@ impl FcuElabExecutor {
                 Ok(committed_term)
             }
             Err(vm_err) => {
+                if let Some(id) = first_err
+                    && matches!(vm_err, comptime_vm::VmError::CompileError(_))
+                {
+                    return Err(ElabError::Failed(id));
+                }
                 let decl_name = crate::type_display::format_decl_name(pt.fcu, decl);
                 let err_msg = crate::type_display::format_vm_error(pt.fcu, &vm_err);
-                let span = self
-                    .load_decl_hir(pt.fcu, decl)
-                    .map_or(fcu::SourceSpan::DUMMY, |(_, item)| item.span);
                 let diag = pt.fcu.diags.emit(
                     unit,
                     file,
-                    span,
+                    fallback_span,
                     Severity::Error,
                     Some(2502),
                     format!("comptime call to `{decl_name}` failed: {err_msg}"),
@@ -423,6 +430,11 @@ impl FcuElabExecutor {
             );
             vm.eval_body(body, args)
         };
+        let fallback_span = self
+            .load_decl_hir(pt.fcu, decl)
+            .map_or(fcu::SourceSpan::DUMMY, |(_, item)| item.span);
+        let first_err =
+            crate::unit_elab::flush_vm_diagnostics(pt.fcu, unit, file, fallback_span, diags);
         match res {
             Ok(term) => {
                 let commit = staged.commit_to_fcu(pt.fcu, pt.tid);
@@ -439,15 +451,17 @@ impl FcuElabExecutor {
                 Ok(committed_term)
             }
             Err(vm_err) => {
+                if let Some(id) = first_err
+                    && matches!(vm_err, comptime_vm::VmError::CompileError(_))
+                {
+                    return Err(ElabError::Failed(id));
+                }
                 let decl_name = crate::type_display::format_decl_name(pt.fcu, decl);
                 let err_msg = crate::type_display::format_vm_error(pt.fcu, &vm_err);
-                let span = self
-                    .load_decl_hir(pt.fcu, decl)
-                    .map_or(fcu::SourceSpan::DUMMY, |(_, item)| item.span);
                 let diag = pt.fcu.diags.emit(
                     unit,
                     file,
-                    span,
+                    fallback_span,
                     Severity::Error,
                     Some(2502),
                     format!("comptime call to `{decl_name}` failed: {err_msg}"),
@@ -803,30 +817,46 @@ impl FcuElabExecutor {
         };
 
         // Evaluate DIRECTLY on `comptime_vm::ComptimeVm` + `FcuComptimeHost` (ZERO `nir::Package`!).
-        let frozen_val = {
+        let eval_res = {
             let mut host = FcuComptimeHost::with_services(pt, self, &self.comptime_services);
             let mut diags = Vec::new();
-            let mut vm = ComptimeVm::new(
-                &mut host,
-                unit,
-                VmBudget::default(),
-                &mut staged_synth,
-                &mut diags,
-            );
-            match vm.eval_body(&ct_body, &[]) {
-                Ok(term) => term,
-                Err(vm_err) => {
-                    let err_msg = crate::type_display::format_vm_error(pt.fcu, &vm_err);
-                    let diag = pt.fcu.diags.emit(
-                        unit,
-                        file.file_id,
-                        item.span,
-                        Severity::Error,
-                        Some(2503),
-                        format!("const evaluation failed for `{}`: {err_msg}", item.name),
-                    );
-                    return Err(ElabError::Failed(diag));
+            let res = {
+                let mut vm = ComptimeVm::new(
+                    &mut host,
+                    unit,
+                    VmBudget::default(),
+                    &mut staged_synth,
+                    &mut diags,
+                );
+                vm.eval_body(&ct_body, &[])
+            };
+            (res, diags)
+        };
+        let first_err = crate::unit_elab::flush_vm_diagnostics(
+            pt.fcu,
+            unit,
+            file.file_id,
+            item.span,
+            eval_res.1,
+        );
+        let frozen_val = match eval_res.0 {
+            Ok(term) => term,
+            Err(vm_err) => {
+                if let Some(id) = first_err
+                    && matches!(vm_err, comptime_vm::VmError::CompileError(_))
+                {
+                    return Err(ElabError::Failed(id));
                 }
+                let err_msg = crate::type_display::format_vm_error(pt.fcu, &vm_err);
+                let diag = pt.fcu.diags.emit(
+                    unit,
+                    file.file_id,
+                    item.span,
+                    Severity::Error,
+                    Some(2503),
+                    format!("const evaluation failed for `{}`: {err_msg}", item.name),
+                );
+                return Err(ElabError::Failed(diag));
             }
         };
 
@@ -985,21 +1015,37 @@ impl FcuElabExecutor {
                 );
                 (Arc::new(elab.body.finish(root)), staged)
             };
-            let mut host = FcuComptimeHost::with_services(pt, self, &self.comptime_services);
+            let init_span = file.expr(*init_expr).span;
             let mut diags = Vec::new();
-            let mut vm = ComptimeVm::new(
-                &mut host,
+            let eval_res = {
+                let mut host = FcuComptimeHost::with_services(pt, self, &self.comptime_services);
+                let mut vm = ComptimeVm::new(
+                    &mut host,
+                    unit,
+                    VmBudget::default(),
+                    &mut staged,
+                    &mut diags,
+                );
+                vm.eval_body(&ct_body, &[])
+            };
+            let first_err = crate::unit_elab::flush_vm_diagnostics(
+                pt.fcu,
                 unit,
-                VmBudget::default(),
-                &mut staged,
-                &mut diags,
+                file.file_id,
+                init_span,
+                diags,
             );
-            let value = vm.eval_body(&ct_body, &[]).map_err(|err| {
+            let value = eval_res.map_err(|err| {
+                if let Some(id) = first_err
+                    && matches!(err, comptime_vm::VmError::CompileError(_))
+                {
+                    return ElabError::Failed(id);
+                }
                 let message = crate::type_display::format_vm_error(pt.fcu, &err);
                 ElabError::Failed(pt.fcu.diags.emit(
                     unit,
                     file.file_id,
-                    file.expr(*init_expr).span,
+                    init_span,
                     Severity::Error,
                     Some(2503),
                     format!(
@@ -1146,16 +1192,26 @@ impl FcuElabExecutor {
             );
             (Arc::new(elab.body.finish(root)), staged)
         };
-        let mut host = FcuComptimeHost::with_services(pt, self, &self.comptime_services);
         let mut diags = Vec::new();
-        let mut vm = ComptimeVm::new(
-            &mut host,
-            unit,
-            VmBudget::default(),
-            &mut staged,
-            &mut diags,
-        );
-        if let Err(vm_err) = vm.eval_body(&ct_body, &[]) {
+        let eval_res = {
+            let mut host = FcuComptimeHost::with_services(pt, self, &self.comptime_services);
+            let mut vm = ComptimeVm::new(
+                &mut host,
+                unit,
+                VmBudget::default(),
+                &mut staged,
+                &mut diags,
+            );
+            vm.eval_body(&ct_body, &[])
+        };
+        let first_err =
+            crate::unit_elab::flush_vm_diagnostics(pt.fcu, unit, file.file_id, item.span, diags);
+        if let Err(vm_err) = eval_res {
+            if let Some(id) = first_err
+                && matches!(vm_err, comptime_vm::VmError::CompileError(_))
+            {
+                return Err(ElabError::Failed(id));
+            }
             let err_msg = crate::type_display::format_vm_error(pt.fcu, &vm_err);
             let diag = pt.fcu.diags.emit(
                 unit,

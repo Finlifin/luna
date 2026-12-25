@@ -5688,7 +5688,18 @@ fn eval_const_local_init_impl(
     let eval_res = vm.eval_body(&ct_body, &[]);
     elab.comptime_closures = vm.into_closures();
     let val = match eval_res {
-        Ok(v) => v,
+        Ok(v) => {
+            if !elab.undo.in_speculative_probe() {
+                crate::unit_elab::flush_vm_diagnostics(
+                    elab.pt.fcu,
+                    elab.unit,
+                    elab.file,
+                    span,
+                    diags,
+                );
+            }
+            v
+        }
         Err(
             comptime_vm::VmError::AbstractParameterNotClosed(_)
             | comptime_vm::VmError::Suspended(_),
@@ -5716,6 +5727,18 @@ fn eval_const_local_init_impl(
                 && !elab.undo.in_speculative_probe()
                 && (is_hard_eval_err || !has_symbolic_params)
             {
+                let first_err = crate::unit_elab::flush_vm_diagnostics(
+                    elab.pt.fcu,
+                    elab.unit,
+                    elab.file,
+                    span,
+                    diags,
+                );
+                if let Some(id) = first_err
+                    && matches!(vm_err, comptime_vm::VmError::CompileError(_))
+                {
+                    return Err(ElabError::Failed(id));
+                }
                 let err_msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
                 let diag = elab.emit_error(
                     span,
@@ -5898,9 +5921,9 @@ fn elaborate_comptime_block_expr(
     let ct_body = Arc::new(ct_builder.finish(root));
 
     let start = elab.staged_synth.checkpoint();
-    let term_val = {
+    let mut diags = Vec::new();
+    let eval_res = {
         let mut host = FcuComptimeHost::with_services(elab.pt, exec, &exec.comptime_services);
-        let mut diags = Vec::new();
         let mut vm = ComptimeVm::new(
             &mut host,
             elab.unit,
@@ -5908,38 +5931,62 @@ fn elaborate_comptime_block_expr(
             &mut elab.staged_synth,
             &mut diags,
         );
-        match vm.eval_body(&ct_body, &[]) {
-            Ok(t) => t,
-            Err(comptime_vm::VmError::EscapedCodeHandle) => {
-                // Staged CMTT code fragment returned from `comptime { var acc = '( ... ); acc }`
-                // for local `~<...>` splicing: keep as an abstract comptime value without failing!
-                TermId::ANY_TYPE
+        vm.eval_body(&ct_body, &[])
+    };
+    let term_val = match eval_res {
+        Ok(t) => {
+            if !elab.undo.in_speculative_probe() {
+                crate::unit_elab::flush_vm_diagnostics(
+                    elab.pt.fcu,
+                    elab.unit,
+                    elab.file,
+                    span,
+                    diags,
+                );
             }
-            Err(comptime_vm::VmError::UninitLocal(_))
-                if elab.modal.contains(UnitModalFlags::IN_INLINE_CONTROL)
-                    || (!elab.clause_scope.is_empty()
-                        && elab.clause_scope.iter().any(|&(_, _, t, _)| {
-                            matches!(elab.pool().view(t), TermData::Rigid { .. })
-                        })) =>
-            {
-                // Parametric/generic function body or unspecialized `inline for` fallback:
-                // local depends on unspecialized clause param or loop variable; will evaluate
-                // concretely during monomorphization.
-                TermId::ANY_TYPE
-            }
-            Err(vm_err) => {
-                elab.staged_synth.rollback(start);
-                if !elab.undo.in_speculative_probe() {
-                    let err_msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
-                    let diag = elab.emit_error(
-                        span,
-                        Some(2501),
-                        format!("comptime evaluation failed: {err_msg}"),
-                    );
-                    return Err(ElabError::Failed(diag));
+            t
+        }
+        Err(comptime_vm::VmError::EscapedCodeHandle) => {
+            // Staged CMTT code fragment returned from `comptime { var acc = '( ... ); acc }`
+            // for local `~<...>` splicing: keep as an abstract comptime value without failing!
+            TermId::ANY_TYPE
+        }
+        Err(comptime_vm::VmError::UninitLocal(_))
+            if elab.modal.contains(UnitModalFlags::IN_INLINE_CONTROL)
+                || (!elab.clause_scope.is_empty()
+                    && elab.clause_scope.iter().any(|&(_, _, t, _)| {
+                        matches!(elab.pool().view(t), TermData::Rigid { .. })
+                    })) =>
+        {
+            // Parametric/generic function body or unspecialized `inline for` fallback:
+            // local depends on unspecialized clause param or loop variable; will evaluate
+            // concretely during monomorphization.
+            TermId::ANY_TYPE
+        }
+        Err(vm_err) => {
+            elab.staged_synth.rollback(start);
+            if !elab.undo.in_speculative_probe() {
+                let first_err = crate::unit_elab::flush_vm_diagnostics(
+                    elab.pt.fcu,
+                    elab.unit,
+                    elab.file,
+                    span,
+                    diags,
+                );
+                if let Some(id) = first_err
+                    && matches!(vm_err, comptime_vm::VmError::CompileError(_))
+                {
+                    return Err(ElabError::Failed(id));
                 }
-                return Err(ElabError::TransitiveFail);
+                let err_msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2501),
+                    format!("comptime evaluation failed: {err_msg}"),
+                );
+                return Err(ElabError::Failed(diag));
             }
+            return Err(ElabError::TransitiveFail);
         }
     };
 
@@ -18943,6 +18990,15 @@ fn finish_decl_call_with_carried_env(
                 vm.eval_body(&spec_body, &[])
             };
             if let Ok(val_term) = vm_res {
+                if !elab.undo.in_speculative_probe() {
+                    crate::unit_elab::flush_vm_diagnostics(
+                        elab.pt.fcu,
+                        elab.unit,
+                        elab.file,
+                        span,
+                        vm_diags,
+                    );
+                }
                 let e =
                     elab.body
                         .emit_comptime_value(TypeRef::from_closed(val_term), final_ret, range);
@@ -20392,6 +20448,15 @@ fn try_eval_variadic_comptime_call(
     };
     match vm_res {
         Ok(val_term) => {
+            if !elab.undo.in_speculative_probe() && !elab.in_symbolic_inline_fallback {
+                crate::unit_elab::flush_vm_diagnostics(
+                    elab.pt.fcu,
+                    elab.unit,
+                    elab.file,
+                    span,
+                    vm_diags,
+                );
+            }
             let committed_term =
                 crate::impl_scope::commit_generated(exec, elab, start, val_term, span)?;
             let e = elab.body.emit_comptime_value(
@@ -20404,6 +20469,18 @@ fn try_eval_variadic_comptime_call(
         Err(vm_err) => {
             elab.staged_synth.rollback(start);
             if !elab.undo.in_speculative_probe() && !elab.in_symbolic_inline_fallback {
+                let first_err = crate::unit_elab::flush_vm_diagnostics(
+                    elab.pt.fcu,
+                    elab.unit,
+                    elab.file,
+                    span,
+                    vm_diags,
+                );
+                if let Some(id) = first_err
+                    && matches!(vm_err, comptime_vm::VmError::CompileError(_))
+                {
+                    return Err(ElabError::Failed(id));
+                }
                 let fn_name = meta
                     .map(|m| elab.pool().sym_str(m.name).to_string())
                     .unwrap_or_else(|| format!("decl#{}", decl.0));
@@ -20483,6 +20560,18 @@ fn try_eval_runtime_comptime_call(
     };
     match vm_res {
         Ok(val_term) => {
+            if !elab.undo.in_speculative_probe()
+                && !elab.in_symbolic_inline_fallback
+                && !elab.in_const_eval_probe
+            {
+                crate::unit_elab::flush_vm_diagnostics(
+                    elab.pt.fcu,
+                    elab.unit,
+                    elab.file,
+                    span,
+                    vm_diags,
+                );
+            }
             let committed_term =
                 crate::impl_scope::commit_generated(exec, elab, start, val_term, span)?;
             let e = elab.body.emit_comptime_value(
@@ -20498,6 +20587,18 @@ fn try_eval_runtime_comptime_call(
                 && !elab.in_symbolic_inline_fallback
                 && !elab.in_const_eval_probe
             {
+                let first_err = crate::unit_elab::flush_vm_diagnostics(
+                    elab.pt.fcu,
+                    elab.unit,
+                    elab.file,
+                    span,
+                    vm_diags,
+                );
+                if let Some(id) = first_err
+                    && matches!(vm_err, comptime_vm::VmError::CompileError(_))
+                {
+                    return Err(ElabError::Failed(id));
+                }
                 let fn_name = meta
                     .map(|m| elab.pool().sym_str(m.name).to_string())
                     .unwrap_or_else(|| format!("decl#{}", decl.0));

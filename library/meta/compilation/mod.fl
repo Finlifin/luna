@@ -1,7 +1,7 @@
 use ast.span.{ComptimeSourceSpanOps, SourceSpan}
 use bindings;
 use builtin.{Integer, NoReturn, Symbol, Type, bool, str, usize, void}
-use diagnostics.{Diagnostic, DiagnosticLevel, LabelStyle}
+use diagnostics.{Diagnostic, DiagnosticLevel}
 
 {- Errors returned by comptime compilation control, fuel, and IIR access helpers. -}
 pub enum CompileErr {
@@ -362,19 +362,19 @@ pub pure comptime fn cfg_flag(key: Symbol) -> bool {
     }
 }
 
-{- Abort comptime evaluation with an explicit user diagnostic error. -}
-pub comptime fn err(message: str) -> NoReturn {
-    bindings.compile_error(message)
+{- Abort comptime evaluation with an explicit user diagnostic error anchored at the call site. -}
+pub comptime fn err(message: str, implicit __src__: SourceSpan) -> NoReturn {
+    err_at(__src__, message)
 }
 
-{- Emit a non-fatal compiler warning during comptime evaluation. -}
-pub comptime fn warn(message: str) -> void {
-    bindings.emit_diagnostic_raw(1, message, "", 0usize, 0usize);
+{- Emit a non-fatal compiler warning anchored at the call site during comptime evaluation. -}
+pub comptime fn warn(message: str, implicit __src__: SourceSpan) -> void {
+    warn_at(__src__, message);
 }
 
-{- Emit a compiler note diagnostic during comptime evaluation. -}
-pub comptime fn note(message: str) -> void {
-    bindings.emit_diagnostic_raw(2, message, "", 0usize, 0usize);
+{- Emit a compiler note diagnostic anchored at the call site during comptime evaluation. -}
+pub comptime fn note(message: str, implicit __src__: SourceSpan) -> void {
+    note_at(__src__, message);
 }
 
 {- Emit a structured diagnostic through the compiler diagnostic sink. -}
@@ -384,7 +384,7 @@ pub comptime fn emit_diagnostic(diagnostic: Diagnostic) -> void {
 
 {- Emit a diagnostic anchored at a source span. -}
 pub comptime fn emit_at(span: SourceSpan, level: DiagnosticLevel, message: str) -> void {
-    Diagnostic.builder(level, message).with_label(span, message, LabelStyle.primary).emit();
+    Diagnostic.new(level, message).primary(span, "").emit();
 }
 
 pub comptime fn err_at(span: SourceSpan, message: str) -> NoReturn {

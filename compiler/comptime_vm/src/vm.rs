@@ -6290,6 +6290,21 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let line = self.implicit_call_site.map(|s| s.line as u64).unwrap_or(0);
                 Ok(crate::ops_kernel::intern_u64_term(self.pool(), tid, line))
             }
+            "implicit_src" => {
+                if let Some(site) = self.implicit_call_site {
+                    let file_path = self.pool().sym_str(site.file_name).to_string();
+                    let span = fcu::SourceSpan::new(site.span.start, site.span.end);
+                    return Ok(crate::reflection::make_source_span_term(
+                        self.host, _result_ty, &file_path, span,
+                    ));
+                }
+                Ok(crate::reflection::make_source_span_term(
+                    self.host,
+                    _result_ty,
+                    "<synthetic>",
+                    fcu::SourceSpan::new(0, 0),
+                ))
+            }
             "str_from_char" => {
                 if let Some(&ch_term) = args.first() {
                     if let TermData::ValChar(c) = self.pool().view(ch_term) {
@@ -6415,14 +6430,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 Err(VmError::CompileError(msg))
             }
             "emit_diagnostic" => {
+                self.allow_memoize = false;
                 let level = args
                     .first()
                     .and_then(|&t| term_to_usize(self.pool(), t).ok())
                     .unwrap_or(0);
                 let severity = match level {
-                    0 => crate::error::DiagnosticSeverity::Note,
+                    0 => crate::error::DiagnosticSeverity::Error,
                     1 => crate::error::DiagnosticSeverity::Warning,
-                    _ => crate::error::DiagnosticSeverity::Error,
+                    _ => crate::error::DiagnosticSeverity::Note,
                 };
                 let message = args
                     .get(1)
@@ -6433,10 +6449,25 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         _ => None,
                     })
                     .unwrap_or_default();
+                let start = args
+                    .get(3)
+                    .and_then(|&t| term_to_usize(self.pool(), t).ok())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
+                let end = args
+                    .get(4)
+                    .and_then(|&t| term_to_usize(self.pool(), t).ok())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
+                let span = if (start > 0 || end > 0) && start <= end {
+                    body_ir::SourceRange::new(start, end)
+                } else {
+                    body_ir::SourceRange::DUMMY
+                };
                 self.diagnostics.push(crate::error::EmittedDiagnostic {
                     severity,
                     message,
-                    span: body_ir::SourceRange::DUMMY,
+                    span,
                 });
                 Ok(TermId::VAL_UNIT)
             }
