@@ -11,7 +11,7 @@ use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{StringPool, str_as_bytes}
 use luna_pool.SemanticPool;
-use ops.{FLOW_RET_ABI_GPRS, FLOW_RET_ABI_SRET, FlowOpKind, StateChainKind, purity_name}
+use ops.{FLOW_RET_ABI_GPRS, FLOW_RET_ABI_HFA, FLOW_RET_ABI_SRET, FlowOpKind, StateChainKind, purity_name}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -106,6 +106,12 @@ pub fn write_flow_graph_sexpr(
                 graph.state_chain_count(),
             );
     output.write_str(head.as_str())!;
+    if graph.sret_param.* is sp? do {
+        output.write_str(" (sret-param ")!;
+        write_val_atom(output, sp)!;
+        let sb = std.fmt.format(" (bytes {}))", graph.sret_bytes.*);
+        output.write_str(sb.as_str())!;
+    }
     if graph.root_region.* is root? do {
         write_region_sexpr(graph, pool, root, 2usize, output, 0usize)!;
     }
@@ -293,8 +299,19 @@ fn write_node_sexpr(
                     let sz = graph.packet_aux(pkt, if hot.op == .err_elim { 5usize } else { 2usize });
                     let layout = std.fmt.format(" (return-abi gprs (bytes {}))", sz.unwrap_or(0u32));
                     output.write_str(layout.as_str())!;
+                } else if graph.packet_aux(pkt, pos) == FLOW_RET_ABI_HFA {
+                    output.write_str(" (return-abi hfa)")!;
                 } else if graph.packet_aux(pkt, pos) == FLOW_RET_ABI_SRET {
                     output.write_str(" (return-abi sret)")!;
+                }
+                if hot.flags.has_explicit_sret() {
+                    if graph.call_abi_attr(nid) is attr? do {
+                        if attr.sret_arg is sv? do {
+                            output.write_str(" (sret-port ")!;
+                            write_val_atom(output, sv)!;
+                            output.write_str(")")!;
+                        }
+                    }
                 }
             }
             if hot.op == .err_wrap {

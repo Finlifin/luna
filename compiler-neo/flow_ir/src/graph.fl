@@ -9,13 +9,14 @@
     - `state_chains[0]` 恒定保留为 `StateChainKind.system_io`（对应 `StateChainId.root_io`）；
     - 活字节统计严格按各列实际步长之和计算，绝不乘以带对齐填充的行结构体 `size_of`。
 -}
+use abi.CallAbiAttr;
 use errors.FlowErr;
 use ids.{DialectOpId, FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{Blake3Hasher, Digest128, Digest256, ExtraSlice, ItemRelSpan, PurityTier, SymId}
 use luna_body_ir.pack2;
 use luna_iir.{IirInstId, PhysicalCodegenKey}
 use luna_pool.{RuntimeEnvId, TermId, TypeId}
-use ops.{FlowNodeFlags, FlowOpKind, FlowPacket, RegionKind, StateChainKind}
+use ops.{FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowNodeFlags, FlowOpKind, FlowPacket, RegionKind, StateChainKind}
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
@@ -88,6 +89,8 @@ where
     pub symbol: SymId,
     pub root_region: ?FlowRegionId,
     pub epoch: u64,
+    pub sret_param: ?FlowValId,
+    pub sret_bytes: u32,
 
     impl use tx.tx;
     impl use display.sexpr;
@@ -164,6 +167,8 @@ where
             symbol: symbol,
             root_region: null,
             epoch: 0u64,
+            sret_param: null,
+            sret_bytes: 0u32,
             hot: SoaVec<FlowNodeHotRow, .A = A, .allocator = alloc>.new(),
             cold: SoaVec<FlowNodeColdRow, .A = A, .allocator = alloc>.new(),
             regions: SoaVec<FlowRegionRow, .A = A, .allocator = alloc>.new(),
@@ -185,6 +190,8 @@ where
     pub fn try_snapshot(*self) -> !AllocErr Self {
         var body = Self.try_new(self.physical_key.*, self.symbol.*)!;
         body.root_region = self.root_region.*;
+        body.sret_param = self.sret_param.*;
+        body.sret_bytes = self.sret_bytes.*;
         body.next_val_slot = self.next_val_slot.*;
         let _ = body.try_push_extra_words(self.extra_slice())!;
         for i in 1usize..self.state_chain_count() {
@@ -217,6 +224,62 @@ where
     pub fn extra_len(*self) -> usize = self.extra.len();
 
     pub fn env_column_len(*self) -> usize = self.envs.len();
+
+    pub fn has_sret(*self) -> bool = self.sret_param.*.is_some();
+
+    pub fn sret_param_val(*self) -> ?FlowValId = self.sret_param.*;
+
+    pub fn set_sret_param(*self, param: ?FlowValId, .bytes: u32 = 0u32) {
+        self.sret_param.* = param;
+        self.sret_bytes.* = if param.is_some() { bytes } else { 0u32 }
+    }
+
+    -- Decode explicit `sret` and user argument port ranges for `apply_direct` / `apply_indirect` / `apply_dyn`.
+    pub fn call_abi_attr(*self, id: FlowNodeId) -> ?CallAbiAttr {
+        let hot = self.hot_row(id)?;
+        return null while not hot.flags.is_packet;
+        let pkt = self.decode_packet(id)?;
+        let n_in = pkt.val_in.len_usize();
+        let explicit = hot.flags.has_explicit_sret();
+        hot.op match {
+            .apply_direct => {
+                let ret_abi = self.packet_aux(pkt, 1usize).unwrap_or(FLOW_RET_ABI_SCALAR);
+                let ret_bytes = self.packet_aux(pkt, 2usize).unwrap_or(0u32);
+                let is_sret = explicit or ret_abi == FLOW_RET_ABI_SRET;
+                let sret_arg = if is_sret { self.packet_val_in(pkt, 0usize) } else { null }
+                let start = if is_sret and n_in > 0usize { 1usize } else { 0usize }
+                CallAbiAttr {
+                    ret_abi: ret_abi,
+                    ret_bytes: ret_bytes,
+                    has_sret: is_sret,
+                    sret_arg: sret_arg,
+                    callee_val: null,
+                    user_arg_start: start,
+                    user_arg_count: if n_in >= start { n_in - start } else { 0usize },
+                    explicit_sret_flag: explicit,
+                }
+            },
+            .apply_indirect or .apply_dyn => {
+                let ret_abi = self.packet_aux(pkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR);
+                let ret_bytes = self.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                let is_sret = explicit or ret_abi == FLOW_RET_ABI_SRET;
+                let callee = self.packet_val_in(pkt, 0usize);
+                let sret_arg = if is_sret { self.packet_val_in(pkt, 1usize) } else { null }
+                let start = if is_sret { 2usize } else { 1usize }
+                CallAbiAttr {
+                    ret_abi: ret_abi,
+                    ret_bytes: ret_bytes,
+                    has_sret: is_sret,
+                    sret_arg: sret_arg,
+                    callee_val: callee,
+                    user_arg_start: start.min(n_in),
+                    user_arg_count: if n_in >= start { n_in - start } else { 0usize },
+                    explicit_sret_flag: explicit,
+                }
+            },
+            _ => null,
+        }
+    }
 
     pub fn ops_slice(*self) -> &self.hot_view() Slice<FlowOpKind> = self.hot.col(.op);
 
@@ -683,6 +746,10 @@ where
         h.write_u64(self.hot.len().as(u64));
         h.write_u64(self.regions.len().as(u64));
         h.write_u64(self.state_chains.len().as(u64));
+        if self.sret_param.* is sp? do {
+            h.write_u32(sp.raw_u32());
+            h.write_u32(self.sret_bytes.*);
+        }
         for i in 0usize..self.hot.len() {
             let op = self.hot.col_get(.op, i).unwrap();
             let flags = self.hot.col_get(.flags, i).unwrap();

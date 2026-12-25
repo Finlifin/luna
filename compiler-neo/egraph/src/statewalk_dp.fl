@@ -13,10 +13,11 @@
          或展开状态超 `max_frontier_states`，无缝回退至每个类的 `ref_node`（100% 合法基准降码！）。
 -}
 use aegraph.AeSubOp;
-use builtin.math.bit_or;
+use builtin.math.{bit_and, bit_or}
 use errors.EGraphErr;
 use ids.{EClassId, ENodeId}
-use luna_flow_ir.FlowOpKind;
+use luna_base.TargetSpec;
+use luna_flow_ir.{FlowOpKind, TargetArch}
 use slotted.{ENodeRow, SlottedEGraph}
 use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect}
 use std.prelude.*;
@@ -63,6 +64,7 @@ pub struct StatewalkExtractorConfig {
     pub max_frontier_states: u32,
     pub certified_frame_headroom: ?u32,
     pub prefer_code_size: bool,
+    pub arch: TargetArch = .x86_64,
 }
 
 derive Clone, Copy, Eq, Debug for StatewalkExtractorConfig;
@@ -73,7 +75,28 @@ impl StatewalkExtractorConfig {
         max_frontier_states: 4096u32,
         certified_frame_headroom: null,
         prefer_code_size: false,
+        arch: .x86_64,
     }
+
+    pub const AARCH64_DEFAULT: Self = Self {
+        max_width: MAX_STATEWALK_WIDTH,
+        max_frontier_states: 4096u32,
+        certified_frame_headroom: null,
+        prefer_code_size: false,
+        arch: .aarch64,
+    }
+
+    pub pure fn for_arch(arch: TargetArch) -> Self {
+        Self {
+            max_width: MAX_STATEWALK_WIDTH,
+            max_frontier_states: 4096u32,
+            certified_frame_headroom: null,
+            prefer_code_size: false,
+            arch: arch,
+        }
+    }
+
+    pub pure fn for_target(target: TargetSpec) -> Self = Self.for_arch(TargetArch.from_target_spec(target));
 }
 
 pub struct ExtractionPlan
@@ -88,6 +111,288 @@ where
     pub max_width_observed: usize,
     pub explored_states: u32,
     pub used_reference_fallback: bool,
+}
+
+-- Target-parameterized microarchitectural cost model (x86-64 variable-length vs AArch64 fixed 4B).
+pub struct MicroarchCostModel {
+    pub arch: TargetArch,
+}
+
+derive Clone, Copy, Eq, Debug for MicroarchCostModel;
+
+unsafe impl Send for MicroarchCostModel {}
+
+unsafe impl Sync for MicroarchCostModel {}
+
+pure fn count_aarch64_movzk_insts(imm: u64) -> u32 {
+    return 1u32 while imm == 0u64 or imm == u64.MAX;
+    var non_zero: u32 = 0u32;
+    var non_ones: u32 = 0u32;
+    for chunk in 0u32..4u32 {
+        let half = bit_and(imm.wrapping_shr(chunk * 16u32), 0xFFFFu64);
+        if half != 0u64 {
+            non_zero += 1u32;
+        }
+        if half != 0xFFFFu64 {
+            non_ones += 1u32;
+        }
+    }
+    let best = if non_zero < non_ones { non_zero } else { non_ones }
+    if best == 0u32 { 1u32 } else { best }
+}
+
+impl MicroarchCostModel {
+    pub const X86_64: Self = Self { arch: .x86_64 }
+
+    pub const AARCH64: Self = Self { arch: .aarch64 }
+
+    pub const WASM32: Self = Self { arch: .wasm32 }
+
+    pub pure fn for_arch(arch: TargetArch) -> Self = Self { arch: arch }
+
+    pub pure fn for_target(target: TargetSpec) -> Self = Self.for_arch(TargetArch.from_target_spec(target));
+
+    pub pure fn const_int_materialization_cost(self, imm: u64) -> MicroArchCost {
+        self.arch match {
+            .aarch64 => {
+                if imm == 0u64 {
+                    -- `xzr` / single `mov x, #0` (4B fixed instruction size)
+                    return MicroArchCost {
+                        latency_x10: 5u32,
+                        uops_x10: 5u32,
+                        reg_pressure_delta: 0i16,
+                        code_bytes: 4u16,
+                        frame_delta_bytes: 0u16,
+                    }
+                }
+                let insts = count_aarch64_movzk_insts(imm);
+                MicroArchCost {
+                    latency_x10: insts * 10u32,
+                    uops_x10: insts * 10u32,
+                    reg_pressure_delta: 0i16,
+                    code_bytes: (insts * 4u32).as(u16),
+                    frame_delta_bytes: 0u16,
+                }
+            },
+            .x86_64 => {
+                let s = imm'bitvec.as(i64);
+                when {
+                    imm == 0u64 =>
+                        MicroArchCost {
+                            latency_x10: 2u32,
+                            uops_x10: 5u32,
+                            reg_pressure_delta: 0i16,
+                            code_bytes: 2u16,
+                            frame_delta_bytes: 0u16,
+                        },
+                    imm <= 0xFFFF_FFFFu64 or (s >= -2147483648i64 and s <= 2147483647i64) =>
+                        MicroArchCost {
+                            latency_x10: 5u32,
+                            uops_x10: 5u32,
+                            reg_pressure_delta: 0i16,
+                            code_bytes: 5u16,
+                            frame_delta_bytes: 0u16,
+                        },
+                    else =>
+                        MicroArchCost {
+                            latency_x10: 10u32,
+                            uops_x10: 10u32,
+                            reg_pressure_delta: 0i16,
+                            code_bytes: 10u16,
+                            frame_delta_bytes: 0u16,
+                        },
+                }
+            },
+            .wasm32 =>
+                MicroArchCost {
+                    latency_x10: 5u32,
+                    uops_x10: 5u32,
+                    reg_pressure_delta: 0i16,
+                    code_bytes: 3u16,
+                    frame_delta_bytes: 0u16,
+                },
+        }
+    }
+
+    pub pure fn node_cost(self, row: ENodeRow) -> MicroArchCost {
+        self.arch match {
+            .aarch64 => aarch64_microarch_cost(row),
+            _ => default_microarch_cost(row),
+        }
+    }
+}
+
+-- AArch64 fixed-4B microarchitecture cost model:
+-- - Fixed 4B instruction size (vs x86-64 variable 3..10B);
+-- - `movz`/`movk` immediate materialization cost scaled by non-zero 16-bit halfwords;
+-- - Cheap 1-cycle (4B) `bic`, `csel`/`csinc`/`csinv`/`csneg`, `ubfx`/`sbfx`/`extr`, `rbit`, `clz`;
+-- - Cheap fused `madd`/`msub` (3-cycle, 4B single instruction);
+-- - Accurate multi-instruction costs for x86-only ops (`tzcnt` = `rbit+clz` 8B, `srem`/`urem` = `div+msub` 8B).
+pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
+    if row.op.code() == FlowOpKind.stack_slot.code() {
+        return MicroArchCost {
+            latency_x10: 0u32,
+            uops_x10: 0u32,
+            reg_pressure_delta: 0i16,
+            code_bytes: 0u16,
+            frame_delta_bytes: 0u16,
+        }
+    }
+    if row.op.code() == FlowOpKind.const_int.code() {
+        return MicroarchCostModel.AARCH64.const_int_materialization_cost(row.imm);
+    }
+    if row.op.code() == FlowOpKind.mem_load.code() or row.op.code() == FlowOpKind.mem_store.code() {
+        return MicroArchCost {
+            latency_x10: 40u32,
+            uops_x10: 10u32,
+            reg_pressure_delta: 1i16,
+            code_bytes: 4u16,
+            frame_delta_bytes: 0u16,
+        }
+    }
+    if row.op.code() == FlowOpKind.osdc_drop_node.code() {
+        return MicroArchCost {
+            latency_x10: 20u32,
+            uops_x10: 20u32,
+            reg_pressure_delta: 0i16,
+            code_bytes: 12u16,
+            frame_delta_bytes: 32u16,
+        }
+    }
+    row.sub_op match {
+        .int_sdiv or .int_udiv =>
+            MicroArchCost {
+                latency_x10: 120u32,
+                uops_x10: 20u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        -- AArch64 computes remainder via `sdiv/udiv` + `msub` (2 fixed 4B instructions = 8B).
+        .int_srem or .int_urem =>
+            MicroArchCost {
+                latency_x10: 150u32,
+                uops_x10: 30u32,
+                reg_pressure_delta: 1i16,
+                code_bytes: 8u16,
+                frame_delta_bytes: 0u16,
+            },
+        .int_mul =>
+            MicroArchCost {
+                latency_x10: 30u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        -- Fused `madd`/`msub`: same 3-cycle latency & 4B size as `mul`, beating separate `mul` + `add`.
+        .int_madd or .int_msub =>
+            MicroArchCost {
+                latency_x10: 30u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        .int_mulhi_u or .int_mulhi_s or .int_mulhi_u32 or .int_mulhi_s32 =>
+            MicroArchCost {
+                latency_x10: 35u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        -- Cheap single-cycle 4B AArch64 instructions: `bic`, `csel`/`csinc`/`csinv`/`csneg`,
+        -- `ubfx`/`sbfx`/`extr`, `rbit`, `clz`, `ror`, and standard ALU ops.
+        .bit_andn
+        or .cmov_select
+        or .csinc_select
+        or .csinv_select
+        or .csneg_select
+        or .bit_bextr
+        or .bit_sbfx
+        or .bit_extr
+        or .bit_rbit
+        or .bit_lzcnt
+        or .bit_rotr
+        or .bit_rotl
+        or .bit_shl
+        or .bit_shr
+        or .bit_sar
+        or .int_add
+        or .int_sub
+        or .int_neg
+        or .bit_and
+        or .bit_or
+        or .bit_xor
+        or .bit_not
+        or .scalar_cmp
+        or .scalar_conv
+        or .ptr_field =>
+            MicroArchCost {
+                latency_x10: 10u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        -- `tzcnt` = `rbit` + `clz` (2 insts = 8B); `blsr`/`blsi` = `sub/neg` + `and` (2 insts = 8B).
+        .bit_tzcnt or .bit_blsr or .bit_blsi =>
+            MicroArchCost {
+                latency_x10: 20u32,
+                uops_x10: 20u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 8u16,
+                frame_delta_bytes: 0u16,
+            },
+        -- NEON `cnt` + `addv` for scalar popcnt (2-3 insts).
+        .bit_popcnt =>
+            MicroArchCost {
+                latency_x10: 30u32,
+                uops_x10: 25u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 12u16,
+                frame_delta_bytes: 0u16,
+            },
+        -- `pext`/`pdep` have no baseline AArch64 scalar instruction (emulated sequence).
+        .bit_pext or .bit_pdep =>
+            MicroArchCost {
+                latency_x10: 120u32,
+                uops_x10: 80u32,
+                reg_pressure_delta: 2i16,
+                code_bytes: 32u16,
+                frame_delta_bytes: 0u16,
+            },
+        -- NEON `tbl` 16B byte lookup / SIMD ops / scaled address.
+        .simd_byte_lut or .simd_prefix_xor or .simd_op or .ptr_elem =>
+            MicroArchCost {
+                latency_x10: 20u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        .float_unary or .float_binary =>
+            MicroArchCost {
+                latency_x10: 30u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        _ =>
+            MicroArchCost {
+                latency_x10: 15u32,
+                uops_x10: 15u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+    }
+}
+
+pub pure fn microarch_cost_for_arch(arch: TargetArch, row: ENodeRow) -> MicroArchCost {
+    MicroarchCostModel.for_arch(arch).node_cost(row)
 }
 
 -- 默认 x86-64 微架构代价模型（区分算术、乘除、移位、SIMD、内存与展开屏障）
@@ -401,6 +706,7 @@ fn eval_multi_root_dag_cost(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     chosen: Slice<?ENodeId>,
     roots: Slice<EClassId>,
+    arch: TargetArch,
     prefer_code_size: bool,
     scratch: *DagEvalScratch<.A = A, .allocator = alloc>,
     populate_counts: bool,
@@ -469,7 +775,7 @@ where
 
             let nid? = chosen.get(idx).unwrap_or(null) else { return null; }
             let row? = eg.node_row(nid) else { return null; }
-            let mc = default_microarch_cost(row);
+            let mc = microarch_cost_for_arch(arch, row);
             total_cost = total_cost.saturating_add(mc.scalarize(prefer_code_size));
             total_frame = total_frame.saturating_add(mc.frame_delta_bytes.as(u32));
 
@@ -541,7 +847,7 @@ where
         chosen.try_push(crow.ref_node)!;
         if eg.find(cid).raw_u32() == cid.raw_u32() {
             let rnode = eg.node_row(crow.ref_node).unwrap();
-            let mc = default_microarch_cost(rnode);
+            let mc = microarch_cost_for_arch(cfg.arch, rnode);
             total_cost += mc.scalarize(cfg.prefer_code_size);
             total_frame = total_frame.saturating_add(mc.frame_delta_bytes.as(u32));
         }
@@ -635,7 +941,7 @@ where
                 continue while eg.find(xc).raw_u32() == pc.raw_u32();
             }
 
-            let mc = default_microarch_cost(row);
+            let mc = microarch_cost_for_arch(cfg.arch, row);
             var c_total = mc.scalarize(cfg.prefer_code_size);
             var f_total = mc.frame_delta_bytes.as(u32);
 
@@ -703,6 +1009,7 @@ where
             eg,
             chosen.as_slice(),
             roots,
+            cfg.arch,
             cfg.prefer_code_size,
             scratch.ref,
             true,
@@ -731,7 +1038,7 @@ where
                 let orig_choice = chosen.get(pc.index()).unwrap_or(null);
                 let orig_local_cost: u64 = if orig_choice is oc? do {
                     if eg.node_row(oc) is orow? do {
-                        default_microarch_cost(orow).scalarize(cfg.prefer_code_size)
+                        microarch_cost_for_arch(cfg.arch, orow).scalarize(cfg.prefer_code_size)
                     } else {
                         EXTRACT_INF
                     }
@@ -794,7 +1101,8 @@ where
                     continue while not children_ok;
 
                     -- 剪枝：若候选无任何已在活跃 DAG 中共享的子式且局部指令代价不优于 Stage-1 最优解，必不可能降低总 DAG 代价！
-                    let cand_local_cost = default_microarch_cost(row).scalarize(cfg.prefer_code_size);
+                    let cand_local_cost =
+                        microarch_cost_for_arch(cfg.arch, row).scalarize(cfg.prefer_code_size);
                     continue while not has_shared_child and cand_local_cost >= orig_local_cost;
 
                     -- 试探切换并评估精确多根 DAG 代价（零分配复用 scratch + 按真实访问节点数计费！）
@@ -804,6 +1112,7 @@ where
                             eg,
                             chosen.as_slice(),
                             roots,
+                            cfg.arch,
                             cfg.prefer_code_size,
                             scratch.ref,
                             false,
@@ -861,6 +1170,7 @@ where
                     eg,
                     chosen.as_slice(),
                     roots,
+                    cfg.arch,
                     cfg.prefer_code_size,
                     scratch.ref,
                     true,
@@ -897,4 +1207,135 @@ where
 {
     let single = [root];
     try_extract_statewalk_dp_multi(eg, single.as_slice(), cfg)
+}
+
+test aarch64_microarch_cost_model_and_statewalk_extraction {
+    -- 1. Verify `movz`/`movk`/`movn` fixed-4B immediate materialization costs vs x86-64.
+    let arm_m = MicroarchCostModel.for_target(TargetSpec.aarch64_linux_gnu());
+    let x86_m = MicroarchCostModel.for_target(TargetSpec.host_x86_64_linux());
+
+    std.panic.assert_eq(arm_m.const_int_materialization_cost(0u64).code_bytes, 4u16);
+    std.panic.assert_eq(arm_m.const_int_materialization_cost(0x1234u64).code_bytes, 4u16);
+    std.panic.assert_eq(arm_m.const_int_materialization_cost(0x1234_5678u64).code_bytes, 8u16);
+    std.panic.assert_eq(arm_m.const_int_materialization_cost(0x1111_2222_3333_4444u64).code_bytes, 16u16);
+    -- `movn` encodes `~0x1234` in a single 4B instruction!
+    std.panic.assert_eq(arm_m.const_int_materialization_cost(0xFFFF_FFFF_FFFF_1234u64).code_bytes, 4u16);
+
+    std.panic.assert_eq(x86_m.const_int_materialization_cost(0u64).code_bytes, 2u16);
+    std.panic.assert_eq(x86_m.const_int_materialization_cost(0x1234_5678u64).code_bytes, 5u16);
+    std.panic.assert_eq(x86_m.const_int_materialization_cost(0x1111_2222_3333_4444u64).code_bytes, 10u16);
+
+    -- 2. Verify fixed 4B instruction size & cheap ARM64 `bic`/`csel`/`extr`/`madd` vs emulated `pext`.
+    var sem_pool = luna_pool.SemanticPool.new();
+    let u64_ty = luna_pool.TypeId.from_term(sem_pool.ref, luna_pool.TermId.ty_u64).unwrap();
+    var eg = SlottedEGraph.new();
+    let zero_cert = luna_base.Digest128.ZERO;
+    let a =
+        eg
+            .try_add_node(.const_term, .none, u64_ty, null, null, null, 1u64, 0u32, .p5, false, false, zero_cert)! {
+            _ => std.panic.panic("leaf a"),
+        }
+    let b =
+        eg
+            .try_add_node(.const_term, .none, u64_ty, null, null, null, 2u64, 0u32, .p5, false, false, zero_cert)! {
+            _ => std.panic.panic("leaf b"),
+        }
+    let c =
+        eg
+            .try_add_node(.const_term, .none, u64_ty, null, null, null, 3u64, 0u32, .p5, false, false, zero_cert)! {
+            _ => std.panic.panic("leaf c"),
+        }
+
+    let mul_ab =
+        eg
+            .try_add_node(
+                .int_binary,
+                .int_mul,
+                u64_ty,
+                a,
+                b,
+                null,
+                0u64,
+                0u32,
+                .p5,
+                false,
+                false,
+                zero_cert,
+            )! {
+            _ => std.panic.panic("mul_ab"),
+        }
+    let add_c =
+        eg
+            .try_add_node(
+                .int_binary,
+                .int_add,
+                u64_ty,
+                mul_ab,
+                c,
+                null,
+                0u64,
+                0u32,
+                .p5,
+                false,
+                false,
+                zero_cert,
+            )! {
+            _ => std.panic.panic("add_c"),
+        }
+    let madd_abc =
+        eg
+            .try_add_ternary_node(
+                .int_binary,
+                .int_madd,
+                u64_ty,
+                a,
+                b,
+                c,
+                0u64,
+                0u32,
+                .p5,
+                false,
+                false,
+                zero_cert,
+            )! {
+            _ => std.panic.panic("madd_abc"),
+        }
+    let _ = eg.try_union_applied(add_c, madd_abc)! { _ => std.panic.panic("union madd") }
+
+    let arm_cfg = StatewalkExtractorConfig.for_target(TargetSpec.aarch64_linux_gnu());
+    std.panic.assert_eq(arm_cfg.arch, TargetArch.aarch64);
+    let plan = try_extract_statewalk_dp(eg.ref, add_c.class_id, arm_cfg)! {
+        _ => std.panic.panic("extract madd"),
+    }
+    let root_choice = plan.chosen_nodes.get(eg.find(add_c.class_id).index()).unwrap().unwrap();
+    let chosen_row = eg.node_row(root_choice).unwrap();
+    std.panic.assert_eq(chosen_row.sub_op, AeSubOp.int_madd);
+
+    let madd_cost = microarch_cost_for_arch(.aarch64, chosen_row);
+    std.panic.assert_eq(madd_cost.code_bytes, 4u16);
+    std.panic.assert_eq(madd_cost.latency_x10, 30u32);
+
+    -- Verify `bic` (`bit_andn`) beats `~b & a` under ARM64 Statewalk DP extraction.
+    let not_b =
+        eg
+            .try_add_node(.int_unary, .bit_not, u64_ty, b, null, null, 0u64, 0u32, .p5, false, false, zero_cert)! {
+            _ => std.panic.panic("not_b"),
+        }
+    let and_not =
+        eg
+            .try_add_node(.int_binary, .bit_and, u64_ty, a, not_b, null, 0u64, 0u32, .p5, false, false, zero_cert)! {
+            _ => std.panic.panic("and_not"),
+        }
+    let bic =
+        eg
+            .try_add_node(.int_binary, .bit_andn, u64_ty, b, a, null, 0u64, 0u32, .p5, false, false, zero_cert)! {
+            _ => std.panic.panic("bic"),
+        }
+    let _ = eg.try_union_applied(and_not, bic)! { _ => std.panic.panic("union bic") }
+    let bic_plan = try_extract_statewalk_dp(eg.ref, and_not.class_id, arm_cfg)! {
+        _ => std.panic.panic("extract bic"),
+    }
+    let bic_choice = bic_plan.chosen_nodes.get(eg.find(and_not.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(bic_choice).unwrap().sub_op, AeSubOp.bit_andn);
+    std.panic.assert_eq(microarch_cost_for_arch(.aarch64, eg.node_row(bic_choice).unwrap()).code_bytes, 4u16);
 }

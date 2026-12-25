@@ -17,13 +17,15 @@
     - **`try_auto_vectorize_scan_loops`**：识别 32B 标量字节扫描 / 32B 块拷贝 `theta_loop`，通过
       `FlowCursor.vectorize_scan_theta(32u32)` 事务性提升为 `byte_scan_vec`。
 -}
+use abi.TargetArch;
 use cursor.FlowCursor;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
 use ho_dosl.mem_accesses_separated;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use inline_summary.IsaFeatureMask;
 use lower_iir.verify_flow_graph;
-use luna_base.{ExtraSlice, ItemRelSpan, PurityTier, deliver_domain_alloc}
+use luna_base.{ExtraSlice, ItemRelSpan, PurityTier, TargetSpec, deliver_domain_alloc}
 use luna_pool.{RuntimeEnvId, TypeId}
 use ops.{
     FlowCmpKind,
@@ -87,10 +89,88 @@ const SIMD_SUB_SHL_SCALAR: u32 = 48u32;
 const SIMD_SUB_SHR_U_SCALAR: u32 = 49u32;
 const SIMD_SUB_SAR_S_SCALAR: u32 = 50u32;
 
+pub struct TargetVecPolicy {
+    pub arch: TargetArch,
+    pub preferred_vec_bytes: u32,
+    pub max_vec_bytes: u32,
+    pub preferred_unroll_factor: u8,
+    pub vec_reg_count: u8,
+    pub has_native_byte_lut: bool,
+}
+
+derive Clone, Copy, Eq, Debug for TargetVecPolicy;
+
+unsafe impl Send for TargetVecPolicy {}
+
+unsafe impl Sync for TargetVecPolicy {}
+
+impl TargetVecPolicy {
+    pub const X86_64_AVX2: Self = Self {
+        arch: .x86_64,
+        preferred_vec_bytes: 32u32,
+        max_vec_bytes: 32u32,
+        preferred_unroll_factor: 1u8,
+        vec_reg_count: 16u8,
+        has_native_byte_lut: true,
+    }
+
+    pub const X86_64_SSE2: Self = Self {
+        arch: .x86_64,
+        preferred_vec_bytes: 16u32,
+        max_vec_bytes: 16u32,
+        preferred_unroll_factor: 2u8,
+        vec_reg_count: 16u8,
+        has_native_byte_lut: false,
+    }
+
+    -- AArch64 NEON: native 16B vectors with 32 vector registers (v0..v31), 2x/4x unroll friendly.
+    pub const AARCH64_NEON: Self = Self {
+        arch: .aarch64,
+        preferred_vec_bytes: 16u32,
+        max_vec_bytes: 16u32,
+        preferred_unroll_factor: 4u8,
+        vec_reg_count: 32u8,
+        has_native_byte_lut: true,
+    }
+
+    pub pure fn for_arch(arch: TargetArch, features: IsaFeatureMask) -> Self {
+        arch match {
+            .aarch64 => Self.AARCH64_NEON,
+            .wasm32 =>
+                Self {
+                    arch: .wasm32,
+                    preferred_vec_bytes: 16u32,
+                    max_vec_bytes: 16u32,
+                    preferred_unroll_factor: 2u8,
+                    vec_reg_count: 16u8,
+                    has_native_byte_lut: features.has_wasm_simd128(),
+                },
+            .x86_64 =>
+                if features.has_avx2() {
+                    Self.X86_64_AVX2
+                } else {
+                    Self {
+                        arch: .x86_64,
+                        preferred_vec_bytes: 16u32,
+                        max_vec_bytes: 16u32,
+                        preferred_unroll_factor: 2u8,
+                        vec_reg_count: 16u8,
+                        has_native_byte_lut: features.has_ssse3(),
+                    }
+                },
+        }
+    }
+
+    pub pure fn for_target(target: TargetSpec, features: IsaFeatureMask) -> Self {
+        Self.for_arch(TargetArch.from_target_spec(target), features)
+    }
+}
+
 pub struct VectorizeConfig {
     pub width_bytes: u32,
     pub max_body_nodes: u32,
     pub allow_reductions: bool,
+    pub preferred_unroll_factor: u8 = 1u8,
 }
 
 derive Clone, Copy, Eq, Debug for VectorizeConfig;
@@ -104,6 +184,31 @@ impl VectorizeConfig {
         width_bytes: DEFAULT_VECTOR_WIDTH_BYTES,
         max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
         allow_reductions: true,
+        preferred_unroll_factor: 1u8,
+    }
+
+    pub const AARCH64_NEON: Self = Self {
+        width_bytes: 16u32,
+        max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
+        allow_reductions: true,
+        preferred_unroll_factor: 4u8,
+    }
+
+    pub pure fn for_policy(policy: TargetVecPolicy) -> Self {
+        Self {
+            width_bytes: policy.preferred_vec_bytes,
+            max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
+            allow_reductions: true,
+            preferred_unroll_factor: policy.preferred_unroll_factor,
+        }
+    }
+
+    pub pure fn for_arch(arch: TargetArch, features: IsaFeatureMask) -> Self {
+        Self.for_policy(TargetVecPolicy.for_arch(arch, features))
+    }
+
+    pub pure fn for_target(target: TargetSpec, features: IsaFeatureMask) -> Self {
+        Self.for_policy(TargetVecPolicy.for_target(target, features))
     }
 }
 

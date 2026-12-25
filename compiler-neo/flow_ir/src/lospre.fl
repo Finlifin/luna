@@ -11,10 +11,11 @@
     - Q24.8 全整数定点寄存器压力代价曲线 `l(v)` 根治盲目 LICM 撑爆寄存器导致的 spill 风暴；
     - 严格区分 P0 纯可推测表达式与 P1+ 可能 trap 表达式（非可推测边强制 `+∞` 安全门禁）。
 -}
+use abi.TargetArch;
 use builtin.math.{bit_and, bit_or}
 use errors.SplErr;
 use ids.SplNodeId;
-use luna_base.deliver_domain_alloc;
+use luna_base.{TargetSpec, deliver_domain_alloc}
 use spl_liveness.{PressurePoint, RegClass, SplNodeKind, SplSkeleton}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
 use std.prelude.*;
@@ -46,6 +47,21 @@ unsafe impl Sync for LospreConfig {}
 
 impl LospreConfig {
     pub const X86_64_DEFAULT: Self = Self { gpr_budget: 13u16, vec_budget: 14u16, pressure_margin: 2u16 }
+
+    -- AArch64: 31 GPRs minus SP/FP/LR/x18 = 27 allocatable GPRs; 32 V regs minus 2 scratch = 30 VEC regs.
+    pub const AARCH64_DEFAULT: Self = Self { gpr_budget: 27u16, vec_budget: 30u16, pressure_margin: 3u16 }
+
+    pub const WASM32_DEFAULT: Self = Self { gpr_budget: 64u16, vec_budget: 32u16, pressure_margin: 4u16 }
+
+    pub pure fn for_arch(arch: TargetArch) -> Self {
+        arch match {
+            .aarch64 => Self.AARCH64_DEFAULT,
+            .wasm32 => Self.WASM32_DEFAULT,
+            .x86_64 => Self.X86_64_DEFAULT,
+        }
+    }
+
+    pub pure fn for_target(target: TargetSpec) -> Self = Self.for_arch(TargetArch.from_target_spec(target));
 }
 
 -- 单候选表达式每个顶点的 4-bit 特征标志

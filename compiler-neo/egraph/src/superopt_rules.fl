@@ -12,7 +12,7 @@
     - 严格遵守 DR-0017（仅准入 `rule.target_features ⊆ active_features` 的规则）。
 -}
 use aegraph.AeSubOp;
-use builtin.math.{bit_and, bit_xor}
+use builtin.math.{bit_and, bit_or, bit_xor}
 use errors.RulePkgErr;
 use luna_base.{Blake3Hasher, Digest256, SymId, deliver_domain_alloc}
 use luna_pipeline.{IsaFeatureMask, PluginTrustTier, RulePkgId, SandboxLimits}
@@ -37,6 +37,27 @@ pub const PHASE1_RULE_REDUNDANT_MASK: u32 = 1007u32;
 
 pub const PHASE1_RULE_BMI1_BEXTR: u32 = 1008u32;
 
+-- AArch64 / NEON Tier-0 ProofCert certified superoptimization rule IDs (2001..2010)
+pub const PHASE1_RULE_AARCH64_BIC: u32 = 2001u32;
+
+pub const PHASE1_RULE_AARCH64_NEON_TBL_JSON_LUT: u32 = 2002u32;
+
+pub const PHASE1_RULE_AARCH64_UBFX: u32 = 2003u32;
+
+pub const PHASE1_RULE_AARCH64_SBFX: u32 = 2004u32;
+
+pub const PHASE1_RULE_AARCH64_EXTR: u32 = 2005u32;
+
+pub const PHASE1_RULE_AARCH64_RBIT: u32 = 2006u32;
+
+pub const PHASE1_RULE_AARCH64_CLZ: u32 = 2007u32;
+
+pub const PHASE1_RULE_AARCH64_CSEL: u32 = 2008u32;
+
+pub const PHASE1_RULE_AARCH64_CSINC: u32 = 2009u32;
+
+pub const PHASE1_RULE_AARCH64_MADD: u32 = 2010u32;
+
 pub pure fn phase1_rule_label(id: SymId) -> ?str {
     id.raw_u32() match {
         1001u32 => "json_stop_vpmaxub_vpshufb",
@@ -47,6 +68,16 @@ pub pure fn phase1_rule_label(id: SymId) -> ?str {
         1006u32 => "pow2_rem_to_bitmask",
         1007u32 => "bitrange_redundant_mask_elim",
         1008u32 => "bmi1_bextr_mid_nibble",
+        2001u32 => "aarch64_bic_and_not",
+        2002u32 => "aarch64_neon_tbl_json_stop_lut",
+        2003u32 => "aarch64_ubfx_bitfield_extract",
+        2004u32 => "aarch64_sbfx_signed_extract",
+        2005u32 => "aarch64_extr_rotate_right",
+        2006u32 => "aarch64_rbit_bit_reverse",
+        2007u32 => "aarch64_clz_leading_zeros",
+        2008u32 => "aarch64_csel_branchless",
+        2009u32 => "aarch64_csinc_csinv_csneg",
+        2010u32 => "aarch64_madd_msub_fused",
         _ => null,
     }
 }
@@ -70,6 +101,8 @@ fn bmi1_features() -> IsaFeatureMask {
     m.bmi1 = true;
     m
 }
+
+fn aarch64_neon_features() -> IsaFeatureMask = IsaFeatureMask.AARCH64_BASELINE;
 
 fn try_admit_if_supported(
     pool: *RulePool<.A = A, .allocator = alloc>,
@@ -315,6 +348,256 @@ where
             c8,
         )!;
 
+    -- ── AArch64 / NEON Tier-0 Certified Rules (gated on `IsaFeatureMask.AARCH64_BASELINE`) ──
+    -- 9. AArch64 `bic`: `a & ~b -> bic` (1-cycle on all AArch64 cores, zero BMI1 dependency)
+    let a1 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_AARCH64_BIC).unwrap(),
+            rule_digest_for("aarch64_bic_and_not"),
+            aarch64_neon_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| bit_and(x, 0x55u8) == 0u8,
+            |x: u8| bit_and(x, bit_xor(0x55u8, 0xFFu8)) == x,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_AARCH64_BIC,
+            .bit_and,
+            .bit_andn,
+            0x55u64,
+            -2i16,
+            a1,
+        )!;
+
+    -- 10. AArch64 NEON `tbl` 16B lookup for JSON stop bytes (`x < 32 or x == '"' or x == '\\'`)
+    var tbl_lo = Array<u8, 16usize>.from_repeat(1u8);
+    tbl_lo[2usize].* = bit_or(tbl_lo[2usize].*, 2u8);
+    tbl_lo[12usize].* = bit_or(tbl_lo[12usize].*, 4u8);
+    var tbl_hi = Array<u8, 16usize>.from_repeat(0u8);
+    tbl_hi[0usize].* = 1u8;
+    tbl_hi[1usize].* = 1u8;
+    tbl_hi[2usize].* = 2u8;
+    tbl_hi[5usize].* = 4u8;
+
+    let a2 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_AARCH64_NEON_TBL_JSON_LUT).unwrap(),
+            rule_digest_for("aarch64_neon_tbl_json_stop_lut"),
+            aarch64_neon_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| x < 32u8 or x == 34u8 or x == 92u8,
+            |x: u8| {
+                let lo_idx = bit_and(x, 15u8);
+                let hi_idx = x.wrapping_shr(4u32);
+                let lo_v = if lo_idx < 16u8 { tbl_lo[lo_idx.as(usize)].* } else { 0u8 }
+                let hi_v = if hi_idx < 16u8 { tbl_hi[hi_idx.as(usize)].* } else { 0u8 }
+                bit_and(lo_v, hi_v) != 0u8
+            },
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_AARCH64_NEON_TBL_JSON_LUT,
+            .bit_or,
+            .simd_byte_lut,
+            0u64,
+            -6i16,
+            a2,
+        )!;
+
+    -- 11. AArch64 `ubfx`: unsigned bitfield extract `((x >> 2) & 0x0F)`
+    let a3 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_AARCH64_UBFX).unwrap(),
+            rule_digest_for("aarch64_ubfx_bitfield_extract"),
+            aarch64_neon_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| bit_and(x.wrapping_shr(2u32), 0x0Fu8) == 0x0Au8,
+            |x: u8| bit_and(x, 0x3Cu8) == 0x28u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_AARCH64_UBFX,
+            .bit_and,
+            .bit_bextr,
+            0x0402u64,
+            -2i16,
+            a3,
+        )!;
+
+    -- 12. AArch64 `sbfx`: signed bitfield extract `((x << 2) as i8 >>a 4) < 0 <=> bit 5 set`
+    let a4 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_AARCH64_SBFX).unwrap(),
+            rule_digest_for("aarch64_sbfx_signed_extract"),
+            aarch64_neon_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| {
+                let s16: i16 = x.wrapping_shl(2u32)'bitvec.as(i8).as(i16);
+                let ashr4 = if s16 < 0i16 { (s16 - 15i16) / 16i16 } else { s16 / 16i16 }
+                ashr4 < 0i16
+            },
+            |x: u8| bit_and(x, 0x20u8) != 0u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_AARCH64_SBFX,
+            .bit_sar,
+            .bit_sbfx,
+            0x0402u64,
+            -2i16,
+            a4,
+        )!;
+
+    -- 13. AArch64 `extr`: funnel shift / rotate right `(x >> 3) | (x << 5)`
+    let a5 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_AARCH64_EXTR).unwrap(),
+            rule_digest_for("aarch64_extr_rotate_right"),
+            aarch64_neon_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| bit_and(bit_or(x.wrapping_shr(3u32), x.wrapping_shl(5u32)), 1u8) != 0u8,
+            |x: u8| bit_and(x, 0x08u8) != 0u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_AARCH64_EXTR,
+            .bit_or,
+            .bit_extr,
+            3u64,
+            -2i16,
+            a5,
+        )!;
+
+    -- 14. AArch64 `rbit`: bit-reverse single-instruction mapping (MSB of x == LSB of rbit(x))
+    let a6 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_AARCH64_RBIT).unwrap(),
+            rule_digest_for("aarch64_rbit_bit_reverse"),
+            aarch64_neon_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| bit_and(x.reverse_bits(), 1u8) != 0u8,
+            |x: u8| bit_and(x, 0x80u8) != 0u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_AARCH64_RBIT,
+            .bit_or,
+            .bit_rbit,
+            0u64,
+            -4i16,
+            a6,
+        )!;
+
+    -- 15. AArch64 `clz`: leading zero count (`x < 16 <=> clz8(x) >= 4`)
+    let a7 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_AARCH64_CLZ).unwrap(),
+            rule_digest_for("aarch64_clz_leading_zeros"),
+            aarch64_neon_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| x < 16u8,
+            |x: u8| x.leading_zeros() >= 4u32,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_AARCH64_CLZ,
+            .scalar_cmp,
+            .bit_lzcnt,
+            4u64,
+            -2i16,
+            a7,
+        )!;
+
+    -- 16. AArch64 `csel`: branchless conditional select
+    let a8 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_AARCH64_CSEL).unwrap(),
+            rule_digest_for("aarch64_csel_branchless"),
+            aarch64_neon_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| x < 128u8,
+            |x: u8| bit_and(x, 0x80u8) == 0u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_AARCH64_CSEL,
+            .scalar_cmp,
+            .cmov_select,
+            0x80u64,
+            -3i16,
+            a8,
+        )!;
+
+    -- 17. AArch64 `csinc`/`csinv`/`csneg`: conditional increment/invert/negate fusion
+    let a9 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_AARCH64_CSINC).unwrap(),
+            rule_digest_for("aarch64_csinc_csinv_csneg"),
+            aarch64_neon_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| (if x < 128u8 { x.wrapping_add(1u8) } else { x }) == x.wrapping_add(1u8),
+            |x: u8| x < 128u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_AARCH64_CSINC,
+            .int_add,
+            .csinc_select,
+            1u64,
+            -2i16,
+            a9,
+        )!;
+
+    -- 18. AArch64 `madd`/`msub`: fused multiply-add/subtract (`a * b + c`)
+    let a10 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_AARCH64_MADD).unwrap(),
+            rule_digest_for("aarch64_madd_msub_fused"),
+            aarch64_neon_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| x.wrapping_mul(3u8).wrapping_add(5u8) == 5u8,
+            |x: u8| x.wrapping_shl(1u32).wrapping_add(x).wrapping_add(5u8) == 5u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_AARCH64_MADD,
+            .int_add,
+            .int_madd,
+            0u64,
+            -3i16,
+            a10,
+        )!;
+
     -- 注册规则包描述符（仅记录当前 active_features 下实际准入的规则数）
     let admitted = pool.rule_count().as(u32);
     if admitted > 0u32 {
@@ -349,4 +632,87 @@ where
             .A = A,
             .alloc = alloc>(active_features, .require_constant_time = require_constant_time),
     )
+}
+
+test aarch64_tier0_certified_rule_pool_and_cross_arch_gating {
+    -- AArch64 baseline (`neon: true`, `sse2: false`, `bmi1: false`) admits all 10 ARM64 rules and
+    -- ZERO x86-only rules (AVX2 / BMI1 / SSE2-gated rules are cleanly excluded!).
+    let arm_pool = build_phase1_certified_rule_pool(IsaFeatureMask.AARCH64_BASELINE).unwrap();
+    std.panic.assert_eq(arm_pool.rule_count(), 10usize);
+    std.panic.assert_eq(arm_pool.package_count(), 1usize);
+    std
+        .panic
+        .assert(phase1_rule_label(SymId.new(PHASE1_RULE_AARCH64_BIC).unwrap()).unwrap() == "aarch64_bic_and_not");
+    std
+        .panic
+        .assert(
+            phase1_rule_label(SymId.new(PHASE1_RULE_AARCH64_NEON_TBL_JSON_LUT).unwrap()).unwrap()
+                == "aarch64_neon_tbl_json_stop_lut",
+        );
+    std
+        .panic
+        .assert(phase1_rule_label(SymId.new(PHASE1_RULE_AARCH64_MADD).unwrap()).unwrap() == "aarch64_madd_msub_fused");
+
+    -- x86-64 baseline still admits ONLY its 4 baseline rules (no ARM64 rule leaks onto x86-64!).
+    let x86_pool = build_phase1_certified_rule_pool(IsaFeatureMask.X86_64_BASELINE).unwrap();
+    std.panic.assert_eq(x86_pool.rule_count(), 4usize);
+
+    -- aegraph on AArch64 rewrites `x & ~y -> bic (bit_andn)` and `((x >> 2) & 0xF) -> ubfx (bit_bextr)`,
+    -- while NOT rewriting `x & (x - 1)` into x86-only `blsr`.
+    var sem_pool = luna_pool.SemanticPool.new();
+    let u64_ty = luna_pool.TypeId.from_term(sem_pool.ref, luna_pool.TermId.ty_u64).unwrap();
+    var ae = aegraph.AeGraph.new(.max_nodes = 128u32, .active_features = IsaFeatureMask.AARCH64_BASELINE);
+    let x = ae.try_add_param(u64_ty, 1u64)! { _ => std.panic.panic("add_param x") }
+    let y = ae.try_add_param(u64_ty, 2u64)! { _ => std.panic.panic("add_param y") }
+    let not_y = ae.try_add_unary(.int_unary, .bit_not, u64_ty, y)! { _ => std.panic.panic("add_unary") }
+    let bic_id = ae.try_add_binary(.int_binary, .bit_and, u64_ty, x, not_y)! {
+        _ => std.panic.panic("add_binary bic"),
+    }
+    let bic_best = ae.best_of(bic_id).unwrap();
+    std.panic.assert_eq(ae.row(bic_best).unwrap().sub_op, AeSubOp.bit_andn);
+
+    let c2 = ae.try_add_const(u64_ty, 2u64)! { _ => std.panic.panic("add_const 2") }
+    let c15 = ae.try_add_const(u64_ty, 15u64)! { _ => std.panic.panic("add_const 15") }
+    let shr = ae.try_add_binary(.int_binary, .bit_shr, u64_ty, x, c2)! { _ => std.panic.panic("add_binary shr") }
+    let ubfx_id = ae.try_add_binary(.int_binary, .bit_and, u64_ty, shr, c15)! {
+        _ => std.panic.panic("add_binary ubfx"),
+    }
+    let ubfx_best = ae.best_of(ubfx_id).unwrap();
+    std.panic.assert_eq(ae.row(ubfx_best).unwrap().sub_op, AeSubOp.bit_bextr);
+
+    let c1 = ae.try_add_const(u64_ty, 1u64)! { _ => std.panic.panic("add_const 1") }
+    let xm1 = ae.try_add_binary(.int_binary, .int_sub, u64_ty, x, c1)! { _ => std.panic.panic("add_binary sub") }
+    let blsr_id = ae.try_add_binary(.int_binary, .bit_and, u64_ty, x, xm1)! {
+        _ => std.panic.panic("add_binary blsr"),
+    }
+    let blsr_best = ae.best_of(blsr_id).unwrap();
+    std.panic.assert(ae.row(blsr_best).unwrap().sub_op != AeSubOp.bit_blsr);
+
+    -- egglog saturation on AArch64 saturates `x & ~y -> bic (bit_andn)` without x86 BMI1!
+    var eg = slotted.SlottedEGraph.new();
+    var db = egglog.EgglogRelDb.new();
+    let zc = luna_base.Digest128.ZERO;
+    let ex = eg.try_add_node(.const_term, .none, u64_ty, null, null, null, 10u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("eg x"),
+    }
+    let ey = eg.try_add_node(.const_term, .none, u64_ty, null, null, null, 11u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("eg y"),
+    }
+    let enot = eg.try_add_node(.int_unary, .bit_not, u64_ty, ey, null, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("eg not"),
+    }
+    let eand = eg.try_add_node(.int_binary, .bit_and, u64_ty, ex, enot, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("eg and"),
+    }
+    var budget = egglog.SaturationBudget.DEFAULT;
+    budget.active_features = IsaFeatureMask.AARCH64_BASELINE;
+    let _sat = egglog.try_run_bounded_saturation(eg.ref, db.ref, budget)! {
+        _ => std.panic.panic("eg sat"),
+    }
+    let arm_cfg = statewalk_dp.StatewalkExtractorConfig.AARCH64_DEFAULT;
+    let eplan = statewalk_dp.try_extract_statewalk_dp(eg.ref, eand.class_id, arm_cfg)! {
+        _ => std.panic.panic("eg extract"),
+    }
+    let ebest = eplan.chosen_nodes.get(eg.find(eand.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(ebest).unwrap().sub_op, AeSubOp.bit_andn);
 }

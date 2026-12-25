@@ -492,6 +492,16 @@ impl FlowNodeFlags {
         out
     }
 
+    pub pure fn has_explicit_sret(self) -> bool = builtin.math.bit_and(self._reserved.as(u8), 2u8) != 0u8;
+
+    pub pure fn with_explicit_sret(self, v: bool) -> Self {
+        var out = self;
+        let bits = self._reserved.as(u8);
+        let next = if v { builtin.math.bit_or(bits, 2u8) } else { builtin.math.bit_and(bits, 0xFDu8) }
+        out._reserved = next'bitvec[0..4].as(u4);
+        out
+    }
+
     pub pure fn to_u16(self) -> u16 = self'bitvec.as(u16);
 }
 
@@ -776,6 +786,8 @@ pub const FLOW_RET_ABI_SRET: u32 = 2u32;
 -- propagating err_elim[5]). early_exit[1] still bounds the readable
 -- source bytes. No hidden pointer occurs in either operand list.
 pub const FLOW_RET_ABI_GPRS: u32 = 3u32;
+-- AAPCS64 Homogeneous Floating-point / Short-Vector Aggregate (1..4 lanes in v0..v3).
+pub const FLOW_RET_ABI_HFA: u32 = 4u32;
 
 -- 全仓统一 `FlowOpKind.atomic_op` `aux[0]` 原子操作规范枚举（1B discrete_tag）
 ^attrs.layout.base_type(u8)

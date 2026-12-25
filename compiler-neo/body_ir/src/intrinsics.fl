@@ -350,6 +350,56 @@ pub enum IntrinsicOperation {
     sys_write_raw,
     sys_read_raw,
     integer_representation,
+    aarch64_svc0,
+    aarch64_svc1,
+    aarch64_svc2,
+    aarch64_svc3,
+    aarch64_svc4,
+    aarch64_svc5,
+    aarch64_svc6,
+    aarch64_yield_hint,
+    aarch64_prefetch,
+    aarch64_cntvct_el0,
+    aarch64_ctr_el0,
+    aarch64_dmb_ish,
+    aarch64_dmb_ishld,
+    aarch64_dmb_ishst,
+    aarch64_dsb_ish,
+    aarch64_isb,
+    aarch64_dc_cvau,
+    aarch64_ic_ivau,
+    aarch64_neon_vld1q_u8,
+    aarch64_neon_vst1q_u8,
+    aarch64_neon_vdupq_n_u8,
+    aarch64_neon_vandq_u8,
+    aarch64_neon_vorrq_u8,
+    aarch64_neon_veorq_u8,
+    aarch64_neon_vbicq_u8,
+    aarch64_neon_vaddq_u8,
+    aarch64_neon_vsubq_u8,
+    aarch64_neon_vminq_u8,
+    aarch64_neon_vmaxq_u8,
+    aarch64_neon_vceqq_u8,
+    aarch64_neon_vqtbl1q_u8,
+    aarch64_neon_vaddq_s32,
+    aarch64_neon_vsubq_s32,
+    aarch64_neon_vaddq_u64,
+    aarch64_neon_vaddq_f32,
+    aarch64_neon_vmulq_f32,
+    aarch64_neon_vaddq_f64,
+    aarch64_neon_vsubq_f64,
+    aarch64_neon_vmulq_f64,
+    aarch64_neon_vdivq_f64,
+    aarch64_neon_vaddvq_u8,
+    aarch64_neon_vmaxvq_u8,
+    aarch64_crc32_b,
+    aarch64_crc32_h,
+    aarch64_crc32_w,
+    aarch64_crc32_x,
+    aarch64_crc32_cb,
+    aarch64_crc32_ch,
+    aarch64_crc32_cw,
+    aarch64_crc32_cx,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -366,7 +416,7 @@ unsafe impl Send for Binding {}
 
 unsafe impl Sync for Binding {}
 
-static BINDINGS: Array<Binding, 342usize> =
+static BINDINGS: Array<Binding, 392usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -710,6 +760,56 @@ static BINDINGS: Array<Binding, 342usize> =
         Binding { family: "System", member: "write_raw", op: .sys_write_raw },
         Binding { family: "System", member: "read_raw", op: .sys_read_raw },
         Binding { family: "builtin", member: "integer_representation", op: .integer_representation },
+        Binding { family: "AArch64", member: "svc0", op: .aarch64_svc0 },
+        Binding { family: "AArch64", member: "svc1", op: .aarch64_svc1 },
+        Binding { family: "AArch64", member: "svc2", op: .aarch64_svc2 },
+        Binding { family: "AArch64", member: "svc3", op: .aarch64_svc3 },
+        Binding { family: "AArch64", member: "svc4", op: .aarch64_svc4 },
+        Binding { family: "AArch64", member: "svc5", op: .aarch64_svc5 },
+        Binding { family: "AArch64", member: "svc6", op: .aarch64_svc6 },
+        Binding { family: "AArch64", member: "yield_hint", op: .aarch64_yield_hint },
+        Binding { family: "AArch64", member: "prefetch", op: .aarch64_prefetch },
+        Binding { family: "AArch64", member: "cntvct_el0", op: .aarch64_cntvct_el0 },
+        Binding { family: "AArch64", member: "ctr_el0", op: .aarch64_ctr_el0 },
+        Binding { family: "AArch64", member: "dmb_ish", op: .aarch64_dmb_ish },
+        Binding { family: "AArch64", member: "dmb_ishld", op: .aarch64_dmb_ishld },
+        Binding { family: "AArch64", member: "dmb_ishst", op: .aarch64_dmb_ishst },
+        Binding { family: "AArch64", member: "dsb_ish", op: .aarch64_dsb_ish },
+        Binding { family: "AArch64", member: "isb", op: .aarch64_isb },
+        Binding { family: "AArch64", member: "dc_cvau", op: .aarch64_dc_cvau },
+        Binding { family: "AArch64", member: "ic_ivau", op: .aarch64_ic_ivau },
+        Binding { family: "AArch64", member: "neon.vld1q_u8", op: .aarch64_neon_vld1q_u8 },
+        Binding { family: "AArch64", member: "neon.vst1q_u8", op: .aarch64_neon_vst1q_u8 },
+        Binding { family: "AArch64", member: "neon.vdupq_n_u8", op: .aarch64_neon_vdupq_n_u8 },
+        Binding { family: "AArch64", member: "neon.vandq_u8", op: .aarch64_neon_vandq_u8 },
+        Binding { family: "AArch64", member: "neon.vorrq_u8", op: .aarch64_neon_vorrq_u8 },
+        Binding { family: "AArch64", member: "neon.veorq_u8", op: .aarch64_neon_veorq_u8 },
+        Binding { family: "AArch64", member: "neon.vbicq_u8", op: .aarch64_neon_vbicq_u8 },
+        Binding { family: "AArch64", member: "neon.vaddq_u8", op: .aarch64_neon_vaddq_u8 },
+        Binding { family: "AArch64", member: "neon.vsubq_u8", op: .aarch64_neon_vsubq_u8 },
+        Binding { family: "AArch64", member: "neon.vminq_u8", op: .aarch64_neon_vminq_u8 },
+        Binding { family: "AArch64", member: "neon.vmaxq_u8", op: .aarch64_neon_vmaxq_u8 },
+        Binding { family: "AArch64", member: "neon.vceqq_u8", op: .aarch64_neon_vceqq_u8 },
+        Binding { family: "AArch64", member: "neon.vqtbl1q_u8", op: .aarch64_neon_vqtbl1q_u8 },
+        Binding { family: "AArch64", member: "neon.vaddq_s32", op: .aarch64_neon_vaddq_s32 },
+        Binding { family: "AArch64", member: "neon.vsubq_s32", op: .aarch64_neon_vsubq_s32 },
+        Binding { family: "AArch64", member: "neon.vaddq_u64", op: .aarch64_neon_vaddq_u64 },
+        Binding { family: "AArch64", member: "neon.vaddq_f32", op: .aarch64_neon_vaddq_f32 },
+        Binding { family: "AArch64", member: "neon.vmulq_f32", op: .aarch64_neon_vmulq_f32 },
+        Binding { family: "AArch64", member: "neon.vaddq_f64", op: .aarch64_neon_vaddq_f64 },
+        Binding { family: "AArch64", member: "neon.vsubq_f64", op: .aarch64_neon_vsubq_f64 },
+        Binding { family: "AArch64", member: "neon.vmulq_f64", op: .aarch64_neon_vmulq_f64 },
+        Binding { family: "AArch64", member: "neon.vdivq_f64", op: .aarch64_neon_vdivq_f64 },
+        Binding { family: "AArch64", member: "neon.vaddvq_u8", op: .aarch64_neon_vaddvq_u8 },
+        Binding { family: "AArch64", member: "neon.vmaxvq_u8", op: .aarch64_neon_vmaxvq_u8 },
+        Binding { family: "AArch64", member: "crc32.b", op: .aarch64_crc32_b },
+        Binding { family: "AArch64", member: "crc32.h", op: .aarch64_crc32_h },
+        Binding { family: "AArch64", member: "crc32.w", op: .aarch64_crc32_w },
+        Binding { family: "AArch64", member: "crc32.x", op: .aarch64_crc32_x },
+        Binding { family: "AArch64", member: "crc32.cb", op: .aarch64_crc32_cb },
+        Binding { family: "AArch64", member: "crc32.ch", op: .aarch64_crc32_ch },
+        Binding { family: "AArch64", member: "crc32.cw", op: .aarch64_crc32_cw },
+        Binding { family: "AArch64", member: "crc32.cx", op: .aarch64_crc32_cx },
     ];
 
 impl IntrinsicOperation {
@@ -724,6 +824,10 @@ impl IntrinsicOperation {
     pub fn family(self) -> str = BINDINGS[self.code().as(usize)].family.*;
 
     pub fn member(self) -> str = BINDINGS[self.code().as(usize)].member.*;
+
+    pub fn is_aarch64(self) -> bool = self.family() == "AArch64";
+
+    pub fn parse_aarch64(member: str) -> ?Self = Self.from_names("AArch64", member);
 
     -- These operations are safe only inside checked comptime wrappers.
     -- Keep them distinct from the intrinsic whitelist for native IIR.
@@ -805,13 +909,15 @@ impl IntrinsicOperation {
             or .x86_avx2_loadu_256
             or .x86_avx2_loada_256
             or .x86_avx512_loadu_512
-            or .x86_avx512_loada_512 => (1usize, false),
+            or .x86_avx512_loada_512
+            or .aarch64_neon_vld1q_u8 => (1usize, false),
             .x86_sse2_storeu_128
             or .x86_sse2_storea_128
             or .x86_avx2_storeu_256
             or .x86_avx2_storea_256
             or .x86_avx512_storeu_512
-            or .x86_avx512_storea_512 => (2usize, false),
+            or .x86_avx512_storea_512
+            or .aarch64_neon_vst1q_u8 => (2usize, false),
             .x86_sse2_splat_epi8
             or .x86_sse2_splat_epi32
             or .x86_sse2_splat_epi64
@@ -830,7 +936,10 @@ impl IntrinsicOperation {
             or .x86_avx512_vpsrl_nibble
             or .x86_bmi1_tzcnt64
             or .x86_bmi1_blsr64
-            or .x86_bmi1_blsi64 => (1usize, true),
+            or .x86_bmi1_blsi64
+            or .aarch64_neon_vdupq_n_u8
+            or .aarch64_neon_vaddvq_u8
+            or .aarch64_neon_vmaxvq_u8 => (1usize, true),
             .x86_sse2_pcmpeqb
             or .x86_sse2_pcmpgtb
             or .x86_sse2_pcmpltu8
@@ -886,7 +995,34 @@ impl IntrinsicOperation {
             or .x86_avx512_vmulpd
             or .x86_avx512_vdivpd
             or .x86_bmi2_pext64
-            or .x86_bmi2_pdep64 => (2usize, true),
+            or .x86_bmi2_pdep64
+            or .aarch64_neon_vandq_u8
+            or .aarch64_neon_vorrq_u8
+            or .aarch64_neon_veorq_u8
+            or .aarch64_neon_vbicq_u8
+            or .aarch64_neon_vaddq_u8
+            or .aarch64_neon_vsubq_u8
+            or .aarch64_neon_vminq_u8
+            or .aarch64_neon_vmaxq_u8
+            or .aarch64_neon_vceqq_u8
+            or .aarch64_neon_vqtbl1q_u8
+            or .aarch64_neon_vaddq_s32
+            or .aarch64_neon_vsubq_s32
+            or .aarch64_neon_vaddq_u64
+            or .aarch64_neon_vaddq_f32
+            or .aarch64_neon_vmulq_f32
+            or .aarch64_neon_vaddq_f64
+            or .aarch64_neon_vsubq_f64
+            or .aarch64_neon_vmulq_f64
+            or .aarch64_neon_vdivq_f64
+            or .aarch64_crc32_b
+            or .aarch64_crc32_h
+            or .aarch64_crc32_w
+            or .aarch64_crc32_x
+            or .aarch64_crc32_cb
+            or .aarch64_crc32_ch
+            or .aarch64_crc32_cw
+            or .aarch64_crc32_cx => (2usize, true),
             .x86_pclmul_pclmulqdq => (3usize, true),
             _ => null,
         }
@@ -907,11 +1043,11 @@ impl IntrinsicOperation {
             .object_append or .object_replace => 4usize,
             .object_value or .object_get or .object_slice => 3usize,
             .object_key or .object_entry_type or .object_concat or .object_remove => 2usize,
-            .invoke_pipeline_tool or .x86_syscall6 => 7usize,
-            .invoke_command or .x86_syscall5 => 6usize,
-            .invoke_fn or .code_bind_port or .x86_syscall4 => 5usize,
-            .invoke_pipeline or .x86_syscall2 => 3usize,
-            .iir_emit_artifact or .x86_syscall3 => 4usize,
+            .invoke_pipeline_tool or .x86_syscall6 or .aarch64_svc6 => 7usize,
+            .invoke_command or .x86_syscall5 or .aarch64_svc5 => 6usize,
+            .invoke_fn or .code_bind_port or .x86_syscall4 or .aarch64_svc4 => 5usize,
+            .invoke_pipeline or .x86_syscall2 or .aarch64_svc2 => 3usize,
+            .iir_emit_artifact or .x86_syscall3 or .aarch64_svc3 => 4usize,
             .code_binding_tuple_elem or .pattern_input_constant_as => 3usize,
             .flat_decode
             or .flat_cache_key
@@ -929,7 +1065,15 @@ impl IntrinsicOperation {
             or .x86_lfence
             or .x86_sfence
             or .x86_mfence
-            or .sys_getpid => 0usize,
+            or .sys_getpid
+            or .aarch64_yield_hint
+            or .aarch64_cntvct_el0
+            or .aarch64_ctr_el0
+            or .aarch64_dmb_ish
+            or .aarch64_dmb_ishld
+            or .aarch64_dmb_ishst
+            or .aarch64_dsb_ish
+            or .aarch64_isb => 0usize,
             .mem_compare_bytes
             or .mem_borrow_str
             or .sys_write
@@ -943,6 +1087,7 @@ impl IntrinsicOperation {
             or .mem_write_unaligned
             or .mem_representation_byte
             or .x86_syscall1
+            or .aarch64_svc1
             or .sys_write_byte
             or .sys_alloc => 2usize,
             .atomic_cmpxchg or .atomic_cmpxchg_weak => 5usize,
@@ -1171,4 +1316,145 @@ test x86_scalar_and_system_intrinsics_preserve_wire_ids_and_arities {
         std.panic.assert(op.simd_signature().is_none());
         std.panic.assert(not op.permits_meta_call(arities[i].*, false));
     }
+}
+
+test aarch64_scalar_neon_and_crc32_intrinsics_preserve_wire_ids_and_arities {
+    let scalar_ops =
+        [
+            IntrinsicOperation.aarch64_svc0,
+            .aarch64_svc1,
+            .aarch64_svc2,
+            .aarch64_svc3,
+            .aarch64_svc4,
+            .aarch64_svc5,
+            .aarch64_svc6,
+            .aarch64_yield_hint,
+            .aarch64_prefetch,
+            .aarch64_cntvct_el0,
+            .aarch64_ctr_el0,
+            .aarch64_dmb_ish,
+            .aarch64_dmb_ishld,
+            .aarch64_dmb_ishst,
+            .aarch64_dsb_ish,
+            .aarch64_isb,
+            .aarch64_dc_cvau,
+            .aarch64_ic_ivau,
+        ];
+    let scalar_arities =
+        [
+            1usize,
+            2usize,
+            3usize,
+            4usize,
+            5usize,
+            6usize,
+            7usize,
+            0usize,
+            1usize,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+            1usize,
+            1usize,
+        ];
+    for i in 0usize..scalar_ops.len() {
+        let op = scalar_ops[i].*;
+        let code = 342u32 + i.as(u32);
+        std.panic.assert_eq(op.code(), code);
+        std.panic.assert_eq(IntrinsicOperation.from_code(code).unwrap(), op);
+        std.panic.assert(op.is_aarch64());
+        std.panic.assert_eq(IntrinsicOperation.parse_aarch64(op.member()).unwrap(), op);
+        std.panic.assert_eq(op.arity(), scalar_arities[i].*);
+        std.panic.assert(not op.register_operation());
+        std.panic.assert(not op.permits_meta_call(scalar_arities[i].*, false));
+    }
+
+    let vec_ops =
+        [
+            IntrinsicOperation.aarch64_neon_vld1q_u8,
+            .aarch64_neon_vst1q_u8,
+            .aarch64_neon_vdupq_n_u8,
+            .aarch64_neon_vandq_u8,
+            .aarch64_neon_vorrq_u8,
+            .aarch64_neon_veorq_u8,
+            .aarch64_neon_vbicq_u8,
+            .aarch64_neon_vaddq_u8,
+            .aarch64_neon_vsubq_u8,
+            .aarch64_neon_vminq_u8,
+            .aarch64_neon_vmaxq_u8,
+            .aarch64_neon_vceqq_u8,
+            .aarch64_neon_vqtbl1q_u8,
+            .aarch64_neon_vaddq_s32,
+            .aarch64_neon_vsubq_s32,
+            .aarch64_neon_vaddq_u64,
+            .aarch64_neon_vaddq_f32,
+            .aarch64_neon_vmulq_f32,
+            .aarch64_neon_vaddq_f64,
+            .aarch64_neon_vsubq_f64,
+            .aarch64_neon_vmulq_f64,
+            .aarch64_neon_vdivq_f64,
+            .aarch64_neon_vaddvq_u8,
+            .aarch64_neon_vmaxvq_u8,
+            .aarch64_crc32_b,
+            .aarch64_crc32_h,
+            .aarch64_crc32_w,
+            .aarch64_crc32_x,
+            .aarch64_crc32_cb,
+            .aarch64_crc32_ch,
+            .aarch64_crc32_cw,
+            .aarch64_crc32_cx,
+        ];
+    let vec_arities =
+        [
+            1usize,
+            2usize,
+            1usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            1usize,
+            1usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+            2usize,
+        ];
+    for i in 0usize..vec_ops.len() {
+        let op = vec_ops[i].*;
+        let code = 360u32 + i.as(u32);
+        std.panic.assert_eq(op.code(), code);
+        std.panic.assert_eq(IntrinsicOperation.from_code(code).unwrap(), op);
+        std.panic.assert(op.is_aarch64());
+        std.panic.assert_eq(IntrinsicOperation.parse_aarch64(op.member()).unwrap(), op);
+        std.panic.assert_eq(op.arity(), vec_arities[i].*);
+        let expect_reg_only = i >= 2usize;
+        std.panic.assert_eq(op.register_operation(), expect_reg_only);
+    }
+
+    std.panic.assert(IntrinsicOperation.parse_aarch64("nonexistent").is_none());
+    std.panic.assert(not IntrinsicOperation.x86_syscall0.is_aarch64());
 }

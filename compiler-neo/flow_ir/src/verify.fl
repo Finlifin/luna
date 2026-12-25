@@ -9,7 +9,7 @@
 use errors.FlowErr;
 use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId}
-use ops.{FlowAtomicOp, FlowAtomicOrdering, FlowCpuHint, FlowOpKind, SimdMemMode, SimdSubOp}
+use ops.{FLOW_RET_ABI_SRET, FlowAtomicOp, FlowAtomicOrdering, FlowCpuHint, FlowOpKind, SimdMemMode, SimdSubOp}
 use luna_pool.TermId;
 use std.mem.Allocator;
 use std.prelude.*;
@@ -190,6 +190,17 @@ where
                     or graph.extra_word(pkt.val_out_tys.start_usize()) != TermId.ty_u64.raw_u32()
                     or pkt.state_in.len() != 1u32 or pkt.state_out.len() != 1u32
                     or graph.packet_state_in(pkt, 0usize) != graph.packet_state_out(pkt, 0usize);
+            }
+            if hot.flags.has_explicit_sret() {
+                if hot.op == .apply_direct {
+                    return error FlowErr.MalformedPacket while pkt.val_in.len_usize() < 1usize
+                        or graph.packet_aux(pkt, 1usize) != FLOW_RET_ABI_SRET;
+                } else if hot.op == .apply_indirect or hot.op == .apply_dyn {
+                    return error FlowErr.MalformedPacket while pkt.val_in.len_usize() < 2usize
+                        or graph.packet_aux(pkt, 0usize) != FLOW_RET_ABI_SRET;
+                } else {
+                    return error FlowErr.MalformedPacket;
+                }
             }
             if hot.op.code() == FlowOpKind.cpu_hint.code() {
                 return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 1usize;

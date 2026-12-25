@@ -1,16 +1,18 @@
 -- Strength reduction for native 64-bit element addresses. Carry a byte
 -- offset, never a derived pointer. A final wrap of the unused offset is
 -- harmless and no address is materialized outside its original region.
+use abi.TargetArch;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowRegionRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.verify_flow_graph;
-use luna_base.{ExtraSlice, deliver_domain_alloc}
+use luna_base.{ExtraSlice, TargetSpec, deliver_domain_alloc}
 use luna_pool.{TermId, TypeId}
-use ops.{FlowIntBinOp, OverflowMode}
+use ops.{FlowIntBinOp, FlowOpKind, OverflowMode}
 use sccp.{ValRemapPair, try_apply_val_remaps_global}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
+use std.sync.{Send, Sync}
 use unroll.{
     flow_const_int_of,
     try_emit_const_int,
@@ -35,8 +37,101 @@ struct ScaledIndex {
     extra_disp: i32,
 }
 
-pure fn is_native_sib_scale(scale: u32) -> bool {
-    scale == 1u32 or scale == 2u32 or scale == 4u32 or scale == 8u32
+pub struct StrideAddrPolicy {
+    pub arch: TargetArch,
+    pub supports_pre_post_index: bool,
+}
+
+derive Clone, Copy, Eq, Debug for StrideAddrPolicy;
+
+unsafe impl Send for StrideAddrPolicy {}
+
+unsafe impl Sync for StrideAddrPolicy {}
+
+impl StrideAddrPolicy {
+    pub const X86_64: Self = Self { arch: .x86_64, supports_pre_post_index: false }
+
+    pub const AARCH64: Self = Self { arch: .aarch64, supports_pre_post_index: true }
+
+    pub const WASM32: Self = Self { arch: .wasm32, supports_pre_post_index: false }
+
+    pub pure fn for_arch(arch: TargetArch) -> Self {
+        arch match {
+            .aarch64 => Self.AARCH64,
+            .wasm32 => Self.WASM32,
+            .x86_64 => Self.X86_64,
+        }
+    }
+
+    pub pure fn for_target(target: TargetSpec) -> Self = Self.for_arch(TargetArch.from_target_spec(target));
+
+    pub pure fn is_legal_scale(self, scale: u32, access_bytes: u32) -> bool {
+        is_legal_addr_scale(self.arch, scale, access_bytes)
+    }
+}
+
+-- Target-specific legal scaled-index addressing modes:
+-- - x86-64: SIB supports `{1, 2, 4, 8}` for any access size.
+-- - AArch64: `[Xn, Xm, LSL #0]` (scale=1) or `[Xn, Xm, LSL #log2(access_bytes)]` ONLY
+--   (so 1B->{1}, 2B->{1,2}, 4B->{1,4}, 8B->{1,8}, 16B->{1,16}).
+-- - Wasm32: no hardware scaled-index addressing (only `{1}`).
+pub pure fn is_legal_addr_scale(arch: TargetArch, scale: u32, access_bytes: u32) -> bool {
+    arch match {
+        .x86_64 => scale == 1u32 or scale == 2u32 or scale == 4u32 or scale == 8u32,
+        .aarch64 =>
+            scale == 1u32
+                or (scale == access_bytes
+                    and (access_bytes == 2u32
+                        or access_bytes == 4u32
+                        or access_bytes == 8u32
+                        or access_bytes == 16u32)),
+        .wasm32 => scale == 1u32,
+    }
+}
+
+-- Infer uniform load/store width (in bytes) for direct memory users of a `ptr_elem` address
+-- inside the loop's reachable regions. Returns 0 if no direct memory user is found, or 1 if
+-- users access different widths (so ARM64 conservatively allows only scale=1).
+fn infer_ptr_access_bytes(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    ptr_id: FlowNodeId,
+    regions: Slice<FlowRegionId>,
+) -> u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let target_val = FlowValId.out_at(ptr_id.raw_u32()).unwrap();
+    var found_bytes: u32 = 0u32;
+    for ri in 0usize..regions.len() {
+        let cur_row? = graph.region_row(regions[ri].*) else { continue; }
+        for j in 0usize..cur_row.nodes.len_usize() {
+            let uid? = graph
+                .extra_word(cur_row.nodes.start_usize() + j)
+                .and_then(|w: u32| FlowNodeId.new(w)) else { continue; }
+            let uhot? = graph.hot_row(uid) else { continue; }
+            continue while uhot.flags.is_dead or not uhot.flags.is_packet;
+            let upkt? = graph.decode_packet(uid) else { continue; }
+            let width: u32 = uhot.op match {
+                .mem_load or .mem_store => {
+                    continue while graph.packet_val_in(upkt, 0usize) != target_val;
+                    graph.packet_aux(upkt, 1usize).unwrap_or(8u32)
+                },
+                .simd_mem => {
+                    continue while graph.packet_val_in(upkt, 0usize) != target_val;
+                    graph.packet_aux(upkt, 1usize).unwrap_or(16u32)
+                },
+                _ => continue,
+            }
+            if found_bytes == 0u32 {
+                found_bytes = width;
+            } else if found_bytes != width {
+                return 1u32;
+            }
+        }
+    }
+    found_bytes
 }
 
 -- Resolve `y` as either a direct `region_arg` (`offset = 0`) or a pure
@@ -89,7 +184,12 @@ where
     null
 }
 
-fn scaled_index(graph: *FlowGraph<.A = A, .allocator = alloc>, id: FlowNodeId) -> ?ScaledIndex
+fn scaled_index(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    id: FlowNodeId,
+    regions: Slice<FlowRegionId>,
+    arch: TargetArch,
+) -> ?ScaledIndex
 where
     A: Type,
     requires A :- Allocator,
@@ -112,7 +212,12 @@ where
     let y = graph.packet_val_in(p, 1usize)?;
     let op = graph.packet_aux(p, 0usize)?;
     if row.op == .ptr_elem {
-        return null while op == 0u32 or is_native_sib_scale(op);
+        let access_bytes = if arch == .aarch64 {
+            infer_ptr_access_bytes(graph, id, regions)
+        } else {
+            0u32
+        }
+        return null while op == 0u32 or is_legal_addr_scale(arch, op, access_bytes);
         let (index, extra_disp) = resolve_index_with_offset(graph, y, op)?;
         let orig_disp = graph.packet_aux(p, 1usize).unwrap_or(0u32)'bitvec.as(i32);
         let _ = orig_disp.checked_add(extra_disp)?;
@@ -132,8 +237,8 @@ where
         return null;
     }
 
-    -- Native x86-64 SIB addressing only supports scales {1, 2, 4, 8}.
-    return null while scale == 0u32 or is_native_sib_scale(scale);
+    -- Target-specific legal scale check (x86-64 SIB {1,2,4,8}; ARM64 requires matching load/store width).
+    return null while scale == 0u32 or is_legal_addr_scale(arch, scale, 0u32);
     ScaledIndex { index: index, scale: scale, extra_disp: 0i32 }
 }
 
@@ -201,6 +306,7 @@ fn find_stride(
     rid: FlowRegionId,
     body: FlowRegionRow,
     regions: Slice<FlowRegionId>,
+    arch: TargetArch,
 ) -> ?Stride
 where
     A: Type,
@@ -212,7 +318,7 @@ where
         let cur_row? = graph.region_row(cur_rid) else { continue; }
         for j in 0usize..cur_row.nodes.len_usize() {
             let id = FlowNodeId.new(graph.extra_word(cur_row.nodes.start_usize() + j)?)?;
-            let scaled? = scaled_index(graph, id) else { continue; }
+            let scaled? = scaled_index(graph, id, regions, arch) else { continue; }
             let index = scaled.index;
             let scale = scaled.scale;
             for k in 0usize..body.args.len_usize() {
@@ -273,6 +379,7 @@ fn reduce_one(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     owner: FlowNodeId,
     remaps: *Vec<ValRemapPair, .A = A, .allocator = alloc>,
+    arch: TargetArch,
 ) -> ![AllocErr, FlowErr] usize
 where
     A: Type,
@@ -292,7 +399,7 @@ where
         or packet.val_in.len() != body.args.len();
     var regions = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
     collect_loop_branch_regions(graph, rid, regions.ref, 0usize)!;
-    let stride? = find_stride(graph, rid, body, regions.as_slice()) else { return 0usize; }
+    let stride? = find_stride(graph, rid, body, regions.as_slice(), arch) else { return 0usize; }
     let offset = graph.alloc_region_arg_val().ok_or(AllocErr.InvalidLayout)!;
     var hits = 0usize;
     for ri in 0usize..regions.len() {
@@ -301,7 +408,7 @@ where
         var cur_changed = false;
         for j in 0usize..cur_row.nodes.len_usize() {
             let id = FlowNodeId.new(graph.extra_word(cur_row.nodes.start_usize() + j).unwrap()).unwrap();
-            let scaled? = scaled_index(graph, id) else { continue; }
+            let scaled? = scaled_index(graph, id, regions.as_slice(), arch) else { continue; }
             continue while scaled.index != stride.index or scaled.scale != stride.bytes;
             var row = graph.hot_row(id).unwrap();
             if row.op == .int_binary {
@@ -408,7 +515,7 @@ where
     hits
 }
 
-fn reduce_all(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] usize
+fn reduce_all(graph: *FlowGraph<.A = A, .allocator = alloc>, arch: TargetArch) -> ![AllocErr, FlowErr] usize
 where
     A: Type,
     requires A :- Allocator,
@@ -420,9 +527,9 @@ where
     for i in 0usize..end {
         let loop_id = FlowNodeId.from_index(i).unwrap();
 
-        -- Allow up to 2 distinct non-SIB strides per loop while carried args stay <= 6.
+        -- Allow up to 2 distinct non-native strides per loop while carried args stay <= 6.
         for _stride_round in 0usize..2usize {
-            let hits = reduce_one(graph, loop_id, remaps.ref)!;
+            let hits = reduce_one(graph, loop_id, remaps.ref, arch)!;
             break while hits == 0usize;
             count += hits;
         }
@@ -436,7 +543,10 @@ where
     count
 }
 
-pub fn try_reduce_loop_strides(graph: *FlowGraph<.A = A, .allocator = alloc>) -> ![AllocErr, FlowErr] usize
+pub fn try_reduce_loop_strides(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    .arch: TargetArch = .x86_64,
+) -> ![AllocErr, FlowErr] usize
 where
     A: Type,
     requires A :- Allocator,
@@ -444,7 +554,7 @@ where
     outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
-    let res = reduce_all(graph);
+    let res = reduce_all(graph, arch);
     res match {
         report! => {
             let vres = verify_flow_graph(graph);
@@ -468,6 +578,7 @@ where
 
 pub fn reduce_loop_strides(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
+    .arch: TargetArch = .x86_64,
 ) -> !DecideAllocErr(alloc) !FlowErr usize
 where
     A: Type,
@@ -475,5 +586,264 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    deliver_domain_alloc<alloc>(FlowErr, try_reduce_loop_strides(graph))
+    deliver_domain_alloc<alloc>(FlowErr, try_reduce_loop_strides(graph, .arch = arch))
+}
+
+test stride_scale_legality_and_arm64_vs_x86_lsr {
+    -- Policy flags: ARM64 supports pre/post-index addressing; x86-64 does not.
+    std.panic.assert(not StrideAddrPolicy.X86_64.supports_pre_post_index);
+    std.panic.assert(StrideAddrPolicy.AARCH64.supports_pre_post_index);
+    std.panic.assert_eq(StrideAddrPolicy.for_target(TargetSpec.aarch64_linux_gnu()), StrideAddrPolicy.AARCH64);
+
+    -- x86-64 SIB: {1, 2, 4, 8} legal for ANY access width; 16 is illegal.
+    std.panic.assert(is_legal_addr_scale(.x86_64, 4u32, 1u32));
+    std.panic.assert(is_legal_addr_scale(.x86_64, 8u32, 1u32));
+    std.panic.assert(not is_legal_addr_scale(.x86_64, 16u32, 16u32));
+
+    -- AArch64: ONLY {1} or {1, access_bytes} for 2/4/8/16B!
+    std.panic.assert(is_legal_addr_scale(.aarch64, 1u32, 1u32));
+    std.panic.assert(not is_legal_addr_scale(.aarch64, 2u32, 1u32));
+    std.panic.assert(not is_legal_addr_scale(.aarch64, 4u32, 1u32));
+    std.panic.assert(not is_legal_addr_scale(.aarch64, 8u32, 1u32));
+    std.panic.assert(is_legal_addr_scale(.aarch64, 2u32, 2u32));
+    std.panic.assert(not is_legal_addr_scale(.aarch64, 4u32, 2u32));
+    std.panic.assert(is_legal_addr_scale(.aarch64, 4u32, 4u32));
+    std.panic.assert(not is_legal_addr_scale(.aarch64, 8u32, 4u32));
+    std.panic.assert(is_legal_addr_scale(.aarch64, 8u32, 8u32));
+    std.panic.assert(is_legal_addr_scale(.aarch64, 16u32, 16u32));
+    std.panic.assert(not is_legal_addr_scale(.aarch64, 16u32, 8u32));
+
+    -- Helper to construct a theta_loop with `ptr_elem(base, i, scale)` used by a `load_bytes` access.
+    var pool = luna_pool.SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let bool_ty = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let key = luna_iir.PhysicalCodegenKey {
+        decl: luna_base.DeclId.new(41u32).unwrap(),
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: .zero_default_alloc,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();
+
+    -- Case A: 1B load with scale=4 -> x86-64 skips (native SIB); ARM64 reduces (illegal LDRB LSL #2)!
+    for pass in 0usize..2usize {
+        let is_case_b = pass == 1usize;
+        let scale = if is_case_b { 16u32 } else { 4u32 }
+        let access_w = if is_case_b { 16u32 } else { 1u32 }
+        for arch_idx in 0usize..2usize {
+            let arch = if arch_idx == 0usize { TargetArch.x86_64 } else { TargetArch.aarch64 }
+            var g = FlowGraph.new(key, luna_base.SymId.empty);
+            let base_arg = g.alloc_region_arg_val().unwrap();
+            let init_i = g.alloc_region_arg_val().unwrap();
+            let root =
+                g
+                    .append_region(
+                        FlowRegionRow {
+                            kind: .fn_region,
+                            purity_bound: .p1,
+                            owner_node: null,
+                            parent: null,
+                            args: g.push_extra_words([base_arg.raw_u32(), init_i.raw_u32()].as_slice()),
+                            results: ExtraSlice.EMPTY,
+                            state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                            state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                            nodes: ExtraSlice.EMPTY,
+                        },
+                    );
+            g.root_region = root;
+
+            let iv_arg = g.alloc_region_arg_val().unwrap();
+            let body_rid =
+                g
+                    .append_region(
+                        FlowRegionRow {
+                            kind: .theta,
+                            purity_bound: .p1,
+                            owner_node: null,
+                            parent: root,
+                            args: g.push_extra_words([iv_arg.raw_u32()].as_slice()),
+                            results: ExtraSlice.EMPTY,
+                            state_in: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                            state_out: g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice()),
+                            nodes: ExtraSlice.EMPTY,
+                        },
+                    );
+            let empty_st = Slice<StateChainId>.empty();
+            let io_st = [StateChainId.root_io];
+            let ptr_data =
+                g
+                    .encode_packet(
+                        [base_arg, iv_arg].as_slice(),
+                        empty_st,
+                        [u64_ty].as_slice(),
+                        empty_st,
+                        [scale, 0u32].as_slice(),
+                    );
+            let ptr_nid =
+                g
+                    .append_node(
+                        graph.FlowNodeHotRow {
+                            op: .ptr_elem,
+                            flags: ops.FlowNodeFlags.PURE_PACKET,
+                            region: body_rid,
+                            result_ty: u64_ty,
+                            data: ptr_data,
+                        },
+                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        luna_pool.RuntimeEnvId.empty,
+                    );
+            let ptr_val = FlowValId.out_at(ptr_nid.raw_u32()).unwrap();
+            let load_nid = if is_case_b {
+                let sdata =
+                    g
+                        .encode_packet(
+                            [ptr_val].as_slice(),
+                            io_st.as_slice(),
+                            [u64_ty].as_slice(),
+                            io_st.as_slice(),
+                            [ops.SimdMemMode.loadu.code(), access_w, 0u32].as_slice(),
+                        );
+                g
+                    .append_node(
+                        graph.FlowNodeHotRow {
+                            op: .simd_mem,
+                            flags: ops.FlowNodeFlags.STATEFUL_PACKET,
+                            region: body_rid,
+                            result_ty: u64_ty,
+                            data: sdata,
+                        },
+                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        luna_pool.RuntimeEnvId.empty,
+                    )
+            } else {
+                let ldata =
+                    g
+                        .encode_packet(
+                            [ptr_val].as_slice(),
+                            io_st.as_slice(),
+                            [u64_ty].as_slice(),
+                            io_st.as_slice(),
+                            [0u32, access_w].as_slice(),
+                        );
+                g
+                    .append_node(
+                        graph.FlowNodeHotRow {
+                            op: .mem_load,
+                            flags: ops.FlowNodeFlags.STATEFUL_PACKET,
+                            region: body_rid,
+                            result_ty: u64_ty,
+                            data: ldata,
+                        },
+                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        luna_pool.RuntimeEnvId.empty,
+                    )
+            }
+            let one_nid =
+                g
+                    .append_node(
+                        graph.FlowNodeHotRow {
+                            op: .const_int,
+                            flags: ops.FlowNodeFlags.PURE_INLINE,
+                            region: body_rid,
+                            result_ty: u64_ty,
+                            data: 1u64,
+                        },
+                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        luna_pool.RuntimeEnvId.empty,
+                    );
+            let one_val = FlowValId.out_at(one_nid.raw_u32()).unwrap();
+            let next_data =
+                g
+                    .encode_packet(
+                        [iv_arg, one_val].as_slice(),
+                        empty_st,
+                        [u64_ty].as_slice(),
+                        empty_st,
+                        [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+                    );
+            let next_nid =
+                g
+                    .append_node(
+                        graph.FlowNodeHotRow {
+                            op: .int_binary,
+                            flags: ops.FlowNodeFlags.PURE_PACKET,
+                            region: body_rid,
+                            result_ty: u64_ty,
+                            data: next_data,
+                        },
+                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        luna_pool.RuntimeEnvId.empty,
+                    );
+            let next_val = FlowValId.out_at(next_nid.raw_u32()).unwrap();
+            let cond_nid =
+                g
+                    .append_node(
+                        graph.FlowNodeHotRow {
+                            op: .const_int,
+                            flags: ops.FlowNodeFlags.PURE_INLINE,
+                            region: body_rid,
+                            result_ty: bool_ty,
+                            data: 0u64,
+                        },
+                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        luna_pool.RuntimeEnvId.empty,
+                    );
+            let cond_val = FlowValId.out_at(cond_nid.raw_u32()).unwrap();
+            let theta_data =
+                g
+                    .encode_packet(
+                        [init_i].as_slice(),
+                        io_st.as_slice(),
+                        [u64_ty].as_slice(),
+                        io_st.as_slice(),
+                        [body_rid.raw_u32()].as_slice(),
+                    );
+            let theta_nid =
+                g
+                    .append_node(
+                        graph.FlowNodeHotRow {
+                            op: .theta_loop,
+                            flags: ops.FlowNodeFlags.STATEFUL_PACKET,
+                            region: root,
+                            result_ty: u64_ty,
+                            data: theta_data,
+                        },
+                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        luna_pool.RuntimeEnvId.empty,
+                    );
+            var brow = g.region_row(body_rid).unwrap();
+            brow.owner_node = theta_nid;
+            brow.results = g.push_extra_words([cond_val.raw_u32(), next_val.raw_u32()].as_slice());
+            brow.nodes =
+                g
+                    .push_extra_words(
+                        [
+                            ptr_nid.raw_u32(),
+                            load_nid.raw_u32(),
+                            one_nid.raw_u32(),
+                            next_nid.raw_u32(),
+                            cond_nid.raw_u32(),
+                        ].as_slice(),
+                    );
+            g.try_update_region_row(body_rid, brow)! {
+                _ => std.panic.panic("update body failed"),
+            }
+            var rrow = g.region_row(root).unwrap();
+            rrow.nodes = g.push_extra_words([theta_nid.raw_u32()].as_slice());
+            g.try_update_region_row(root, rrow)! {
+                _ => std.panic.panic("update root failed"),
+            }
+
+            let hits = reduce_loop_strides(g.ref, .arch = arch).unwrap();
+            if not is_case_b {
+                -- Case A (1B load, scale=4): x86-64 skips (0), ARM64 reduces (1)!
+                let expected = if arch == .aarch64 { 1usize } else { 0usize }
+                std.panic.assert_eq(hits, expected);
+            } else {
+                -- Case B (16B simd_mem, scale=16): x86-64 reduces (1), ARM64 skips (0)!
+                let expected = if arch == .aarch64 { 0usize } else { 1usize }
+                std.panic.assert_eq(hits, expected);
+            }
+        }
+    }
 }

@@ -1171,7 +1171,7 @@ where
     added
 }
 
--- DR-0017 守卫：对称匹配 BMI1 `blsr` (`x & (x-1)`) 与 `andn` (`x & ~y`, `x & (y ^ all_ones)`)
+-- DR-0017 守卫：对称匹配 BMI1 `blsr` (`x & (x-1)`) 与 BMI1/AArch64 `andn`/`bic` (`x & ~y`, `x & (y ^ all_ones)`)
 fn try_saturate_bmi1_and_side(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     pc: EClassId,
@@ -1180,6 +1180,7 @@ fn try_saturate_bmi1_and_side(
     other_app: AppliedId,
     side_root: EClassId,
     all_ones: ?u64,
+    allow_blsr: bool,
 ) -> ![AllocErr, EGraphErr] u32
 where
     A: Type,
@@ -1201,7 +1202,7 @@ where
             continue;
         }
         let sr_c? = snr.rhs_class else { continue; }
-        if snr.sub_op.code() == AeSubOp.int_sub.code() {
+        if allow_blsr and snr.sub_op.code() == AeSubOp.int_sub.code() {
             continue while eg.find(sl_c).raw_u32() != other_app.class_id.raw_u32()
                 or class_const_val(eg, sr_c) != 1u64;
             let blsr_app = try_add_pure_unary(eg, .bit_blsr, ty, other_app)!;
@@ -1264,14 +1265,15 @@ where
                 added += try_union_if_distinct(eg, pc, p_app, other_app)!;
             }
         }
-        if budget.active_features.bmi1 {
+        if budget.active_features.bmi1 or budget.active_features.neon {
             added += try_saturate_bmi1_bextr(eg, pc, p_app, row.ty, other_root, mask_c)!;
         }
     }
-    if budget.active_features.bmi1 {
+    if budget.active_features.bmi1 or budget.active_features.neon {
         let all_ones = type_all_ones_mask(row.ty);
-        added += try_saturate_bmi1_and_side(eg, pc, p_app, row.ty, l_app, r_root, all_ones)!;
-        added += try_saturate_bmi1_and_side(eg, pc, p_app, row.ty, r_app, l_root, all_ones)!;
+        let allow_blsr = budget.active_features.bmi1;
+        added += try_saturate_bmi1_and_side(eg, pc, p_app, row.ty, l_app, r_root, all_ones, allow_blsr)!;
+        added += try_saturate_bmi1_and_side(eg, pc, p_app, row.ty, r_app, l_root, all_ones, allow_blsr)!;
     }
     added
 }

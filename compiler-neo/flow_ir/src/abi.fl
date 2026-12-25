@@ -1,0 +1,1054 @@
+{-
+    `luna_flow_ir.abi` — Multi-architecture C-ABI classification (`sysv64`,
+    `aapcs64`, `darwin_aapcs64`), explicit `sret` call metadata (`CallAbiAttr`),
+    AAPCS64 HFA/HVA classification, caller-copy aggregate rules, and `va_list`
+    layout descriptors.
+
+    Design invariants:
+    - Decouples `sret` from ordinary `arg[0]` at the `FlowIR` level:
+      * SysV64 (`x86_64`) maps `sret` to `rdi` (shifting GP args to `rsi..r9`)
+        and returns the `sret` pointer in `rax`;
+      * AAPCS64 / Darwin AAPCS64 (`aarch64`) maps `sret` to dedicated `x8`
+        without shifting `x0..x7` and without returning `sret` in `x0`.
+    - Strictly separates GP (`rdi..r9` / `x0..x7`) and FP/SIMD (`xmm0..xmm7` /
+      `v0..v7`) register classes so `f16`/`bf16`/`f32`/`f64`/NEON vectors are
+      never stuffed into GP registers for C ABI calls.
+    - Classifies AAPCS64 Homogeneous Floating-point Aggregates (HFA) and
+      Homogeneous Short-Vector Aggregates (HVA) of 1..4 elements directly into
+      consecutive `v0..v3` / `v0..v7` registers even when total size is 16B..64B.
+-}
+use builtin.math.{bit_and, bit_or}
+use ids.FlowValId;
+use luna_base.TargetSpec;
+use ops.{FLOW_RET_ABI_HFA, FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub enum TargetArch {
+    x86_64,
+    aarch64,
+    wasm32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for TargetArch;
+
+unsafe impl Send for TargetArch {}
+
+unsafe impl Sync for TargetArch {}
+
+impl TargetArch {
+    pub pure fn from_target_spec(target: TargetSpec) -> Self {
+        target.arch match {
+            .aarch64 => .aarch64,
+            .wasm32 or .wasm64 => .wasm32,
+            _ => .x86_64,
+        }
+    }
+
+    pub pure fn is_x86_64(self) -> bool = self == .x86_64;
+
+    pub pure fn is_aarch64(self) -> bool = self == .aarch64;
+
+    pub pure fn is_wasm32(self) -> bool = self == .wasm32;
+
+    pub pure fn default_c_abi(self, .is_darwin: bool = false) -> CAbiKind {
+        self match {
+            .aarch64 => if is_darwin { .darwin_aapcs64 } else { .aapcs64 },
+            _ => .sysv64,
+        }
+    }
+}
+
+pub enum CAbiKind {
+    sysv64,
+    aapcs64,
+    darwin_aapcs64,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for CAbiKind;
+
+unsafe impl Send for CAbiKind {}
+
+unsafe impl Sync for CAbiKind {}
+
+pub enum AbiRegClass {
+    gpr,
+    fpr_simd,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for AbiRegClass;
+
+unsafe impl Send for AbiRegClass {}
+
+unsafe impl Sync for AbiRegClass {}
+
+pub struct AbiTargetRegs {
+    pub gp_arg_count: u8,
+    pub fp_arg_count: u8,
+    pub gp_ret_count: u8,
+    pub fp_ret_count: u8,
+    pub sret_uses_gp_arg0: bool,
+    pub sret_reg_id: u8,
+    pub sret_returned_in_ret0: bool,
+    pub stack_align_bytes: u8,
+    pub red_zone_bytes: u16,
+    pub stack_subword_packed: bool,
+    pub variadic_anon_on_stack: bool,
+}
+
+derive Clone, Copy, Eq, Debug for AbiTargetRegs;
+
+unsafe impl Send for AbiTargetRegs {}
+
+unsafe impl Sync for AbiTargetRegs {}
+
+pub struct VaListLayout {
+    pub abi: CAbiKind,
+    pub size_bytes: u32,
+    pub align_bytes: u32,
+    pub is_pointer: bool,
+    pub anon_args_on_stack_only: bool,
+    pub gp_save_area_bytes: u32,
+    pub fp_save_area_bytes: u32,
+}
+
+derive Clone, Copy, Eq, Debug for VaListLayout;
+
+unsafe impl Send for VaListLayout {}
+
+unsafe impl Sync for VaListLayout {}
+
+impl VaListLayout {
+    pub pure fn for_abi(abi: CAbiKind) -> Self {
+        abi match {
+            -- System V AMD64: struct __va_list_tag[1] (24 bytes, align 8)
+            .sysv64 =>
+                Self {
+                    abi: .sysv64,
+                    size_bytes: 24u32,
+                    align_bytes: 8u32,
+                    is_pointer: false,
+                    anon_args_on_stack_only: false,
+                    gp_save_area_bytes: 48u32,
+                    fp_save_area_bytes: 128u32,
+                },
+            -- Linux / ELF AAPCS64: struct __va_list (32 bytes, align 8)
+            .aapcs64 =>
+                Self {
+                    abi: .aapcs64,
+                    size_bytes: 32u32,
+                    align_bytes: 8u32,
+                    is_pointer: false,
+                    anon_args_on_stack_only: false,
+                    gp_save_area_bytes: 64u32,
+                    fp_save_area_bytes: 128u32,
+                },
+            -- Apple Darwin AAPCS64: char* (8 bytes, align 8; anonymous variadic args on stack)
+            .darwin_aapcs64 =>
+                Self {
+                    abi: .darwin_aapcs64,
+                    size_bytes: 8u32,
+                    align_bytes: 8u32,
+                    is_pointer: true,
+                    anon_args_on_stack_only: true,
+                    gp_save_area_bytes: 0u32,
+                    fp_save_area_bytes: 0u32,
+                },
+        }
+    }
+
+    pub pure fn for_target(target: TargetSpec) -> Self = Self.for_abi(CAbiKind.from_target_spec(target));
+}
+
+impl CAbiKind {
+    pub pure fn from_target_spec(target: TargetSpec) -> Self {
+        when {
+            target.arch == .aarch64 and target.os == .macos => .darwin_aapcs64,
+            target.arch == .aarch64 => .aapcs64,
+            else => .sysv64,
+        }
+    }
+
+    pub pure fn arch(self) -> TargetArch {
+        self match {
+            .sysv64 => .x86_64,
+            .aapcs64 or .darwin_aapcs64 => .aarch64,
+        }
+    }
+
+    pub pure fn regs(self) -> AbiTargetRegs {
+        self match {
+            -- SysV64: rdi(7), rsi(6), rdx(2), rcx(1), r8(8), r9(9); xmm0..xmm7; sret in rdi & returned in rax
+            .sysv64 =>
+                AbiTargetRegs {
+                    gp_arg_count: 6u8,
+                    fp_arg_count: 8u8,
+                    gp_ret_count: 2u8,
+                    fp_ret_count: 2u8,
+                    sret_uses_gp_arg0: true,
+                    sret_reg_id: 7u8,
+                    sret_returned_in_ret0: true,
+                    stack_align_bytes: 16u8,
+                    red_zone_bytes: 128u16,
+                    stack_subword_packed: false,
+                    variadic_anon_on_stack: false,
+                },
+            -- Linux AAPCS64: x0..x7, v0..v7, sret in x8 (does not shift x0..x7, not returned in x0)
+            .aapcs64 =>
+                AbiTargetRegs {
+                    gp_arg_count: 8u8,
+                    fp_arg_count: 8u8,
+                    gp_ret_count: 2u8,
+                    fp_ret_count: 4u8,
+                    sret_uses_gp_arg0: false,
+                    sret_reg_id: 8u8,
+                    sret_returned_in_ret0: false,
+                    stack_align_bytes: 16u8,
+                    red_zone_bytes: 0u16,
+                    stack_subword_packed: false,
+                    variadic_anon_on_stack: false,
+                },
+            -- Darwin AAPCS64: same register assignment + 128B red zone + packed stack subwords + stack variadics
+            .darwin_aapcs64 =>
+                AbiTargetRegs {
+                    gp_arg_count: 8u8,
+                    fp_arg_count: 8u8,
+                    gp_ret_count: 2u8,
+                    fp_ret_count: 4u8,
+                    sret_uses_gp_arg0: false,
+                    sret_reg_id: 8u8,
+                    sret_returned_in_ret0: false,
+                    stack_align_bytes: 16u8,
+                    red_zone_bytes: 128u16,
+                    stack_subword_packed: true,
+                    variadic_anon_on_stack: true,
+                },
+        }
+    }
+
+    pub pure fn va_list_layout(self) -> VaListLayout = VaListLayout.for_abi(self);
+}
+
+pub enum AbiHfaElemKind {
+    f16,
+    bf16,
+    f32,
+    f64,
+    vec64,
+    vec128,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for AbiHfaElemKind;
+
+unsafe impl Send for AbiHfaElemKind {}
+
+unsafe impl Sync for AbiHfaElemKind {}
+
+impl AbiHfaElemKind {
+    pub pure fn size_bytes(self) -> u32 {
+        self match {
+            .f16 or .bf16 => 2u32,
+            .f32 => 4u32,
+            .f64 or .vec64 => 8u32,
+            .vec128 => 16u32,
+        }
+    }
+
+    pub pure fn is_vector(self) -> bool = self matches .vec64 or .vec128;
+}
+
+pub enum AbiScalarKind {
+    int_u8,
+    int_i8,
+    int_u16,
+    int_i16,
+    int_u32,
+    int_i32,
+    int_u64,
+    int_i64,
+    int_u128,
+    int_i128,
+    ptr,
+    float_f16,
+    float_bf16,
+    float_f32,
+    float_f64,
+    vec_64,
+    vec_128,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for AbiScalarKind;
+
+unsafe impl Send for AbiScalarKind {}
+
+unsafe impl Sync for AbiScalarKind {}
+
+impl AbiScalarKind {
+    pub pure fn size_bytes(self) -> u32 {
+        self match {
+            .int_u8 or .int_i8 => 1u32,
+            .int_u16 or .int_i16 or .float_f16 or .float_bf16 => 2u32,
+            .int_u32 or .int_i32 or .float_f32 => 4u32,
+            .int_u64 or .int_i64 or .ptr or .float_f64 or .vec_64 => 8u32,
+            .int_u128 or .int_i128 or .vec_128 => 16u32,
+        }
+    }
+
+    pub pure fn align_bytes(self) -> u32 = self.size_bytes();
+
+    pub pure fn reg_class(self) -> AbiRegClass {
+        self match {
+            .float_f16
+            or .float_bf16
+            or .float_f32
+            or .float_f64
+            or .vec_64
+            or .vec_128 => .fpr_simd,
+            _ => .gpr,
+        }
+    }
+
+    pub pure fn hfa_elem_kind(self) -> ?AbiHfaElemKind {
+        self match {
+            .float_f16 => .f16,
+            .float_bf16 => .bf16,
+            .float_f32 => .f32,
+            .float_f64 => .f64,
+            .vec_64 => .vec64,
+            .vec_128 => .vec128,
+            _ => null,
+        }
+    }
+}
+
+pub struct AbiFieldLeaf {
+    pub offset: u32,
+    pub scalar: AbiScalarKind,
+}
+
+derive Clone, Copy, Eq, Debug for AbiFieldLeaf;
+
+unsafe impl Send for AbiFieldLeaf {}
+
+unsafe impl Sync for AbiFieldLeaf {}
+
+pub struct AbiHfaInfo {
+    pub elem: AbiHfaElemKind,
+    pub count: u8,
+    pub total_bytes: u32,
+}
+
+derive Clone, Copy, Eq, Debug for AbiHfaInfo;
+
+unsafe impl Send for AbiHfaInfo {}
+
+unsafe impl Sync for AbiHfaInfo {}
+
+-- AAPCS64 §5.9.5.1 / §5.9.5.2 Homogeneous Floating-point / Short-Vector Aggregate (HFA / HVA).
+-- Returns `AbiHfaInfo` when 1..=4 contiguous homogeneous FP/SIMD leaves completely cover `size`
+-- bytes with zero internal or trailing padding (allowing 16B..64B aggregates in `v0..v3`).
+pub fn classify_aapcs64_hfa(size: u32, leaves: Slice<AbiFieldLeaf>) -> ?AbiHfaInfo {
+    let n = leaves.len();
+    return null while size == 0u32 or n == 0usize or n > 4usize;
+    let first = leaves[0usize].*;
+    let elem = first.scalar.hfa_elem_kind()?;
+    let stride = elem.size_bytes();
+    return null while stride.checked_mul(n.as(u32)) != size;
+    for i in 0usize..n {
+        let leaf = leaves[i].*;
+        let k = leaf.scalar.hfa_elem_kind()?;
+        return null while k != elem;
+        let expected_off = stride.checked_mul(i.as(u32))?;
+        return null while leaf.offset != expected_off;
+    }
+    AbiHfaInfo { elem: elem, count: n.as(u8), total_bytes: size }
+}
+
+pub struct AbiTypeDesc {
+    pub size: u32,
+    pub align: u32,
+    pub is_aggregate: bool,
+    pub scalar: ?AbiScalarKind,
+}
+
+derive Clone, Copy, Eq, Debug for AbiTypeDesc;
+
+unsafe impl Send for AbiTypeDesc {}
+
+unsafe impl Sync for AbiTypeDesc {}
+
+impl AbiTypeDesc {
+    pub pure fn zst() -> Self = Self { size: 0u32, align: 1u32, is_aggregate: false, scalar: null }
+
+    pub pure fn scalar_of(kind: AbiScalarKind) -> Self {
+        Self {
+            size: kind.size_bytes(),
+            align: kind.align_bytes(),
+            is_aggregate: false,
+            scalar: kind,
+        }
+    }
+
+    pub pure fn aggregate(size: u32, align: u32) -> Self {
+        Self { size: size, align: align, is_aggregate: true, scalar: null }
+    }
+}
+
+pub enum AbiPassMode {
+    ignore_zst,
+    direct_gpr { first_reg: u8, reg_count: u8 },
+    direct_fpr { elem: AbiHfaElemKind, first_reg: u8, reg_count: u8 },
+    direct_mixed_sysv { lo_is_fp: bool, hi_is_fp: bool, gp_reg: u8, fp_reg: u8 },
+    indirect_sret { sret_reg_id: u8, shifts_gp_args: bool, returned_in_ret0: bool, size: u32, align: u32 },
+    indirect_caller_copy { ptr_in_gp_reg: ?u8, stack_offset: u32, copy_size: u32, copy_align: u32 },
+    indirect_byval_stack { stack_offset: u32, size: u32, align: u32 },
+    stack_direct { stack_offset: u32, size: u32, align: u32 },
+}
+
+derive Clone, Copy, Eq, Debug for AbiPassMode;
+
+unsafe impl Send for AbiPassMode {}
+
+unsafe impl Sync for AbiPassMode {}
+
+-- Explicit call-site ABI descriptor extracted from a FlowIR call node (`apply_direct`,
+-- `apply_indirect`, `apply_dyn`). Decouples the `sret` port from user argument slot 0 so
+-- x86-64 lowers `sret` to `rdi` (shifting GP args) while ARM64 lowers `sret` to `x8`
+-- (leaving `x0..x7` unshifted).
+pub struct CallAbiAttr {
+    pub ret_abi: u32,
+    pub ret_bytes: u32,
+    pub has_sret: bool,
+    pub sret_arg: ?FlowValId,
+    pub callee_val: ?FlowValId,
+    pub user_arg_start: usize,
+    pub user_arg_count: usize,
+    pub explicit_sret_flag: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CallAbiAttr;
+
+unsafe impl Send for CallAbiAttr {}
+
+unsafe impl Sync for CallAbiAttr {}
+
+impl CallAbiAttr {
+    pub pure fn is_hfa_return(self) -> bool = self.ret_abi == FLOW_RET_ABI_HFA;
+
+    pub pure fn is_pair16_return(self) -> bool = self.ret_abi == FLOW_RET_ABI_PAIR16;
+
+    pub pure fn is_scalar_return(self) -> bool = self.ret_abi == FLOW_RET_ABI_SCALAR;
+
+    pub pure fn is_sret_return(self) -> bool = self.has_sret or self.ret_abi == FLOW_RET_ABI_SRET;
+}
+
+pure fn align_up_u32(val: u32, align: u32) -> u32 {
+    let a = if align == 0u32 { 1u32 } else { align }
+    let rem = val % a;
+    if rem == 0u32 { val } else { val + (a - rem) }
+}
+
+-- Classify SysV64 eightbytes `[0..8)` (bit 0) and `[8..16)` (bit 1).
+-- Returns `(unaligned, fp_mask, int_mask)` where INTEGER dominates SSE per eightbyte.
+fn classify_sysv_eightbytes(size: u32, leaves: Slice<AbiFieldLeaf>) -> Tuple<bool, u8, u8> {
+    var unaligned = false;
+    var fp_mask: u8 = 0u8;
+    var int_mask: u8 = 0u8;
+    for i in 0usize..leaves.len() {
+        let leaf = leaves[i].*;
+        let lsize = leaf.scalar.size_bytes();
+        let lalign = leaf.scalar.align_bytes();
+        if lalign > 1u32 and leaf.offset % lalign != 0u32 {
+            unaligned = true;
+        }
+        let start_eb = leaf.offset / 8u32;
+        let end_eb = (leaf.offset + lsize + 7u32) / 8u32;
+        for eb in start_eb..end_eb {
+            continue while eb >= 2u32;
+            let bit = 1u8.wrapping_shl(eb);
+            if leaf.scalar.reg_class() == .fpr_simd {
+                fp_mask = bit_or(fp_mask, bit);
+            } else {
+                int_mask = bit_or(int_mask, bit);
+            }
+        }
+    }
+    -- Fallback when no leaves were provided for a <=16B aggregate: treat eightbytes as INTEGER.
+    if leaves.is_empty() and size > 0u32 {
+        int_mask = if size <= 8u32 { 1u8 } else { 3u8 }
+    }
+    let eff_fp = bit_and(fp_mask, builtin.math.bit_xor(int_mask, 3u8));
+    (unaligned, eff_fp, int_mask)
+}
+
+pub struct CallAbiClassifier {
+    pub abi: CAbiKind,
+    pub next_gp: u8,
+    pub next_fp: u8,
+    pub stack_offset: u32,
+    pub has_sret: bool,
+    pub sret_reg_id: ?u8,
+}
+
+derive Clone, Copy, Eq, Debug for CallAbiClassifier;
+
+unsafe impl Send for CallAbiClassifier {}
+
+unsafe impl Sync for CallAbiClassifier {}
+
+impl CallAbiClassifier {
+    pub pure fn new(abi: CAbiKind) -> Self {
+        Self {
+            abi: abi,
+            next_gp: 0u8,
+            next_fp: 0u8,
+            stack_offset: 0u32,
+            has_sret: false,
+            sret_reg_id: null,
+        }
+    }
+
+    pub pure fn for_target(target: TargetSpec) -> Self = Self.new(CAbiKind.from_target_spec(target));
+
+    pub pure fn final_stack_bytes(self) -> u32 {
+        let align = self.abi.regs().stack_align_bytes.as(u32);
+        align_up_u32(self.stack_offset, align)
+    }
+
+    fn alloc_stack_slot(*self, size: u32, align: u32, pack_subword: bool) -> u32 {
+        let slot_align = if pack_subword { align.max(1u32) } else { align.max(8u32) }
+        let slot_size = if pack_subword { size.max(1u32) } else { align_up_u32(size.max(1u32), 8u32) }
+        let off = align_up_u32(self.stack_offset.*, slot_align);
+        self.stack_offset.* = off + slot_size;
+        off
+    }
+
+    pub fn classify_return(*self, ty: AbiTypeDesc, leaves: Slice<AbiFieldLeaf>) -> AbiPassMode {
+        return .ignore_zst while ty.size == 0u32;
+        let regs = self.abi.regs();
+
+        -- Non-aggregate scalars use their native register class (never stuff floats into GPRs).
+        if not ty.is_aggregate {
+            if ty.scalar is sk? do {
+                if sk.hfa_elem_kind() is elem? do {
+                    return .direct_fpr { elem: elem, first_reg: 0u8, reg_count: 1u8 }
+                }
+                let count: u8 = if ty.size > 8u32 { 2u8 } else { 1u8 }
+                return .direct_gpr { first_reg: 0u8, reg_count: count }
+            }
+        }
+
+        let abi = self.abi.*;
+        if abi == .aapcs64 or abi == .darwin_aapcs64 {
+            if classify_aapcs64_hfa(ty.size, leaves) is hfa? do {
+                return .direct_fpr { elem: hfa.elem, first_reg: 0u8, reg_count: hfa.count }
+            }
+            if ty.size <= 16u32 {
+                let count: u8 = if ty.size <= 8u32 { 1u8 } else { 2u8 }
+                return .direct_gpr { first_reg: 0u8, reg_count: count }
+            }
+            -- AAPCS64 >16B non-HFA/HVA return: dedicated x8 sret, does NOT shift x0..x7!
+            self.has_sret.* = true;
+            self.sret_reg_id.* = regs.sret_reg_id;
+            return .indirect_sret {
+                sret_reg_id: regs.sret_reg_id,
+                shifts_gp_args: false,
+                returned_in_ret0: false,
+                size: ty.size,
+                align: ty.align,
+            }
+        }
+
+        -- SysV64 aggregate return:
+        let (unaligned, eff_fp, int_mask) = if ty.size <= 16u32 {
+            classify_sysv_eightbytes(ty.size, leaves)
+        } else {
+            (false, 0u8, 0u8)
+        }
+        if ty.size > 16u32 or unaligned {
+            self.has_sret.* = true;
+            self.sret_reg_id.* = regs.sret_reg_id;
+            if regs.sret_uses_gp_arg0 {
+                self.next_gp.* = self.next_gp.* + 1u8;
+            }
+            return .indirect_sret {
+                sret_reg_id: regs.sret_reg_id,
+                shifts_gp_args: true,
+                returned_in_ret0: true,
+                size: ty.size,
+                align: ty.align,
+            }
+        }
+        let need_hi = ty.size > 8u32;
+        let lo_fp = bit_and(eff_fp, 1u8) != 0u8;
+        let hi_fp = need_hi and bit_and(eff_fp, 2u8) != 0u8;
+        let _ = int_mask;
+        when {
+            lo_fp and (not need_hi or hi_fp) =>
+                .direct_fpr {
+                    elem: if ty.size == 4u32 { .f32 } else { .f64 },
+                    first_reg: 0u8,
+                    reg_count: if need_hi { 2u8 } else { 1u8 },
+                },
+            not lo_fp and (not need_hi or not hi_fp) =>
+                .direct_gpr { first_reg: 0u8, reg_count: if need_hi { 2u8 } else { 1u8 } },
+            else => .direct_mixed_sysv { lo_is_fp: lo_fp, hi_is_fp: hi_fp, gp_reg: 0u8, fp_reg: 0u8 },
+        }
+    }
+
+    pub fn classify_param(
+        *self,
+        ty: AbiTypeDesc,
+        leaves: Slice<AbiFieldLeaf>,
+        .is_variadic_anon: bool = false,
+    ) -> AbiPassMode {
+        return .ignore_zst while ty.size == 0u32;
+        let regs = self.abi.regs();
+
+        -- Apple Darwin AAPCS64 passes all anonymous variadic arguments on the stack (8B-aligned slots).
+        if is_variadic_anon and regs.variadic_anon_on_stack {
+            let off = self.alloc_stack_slot(ty.size, ty.align.max(8u32), false);
+            return .stack_direct { stack_offset: off, size: ty.size, align: ty.align.max(8u32) }
+        }
+
+        -- Non-aggregate scalars: strict GP vs FP/SIMD separation.
+        if not ty.is_aggregate {
+            if ty.scalar is sk? do {
+                if sk.hfa_elem_kind() is elem? do {
+                    if self.next_fp.* < regs.fp_arg_count {
+                        let r = self.next_fp.*;
+                        self.next_fp.* = r + 1u8;
+                        return .direct_fpr { elem: elem, first_reg: r, reg_count: 1u8 }
+                    }
+                    let off = self.alloc_stack_slot(ty.size, ty.align, regs.stack_subword_packed);
+                    return .stack_direct { stack_offset: off, size: ty.size, align: ty.align }
+                }
+
+                let need_regs: u8 = if ty.size > 8u32 { 2u8 } else { 1u8 }
+                -- AAPCS64 C.8: 16B-aligned scalar (`i128`/`u128`) rounds NGRN up to an even register.
+                let abi = self.abi.*;
+                var gp_start = self.next_gp.*;
+                if abi == .aapcs64 and need_regs == 2u8 and ty.align >= 16u32 and gp_start % 2u8 != 0u8 {
+                    gp_start += 1u8;
+                }
+                if gp_start + need_regs <= regs.gp_arg_count {
+                    self.next_gp.* = gp_start + need_regs;
+                    return .direct_gpr { first_reg: gp_start, reg_count: need_regs }
+                }
+                if abi == .aapcs64 or abi == .darwin_aapcs64 {
+                    self.next_gp.* = regs.gp_arg_count;
+                }
+                let off = self.alloc_stack_slot(ty.size, ty.align, regs.stack_subword_packed);
+                return .stack_direct { stack_offset: off, size: ty.size, align: ty.align }
+            }
+        }
+
+        -- AAPCS64 & Darwin AAPCS64 aggregates:
+        let abi = self.abi.*;
+        if abi == .aapcs64 or abi == .darwin_aapcs64 {
+            if classify_aapcs64_hfa(ty.size, leaves) is hfa? do {
+                if self.next_fp.* + hfa.count <= regs.fp_arg_count {
+                    let r = self.next_fp.*;
+                    self.next_fp.* = r + hfa.count;
+                    return .direct_fpr { elem: hfa.elem, first_reg: r, reg_count: hfa.count }
+                }
+                -- AAPCS64 C.3: once an HFA/HVA cannot fit in remaining v-regs, mark NSRN = 8 and spill.
+                self.next_fp.* = regs.fp_arg_count;
+                let off = self.alloc_stack_slot(ty.size, ty.align, false);
+                return .stack_direct { stack_offset: off, size: ty.size, align: ty.align }
+            }
+
+            if ty.size <= 16u32 {
+                let need_regs: u8 = if ty.size <= 8u32 { 1u8 } else { 2u8 }
+                var gp_start = self.next_gp.*;
+                if abi == .aapcs64 and ty.align >= 16u32 and gp_start % 2u8 != 0u8 {
+                    gp_start += 1u8;
+                }
+                if gp_start + need_regs <= regs.gp_arg_count {
+                    self.next_gp.* = gp_start + need_regs;
+                    return .direct_gpr { first_reg: gp_start, reg_count: need_regs }
+                }
+                self.next_gp.* = regs.gp_arg_count;
+                let off = self.alloc_stack_slot(ty.size, ty.align, false);
+                return .stack_direct { stack_offset: off, size: ty.size, align: ty.align }
+            }
+
+            -- AAPCS64 B.4 / C.14: >16B non-HFA/HVA composite -> caller copies to stack & passes pointer!
+            if self.next_gp.* < regs.gp_arg_count {
+                let r = self.next_gp.*;
+                self.next_gp.* = r + 1u8;
+                return .indirect_caller_copy {
+                    ptr_in_gp_reg: r,
+                    stack_offset: 0u32,
+                    copy_size: ty.size,
+                    copy_align: ty.align,
+                }
+            }
+            let ptr_off = self.alloc_stack_slot(8u32, 8u32, false);
+            return .indirect_caller_copy {
+                ptr_in_gp_reg: null,
+                stack_offset: ptr_off,
+                copy_size: ty.size,
+                copy_align: ty.align,
+            }
+        }
+
+        -- SysV64 aggregates:
+        let (unaligned, eff_fp, _int_mask) = if ty.size <= 16u32 {
+            classify_sysv_eightbytes(ty.size, leaves)
+        } else {
+            (false, 0u8, 0u8)
+        }
+        if ty.size > 16u32 or unaligned {
+            let off = self.alloc_stack_slot(ty.size, ty.align.max(8u32), false);
+            return .indirect_byval_stack { stack_offset: off, size: ty.size, align: ty.align.max(8u32) }
+        }
+        let need_hi = ty.size > 8u32;
+        let lo_fp = bit_and(eff_fp, 1u8) != 0u8;
+        let hi_fp = need_hi and bit_and(eff_fp, 2u8) != 0u8;
+        let need_gp: u8 = (if not lo_fp { 1u8 } else { 0u8 }) + (if need_hi and not hi_fp { 1u8 } else { 0u8 });
+        let need_fp: u8 = (if lo_fp { 1u8 } else { 0u8 }) + (if hi_fp { 1u8 } else { 0u8 });
+
+        -- SysV64 atomic register reservation: if either class overflows, spill whole struct to stack.
+        if self.next_gp.* + need_gp > regs.gp_arg_count or self.next_fp.* + need_fp > regs.fp_arg_count {
+            let off = self.alloc_stack_slot(ty.size, ty.align.max(8u32), false);
+            return .indirect_byval_stack { stack_offset: off, size: ty.size, align: ty.align.max(8u32) }
+        }
+
+        let gp_r = self.next_gp.*;
+        let fp_r = self.next_fp.*;
+        self.next_gp.* = gp_r + need_gp;
+        self.next_fp.* = fp_r + need_fp;
+        when {
+            need_gp == 0u8 =>
+                .direct_fpr {
+                    elem: if ty.size == 4u32 { .f32 } else { .f64 },
+                    first_reg: fp_r,
+                    reg_count: need_fp,
+                },
+            need_fp == 0u8 => .direct_gpr { first_reg: gp_r, reg_count: need_gp },
+            else => .direct_mixed_sysv { lo_is_fp: lo_fp, hi_is_fp: hi_fp, gp_reg: gp_r, fp_reg: fp_r },
+        }
+    }
+}
+
+-- ── Unit Tests ────────────────────────────────────────────────────────────────
+test c_abi_sret_decoupling_sysv64_vs_aapcs64 {
+    let big_struct = AbiTypeDesc.aggregate(24u32, 8u32);
+    let big_leaves =
+        [
+            AbiFieldLeaf { offset: 0u32, scalar: .int_u64 },
+            AbiFieldLeaf { offset: 8u32, scalar: .int_u64 },
+            AbiFieldLeaf { offset: 16u32, scalar: .int_u64 },
+        ];
+    let i64_ty = AbiTypeDesc.scalar_of(.int_i64);
+    let f64_ty = AbiTypeDesc.scalar_of(.float_f64);
+    let empty_leaves = Slice<AbiFieldLeaf>.empty();
+
+    -- SysV64: sret takes rdi (reg 7), shifts GP args (next_gp -> 1), and returns sret in rax.
+    var sysv = CallAbiClassifier.new(.sysv64);
+    let sysv_ret = sysv.classify_return(big_struct, big_leaves.as_slice());
+    std
+        .panic
+        .assert_eq(
+            sysv_ret,
+            AbiPassMode.indirect_sret {
+                sret_reg_id: 7u8,
+                shifts_gp_args: true,
+                returned_in_ret0: true,
+                size: 24u32,
+                align: 8u32,
+            },
+        );
+    std.panic.assert_eq(sysv.next_gp, 1u8);
+    std
+        .panic
+        .assert_eq(
+            sysv.classify_param(i64_ty, empty_leaves),
+            AbiPassMode.direct_gpr { first_reg: 1u8, reg_count: 1u8 },
+        );
+    std
+        .panic
+        .assert_eq(
+            sysv.classify_param(f64_ty, empty_leaves),
+            AbiPassMode.direct_fpr { elem: .f64, first_reg: 0u8, reg_count: 1u8 },
+        );
+
+    -- AAPCS64: sret takes x8 (reg 8), does NOT shift x0..x7 (next_gp stays 0), and is NOT returned in x0.
+    var arm = CallAbiClassifier.new(.aapcs64);
+    let arm_ret = arm.classify_return(big_struct, big_leaves.as_slice());
+    std
+        .panic
+        .assert_eq(
+            arm_ret,
+            AbiPassMode.indirect_sret {
+                sret_reg_id: 8u8,
+                shifts_gp_args: false,
+                returned_in_ret0: false,
+                size: 24u32,
+                align: 8u32,
+            },
+        );
+    std.panic.assert_eq(arm.next_gp, 0u8);
+    std
+        .panic
+        .assert_eq(
+            arm.classify_param(i64_ty, empty_leaves),
+            AbiPassMode.direct_gpr { first_reg: 0u8, reg_count: 1u8 },
+        );
+    std
+        .panic
+        .assert_eq(
+            arm.classify_param(f64_ty, empty_leaves),
+            AbiPassMode.direct_fpr { elem: .f64, first_reg: 0u8, reg_count: 1u8 },
+        );
+}
+
+test aapcs64_hfa_and_hva_passed_and_returned_in_v0_to_v3 {
+    -- HFA: 4 x f64 = 32B -> returned in v0..v3 on AAPCS64, but sret on SysV64!
+    let mat2x2 = AbiTypeDesc.aggregate(32u32, 8u32);
+    let mat_leaves =
+        [
+            AbiFieldLeaf { offset: 0u32, scalar: .float_f64 },
+            AbiFieldLeaf { offset: 8u32, scalar: .float_f64 },
+            AbiFieldLeaf { offset: 16u32, scalar: .float_f64 },
+            AbiFieldLeaf { offset: 24u32, scalar: .float_f64 },
+        ];
+
+    var arm = CallAbiClassifier.new(.aapcs64);
+    std
+        .panic
+        .assert_eq(
+            arm.classify_return(mat2x2, mat_leaves.as_slice()),
+            AbiPassMode.direct_fpr { elem: .f64, first_reg: 0u8, reg_count: 4u8 },
+        );
+    std.panic.assert(not arm.has_sret);
+    std
+        .panic
+        .assert_eq(
+            arm.classify_param(mat2x2, mat_leaves.as_slice()),
+            AbiPassMode.direct_fpr { elem: .f64, first_reg: 0u8, reg_count: 4u8 },
+        );
+    std
+        .panic
+        .assert_eq(
+            arm.classify_param(mat2x2, mat_leaves.as_slice()),
+            AbiPassMode.direct_fpr { elem: .f64, first_reg: 4u8, reg_count: 4u8 },
+        );
+    -- Third 4xf64 HFA spills to stack and saturates next_fp = 8.
+    std
+        .panic
+        .assert_eq(
+            arm.classify_param(mat2x2, mat_leaves.as_slice()),
+            AbiPassMode.stack_direct { stack_offset: 0u32, size: 32u32, align: 8u32 },
+        );
+    std.panic.assert_eq(arm.next_fp, 8u8);
+
+    -- HVA: 4 x vec128 = 64B -> returned directly in v0..v3 on AAPCS64!
+    let hva64 = AbiTypeDesc.aggregate(64u32, 16u32);
+    let hva_leaves =
+        [
+            AbiFieldLeaf { offset: 0u32, scalar: .vec_128 },
+            AbiFieldLeaf { offset: 16u32, scalar: .vec_128 },
+            AbiFieldLeaf { offset: 32u32, scalar: .vec_128 },
+            AbiFieldLeaf { offset: 48u32, scalar: .vec_128 },
+        ];
+    var arm_hva = CallAbiClassifier.new(.aapcs64);
+    std
+        .panic
+        .assert_eq(
+            arm_hva.classify_return(hva64, hva_leaves.as_slice()),
+            AbiPassMode.direct_fpr { elem: .vec128, first_reg: 0u8, reg_count: 4u8 },
+        );
+
+    -- Non-homogeneous 24B struct (f64 + f64 + u64) is NOT an HFA: caller-copy on param, x8 sret on return.
+    let mixed24 = AbiTypeDesc.aggregate(24u32, 8u32);
+    let mixed_leaves =
+        [
+            AbiFieldLeaf { offset: 0u32, scalar: .float_f64 },
+            AbiFieldLeaf { offset: 8u32, scalar: .float_f64 },
+            AbiFieldLeaf { offset: 16u32, scalar: .int_u64 },
+        ];
+    std.panic.assert(classify_aapcs64_hfa(24u32, mixed_leaves.as_slice()).is_none());
+    var arm_mix = CallAbiClassifier.new(.aapcs64);
+    std
+        .panic
+        .assert_eq(
+            arm_mix.classify_param(mixed24, mixed_leaves.as_slice()),
+            AbiPassMode.indirect_caller_copy {
+                ptr_in_gp_reg: 0u8,
+                stack_offset: 0u32,
+                copy_size: 24u32,
+                copy_align: 8u32,
+            },
+        );
+    std.panic.assert_eq(arm_mix.next_gp, 1u8);
+}
+
+test va_list_layouts_and_darwin_variadic_stack_rule {
+    let sysv_va = VaListLayout.for_target(TargetSpec.host_x86_64_linux());
+    std.panic.assert_eq(sysv_va.size_bytes, 24u32);
+    std.panic.assert(not sysv_va.is_pointer);
+    std.panic.assert(not sysv_va.anon_args_on_stack_only);
+
+    let linux_arm_va = VaListLayout.for_target(TargetSpec.aarch64_linux_gnu());
+    std.panic.assert_eq(linux_arm_va.size_bytes, 32u32);
+    std.panic.assert(not linux_arm_va.is_pointer);
+    std.panic.assert_eq(linux_arm_va.gp_save_area_bytes, 64u32);
+    std.panic.assert_eq(linux_arm_va.fp_save_area_bytes, 128u32);
+
+    let darwin_va = VaListLayout.for_target(TargetSpec.aarch64_apple_darwin());
+    std.panic.assert_eq(darwin_va.size_bytes, 8u32);
+    std.panic.assert(darwin_va.is_pointer);
+    std.panic.assert(darwin_va.anon_args_on_stack_only);
+
+    -- Darwin AAPCS64 anonymous variadic arguments always spill to stack even when x0..x7 are free.
+    var darwin_call = CallAbiClassifier.for_target(TargetSpec.aarch64_apple_darwin());
+    let empty_leaves = Slice<AbiFieldLeaf>.empty();
+    std
+        .panic
+        .assert_eq(
+            darwin_call.classify_param(AbiTypeDesc.scalar_of(.ptr), empty_leaves),
+            AbiPassMode.direct_gpr { first_reg: 0u8, reg_count: 1u8 },
+        );
+    std
+        .panic
+        .assert_eq(
+            darwin_call
+                .classify_param(AbiTypeDesc.scalar_of(.int_i64), empty_leaves, .is_variadic_anon = true),
+            AbiPassMode.stack_direct { stack_offset: 0u32, size: 8u32, align: 8u32 },
+        );
+    std
+        .panic
+        .assert_eq(
+            darwin_call
+                .classify_param(AbiTypeDesc.scalar_of(.float_f64), empty_leaves, .is_variadic_anon = true),
+            AbiPassMode.stack_direct { stack_offset: 8u32, size: 8u32, align: 8u32 },
+        );
+    std.panic.assert_eq(darwin_call.next_gp, 1u8);
+    std.panic.assert_eq(darwin_call.next_fp, 0u8);
+}
+
+test flow_graph_explicit_sret_port_and_lospre_vec_target_configs {
+    var strings = luna_base.StringPool.new();
+    let fn_sym = strings.intern("arm64_sret_callee").unwrap();
+    var pool = luna_pool.SemanticPool.new();
+    let u64_ty = luna_pool.TypeId.from_term(pool.ref, luna_pool.TermId.ty_u64).unwrap();
+    let key = luna_iir.PhysicalCodegenKey {
+        decl: luna_base.DeclId.new(7u32).unwrap(),
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: .zero_default_alloc,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    var g = graph.FlowGraph.new(key, fn_sym);
+    let sret_val = g.alloc_region_arg_val().unwrap();
+    let user_arg0 = g.alloc_region_arg_val().unwrap();
+    let user_arg1 = g.alloc_region_arg_val().unwrap();
+    g.set_sret_param(sret_val, .bytes = 40u32);
+    std.panic.assert(g.has_sret());
+    std.panic.assert_eq(g.sret_param_val().unwrap(), sret_val);
+    std.panic.assert_eq(g.sret_bytes, 40u32);
+
+    let root =
+        g
+            .append_region(
+                graph.FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([user_arg0.raw_u32(), user_arg1.raw_u32()].as_slice()),
+                    results: luna_base.ExtraSlice.EMPTY,
+                    state_in: g.push_extra_words([ids.StateChainId.root_io.raw_u32()].as_slice()),
+                    state_out: g.push_extra_words([ids.StateChainId.root_io.raw_u32()].as_slice()),
+                    nodes: luna_base.ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+
+    -- Emit explicit-sret `apply_direct` call: val_in = [sret_port, user_arg0, user_arg1]
+    let st = [ids.StateChainId.root_io];
+    let call_data =
+        g
+            .encode_packet(
+                [sret_val, user_arg0, user_arg1].as_slice(),
+                st.as_slice(),
+                [u64_ty].as_slice(),
+                st.as_slice(),
+                [99u32, FLOW_RET_ABI_SRET, 40u32].as_slice(),
+            );
+    let call_nid =
+        g
+            .append_node(
+                graph.FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: ops.FlowNodeFlags.STATEFUL_PACKET.with_explicit_sret(true),
+                    region: root,
+                    result_ty: u64_ty,
+                    data: call_data,
+                },
+                graph.FlowNodeColdRow {
+                    span: luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap(),
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                luna_pool.RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes = g.push_extra_words([call_nid.raw_u32()].as_slice());
+    g.try_update_region_row(root, rrow)! {
+        _ => std.panic.panic("try_update_region_row failed"),
+    }
+    verify.verify_flow_graph(g.ref).unwrap();
+
+    let attr = g.call_abi_attr(call_nid).unwrap();
+    std.panic.assert(attr.has_sret);
+    std.panic.assert(attr.explicit_sret_flag);
+    std.panic.assert_eq(attr.sret_arg.unwrap(), sret_val);
+    std.panic.assert_eq(attr.user_arg_start, 1usize);
+    std.panic.assert_eq(attr.user_arg_count, 2usize);
+    std.panic.assert_eq(attr.ret_bytes, 40u32);
+
+    -- Snapshot preserves explicit `sret_param` and `sret_bytes`.
+    let snap = g.try_snapshot().unwrap();
+    std.panic.assert(snap.has_sret());
+    std.panic.assert_eq(snap.sret_param_val().unwrap(), sret_val);
+    std.panic.assert_eq(snap.sret_bytes, 40u32);
+    std.panic.assert_eq(snap.structural_digest(), g.structural_digest());
+
+    -- S-expression dump surfaces `(sret-param ...)` and `(sret-port ...)`.
+    let dumped = display.dump_flow_graph(g.ref, pool.ref, strings.ref);
+    std.panic.assert(dumped.as_str().contains("(sret-param "));
+    std.panic.assert(dumped.as_str().contains("(sret-port "));
+
+    -- Target-parameterized LOSPRE, PRE, and Vectorize configs.
+    let arm_target = TargetSpec.aarch64_linux_gnu();
+    let x86_target = TargetSpec.host_x86_64_linux();
+    let arm_lospre = lospre.LospreConfig.for_target(arm_target);
+    let x86_lospre = lospre.LospreConfig.for_target(x86_target);
+    std.panic.assert_eq(arm_lospre.gpr_budget, 27u16);
+    std.panic.assert_eq(arm_lospre.vec_budget, 30u16);
+    std.panic.assert_eq(x86_lospre.gpr_budget, 13u16);
+    std.panic.assert_eq(x86_lospre.vec_budget, 14u16);
+    std.panic.assert_eq(pre.PreConfig.for_target(arm_target).lospre, lospre.LospreConfig.AARCH64_DEFAULT);
+
+    -- At 20 live GPRs, x86-64 hits spill cost while AArch64 stays in the low-pressure region!
+    let p20 = spl_liveness.PressurePoint { gpr_live: 20u16, vec_live: 0u16 }
+    let cost_x86 = lospre.lifetime_cost_q8(256u32, p20, .gpr, x86_lospre);
+    let cost_arm = lospre.lifetime_cost_q8(256u32, p20, .gpr, arm_lospre);
+    std.panic.assert_eq(cost_x86, lospre.Q8_SPILL_COST);
+    std.panic.assert_eq(cost_arm, lospre.Q8_EPS_BASE);
+
+    -- Target-parameterized VectorizeConfig: AVX2->32B, SSE2->16B, ARM64 NEON->16B (4x unroll, 32 V regs).
+    let vec_avx2 = vectorize.VectorizeConfig.for_target(x86_target, inline_summary.IsaFeatureMask.X86_64_AVX2);
+    let vec_sse2 = vectorize.VectorizeConfig.for_target(x86_target, inline_summary.IsaFeatureMask.X86_64_BASELINE);
+    let vec_neon = vectorize.VectorizeConfig.for_target(arm_target, inline_summary.IsaFeatureMask.AARCH64_BASELINE);
+    std.panic.assert_eq(vec_avx2.width_bytes, 32u32);
+    std.panic.assert_eq(vec_sse2.width_bytes, 16u32);
+    std.panic.assert_eq(vec_neon.width_bytes, 16u32);
+    std.panic.assert_eq(vec_neon.preferred_unroll_factor, 4u8);
+    let neon_pol = vectorize.TargetVecPolicy.for_target(arm_target, inline_summary.IsaFeatureMask.AARCH64_BASELINE);
+    std.panic.assert_eq(neon_pol.vec_reg_count, 32u8);
+    std.panic.assert(neon_pol.has_native_byte_lut);
+}

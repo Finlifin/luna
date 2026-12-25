@@ -57,6 +57,41 @@ unsafe impl Sync for IsaFeatureMask {}
 impl IsaFeatureMask {
     pub const BASELINE: Self = Self { bits: 0u64 }
 
+    -- Bit positions mirror `luna_pipeline.IsaFeatureMask` (`^attrs.packed.bit`).
+    pub const BIT_SSE2: u64 = 0x0000_0001u64;
+    pub const BIT_SSSE3: u64 = 0x0000_0002u64;
+    pub const BIT_SSE4_2: u64 = 0x0000_0004u64;
+    pub const BIT_BMI1: u64 = 0x0000_0080u64;
+    pub const BIT_BMI2: u64 = 0x0000_0100u64;
+    pub const BIT_AVX2: u64 = 0x0000_0200u64;
+    pub const BIT_WASM_SIMD128: u64 = 0x0000_4000u64;
+    pub const BIT_NEON: u64 = 0x0001_0000u64;
+    pub const BIT_LSE: u64 = 0x0002_0000u64;
+    pub const BIT_CRC: u64 = 0x0040_0000u64;
+    pub const BIT_DOTPROD: u64 = 0x0080_0000u64;
+    pub const BIT_SVE: u64 = 0x0800_0000u64;
+    pub const BIT_SVE2: u64 = 0x1000_0000u64;
+
+    pub const X86_64_BASELINE: Self = Self { bits: 0x0000_0001u64 }
+
+    pub const X86_64_AVX2: Self = Self { bits: 0x0000_0207u64 }
+
+    pub const AARCH64_BASELINE: Self = Self { bits: 0x0001_0000u64 }
+
+    pub pure fn has_bits(self, mask: u64) -> bool = bit_and(self.bits, mask) == mask;
+
+    pub pure fn has_sse2(self) -> bool = self.has_bits(Self.BIT_SSE2);
+
+    pub pure fn has_ssse3(self) -> bool = self.has_bits(Self.BIT_SSSE3);
+
+    pub pure fn has_avx2(self) -> bool = self.has_bits(Self.BIT_AVX2);
+
+    pub pure fn has_wasm_simd128(self) -> bool = self.has_bits(Self.BIT_WASM_SIMD128);
+
+    pub pure fn has_neon(self) -> bool = self.has_bits(Self.BIT_NEON);
+
+    pub pure fn has_sve(self) -> bool = self.has_bits(Self.BIT_SVE);
+
     pub pure fn is_subset_of(self, superset: Self) -> bool = bit_and(self.bits, superset.bits) == self.bits;
 }
 

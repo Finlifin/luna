@@ -72,6 +72,14 @@ pub enum AeSubOp {
     float_unary,
     float_binary,
     simd_op,
+    bit_rbit,
+    bit_sbfx,
+    bit_extr,
+    int_madd,
+    int_msub,
+    csinc_select,
+    csinv_select,
+    csneg_select,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AeSubOp;
@@ -182,6 +190,14 @@ impl AeSubOp {
             .float_unary => 41u16,
             .float_binary => 42u16,
             .simd_op => 43u16,
+            .bit_rbit => 44u16,
+            .bit_sbfx => 45u16,
+            .bit_extr => 46u16,
+            .int_madd => 47u16,
+            .int_msub => 48u16,
+            .csinc_select => 49u16,
+            .csinv_select => 50u16,
+            .csneg_select => 51u16,
         }
     }
 
@@ -211,6 +227,12 @@ impl AeSubOp {
             or .bit_blsr
             or .bit_blsi
             or .cmov_select
+            or .csinc_select
+            or .csinv_select
+            or .csneg_select
+            or .bit_rbit
+            or .bit_sbfx
+            or .bit_extr
             or .scalar_cmp
             or .scalar_conv
             or .ptr_field => 2u16,
@@ -222,6 +244,8 @@ impl AeSubOp {
             or .bit_lzcnt
             or .bit_pext
             or .bit_pdep
+            or .int_madd
+            or .int_msub
             or .ptr_elem
             or .simd_op
             or .simd_byte_lut
@@ -1218,13 +1242,14 @@ where
         self.try_append_pure_opt(.bit_and, ty, lhs, mask_c)
     }
 
-    -- DR-0017 守卫：对称匹配 BMI1 blsr (`x & (x - 1)`) 与 andn (`x & ~y`, `x & (y ^ all_ones)`)
+    -- DR-0017 守卫：对称匹配 BMI1 `blsr` (`x & (x - 1)`) 与 BMI1/AArch64 `andn`/`bic` (`x & ~y`, `x & (y ^ all_ones)`)
     fn try_rewrite_bmi1_and_pair(
         *self,
         ty: TypeId,
         other: AeNodeId,
         cand_row: AeNodeHotRow,
         all_ones: ?u64,
+        allow_blsr: bool,
     ) -> ?AeNodeId
     where
         outcomes self.mutate_outcomes(alloc),
@@ -1234,7 +1259,7 @@ where
             return self.try_append_pure_opt(.bit_andn, ty, cl, other);
         }
         let cr? = cand_row.rhs else { return null; }
-        if cand_row.sub_op.code() == AeSubOp.int_sub.code() {
+        if allow_blsr and cand_row.sub_op.code() == AeSubOp.int_sub.code() {
             return null while cl.raw_u32() != other.raw_u32() or self.const_val_of(cr) != 1u64;
             return self.try_append_pure_opt(.bit_blsr, ty, other, null);
         }
@@ -1246,7 +1271,7 @@ where
         null
     }
 
-    -- 嵌套掩码融合 `((x & c1) & c2) => x & (c1 & c2)` 与 DR-0017 守卫 BMI1 `bextr`
+    -- 嵌套掩码融合 `((x & c1) & c2) => x & (c1 & c2)` 与 DR-0017 守卫 BMI1 `bextr` / AArch64 `ubfx`
     fn try_rewrite_nested_and_or_bextr(
         *self,
         ty: TypeId,
@@ -1266,7 +1291,8 @@ where
             let cm? = self.try_add_const_opt(ty, combined) else { return null; }
             return self.try_append_pure_opt(.bit_and, ty, inner_x, cm);
         }
-        return null while not self.active_features.*.bmi1 or lr.sub_op.code() != AeSubOp.bit_shr.code();
+        let has_bfx = self.active_features.*.bmi1 or self.active_features.*.neon;
+        return null while not has_bfx or lr.sub_op.code() != AeSubOp.bit_shr.code();
         let bit_len? = cont_low_mask_len(mask_c) else { return null; }
         let start_b? = self.const_val_of(inner_r) else { return null; }
         let bw? = bit_width_of_ty(ty) else { return null; }
@@ -1301,14 +1327,16 @@ where
         let r_rep = self.best_of(rhs).unwrap_or(rhs);
         let l_row = self.row(l_rep);
         let r_row = self.row(r_rep);
-        if self.active_features.*.bmi1 {
+        let has_andn = self.active_features.*.bmi1 or self.active_features.*.neon;
+        let has_blsr = self.active_features.*.bmi1;
+        if has_andn {
             if r_row is rr? do {
-                if self.try_rewrite_bmi1_and_pair(ty, l_rep, rr, all_ones) is hit? do {
+                if self.try_rewrite_bmi1_and_pair(ty, l_rep, rr, all_ones, has_blsr) is hit? do {
                     return hit;
                 }
             }
             if l_row is lr? do {
-                if self.try_rewrite_bmi1_and_pair(ty, r_rep, lr, all_ones) is hit? do {
+                if self.try_rewrite_bmi1_and_pair(ty, r_rep, lr, all_ones, has_blsr) is hit? do {
                     return hit;
                 }
             }

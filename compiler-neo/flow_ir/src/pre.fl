@@ -22,6 +22,7 @@
       每接受一个候选后即时调用 `apply_pressure_delta` 增量更新压力图，避免多候选叠加越界；
     - 全程包裹 `Linear FlowTx` 事务并校验 `verify_flow_graph`，失败零污染回滚。
 -}
+use abi.TargetArch;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, NestNodeId, SplNodeId, StateChainId}
@@ -33,7 +34,7 @@ use lospre.{
     apply_pressure_delta,
     try_solve_lospre_candidate,
 }
-use luna_base.{ItemRelSpan, deliver_domain_alloc}
+use luna_base.{ItemRelSpan, TargetSpec, deliver_domain_alloc}
 use luna_pool.{RuntimeEnvId, TypeId}
 use nesting.{NestingTree, try_build_nesting_tree}
 use ops.{FlowCmpKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, SimdSubOp, purity_rank}
@@ -77,6 +78,28 @@ impl PreConfig {
         extra_gpr_pressure: 0u16,
         extra_vec_pressure: 0u16,
     }
+
+    pub const AARCH64_DEFAULT: Self = Self {
+        lospre: LospreConfig.AARCH64_DEFAULT,
+        max_candidates: DEFAULT_PRE_MAX_CANDIDATES,
+        enable_gamma_pre: true,
+        enable_theta_pre: true,
+        extra_gpr_pressure: 0u16,
+        extra_vec_pressure: 0u16,
+    }
+
+    pub pure fn for_arch(arch: TargetArch) -> Self {
+        Self {
+            lospre: LospreConfig.for_arch(arch),
+            max_candidates: DEFAULT_PRE_MAX_CANDIDATES,
+            enable_gamma_pre: true,
+            enable_theta_pre: true,
+            extra_gpr_pressure: 0u16,
+            extra_vec_pressure: 0u16,
+        }
+    }
+
+    pub pure fn for_target(target: TargetSpec) -> Self = Self.for_arch(TargetArch.from_target_spec(target));
 }
 
 pub struct PreReport {

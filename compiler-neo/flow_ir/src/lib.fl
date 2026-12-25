@@ -3,6 +3,22 @@
     SPL-PCSP $O(n)$ 活跃分析与 LOSPRE + Exo 2 Cursor + MimIR 方言 + Lisp S-expr Display）
     显式公开导出入口（严禁 `pub use m.*;`）。
 -}
+pub use abi.{
+    AbiFieldLeaf,
+    AbiHfaElemKind,
+    AbiHfaInfo,
+    AbiPassMode,
+    AbiRegClass,
+    AbiScalarKind,
+    AbiTargetRegs,
+    AbiTypeDesc,
+    CAbiKind,
+    CallAbiAttr,
+    CallAbiClassifier,
+    TargetArch,
+    VaListLayout,
+    classify_aapcs64_hfa,
+}
 pub use cursor.{CursorForwardMap, FlowCursor}
 pub use dce.{
     DEFAULT_DCE_MAX_ROUNDS,
@@ -90,6 +106,7 @@ pub use ops.{
     EarlyExitKind,
     FLOW_AGG_PACK_MAGIC,
     FLOW_RET_ABI_GPRS,
+    FLOW_RET_ABI_HFA,
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
@@ -167,7 +184,7 @@ pub use spl_liveness.{
     try_project_flow_to_spl_with_defs,
     try_run_spl_liveness,
 }
-pub use stride.{reduce_loop_strides, try_reduce_loop_strides}
+pub use stride.{StrideAddrPolicy, is_legal_addr_scale, reduce_loop_strides, try_reduce_loop_strides}
 pub use tco.{
     DEFAULT_TCO_MAX_SIBLING_ARGS,
     TcoConfig,
@@ -194,6 +211,7 @@ pub use unroll.{
 pub use vectorize.{
     DEFAULT_VECTOR_WIDTH_BYTES,
     DEFAULT_VEC_MAX_BODY_NODES,
+    TargetVecPolicy,
     VectorizeConfig,
     VectorizeReport,
     auto_vectorize_loops,
