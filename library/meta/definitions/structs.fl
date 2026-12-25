@@ -1,14 +1,32 @@
 use List;
 use bindings;
 use bindings.Object;
-use builtin.{Integer, Symbol, Type, bool}
-use definitions.fields.{AttributeSpec, BuildErr, ClauseSpec, FieldDescription, is_reserved_name, repeat_visibility, validate_symbol_names}
+use builtin.{Integer, Symbol, Type, bool, usize, void}
+use compilation;
+use definitions.fields.{
+    AttributeSpec,
+    BuildErr,
+    ClauseSpec,
+    FieldDescription,
+    FieldSpec,
+    build_err_message,
+    has_duplicate_symbols,
+    repeat_visibility,
+    resolve_optional_name,
+    validate_index,
+    validate_name,
+    validate_range,
+    validate_symbol_names,
+}
 use reflection.structure.{TypeRepr, Visibility}
 
 {-
-  Private construction data for a concrete struct. Fields retain their supplied
-  Type identities and declaration order. Build/TryBuild validate and publish
-  through the compiler's checked definition service; drafts are not observable Types.
+  Transactional draft builder for concrete structs.
+  Supports both pure fluent chaining (`with_*`, including declarative
+  `with_fields { x: f64, y: f64 }`) and value-reference in-place mutation
+  (`set_*`, `add_*`, `insert_*`, `replace_*`, `remove_*`).
+  Build/TryBuild validate atomically and publish through the compiler's checked
+  definition service; drafts are ordinary comptime values until published.
 -}
 pub struct StructBuilder {
     name: Symbol,
@@ -19,19 +37,40 @@ pub struct StructBuilder {
     field_types: List<Type>,
     field_vis: List<Visibility>,
     repr: TypeRepr,
+    pending_error: ?BuildErr,
 }
 
 impl StructBuilder {
-    pub comptime fn new(.name: Symbol = .Generated) -> Self {
-        Self {
-            name: name,
-            visibility: Visibility.package,
-            clauses: [],
-            attributes: [],
-            field_names: [],
-            field_types: [],
-            field_vis: [],
-            repr: TypeRepr.standard,
+    {- Create a new concrete struct draft. Accepts either a positional name
+       (`StructBuilder.new(.Point)`), named default (`StructBuilder.new(.name = .Point)`),
+       or default `.Generated` (`StructBuilder.new()`).
+    -}
+    pub pure comptime fn new(...pos_name: List<Symbol>, .name: Symbol = .Generated) -> Self {
+        resolve_optional_name(pos_name, name) match {
+            resolved! =>
+                Self {
+                    name: resolved,
+                    visibility: Visibility.package,
+                    clauses: [],
+                    attributes: [],
+                    field_names: [],
+                    field_types: [],
+                    field_vis: [],
+                    repr: TypeRepr.standard,
+                    pending_error: null,
+                },
+            error err =>
+                Self {
+                    name: name,
+                    visibility: Visibility.package,
+                    clauses: [],
+                    attributes: [],
+                    field_names: [],
+                    field_types: [],
+                    field_vis: [],
+                    repr: TypeRepr.standard,
+                    pending_error: err,
+                },
         }
     }
 
@@ -47,19 +86,125 @@ impl StructBuilder {
             field_types: types,
             field_vis: repeat_visibility(names.len(), Visibility.public),
             repr: TypeRepr.standard,
+            pending_error: null,
         }
     }
 
-    {-
-        A field description is an ordered Object of named Type values.
-        Positional entries or other value domains reject the entire input.
-        Duplicate field names remain visible to checked publication at Build/TryBuild.
+    {- Parse an ordered Object of named `Type` entries into a concrete struct draft.
+       Positional entries or non-`Type` values fail with `BuildErr.InvalidFieldSpec`.
     -}
-    pub comptime fn from_object(fields: Object, .name: Symbol = .Generated) -> ?Self {
-        var draft = Self.new(.name = name);
-        if draft.add_fields_from_object(fields) { draft } else { null }
+    pub pure comptime fn from_object(fields: Object, .name: Symbol = .Generated) -> !BuildErr Self {
+        let description = FieldDescription.parse_object(fields)!;
+        Self {
+            name: name,
+            visibility: Visibility.package,
+            clauses: [],
+            attributes: [],
+            field_names: description.names,
+            field_types: description.types,
+            field_vis: repeat_visibility(description.names.len(), Visibility.public),
+            repr: TypeRepr.standard,
+            pending_error: null,
+        }
     }
 
+    {- Read-only draft inspection accessors. -}
+    pub pure comptime fn name(self) -> Symbol = self.name;
+
+    pub pure comptime fn visibility(self) -> Visibility = self.visibility;
+
+    pub pure comptime fn repr(self) -> TypeRepr = self.repr;
+
+    pub pure comptime fn field_count(self) -> Integer = self.field_names.len();
+
+    pub pure comptime fn field_names(self) -> List<Symbol> = self.field_names;
+
+    pub pure comptime fn field_types(self) -> List<Type> = self.field_types;
+
+    pub pure comptime fn field(self, index: Integer) -> ?FieldSpec {
+        return null while index < 0 or index >= self.field_names.len();
+        FieldSpec.new(self.field_names[index], self.field_types[index], .vis = self.field_vis[index])
+    }
+
+    pub pure comptime fn field_specs(self) -> List<FieldSpec> {
+        var specs: List<FieldSpec> = [];
+        let count = self.field_names.len();
+        for i in 0..count {
+            specs.append(FieldSpec.new(self.field_names[i], self.field_types[i], .vis = self.field_vis[i]));
+        }
+        specs
+    }
+
+    {- Pure fluent chainable builders (return an updated copy; leave receiver untouched). -}
+    pub pure comptime fn with_visibility(self, vis: Visibility) -> Self {
+        var next = self;
+        next.visibility = vis;
+        next
+    }
+
+    pub pure comptime fn with_repr(self, repr: TypeRepr) -> Self {
+        var next = self;
+        next.repr = repr;
+        next
+    }
+
+    pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
+        var next = self;
+        next.attributes.append(attr);
+        next
+    }
+
+    pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
+        var next = self;
+        next.clauses.append(clause);
+        next
+    }
+
+    pub pure comptime fn with_field(self, name: Symbol, field_type: Type, .vis: Visibility = Visibility.public) -> Self {
+        var next = self;
+        next.field_names.append(name);
+        next.field_types.append(field_type);
+        next.field_vis.append(vis);
+        next
+    }
+
+    pub pure comptime fn with_field_spec(self, field_spec: FieldSpec) -> Self {
+        self.with_field(field_spec.name(), field_spec.FieldType(), .vis = field_spec.visibility())
+    }
+
+    {- Declarative fluent field specification via `...props: Object`, e.g.:
+       `StructBuilder.new(.Point).with_fields { x: f64, y: f64 }.TryBuild()`.
+       Invalid entries (positional or non-`Type`) latch `BuildErr.InvalidFieldSpec`
+       so `TryBuild()` / `Build()` reject atomically without silent drops.
+    -}
+    pub pure comptime fn with_fields(self, ...props: Object) -> Self {
+        var next = self;
+        FieldDescription.parse_object(props) match {
+            desc! => {
+                next.field_names.append_all(desc.names);
+                next.field_types.append_all(desc.types);
+                next.field_vis.append_all(repeat_visibility(desc.names.len(), Visibility.public));
+            },
+            error err => {
+                if next.pending_error == null {
+                    next.pending_error = err;
+                }
+            },
+        }
+        next
+    }
+
+    {- Fallible declarative field specification returning `!BuildErr Self` immediately. -}
+    pub pure comptime fn try_with_fields(self, ...props: Object) -> !BuildErr Self {
+        let desc = FieldDescription.parse_object(props)!;
+        var next = self;
+        next.field_names.append_all(desc.names);
+        next.field_types.append_all(desc.types);
+        next.field_vis.append_all(repeat_visibility(desc.names.len(), Visibility.public));
+        next
+    }
+
+    {- In-place value-reference mutators (`self` without pointers). -}
     pub comptime fn set_visibility(self, vis: Visibility) {
         self.visibility = vis;
     }
@@ -76,107 +221,91 @@ impl StructBuilder {
         self.clauses.append(clause);
     }
 
-    pub comptime fn add_fields_from_object(self, fields: Object) -> bool {
-        let end = self.field_names.len();
-        self.replace_fields_from_object(end, end, fields)
-    }
-
-    {- Parse the complete ordered description before editing either field list.
-       Invalid descriptions or ranges preserve the draft and saved snapshots.
-    -}
-    pub comptime fn insert_fields_from_object(self, index: Integer, fields: Object) -> bool {
-        self.replace_fields_from_object(index, index, fields)
-    }
-
-    pub comptime fn replace_fields_from_object(self, start: Integer, end: Integer, fields: Object) -> bool {
-        let description = FieldDescription.from_object(fields) match {
-            value? => value,
-            null => return false,
-        }
-        self.replace_fields(start, end, description.names, description.types)
-    }
-
     pub comptime fn add_field(self, name: Symbol, field_type: Type, .vis: Visibility = Visibility.public) {
         self.field_names.append(name);
         self.field_types.append(field_type);
         self.field_vis.append(vis);
     }
 
-    {-
-        Batch operations keep reflected names and Types aligned. A mismatched
-        input or invalid range leaves the draft unchanged; publication still
-        validates field names and storage Types.
+    pub comptime fn add_field_spec(self, field_spec: FieldSpec) {
+        self.add_field(field_spec.name(), field_spec.FieldType(), .vis = field_spec.visibility());
+    }
+
+    {- Parse the complete ordered Object before editing either field list.
+       Invalid descriptions, ranges, or duplicate field names fail atomically
+       with `!BuildErr` while preserving the draft and any saved snapshots.
     -}
-    pub comptime fn add_fields(self, names: List<Symbol>, types: List<Type>) -> bool {
+    pub comptime fn add_fields_from_object(self, fields: Object) -> !BuildErr void {
+        let end = self.field_names.len();
+        self.replace_fields_from_object(end, end, fields)
+    }
+
+    pub comptime fn insert_fields_from_object(self, index: Integer, fields: Object) -> !BuildErr void {
+        self.replace_fields_from_object(index, index, fields)
+    }
+
+    pub comptime fn replace_fields_from_object(self, start: Integer, end: Integer, fields: Object) -> !BuildErr void {
+        let description = FieldDescription.parse_object(fields)!;
+        self.replace_fields(start, end, description.names, description.types)
+    }
+
+    {- Batch operations keep reflected names and Types aligned. -}
+    pub comptime fn add_fields(self, names: List<Symbol>, types: List<Type>) -> !BuildErr void {
         let end = self.field_names.len();
         self.replace_fields(end, end, names, types)
     }
 
-    pub comptime fn replace_fields(self, start: Integer, end: Integer, names: List<Symbol>, types: List<Type>) -> bool {
-        if names.len() != types.len() {
-            return false;
-        }
-        self.edit_fields(start, end, names, types)
+    pub comptime fn replace_fields(self, start: Integer, end: Integer, names: List<Symbol>, types: List<Type>) -> !BuildErr void {
+        return error BuildErr.MismatchedLength while names.len() != types.len();
+        self.edit_fields(start, end, names, types, repeat_visibility(names.len(), Visibility.public))
     }
 
-    {-
-        Edit by declaration-order index. Invalid bounds leave both snapshots
-        unchanged. Names and Types are prepared together before either write;
-        Build/TryBuild remain responsible for duplicate names and layout admission.
+    {- Checked index edits returning `!BuildErr`. Invalid bounds, reserved names,
+       or duplicate field names leave the draft and saved snapshots unchanged.
     -}
-    pub comptime fn insert_field(self, index: Integer, name: Symbol, field_type: Type) -> bool {
-        self.edit_fields(index, index, [name], [field_type])
+    pub comptime fn insert_field(self, index: Integer, name: Symbol, field_type: Type, .vis: Visibility = Visibility.public) -> !BuildErr void {
+        validate_index(self.field_names.len(), index, .allow_end = true)!;
+        validate_name(name)!;
+        self.edit_fields(index, index, [name], [field_type], [vis])
     }
 
-    pub comptime fn replace_field(self, index: Integer, name: Symbol, field_type: Type) -> bool {
-        self.edit_fields(index, index + 1, [name], [field_type])
+    pub comptime fn replace_field(self, index: Integer, name: Symbol, field_type: Type, .vis: Visibility = Visibility.public) -> !BuildErr void {
+        validate_index(self.field_names.len(), index)!;
+        validate_name(name)!;
+        self.edit_fields(index, index + 1, [name], [field_type], [vis])
     }
 
-    pub comptime fn remove_field(self, index: Integer) -> bool {
-        self.edit_fields(index, index + 1, [], [])
+    pub comptime fn remove_field(self, index: Integer) -> !BuildErr FieldSpec {
+        validate_index(self.field_names.len(), index)!;
+        let removed = FieldSpec.new(self.field_names[index], self.field_types[index], .vis = self.field_vis[index]);
+        self.edit_fields(index, index + 1, [], [], [])!;
+        removed
     }
 
-    comptime fn edit_fields(self, start: Integer, end: Integer, names: List<Symbol>, types: List<Type>) -> bool {
-        let next_names = self.field_names.replace_range(start, end, names) match {
-            value? => value,
-            null => return false,
-        }
-        let next_types = self.field_types.replace_range(start, end, types) match {
-            value? => value,
-            null => return false,
-        }
-        let vis_patch = repeat_visibility(names.len(), Visibility.public);
-        let next_vis = self.field_vis.replace_range(start, end, vis_patch) match {
-            value? => value,
-            null => return false,
+    comptime fn edit_fields(
+        self,
+        start: Integer,
+        end: Integer,
+        names: List<Symbol>,
+        types: List<Type>,
+        vis_patch: List<Visibility>,
+    ) -> !BuildErr void {
+        validate_range(self.field_names.len(), start, end)!;
+        let next_names? = self.field_names.replace_range(start, end, names) else { return error BuildErr.IndexOutOfBounds; }
+        let next_types? = self.field_types.replace_range(start, end, types) else { return error BuildErr.IndexOutOfBounds; }
+        let next_vis? = self.field_vis.replace_range(start, end, vis_patch) else { return error BuildErr.IndexOutOfBounds; }
+        if names.len() > 0 {
+            return error BuildErr.DuplicateField while has_duplicate_symbols(next_names);
         }
         self.field_names = next_names;
         self.field_types = next_types;
         self.field_vis = next_vis;
-        true
     }
 
-    {-
-        Validate the draft before publishing so invalid definitions fail
-        atomically as `!BuildErr Type` without leaking partial compiler items.
-    -}
-    pub comptime fn TryBuild(self) -> !BuildErr Type {
-        if is_reserved_name(self.name) {
-            return error BuildErr.ReservedName;
-        }
-        if self.field_names.len() != self.field_types.len() {
-            return error BuildErr.InvalidLayout;
-        }
-        if self.clauses.len() > 0 {
-            return error BuildErr.UnresolvedClause;
-        }
-        var alignment = 0usize;
-        var byte_packed = false;
+    pure comptime fn resolve_layout(self) -> !BuildErr builtin.Tuple<usize, bool> {
         self.repr match {
-            .standard => {},
-            .byte_packed => {
-                byte_packed = true;
-            },
+            .standard => (0usize, false),
+            .byte_packed => (0usize, true),
             .custom_aligned(align) => {
                 -- Alignment uses a u32 in the published nominal header.
                 if align == 0usize or align > 2147483648usize {
@@ -189,26 +318,41 @@ impl StructBuilder {
                     }
                     value = value / 2usize;
                 }
-                alignment = align;
+                (align, false)
             },
             -- Reject representations that the concrete struct packet cannot preserve.
-            _ => return error BuildErr.InvalidLayout,
+            _ => error BuildErr.InvalidLayout,
         }
+    }
+
+    pub pure comptime fn validate(self) -> !BuildErr void {
+        self.pending_error match {
+            err? => return error err,
+            null => {},
+        }
+        validate_name(self.name)!;
+        return error BuildErr.InvalidLayout while self.field_names.len() != self.field_types.len();
+        return error BuildErr.UnresolvedClause while self.clauses.len() > 0;
+        let _ = self.resolve_layout()!;
         validate_symbol_names(self.field_names)!;
+    }
+
+    {- Validate the draft before publishing so invalid definitions fail
+       atomically as `!BuildErr Type` without leaking partial compiler items.
+    -}
+    pub comptime fn TryBuild(self) -> !BuildErr Type {
+        self.validate()!;
+        let (alignment, byte_packed) = self.resolve_layout()!;
         bindings.BuildStructWithLayout(self.name, self.field_names, self.field_types, alignment, byte_packed)
     }
 
+    {- Validate and publish the concrete struct, aborting compilation with a
+       structured diagnostic via `meta.compilation.err(...)` on failure.
+    -}
     pub comptime fn Build(self) -> Type {
         self.TryBuild() match {
             built! => built,
-            error err =>
-                err match {
-                    BuildErr.DuplicateField => bindings.compile_error("duplicate field in StructBuilder.Build"),
-                    BuildErr.ReservedName => bindings.compile_error("reserved name in StructBuilder.Build"),
-                    BuildErr.InvalidLayout => bindings.compile_error("invalid layout in StructBuilder.Build"),
-                    BuildErr.UnresolvedClause => bindings.compile_error("unresolved clause in StructBuilder.Build"),
-                    _ => bindings.compile_error("invalid struct definition in StructBuilder.Build"),
-                },
+            error err => compilation.err(build_err_message(err, "StructBuilder.Build")),
         }
     }
 }

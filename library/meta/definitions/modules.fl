@@ -1,12 +1,24 @@
 use List;
 use bindings;
 use builtin.{Integer, Symbol, str, void}
-use definitions.common.{AttributeSpec, BuildErr, ItemHandle, has_duplicate_paths, is_reserved_name, visibility_prefix}
+use definitions.common.{AttributeSpec, BuildErr, ItemHandle, has_duplicate_paths, validate_index, validate_name, visibility_prefix}
 use reflection.structure.Visibility;
-use text.bindings.concat as str_concat;
+
+pure comptime fn collect_handle_paths(entries: List<ItemHandle>) -> !BuildErr List<List<Symbol>> {
+    var paths: List<List<Symbol>> = [];
+    for entry in entries {
+        let p = entry.full_path();
+        return error BuildErr.InvalidName while p.len() == 0;
+        paths.append(p);
+    }
+    return error BuildErr.DuplicateField while has_duplicate_paths(paths);
+    paths
+}
 
 {-
-    Transactional draft builder for module declarations (`WL-05-19`).
+    Transactional draft builder for module declarations.
+    Publishes structured item and submodule paths directly through
+    `bindings.TryBuildModule`. `to_source()` renders display text only.
 -}
 pub struct ModuleBuilder {
     name: Symbol,
@@ -21,34 +33,47 @@ impl ModuleBuilder {
         Self { name: name, visibility: Visibility.package, attributes: [], items: [], submodules: [] }
     }
 
-    pub pure comptime fn name(self) -> Symbol {
-        self.name
+    {- Read-only draft inspection accessors. -}
+    pub pure comptime fn name(self) -> Symbol = self.name;
+
+    pub pure comptime fn visibility(self) -> Visibility = self.visibility;
+
+    pub pure comptime fn attributes(self) -> List<AttributeSpec> = self.attributes;
+
+    pub pure comptime fn items(self) -> List<ItemHandle> = self.items;
+
+    pub pure comptime fn submodules(self) -> List<ItemHandle> = self.submodules;
+
+    pub pure comptime fn item_count(self) -> Integer = self.items.len();
+
+    pub pure comptime fn submodule_count(self) -> Integer = self.submodules.len();
+
+    {- Pure fluent chainable builders (return updated copy). -}
+    pub pure comptime fn with_visibility(self, vis: Visibility) -> Self {
+        var next = self;
+        next.visibility = vis;
+        next
     }
 
-    pub pure comptime fn visibility(self) -> Visibility {
-        self.visibility
+    pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
+        var next = self;
+        next.attributes.append(attr);
+        next
     }
 
-    pub pure comptime fn attributes(self) -> List<AttributeSpec> {
-        self.attributes
+    pub pure comptime fn with_item(self, item: ItemHandle) -> Self {
+        var next = self;
+        next.items.append(item);
+        next
     }
 
-    pub pure comptime fn items(self) -> List<ItemHandle> {
-        self.items
+    pub pure comptime fn with_submodule(self, sub: ItemHandle) -> Self {
+        var next = self;
+        next.submodules.append(sub);
+        next
     }
 
-    pub pure comptime fn submodules(self) -> List<ItemHandle> {
-        self.submodules
-    }
-
-    pub pure comptime fn item_count(self) -> Integer {
-        self.items.len()
-    }
-
-    pub pure comptime fn submodule_count(self) -> Integer {
-        self.submodules.len()
-    }
-
+    {- In-place value-reference mutators (`self` without pointers). -}
     pub comptime fn set_visibility(self, vis: Visibility) {
         self.visibility = vis;
     }
@@ -65,58 +90,40 @@ impl ModuleBuilder {
         self.submodules.append(sub);
     }
 
-    pub pure comptime fn validate(self) -> !BuildErr void {
-        if is_reserved_name(self.name) {
-            return error BuildErr.ReservedName;
-        }
-        var item_paths: List<List<Symbol>> = [];
-        var i: Integer = 0;
-        while i < self.items.len() {
-            let p = self.items[i].full_path();
-            if p.len() == 0 {
-                return error BuildErr.ReservedName;
-            }
-            item_paths.append(p);
-            i += 1;
-        }
-        if has_duplicate_paths(item_paths) {
-            return error BuildErr.DuplicateField;
-        }
-        var sub_paths: List<List<Symbol>> = [];
-        var j: Integer = 0;
-        while j < self.submodules.len() {
-            let p = self.submodules[j].full_path();
-            if p.len() == 0 {
-                return error BuildErr.ReservedName;
-            }
-            sub_paths.append(p);
-            j += 1;
-        }
-        if has_duplicate_paths(sub_paths) {
-            return error BuildErr.DuplicateField;
-        }
+    {- Checked list edits returning `!BuildErr`. -}
+    pub comptime fn remove_item(self, index: Integer) -> !BuildErr ItemHandle {
+        validate_index(self.items.len(), index)!;
+        let removed = self.items[index];
+        let next? = self.items.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        self.items = next;
+        removed
     }
 
-    {- Render a validated `mod` declaration with submodule declarations as Flurry source. -}
+    pub comptime fn remove_submodule(self, index: Integer) -> !BuildErr ItemHandle {
+        validate_index(self.submodules.len(), index)!;
+        let removed = self.submodules[index];
+        let next? = self.submodules.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        self.submodules = next;
+        removed
+    }
+
+    pub pure comptime fn validate(self) -> !BuildErr void {
+        validate_name(self.name)!;
+        return error BuildErr.InvalidAttribute while self.attributes.len() != 0;
+        let _ = collect_handle_paths(self.items)!;
+        let _ = collect_handle_paths(self.submodules)!;
+    }
+
+    {- Render a validated `mod` declaration with submodule declarations as canonical Flurry display source. -}
     pub pure comptime fn to_source(self) -> !BuildErr str {
         self.validate()!;
-        var out = visibility_prefix(self.visibility);
-        out = str_concat(out, "mod ");
-        out = str_concat(out, bindings.symbol_to_str(self.name));
-        out = str_concat(out, " {\n");
-        var j: Integer = 0;
-        while j < self.submodules.len() {
-            let sub = self.submodules[j];
+        var body = "";
+        for sub in self.submodules {
             let path = sub.full_path();
             let last_name = path[path.len() - 1];
-            out = str_concat(out, "    ");
-            out = str_concat(out, visibility_prefix(sub.visibility()));
-            out = str_concat(out, "mod ");
-            out = str_concat(out, bindings.symbol_to_str(last_name));
-            out = str_concat(out, ";\n");
-            j += 1;
+            body = body ++ "    " ++ visibility_prefix(sub.visibility()) ++ "mod " ++ bindings.symbol_to_str(last_name) ++ ";\n";
         }
-        str_concat(out, "}")
+        visibility_prefix(self.visibility) ++ "mod " ++ bindings.symbol_to_str(self.name) ++ " {\n" ++ body ++ "}"
     }
 
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
@@ -126,22 +133,9 @@ impl ModuleBuilder {
             .package => false,
             .module_private => return error BuildErr.InvalidVisibility,
         }
-        var item_paths: List<List<Symbol>> = [];
-        var i: Integer = 0;
-        while i < self.items.len() {
-            item_paths.append(self.items[i].full_path());
-            i += 1;
-        }
-        var sub_paths: List<List<Symbol>> = [];
-        var j: Integer = 0;
-        while j < self.submodules.len() {
-            sub_paths.append(self.submodules[j].full_path());
-            j += 1;
-        }
-        let path = bindings.TryBuildModule(self.name, is_public, item_paths, sub_paths) match {
-            p? => p,
-            null => return error BuildErr.AlreadyPublished,
-        }
+        let item_paths = collect_handle_paths(self.items)!;
+        let sub_paths = collect_handle_paths(self.submodules)!;
+        let path? = bindings.TryBuildModule(self.name, is_public, item_paths, sub_paths) else { return error BuildErr.AlreadyPublished; }
         ItemHandle.new(path, .visibility = self.visibility)
     }
 }

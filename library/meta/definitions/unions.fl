@@ -1,15 +1,27 @@
 use List;
 use bindings;
+use bindings.Object;
 use builtin.{Integer, Symbol, Type, bool, str, void}
-use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, is_reserved_name, validate_symbol_names, visibility_prefix}
+use definitions.common.{
+    AttributeSpec,
+    BuildErr,
+    ClauseSpec,
+    FieldDescription,
+    FieldSpec,
+    has_duplicate_symbols,
+    resolve_optional_name,
+    validate_index,
+    validate_name,
+    validate_symbol_names,
+    visibility_prefix,
+}
 use reflection.structure.Visibility;
-use text.bindings.concat as str_concat;
 
 {-
-    Transactional draft builder for C-ABI unions (`WL-05-18`).
-    Validates non-emptiness, reserved names, and duplicate fields before
-    rendering source or attempting publication. Drafts are ordinary values
-    until Build succeeds.
+    Transactional draft builder for C-ABI unions.
+    Supports declarative `with_fields { ... }` chaining and value-ref mutations.
+    Validates non-emptiness, reserved names, and duplicate fields atomically
+    before publishing through `bindings.BuildUnion`.
 -}
 pub struct UnionBuilder {
     name: Symbol,
@@ -19,37 +31,114 @@ pub struct UnionBuilder {
     field_names: List<Symbol>,
     field_types: List<Type>,
     is_c_abi: bool,
+    pending_error: ?BuildErr,
 }
 
 impl UnionBuilder {
-    pub pure comptime fn new(.name: Symbol = .Generated, .is_c_abi: bool = true) -> Self {
-        Self { name: name, visibility: Visibility.package, clauses: [], attributes: [], field_names: [], field_types: [], is_c_abi: is_c_abi }
+    pub pure comptime fn new(...pos_name: List<Symbol>, .name: Symbol = .Generated, .is_c_abi: bool = true) -> Self {
+        resolve_optional_name(pos_name, name) match {
+            resolved! =>
+                Self {
+                    name: resolved,
+                    visibility: Visibility.package,
+                    clauses: [],
+                    attributes: [],
+                    field_names: [],
+                    field_types: [],
+                    is_c_abi: is_c_abi,
+                    pending_error: null,
+                },
+            error err =>
+                Self {
+                    name: name,
+                    visibility: Visibility.package,
+                    clauses: [],
+                    attributes: [],
+                    field_names: [],
+                    field_types: [],
+                    is_c_abi: is_c_abi,
+                    pending_error: err,
+                },
+        }
     }
 
-    pub pure comptime fn name(self) -> Symbol {
-        self.name
+    {- Read-only draft inspection accessors. -}
+    pub pure comptime fn name(self) -> Symbol = self.name;
+
+    pub pure comptime fn visibility(self) -> Visibility = self.visibility;
+
+    pub pure comptime fn is_c_abi(self) -> bool = self.is_c_abi;
+
+    pub pure comptime fn field_count(self) -> Integer = self.field_names.len();
+
+    pub pure comptime fn attributes(self) -> List<AttributeSpec> = self.attributes;
+
+    pub pure comptime fn clauses(self) -> List<ClauseSpec> = self.clauses;
+
+    pub pure comptime fn field_names(self) -> List<Symbol> = self.field_names;
+
+    pub pure comptime fn field_types(self) -> List<Type> = self.field_types;
+
+    {- Pure fluent chainable builders (return updated copy). -}
+    pub pure comptime fn with_visibility(self, vis: Visibility) -> Self {
+        var next = self;
+        next.visibility = vis;
+        next
     }
 
-    pub pure comptime fn visibility(self) -> Visibility {
-        self.visibility
+    pub pure comptime fn with_c_abi(self, c_abi: bool) -> Self {
+        var next = self;
+        next.is_c_abi = c_abi;
+        next
     }
 
-    pub pure comptime fn is_c_abi(self) -> bool {
-        self.is_c_abi
+    pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
+        var next = self;
+        next.attributes.append(attr);
+        next
     }
 
-    pub pure comptime fn field_count(self) -> Integer {
-        self.field_names.len()
+    pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
+        var next = self;
+        next.clauses.append(clause);
+        next
     }
 
-    pub pure comptime fn attributes(self) -> List<AttributeSpec> {
-        self.attributes
+    pub pure comptime fn with_field(self, name: Symbol, field_type: Type) -> Self {
+        var next = self;
+        next.field_names.append(name);
+        next.field_types.append(field_type);
+        next
     }
 
-    pub pure comptime fn clauses(self) -> List<ClauseSpec> {
-        self.clauses
+    {- Declarative fluent field specification via `...props: Object`, e.g.:
+       `UnionBuilder.new(.RawWord).with_fields { as_u32: u32, as_f32: f32 }.Build()`.
+    -}
+    pub pure comptime fn with_fields(self, ...props: Object) -> Self {
+        var next = self;
+        FieldDescription.parse_object(props) match {
+            desc! => {
+                next.field_names.append_all(desc.names);
+                next.field_types.append_all(desc.types);
+            },
+            error err => {
+                if next.pending_error == null {
+                    next.pending_error = err;
+                }
+            },
+        }
+        next
     }
 
+    pub pure comptime fn try_with_fields(self, ...props: Object) -> !BuildErr Self {
+        let desc = FieldDescription.parse_object(props)!;
+        var next = self;
+        next.field_names.append_all(desc.names);
+        next.field_types.append_all(desc.types);
+        next
+    }
+
+    {- In-place value-reference mutators (`self` without pointers). -}
     pub comptime fn set_visibility(self, vis: Visibility) {
         self.visibility = vis;
     }
@@ -71,67 +160,76 @@ impl UnionBuilder {
         self.field_types.append(field_type);
     }
 
-    pub comptime fn remove_field(self, index: Integer) -> bool {
-        let next_names = self.field_names.replace_range(index, index + 1, []) match {
-            value? => value,
-            null => return false,
-        }
-        let next_types = self.field_types.replace_range(index, index + 1, []) match {
-            value? => value,
-            null => return false,
-        }
+    pub comptime fn add_fields_from_object(self, fields: Object) -> !BuildErr void {
+        let desc = FieldDescription.parse_object(fields)!;
+        let next_names = self.field_names.concat(desc.names);
+        return error BuildErr.DuplicateField while has_duplicate_symbols(next_names);
+        self.field_names = next_names;
+        self.field_types.append_all(desc.types);
+    }
+
+    {- Checked field index edits returning `!BuildErr`. -}
+    pub comptime fn insert_field(self, index: Integer, name: Symbol, field_type: Type) -> !BuildErr void {
+        validate_index(self.field_names.len(), index, .allow_end = true)!;
+        validate_name(name)!;
+        let next_names? = self.field_names.replace_range(index, index, [name]) else { return error BuildErr.IndexOutOfBounds; }
+        let next_types? = self.field_types.replace_range(index, index, [field_type]) else { return error BuildErr.IndexOutOfBounds; }
+        return error BuildErr.DuplicateField while has_duplicate_symbols(next_names);
         self.field_names = next_names;
         self.field_types = next_types;
-        true
     }
 
-    pub pure comptime fn field_names(self) -> List<Symbol> {
-        self.field_names
+    pub comptime fn replace_field(self, index: Integer, name: Symbol, field_type: Type) -> !BuildErr void {
+        validate_index(self.field_names.len(), index)!;
+        validate_name(name)!;
+        let next_names? = self.field_names.replace_range(index, index + 1, [name]) else { return error BuildErr.IndexOutOfBounds; }
+        let next_types? = self.field_types.replace_range(index, index + 1, [field_type]) else { return error BuildErr.IndexOutOfBounds; }
+        return error BuildErr.DuplicateField while has_duplicate_symbols(next_names);
+        self.field_names = next_names;
+        self.field_types = next_types;
     }
 
-    pub pure comptime fn field_types(self) -> List<Type> {
-        self.field_types
+    pub comptime fn remove_field(self, index: Integer) -> !BuildErr FieldSpec {
+        validate_index(self.field_names.len(), index)!;
+        let removed = FieldSpec.new(self.field_names[index], self.field_types[index]);
+        let next_names? = self.field_names.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        let next_types? = self.field_types.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        self.field_names = next_names;
+        self.field_types = next_types;
+        removed
     }
 
     pub pure comptime fn validate(self) -> !BuildErr void {
-        if is_reserved_name(self.name) {
-            return error BuildErr.ReservedName;
+        self.pending_error match {
+            err? => return error err,
+            null => {},
         }
-        if self.field_names.len() == 0 {
-            return error BuildErr.EmptyUnion;
-        }
-        if self.field_names.len() != self.field_types.len() {
-            return error BuildErr.InvalidLayout;
-        }
-        if self.clauses.len() > 0 {
-            return error BuildErr.UnresolvedClause;
-        }
+        validate_name(self.name)!;
+        return error BuildErr.EmptyUnion while self.field_names.len() == 0;
+        return error BuildErr.InvalidLayout while self.field_names.len() != self.field_types.len();
+        return error BuildErr.UnresolvedClause while self.clauses.len() > 0;
+        return error BuildErr.InvalidAttribute while self.attributes.len() > 0;
         validate_symbol_names(self.field_names)!;
     }
 
-    {- Render a validated `union` declaration as canonical Flurry source. -}
+    {- Render a validated `union` declaration as canonical Flurry display source. -}
     pub pure comptime fn to_source(self) -> !BuildErr str {
         self.validate()!;
-        var out = if self.is_c_abi { "^attrs.abi(.c)\n" } else { "" }
-        out = str_concat(out, visibility_prefix(self.visibility));
-        out = str_concat(out, "union ");
-        out = str_concat(out, bindings.symbol_to_str(self.name));
-        out = str_concat(out, " {\n");
+        let abi_attr = if self.is_c_abi { "^attrs.abi(.c)\n" } else { "" }
+        var body = "";
         let count = self.field_names.len();
-        var i: Integer = 0;
-        while i < count {
-            out = str_concat(out, "    ");
-            out = str_concat(out, bindings.symbol_to_str(self.field_names[i]));
-            out = str_concat(out, ": ");
-            out = str_concat(out, bindings.type_name(self.field_types[i]));
-            out = str_concat(out, ",\n");
-            i += 1;
+        for i in 0..count {
+            body = body ++ "    " ++ bindings.symbol_to_str(self.field_names[i]) ++ ": " ++ bindings.type_name(self.field_types[i]) ++ ",\n";
         }
-        str_concat(out, "}")
+        abi_attr ++ visibility_prefix(self.visibility) ++ "union " ++ bindings.symbol_to_str(self.name) ++ " {\n" ++ body ++ "}"
+    }
+
+    pub comptime fn TryBuild(self) -> !BuildErr Type {
+        self.validate()!;
+        bindings.BuildUnion(self.name, self.field_names, self.field_types, self.is_c_abi)
     }
 
     pub comptime fn Build(self) -> !BuildErr Type {
-        self.validate()!;
-        bindings.BuildUnion(self.name, self.field_names, self.field_types, self.is_c_abi)
+        self.TryBuild()
     }
 }

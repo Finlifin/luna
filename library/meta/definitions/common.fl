@@ -7,15 +7,24 @@ pub use definitions.fields.{
     AttributeSpec,
     BuildErr,
     ClauseSpec,
+    FieldDescription,
+    FieldSpec,
+    build_err_message,
     has_duplicate_paths,
     has_duplicate_symbols,
     is_reserved_name,
     repeat_visibility,
+    resolve_optional_name,
     symbol_list_eq,
+    validate_index,
+    validate_name,
+    validate_range,
     validate_symbol_names,
 }
 
-{- Builder-side function parameter specification. -}
+{- Builder-side function parameter specification.
+   Field layout is read by the compiler VM (`parse_staged_method_def`).
+-}
 pub struct ParamSpec {
     name: Symbol,
     param_type: Type,
@@ -28,12 +37,18 @@ impl ParamSpec {
         Self { name: name, param_type: param_type, is_named_optional: is_named_optional, default_source: default_source }
     }
 
-    pub pure comptime fn ParamType(self) -> Type {
-        self.param_type
-    }
+    pub pure comptime fn name(self) -> Symbol = self.name;
+
+    pub pure comptime fn ParamType(self) -> Type = self.param_type;
+
+    pub pure comptime fn is_named_optional(self) -> bool = self.is_named_optional;
+
+    pub pure comptime fn default_source(self) -> ?str = self.default_source;
 }
 
-{- Builder-side associated type or constant specification for TraitBuilder. -}
+{- Builder-side associated type or constant specification for TraitBuilder.
+   Field layout is read by the compiler VM (`build_trait`).
+-}
 pub struct AssocItemSpec {
     name: Symbol,
     is_type: bool,
@@ -49,9 +64,11 @@ impl AssocItemSpec {
         Self { name: name, is_type: false, item_type: const_type }
     }
 
-    pub pure comptime fn ItemType(self) -> ?Type {
-        self.item_type
-    }
+    pub pure comptime fn name(self) -> Symbol = self.name;
+
+    pub pure comptime fn is_type(self) -> bool = self.is_type;
+
+    pub pure comptime fn ItemType(self) -> ?Type = self.item_type;
 }
 
 {- Handle identifying a published non-Type program item (alias, fn, impl, module). -}
@@ -70,17 +87,11 @@ impl ItemHandle {
         Self { raw_full_path: full_path, raw_visibility: visibility, raw_span: span }
     }
 
-    pub pure comptime fn full_path(self) -> List<Symbol> {
-        self.raw_full_path
-    }
+    pub pure comptime fn full_path(self) -> List<Symbol> = self.raw_full_path;
 
-    pub pure comptime fn visibility(self) -> Visibility {
-        self.raw_visibility
-    }
+    pub pure comptime fn visibility(self) -> Visibility = self.raw_visibility;
 
-    pub pure comptime fn span(self) -> SourceSpan {
-        self.raw_span
-    }
+    pub pure comptime fn span(self) -> SourceSpan = self.raw_span;
 }
 
 {- Format a `Visibility` modifier as a Flurry declaration prefix (`"pub "`, `"private "`, or `""`). -}

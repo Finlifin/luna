@@ -1,13 +1,76 @@
 use List;
 use bindings;
+use bindings.Object;
 use builtin.{Integer, Symbol, Type, bool, str, void}
-use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, ItemHandle, ParamSpec, has_duplicate_symbols, is_reserved_name, visibility_prefix}
+use definitions.common.{
+    AttributeSpec,
+    BuildErr,
+    ClauseSpec,
+    FieldDescription,
+    ItemHandle,
+    ParamSpec,
+    has_duplicate_symbols,
+    is_reserved_name,
+    validate_index,
+    validate_name,
+    visibility_prefix,
+}
 use reflection.items.FunctionStage;
 use reflection.structure.Visibility;
-use text.bindings.concat as str_concat;
+
+pure comptime fn format_stage_prefix(stage: FunctionStage) -> !BuildErr str {
+    stage match {
+        .runtime_fn => "fn ",
+        .comptime_fn => "comptime fn ",
+        .pure_comptime_fn => "pure comptime fn ",
+        _ => error BuildErr.InvalidStage,
+    }
+}
+
+pure comptime fn format_param(param: ParamSpec) -> str {
+    let opt = if param.is_named_optional { "." } else { "" }
+    let def = param.default_source match {
+        src? => " = " ++ src,
+        null => "",
+    }
+    opt ++ bindings.symbol_to_str(param.name) ++ ": " ++ bindings.type_name(param.param_type) ++ def
+}
+
+pure comptime fn format_params(params: List<ParamSpec>) -> str {
+    var out = "";
+    let count = params.len();
+    for i in 0..count {
+        if i > 0 {
+            out = out ++ ", ";
+        }
+        out = out ++ format_param(params[i]);
+    }
+    out
+}
+
+pure comptime fn format_reach_clause(reach: List<Symbol>) -> str {
+    let count = reach.len();
+    if count == 0 {
+        return "";
+    }
+    if count == 1 {
+        return "&" ++ bindings.symbol_to_str(reach[0]) ++ " ";
+    }
+    var inner = "";
+    for i in 0..count {
+        if i > 0 {
+            inner = inner ++ ", ";
+        }
+        inner = inner ++ bindings.symbol_to_str(reach[i]);
+    }
+    "&(" ++ inner ++ ") "
+}
 
 {-
-    Transactional draft builder for function items and trait method signatures (`WL-05-19`).
+    Transactional draft builder for standalone functions and trait/impl methods.
+    Structured field layout is read directly by the compiler VM
+    (`parse_staged_method_def`) during `publish()`, `ImplBuilder.publish()`, and
+    `TraitBuilder.Build()`. `to_source()` is strictly a display/debug renderer.
 -}
 pub struct FunctionBuilder {
     name: Symbol,
@@ -29,6 +92,7 @@ pub struct FunctionBuilder {
     link_name: ?str,
     type_binding_names: List<Symbol>,
     type_binding_values: List<Type>,
+    pending_error: ?BuildErr,
 }
 
 impl FunctionBuilder {
@@ -53,17 +117,152 @@ impl FunctionBuilder {
             link_name: null,
             type_binding_names: [],
             type_binding_values: [],
+            pending_error: null,
         }
     }
 
-    pub pure comptime fn name(self) -> Symbol {
-        self.name
+    {- Read-only draft inspection accessors. -}
+    pub pure comptime fn name(self) -> Symbol = self.name;
+
+    pub pure comptime fn ReturnType(self) -> Type = self.return_type;
+
+    pub pure comptime fn visibility(self) -> Visibility = self.visibility;
+
+    pub pure comptime fn stage(self) -> FunctionStage = self.stage;
+
+    pub pure comptime fn is_inline(self) -> bool = self.is_inline;
+
+    pub pure comptime fn is_unsafe(self) -> bool = self.is_unsafe;
+
+    pub pure comptime fn abi(self) -> ?Symbol = self.abi;
+
+    pub pure comptime fn params(self) -> List<ParamSpec> = self.params;
+
+    pub pure comptime fn return_reach_params(self) -> List<Symbol> = self.return_reach_params;
+
+    pub pure comptime fn body_source(self) -> ?str = self.body_source;
+
+    {- Pure fluent chainable builders (return updated copy). -}
+    pub pure comptime fn with_visibility(self, vis: Visibility) -> Self {
+        var next = self;
+        next.visibility = vis;
+        next
     }
 
-    pub pure comptime fn ReturnType(self) -> Type {
-        self.return_type
+    pub pure comptime fn with_stage(self, stage: FunctionStage) -> Self {
+        var next = self;
+        next.stage = stage;
+        next
     }
 
+    pub pure comptime fn with_inline(self, inline_flag: bool) -> Self {
+        var next = self;
+        next.is_inline = inline_flag;
+        next
+    }
+
+    pub pure comptime fn with_unsafe(self, unsafe_flag: bool) -> Self {
+        var next = self;
+        next.is_unsafe = unsafe_flag;
+        next
+    }
+
+    pub pure comptime fn with_abi(self, abi_name: ?Symbol) -> Self {
+        var next = self;
+        next.abi = abi_name;
+        next
+    }
+
+    pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
+        var next = self;
+        next.attributes.append(attr);
+        next
+    }
+
+    pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
+        var next = self;
+        next.clauses.append(clause);
+        next
+    }
+
+    pub pure comptime fn with_param(self, param: ParamSpec) -> Self {
+        var next = self;
+        next.params.append(param);
+        next
+    }
+
+    {- Declarative parameter specification via `...props: Object`, e.g.:
+       `FunctionBuilder.new(.add, i32).with_params { a: i32, b: i32 }`.
+       Invalid entries latch `BuildErr.InvalidFieldSpec` for atomic rejection.
+    -}
+    pub pure comptime fn with_params(self, ...props: Object) -> Self {
+        var next = self;
+        FieldDescription.parse_object(props) match {
+            desc! => {
+                let count = desc.names.len();
+                for i in 0..count {
+                    next.params.append(ParamSpec.new(desc.names[i], desc.types[i]));
+                }
+            },
+            error err => {
+                if next.pending_error == null {
+                    next.pending_error = err;
+                }
+            },
+        }
+        next
+    }
+
+    pub pure comptime fn with_error_row(self, err_row: ?Type) -> Self {
+        var next = self;
+        next.error_row = err_row;
+        next
+    }
+
+    pub pure comptime fn with_return_reach(self, param: Symbol) -> Self {
+        var next = self;
+        next.return_reach_params.append(param);
+        next
+    }
+
+    pub pure comptime fn with_effect_row(self, eff_row: ?Type) -> Self {
+        var next = self;
+        next.effect_row = eff_row;
+        next
+    }
+
+    pub pure comptime fn with_body_source(self, body: str) -> Self {
+        var next = self;
+        next.body_source = body;
+        next
+    }
+
+    pub pure comptime fn with_variadic(self, variadic_flag: bool) -> Self {
+        var next = self;
+        next.is_variadic = variadic_flag;
+        next
+    }
+
+    pub pure comptime fn with_weak(self, weak_flag: bool) -> Self {
+        var next = self;
+        next.is_weak = weak_flag;
+        next
+    }
+
+    pub pure comptime fn with_link_name(self, name: ?str) -> Self {
+        var next = self;
+        next.link_name = name;
+        next
+    }
+
+    pub pure comptime fn with_type_binding(self, name: Symbol, ty: Type) -> Self {
+        var next = self;
+        next.type_binding_names.append(name);
+        next.type_binding_values.append(ty);
+        next
+    }
+
+    {- In-place value-reference mutators (`self` without pointers). -}
     pub comptime fn set_visibility(self, vis: Visibility) {
         self.visibility = vis;
     }
@@ -104,10 +303,6 @@ impl FunctionBuilder {
         self.return_reach_params.append(param);
     }
 
-    pub pure comptime fn return_reach_params(self) -> List<Symbol> {
-        self.return_reach_params
-    }
-
     pub comptime fn set_effect_row(self, eff_row: ?Type) {
         self.effect_row = eff_row;
     }
@@ -133,100 +328,72 @@ impl FunctionBuilder {
         self.type_binding_values.append(ty);
     }
 
+    {- Checked parameter list edits returning `!BuildErr`. -}
+    pub comptime fn insert_param(self, index: Integer, param: ParamSpec) -> !BuildErr void {
+        validate_index(self.params.len(), index, .allow_end = true)!;
+        let next? = self.params.replace_range(index, index, [param]) else { return error BuildErr.IndexOutOfBounds; }
+        self.params = next;
+    }
+
+    pub comptime fn replace_param(self, index: Integer, param: ParamSpec) -> !BuildErr void {
+        validate_index(self.params.len(), index)!;
+        let next? = self.params.replace_range(index, index + 1, [param]) else { return error BuildErr.IndexOutOfBounds; }
+        self.params = next;
+    }
+
+    pub comptime fn remove_param(self, index: Integer) -> !BuildErr ParamSpec {
+        validate_index(self.params.len(), index)!;
+        let removed = self.params[index];
+        let next? = self.params.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        self.params = next;
+        removed
+    }
+
     pub pure comptime fn validate(self) -> !BuildErr void {
-        if is_reserved_name(self.name) {
-            return error BuildErr.ReservedName;
+        self.pending_error match {
+            err? => return error err,
+            null => {},
         }
-        self.stage match {
-            .runtime_fn => {},
-            .comptime_fn => {},
-            .pure_comptime_fn => {},
-            _ => return error BuildErr.InvalidStage,
-        }
+        validate_name(self.name)!;
+        let _ = format_stage_prefix(self.stage)!;
         self.visibility match {
             .module_private => return error BuildErr.InvalidVisibility,
             _ => {},
         }
-        if self.clauses.len() != 0 {
-            return error BuildErr.UnresolvedClause;
-        }
-        if self.attributes.len() != 0 {
-            return error BuildErr.InvalidAttribute;
-        }
-        if self.effect_row != null {
-            return error BuildErr.InvalidStage;
-        }
+        return error BuildErr.UnresolvedClause while self.clauses.len() != 0;
+        return error BuildErr.InvalidAttribute while self.attributes.len() != 0;
+        return error BuildErr.InvalidStage while self.effect_row != null;
+
+        let self_sym = bindings.str_to_symbol("self");
         var param_names: List<Symbol> = [];
         let count = self.params.len();
-        var i: Integer = 0;
-        while i < count {
+        for i in 0..count {
             let param_name = self.params[i].name;
-            let is_receiver_self = i == 0 and param_name == bindings.str_to_symbol("self");
+            let is_receiver_self = i == 0 and param_name == self_sym;
             if not is_receiver_self and is_reserved_name(param_name) {
                 return error BuildErr.ReservedName;
             }
             param_names.append(param_name);
-            i += 1;
         }
-        if has_duplicate_symbols(param_names) {
-            return error BuildErr.DuplicateField;
-        }
-        let reach_count = self.return_reach_params.len();
-        var ri: Integer = 0;
-        while ri < reach_count {
-            let rp = self.return_reach_params[ri];
+        return error BuildErr.DuplicateField while has_duplicate_symbols(param_names);
+
+        for rp in self.return_reach_params {
             var found = false;
-            var pi: Integer = 0;
-            while pi < count {
-                if param_names[pi] == rp {
+            for pn in param_names {
+                if pn == rp {
                     found = true;
                 }
-                pi += 1;
             }
-            if not found {
-                return error BuildErr.InvalidReachParam;
-            }
-            ri += 1;
+            return error BuildErr.InvalidReachParam while not found;
         }
     }
 
-    pub pure comptime fn visibility(self) -> Visibility {
-        self.visibility
-    }
-
-    pub pure comptime fn stage(self) -> FunctionStage {
-        self.stage
-    }
-
-    pub pure comptime fn is_inline(self) -> bool {
-        self.is_inline
-    }
-
-    pub pure comptime fn is_unsafe(self) -> bool {
-        self.is_unsafe
-    }
-
-    pub pure comptime fn abi(self) -> ?Symbol {
-        self.abi
-    }
-
-    pub pure comptime fn params(self) -> List<ParamSpec> {
-        self.params
-    }
-
-    pub pure comptime fn body_source(self) -> ?str {
-        self.body_source
-    }
-
-    {- Synthesize the real compiler function type for this validated function draft via `abi_fn_type`. -}
+    {- Synthesize the real compiler function type via `abi_fn_type`. -}
     pub pure comptime fn FnType(self) -> !BuildErr Type {
         self.validate()!;
         var arg_tys: List<Type> = [];
-        let count = self.params.len();
-        var i: Integer = 0;
-        while i < count {
-            arg_tys.append(self.params[i].param_type);
-            i += 1;
+        for param in self.params {
+            arg_tys.append(param.param_type);
         }
         let callconv = self.abi match {
             sym? => sym,
@@ -235,93 +402,43 @@ impl FunctionBuilder {
         bindings.abi_fn_type(self.return_type, arg_tys, callconv, self.is_unsafe, self.is_variadic)
     }
 
-    {- Render a validated function signature or body as canonical Flurry source. -}
+    {- Render a validated function signature or body as canonical Flurry display source. -}
     pub pure comptime fn to_source(self) -> !BuildErr str {
         self.validate()!;
-        var out = self.abi match {
-            sym? => str_concat(str_concat("^attrs.abi(.", bindings.symbol_to_str(sym)), ")\n"),
+        let abi_attr = self.abi match {
+            sym? => "^attrs.abi(." ++ bindings.symbol_to_str(sym) ++ ")\n",
             null => "",
         }
-        out = str_concat(out, visibility_prefix(self.visibility));
-        if self.is_inline {
-            out = str_concat(out, "inline ");
+        let inline_kw = if self.is_inline { "inline " } else { "" }
+        let unsafe_kw = if self.is_unsafe { "unsafe " } else { "" }
+        let stage_kw = format_stage_prefix(self.stage)!;
+        let reach = format_reach_clause(self.return_reach_params);
+        let err_prefix = self.error_row match {
+            err_ty? => "!" ++ bindings.type_name(err_ty) ++ " ",
+            null => "",
         }
-        if self.is_unsafe {
-            out = str_concat(out, "unsafe ");
-        }
-        out = self.stage match {
-            .runtime_fn => str_concat(out, "fn "),
-            .comptime_fn => str_concat(out, "comptime fn "),
-            .pure_comptime_fn => str_concat(out, "pure comptime fn "),
-            _ => return error BuildErr.InvalidStage,
-        }
-        out = str_concat(out, bindings.symbol_to_str(self.name));
-        out = str_concat(out, "(");
-        let pcount = self.params.len();
-        var i: Integer = 0;
-        while i < pcount {
-            if i > 0 {
-                out = str_concat(out, ", ");
-            }
-            let p = self.params[i];
-            if p.is_named_optional {
-                out = str_concat(out, ".");
-            }
-            out = str_concat(out, bindings.symbol_to_str(p.name));
-            out = str_concat(out, ": ");
-            out = str_concat(out, bindings.type_name(p.param_type));
-            p.default_source match {
-                def_src? => {
-                    out = str_concat(out, " = ");
-                    out = str_concat(out, def_src);
-                },
-                null => {},
-            }
-            i += 1;
-        }
-        out = str_concat(out, ") -> ");
-        let rcount = self.return_reach_params.len();
-        if rcount == 1 {
-            out = str_concat(out, "&");
-            out = str_concat(out, bindings.symbol_to_str(self.return_reach_params[0]));
-            out = str_concat(out, " ");
-        } else if rcount > 1 {
-            out = str_concat(out, "&(");
-            var ri: Integer = 0;
-            while ri < rcount {
-                if ri > 0 {
-                    out = str_concat(out, ", ");
-                }
-                out = str_concat(out, bindings.symbol_to_str(self.return_reach_params[ri]));
-                ri += 1;
-            }
-            out = str_concat(out, ") ");
-        }
-        self.error_row match {
-            err_ty? => {
-                out = str_concat(out, "!");
-                out = str_concat(out, bindings.type_name(err_ty));
-                out = str_concat(out, " ");
-            },
-            null => {},
-        }
-        out = str_concat(out, bindings.type_name(self.return_type));
+        let sig =
+            abi_attr
+                ++ visibility_prefix(self.visibility)
+                ++ inline_kw
+                ++ unsafe_kw
+                ++ stage_kw
+                ++ bindings.symbol_to_str(self.name)
+                ++ "("
+                ++ format_params(self.params)
+                ++ ") -> "
+                ++ reach
+                ++ err_prefix
+                ++ bindings.type_name(self.return_type);
         self.body_source match {
-            body? => {
-                out = str_concat(out, " {\n    ");
-                out = str_concat(out, body);
-                str_concat(out, "\n}")
-            },
-            null => str_concat(out, ";"),
+            body? => sig ++ " {\n    " ++ body ++ "\n}",
+            null => sig ++ ";",
         }
     }
 
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
         self.validate()!;
-        let path = bindings.TryBuildFunction(self) match {
-            p? => p,
-            null => return error BuildErr.AlreadyPublished,
-        }
+        let path? = bindings.TryBuildFunction(self) else { return error BuildErr.AlreadyPublished; }
         ItemHandle.new(path, .visibility = self.visibility)
     }
 }

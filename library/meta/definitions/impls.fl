@@ -2,11 +2,13 @@ use List;
 use bindings;
 use bindings.Object;
 use builtin.{Integer, Symbol, Type, void}
-use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, ItemHandle, has_duplicate_symbols}
+use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, FieldDescription, ItemHandle, has_duplicate_symbols, validate_index}
 use definitions.functions.FunctionBuilder;
 
 {-
-    Transactional draft builder for inherent and trait `impl` blocks (`WL-05-19`).
+    Transactional draft builder for inherent and trait `impl` blocks.
+    Publishes structured methods and associated type bindings directly through
+    the compiler's checked `TryBuildImpl` / `TryBuildTraitImpl` services.
 -}
 pub struct ImplBuilder {
     target_type: Type,
@@ -15,27 +17,86 @@ pub struct ImplBuilder {
     assoc_bindings: Object,
     methods: List<FunctionBuilder>,
     attributes: List<AttributeSpec>,
+    pending_error: ?BuildErr,
 }
 
 impl ImplBuilder {
     pub pure comptime fn new_inherent(target: Type) -> Self {
-        let empty_bindings: Object = {}
-        Self { target_type: target, trait_type: null, clauses: [], assoc_bindings: empty_bindings, methods: [], attributes: [] }
+        Self { target_type: target, trait_type: null, clauses: [], assoc_bindings: Object.empty(), methods: [], attributes: [], pending_error: null }
     }
 
     pub pure comptime fn new_trait(target: Type, trait_type: Type) -> Self {
-        let empty_bindings: Object = {}
-        Self { target_type: target, trait_type: trait_type, clauses: [], assoc_bindings: empty_bindings, methods: [], attributes: [] }
+        Self {
+            target_type: target,
+            trait_type: trait_type,
+            clauses: [],
+            assoc_bindings: Object.empty(),
+            methods: [],
+            attributes: [],
+            pending_error: null,
+        }
     }
 
-    pub pure comptime fn TargetType(self) -> Type {
-        self.target_type
+    {- Read-only draft inspection accessors. -}
+    pub pure comptime fn TargetType(self) -> Type = self.target_type;
+
+    pub pure comptime fn TraitType(self) -> ?Type = self.trait_type;
+
+    pub pure comptime fn methods(self) -> List<FunctionBuilder> = self.methods;
+
+    pub pure comptime fn method_count(self) -> Integer = self.methods.len();
+
+    pub pure comptime fn attributes(self) -> List<AttributeSpec> = self.attributes;
+
+    pub pure comptime fn clauses(self) -> List<ClauseSpec> = self.clauses;
+
+    {- Pure fluent chainable builders (return updated copy). -}
+    pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
+        var next = self;
+        next.attributes.append(attr);
+        next
     }
 
-    pub pure comptime fn TraitType(self) -> ?Type {
-        self.trait_type
+    pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
+        var next = self;
+        next.clauses.append(clause);
+        next
     }
 
+    pub pure comptime fn with_assoc_type(self, name: Symbol, ty: Type) -> Self {
+        var next = self;
+        next.assoc_bindings = next.assoc_bindings.append(ty, .key = name);
+        next
+    }
+
+    {- Declarative associated type specification via `...props: Object`, e.g.:
+       `ImplBuilder.new_trait(MyIter, Iterator).with_assoc_types { Item: u32 }`.
+    -}
+    pub pure comptime fn with_assoc_types(self, ...props: Object) -> Self {
+        var next = self;
+        FieldDescription.parse_object(props) match {
+            desc! => {
+                let count = desc.names.len();
+                for i in 0..count {
+                    next.assoc_bindings = next.assoc_bindings.append(desc.types[i], .key = desc.names[i]);
+                }
+            },
+            error err => {
+                if next.pending_error == null {
+                    next.pending_error = err;
+                }
+            },
+        }
+        next
+    }
+
+    pub pure comptime fn with_method(self, method: FunctionBuilder) -> Self {
+        var next = self;
+        next.methods.append(method);
+        next
+    }
+
+    {- In-place value-reference mutators (`self` without pointers). -}
     pub comptime fn add_attribute(self, attr: AttributeSpec) {
         self.attributes.append(attr);
     }
@@ -52,52 +113,57 @@ impl ImplBuilder {
         self.methods.append(method);
     }
 
+    {- Checked method list edits returning `!BuildErr`. -}
+    pub comptime fn insert_method(self, index: Integer, method: FunctionBuilder) -> !BuildErr void {
+        validate_index(self.methods.len(), index, .allow_end = true)!;
+        let next? = self.methods.replace_range(index, index, [method]) else { return error BuildErr.IndexOutOfBounds; }
+        self.methods = next;
+    }
+
+    pub comptime fn replace_method(self, index: Integer, method: FunctionBuilder) -> !BuildErr void {
+        validate_index(self.methods.len(), index)!;
+        let next? = self.methods.replace_range(index, index + 1, [method]) else { return error BuildErr.IndexOutOfBounds; }
+        self.methods = next;
+    }
+
+    pub comptime fn remove_method(self, index: Integer) -> !BuildErr FunctionBuilder {
+        validate_index(self.methods.len(), index)!;
+        let removed = self.methods[index];
+        let next? = self.methods.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        self.methods = next;
+        removed
+    }
+
     pub pure comptime fn validate(self) -> !BuildErr void {
-        if self.clauses.len() != 0 {
-            return error BuildErr.UnresolvedClause;
+        self.pending_error match {
+            err? => return error err,
+            null => {},
         }
-        if self.attributes.len() != 0 {
-            return error BuildErr.InvalidAttribute;
-        }
+        return error BuildErr.UnresolvedClause while self.clauses.len() != 0;
+        return error BuildErr.InvalidAttribute while self.attributes.len() != 0;
         var method_names: List<Symbol> = [];
-        let count = self.methods.len();
-        var i: Integer = 0;
-        while i < count {
-            let method = self.methods[i];
+        for method in self.methods {
             method.validate()!;
             method_names.append(method.name());
-            i += 1;
         }
-        if has_duplicate_symbols(method_names) {
-            return error BuildErr.DuplicateMethod;
-        }
+        return error BuildErr.DuplicateMethod while has_duplicate_symbols(method_names);
     }
 
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
         self.validate()!;
         self.trait_type match {
             tr? => {
-                let ok = bindings.TryBuildTraitImpl(self.target_type, tr, self.assoc_bindings, self.methods) match {
-                    published? => published,
-                    null => return error BuildErr.OrphanViolation,
+                let ok? = bindings.TryBuildTraitImpl(self.target_type, tr, self.assoc_bindings, self.methods) else {
+                    return error BuildErr.OrphanViolation;
                 }
-                if not ok {
-                    return error BuildErr.ConflictingImpl;
-                }
+                return error BuildErr.ConflictingImpl while not ok;
                 return ItemHandle.new([]);
             },
             null => {},
         }
-        if self.assoc_bindings.len() != 0 {
-            return error BuildErr.UnsupportedDeclaration;
-        }
-        let ok = bindings.TryBuildImpl(self.target_type, self.methods) match {
-            published? => published,
-            null => return error BuildErr.OrphanViolation,
-        }
-        if not ok {
-            return error BuildErr.ConflictingImpl;
-        }
+        return error BuildErr.UnsupportedDeclaration while self.assoc_bindings.len() != 0;
+        let ok? = bindings.TryBuildImpl(self.target_type, self.methods) else { return error BuildErr.OrphanViolation; }
+        return error BuildErr.ConflictingImpl while not ok;
         ItemHandle.new([])
     }
 }

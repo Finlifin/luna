@@ -1,10 +1,12 @@
 use List;
 use bindings;
-use builtin.{Symbol, Type, bool}
-use definitions.fields.{AttributeSpec, BuildErr, ClauseSpec, is_reserved_name}
+use builtin.{Symbol, Type, bool, void}
+use compilation;
+use definitions.fields.{AttributeSpec, BuildErr, ClauseSpec, build_err_message, validate_name}
 use reflection.structure.Visibility;
 
 {-
+    Transactional draft builder for concrete nominal newtypes.
     Each Build/TryBuild publishes a fresh nominal identity with the exact supplied
     representation. The draft does not grant fields, methods or trait evidence
     from that representation; values cross the boundary through explicit casts.
@@ -19,7 +21,7 @@ pub struct NewtypeBuilder {
 }
 
 impl NewtypeBuilder {
-    pub comptime fn new(representation: Type, .name: Symbol = .Generated) -> Self {
+    pub pure comptime fn new(representation: Type, .name: Symbol = .Generated) -> Self {
         Self { name: name, visibility: Visibility.package, clauses: [], attributes: [], representation: representation, is_transparent_abi: true }
     }
 
@@ -30,6 +32,53 @@ impl NewtypeBuilder {
         Self.new(subject.NewtypeRepresentation(), .name = name)
     }
 
+    {- Read-only draft inspection accessors. -}
+    pub pure comptime fn name(self) -> Symbol = self.name;
+
+    pub pure comptime fn visibility(self) -> Visibility = self.visibility;
+
+    pub pure comptime fn Representation(self) -> Type = self.representation;
+
+    pub pure comptime fn is_transparent_abi(self) -> bool = self.is_transparent_abi;
+
+    {- Pure fluent chainable builders (return updated copy). -}
+    pub pure comptime fn with_name(self, name: Symbol) -> Self {
+        var next = self;
+        next.name = name;
+        next
+    }
+
+    pub pure comptime fn with_visibility(self, vis: Visibility) -> Self {
+        var next = self;
+        next.visibility = vis;
+        next
+    }
+
+    pub pure comptime fn with_transparent_abi(self, transparent: bool) -> Self {
+        var next = self;
+        next.is_transparent_abi = transparent;
+        next
+    }
+
+    pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
+        var next = self;
+        next.attributes.append(attr);
+        next
+    }
+
+    pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
+        var next = self;
+        next.clauses.append(clause);
+        next
+    }
+
+    pub pure comptime fn with_representation(self, representation: Type) -> Self {
+        var next = self;
+        next.representation = representation;
+        next
+    }
+
+    {- In-place value-reference mutators (`self` without pointers). -}
     pub comptime fn set_visibility(self, vis: Visibility) {
         self.visibility = vis;
     }
@@ -50,17 +99,22 @@ impl NewtypeBuilder {
         self.representation = representation;
     }
 
+    pub pure comptime fn validate(self) -> !BuildErr void {
+        validate_name(self.name)!;
+        return error BuildErr.UnresolvedClause while self.clauses.len() > 0;
+        return error BuildErr.InvalidAttribute while self.attributes.len() > 0;
+        return error BuildErr.Unsupported while not self.is_transparent_abi;
+    }
+
     pub comptime fn TryBuild(self) -> !BuildErr Type {
-        if is_reserved_name(self.name) {
-            return error BuildErr.ReservedName;
-        }
-        if self.clauses.len() > 0 {
-            return error BuildErr.UnresolvedClause;
-        }
+        self.validate()!;
         bindings.BuildNewtype(self.name, self.representation)
     }
 
     pub comptime fn Build(self) -> Type {
-        bindings.BuildNewtype(self.name, self.representation)
+        self.TryBuild() match {
+            built! => built,
+            error err => compilation.err(build_err_message(err, "NewtypeBuilder.Build")),
+        }
     }
 }

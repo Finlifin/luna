@@ -1,15 +1,14 @@
 use List;
 use bindings;
 use builtin.{Symbol, Type, str, void}
-use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, ItemHandle, is_reserved_name, visibility_prefix}
+use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, ItemHandle, validate_name, visibility_prefix}
 use reflection.structure.Visibility;
-use text.bindings.concat as str_concat;
 
 {-
-    Transactional draft builder for transparent type aliases (`WL-05-18`).
+    Transactional draft builder for transparent type aliases.
     `EvalType()` resolves concrete non-generic alias targets directly without
-    unfolding opaque normal-form heads; `to_source()` renders the declaration
-    source; `publish()` stages and publishes the alias via `build_type_alias`.
+    unfolding opaque normal-form heads; `publish()` publishes through
+    `bindings.TryBuildTypeAlias`; `to_source()` renders display text only.
 -}
 pub struct TypeAliasBuilder {
     name: Symbol,
@@ -24,26 +23,43 @@ impl TypeAliasBuilder {
         Self { name: name, visibility: Visibility.package, clauses: [], attributes: [], target: null }
     }
 
-    pub pure comptime fn name(self) -> Symbol {
-        self.name
+    {- Read-only draft inspection accessors. -}
+    pub pure comptime fn name(self) -> Symbol = self.name;
+
+    pub pure comptime fn visibility(self) -> Visibility = self.visibility;
+
+    pub pure comptime fn TargetType(self) -> ?Type = self.target;
+
+    pub pure comptime fn attributes(self) -> List<AttributeSpec> = self.attributes;
+
+    pub pure comptime fn clauses(self) -> List<ClauseSpec> = self.clauses;
+
+    {- Pure fluent chainable builders (return updated copy). -}
+    pub pure comptime fn with_visibility(self, vis: Visibility) -> Self {
+        var next = self;
+        next.visibility = vis;
+        next
     }
 
-    pub pure comptime fn visibility(self) -> Visibility {
-        self.visibility
+    pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
+        var next = self;
+        next.attributes.append(attr);
+        next
     }
 
-    pub pure comptime fn TargetType(self) -> ?Type {
-        self.target
+    pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
+        var next = self;
+        next.clauses.append(clause);
+        next
     }
 
-    pub pure comptime fn attributes(self) -> List<AttributeSpec> {
-        self.attributes
+    pub pure comptime fn with_target(self, target: Type) -> Self {
+        var next = self;
+        next.target = target;
+        next
     }
 
-    pub pure comptime fn clauses(self) -> List<ClauseSpec> {
-        self.clauses
-    }
-
+    {- In-place value-reference mutators (`self` without pointers). -}
     pub comptime fn set_visibility(self, vis: Visibility) {
         self.visibility = vis;
     }
@@ -61,18 +77,10 @@ impl TypeAliasBuilder {
     }
 
     pub pure comptime fn validate(self) -> !BuildErr void {
-        if is_reserved_name(self.name) {
-            return error BuildErr.ReservedName;
-        }
-        self.target match {
-            _? => {},
-            null => {
-                return error BuildErr.InvalidLayout;
-            },
-        }
-        if self.clauses.len() > 0 {
-            return error BuildErr.UnresolvedClause;
-        }
+        validate_name(self.name)!;
+        let _? = self.target else { return error BuildErr.InvalidLayout; }
+        return error BuildErr.UnresolvedClause while self.clauses.len() > 0;
+        return error BuildErr.InvalidAttribute while self.attributes.len() > 0;
     }
 
     pub pure comptime fn EvalType(self) -> !BuildErr Type {
@@ -83,15 +91,10 @@ impl TypeAliasBuilder {
         }
     }
 
-    {- Render a validated `typealias` declaration as canonical Flurry source. -}
+    {- Render a validated `typealias` declaration as canonical Flurry display source. -}
     pub pure comptime fn to_source(self) -> !BuildErr str {
         let target_ty = self.EvalType()!;
-        var out = visibility_prefix(self.visibility);
-        out = str_concat(out, "typealias ");
-        out = str_concat(out, bindings.symbol_to_str(self.name));
-        out = str_concat(out, " = ");
-        out = str_concat(out, bindings.type_name(target_ty));
-        str_concat(out, ";")
+        visibility_prefix(self.visibility) ++ "typealias " ++ bindings.symbol_to_str(self.name) ++ " = " ++ bindings.type_name(target_ty) ++ ";"
     }
 
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
@@ -101,10 +104,7 @@ impl TypeAliasBuilder {
             .package => false,
             .module_private => return error BuildErr.InvalidVisibility,
         }
-        let path = bindings.TryBuildTypeAlias(self.name, target_ty, is_public) match {
-            p? => p,
-            null => return error BuildErr.AlreadyPublished,
-        }
+        let path? = bindings.TryBuildTypeAlias(self.name, target_ty, is_public) else { return error BuildErr.AlreadyPublished; }
         ItemHandle.new(path, .visibility = self.visibility)
     }
 }

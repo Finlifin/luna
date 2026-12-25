@@ -1,13 +1,44 @@
 use List;
 use bindings;
 use builtin.{Integer, Symbol, Type, bool, str, void}
-use definitions.common.{AssocItemSpec, AttributeSpec, BuildErr, ClauseSpec, has_duplicate_symbols, is_reserved_name, visibility_prefix}
+use definitions.common.{AssocItemSpec, AttributeSpec, BuildErr, ClauseSpec, has_duplicate_symbols, validate_index, validate_name, visibility_prefix}
 use definitions.functions.FunctionBuilder;
 use reflection.structure.Visibility;
-use text.bindings.concat as str_concat;
+
+pure comptime fn format_supertraits(supers: List<Type>) -> str {
+    let count = supers.len();
+    return "" while count == 0;
+    var out = " :- ";
+    for i in 0..count {
+        if i > 0 {
+            out = out ++ " + ";
+        }
+        out = out ++ bindings.type_name(supers[i]);
+    }
+    out
+}
+
+pure comptime fn format_assoc_item(item: AssocItemSpec) -> str {
+    let prefix = "    assoc " ++ bindings.symbol_to_str(item.name);
+    if item.is_type {
+        let def = item.item_type match {
+            def_ty? => " = " ++ bindings.type_name(def_ty),
+            null => "",
+        }
+        prefix ++ ": Type" ++ def ++ ";\n"
+    } else {
+        let ty = item.item_type match {
+            cty? => ": " ++ bindings.type_name(cty),
+            null => "",
+        }
+        prefix ++ ty ++ ";\n"
+    }
+}
 
 {-
-    Transactional draft builder for traits (`WL-05-19`).
+    Transactional draft builder for runtime and `pure comptime` traits.
+    Publishes structured associated items and method signatures directly through
+    `bindings.BuildTrait`. `to_source()` renders display text only.
 -}
 pub struct TraitBuilder {
     name: Symbol,
@@ -34,38 +65,69 @@ impl TraitBuilder {
         }
     }
 
-    pub pure comptime fn name(self) -> Symbol {
-        self.name
+    {- Read-only draft inspection accessors. -}
+    pub pure comptime fn name(self) -> Symbol = self.name;
+
+    pub pure comptime fn visibility(self) -> Visibility = self.visibility;
+
+    pub pure comptime fn is_pure_comptime(self) -> bool = self.is_pure_comptime;
+
+    pub pure comptime fn supertraits(self) -> List<Type> = self.supertraits;
+
+    pub pure comptime fn assoc_items(self) -> List<AssocItemSpec> = self.assoc_items;
+
+    pub pure comptime fn methods(self) -> List<FunctionBuilder> = self.method_sigs;
+
+    pub pure comptime fn attributes(self) -> List<AttributeSpec> = self.attributes;
+
+    pub pure comptime fn clauses(self) -> List<ClauseSpec> = self.clauses;
+
+    {- Pure fluent chainable builders (return updated copy). -}
+    pub pure comptime fn with_visibility(self, vis: Visibility) -> Self {
+        var next = self;
+        next.visibility = vis;
+        next
     }
 
-    pub pure comptime fn visibility(self) -> Visibility {
-        self.visibility
+    pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
+        var next = self;
+        next.attributes.append(attr);
+        next
     }
 
-    pub pure comptime fn is_pure_comptime(self) -> bool {
-        self.is_pure_comptime
+    pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
+        var next = self;
+        next.clauses.append(clause);
+        next
     }
 
-    pub pure comptime fn supertraits(self) -> List<Type> {
-        self.supertraits
+    pub pure comptime fn with_supertrait(self, super_trait: Type) -> Self {
+        var next = self;
+        next.supertraits.append(super_trait);
+        next
     }
 
-    pub pure comptime fn assoc_items(self) -> List<AssocItemSpec> {
-        self.assoc_items
+    pub pure comptime fn with_assoc_item(self, item: AssocItemSpec) -> Self {
+        var next = self;
+        next.assoc_items.append(item);
+        next
     }
 
-    pub pure comptime fn methods(self) -> List<FunctionBuilder> {
-        self.method_sigs
+    pub pure comptime fn with_assoc_type(self, name: Symbol, .default_type: ?Type = null) -> Self {
+        self.with_assoc_item(AssocItemSpec.assoc_type(name, .default_type = default_type))
     }
 
-    pub pure comptime fn attributes(self) -> List<AttributeSpec> {
-        self.attributes
+    pub pure comptime fn with_assoc_const(self, name: Symbol, const_type: Type) -> Self {
+        self.with_assoc_item(AssocItemSpec.assoc_const(name, const_type))
     }
 
-    pub pure comptime fn clauses(self) -> List<ClauseSpec> {
-        self.clauses
+    pub pure comptime fn with_method(self, method: FunctionBuilder) -> Self {
+        var next = self;
+        next.method_sigs.append(method);
+        next
     }
 
+    {- In-place value-reference mutators (`self` without pointers). -}
     pub comptime fn set_visibility(self, vis: Visibility) {
         self.visibility = vis;
     }
@@ -90,101 +152,81 @@ impl TraitBuilder {
         self.method_sigs.append(method);
     }
 
-    pub pure comptime fn validate(self) -> !BuildErr void {
-        if is_reserved_name(self.name) {
-            return error BuildErr.ReservedName;
-        }
-        var assoc_names: List<Symbol> = [];
-        let acount = self.assoc_items.len();
-        var i: Integer = 0;
-        while i < acount {
-            let item_name = self.assoc_items[i].name;
-            if is_reserved_name(item_name) {
-                return error BuildErr.ReservedName;
-            }
-            assoc_names.append(item_name);
-            i += 1;
-        }
-        if has_duplicate_symbols(assoc_names) {
-            return error BuildErr.DuplicateField;
-        }
-        var method_names: List<Symbol> = [];
-        let mcount = self.method_sigs.len();
-        var j: Integer = 0;
-        while j < mcount {
-            let method = self.method_sigs[j];
-            method.validate()!;
-            method_names.append(method.name());
-            j += 1;
-        }
-        if has_duplicate_symbols(method_names) {
-            return error BuildErr.DuplicateMethod;
-        }
+    {- Checked list edits returning `!BuildErr`. -}
+    pub comptime fn remove_assoc_item(self, index: Integer) -> !BuildErr AssocItemSpec {
+        validate_index(self.assoc_items.len(), index)!;
+        let removed = self.assoc_items[index];
+        let next? = self.assoc_items.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        self.assoc_items = next;
+        removed
     }
 
-    {- Render a validated `trait` or `pure comptime trait` declaration as Flurry source. -}
+    pub comptime fn insert_method(self, index: Integer, method: FunctionBuilder) -> !BuildErr void {
+        validate_index(self.method_sigs.len(), index, .allow_end = true)!;
+        let next? = self.method_sigs.replace_range(index, index, [method]) else { return error BuildErr.IndexOutOfBounds; }
+        self.method_sigs = next;
+    }
+
+    pub comptime fn replace_method(self, index: Integer, method: FunctionBuilder) -> !BuildErr void {
+        validate_index(self.method_sigs.len(), index)!;
+        let next? = self.method_sigs.replace_range(index, index + 1, [method]) else { return error BuildErr.IndexOutOfBounds; }
+        self.method_sigs = next;
+    }
+
+    pub comptime fn remove_method(self, index: Integer) -> !BuildErr FunctionBuilder {
+        validate_index(self.method_sigs.len(), index)!;
+        let removed = self.method_sigs[index];
+        let next? = self.method_sigs.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        self.method_sigs = next;
+        removed
+    }
+
+    pub pure comptime fn validate(self) -> !BuildErr void {
+        validate_name(self.name)!;
+        return error BuildErr.UnresolvedClause while self.clauses.len() != 0;
+        return error BuildErr.InvalidAttribute while self.attributes.len() != 0;
+        var assoc_names: List<Symbol> = [];
+        for item in self.assoc_items {
+            validate_name(item.name)!;
+            assoc_names.append(item.name);
+        }
+        return error BuildErr.DuplicateField while has_duplicate_symbols(assoc_names);
+        var method_names: List<Symbol> = [];
+        for method in self.method_sigs {
+            method.validate()!;
+            method_names.append(method.name());
+        }
+        return error BuildErr.DuplicateMethod while has_duplicate_symbols(method_names);
+    }
+
+    {- Render a validated `trait` or `pure comptime trait` declaration as canonical Flurry display source. -}
     pub pure comptime fn to_source(self) -> !BuildErr str {
         self.validate()!;
-        var out = visibility_prefix(self.visibility);
-        if self.is_pure_comptime {
-            out = str_concat(out, "pure comptime ");
+        let stage_kw = if self.is_pure_comptime { "pure comptime " } else { "" }
+        var body = "";
+        for item in self.assoc_items {
+            body = body ++ format_assoc_item(item);
         }
-        out = str_concat(out, "trait ");
-        out = str_concat(out, bindings.symbol_to_str(self.name));
-        let scount = self.supertraits.len();
-        if scount > 0 {
-            out = str_concat(out, " :- ");
-            var s: Integer = 0;
-            while s < scount {
-                if s > 0 {
-                    out = str_concat(out, " + ");
-                }
-                out = str_concat(out, bindings.type_name(self.supertraits[s]));
-                s += 1;
-            }
+        for method in self.method_sigs {
+            let method_src = method.to_source()!;
+            body = body ++ "    " ++ method_src ++ "\n";
         }
-        out = str_concat(out, " {\n");
-        let acount = self.assoc_items.len();
-        var i: Integer = 0;
-        while i < acount {
-            let item = self.assoc_items[i];
-            out = str_concat(out, "    assoc ");
-            out = str_concat(out, bindings.symbol_to_str(item.name));
-            if item.is_type {
-                out = str_concat(out, ": Type");
-                item.item_type match {
-                    def_ty? => {
-                        out = str_concat(out, " = ");
-                        out = str_concat(out, bindings.type_name(def_ty));
-                    },
-                    null => {},
-                }
-            } else {
-                item.item_type match {
-                    cty? => {
-                        out = str_concat(out, ": ");
-                        out = str_concat(out, bindings.type_name(cty));
-                    },
-                    null => {},
-                }
-            }
-            out = str_concat(out, ";\n");
-            i += 1;
-        }
-        let mcount = self.method_sigs.len();
-        var j: Integer = 0;
-        while j < mcount {
-            let method_src = self.method_sigs[j].to_source()!;
-            out = str_concat(out, "    ");
-            out = str_concat(out, method_src);
-            out = str_concat(out, "\n");
-            j += 1;
-        }
-        str_concat(out, "}")
+        visibility_prefix(self.visibility)
+            ++ stage_kw
+            ++ "trait "
+            ++ bindings.symbol_to_str(self.name)
+            ++ format_supertraits(self.supertraits)
+            ++ " {\n"
+            ++ body
+            ++ "}"
+    }
+
+    pub comptime fn TryBuild(self) -> !BuildErr Type {
+        self.validate()!;
+        bindings.BuildTrait(self.name, self.is_pure_comptime, self.supertraits, self.assoc_items, self.method_sigs)
     }
 
     pub comptime fn Build(self) -> !BuildErr Type {
-        self.validate()!;
-        bindings.BuildTrait(self.name, self.is_pure_comptime, self.supertraits, self.assoc_items, self.method_sigs)
+        self.TryBuild()
     }
 }
