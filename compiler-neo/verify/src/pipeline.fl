@@ -15,7 +15,7 @@ use luna_pool.TermId;
 use luna_resolution.{BodyAssumptions, ImplOverlay}
 use memory_effects.{MemoryEffects, analyze}
 use oracle.Oracle;
-use passes.{CleanupSite, VerifyErr, VerifyOutput}
+use passes.{CleanupSite, VerifyErr, VerifyOutput, pt_verify_outcomes}
 use places.{Fact, Place}
 use purity_stack.{Certification, certify}
 use scalar_flow.{ScalarFlow, verify_scalar_flow}
@@ -418,11 +418,9 @@ pub fn verify_fn_unit(
 where
     quote fc: *Fcu,
     outcomes
-        modify(pt, fc, assumptions'cell)
-            and read(body, overlay, hir'cell, .heap, .external)
-            and write(.heap, .external)
-            and kill(pt.scratch(), assumptions'cell, fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
-            and system(),
+        pt_verify_outcomes(pt, fc)
+            and external_io_effect(assumptions'cell)
+            and read(body, overlay, hir'cell),
 {
     return error VerifyErr.CfgMalformed while body.owner.* != decl;
     let proof = prepare(pt, body, overlay, .assumptions = assumptions)! {
@@ -1120,7 +1118,9 @@ fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
             for i in 0usize..parents.len() {
                 let cand = parents[i].*;
                 continue while cand == member;
-                let meta = fc.metadata(cand)! { _ => continue, }
+                let meta = fc.metadata(cand)! {
+                    _ => continue,
+                }
                 continue while not meta.fields.is_empty() or is_impl_decl(fc, img.lane.*, cand);
                 return cand while cand.raw_u32() > member.raw_u32();
                 prior = cand;

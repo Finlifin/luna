@@ -174,15 +174,15 @@ impl DenseDeclTable {
             synth_hirs: RwLock<SynthHirStore>.new(SynthHirStore { entries: Vec<SynthHirEntry>.new() }),
         }
 
+    pub spec fn mutate_outcomes(*self) -> MemoryEffect =
+        modify(self) and kill(self.storage) and io_effect();
+
+    pub spec fn body_outcomes(*self, body: MemoryView) -> MemoryEffect =
+        self.mutate_outcomes() and modify(body) and connect(body, self);
+
     pub fn set_synth_hir(*self, id: DeclId, hir: FileHir) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.synth_hirs, .heap, .external)
-                and connect(hir'cell, self)
-                and system(),
+        outcomes modify(self) and kill(self.synth_hirs) and connect(hir'cell, self) and io_effect(),
     {
         return false while self.local_index(id).is_none();
         let layout? = Layout.of(FileHir) else { return false; }
@@ -264,12 +264,7 @@ impl DenseDeclTable {
         .public_member: bool = false,
     ) -> !AllocErr DeclId
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -295,12 +290,7 @@ impl DenseDeclTable {
         .public_member: bool = false,
     ) -> DeclId
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(),
     {
         deliver_alloc<DefaultAllocator.default>(
             self
@@ -318,12 +308,7 @@ impl DenseDeclTable {
     where
         A :- Allocator,
         quote a: lift *A,
-        outcomes
-            modify(self, hir)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes() and modify(hir),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -339,12 +324,7 @@ impl DenseDeclTable {
     where
         A :- Allocator,
         quote a: lift *A,
-        outcomes
-            modify(self, hir)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes() and modify(hir),
     {
         deliver_alloc<DefaultAllocator.default>(self.try_register_hir(hir))
     }
@@ -499,12 +479,7 @@ impl DenseDeclTable {
         .has_quote_params: bool = false,
     ) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -540,12 +515,7 @@ impl DenseDeclTable {
 
     pub fn set_associated(*self, id: DeclId, items: Slice<DeclId>) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -564,12 +534,7 @@ impl DenseDeclTable {
 
     pub fn set_layout(*self, id: DeclId, value: TypeLayout, offsets: Slice<u64>) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(),
     {
         let guard = self.storage.write();
         guard.as_ptr().set_layout(id, value, offsets)
@@ -592,12 +557,7 @@ impl DenseDeclTable {
 
     pub fn try_append_extra(*self, words: Slice<u32>) -> !AllocErr ExtraSlice
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(),
     {
         let guard = self.storage.write();
         guard.as_ptr().append_extra(words)
@@ -605,12 +565,7 @@ impl DenseDeclTable {
 
     pub fn append_extra(*self, words: Slice<u32>) -> ExtraSlice
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(),
     {
         deliver_alloc<DefaultAllocator.default>(self.try_append_extra(words))
     }
@@ -656,13 +611,7 @@ impl DenseDeclTable {
         .replace: bool = false,
     ) -> !AllocErr bool
     where
-        outcomes
-            modify(self, body'cell)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and connect(body'cell, self)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.body_outcomes(body'cell),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -679,13 +628,7 @@ impl DenseDeclTable {
         .replace: bool = false,
     ) -> bool
     where
-        outcomes
-            modify(self, body'cell)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and connect(body'cell, self)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.body_outcomes(body'cell),
     {
         self.try_set_body(id, body, .transparent = transparent, .replace = replace)! {
             _ => return false,
@@ -694,13 +637,7 @@ impl DenseDeclTable {
 
     pub fn replace_body(*self, id: DeclId, body: BodyIr, .transparent: bool = false) -> bool
     where
-        outcomes
-            modify(self, body'cell)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and connect(body'cell, self)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.body_outcomes(body'cell),
     {
         self.set_body(id, body, .transparent = transparent, .replace = true)
     }

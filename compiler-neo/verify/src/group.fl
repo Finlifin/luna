@@ -10,7 +10,7 @@ use luna_fcu.{Fcu, PerThread}
 use luna_hir.FileHir;
 use luna_resolution.{BodyAssumptions, ImplOverlay}
 use oracle.{Behavior, Draft, Oracle}
-use passes.{MAX_SCC_FIXPOINT_ROUNDS, VerifyErr, VerifyOutput}
+use passes.{MAX_SCC_FIXPOINT_ROUNDS, VerifyErr, VerifyOutput, pt_verify_outcomes}
 use pipeline.{
     LocalEvidence,
     body_has_effect_or_ptr_capture,
@@ -89,7 +89,8 @@ impl Member {
                 or self.body.*.flags.*.has_capturing_effect
                 or self.body.*.flags.*.has_async_effect;
         let unknown_esc = c.flags.has_dynamic_call or c.flags.conservative_fallback or eff or has_addr;
-        let cap_words = params(self.body.*, resources.facts.as_slice(), unknown_esc, .fc = fc, .oracle = oracle);
+        let cap_words =
+            params(self.body.*, resources.facts.as_slice(), unknown_esc, .fc = fc, .oracle = oracle);
         self.draft.* = Draft {
             behavior: behavior,
             facts: resources.facts,
@@ -110,21 +111,19 @@ pub struct VerificationTask {
 }
 
 impl VerificationTask {
+    spec fn member_view(*self) -> MemoryView {
+        union_view(
+            self.member.*.proof'cell,
+            self.member.*.draft'cell,
+            self.member.*.output'cell,
+            self.member.*.reads.buffer(),
+            self.member.*.deferred'cell,
+        )
+    }
+
     pub fn run(*self, worker: usize, .trace: bool = false)
     where
-        outcomes
-            modify(self)
-                and kill(
-                    self.member.*.proof'cell,
-                    self.member.*.draft'cell,
-                    self.member.*.output'cell,
-                    self.member.*.reads.buffer(),
-                    self.member.*.deferred'cell,
-                )
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.member_view()) and io_effect(),
     {
         let start = if trace { std.time.Instant.now() } else { null }
         let fc = self.root.*;
@@ -153,7 +152,9 @@ impl VerificationTask {
     pub fn owner(*self) -> luna_base.DeclId = self.member.*.body.*.owner.*;
 
     pub fn owner_name(*self) -> &self str {
-        let meta = self.root.*.metadata(self.owner())! { _ => return "", }
+        let meta = self.root.*.metadata(self.owner())! {
+            _ => return "",
+        }
         self.root.*.strings.get(meta.name).unwrap_or("")
     }
 
@@ -241,11 +242,13 @@ impl Wave {
                     let k = component.members[j].*;
                     let item = self.members[k];
                     item.cyclic.* = component.cyclic.*;
+
                     -- All joins of the previous wave are now visible, even
                     -- for a dynamically selected target in a later component.
                     -- Never filter preparation or final certification.
                     if rounds[index].* > 0u32 {
-                        item.dirty.* = reads_changed(item.reads.as_slice(), versions.as_slice(), epoch - 1usize);
+                        item.dirty.* =
+                            reads_changed(item.reads.as_slice(), versions.as_slice(), epoch - 1usize);
                     }
                     if item.dirty.* {
                         self.enqueue(k, .infer);
@@ -307,11 +310,9 @@ pub fn verify_scheduled(
 where
     quote fc: *Fcu,
     outcomes
-        modify(pt, fc, checks'cell, assumptions'cell)
-            and read(bodies, overlay, hir'cell, hirs'cell, .heap, .external)
-            and write(.heap, .external)
-            and kill(pt.scratch(), checks'cell, assumptions'cell, fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
-            and system(),
+        pt_verify_outcomes(pt, fc)
+            and external_io_effect(union_view(checks'cell, assumptions'cell))
+            and read(bodies, overlay, hir'cell, hirs'cell),
 {
     if assumptions is scopes? do {
         return error VerifyErr.CfgMalformed while scopes.len() != bodies.len();
@@ -431,11 +432,9 @@ pub fn verify_group(
 where
     quote fc: *Fcu,
     outcomes
-        modify(pt, fc, checks'cell, assumptions'cell)
-            and read(bodies, overlay, hir'cell, hirs'cell, .heap, .external)
-            and write(.heap, .external)
-            and kill(pt.scratch(), checks'cell, assumptions'cell, fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
-            and system(),
+        pt_verify_outcomes(pt, fc)
+            and external_io_effect(union_view(checks'cell, assumptions'cell))
+            and read(bodies, overlay, hir'cell, hirs'cell),
 {
     verify_scheduled(
         pt,

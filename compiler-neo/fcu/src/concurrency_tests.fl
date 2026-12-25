@@ -446,12 +446,7 @@ unsafe impl Send for Rendezvous {}
 impl Task for Rendezvous {
     fn run(self, worker: usize) -> Control
     where
-        outcomes
-            modify(self.target, self.gate)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and system(),
+        outcomes modify(self.target, self.gate) and io_effect(),
     {
         let fc = self.target;
         let tid = worker.as(u16);
@@ -578,12 +573,7 @@ unsafe impl Send for HeaderJob {}
 impl Task for HeaderJob {
     fn run(self, worker: usize) -> Control
     where
-        outcomes
-            modify(self.table, self.gate)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.table.storage, .heap, .external)
-                and system(),
+        outcomes self.table.mutate_outcomes() and modify(self.gate),
     {
         let _ = self.gate.wait();
         let a = luna_base.SymId.new(10u32).unwrap();
@@ -767,7 +757,12 @@ impl Task for PoolLocalStressJob {
             let id =
                 fc
                     .pool
-                    .intern(luna_pool.RawTermTag.nominal, 0u32, words.as_slice(), .local = pt.ref.pool_local);
+                    .intern(
+                        luna_pool.RawTermTag.nominal,
+                        0u32,
+                        words.as_slice(),
+                        .local = pt.ref.pool_local,
+                    );
             self.shared_out.push(id);
         }
 
@@ -806,12 +801,7 @@ test per_thread_pool_local_concurrent_chunks_dedup_and_deterministic_flimg {
     var parallel_fc = Fcu.new(TargetSpec.host_x86_64_linux());
     for w in 0usize..workers {
         for j in 0u32..decls_per_worker {
-            let name =
-                parallel_fc
-                    .ref
-                    .strings
-                    .intern(std.fmt.format("decl_{}_{}", w, j).as_str())
-                    .unwrap();
+            let name = parallel_fc.ref.strings.intern(std.fmt.format("decl_{}_{}", w, j).as_str()).unwrap();
             let _ = parallel_fc.ref.decls.add(.name = name, .exported = true);
         }
     }
@@ -891,12 +881,7 @@ test per_thread_pool_local_concurrent_chunks_dedup_and_deterministic_flimg {
     var serial_pt = PerThread<serial_fc.ref>.new(0u16);
     for w in 0usize..workers {
         for j in 0u32..decls_per_worker {
-            let name =
-                serial_fc
-                    .ref
-                    .strings
-                    .intern(std.fmt.format("decl_{}_{}", w, j).as_str())
-                    .unwrap();
+            let name = serial_fc.ref.strings.intern(std.fmt.format("decl_{}_{}", w, j).as_str()).unwrap();
             let _ = serial_fc.ref.decls.add(.name = name, .exported = true);
         }
     }
@@ -906,7 +891,12 @@ test per_thread_pool_local_concurrent_chunks_dedup_and_deterministic_flimg {
             serial_fc
                 .ref
                 .pool
-                .intern(luna_pool.RawTermTag.nominal, 0u32, words.as_slice(), .local = serial_pt.ref.pool_local);
+                .intern(
+                    luna_pool.RawTermTag.nominal,
+                    0u32,
+                    words.as_slice(),
+                    .local = serial_pt.ref.pool_local,
+                );
     }
     for w in 0usize..workers {
         let base = 100_000u32 + w.as(u32) * 20_000u32;
@@ -915,7 +905,11 @@ test per_thread_pool_local_concurrent_chunks_dedup_and_deterministic_flimg {
                 serial_fc
                     .ref
                     .pool
-                    .alloc_term(luna_pool.RawTermTag.nominal_nullary, base + j, .local = serial_pt.ref.pool_local);
+                    .alloc_term(
+                        luna_pool.RawTermTag.nominal_nullary,
+                        base + j,
+                        .local = serial_pt.ref.pool_local,
+                    );
             if j < decls_per_worker {
                 let d = luna_base.DeclId.new(w.as(u32) * decls_per_worker + j).unwrap();
                 let ty_id = luna_pool.TypeId.from_term(serial_fc.ref.pool, id).unwrap();

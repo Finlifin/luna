@@ -12,8 +12,7 @@ use luna_pool.{RawTermTag, TermId, TypeRef, data_is_term}
 use sigs.Binder;
 use std.collections.HashMap;
 use std.prelude.*;
-use unit_elab.ElabErr;
-use unit_elab.UnitElab;
+use unit_elab.{ElabErr, UnitElab, fcu_elab_view}
 
 fn specialize(
     fc: *Fcu,
@@ -301,10 +300,9 @@ fn check(
 where
     outcomes
         modify(b, pending)
-            and read(args, slots, .heap, .external)
-            and write(.heap, .external)
-            and kill(b.fc.*.decls, b.fc.*.pool, b.fc.*.pool.bindings_view(), .heap, .external)
-            and system(),
+            and read(args, slots)
+            and kill(fcu_elab_view(b.fc.*), b.fc.*.pool.bindings_view())
+            and io_effect(),
 {
     let fc = b.fc.*;
     var declared = b.nested(pair.contract)!;

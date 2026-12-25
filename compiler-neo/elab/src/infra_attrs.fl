@@ -11,7 +11,7 @@ use luna_pool.{NominalKind, RawTermTag, TermId, TypeRef}
 use sigs.Binder;
 use std.collections.HashMap;
 use std.prelude.*;
-use unit_elab.{ElabErr, UnitElab}
+use unit_elab.{ElabErr, UnitElab, pt_elab_outcomes}
 
 enum Target {
     declaration(DeclId),
@@ -123,14 +123,18 @@ fn merged(
     var previous = input.attribute_stack;
     while previous is node? do {
         return error ElabErr.ComptimeFailed while node.declaration.* == decl
-            and node.instance.* == instance and node.member.* == member;
+            and node.instance.* == instance
+            and node.member.* == member;
         return error ElabErr.BudgetExhausted while unit.budgets.depth == 0u32;
         unit.budgets.depth -= 1u32;
         previous = node.parent.*;
     }
 
     let frame = AttributeFrame {
-        parent: input.attribute_stack, declaration: decl, instance: instance, member: member,
+        parent: input.attribute_stack,
+        declaration: decl,
+        instance: instance,
+        member: member,
     }
     file.attribute_stack = frame.ref;
     if instance is t? do {
@@ -167,11 +171,7 @@ fn merged(
     -- Prefixes are stored outermost first. Inner defaults are applied
     -- before outer overrides without changing the position of a key.
     for i in 0usize..attrs.len_usize() {
-        let row =
-            file
-                .hir
-                .edge(attrs, attrs.len_usize() - i - 1usize)
-                .ok_or(ElabErr.InvalidDeclaration)!;
+        let row = file.hir.edge(attrs, attrs.len_usize() - i - 1usize).ok_or(ElabErr.InvalidDeclaration)!;
         let expr = file.hir.child(row, 0usize).ok_or(ElabErr.InvalidExpression)!;
         let checked = state.ref.check(expr, exprs.ty(TermId.ty_object))!;
         result.ref.apply(fc, state.ref.fold_term(checked)!)!;
@@ -182,13 +182,10 @@ fn merged(
 -- Direct calls to module declarations with closed arguments do not
 -- depend on the enclosing instance. Reject local names, the enclosing
 -- Self type and staged fragments, even if their current value is known.
-fn independent_prefixes(
-    fc: *Fcu,
-    file: UnitInput,
-    owner: DeclId,
-    attrs: luna_base.ExtraSlice,
-) -> bool {
-    var scope = Binder.open(fc, file, owner)! { _ => return false, }
+fn independent_prefixes(fc: *Fcu, file: UnitInput, owner: DeclId, attrs: luna_base.ExtraSlice) -> bool {
+    var scope = Binder.open(fc, file, owner)! {
+        _ => return false,
+    }
     var pending = Vec<HirNodeId>.new();
     for i in 0usize..attrs.len_usize() {
         let row? = file.hir.edge(attrs, i) else { return false; }
@@ -201,12 +198,25 @@ fn independent_prefixes(
             let kind? = file.hir.expr_tag(e) else { return false; }
             if kind == .path {
                 let name? = node.name else { return false; }
-                let binding = scope.ref.binding(name)! { _ => return false, }
+                let binding = scope.ref.binding(name)! {
+                    _ => return false,
+                }
                 return false while binding.is_some();
             } else {
-                return false while not (kind matches .resolved_def or .resolved_module
-                    or .lit or .lit_conv or .symbol or .null_val or .unit_val or .str_concat
-                    or .object_expr or .list_expr or .tuple_expr or .projection or .call);
+                return false while not (kind
+                    matches .resolved_def
+                    or .resolved_module
+                    or .lit
+                    or .lit_conv
+                    or .symbol
+                    or .null_val
+                    or .unit_val
+                    or .str_concat
+                    or .object_expr
+                    or .list_expr
+                    or .tuple_expr
+                    or .projection
+                    or .call);
             }
         }
         for i in 0usize..node.children.len_usize() {
@@ -282,10 +292,7 @@ pub struct PipelineAttrs {
 pub fn pipeline_attributes(pt: *PerThread<fc>, input: UnitInput, decl: DeclId) -> !ElabErr PipelineAttrs
 where
     quote fc: *Fcu,
-    outcomes
-        modify(pt, fc, input'cell, .heap, .external)
-            and kill(pt.scratch(), fc.decls, fc.pool, .heap, .external)
-            and system(),
+    outcomes pt_elab_outcomes(pt, fc) and modify(input'cell),
 {
     var attrs = PipelineAttrs {}
     return attrs while not may_configure_pipeline(fc, input, decl);
@@ -331,6 +338,7 @@ struct Attributes {
 
 fn package_for(input: UnitInput) -> ?PackageId {
     let root = input.attrs_root?;
+
     -- Mounted sysroots hydrate referenced submodules on demand, so the
     -- `attrs` package root itself may have no hydrated file in `input.files`.
     if input.module_names is modules? do {
@@ -674,7 +682,10 @@ test merged_attributes_use_source_order_dynamic_type_and_decl_targets {
     }
     std
         .panic
-        .assert_eq(fc.ref.pool.data_of(TermId.from_raw(fc.ref.pool.extra_word(result, 2usize).unwrap()).unwrap()), 7u32);
+        .assert_eq(
+            fc.ref.pool.data_of(TermId.from_raw(fc.ref.pool.extra_word(result, 2usize).unwrap()).unwrap()),
+            7u32,
+        );
     std.panic.assert_eq(fc.ref.pool.extra_word(result, 4usize), TermId.val_true.raw_u32());
     std.panic.assert_eq(fc.ref.pool.extra_word(result, 6usize), TermId.val_true.raw_u32());
     std.panic.assert_eq(fc.ref.pool.extra_word(result, 8usize), TermId.val_false.raw_u32());
@@ -836,6 +847,7 @@ test attrs_package_resolves_from_sysroot_metadata_without_hydrated_root_file {
     input.sysroot_count = 2usize;
     input.attrs_root = luna_base.ModuleId.new(1u32).unwrap();
     input.builtin_root = luna_base.ModuleId.new(0u32).unwrap();
+
     -- Neither `attrs` nor `builtin` root files are present in `input.files`,
     -- matching an on-demand hydrated mounted sysroot.
     let other = expr_tests.frontend("pub fn other() -> u32 = 2u32;", fc.ref.strings);

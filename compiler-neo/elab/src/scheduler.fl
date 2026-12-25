@@ -245,21 +245,19 @@ impl LocalScheduler {
     pub spec fn state_view(*self) -> MemoryView {
         union_view(
             self.answers.storage_view(),
-            union_view(self.waiters.storage_view(), union_view(self.pools.buffer(), self.publications.storage_view())),
+            self.waiters.storage_view(),
+            self.pools.buffer(),
+            self.publications.storage_view(),
         )
     }
+
+    spec fn mutate_outcomes(*self) -> MemoryEffect =
+        modify(self, .external) and kill(self.state_view()) and heap_effect();
 
     pub fn submit(*self, entry: %c fn() -> #await_fact GoalStep) -> !ScheduleErr void
     where
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and kill(self.state_view(), .heap)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and system()
-                and connect(entry'cell, self)
-                and modify(entry'cell),
+        outcomes self.mutate_outcomes() and modify(entry'cell) and connect(entry'cell, self),
     {
         self.spend()!;
         if self.pools.is_empty() {
@@ -283,32 +281,17 @@ impl LocalScheduler {
 
     pub fn publish(*self, key: WaitKey) -> !ScheduleErr void
     where
-        outcomes
-            modify(self)
-                and kill(self.state_view(), .heap)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and system() =
+        outcomes self.mutate_outcomes() =
         self.notify(key, false);
 
     pub fn producer_failed(*self, key: WaitKey) -> !ScheduleErr void
     where
-        outcomes
-            modify(self)
-                and kill(self.state_view(), .heap)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and system() =
+        outcomes self.mutate_outcomes() =
         self.notify(key, true);
 
     pub fn drain(*self) -> !ScheduleErr void
     where
-        outcomes
-            modify(self)
-                and kill(self.state_view(), .heap)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(),
     {
         self.progress()! {
             err => {
@@ -324,12 +307,7 @@ impl LocalScheduler {
 
     pub fn cancel(*self) -> void
     where
-        outcomes
-            modify(self)
-                and kill(self.state_view(), .heap)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(),
     {
         self.waiters.truncate(self.floor.*);
     }

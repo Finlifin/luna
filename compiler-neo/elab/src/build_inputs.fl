@@ -21,11 +21,9 @@ impl BuildInputs {
     pub fn capture(fc: *Fcu, mode: BuildMode, .enabled: Slice<str> = Slice<str>.empty()) -> !ElabErr Self
     where
         outcomes
-            modify(fc)
-                and kill(fc.strings.buffer(), fc.strings.meta_view(), fc.pool.intern_view(), .heap)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and system(),
+            modify(fc, .external)
+                and kill(fc.strings.buffer(), fc.strings.meta_view(), fc.pool.intern_view())
+                and heap_effect(),
     {
         let target = fc.target.*;
         let mode_name = if mode == .debug { "debug" } else { "release" }
@@ -38,6 +36,7 @@ impl BuildInputs {
         let os = fc.strings.intern(target.os'tag_name)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
+
         -- Object storage is a count, interleaved names and values, then
         -- their types. Omit absent features so get() still returns null.
         var words = Vec<u32>.with_capacity(1usize + 3usize * enabled.len());

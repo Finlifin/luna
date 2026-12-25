@@ -162,10 +162,12 @@ impl ImplIndexBuilder {
         }
     }
 
+    spec fn header_views(*self) -> MemoryView =
+        union_view(self.candidates.buffer(), self.headers.buffer(), self.next_header.buffer());
+
     pub fn terms(*self, values: Slice<TermId>) -> ExtraSlice
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.terms.buffer(), .heap) and system(),
+        outcomes modify(self) and kill(self.terms.buffer()) and heap_effect(),
     {
         let r = ExtraSlice.new(self.terms.len().as(u32), values.len().as(u32)).unwrap();
         self.terms.extend_from_slice(values);
@@ -174,12 +176,7 @@ impl ImplIndexBuilder {
 
     pub fn requirements(*self, values: Slice<ImplRequirement>) -> ExtraSlice
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.obligations.buffer(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.obligations.buffer()) and heap_effect(),
     {
         let r = ExtraSlice.new(self.obligations.len().as(u32), values.len().as(u32)).unwrap();
         self.obligations.extend_from_slice(values);
@@ -232,12 +229,7 @@ impl ImplIndexBuilder {
 
     pub fn add(*self, head: u32, e: ImplEntry) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.candidates.buffer(), self.headers.buffer(), self.next_header.buffer(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.header_views()) and heap_effect(),
     {
         return false while head > 255u32 and head != BLANKET;
 
@@ -254,12 +246,7 @@ impl ImplIndexBuilder {
     where
         A :- Allocator,
         quote a: lift *A,
-        outcomes
-            modify(self, pool)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.candidates.buffer(), self.headers.buffer(), self.next_header.buffer(), .heap, .external)
-                and system(),
+        outcomes modify(self, pool) and kill(self.header_views()) and io_effect(),
     {
         let head? = Head.of(pool, e.subject) else { return false; }
         self.insert(head, e)
@@ -267,12 +254,7 @@ impl ImplIndexBuilder {
 
     fn insert(*self, head: Head, e: ImplEntry) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.candidates.buffer(), self.headers.buffer(), self.next_header.buffer(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.header_views()) and heap_effect(),
     {
         return false while e.lane != 0u32 or (e.inherent and head.tag == BLANKET);
         return false while e.args.end_usize() > self.terms.len()

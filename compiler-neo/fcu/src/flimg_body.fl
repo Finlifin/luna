@@ -11,7 +11,7 @@ use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyIr, BodyWordSink}
 use luna_pool.{RuntimeAtom, RuntimeAtomKind, RuntimeEnvId, SemanticPool, TermId, TypeRef}
 use mmap_kit.ReadView;
-use std.mem.Allocator;
+use std.mem.{Allocator, realloc_effect}
 use std.prelude.*;
 
 struct BodySection {
@@ -26,12 +26,7 @@ impl BodyWordSink for BodySection {
 
     fn put(*self, word: u32) -> !FlimgErr void
     where
-        outcomes
-            modify(self.data)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.data.bytes.buffer(), .heap)
-                and system(),
+        outcomes modify(self.data) and kill(self.data.bytes.buffer()) and heap_effect(),
     {
         self.data.word(word);
     }
@@ -40,10 +35,8 @@ impl BodyWordSink for BodySection {
     where
         outcomes
             modify(self.data, self.plan)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.data.bytes.buffer(), self.plan.external.buffer(), self.plan.external.positions_view(), .heap)
-                and system(),
+                and kill(self.data.bytes.buffer(), self.plan.external_view())
+                and heap_effect(),
     {
         let value = self.plan.term(term)!;
         self.data.word(value);
@@ -53,10 +46,8 @@ impl BodyWordSink for BodySection {
     where
         outcomes
             modify(self.data, self.plan)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.data.bytes.buffer(), self.plan.decls.buffer(), self.plan.decls.positions_view(), .heap)
-                and system(),
+                and kill(self.data.bytes.buffer(), self.plan.decls_view())
+                and heap_effect(),
     {
         let value = self.plan.decl(decl.raw_u32())!;
         self.data.word(value);
@@ -66,10 +57,8 @@ impl BodyWordSink for BodySection {
     where
         outcomes
             modify(self.data, self.plan)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.data.bytes.buffer(), self.plan.symbols.buffer(), self.plan.symbols.positions_view(), .heap)
-                and system(),
+                and kill(self.data.bytes.buffer(), self.plan.symbols_view())
+                and heap_effect(),
     {
         let code = self.plan.symbol(sym.raw_u32())!;
         self.data.word(code);
@@ -79,10 +68,8 @@ impl BodyWordSink for BodySection {
     where
         outcomes
             modify(self.data, self.envs)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.data.bytes.buffer(), self.envs.buffer(), .heap)
-                and system(),
+                and kill(self.data.bytes.buffer(), self.envs.buffer())
+                and heap_effect(),
     {
         if env == RuntimeEnvId.empty {
             self.data.word(0u32);
@@ -238,12 +225,7 @@ impl MappedBody {
     where
         A :- Allocator,
         quote a: lift *A,
-        outcomes
-            modify(pool, A.as(Allocator).alloc_state_view(a))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(pool.bindings_view(), .heap, .external)
-                and system(),
+        outcomes realloc_effect(pool, pool.bindings_view(), a) and io_effect(),
     {
         return RuntimeEnvId.empty while id == 0u32;
         let bytes = self.dictionary.len();
@@ -287,12 +269,7 @@ impl MappedBody {
     where
         A :- Allocator,
         quote a: lift *A,
-        outcomes
-            modify(pool, A.as(Allocator).alloc_state_view(a))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(pool.bindings_view(), .heap, .external)
-                and system(),
+        outcomes realloc_effect(pool, pool.bindings_view(), a) and io_effect(),
     {
         let n = self.expr_count()!;
         return error FlimgErr.InvalidHandle while index >= n;

@@ -14,18 +14,14 @@ use unit_elab.UnitElab;
 
 pub fn ingest_file(fc: *Fcu, hir: *FileHir) -> ExtraSlice
 where
-    outcomes
-        modify(fc, hir)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(fc.decls, .heap, .external)
-            and system(),
+    outcomes modify(fc, hir) and kill(fc.decls) and io_effect(),
 {
     fc.decls.register_hir(hir)
 }
 
 fn builtin_package(input: UnitInput) -> ?PackageId {
     let root = input.builtin_root?;
+
     -- Mounted sysroots hydrate referenced submodules on demand, so the
     -- `builtin` package root itself may have no hydrated file in `input.files`.
     if input.module_names is modules? do {

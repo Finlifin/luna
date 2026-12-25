@@ -15,7 +15,7 @@ use luna_fcu.{Fcu, PerThread}
 use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
 use luna_resolution.{ImplOverlay, PtcSolver, ResourceTraits, resource_report}
 use oracle.Draft;
-use passes.{CleanupKind, CleanupSite, MoveKind, OwnershipIssue, VerifyErr}
+use passes.{CleanupKind, CleanupSite, MoveKind, OwnershipIssue, VerifyErr, pt_verify_outcomes}
 use places.Place;
 use std.collections.HashMap;
 use std.prelude.*;
@@ -921,12 +921,7 @@ pub fn concrete_cleanup(
 ) -> !VerifyErr ConcreteCleanup
 where
     quote fc: *Fcu,
-    outcomes
-        modify(pt, fc)
-            and read(overlay, .heap, .external)
-            and write(.heap, .external)
-            and kill(pt.scratch(), fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
-            and system(),
+    outcomes pt_verify_outcomes(pt, fc) and read(overlay),
 {
     var fresh = PtcSolver.new();
     var evidence = Evidence { ptc: fresh.ref }
@@ -964,12 +959,7 @@ pub fn verify_affine_cleanup(
 ) -> !VerifyErr CleanupPlan
 where
     quote fc: *Fcu,
-    outcomes
-        modify(pt, fc)
-            and read(body, graph, overlay, .heap, .external)
-            and write(.heap, .external)
-            and kill(pt.scratch(), fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
-            and system(),
+    outcomes pt_verify_outcomes(pt, fc) and read(body, graph, overlay),
 {
     check_locals(pt, body, graph, overlay, false)
 }

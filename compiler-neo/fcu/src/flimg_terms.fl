@@ -159,14 +159,20 @@ impl TermPlan {
         false
     }
 
+    spec fn positions_all_view(*self) -> MemoryView =
+        union_view(self.positions.buffer(), self.positions.positions_view());
+
+    spec fn external_view(*self) -> MemoryView =
+        union_view(self.external.buffer(), self.external.positions_view());
+
+    spec fn symbols_view(*self) -> MemoryView =
+        union_view(self.symbols.buffer(), self.symbols.positions_view());
+
+    spec fn decls_view(*self) -> MemoryView = union_view(self.decls.buffer(), self.decls.positions_view());
+
     fn index(*self, id: TermId, pos: u32)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.positions.buffer(), self.positions.positions_view(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.positions_all_view()) and heap_effect(),
     {
         let _ = self.positions.insert(id, pos);
     }
@@ -182,18 +188,13 @@ impl TermPlan {
         quote alloc: lift *A,
         outcomes
             modify(self, pool, stack)
-                and read(.heap, .external)
-                and write(.heap, .external)
                 and kill(
-                    self.positions.buffer(),
-                    self.positions.positions_view(),
+                    self.positions_all_view(),
                     self.order.buffer(),
                     self.anchored.buffer(),
                     stack.buffer(),
-                    .heap,
-                    .external,
                 )
-                and system(),
+                and io_effect(),
     {
         let id = visit.id;
         if visit.expanded {
@@ -234,12 +235,7 @@ impl TermPlan {
 
     fn term(*self, id: TermId) -> !FlimgErr u32
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.external.buffer(), self.external.positions_view(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.external_view()) and heap_effect(),
     {
         return id.raw_u32() while id.is_preinterned();
         if not id.is_mounted() {
@@ -262,12 +258,7 @@ impl TermPlan {
     -- this package. Unrelated imported strings never enter the new image.
     fn symbol(*self, raw: u32) -> !FlimgErr u32
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.symbols.buffer(), self.symbols.positions_view(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.symbols_view()) and heap_effect(),
     {
         return error FlimgErr.InvalidHandle while SymId.new(raw).is_none();
         if self.symbols.get(raw) is slot? do {
@@ -281,12 +272,7 @@ impl TermPlan {
 
     fn decl(*self, raw: u32) -> !FlimgErr u32
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.decls.buffer(), self.decls.positions_view(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.decls.buffer(), self.decls.positions_view()) and heap_effect(),
     {
         if raw >= self.local_base.* {
             let handle? = DiskHandle.local_at(raw - self.local_base.*) else {

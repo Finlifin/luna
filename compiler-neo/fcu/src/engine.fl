@@ -15,14 +15,12 @@ use std.prelude.*;
 use verify_summary.FnVerificationSummary;
 
 impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    spec fn diag_outcomes(*self) -> MemoryEffect =
+        modify(self) and kill(self.diags.buffer()) and io_effect();
+
     pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.deps.dirty_inputs.buffer(), .heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.deps.dirty_inputs.buffer()) and io_effect(),
     {
         let clean = self.deps.verify_or_invalidate(unit, changed_inputs);
         let slot? = self.units.lookup(unit) else { return false; }
@@ -33,12 +31,7 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
 
     pub fn emit_diagnostic(*self, code: DiagCode, span: DiagSpan, message: str)
     where
-        outcomes
-            modify(self)
-                and read(message, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.diags.buffer(), .heap, .external)
-                and system(),
+        outcomes self.diag_outcomes() and read(message),
     {
         let diag = CompilerDiag.new(code, .error_sev, span, message);
         self.report(diag);
@@ -46,13 +39,7 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
 
     pub fn report(*self, diag: CompilerDiag)
     where
-        outcomes
-            modify(self, diag'cell)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and connect(diag'cell, self)
-                and kill(self.diags.buffer(), .heap, .external)
-                and system(),
+        outcomes self.diag_outcomes() and modify(diag'cell) and connect(diag'cell, self),
     {
         let guard = self.diag_lock.lock();
         self.diags.push(diag);
@@ -60,12 +47,7 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
 
     pub fn take_diagnostics(*self) -> DiagnosticBatch
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.diags.buffer(), .heap, .external)
-                and system(),
+        outcomes self.diag_outcomes(),
     {
         let guard = self.diag_lock.lock();
         var result = self.wait_graph.diagnostics(self.decls, self.strings);
@@ -122,12 +104,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
 
     pub fn observe(*self, input: Observation)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.observed.buffer(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.observed.buffer()) and heap_effect(),
     {
         if self.active_unit.* matches _? {
             self.observed.push(input);
@@ -251,12 +228,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
     where
         c: Type.vars.Closure,
         requires nonescaping_args(compute),
-        outcomes
-            modify(self, compute'cell)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.scratch(), .heap, .external)
-                and system(),
+        outcomes modify(self, compute'cell) and kill(self.scratch()) and io_effect(),
     {
         let result = self.dispatch(unit, compute)! {
             .Failed if self.active_unit.* matches _? => return error QueryErr.TransitiveFail,
@@ -312,12 +284,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
 
     pub fn ensure_decl_sig(*self, decl: DeclId) -> ?TermId
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.scratch(), .heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.scratch()) and io_effect(),
     {
         let key = AnalUnit.of(.decl_sig, decl.raw_u32());
         let result = self.ensure_unit(key, |pt, u| pt.provide(u))! {
@@ -328,12 +295,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
 
     pub fn ensure_fn_verify(*self, decl: DeclId) -> ?FnVerificationSummary
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.scratch(), .heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.scratch()) and io_effect(),
     {
         let key = AnalUnit.of(.fn_verify, decl.raw_u32());
         let _ = self.ensure_unit(key, |pt, u| pt.provide(u))! {

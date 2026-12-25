@@ -6,7 +6,7 @@
 use luna_base.DeclId;
 use luna_fcu.Fcu;
 use luna_pool.{EffectRowId, ErrorRowId, RawTermTag, SemanticPool, TermId}
-use passes.VerifyErr;
+use passes.{VerifyErr, fcu_verify_outcomes}
 use places.Place;
 use std.prelude.*;
 
@@ -285,12 +285,7 @@ pub fn append_view_root(
     .alloc_only: bool = false,
 ) -> !VerifyErr void
 where
-    outcomes
-        modify(words)
-            and read(pool, .heap, .external)
-            and write(.heap, .external)
-            and kill(words.buffer(), .heap)
-            and system(),
+    outcomes modify(words, .external) and read(pool) and kill(words.buffer()) and heap_effect(),
 {
     let place? = return_root(pool, path)! else { return; }
     let target = if alloc_only and builtin.math.bit_and(place.indirect, 1u32) != 0u32 {
@@ -312,11 +307,7 @@ pub fn append_parametric_roots(
 ) -> !VerifyErr void
 where
     outcomes
-        modify(fc, solver, words)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(fc.pool.intern_view(), fc.pool.bindings_view(), solver.state_view(), words.buffer(), .heap, .external)
-            and system(),
+        fcu_verify_outcomes(fc) and modify(solver, words) and kill(solver.state_view(), words.buffer()),
 {
     return while not contracts.boundary(fc, id);
     let shape = Signature.declared_shape(fc, id)!;
@@ -690,7 +681,7 @@ impl Signature {
         let found = fc.signature(id)! {
             _ => return error VerifyErr.CfgMalformed,
         }
-        let ty? = found else { return SignatureShape { info: Self.empty() }; }
+        let ty? = found else { return SignatureShape { info: Self.empty() } }
         var shape = Self.decode_shape(fc.pool, ty.term())!;
         return shape while not shape.info.declares_reach
             or shape.info.returns.len() != 1usize
@@ -728,7 +719,6 @@ impl Signature {
                 info.function = t;
                 let rows = info.inspect_result(pool, term(pool, t, 0usize)!)!;
                 return SignatureShape { info: info, rows: rows }
-
             }
 
             if tag == RawTermTag.contextual_closure {
@@ -741,7 +731,9 @@ impl Signature {
                 continue;
             }
 
-            return SignatureShape { info: info } while tag != RawTermTag.unsafe_function
+            return SignatureShape {
+                info: info,
+            } while tag != RawTermTag.unsafe_function
                 and tag != RawTermTag.pure_function
                 and tag != RawTermTag.comptime_function
                 and tag != RawTermTag.nf_function;

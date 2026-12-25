@@ -56,10 +56,9 @@ impl SynthImplDraft {
     where
         outcomes
             modify(fc)
-                and kill(fc.strings.buffer(), fc.strings.meta_view(), .heap, .external)
-                and read(methods, .heap, .external)
-                and write(.heap, .external)
-                and system(),
+                and read(methods)
+                and kill(fc.strings.buffer(), fc.strings.meta_view())
+                and io_effect(),
     {
         var world = PoolTypeIdWorld.new(fc.pool);
         let digest = world.abi_type_id(TypeRef.pure_core(header))! {
@@ -107,12 +106,7 @@ impl SynthImplDraft {
 
     pub fn stage(self, unit: *UnitElab, limit: u32) -> !ElabErr u32
     where
-        outcomes
-            modify(unit)
-                and read(.heap)
-                and write(.heap)
-                and kill(unit.staged.state_view(), .heap)
-                and system(),
+        outcomes modify(unit) and kill(unit.staged.state_view()) and heap_effect(),
     {
         return error ElabErr.BudgetExhausted while unit.staged.len() >= limit.as(usize);
         let key = SynthDeclKey {

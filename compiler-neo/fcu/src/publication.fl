@@ -47,12 +47,7 @@ fn relocate(s: FnVerificationSummary, cursor: *u32) -> ?FnVerificationSummary {
 
 fn commit_discard_body(cols: *decl_columns.DeclColumns, id: DeclId) -> bool
 where
-    outcomes
-        modify(cols)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(cols.bodies.buffer(), cols.reusable_body_slots.buffer(), .heap, .external)
-            and system(),
+    outcomes cols.mutate_io(cols.body_buffers()),
 {
     let i? = cols.local_index(id) else { return false; }
     let slot? = cols.body_indices.get(i).unwrap() else { return false; }
@@ -100,20 +95,8 @@ fn commit_set_contract(
 ) -> bool
 where
     outcomes
-        modify(cols)
-            and read(
-                words,
-                forwarding,
-                trait_bound,
-                trait_bound_views,
-                conditions,
-                effect_views,
-                .heap,
-                .external,
-            )
-            and write(.heap, .external)
-            and kill(cols.contract_extra.buffer(), .heap, .external)
-            and system(),
+        cols.mutate_io(cols.contract_extra.buffer())
+            and read(words, forwarding, trait_bound, trait_bound_views, conditions, effect_views),
 {
     let i? = cols.local_index(id) else { return false; }
     return false while cols.contracts.get(i).unwrap().is_some() or words.len() > u32.MAX.as(usize);
@@ -195,11 +178,8 @@ derive Clone, Copy for VerifiedRow;
 fn commit_publish_verified(cols: *decl_columns.DeclColumns, records: Slice<VerificationRecord>) -> bool
 where
     outcomes
-        modify(cols)
-            and read(records, .heap, .external)
-            and write(.heap, .external)
-            and kill(cols.summary_extra.buffer(), cols.contract_extra.buffer(), .heap, .external)
-            and system(),
+        cols.mutate_io(union_view(cols.summary_extra.buffer(), cols.contract_extra.buffer()))
+            and read(records),
 {
     -- The input records contain borrowed word slices. Pack and relocate
     -- the entire batch before growing either destination buffer.
@@ -243,12 +223,7 @@ where
 impl:verified_products DenseDeclTable {
     pub fn discard_body(*self, id: DeclId) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes(),
     {
         let guard = self.storage.write();
         commit_discard_body(guard.as_ptr(), id)
@@ -269,20 +244,8 @@ impl:verified_products DenseDeclTable {
     ) -> bool
     where
         outcomes
-            modify(self)
-                and read(
-                    words,
-                    forwarding,
-                    trait_bound,
-                    trait_bound_views,
-                    conditions,
-                    effect_views,
-                    .heap,
-                    .external,
-                )
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+            self.mutate_outcomes()
+                and read(words, forwarding, trait_bound, trait_bound_views, conditions, effect_views),
     {
         let guard = self.storage.write();
         commit_set_contract(
@@ -305,12 +268,7 @@ impl:verified_products DenseDeclTable {
     -- end, unchanged, so concurrent view expansion sees the same roots.
     pub fn complete_spec(*self, id: DeclId, clauses: Slice<u32>, projections: Slice<u32>) -> bool
     where
-        outcomes
-            modify(self)
-                and read(clauses, projections, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes() and read(clauses, projections),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -362,12 +320,7 @@ impl:verified_products DenseDeclTable {
 
     pub fn set_proven_exit(*self, id: DeclId, words: Slice<u32>) -> bool
     where
-        outcomes
-            modify(self)
-                and read(words, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes() and read(words),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -435,12 +388,7 @@ impl:verified_products DenseDeclTable {
 
     pub fn publish_verified(*self, pool: *SemanticPool, records: Slice<VerificationRecord>) -> bool
     where
-        outcomes
-            modify(self)
-                and read(records, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes() and read(records),
     {
         var seen = std.collections.HashSet<DeclId>.new();
         for i in 0usize..records.len() {
@@ -468,12 +416,7 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
         .reuse_body_slot: bool = false,
     ) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.decls.storage, .heap, .external)
-                and system(),
+        outcomes self.decls_outcomes(),
     {
         let guard = self.decls.storage.write();
         let cols = guard.as_ptr();

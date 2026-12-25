@@ -396,11 +396,7 @@ pub fn prove_exit(
     hir: *luna_hir.FileHir,
 ) -> #emit_diag !VerifyErr ?Vec<u32>
 where
-    outcomes
-        read(fc, body, symbolic, methods, hir, .heap, .external)
-            and write(.heap, .external)
-            and kill(.heap, .external)
-            and system(),
+    outcomes read(fc, body, symbolic, methods, hir) and io_effect(),
 {
     let all = body.contracts.ensures_exprs.*;
     let exported = symbolic.contracts.ensures_exprs.*;

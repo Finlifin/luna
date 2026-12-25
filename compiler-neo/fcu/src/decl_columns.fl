@@ -176,6 +176,15 @@ impl DeclColumns {
         )
     }
 
+    spec fn body_buffers(*self) -> MemoryView =
+        union_view(self.bodies.buffer(), self.reusable_body_slots.buffer());
+
+    spec fn mutate_heap(*self, killed: MemoryView) -> MemoryEffect =
+        modify(self) and kill(killed) and heap_effect();
+
+    spec fn mutate_io(*self, killed: MemoryView) -> MemoryEffect =
+        modify(self) and kill(killed) and io_effect();
+
     fn add(
         *self,
         .name: SymId = SymId.empty,
@@ -185,7 +194,7 @@ impl DeclColumns {
         .public_member: bool = false,
     ) -> !AllocErr DeclId
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.columns(), .heap) and system(),
+        outcomes self.mutate_heap(self.columns()),
     {
         let local_idx = self.len();
         return error AllocErr.OutOfMemory while local_idx >= MAX_LOCAL_DECLS;
@@ -226,8 +235,7 @@ impl DeclColumns {
     where
         A :- Allocator,
         quote a: lift *A,
-        outcomes
-            modify(self, hir) and read(.heap) and write(.heap) and kill(self.columns(), .heap) and system(),
+        outcomes self.mutate_heap(self.columns()) and modify(hir),
     {
         let local_start = self.len();
         let file = hir.file.*;
@@ -363,12 +371,7 @@ impl DeclColumns {
         .has_quote_params: bool = false,
     ) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.fields.buffer(), self.field_names.buffer(), .heap)
-                and system(),
+        outcomes self.mutate_heap(union_view(self.fields.buffer(), self.field_names.buffer())),
     {
         let i? = self.local_index(id) else { return false; }
         return false while not names.is_empty() and names.len() != fields.len();
@@ -402,12 +405,7 @@ impl DeclColumns {
 
     fn set_associated(*self, id: DeclId, items: Slice<DeclId>) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.associated.buffer(), .heap)
-                and system(),
+        outcomes self.mutate_heap(self.associated.buffer()),
     {
         let i? = self.local_index(id) else { return false; }
         return false while self.associated.len() > u32.MAX.as(usize)
@@ -420,12 +418,7 @@ impl DeclColumns {
 
     fn set_layout(*self, id: DeclId, value: TypeLayout, offsets: Slice<u64>) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.offsets.buffer(), .heap)
-                and system(),
+        outcomes self.mutate_heap(self.offsets.buffer()),
     {
         let i? = self.local_index(id) else { return false; }
         return false while offsets.len() != value.fields.len_usize();
@@ -456,12 +449,7 @@ impl DeclColumns {
 
     fn append_extra(*self, words: Slice<u32>) -> !AllocErr ExtraSlice
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.summary_extra.buffer(), .heap)
-                and system(),
+        outcomes self.mutate_heap(self.summary_extra.buffer()),
     {
         let start_len = self.summary_extra.len();
         let add_len = words.len();
@@ -498,12 +486,7 @@ impl DeclColumns {
     -- for unaffected declarations.
     fn vacate_body_for_reuse(*self, id: DeclId) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.bodies.buffer(), self.reusable_body_slots.buffer(), .heap, .external)
-                and system(),
+        outcomes self.mutate_io(self.body_buffers()),
     {
         let i? = self.local_index(id) else { return false; }
         let slot? = self.body_indices.get(i).unwrap() else { return true; }
@@ -521,13 +504,7 @@ impl DeclColumns {
         .replace: bool = false,
     ) -> !AllocErr bool
     where
-        outcomes
-            modify(self, body'cell)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and connect(body'cell, self)
-                and kill(self.bodies.buffer(), self.reusable_body_slots.buffer(), .heap, .external)
-                and system(),
+        outcomes self.mutate_io(self.body_buffers()) and modify(body'cell) and connect(body'cell, self),
     {
         let i? = self.local_index(id) else { return false; }
         return false while body.owner != id;
@@ -562,18 +539,9 @@ impl DeclColumns {
     fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr BodySlotId
     where
         outcomes
-            modify(self, body'cell)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and connect(body'cell, self)
-                and kill(
-                    self.bodies.buffer(),
-                    self.reusable_body_slots.buffer(),
-                    self.upstream_body_indices.buffer(),
-                    .heap,
-                    .external,
-                )
-                and system(),
+            self.mutate_io(union_view(self.body_buffers(), self.upstream_body_indices.buffer()))
+                and modify(body'cell)
+                and connect(body'cell, self),
     {
         return error AllocErr.OutOfMemory while id.raw_u32() >= self.base.*;
         let i = id.index();

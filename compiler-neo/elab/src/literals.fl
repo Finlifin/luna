@@ -15,12 +15,7 @@ use unit_elab.ElabErr;
 -- A malformed literal is diagnosed at its expression site by the worker.
 pub fn prepare_literals(fc: *Fcu, input: UnitInput)
 where
-    outcomes
-        modify(fc)
-            and kill(fc.strings.buffer(), fc.strings.meta_view(), .heap)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and system(),
+    outcomes modify(fc, .external) and kill(fc.strings.buffer(), fc.strings.meta_view()) and heap_effect(),
 {
     let _ = fc.strings.intern("self")! {
         _ => return,

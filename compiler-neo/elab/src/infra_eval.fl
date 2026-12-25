@@ -12,7 +12,7 @@ use luna_fcu.{Fcu, PerThread, SynthDefinition}
 use luna_pool.{NominalKind, RawTermTag, TermId}
 use std.collections.HashSet;
 use std.prelude.*;
-use unit_elab.{ElabErr, UnitElab}
+use unit_elab.{ElabErr, UnitElab, pt_elab_outcomes}
 
 fn body_span(input: ?UnitInput, id: DeclId, origin: DiagSpan) -> DiagSpan {
     let source? = input else { return origin; }
@@ -223,11 +223,10 @@ pub fn eval_frozen(
 where
     quote fc: *Fcu,
     outcomes
-        modify(pt, body, budget.max_steps, fc, memo'cell, next_site'cell)
-            and read(budget, args, .heap, .external)
-            and write(.heap, .external)
-            and kill(pt.scratch(), memo'cell, fc.decls, fc.pool, .heap, .external)
-            and system(),
+        pt_elab_outcomes(pt, fc)
+            and modify(body, budget.max_steps, next_site'cell)
+            and external_io_effect(memo'cell)
+            and read(budget, args),
 {
     var unit = UnitElab.new(body.owner.*);
     var scoped_input = input;
@@ -335,12 +334,7 @@ pub fn elaborate_const_val(
 ) -> #emit_diag !ElabErr TermId
 where
     quote fc: *Fcu,
-    outcomes
-        modify(pt, fc, input'cell)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(pt.scratch(), fc.decls, fc.pool, .heap, .external)
-            and system(),
+    outcomes pt_elab_outcomes(pt, fc) and modify(input'cell),
 {
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     return error ElabErr.InvalidDeclaration while not (owner.item_tag matches .const_def or .static_def);

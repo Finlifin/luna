@@ -18,7 +18,7 @@ use flimg_terms.{TermPlan, mapped_lane}
 use flimg_writer.{Archive, Section, publish_image}
 use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, PackageId, TargetSpec}
 use std.fs.File;
-use std.mem.Allocator;
+use std.mem.{Allocator, realloc_effect}
 use std.prelude.*;
 
 pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
@@ -124,7 +124,8 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
                 return error FlimgErr.InvalidRecord while fresh.summary_hash != cert.summary_hash;
                 for j in 0usize..7usize {
-                    cursor = cursor.checked_add(cert.range(j).unwrap().len()).ok_or(FlimgErr.ImageTooLarge)!;
+                    cursor =
+                        cursor.checked_add(cert.range(j).unwrap().len()).ok_or(FlimgErr.ImageTooLarge)!;
                 }
             }
 
@@ -219,11 +220,9 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     pub fn mount_upstream_flimg(*self, path: str, expected_merkle: Digest256) -> !FlimgErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(path, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.mounted_images.buffer(), self.pool, .heap, .external)
-                and system(),
+            realloc_effect(self, union_view(self.mounted_images.buffer(), self.pool), alloc)
+                and read(path)
+                and io_effect(),
     {
         let file = File.open_str(path)! {
             _ => return error FlimgErr.IoFailed,

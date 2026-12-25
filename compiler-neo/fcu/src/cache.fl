@@ -45,12 +45,7 @@ pub fn publish_cache_entry(fc: *Fcu, pkg: PackageId, dir: str, inputs: Digest256
 
 pub fn mount_cache_entry(fc: *Fcu, dir: str, inputs: Digest256) -> !FlimgErr ?Digest256
 where
-    outcomes
-        modify(fc)
-            and read(dir, .heap, .external)
-            and write(.heap, .external)
-            and kill(fc.mounted_images.buffer(), fc.pool, .heap, .external)
-            and system(),
+    outcomes modify(fc) and read(dir) and kill(fc.mounted_images.buffer(), fc.pool) and io_effect(),
 {
     let index = reference(dir, inputs);
     let entry = read_reference(index.as_str(), inputs)! {

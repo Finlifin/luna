@@ -12,7 +12,7 @@ use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef, data_is_term}
 use luna_resolution.structural_precision;
 use sigs.{Binder, reference}
 use std.prelude.*;
-use unit_elab.ElabErr;
+use unit_elab.{ElabErr, fcu_elab_outcomes}
 
 -- Resolve just the declaration when checking which bounds could
 -- introduce a member. Actual arguments may themselves project that name.
@@ -1345,7 +1345,8 @@ fn overlapping_impl(
         -- descending. A free variable on either side remains a candidate.
         if rigid and free_impl_var(pool, pe.subject, pe.params).is_none() {
             continue while tag != pool.tag_of(pe.subject);
-            continue while not data_is_term(tag) and pool.extra_slice(e.subject).is_empty()
+            continue while not data_is_term(tag)
+                and pool.extra_slice(e.subject).is_empty()
                 and pool.data_of(pe.subject) != pool.data_of(e.subject);
         }
         var u = HeadUnifier.new(pool, pe.params, e.params);
@@ -1394,11 +1395,10 @@ pub fn collect_impls(
 ) -> #emit_diag !ElabErr void
 where
     outcomes
-        modify(fc, builder, pending)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(fc.decls, fc.pool, fc.pool.bindings_view(), builder, .heap, .external)
-            and system(),
+        fcu_elab_outcomes(fc)
+            and external_io_effect(builder)
+            and modify(pending)
+            and kill(fc.pool.bindings_view()),
 {
     var first: ?ElabErr = null;
     var accepted = std.collections.HashMap<DeclId, Vec<CoherenceHead>>.new();

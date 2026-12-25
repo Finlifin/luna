@@ -12,12 +12,19 @@
 -}
 use luna_base.ExtraSlice;
 use luna_body_ir.{ExprId, LocalIdx, WitnessIdx}
-use luna_fcu.FnVerificationSummary;
+use luna_fcu.{Fcu, FnVerificationSummary, PerThread}
 use luna_pool.TermId;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
 pub const MAX_SCC_FIXPOINT_ROUNDS: u32 = 16u32;
+
+pub spec fn fcu_verify_outcomes(fc: *Fcu) -> MemoryEffect =
+    modify(fc) and kill(fc.pool.intern_view(), fc.pool.bindings_view()) and io_effect();
+
+pub spec fn pt_verify_outcomes(pt: *PerThread<env_fc>, fc: *Fcu) -> MemoryEffect where quote env_fc: *Fcu {
+    modify(pt, fc) and kill(pt.scratch(), fc.pool.intern_view(), fc.pool.bindings_view()) and io_effect()
+}
 
 -- Carry the rejected transfer, never an index into transient solver state.
 -- This keeps branch and SCC diagnostics available after unwinding a round.

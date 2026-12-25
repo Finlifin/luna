@@ -301,12 +301,7 @@ impl Trace {
 
 pub fn verify_text_regions(pool: *SemanticPool, body: *BodyIr, graph: *Cfg) -> !VerifyErr TextFlow
 where
-    outcomes
-        modify(pool)
-            and read(body, graph, .heap, .external)
-            and write(.heap, .external)
-            and kill(pool.intern_view(), .heap)
-            and system(),
+    outcomes modify(pool, .external) and read(body, graph) and kill(pool.intern_view()) and heap_effect(),
 {
     let flags = body.flags.*;
     return TextFlow {} while not flags.mentions_str;

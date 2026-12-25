@@ -11,7 +11,7 @@ use luna_fcu.{Fcu, VerifyFlags}
 use luna_pool.{EffectRowId, PoolLayoutWorld, RawTermTag, TermId, TypeLayout}
 use memory_effects.MemoryEffects;
 use oracle.Behavior;
-use passes.VerifyErr;
+use passes.{VerifyErr, fcu_verify_outcomes}
 use scalar_flow.ScalarFlow;
 use signatures.Signature;
 use std.prelude.*;
@@ -139,7 +139,10 @@ fn value_operation(code: ?u32, count: usize, .variant: u32 = 0u32) -> bool {
     op match {
         -- These direct compiler bindings observe immutable values. A
         -- grouped selector cannot borrow a direct binding's contract.
-        .str_byte_length or .str_byte or .str_slice or .try_integer_convert
+        .str_byte_length
+        or .str_byte
+        or .str_slice
+        or .try_integer_convert
         or .integer_representation => variant == 0u32,
         _ => op.family() == "Scalar" or op.register_operation(),
     }
@@ -451,12 +454,7 @@ pub fn verify_purity_and_stack(
     memory: *MemoryEffects,
 ) -> !VerifyErr Certification
 where
-    outcomes
-        modify(fc)
-            and read(body, graph, scalar, memory, .heap, .external)
-            and write(.heap, .external)
-            and kill(fc.pool.intern_view(), fc.pool.bindings_view(), .heap, .external)
-            and system(),
+    outcomes fcu_verify_outcomes(fc) and read(body, graph, scalar, memory),
 {
     let sig = Signature.read(fc, body.owner.*)!;
     certify(fc, body, graph, scalar, memory, sig.ref, false)

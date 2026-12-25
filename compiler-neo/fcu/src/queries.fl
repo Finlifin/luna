@@ -15,7 +15,7 @@ use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_body_ir.{BodyIr, BodyWordSource}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeLayout}
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator}
+use std.mem.{AllocErr, Allocator, realloc_effect}
 use std.prelude.*;
 use verify_summary.FnVerificationSummary;
 
@@ -42,11 +42,7 @@ impl BodyWordSource for MappedBodySource<A, alloc> where A :- Allocator, quote a
     fn resolve_env(*self, raw: u32) -> !FlimgErr RuntimeEnvId
     where
         outcomes
-            modify(self.pool.*, A.as(Allocator).alloc_state_view(alloc))
-                and read(self, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.pool.*.bindings_view(), .heap, .external)
-                and system(),
+            realloc_effect(self.pool.*, self.pool.*.bindings_view(), alloc) and read(self) and io_effect(),
     {
         self.mapped.*.bind_env(raw, self.pool.*)
     }
@@ -419,13 +415,7 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
     fn install_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr decl_columns.BodySlotId
     where
-        outcomes
-            modify(self, body'cell)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and connect(body'cell, self)
-                and kill(self.decls.storage, .heap, .external)
-                and system(),
+        outcomes self.decls_outcomes() and modify(body'cell) and connect(body'cell, self),
     {
         let writer = self.decls.storage.write();
         writer.as_ptr().cache_upstream_body(id, body)
@@ -437,12 +427,7 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     -- table owns the newly acquired guard across that replacement.
     pub fn body_or_load(*self, id: DeclId) -> &self.decls !FlimgErr ?BodyRead
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.decls.storage, self.pool, .heap, .external)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.decls.storage, self.pool), alloc) and io_effect(),
     {
         if self.cached_body(id) is hit? do {
             return hit;

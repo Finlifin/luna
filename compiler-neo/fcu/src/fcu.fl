@@ -70,6 +70,9 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn decls_outcomes(*self) -> MemoryEffect =
+        modify(self) and kill(self.decls.storage) and io_effect();
+
     pub fn new(target: TargetSpec) -> !DecideAllocErr(alloc) Self {
         let pool = SemanticPool<.A = A, .allocator = alloc>.new()!;
         Self {

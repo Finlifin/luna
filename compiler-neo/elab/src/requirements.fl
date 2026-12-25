@@ -13,7 +13,7 @@ use luna_pool.{RawTermTag, TermId, TypeRef, data_is_term}
 use luna_resolution.{PtcProp, select_trait_impl_with_normalizer}
 use sigs.Binder;
 use std.prelude.*;
-use unit_elab.{ElabErr, UnitElab}
+use unit_elab.{ElabErr, UnitElab, fcu_elab_outcomes, fcu_elab_view}
 
 fn constrained(file: UnitInput, owner: HirNodeId) -> bool {
     let hir = file.hir;
@@ -772,12 +772,7 @@ fn check(
 ) -> !ElabErr void
 where
     quote fc: *Fcu,
-    outcomes
-        modify(pt, u, b, fc)
-            and read(args, parent_inputs, .heap, .external)
-            and write(.heap, .external)
-            and kill(fc.decls, fc.pool, .heap, .external)
-            and system(),
+    outcomes fcu_elab_outcomes(fc) and modify(pt, u, b) and read(args, parent_inputs),
 {
     let phase: StagePhase = if b.owner.modifiers.is_comptime.* { .comptime_phase } else { .runtime_phase }
     var req = Requirements<fc> {
@@ -804,10 +799,9 @@ fn application(
 where
     outcomes
         modify(caller, callee)
-            and read(args, parent_inputs, .heap, .external)
-            and write(.heap, .external)
-            and kill(caller.fc.*.decls, caller.fc.*.pool, .heap, .external)
-            and system(),
+            and read(args, parent_inputs)
+            and kill(fcu_elab_view(caller.fc.*))
+            and io_effect(),
 {
     return while not constrained(callee.input.*, owner);
     let fc = caller.fc.*;
@@ -910,12 +904,7 @@ fn call(
 ) -> !ElabErr void
 where
     quote fc: *Fcu,
-    outcomes
-        modify(pt, u, fc)
-            and read(metas, args, .heap, .external)
-            and write(.heap, .external)
-            and kill(fc.decls, fc.pool, .heap, .external)
-            and system(),
+    outcomes fcu_elab_outcomes(fc) and modify(pt, u) and read(metas, args),
 {
     -- Check both halves of witness dispatch. An implementation cannot
     -- erase a type requirement declared by the trait method.

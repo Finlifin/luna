@@ -158,12 +158,7 @@ impl SynthDeclKey {
 
 fn publish(cols: *DeclColumns, owner: ?DeclId, keys: Slice<SynthDefinition>) -> bool
 where
-    outcomes
-        modify(cols)
-            and read(keys, .heap, .external)
-            and write(.heap, .external)
-            and kill(cols.synth.buffer(), .heap, .external)
-            and system(),
+    outcomes cols.mutate_io(cols.synth.buffer()) and read(keys),
 {
     let mark = cols.synth.len();
     for i in 0usize..keys.len() {
@@ -223,12 +218,10 @@ fn freeze(
 ) -> bool
 where
     outcomes
-        modify(cols, body'cell)
-            and read(keys, .heap, .external)
-            and write(.heap, .external)
-            and connect(body'cell, cols)
-            and kill(cols.synth.buffer(), cols.bodies.buffer(), .heap, .external)
-            and system(),
+        cols.mutate_io(union_view(cols.synth.buffer(), cols.bodies.buffer()))
+            and modify(body'cell)
+            and read(keys)
+            and connect(body'cell, cols),
 {
     return false while body.owner != id or cols.local_index(id).is_none() or cols.body(id).is_some();
     return false while not publish(cols, id, keys);
@@ -307,12 +300,7 @@ impl:synth_products DenseDeclTable {
 
     pub fn publish_synth(*self, keys: Slice<SynthDeclKey>) -> bool
     where
-        outcomes
-            modify(self)
-                and read(keys, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes() and read(keys),
     {
         let records = identities(keys);
         self.publish_definitions(records.as_slice())
@@ -320,12 +308,7 @@ impl:synth_products DenseDeclTable {
 
     pub fn publish_definitions(*self, keys: Slice<SynthDefinition>) -> bool
     where
-        outcomes
-            modify(self)
-                and read(keys, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes() and read(keys),
     {
         let guard = self.storage.write();
         publish(guard.as_ptr(), null, keys)
@@ -350,12 +333,7 @@ impl:synth_products DenseDeclTable {
         .offsets: Slice<u64> = Slice<u64>.empty(),
     ) -> ?TermId
     where
-        outcomes
-            modify(self, pool)
-                and read(keys, offsets, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.mutate_outcomes() and modify(pool) and read(keys, offsets),
     {
         return null while index >= keys.len();
         let def = keys[index].*;
@@ -382,13 +360,7 @@ impl:synth_products DenseDeclTable {
         .transparent: bool = false,
     ) -> bool
     where
-        outcomes
-            modify(self, body'cell)
-                and read(keys, .heap, .external)
-                and write(.heap, .external)
-                and connect(body'cell, self)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.body_outcomes(body'cell) and read(keys),
     {
         let records = identities(keys);
         self.set_frozen_definitions(id, body, records.as_slice(), .transparent = transparent)
@@ -402,13 +374,7 @@ impl:synth_products DenseDeclTable {
         .transparent: bool = false,
     ) -> bool
     where
-        outcomes
-            modify(self, body'cell)
-                and read(keys, .heap, .external)
-                and write(.heap, .external)
-                and connect(body'cell, self)
-                and kill(self.storage, .heap, .external)
-                and system(),
+        outcomes self.body_outcomes(body'cell) and read(keys),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();

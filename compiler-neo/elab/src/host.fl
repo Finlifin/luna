@@ -435,12 +435,7 @@ fn side_effect(
     op: ComptimeSideEffect,
 ) -> !ComptimeErr ComptimeVal
 where
-    outcomes
-        modify(unit, events)
-            and read(.heap)
-            and write(.heap)
-            and kill(unit.staged.state_view(), events.buffer(), .heap)
-            and system(),
+    outcomes modify(unit, events) and kill(unit.staged.state_view(), events.buffer()) and heap_effect(),
 {
     if unit.trial_depth.* != 0u32 {
         -- The VM callback is synchronous. Relay the original operation to

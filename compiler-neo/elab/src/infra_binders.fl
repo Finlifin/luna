@@ -3,7 +3,7 @@ use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use sigs.{Binder, reference}
 use std.prelude.*;
-use unit_elab.ElabErr;
+use unit_elab.{ElabErr, fcu_elab_view}
 
 fn has(flags: u16, mask: u16) -> bool = builtin.math.bit_and(flags, mask) != 0u16;
 
@@ -335,10 +335,9 @@ impl:binders Binder {
     where
         outcomes
             modify(self, binder, values, substitutions)
-                and read(args, names, named, addresses, .heap, .external)
-                and write(.heap, .external)
-                and kill(self.fc.*.decls, self.fc.*.pool, .heap, .external)
-                and system(),
+                and read(args, names, named, addresses)
+                and kill(fcu_elab_view(self.fc.*))
+                and io_effect(),
     {
         let fc = self.fc.*;
         let scope = binder.input.*;

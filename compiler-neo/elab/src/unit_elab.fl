@@ -9,6 +9,15 @@ use scheduler.LocalScheduler;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
+pub spec fn fcu_elab_view(fc: *Fcu) -> MemoryView = union_view(fc.decls, fc.pool);
+
+pub spec fn fcu_elab_outcomes(fc: *Fcu) -> MemoryEffect =
+    modify(fc) and kill(fc.decls, fc.pool) and io_effect();
+
+pub spec fn pt_elab_outcomes(pt: *PerThread<env_fc>, fc: *Fcu) -> MemoryEffect where quote env_fc: *Fcu {
+    modify(pt, fc) and kill(pt.scratch(), fc.decls, fc.pool) and io_effect()
+}
+
 pub enum ElabErr {
     InvalidDeclaration,
     InvalidExpression,
@@ -103,6 +112,7 @@ where
     pub instance_runtime: RuntimeEnvId = RuntimeEnvId.empty,
     pub declared_runtime: RuntimeEnvId = RuntimeEnvId.empty,
     pub type_carriers: usize = 0usize,
+
     -- A normalized type argument may still name runtime carrier slots.
     static_formals: Vec<Tuple<LocalIdx, TypeRef>> = Vec<Tuple<LocalIdx, TypeRef>>.new(),
     pub subst: Vec<TypeRef, .A = A, .allocator = allocator>,
@@ -170,25 +180,23 @@ where
         }
     }
 
+    spec fn trial_state_view(*self) -> MemoryView {
+        union_view(
+            self.inf.state_view(),
+            self.ptc.state_view(),
+            self.body.body.state_view(),
+            self.overlay.state_view(),
+            self.slots.buffer(),
+            self.deferred_diags.buffer(),
+            self.uninitialized.buffer(),
+            self.scheduler.state_view(),
+            self.staged.state_view(),
+        )
+    }
+
     pub fn rollback_trial(*self, tx: TrialTx)
     where
-        outcomes
-            modify(self)
-                and kill(
-                    self.inf.state_view(),
-                    self.ptc.state_view(),
-                    self.body.body.state_view(),
-                    self.overlay.state_view(),
-                    self.slots.buffer(),
-                    self.deferred_diags.buffer(),
-                    self.uninitialized.buffer(),
-                    self.scheduler.state_view(),
-                    self.staged.state_view(),
-                )
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.trial_state_view()) and heap_effect(),
     {
         let TrialTx { infer_mark, ptc_mark, body_mark, overlay_mark, locals } = tx;
         std.panic.assert_eq(self.trial_depth.*, locals.depth);
@@ -211,13 +219,7 @@ where
     -- provisional proof hypotheses may never become caller assumptions.
     pub fn commit_trial(*self, tx: TrialTx)
     where
-        outcomes
-            modify(self)
-                and kill(self.ptc.state_view())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.ptc.state_view()) and heap_effect(),
     {
         let TrialTx { infer_mark: _, ptc_mark, body_mark: _, overlay_mark: _, locals } = tx;
         std.panic.assert_eq(self.trial_depth.*, locals.depth);

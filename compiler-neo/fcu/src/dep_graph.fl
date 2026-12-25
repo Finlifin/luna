@@ -248,12 +248,7 @@ impl DepGraph {
 
     pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.dirty_inputs.buffer(), .heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.dirty_inputs.buffer()) and io_effect(),
     {
         let guard = self.lock.write();
         for i in 0usize..changed_inputs.len() {

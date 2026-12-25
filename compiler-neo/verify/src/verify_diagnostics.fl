@@ -318,11 +318,7 @@ fn diagnostic(
     .sig: ?*Signature = null,
 ) -> #emit_diag VerifyErr
 where
-    outcomes
-        read(fc, body, hir, sig, .heap, .external)
-            and write(.heap, .external)
-            and kill(.heap, .external)
-            and system(),
+    outcomes read(fc, body, hir, sig) and io_effect(),
 {
     let source? = fc.decls.source(body.owner.*) else { return e; }
     let ctx = Context { fc: fc, body: body, source: source, hir: hir, sig: sig }

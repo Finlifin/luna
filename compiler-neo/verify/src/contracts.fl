@@ -963,11 +963,10 @@ pub fn append_view_decision(
 ) -> !VerifyErr ?Vec<TermId>
 where
     outcomes
-        modify(pool, words)
-            and read(body, .heap, .external)
-            and write(.heap, .external)
-            and kill(pool.intern_view(), words.buffer(), .heap)
-            and system(),
+        modify(pool, words, .external)
+            and read(body)
+            and kill(pool.intern_view(), words.buffer())
+            and heap_effect(),
 {
     var symbolic = Vec<PendingView>.new();
     var complete = Vec<Place>.new();

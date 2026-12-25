@@ -262,6 +262,7 @@ test nominal_keys_and_environment_imports_survive_lane_changes {
     let second = fc.field_type(iface, 1usize).unwrap();
     let nf = fc.field_type(iface, 2usize).unwrap();
     check_heads(fc.ref, 130u32, iface, first, second, nf).unwrap();
+
     -- Warm reads must keep relocated fields and reject a past-end member
     -- even when the containing metadata page is already populated.
     std.panic.assert_eq(fc.field_type(iface, 0usize), first);
@@ -371,12 +372,7 @@ unsafe impl Send for Publish {}
 impl Task for Publish {
     fn run(self, worker: usize) -> Control
     where
-        outcomes
-            modify(self.fc)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.fc.decls.storage, .heap, .external)
-                and system(),
+        outcomes self.fc.decls_outcomes(),
     {
         let id = DeclId.new(self.i).unwrap();
         let item = DeclId.new(63u32 - self.i).unwrap();
@@ -423,6 +419,7 @@ fn publish_columns(path: str, workers: usize) -> Digest256 {
     for i in 0u32..64u32 {
         std.panic.assert_eq(fc.ref.decls.add().raw_u32(), i);
     }
+
     -- Finish growing the table before lending the FCU to any task.
     for i in 0u32..64u32 {
         group.push(Publish { fc: fc.ref, i: (workers == 1usize).select(i, 63u32 - i) });
