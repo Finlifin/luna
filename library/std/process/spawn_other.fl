@@ -1,0 +1,61 @@
+{-
+    Non-Linux subprocess fallback (`std.process.spawn_other`).
+
+    On Linux x86-64, all subprocess operations are dispatched to zero-`libc`
+    `spawn_linux` and `child` via `inline if`, so none of these fallback stubs
+    are referenced or linked on Linux x86-64.
+-}
+use child.Child;
+use collections.vec.Vec;
+use hal.fd.OwnedFd;
+use io.errors.IoErr;
+use mem.allocator.{AllocErr, Allocator}
+use spawn_linux.EnvMutation;
+use stdio.{ExitStatus, Stdio}
+use string.string.String;
+
+const ENOSYS_I64: i64 = 38i64;
+
+pub fn reap_pid_blocking_other(_pid: i32, _status_out: *i32) -> !IoErr void {
+    error IoErr.Os(ENOSYS_I64)
+}
+
+pub fn kill_pid_other(_pid: i32) -> !IoErr void {
+    error IoErr.Os(ENOSYS_I64)
+}
+
+pub fn try_wait_pid_other(_pid: i32) -> !IoErr ?ExitStatus {
+    error IoErr.Os(ENOSYS_I64)
+}
+
+pub fn drain_two_pipes_other(
+    _out_fd: ?OwnedFd,
+    _err_fd: ?OwnedFd,
+    _stdout_buf: *Vec<u8, .A = A, .allocator = alloc>,
+    _stderr_buf: *Vec<u8, .A = A, .allocator = alloc>,
+) -> ![AllocErr, IoErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    error IoErr.Os(ENOSYS_I64)
+}
+
+pub fn try_spawn_other(
+    _program: str,
+    _args: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    _cwd: *?String<.A = A, .allocator = alloc>,
+    _envs: *Vec<EnvMutation<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    _env_cleared: bool,
+    _stdin_cfg: Stdio,
+    _stdout_cfg: Stdio,
+    _stderr_cfg: Stdio,
+) -> ![AllocErr, IoErr] Child
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    error IoErr.Os(ENOSYS_I64)
+}

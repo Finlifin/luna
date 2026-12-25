@@ -2,16 +2,17 @@ use builtin.fmt.ByteWriter;
 use builtin.text.str_data_addr;
 use collections.slice.Slice;
 use collections.vec.Vec;
-use io.reader.Reader;
-use io.scan.find_byte_fast;
+use io.reader.{BufRead, Reader}
+use io.scan.find_byte;
 use io.writer.Write;
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use string.string.{String, Utf8Err}
 
 {-
-    Buffered byte reader wrapping any R :- Reader using a runtime-dependent
-    allocator for its internal byte buffer. Structural affine Drop drops both
-    the buffer and the inner reader on scope exit.
+    Buffered byte reader (`BufReader`) with cross-chunk prefix compaction
+    (`compact`, `fill_at_least`), buffered writer (`BufWriter`) with explicit
+    by-value `close(self)` / `into_inner(self)`, and linear-typed
+    `CheckedWriter<W>` statically guaranteeing flush error inspection.
 -}
 pub struct BufReader
 where
@@ -56,19 +57,15 @@ where
         deliver_alloc<alloc>(Self.try_with_capacity(capacity, inner))
     }
 
-    pub fn capacity(*self) -> usize {
-        self.cap.*
-    }
+    pub fn capacity(*self) -> usize = self.cap.*;
 
     pub fn buffered_len(*self) -> usize {
         let pos = self.pos.*;
         let filled = self.buf.len();
-        if pos >= filled { 0 } else { filled - pos }
+        if pos >= filled { 0usize } else { filled - pos }
     }
 
-    pub fn into_inner(self) -> R {
-        self.inner
-    }
+    pub fn into_inner(self) -> R = self.inner;
 
     pub fn with_inner(*self, f: %c fn(*R) -> U) -> U
     where
@@ -78,6 +75,81 @@ where
         outcomes modify(self) and read(.external) and write(.external) and kill(self.inner) and kill(.external) and system(),
     {
         f(self.inner)
+    }
+
+    pub spec fn buffer(*self) -> MemoryView {
+        self.buf.buffer()
+    }
+
+    {- Zero-copy slice view of currently buffered unread bytes without I/O. -}
+    pub fn peek_slice(*self) -> &self.buffer() Slice<u8> {
+        let pos = self.pos.*;
+        let filled = self.buf.len();
+        return Slice<u8>.empty() while pos >= filled;
+        let start_addr = builtin.math.wrapping_add(self.buf.as_addr(), pos);
+        unsafe { Slice<u8>.from_raw_parts(start_addr, filled - pos) }
+    }
+
+    {-
+        Shift any unread tail bytes `[pos..filled]` down to offset 0 so the
+        trailing spare capacity `[rem..cap]` can be refilled contiguously
+        without extra heap allocation.
+    -}
+    pub fn compact(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length())) and system(),
+    {
+        let pos = self.pos.*;
+        return while pos == 0usize;
+        let filled = self.buf.len();
+        if pos >= filled {
+            self.pos.* = 0usize;
+            self.buf.clear();
+            return;
+        }
+        let rem = filled - pos;
+        let base = self.buf.as_addr();
+        unsafe {
+            builtin.mem.copy_bytes(base, builtin.math.wrapping_add(base, pos), rem);
+            self.buf.set_len(rem);
+        }
+        self.pos.* = 0usize;
+    }
+
+    {-
+        Ensure at least `min_bytes` (clamped to `capacity()`) are buffered
+        contiguously if the underlying reader has enough data before EOF.
+        Compacts any unread prefix to the front of the buffer when needed.
+    -}
+    pub fn fill_at_least(*self, min_bytes: usize) -> &self.buffer() !R.Err Slice<u8>
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()))
+                and kill(.heap)
+                and system(),
+    {
+        let cap = self.cap.*;
+        let target = if min_bytes > cap { cap } else { min_bytes }
+        while self.buffered_len() < target {
+            if self.pos.* > 0usize {
+                self.compact();
+            }
+            let filled = self.buf.len();
+            break while filled >= cap;
+            let spare_len = cap - filled;
+            let dst = builtin.math.wrapping_add(self.buf.as_addr(), filled);
+            let spare = unsafe { Slice<u8>.from_raw_parts(dst, spare_len) }
+            let n = self.inner.as(Reader).read_slice(spare)!;
+            break while n == 0usize;
+            let clamped = if n > spare_len { spare_len } else { n }
+            unsafe {
+                self.buf.set_len(filled + clamped);
+            }
+        }
+        self.peek_slice()
     }
 
     pub fn refill(*self) -> !R.Err usize
@@ -92,14 +164,12 @@ where
     {
         let pos = self.pos.*;
         let filled = self.buf.len();
-        if pos < filled {
-            return filled - pos;
-        }
-        self.pos.* = 0;
+        return filled - pos while pos < filled;
+        self.pos.* = 0usize;
         self.buf.clear();
         let cap = self.cap.*;
-        let dst = self.buf.as_addr();
-        let n = unsafe { self.inner.as(Reader).read_raw(dst, cap) }!;
+        let spare = unsafe { Slice<u8>.from_raw_parts(self.buf.as_addr(), cap) }
+        let n = self.inner.as(Reader).read_slice(spare)!;
         let clamped = if n > cap { cap } else { n }
         unsafe {
             self.buf.set_len(clamped);
@@ -122,21 +192,6 @@ where
         self.pos.* = pos + step;
     }
 
-    pub spec fn buffer(*self) -> MemoryView {
-        self.buf.buffer()
-    }
-
-    {- Zero-copy slice view of currently buffered unread bytes without I/O. -}
-    pub fn peek_slice(*self) -> &self.buffer() Slice<u8> {
-        let pos = self.pos.*;
-        let filled = self.buf.len();
-        if pos >= filled {
-            return Slice<u8>.empty();
-        }
-        let start_addr = builtin.math.wrapping_add(self.buf.as_addr(), pos);
-        unsafe { Slice<u8>.from_raw_parts(start_addr, filled - pos) }
-    }
-
     {- Refill if empty and return a zero-copy borrowed slice of available bytes. -}
     pub fn fill_buf(*self) -> &self.buffer() !R.Err Slice<u8>
     where
@@ -149,9 +204,7 @@ where
                 and system(),
     {
         let avail = self.refill()!;
-        if avail == 0 {
-            return Slice<u8>.empty();
-        }
+        return Slice<u8>.empty() while avail == 0usize;
         self.peek_slice()
     }
 
@@ -171,9 +224,7 @@ where
             return unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos)) }
         }
         let avail = self.refill()!;
-        if avail == 0 {
-            return null;
-        }
+        return null while avail == 0usize;
         unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) }
     }
 
@@ -187,20 +238,17 @@ where
                 and kill(.heap)
                 and system(),
     {
-        -- Hot path: single comparison + raw byte load (avoids refill call on 99.98% of bytes)
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos < filled {
             let b = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos)) }
-            self.pos.* = pos + 1;
+            self.pos.* = pos + 1usize;
             return b;
         }
         let avail = self.refill()!;
-        if avail == 0 {
-            return null;
-        }
+        return null while avail == 0usize;
         let b = unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) }
-        self.pos.* = 1;
+        self.pos.* = 1usize;
         b
     }
 
@@ -219,26 +267,22 @@ where
                 and kill(.heap)
                 and system(),
     {
-        var total: usize = 0;
+        var total: usize = 0usize;
         while true {
             let avail = self.refill()!;
-            if avail == 0 {
-                return total;
-            }
+            return total while avail == 0usize;
             let start = self.pos.*;
             let filled = self.buf.len();
-            if start >= filled {
-                return total;
-            }
+            return total while start >= filled;
             let rem = filled - start;
             let src = builtin.math.wrapping_add(self.buf.as_addr(), start);
-
-            -- SOTA SIMD (AVX-512BW / AVX2 / SSE2) + SWAR delimiter scan
-            let rel = unsafe { find_byte_fast(src, rem, delim) }
-            let found = rel < rem;
-            let chunk_len: usize = if found { rel + 1 } else { rem }
+            let window = unsafe { Slice<u8>.from_raw_parts(src, rem) }
+            let (found, chunk_len) = find_byte(window, delim) match {
+                idx? => (true, idx + 1usize),
+                null => (false, rem),
+            }
             let next_total? = builtin.mem.checked_add_usize(total, chunk_len) else { return error AllocErr.InvalidLayout; }
-            if chunk_len > 0 {
+            if chunk_len > 0usize {
                 out.try_reserve(chunk_len)!;
                 let old_len = out.len();
                 let next_out_len? = builtin.mem.checked_add_usize(old_len, chunk_len) else { return error AllocErr.InvalidLayout; }
@@ -250,9 +294,7 @@ where
             }
             self.pos.* = start + chunk_len;
             total = next_total;
-            if found {
-                return total;
-            }
+            return total while found;
         }
         total
     }
@@ -274,10 +316,8 @@ where
                 and system(),
     {
         var tmp = Vec<u8, .A = B, .allocator = b>.new();
-        let total = self.read_until(10, tmp.ref)!;
-        if total == 0 {
-            return 0;
-        }
+        let total = self.read_until(10u8, tmp.ref)!;
+        return 0usize while total == 0usize;
         let line = String<.A = B, .allocator = b>.from_utf8_vec(tmp)!;
         out.try_push_string(line.ref)!;
         total
@@ -294,57 +334,46 @@ where
 {
     assoc Err: Type = R.Err;
 
-    unsafe fn read_raw(*self, dst: usize, len: usize) -> !R.Err usize
+    fn read_slice(*self, buf: Slice<u8>) -> !R.Err usize
     where
         outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()), .heap) and system(),
+            modify(self)
+                and read(buf, .heap)
+                and write(buf, .heap)
+                and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()), .heap)
+                and system(),
     {
-        if len == 0 {
-            return 0;
-        }
+        let len = buf.len();
+        return 0usize while len == 0usize;
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos < filled {
             let avail = filled - pos;
             let to_copy = if avail < len { avail } else { len }
-            let src = if pos == 0 {
-                self.buf.as_addr()
-            } else {
-                builtin.mem.checked_add_usize(self.buf.as_addr(), pos) match {
-                    addr? => addr,
-                    null => std.process.abort(),
-                }
+            let src = builtin.math.wrapping_add(self.buf.as_addr(), pos);
+            unsafe {
+                builtin.mem.copy_bytes_nonoverlapping(buf.as_addr(), src, to_copy);
             }
-            builtin.mem.copy_bytes_nonoverlapping(dst, src, to_copy);
             self.pos.* = pos + to_copy;
             return to_copy;
         }
         if len >= self.cap.* {
-            self.pos.* = 0;
+            self.pos.* = 0usize;
             self.buf.clear();
-            return self.inner.as(Reader).read_raw(dst, len);
+            return self.inner.as(Reader).read_slice(buf);
         }
         let avail = self.refill()!;
-        if avail == 0 {
-            return 0;
-        }
+        return 0usize while avail == 0usize;
         let pos_after = self.pos.*;
         let filled_after = self.buf.len();
-        if pos_after >= filled_after {
-            return 0;
-        }
+        return 0usize while pos_after >= filled_after;
         let remaining = filled_after - pos_after;
         let bounded = if avail < remaining { avail } else { remaining }
         let to_copy = if bounded < len { bounded } else { len }
-        let src = if pos_after == 0 {
-            self.buf.as_addr()
-        } else {
-            builtin.mem.checked_add_usize(self.buf.as_addr(), pos_after) match {
-                addr? => addr,
-                null => std.process.abort(),
-            }
+        let src = builtin.math.wrapping_add(self.buf.as_addr(), pos_after);
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(buf.as_addr(), src, to_copy);
         }
-        builtin.mem.copy_bytes_nonoverlapping(dst, src, to_copy);
         self.pos.* = pos_after + to_copy;
         to_copy
     }
@@ -358,23 +387,54 @@ where
         let filled = self.buf.len();
         if pos < filled {
             let b = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos)) }
-            self.pos.* = pos + 1;
+            self.pos.* = pos + 1usize;
             return b;
         }
         let avail = self.refill()!;
-        if avail == 0 {
-            return null;
-        }
+        return null while avail == 0usize;
         let b = unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) }
-        self.pos.* = 1;
+        self.pos.* = 1usize;
         b
     }
 }
 
+impl BufRead for BufReader<R, .A = A, .allocator = alloc>
+where
+    R,
+    requires R :- Reader,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn buf_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
+    fn fill_buf(*self) -> &self.buffer() !R.Err Slice<u8>
+    where
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()), .heap) and system(),
+    {
+        let avail = self.refill()!;
+        return Slice<u8>.empty() while avail == 0usize;
+        self.peek_slice()
+    }
+
+    fn consume(*self, amt: usize)
+    where
+        outcomes modify(self) and kill(self.buffer()) and system(),
+    {
+        BufReader<R, .A = A, .allocator = alloc>.consume(self, amt);
+    }
+}
+
 {-
-    Buffered byte sink wrapping any W :- Write using a runtime-dependent
-    allocator for its internal write buffer. Custom Drop flushes pending
-    buffered bytes before releasing the buffer and inner writer.
+    Buffered byte sink wrapping any `W :- Write` using a runtime-dependent
+    allocator for its internal write buffer.
+
+    Use by-value `close(self)` or `into_inner(self)` to flush and inspect any
+    write errors cleanly; `Drop` performs a best-effort fallback flush if the
+    writer was dropped without calling `close(self)`.
 -}
 pub struct BufWriter
 where
@@ -418,13 +478,9 @@ where
         deliver_alloc<alloc>(Self.try_with_capacity(capacity, inner))
     }
 
-    pub fn capacity(*self) -> usize {
-        self.cap.*
-    }
+    pub fn capacity(*self) -> usize = self.cap.*;
 
-    pub fn buffered_len(*self) -> usize {
-        self.buf.len()
-    }
+    pub fn buffered_len(*self) -> usize = self.buf.len();
 
     pub fn with_inner(*self, f: %c fn(*W) -> R) -> R
     where
@@ -441,13 +497,9 @@ where
         outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
         let len = self.buf.len();
-        if len == 0 {
-            return;
-        }
-        let addr = self.buf.as_addr();
-        unsafe {
-            self.inner.as(Write).write_all_raw(addr, len)!;
-        }
+        return while len == 0usize;
+        let data = self.buf.as_slice();
+        self.inner.as(Write).write_all_slice(data)!;
         self.buf.clear();
     }
 
@@ -459,20 +511,53 @@ where
         self.inner.as(Write).flush()
     }
 
+    {-
+        Consume the `BufWriter`, flush all buffered data and the underlying
+        writer, and report any write/flush error to the caller instead of
+        silently discarding it on `Drop`.
+    -}
+    pub fn close(self) -> !W.Err void {
+        var writer = self;
+        let res = writer.flush();
+
+        -- Clear buffer before implicit Drop so a failed flush is not retried twice.
+        writer.buf.clear();
+        res
+    }
+
+    {-
+        Flush buffered data and return the underlying writer `W`.
+        If flushing fails, the error is returned and both the buffer and inner
+        writer are dropped cleanly.
+    -}
+    pub fn into_inner(self) -> !W.Err W {
+        var writer = self;
+        writer.flush() match {
+            _! => {},
+            error err => {
+                writer.buf.clear();
+                return error err;
+            },
+        }
+
+        -- Safety: `writer` is forgotten immediately after moving out `inner`
+        -- and dropping `buf` in place so neither field is double-dropped.
+        let out = unsafe { builtin.mem.read(writer.inner.ref) }
+        unsafe {
+            builtin.mem.drop_in_place(writer.buf.ref);
+        }
+        builtin.mem.forget(writer);
+        out
+    }
+
     fn buffer_byte(*self, byte: u8) -> !W.Err void {
         let cap = self.cap.*;
         if self.buf.len() >= cap {
             self.flush_buf()!;
         }
         let len = self.buf.len();
-        let next_len = builtin.mem.checked_add_usize(len, 1) match {
-            v? => v,
-            null => std.process.abort(),
-        }
-        let dst = builtin.mem.checked_add_usize(self.buf.as_addr(), len) match {
-            addr? => addr,
-            null => std.process.abort(),
-        }
+        let next_len? = builtin.mem.checked_add_usize(len, 1usize) else { builtin.control.runtime_abort(); }
+        let dst? = builtin.mem.checked_add_usize(self.buf.as_addr(), len) else { builtin.control.runtime_abort(); }
         unsafe {
             builtin.mem.raw_write(dst, byte);
             self.buf.set_len(next_len);
@@ -491,28 +576,18 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes
-            modify(self) and read(bytes, .heap, .external) and write(.external)
-                and kill(self.buf.buffer(), .external) and system(),
+        outcomes modify(self) and read(bytes, .heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
-        let len = bytes.len();
-        if len == 0 {
-            return;
-        }
-        unsafe { self.as(Write).write_all_raw(bytes.as_addr(), len) }
+        return while bytes.is_empty();
+        self.as(Write).write_all_slice(bytes.as_slice())
     }
 
     pub fn write_slice(*self, data: Slice<u8>) -> !W.Err void
     where
-        outcomes
-            modify(self) and read(data, .heap, .external) and write(.external)
-                and kill(self.buf.buffer(), .external) and system(),
+        outcomes modify(self) and read(data, .heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
-        let len = data.len();
-        if len == 0 {
-            return;
-        }
-        unsafe { self.as(Write).write_all_raw(data.as_addr(), len) }
+        return while data.is_empty();
+        self.as(Write).write_all_slice(data)
     }
 
     pub fn write_string(*self, text: *String<.A = B, .allocator = b>) -> !W.Err void
@@ -520,15 +595,12 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes
-            modify(self) and read(text, .heap, .external) and write(.external)
-                and kill(self.buf.buffer(), .external) and system(),
+        outcomes modify(self) and read(text, .heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
         let len = text.len();
-        if len == 0 {
-            return;
-        }
-        unsafe { self.as(Write).write_all_raw(text.as_bytes_addr(), len) }
+        return while len == 0usize;
+        let data = unsafe { Slice<u8>.from_raw_parts(text.as_bytes_addr(), len) }
+        self.as(Write).write_all_slice(data)
     }
 }
 
@@ -542,13 +614,9 @@ where
 {
     fn drop(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.external)
-                and kill(self.buf.buffer(), .external)
-                and system(),
+        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
+        -- Best-effort fallback flush on scope exit; use `close(self)` or `CheckedWriter` to inspect errors.
         let _ = self.flush_buf();
     }
 }
@@ -563,75 +631,62 @@ where
 {
     assoc Err: Type = W.Err;
 
-    unsafe fn write_raw(*self, src: usize, len: usize) -> !W.Err usize
+    fn write_slice(*self, buf: Slice<u8>) -> !W.Err usize
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.external)
-                and kill(self.buf.buffer(), .external)
-                and system(),
+        outcomes modify(self) and read(buf, .heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
-        if len == 0 {
-            return 0;
-        }
+        let len = buf.len();
+        return 0usize while len == 0usize;
         let cap = self.cap.*;
         let cur_len = self.buf.len();
         if cur_len > cap or len > cap - cur_len {
             self.flush_buf()!;
         }
         if len >= cap {
-            return self.inner.as(Write).write_raw(src, len);
+            return self.inner.as(Write).write_slice(buf);
         }
         let after_len = self.buf.len();
-        let new_len? = builtin.mem.checked_add_usize(after_len, len) else { return self.inner.as(Write).write_raw(src, len); }
+        let new_len? = builtin.mem.checked_add_usize(after_len, len) else { return self.inner.as(Write).write_slice(buf); }
         if new_len > cap {
-            return self.inner.as(Write).write_raw(src, len);
+            return self.inner.as(Write).write_slice(buf);
         }
-        let dst? = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) else { return self.inner.as(Write).write_raw(src, len); }
-        builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
-        self.buf.set_len(new_len);
+        let dst? = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) else { return self.inner.as(Write).write_slice(buf); }
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(dst, buf.as_addr(), len);
+            self.buf.set_len(new_len);
+        }
         len
     }
 
-    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !W.Err void
+    fn write_all_slice(*self, buf: Slice<u8>) -> !W.Err void
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.external)
-                and kill(self.buf.buffer(), .external)
-                and system(),
+        outcomes modify(self) and read(buf, .heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
-        if len == 0 {
-            return;
-        }
+        let len = buf.len();
+        return while len == 0usize;
         let cap = self.cap.*;
         let cur_len = self.buf.len();
         if cur_len > cap or len > cap - cur_len {
             self.flush_buf()!;
         }
         if len >= cap {
-            return self.inner.as(Write).write_all_raw(src, len);
+            return self.inner.as(Write).write_all_slice(buf);
         }
         let after_len = self.buf.len();
-        let new_len? = builtin.mem.checked_add_usize(after_len, len) else { return self.inner.as(Write).write_all_raw(src, len); }
+        let new_len? = builtin.mem.checked_add_usize(after_len, len) else { return self.inner.as(Write).write_all_slice(buf); }
         if new_len > cap {
-            return self.inner.as(Write).write_all_raw(src, len);
+            return self.inner.as(Write).write_all_slice(buf);
         }
-        let dst? = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) else { return self.inner.as(Write).write_all_raw(src, len); }
-        builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
-        self.buf.set_len(new_len);
+        let dst? = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) else { return self.inner.as(Write).write_all_slice(buf); }
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(dst, buf.as_addr(), len);
+            self.buf.set_len(new_len);
+        }
     }
 
     fn flush(*self) -> !W.Err void
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.external)
-                and kill(self.buf.buffer(), .external)
-                and system(),
+        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
         self.flush_buf()!;
         self.inner.as(Write).flush()
@@ -650,47 +705,145 @@ where
 
     fn write_byte(*self, byte: u8) -> !W.Err void
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.external)
-                and kill(self.buf.buffer(), .external)
-                and system(),
+        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
         self.buffer_byte(byte)
     }
 
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !W.Err void
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.external)
-                and kill(self.buf.buffer(), .external)
-                and system(),
+        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
-        self.as(Write).write_all_raw(src, len)
+        return while len == 0usize;
+        let data = Slice<u8>.from_raw_parts(src, len);
+        self.as(Write).write_all_slice(data)
     }
 
     fn write_str(*self, text: str) -> !W.Err void
     where
-        outcomes
-            modify(self)
-                and read(text)
-                and read(.heap, .external)
-                and write(.external)
-                and kill(self.buf.buffer(), .external)
-                and system(),
+        outcomes modify(self) and read(text) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
         let len_u64 = builtin.compiler.str_byte_length(text);
-        if len_u64 == 0 {
-            return;
-        }
-        let len = builtin.compiler.try_u64_to_usize(len_u64) match {
-            v? => v,
-            null => std.process.abort(),
-        }
+        return while len_u64 == 0u64;
+        let len? = builtin.compiler.try_u64_to_usize(len_u64) else { builtin.control.runtime_abort(); }
         let src = unsafe { str_data_addr(text) }
-        unsafe { self.as(Write).write_all_raw(src, len) }
+        let data = unsafe { Slice<u8>.from_raw_parts(src, len) }
+        self.as(Write).write_all_slice(data)
+    }
+}
+
+-- ── `CheckedWriter<W>` (`Linear` Buffered Writer) ────────────────────────────
+{-
+    Linear-typed buffered writer statically preventing silent drop of
+    unflushed bytes or ignored flush errors.
+
+    Callers MUST explicitly consume `CheckedWriter` via `close(self)` or
+    `into_inner(self)` (which flushes and propagates `!W.Err`), or `discard(self)`
+    when intentionally abandoning buffered data.
+-}
+pub struct CheckedWriter
+where
+    W,
+    requires W :- Write,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inner: BufWriter<W, .A = A, .allocator = allocator>,
+}
+
+impl Linear for CheckedWriter<W, .A = A, .allocator = alloc>
+where
+    W,
+    requires W :- Write,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{}
+
+impl CheckedWriter<W, .A = A, .allocator = alloc>
+where
+    W,
+    requires W :- Write,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn try_new(inner: W) -> !AllocErr Self {
+        let bw = BufWriter<W, .A = A, .allocator = alloc>.try_new(inner)!;
+        CheckedWriter<W, .A = A, .allocator = alloc> { inner: bw }
+    }
+
+    pub fn new(inner: W) -> !DecideAllocErr(alloc) Self {
+        Self.with_capacity(8192usize, inner)
+    }
+
+    pub fn try_with_capacity(capacity: usize, inner: W) -> !AllocErr Self {
+        let bw = BufWriter<W, .A = A, .allocator = alloc>.try_with_capacity(capacity, inner)!;
+        CheckedWriter<W, .A = A, .allocator = alloc> { inner: bw }
+    }
+
+    pub fn with_capacity(capacity: usize, inner: W) -> !DecideAllocErr(alloc) Self {
+        let bw = BufWriter<W, .A = A, .allocator = alloc>.with_capacity(capacity, inner)!;
+        CheckedWriter<W, .A = A, .allocator = alloc> { inner: bw }
+    }
+
+    pub fn from_buf_writer(writer: BufWriter<W, .A = A, .allocator = alloc>) -> Self {
+        CheckedWriter<W, .A = A, .allocator = alloc> { inner: writer }
+    }
+
+    pub fn capacity(*self) -> usize = self.inner.capacity();
+
+    pub fn buffered_len(*self) -> usize = self.inner.buffered_len();
+
+    pub fn write_slice(*self, data: Slice<u8>) -> !W.Err usize
+    where
+        outcomes modify(self) and read(data, .heap, .external) and write(.external) and kill(self.inner.buf.buffer(), .external) and system(),
+    {
+        self.inner.as(Write).write_slice(data)
+    }
+
+    pub fn write_all_slice(*self, data: Slice<u8>) -> !W.Err void
+    where
+        outcomes modify(self) and read(data, .heap, .external) and write(.external) and kill(self.inner.buf.buffer(), .external) and system(),
+    {
+        self.inner.as(Write).write_all_slice(data)
+    }
+
+    pub fn write_byte(*self, byte: u8) -> !W.Err void
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.inner.buf.buffer(), .external) and system(),
+    {
+        self.inner.write_byte(byte)
+    }
+
+    pub fn write_str(*self, text: str) -> !W.Err void
+    where
+        outcomes modify(self) and read(text, .heap, .external) and write(.external) and kill(self.inner.buf.buffer(), .external) and system(),
+    {
+        self.inner.as(ByteWriter).write_str(text)
+    }
+
+    pub fn flush(*self) -> !W.Err void
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.inner.buf.buffer(), .external) and system(),
+    {
+        self.inner.flush()
+    }
+
+    pub fn close(self) -> !W.Err void {
+        let CheckedWriter { inner } = self;
+        inner.close()
+    }
+
+    pub fn into_inner(self) -> !W.Err W {
+        let CheckedWriter { inner } = self;
+        inner.into_inner()
+    }
+
+    pub fn discard(self) {
+        let CheckedWriter { inner } = self;
+        var bw = inner;
+        bw.buf.clear();
     }
 }

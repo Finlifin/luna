@@ -1,56 +1,422 @@
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.text.{Utf8Err, str_data_addr}
+use collections.slice.Slice;
 use collections.vec.Vec;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc}
+use meta.{ComptimeEq, ComptimeOrd, ComptimeTextBytes}
+use string.cow.CowStr;
 use string.string.String;
 
 {-
-    POSIX path manipulation (`Path` borrowed view & `PathBuf` allocator-owned
-    buffer) with lexical normalization, join, parent, file_name, file_stem,
-    and extension extraction.
+    Two-phase (runtime + `comptime`) path manipulation (`Path`, `PathBuf`,
+    `Component`, `ComponentsIter`), lossless OS byte paths (`OsPathBytes`),
+    and the universal `AsPath` trait.
+
+    All lexical operations use `is_separator` (POSIX `/` and Windows `/` + `\`)
+    and never corrupt non-UTF-8 OS path bytes via `from_utf8_lossy`.
 -}
-const SLASH: u8 = 47;
-const BACKSLASH: u8 = 92;
-const DOT: u8 = 46;
+const SLASH: u8 = 47u8;
+const BACKSLASH: u8 = 92u8;
+const DOT: u8 = 46u8;
 
 pub pure comptime fn main_separator() -> char {
     if build.target.is_windows() { '\\' } else { '/' }
+}
+
+pub pure fn main_separator_str() -> str {
+    inline if build.target.is_windows() { "\\" } else { "/" }
 }
 
 pub pure fn is_separator(byte: u8) -> bool {
     inline if build.target.is_windows() { byte == SLASH or byte == BACKSLASH } else { byte == SLASH }
 }
 
-pure fn trim_trailing_slashes(s: str) -> u64 {
+pure fn trim_trailing_seps(s: str) -> u64 {
     var end = builtin.compiler.str_byte_length(s);
-    while end > 1 {
-        let b = s.byte(end - 1) match {
-            v? => v,
-            null => break,
-        }
-        if b != SLASH {
-            break;
-        }
-        end = end - 1;
+    while end > 1u64 {
+        let b? = s.byte(end - 1u64) else { break; }
+        break while not is_separator(b);
+        end -= 1u64;
     }
     end
 }
 
-pure fn rfind_byte(s: str, limit: u64, needle: u8) -> ?u64 {
+pure fn rfind_sep(s: str, limit: u64) -> ?u64 {
     var i = limit;
-    while i > 0 {
-        i = i - 1;
+    while i > 0u64 {
+        i -= 1u64;
         let b? = s.byte(i) else { return null; }
-        if b == needle {
-            return i;
-        }
+        return i while is_separator(b);
     }
     null
 }
 
+pure fn rfind_byte(s: str, limit: u64, needle: u8) -> ?u64 {
+    var i = limit;
+    while i > 0u64 {
+        i -= 1u64;
+        let b? = s.byte(i) else { return null; }
+        return i while b == needle;
+    }
+    null
+}
+
+pub pure comptime fn ct_is_separator(byte: u8) -> bool {
+    if build.target.is_windows() { byte == SLASH or byte == BACKSLASH } else { byte == SLASH }
+}
+
+pure comptime fn ct_trim_trailing_seps(s: str) -> u64 {
+    var end = s.as(ComptimeTextBytes).byte_length();
+    while end > 1u64 {
+        let b? = s.as(ComptimeTextBytes).byte(end - 1u64) else { break; }
+        break while not ct_is_separator(b);
+        end -= 1u64;
+    }
+    end
+}
+
+pure comptime fn ct_rfind_sep(s: str, limit: u64) -> ?u64 {
+    var i = limit;
+    while i > 0u64 {
+        i -= 1u64;
+        let b? = s.as(ComptimeTextBytes).byte(i) else { return null; }
+        return i while ct_is_separator(b);
+    }
+    null
+}
+
+pure comptime fn ct_rfind_byte(s: str, limit: u64, needle: u8) -> ?u64 {
+    var i = limit;
+    while i > 0u64 {
+        i -= 1u64;
+        let b? = s.as(ComptimeTextBytes).byte(i) else { return null; }
+        return i while b == needle;
+    }
+    null
+}
+
+-- ── Lossless Raw OS Path Bytes (`OsPathBytes`) & `AsPath` ────────────────────
+{-
+    Lossless borrowed byte view of an operating-system path (`Slice<u8>`).
+    Preserves arbitrary non-UTF-8 byte sequences intact across `fs` / `env`
+    boundaries without lossy replacement.
+-}
+pub struct OsPathBytes {
+    bytes: Slice<u8>,
+}
+
+impl AsCell for OsPathBytes {
+    spec fn as_cell(self) -> MemoryView {
+        self.bytes
+    }
+}
+
+impl Clone for OsPathBytes {
+    spec fn clone_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn clone(*self) -> Self = OsPathBytes { bytes: self.bytes.* }
+}
+
+impl Copy for OsPathBytes {}
+
+impl Eq for OsPathBytes {
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self, other, self.*, other.*) and system(),
+    {
+        let a = self.bytes.*;
+        let b = other.bytes.*;
+        return false while a.len() != b.len();
+        let n = a.len();
+        for i in 0usize..n {
+            let ba? = a.get(i) else { return false; }
+            let bb? = b.get(i) else { return false; }
+            return false while ba != bb;
+        }
+        true
+    }
+}
+
+impl Hash for OsPathBytes {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        state.write(self.bytes.*);
+        state.write_u8(0xFFu8);
+    }
+}
+
+impl Debug for OsPathBytes {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("OsPathBytes(")!;
+        self.bytes.*.len().fmt(output)!;
+        output.write_str(" bytes)")
+    }
+}
+
+impl OsPathBytes {
+    pub pure fn from_slice(bytes: Slice<u8>) -> &bytes Self = OsPathBytes { bytes: bytes }
+
+    pub fn from_str(text: str) -> &text Self {
+        let len = text.len();
+        return OsPathBytes { bytes: Slice<u8>.empty() } while len == 0usize;
+        let addr = unsafe { str_data_addr(text) }
+        OsPathBytes { bytes: unsafe { Slice<u8>.from_raw_parts(addr, len) } }
+    }
+
+    pub pure fn as_bytes(self) -> &self Slice<u8> = self.bytes;
+
+    pub pure fn len(self) -> usize = self.bytes.len();
+
+    pub pure fn is_empty(self) -> bool = self.bytes.len() == 0usize;
+
+    pub fn as_str(self) -> &self !Utf8Err str {
+        let slice = self.bytes;
+        builtin.text.validate_utf8(slice)!;
+        return "" while slice.is_empty();
+        unsafe { builtin.mem.borrow_str<u8>(slice.as_ptr(), slice.as_addr(), slice.len()) }
+    }
+}
+
+{-
+    Universal path-conversion protocol supporting both UTF-8 path views
+    (`str`, `Path`, `String`, `PathBuf`, `CowStr`) and lossless raw OS byte
+    paths (`OsPathBytes`, `Slice<u8>`).
+-}
+pub trait AsPath {
+    spec fn path_view(*self) -> MemoryView {
+        self'refcell
+    }
+
+    fn as_os_path_bytes(*self) -> &Self.as(AsPath).path_view(self) OsPathBytes;
+}
+
+impl AsPath for str {
+    spec fn path_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn as_os_path_bytes(*self) -> &self.* OsPathBytes = OsPathBytes.from_str(self.*);
+}
+
+impl AsPath for OsPathBytes {
+    spec fn path_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn as_os_path_bytes(*self) -> &self.* OsPathBytes = self.*;
+}
+
+impl AsPath for Slice<u8> {
+    spec fn path_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn as_os_path_bytes(*self) -> &self.* OsPathBytes = OsPathBytes.from_slice(self.*);
+}
+
+impl AsPath for Path {
+    spec fn path_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn as_os_path_bytes(*self) -> &self.* OsPathBytes = OsPathBytes.from_str(self.*.as_str());
+}
+
+impl AsPath for String<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn path_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
+    fn as_os_path_bytes(*self) -> &self.buffer() OsPathBytes = OsPathBytes.from_str(self.as_str());
+}
+
+impl AsPath for PathBuf<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn path_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
+    fn as_os_path_bytes(*self) -> &self.buffer() OsPathBytes = OsPathBytes.from_str(self.as_str());
+}
+
+impl AsPath for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn path_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
+    fn as_os_path_bytes(*self) -> &self.buffer() OsPathBytes = OsPathBytes.from_str(self.as_str());
+}
+
+impl AsPath for *P where P :- AsPath {
+    spec fn path_view(*self) -> MemoryView {
+        P.as(AsPath).path_view(self.*)
+    }
+
+    fn as_os_path_bytes(*self) -> &P.as(AsPath).path_view(self.*) OsPathBytes {
+        P.as(AsPath).as_os_path_bytes(self.*)
+    }
+}
+
+-- ── Path Components Iterator (`#emit_item`) ──────────────────────────────────
+pub enum Component {
+    root_dir,
+    cur_dir,
+    parent_dir,
+    normal(str),
+}
+
+derive Clone, Copy, Eq, Debug for Component;
+
+impl AsCell for Component {
+    spec fn as_cell(self) -> MemoryView {
+        self match {
+            .normal(s) => s,
+            _ => empty_view(),
+        }
+    }
+}
+
+impl Component {
+    pub pure fn as_str(self) -> &self str {
+        self match {
+            .root_dir => main_separator_str(),
+            .cur_dir => ".",
+            .parent_dir => "..",
+            .normal(s) => s,
+        }
+    }
+}
+
+pub struct ComponentsIter {
+    raw: str,
+    idx: u64,
+    started: bool,
+    emitted_any: bool,
+}
+
+impl AsCell for ComponentsIter {
+    spec fn as_cell(self) -> MemoryView {
+        self.raw
+    }
+}
+
+impl Clone for ComponentsIter {
+    spec fn clone_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn clone(*self) -> Self {
+        ComponentsIter { raw: self.raw.*, idx: self.idx.*, started: self.started.*, emitted_any: self.emitted_any.* }
+    }
+}
+
+impl Copy for ComponentsIter {}
+
+impl ComponentsIter {
+    pub fn step(*self) -> &self.* ?Component {
+        let s = self.raw.*;
+        let total = builtin.compiler.str_byte_length(s);
+        return null while total == 0u64;
+        var idx = self.idx.*;
+        if not self.started.* {
+            self.started.* = true;
+            let first_is_sep = s.byte(0u64) match {
+                b? => is_separator(b),
+                null => false,
+            }
+            if first_is_sep {
+                while idx < total {
+                    let b? = s.byte(idx) else { break; }
+                    break while not is_separator(b);
+                    idx += 1u64;
+                }
+                self.idx.* = idx;
+                self.emitted_any.* = true;
+                return Component.root_dir;
+            }
+        }
+        while idx < total {
+            while idx < total {
+                let b? = s.byte(idx) else { break; }
+                break while not is_separator(b);
+                idx += 1u64;
+            }
+            if idx >= total {
+                self.idx.* = idx;
+                return null;
+            }
+            let seg_start = idx;
+            while idx < total {
+                let b? = s.byte(idx) else { break; }
+                break while is_separator(b);
+                idx += 1u64;
+            }
+            self.idx.* = idx;
+            let seg? = s.slice(seg_start, idx) else { return null; }
+            when {
+                seg == "." => {
+                    if not self.emitted_any.* {
+                        self.emitted_any.* = true;
+                        return Component.cur_dir;
+                    }
+                },
+                seg == ".." => {
+                    self.emitted_any.* = true;
+                    return Component.parent_dir;
+                },
+                else => {
+                    self.emitted_any.* = true;
+                    return Component.normal(seg);
+                },
+            }
+        }
+        self.idx.* = idx;
+        null
+    }
+}
+
+impl Iterator for ComponentsIter {
+    assoc Item: Type = Component;
+
+    inline fn iterate(self) -> #emit_item<Component> void {
+        var it = self;
+        var has_next = true;
+        while has_next {
+            it.step() match {
+                c? => emit_item(c)#,
+                null => {
+                    has_next = false;
+                },
+            }
+        }
+    }
+}
+
+-- ── `Path` Borrowed View (Two-Phase Runtime + Comptime) ──────────────────────
 pub struct Path {
     raw: str,
 }
 
-derive Clone, Copy, Eq for Path;
+derive Clone, Copy, Eq, Ord, Hash for Path;
 
 impl AsCell for Path {
     spec fn as_cell(self) -> MemoryView {
@@ -58,84 +424,267 @@ impl AsCell for Path {
     }
 }
 
-impl Path {
-    pub pure fn new(text: str) -> &text Self {
-        Path { raw: text }
+impl Splice for Path {
+    assoc RuntimeTarget: Type = Path;
+
+    fn splice(comptime data: Path) -> Path = Path { raw: data.raw }
+}
+
+impl Debug for Path {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("Path(\"")!;
+        output.write_str(self.raw.*)!;
+        output.write_str("\")")
+    }
+}
+
+impl Display for Path {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let _ = format;
+        output.write_str(self.raw.*)
+    }
+}
+
+comptime impl ComptimeEq for Path {
+    comptime fn eq(self, other: Self) -> bool = self.raw == other.raw;
+}
+
+comptime impl ComptimeOrd for Path {
+    comptime fn cmp(self, other: Self) -> Order = self.raw.as(ComptimeOrd).cmp(other.raw);
+}
+
+-- ── Two-Phase `ConcatPatternView` for `Path` ─────────────────────────────────
+impl ConcatPatternView for Path {
+    assoc Part: Type = str;
+    assoc Rest: Type = Path;
+
+    spec fn rest_view(*self) -> MemoryView {
+        self.*
     }
 
-    pub pure fn as_str(self) -> &self str {
-        self.raw
+    fn concat_pattern_view_strip_prefix(*self, part: str) -> &self.* ?Path {
+        let s = self.*.raw;
+        return null while not s.starts_with(part);
+        let rest? = s.slice(builtin.compiler.str_byte_length(part), builtin.compiler.str_byte_length(s)) else { return null; }
+        Path { raw: rest }
     }
 
-    pub pure fn len(self) -> u64 {
-        builtin.compiler.str_byte_length(self.raw)
+    fn concat_pattern_view_strip_suffix(*self, part: str) -> &self.* ?Path {
+        let s = self.*.raw;
+        return null while not s.ends_with(part);
+        let total = builtin.compiler.str_byte_length(s);
+        let plen = builtin.compiler.str_byte_length(part);
+        return null while plen > total;
+        let rest? = s.slice(0u64, total - plen) else { return null; }
+        Path { raw: rest }
+    }
+}
+
+unsafe impl StableConcatPatternView for Path {}
+
+comptime impl ConcatPatternView for Path {
+    assoc PartComptime: Type = str;
+    assoc RestComptime: Type = Path;
+
+    comptime fn concat_pattern_view_strip_prefix_comptime(self, part: str) -> ?Path {
+        let rest? = self.raw.as(ConcatPatternView).concat_pattern_view_strip_prefix_comptime(part) else { return null; }
+        Path { raw: rest }
     }
 
-    pub pure fn is_empty(self) -> bool {
-        self.len() == 0
+    comptime fn concat_pattern_view_strip_suffix_comptime(self, part: str) -> ?Path {
+        let rest? = self.raw.as(ConcatPatternView).concat_pattern_view_strip_suffix_comptime(part) else { return null; }
+        Path { raw: rest }
     }
+}
 
-    pub pure fn is_absolute(self) -> bool {
-        self.raw.byte(0) match {
-            b? => b == SLASH,
+comptime unsafe impl StableConcatPatternView for Path {}
+
+-- ── Two-Phase Comptime Lexical Operations (`ComptimePath`) ───────────────────
+pub pure comptime trait ComptimePath {
+    pure comptime fn new(text: str) -> Self;
+    pure comptime fn as_str(self) -> str;
+    pure comptime fn len(self) -> u64;
+    pure comptime fn is_empty(self) -> bool;
+    pure comptime fn is_absolute(self) -> bool;
+    pure comptime fn is_relative(self) -> bool;
+    pure comptime fn file_name(self) -> ?str;
+    pure comptime fn parent(self) -> ?Path;
+    pure comptime fn extension(self) -> ?str;
+    pure comptime fn file_stem(self) -> ?str;
+    pure comptime fn starts_with(self, prefix: str) -> bool;
+    pure comptime fn ends_with(self, suffix: str) -> bool;
+    pure comptime fn strip_prefix(self, prefix: str) -> ?Path;
+}
+
+comptime impl ComptimePath for Path {
+    pure comptime fn new(text: str) -> Self = Path { raw: text }
+
+    pure comptime fn as_str(self) -> str = self.raw;
+
+    pure comptime fn len(self) -> u64 = self.raw.as(ComptimeTextBytes).byte_length();
+
+    pure comptime fn is_empty(self) -> bool = self.raw.as(ComptimeTextBytes).byte_length() == 0u64;
+
+    pure comptime fn is_absolute(self) -> bool {
+        self.raw.as(ComptimeTextBytes).byte(0u64) match {
+            b? => ct_is_separator(b),
             null => false,
         }
     }
 
-    pub pure fn is_relative(self) -> bool {
-        not self.is_absolute()
+    pure comptime fn is_relative(self) -> bool = not self.as(ComptimePath).is_absolute();
+
+    pure comptime fn file_name(self) -> ?str {
+        let end = ct_trim_trailing_seps(self.raw);
+        return null while end == 0u64;
+        if end == 1u64 {
+            let first? = self.raw.as(ComptimeTextBytes).byte(0u64) else { return null; }
+            return null while ct_is_separator(first);
+        }
+        let start: u64 = ct_rfind_sep(self.raw, end) match {
+            pos? => pos + 1u64,
+            null => 0u64,
+        }
+        let name? = self.raw.as(ComptimeTextBytes).slice(start, end) else { return null; }
+        return null while name == "." or name == "..";
+        name
     }
 
-    pub pure fn file_name(self) -> &self ?str {
-        let end = trim_trailing_slashes(self.raw);
-        if end == 0 {
-            return null;
+    pure comptime fn parent(self) -> ?Path {
+        let end = ct_trim_trailing_seps(self.raw);
+        return null while end == 0u64;
+        if end == 1u64 {
+            let first? = self.raw.as(ComptimeTextBytes).byte(0u64) else { return null; }
+            return null while ct_is_separator(first);
+            return Path { raw: "" }
         }
-        if end == 1 {
-            let first? = self.raw.byte(0) else { return null; }
-            if first == SLASH {
-                return null;
+        let sep_pos? = ct_rfind_sep(self.raw, end) else { return Path { raw: "" } }
+        if sep_pos == 0u64 {
+            let root? = self.raw.as(ComptimeTextBytes).slice(0u64, 1u64) else { return null; }
+            return Path { raw: root }
+        }
+        var parent_end = sep_pos;
+        while parent_end > 1u64 {
+            let prev? = self.raw.as(ComptimeTextBytes).byte(parent_end - 1u64) else { break; }
+            break while not ct_is_separator(prev);
+            parent_end -= 1u64;
+        }
+        let sliced? = self.raw.as(ComptimeTextBytes).slice(0u64, parent_end) else { return null; }
+        Path { raw: sliced }
+    }
+
+    pure comptime fn extension(self) -> ?str {
+        let name? = self.as(ComptimePath).file_name() else { return null; }
+        let nlen = name.as(ComptimeTextBytes).byte_length();
+        let dot_pos? = ct_rfind_byte(name, nlen, DOT) else { return null; }
+        return null while dot_pos == 0u64 or dot_pos + 1u64 >= nlen;
+        name.as(ComptimeTextBytes).slice(dot_pos + 1u64, nlen)
+    }
+
+    pure comptime fn file_stem(self) -> ?str {
+        let name? = self.as(ComptimePath).file_name() else { return null; }
+        let nlen = name.as(ComptimeTextBytes).byte_length();
+        let dot_pos? = ct_rfind_byte(name, nlen, DOT) else { return name; }
+        return name while dot_pos == 0u64;
+        name.as(ComptimeTextBytes).slice(0u64, dot_pos)
+    }
+
+    pure comptime fn starts_with(self, prefix: str) -> bool {
+        self.raw.as(ComptimeTextBytes).starts_with(prefix)
+    }
+
+    pure comptime fn ends_with(self, suffix: str) -> bool {
+        self.raw.as(ComptimeTextBytes).ends_with(suffix)
+    }
+
+    pure comptime fn strip_prefix(self, prefix: str) -> ?Path {
+        let plen = prefix.as(ComptimeTextBytes).byte_length();
+        let total = self.raw.as(ComptimeTextBytes).byte_length();
+        return null while not self.raw.as(ComptimeTextBytes).starts_with(prefix);
+        if plen == total {
+            return Path { raw: "" }
+        }
+        let last_was_sep = if plen > 0u64 {
+            prefix.as(ComptimeTextBytes).byte(plen - 1u64) match {
+                b? => ct_is_separator(b),
+                null => false,
             }
+        } else {
+            true
         }
-        let start: u64 = rfind_byte(self.raw, end, SLASH) match {
-            pos? => pos + 1,
-            null => 0,
+        var start = plen;
+        if not last_was_sep {
+            let next_b? = self.raw.as(ComptimeTextBytes).byte(start) else { return null; }
+            return null while not ct_is_separator(next_b);
+        }
+        while start < total {
+            let b? = self.raw.as(ComptimeTextBytes).byte(start) else { break; }
+            break while not ct_is_separator(b);
+            start += 1u64;
+        }
+        let rest? = self.raw.as(ComptimeTextBytes).slice(start, total) else { return null; }
+        Path { raw: rest }
+    }
+}
+
+impl Path {
+    pub pure fn new(text: str) -> &text Self = Path { raw: text }
+
+    pub pure fn as_str(self) -> &self str = self.raw;
+
+    pub fn as_os_path_bytes(self) -> &self OsPathBytes = OsPathBytes.from_str(self.raw);
+
+    pub pure fn len(self) -> u64 = builtin.compiler.str_byte_length(self.raw);
+
+    pub pure fn is_empty(self) -> bool = self.len() == 0u64;
+
+    pub pure fn is_absolute(self) -> bool {
+        self.raw.byte(0u64) match {
+            b? => is_separator(b),
+            null => false,
+        }
+    }
+
+    pub pure fn is_relative(self) -> bool = not self.is_absolute();
+
+    pub pure fn components(self) -> &self ComponentsIter = ComponentsIter { raw: self.raw, idx: 0u64, started: false, emitted_any: false }
+
+    pub pure fn file_name(self) -> &self ?str {
+        let end = trim_trailing_seps(self.raw);
+        return null while end == 0u64;
+        if end == 1u64 {
+            let first? = self.raw.byte(0u64) else { return null; }
+            return null while is_separator(first);
+        }
+        let start: u64 = rfind_sep(self.raw, end) match {
+            pos? => pos + 1u64,
+            null => 0u64,
         }
         let name? = self.raw.slice(start, end) else { return null; }
-        if name == "." or name == ".." {
-            return null;
-        }
+        return null while name == "." or name == "..";
         name
     }
 
     pub pure fn parent(self) -> &self ?Path {
-        let end = trim_trailing_slashes(self.raw);
-        if end == 0 {
-            return null;
-        }
-        if end == 1 {
-            let first? = self.raw.byte(0) else { return null; }
-            if first == SLASH {
-                return null;
-            }
+        let end = trim_trailing_seps(self.raw);
+        return null while end == 0u64;
+        if end == 1u64 {
+            let first? = self.raw.byte(0u64) else { return null; }
+            return null while is_separator(first);
             return Path { raw: "" }
         }
-        let slash_pos? = rfind_byte(self.raw, end, SLASH) else { return Path { raw: "" } }
-        if slash_pos == 0 {
-            return Path { raw: "/" }
+        let sep_pos? = rfind_sep(self.raw, end) else { return Path { raw: "" } }
+        if sep_pos == 0u64 {
+            let root? = self.raw.slice(0u64, 1u64) else { return null; }
+            return Path { raw: root }
         }
-        var parent_end = slash_pos;
-        while parent_end > 1 {
-            let prev = self.raw.byte(parent_end - 1) match {
-                b? => b,
-                null => break,
-            }
-            if prev != SLASH {
-                break;
-            }
-            parent_end = parent_end - 1;
+        var parent_end = sep_pos;
+        while parent_end > 1u64 {
+            let prev? = self.raw.byte(parent_end - 1u64) else { break; }
+            break while not is_separator(prev);
+            parent_end -= 1u64;
         }
-        let sliced? = self.raw.slice(0, parent_end) else { return null; }
+        let sliced? = self.raw.slice(0u64, parent_end) else { return null; }
         Path { raw: sliced }
     }
 
@@ -143,22 +692,56 @@ impl Path {
         let name? = self.file_name() else { return null; }
         let nlen = builtin.compiler.str_byte_length(name);
         let dot_pos? = rfind_byte(name, nlen, DOT) else { return null; }
-
-        -- Leading dot (hidden file like ".bashrc") has no extension
-        if dot_pos == 0 or dot_pos + 1 >= nlen {
-            return null;
-        }
-        name.slice(dot_pos + 1, nlen)
+        return null while dot_pos == 0u64 or dot_pos + 1u64 >= nlen;
+        name.slice(dot_pos + 1u64, nlen)
     }
 
     pub pure fn file_stem(self) -> &self ?str {
         let name? = self.file_name() else { return null; }
         let nlen = builtin.compiler.str_byte_length(name);
         let dot_pos? = rfind_byte(name, nlen, DOT) else { return name; }
-        if dot_pos == 0 {
-            return name;
+        return name while dot_pos == 0u64;
+        name.slice(0u64, dot_pos)
+    }
+
+    pub pure fn starts_with(self, prefix: str) -> bool = self.raw.starts_with(prefix);
+
+    pub pure fn ends_with(self, suffix: str) -> bool = self.raw.ends_with(suffix);
+
+    pub pure fn strip_prefix(self, prefix: str) -> &self ?Path {
+        let plen = builtin.compiler.str_byte_length(prefix);
+        let total = builtin.compiler.str_byte_length(self.raw);
+        return null while not self.raw.starts_with(prefix);
+        return Path { raw: "" } while plen == total;
+        let last_was_sep = if plen > 0u64 {
+            prefix.byte(plen - 1u64) match {
+                b? => is_separator(b),
+                null => false,
+            }
+        } else {
+            true
         }
-        name.slice(0, dot_pos)
+        var start = plen;
+        if not last_was_sep {
+            let next_b? = self.raw.byte(start) else { return null; }
+            return null while not is_separator(next_b);
+        }
+        while start < total {
+            let b? = self.raw.byte(start) else { break; }
+            break while not is_separator(b);
+            start += 1u64;
+        }
+        let rest? = self.raw.slice(start, total) else { return null; }
+        Path { raw: rest }
+    }
+
+    pub fn try_join(self, child: str) -> !AllocErr PathBuf<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        join_alloc<A, allocator>(self.raw, child)
     }
 
     pub fn join(self, child: str) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
@@ -168,6 +751,15 @@ impl Path {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         deliver_alloc<allocator>(join_alloc<A, allocator>(self.raw, child))
+    }
+
+    pub fn try_normalize(self) -> !AllocErr PathBuf<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        normalize_alloc<A, allocator>(self.raw)
     }
 
     pub fn normalize(self) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
@@ -180,6 +772,7 @@ impl Path {
     }
 }
 
+-- ── `PathBuf` Allocator-Owned Path Buffer ────────────────────────────────────
 pub struct PathBuf
 where
     .A: Type = DefaultAllocator,
@@ -196,29 +789,25 @@ where
     quote a: lift *A,
 {
     let plen = builtin.compiler.str_byte_length(part);
-    if plen == 0 {
-        return;
-    }
-    let part_abs = part.byte(0) match {
-        b? => b == SLASH,
+    return while plen == 0u64;
+    let part_abs = part.byte(0u64) match {
+        b? => is_separator(b),
         null => false,
     }
     if part_abs {
-        -- part may borrow the buffer that clear invalidates.
         let saved = String<.A = A, .allocator = a>.try_from_str(part)!;
         buf.clear();
         return buf.try_push_str(saved.as_str());
     }
     let cur_len = buf.len();
-    if cur_len > 0 {
-        let last = buf.byte(cur_len - 1) match {
+    if cur_len > 0usize {
+        let last = buf.byte(cur_len - 1usize) match {
             b? => b,
-            null => 0,
+            null => 0u8,
         }
-        if last != SLASH {
-            -- Inserting a separator can relocate the borrowed source.
+        if not is_separator(last) {
             let saved = String<.A = A, .allocator = a>.try_from_str(part)!;
-            buf.try_push_str("/")!;
+            buf.try_push_str(main_separator_str())!;
             return buf.try_push_str(saved.as_str());
         }
     }
@@ -243,80 +832,60 @@ where
     quote a: lift *A,
 {
     let total = builtin.compiler.str_byte_length(raw);
-    if total == 0 {
+    if total == 0u64 {
         return PathBuf<.A = A, .allocator = a> { inner: String<.A = A, .allocator = a>.new() }
     }
-    let is_abs = raw.byte(0) match {
-        b? => b == SLASH,
+    let is_abs = raw.byte(0u64) match {
+        b? => is_separator(b),
         null => false,
     }
     var seg_starts = Vec<u64, .A = A, .allocator = a>.new();
     var seg_ends = Vec<u64, .A = A, .allocator = a>.new();
-    var idx: u64 = 0;
+    var idx: u64 = 0u64;
     while idx < total {
         while idx < total {
-            let b = raw.byte(idx) match {
-                v? => v,
-                null => break,
-            }
-            if b != SLASH {
-                break;
-            }
-            idx = idx + 1;
+            let b? = raw.byte(idx) else { break; }
+            break while not is_separator(b);
+            idx += 1u64;
         }
-        if idx >= total {
-            break;
-        }
+        break while idx >= total;
         let seg_start = idx;
         while idx < total {
-            let b = raw.byte(idx) match {
-                v? => v,
-                null => break,
-            }
-            if b == SLASH {
-                break;
-            }
-            idx = idx + 1;
+            let b? = raw.byte(idx) else { break; }
+            break while is_separator(b);
+            idx += 1u64;
         }
         let seg_end = idx;
         let seg_len = seg_end - seg_start;
         let is_dot =
-            seg_len == 1
+            seg_len == 1u64
                 and (raw.byte(seg_start) match {
                     b? => b == DOT,
                     null => false,
                 });
-        if is_dot {
-            continue;
-        }
+        continue while is_dot;
         let is_dotdot =
-            seg_len == 2
+            seg_len == 2u64
                 and (raw.byte(seg_start) match {
                     b? => b == DOT,
                     null => false,
                 })
-                and (raw.byte(seg_start + 1) match {
+                and (raw.byte(seg_start + 1u64) match {
                     b? => b == DOT,
                     null => false,
                 });
         if is_dotdot {
             let count = seg_starts.len();
-            if count > 0 {
-                let prev_s = seg_starts.get(count - 1) match {
-                    v? => v,
-                    null => 0,
-                }
-                let prev_e = seg_ends.get(count - 1) match {
-                    v? => v,
-                    null => 0,
-                }
+            if count > 0usize {
+                let prev_s = seg_starts.get(count - 1usize).unwrap_or(0u64);
+                let prev_e = seg_ends.get(count - 1usize).unwrap_or(0u64);
                 let prev_is_dotdot =
-                    (prev_e - prev_s) == 2
+                    (prev_e - prev_s) == 2u64
                         and (raw.byte(prev_s) match {
                             b? => b == DOT,
                             null => false,
                         })
-                        and (raw.byte(prev_s + 1) match {
+                        and (raw.byte(prev_s + 1u64) match {
                             b? => b == DOT,
                             null => false,
                         });
@@ -326,40 +895,31 @@ where
                     continue;
                 }
             }
-            if is_abs {
-                continue;
-            }
+            continue while is_abs;
         }
-        seg_starts.push(seg_start)!;
-        seg_ends.push(seg_end)!;
+        seg_starts.try_push(seg_start)!;
+        seg_ends.try_push(seg_end)!;
     }
 
     var out = String<.A = A, .allocator = a>.new();
     let count = seg_starts.len();
+    let sep = main_separator_str();
     if is_abs {
-        out.try_push_str("/")!;
-    } else if count == 0 {
+        out.try_push_str(sep)!;
+    } else if count == 0usize {
         out.try_push_str(".")!;
         return PathBuf<.A = A, .allocator = a> { inner: out }
     }
-    var i: usize = 0;
-    while i < count {
-        if i > 0 {
-            out.try_push_str("/")!;
+    for i in 0usize..count {
+        if i > 0usize {
+            out.try_push_str(sep)!;
         }
-        let s = seg_starts.get(i) match {
-            v? => v,
-            null => 0,
-        }
-        let e = seg_ends.get(i) match {
-            v? => v,
-            null => 0,
-        }
+        let s = seg_starts.get(i).unwrap_or(0u64);
+        let e = seg_ends.get(i).unwrap_or(0u64);
         raw.slice(s, e) match {
             piece? => out.try_push_str(piece)!,
             null => {},
         }
-        i = i + 1;
     }
     PathBuf<.A = A, .allocator = a> { inner: out }
 }
@@ -378,45 +938,49 @@ where
         PathBuf<.A = A, .allocator = alloc> { inner: text }
     }
 
+    pub fn try_from_str(text: str) -> !AllocErr Self {
+        let s = String<.A = A, .allocator = alloc>.try_from_str(text)!;
+        PathBuf<.A = A, .allocator = alloc> { inner: s }
+    }
+
     pub fn from_str(text: str) -> !DecideAllocErr(alloc) Self {
-        deliver_alloc<alloc>(
-            String<.A = A, .allocator = alloc>.try_from_str(text) match {
-                s! => PathBuf<.A = A, .allocator = alloc> { inner: s },
-                error e => error e,
-            },
-        )
+        deliver_alloc<alloc>(Self.try_from_str(text))
     }
 
     pub spec fn buffer(*self) -> MemoryView {
         self.inner.buffer()
     }
 
-    pub fn as_str(*self) -> &self.buffer() str {
-        self.inner.as_str()
-    }
+    pub fn as_str(*self) -> &self.buffer() str = self.inner.as_str();
 
-    pub fn as_path(*self) -> &self.buffer() Path {
-        Path { raw: self.inner.as_str() }
-    }
+    pub fn as_path(*self) -> &self.buffer() Path = Path { raw: self.inner.as_str() }
 
-    pub fn into_string(self) -> String<.A = A, .allocator = alloc> {
-        self.inner
-    }
+    pub fn as_os_path_bytes(*self) -> &self.buffer() OsPathBytes = OsPathBytes.from_str(self.inner.as_str());
 
-    pub fn len(*self) -> usize {
-        self.inner.len()
-    }
+    pub fn into_string(self) -> String<.A = A, .allocator = alloc> = self.inner;
 
-    pub fn is_empty(*self) -> bool {
-        self.inner.is_empty()
-    }
+    pub fn len(*self) -> usize = self.inner.len();
 
-    pub fn is_absolute(*self) -> bool {
-        self.as_path().is_absolute()
-    }
+    pub fn is_empty(*self) -> bool = self.inner.is_empty();
 
-    pub fn is_relative(*self) -> bool {
-        self.as_path().is_relative()
+    pub fn is_absolute(*self) -> bool = self.as_path().is_absolute();
+
+    pub fn is_relative(*self) -> bool = self.as_path().is_relative();
+
+    pub fn components(*self) -> &self.buffer() ComponentsIter = self.as_path().components();
+
+    pub fn try_push(*self, part: str) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(part)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), self.inner.sub_view(0usize, self.inner.length()))
+                and kill(.heap)
+                and system(),
+    {
+        push_alloc<A, alloc>(self.inner, part)
     }
 
     pub fn push(*self, part: str) -> !DecideAllocErr(alloc) void
@@ -430,32 +994,32 @@ where
                 and kill(.heap)
                 and system(),
     {
-        deliver_alloc<alloc>(push_alloc<A, alloc>(self.inner, part))
+        deliver_alloc<alloc>(self.try_push(part))
+    }
+
+    pub fn try_join(*self, child: str) -> !AllocErr Self {
+        join_alloc<A, alloc>(self.inner.as_str(), child)
     }
 
     pub fn join(*self, child: str) -> !DecideAllocErr(alloc) Self {
-        deliver_alloc<alloc>(join_alloc<A, alloc>(self.inner.as_str(), child))
+        deliver_alloc<alloc>(self.try_join(child))
+    }
+
+    pub fn try_normalize(*self) -> !AllocErr Self {
+        normalize_alloc<A, alloc>(self.inner.as_str())
     }
 
     pub fn normalize(*self) -> !DecideAllocErr(alloc) Self {
-        deliver_alloc<alloc>(normalize_alloc<A, alloc>(self.inner.as_str()))
+        deliver_alloc<alloc>(self.try_normalize())
     }
 
-    pub fn parent(*self) -> &self.buffer() ?Path {
-        self.as_path().parent()
-    }
+    pub fn parent(*self) -> &self.buffer() ?Path = self.as_path().parent();
 
-    pub fn file_name(*self) -> &self.buffer() ?str {
-        self.as_path().file_name()
-    }
+    pub fn file_name(*self) -> &self.buffer() ?str = self.as_path().file_name();
 
-    pub fn file_stem(*self) -> &self.buffer() ?str {
-        self.as_path().file_stem()
-    }
+    pub fn file_stem(*self) -> &self.buffer() ?str = self.as_path().file_stem();
 
-    pub fn extension(*self) -> &self.buffer() ?str {
-        self.as_path().extension()
-    }
+    pub fn extension(*self) -> &self.buffer() ?str = self.as_path().extension();
 
     pub fn pop(*self) -> bool
     where
@@ -467,15 +1031,17 @@ where
                 and kill(.heap)
                 and system(),
     {
-        let cur = self.inner.as_str();
         let parent_len = self.as_path().parent() match {
             p? => p.len(),
             null => return false,
         }
         let target? = builtin.compiler.try_u64_to_usize(parent_len) else { return false; }
-        let _ = cur;
         let _ = self.inner.truncate(target);
         true
+    }
+
+    pub fn try_with_extension(*self, ext: str) -> !AllocErr Self {
+        self.with_extension_alloc(ext)
     }
 
     pub fn with_extension(*self, ext: str) -> !DecideAllocErr(alloc) Self {
@@ -484,17 +1050,14 @@ where
 
     fn with_extension_alloc(*self, ext: str) -> !AllocErr Self {
         let s = self.inner.as_str();
-        let trimmed_end = trim_trailing_slashes(s);
-        let mut_copy = String<.A = A, .allocator = alloc>.new();
-        var out = mut_copy;
-        let slash_pos = rfind_byte(s, trimmed_end, SLASH);
-        let name_start: u64 = slash_pos match {
-            p? => p + 1,
-            null => 0,
+        let trimmed_end = trim_trailing_seps(s);
+        var out = String<.A = A, .allocator = alloc>.new();
+        let name_start: u64 = rfind_sep(s, trimmed_end) match {
+            p? => p + 1u64,
+            null => 0u64,
         }
         var cut_end = trimmed_end;
-        let dot_pos = rfind_byte(s, trimmed_end, DOT);
-        dot_pos match {
+        rfind_byte(s, trimmed_end, DOT) match {
             dp? => {
                 if dp > name_start {
                     cut_end = dp;
@@ -502,16 +1065,127 @@ where
             },
             null => {},
         }
-        s.slice(0, cut_end) match {
+        s.slice(0u64, cut_end) match {
             prefix? => out.try_push_str(prefix)!,
             null => {},
         }
         let ext_len = builtin.compiler.str_byte_length(ext);
-        if ext_len > 0 {
+        if ext_len > 0u64 {
             out.try_push_str(".")!;
             out.try_push_str(ext)!;
         }
         PathBuf<.A = A, .allocator = alloc> { inner: out }
+    }
+}
+
+impl Default for PathBuf<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn default() -> Self = PathBuf<.A = A, .allocator = alloc>.new();
+}
+
+impl Clone for PathBuf {
+    fn clone(*self) -> Self {
+        PathBuf.from_str(self.as_str())
+    }
+}
+
+impl TryClone for PathBuf<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Err: Type = AllocErr;
+
+    fn try_clone(*self) -> !AllocErr Self {
+        PathBuf<.A = A, .allocator = alloc>.try_from_str(self.as_str())
+    }
+}
+
+impl TryCloneInAlloc for PathBuf<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_clone_in_alloc(*self) -> !AllocErr Self {
+        PathBuf<.A = A, .allocator = alloc>.try_from_str(self.as_str())
+    }
+}
+
+impl Eq<.Rhs = PathBuf<.A = B, .allocator = b>> for PathBuf<.A = A, .allocator = a>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+    B: Type,
+    requires B :- Allocator,
+    quote b: lift *B,
+{
+    fn eq(*self, other: *PathBuf<.A = B, .allocator = b>) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq<.Rhs = str> for PathBuf<.A = A, .allocator = a>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+{
+    fn eq(*self, other: *str) -> bool = self.as_str() == other.*;
+}
+
+impl Ord for PathBuf<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn cmp(*self, other: *Self) -> Order = self.inner.cmp(other.inner);
+}
+
+impl Hash for PathBuf<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        self.inner.hash(state);
+    }
+}
+
+impl Debug for PathBuf<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("PathBuf(\"")!;
+        output.write_str(self.as_str())!;
+        output.write_str("\")")
+    }
+}
+
+impl Display for PathBuf<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let _ = format;
+        output.write_str(self.as_str())
     }
 }
 

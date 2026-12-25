@@ -1,0 +1,253 @@
+{-
+    Spawned child process handle (`Child`) with `OptionCase`-compact `?OwnedFd`
+    stdio pipe handles, deadlock-free `poll`-multiplexed output capture, and
+    automatic zombie reaping on `Drop`.
+
+    Zero `libc` dependency on Linux x86-64 (uses `std.hal.linux` direct
+    `sys_wait4`, `sys_kill`, `sys_poll`, and `sys_read_raw` syscalls).
+-}
+use collections.vec.Vec;
+use hal;
+use hal.fd.OwnedFd;
+use io.errors.{IoErr, check}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_domain_alloc}
+use spawn_other;
+use stdio.{ChildStderr, ChildStdin, ChildStdout, ExitStatus, Output}
+
+const SIGKILL: i32 = 9i32;
+
+fn read_fd_chunk_linux(fd: i32, out: *Vec<u8, .A = A, .allocator = alloc>) -> ![AllocErr, IoErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var scratch = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    let buf_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) }
+    while true {
+        let rc = unsafe { hal.linux.sys_read_raw(fd, buf_addr, 4096u64) }
+        continue while rc == hal.linux.interrupted;
+        let n = check(rc)!;
+        return true while n == 0i64;
+        let got = n.as(usize);
+        unsafe {
+            out.extend_from_raw(buf_addr, got)!;
+        }
+        return false;
+    }
+    true
+}
+
+fn drain_two_pipes(
+    out_fd_opt: ?OwnedFd,
+    err_fd_opt: ?OwnedFd,
+    stdout_buf: *Vec<u8, .A = A, .allocator = alloc>,
+    stderr_buf: *Vec<u8, .A = A, .allocator = alloc>,
+) -> ![AllocErr, IoErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(stdout_buf, stderr_buf),
+    requires separated(stdout_buf, alloc),
+    requires separated(stderr_buf, alloc),
+{
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        var out_fd = out_fd_opt;
+        var err_fd = err_fd_opt;
+        let ready_mask: i32 =
+            builtin
+                .math
+                .bit_or(
+                    builtin.math.bit_or(hal.linux.POLLIN.as(i32), hal.linux.POLLHUP.as(i32)),
+                    builtin.math.bit_or(hal.linux.POLLERR.as(i32), 32i32),
+                );
+        while true {
+            let out_raw: i32 = out_fd.ref match {
+                fd? => fd.as_raw_i32(),
+                null => -1i32,
+            }
+            let err_raw: i32 = err_fd.ref match {
+                fd? => fd.as_raw_i32(),
+                null => -1i32,
+            }
+            break while out_raw < 0i32 and err_raw < 0i32;
+            if out_raw >= 0i32 and err_raw < 0i32 {
+                if (read_fd_chunk_linux<A, alloc>(out_raw, stdout_buf)!) {
+                    out_fd = null;
+                }
+                continue;
+            }
+            if err_raw >= 0i32 and out_raw < 0i32 {
+                if (read_fd_chunk_linux<A, alloc>(err_raw, stderr_buf)!) {
+                    err_fd = null;
+                }
+                continue;
+            }
+            var pfds: Array<hal.linux.PollFd, 2> = [hal.linux.PollFd.new(out_raw, hal.linux.POLLIN), hal.linux.PollFd.new(err_raw, hal.linux.POLLIN)];
+            let rc = unsafe { hal.linux.sys_poll(builtin.mem.ptr_addr(pfds.ref), 2u64, -1i32) }
+            continue while rc == hal.linux.interrupted;
+            let _ = check(rc)!;
+            let rev0 = pfds[0].*.revents();
+            if builtin.math.bit_and(rev0.as(i32), ready_mask) != 0i32 {
+                if (read_fd_chunk_linux<A, alloc>(out_raw, stdout_buf)!) {
+                    out_fd = null;
+                }
+            }
+            let rev1 = pfds[1].*.revents();
+            if builtin.math.bit_and(rev1.as(i32), ready_mask) != 0i32 {
+                if (read_fd_chunk_linux<A, alloc>(err_raw, stderr_buf)!) {
+                    err_fd = null;
+                }
+            }
+        }
+    } else {
+        spawn_other.drain_two_pipes_other<A, alloc>(out_fd_opt, err_fd_opt, stdout_buf, stderr_buf)!;
+    }
+}
+
+pub fn reap_pid_blocking(pid: i32, status_out: *i32) -> !IoErr void {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let st_addr = unsafe { builtin.mem.ptr_addr(status_out) }
+        while true {
+            let rc = unsafe { hal.linux.sys_wait4(pid, st_addr, 0i32, 0usize) }
+            continue while rc == hal.linux.interrupted;
+            let _ = check(rc)!;
+            return;
+        }
+    } else {
+        spawn_other.reap_pid_blocking_other(pid, status_out)
+    }
+}
+
+{-
+    Handle to a running or finished child process.
+
+    Pipe ends are stored as 4-byte `OptionCase`-compact `?OwnedFd` values so
+    taking or dropping a handle cleanly closes the descriptor with zero
+    sentinel-integer bookkeeping. On `Drop`, remaining pipes are closed and
+    an unwaited child is reaped to avoid zombies.
+-}
+pub struct Child {
+    pid: i32,
+    exited: bool,
+    cached_status: ExitStatus,
+    stdin: ?OwnedFd,
+    stdout: ?OwnedFd,
+    stderr: ?OwnedFd,
+}
+
+impl Drop for Child {
+    fn drop(*self) {
+        -- Close pipes first so child sees EOF/EPIPE before blocking reap.
+        self.stdin.* = null;
+        self.stdout.* = null;
+        self.stderr.* = null;
+        if not self.exited.* and self.pid.* > 0i32 {
+            var st: i32 = 0i32;
+            let _ = reap_pid_blocking(self.pid.*, st.ref);
+            self.cached_status.* = ExitStatus.from_raw(st);
+            self.exited.* = true;
+        }
+    }
+}
+
+impl Child {
+    pub fn from_parts(pid: i32, stdin_fd: ?OwnedFd, stdout_fd: ?OwnedFd, stderr_fd: ?OwnedFd) -> Self {
+        Child { pid: pid, exited: false, cached_status: ExitStatus.from_raw(0i32), stdin: stdin_fd, stdout: stdout_fd, stderr: stderr_fd }
+    }
+
+    pub fn id(*self) -> u32 = self.pid.*.as(u32);
+
+    pub fn take_stdin(*self) -> ?ChildStdin {
+        let fd? = unsafe { builtin.mem.replace(self.stdin, null) } else { return null; }
+        ChildStdin.from_owned_fd(fd)
+    }
+
+    pub fn take_stdout(*self) -> ?ChildStdout {
+        let fd? = unsafe { builtin.mem.replace(self.stdout, null) } else { return null; }
+        ChildStdout.from_owned_fd(fd)
+    }
+
+    pub fn take_stderr(*self) -> ?ChildStderr {
+        let fd? = unsafe { builtin.mem.replace(self.stderr, null) } else { return null; }
+        ChildStderr.from_owned_fd(fd)
+    }
+
+    pub fn kill(*self) -> !IoErr void {
+        return while self.exited.* or self.pid.* <= 0i32;
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            let _ = check(hal.linux.sys_kill(self.pid.*, SIGKILL))!;
+        } else {
+            spawn_other.kill_pid_other(self.pid.*)!;
+        }
+    }
+
+    pub fn try_wait(*self) -> !IoErr ?ExitStatus {
+        return self.cached_status.* while self.exited.*;
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            var st: i32 = 0i32;
+            let st_addr = unsafe { builtin.mem.ptr_addr(st.ref) }
+            while true {
+                let rc = unsafe { hal.linux.sys_wait4(self.pid.*, st_addr, hal.linux.WNOHANG, 0usize) }
+                continue while rc == hal.linux.interrupted;
+                let ok = check(rc)!;
+                return null while ok == 0i64;
+                let status = ExitStatus.from_raw(st);
+                self.cached_status.* = status;
+                self.exited.* = true;
+                return status;
+            }
+            null
+        } else {
+            let opt = spawn_other.try_wait_pid_other(self.pid.*)!;
+            opt match {
+                status? => {
+                    self.cached_status.* = status;
+                    self.exited.* = true;
+                    status
+                },
+                null => null,
+            }
+        }
+    }
+
+    pub fn wait(*self) -> !IoErr ExitStatus {
+        -- Close stdin pipe first so a child blocked on stdin can observe EOF.
+        let _ = unsafe { builtin.mem.replace(self.stdin, null) }
+        return self.cached_status.* while self.exited.*;
+        var st: i32 = 0i32;
+        reap_pid_blocking(self.pid.*, st.ref)!;
+        let status = ExitStatus.from_raw(st);
+        self.cached_status.* = status;
+        self.exited.* = true;
+        status
+    }
+
+    pub fn try_wait_with_output(self) -> ![AllocErr, IoErr] Output<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        var child = self;
+        child.stdin = null;
+        let out_fd = unsafe { builtin.mem.replace(child.stdout.ref, null) }
+        let err_fd = unsafe { builtin.mem.replace(child.stderr.ref, null) }
+
+        var stdout_buf = Vec<u8, .A = A, .allocator = allocator>.new();
+        var stderr_buf = Vec<u8, .A = A, .allocator = allocator>.new();
+        drain_two_pipes<A, allocator>(out_fd, err_fd, stdout_buf.ref, stderr_buf.ref)!;
+        let status = child.wait()!;
+        Output<.A = A, .allocator = allocator> { status: status, stdout: stdout_buf, stderr: stderr_buf }
+    }
+
+    pub fn wait_with_output(self) -> !DecideAllocErr(allocator) !IoErr Output<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_domain_alloc<allocator>(IoErr, self.try_wait_with_output<.A = A, .allocator = allocator>())
+    }
+}

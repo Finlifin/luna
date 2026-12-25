@@ -1,8 +1,9 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
-use sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
+use hal;
+use meta.{ComptimeEq, ComptimeOrd}
+use panic.hook.panic;
 use sync.marker.{Send, Sync}
 use sync.thread;
-use sys;
 use time.duration.Duration;
 use time.errors.TimeErr;
 
@@ -10,18 +11,11 @@ use time.errors.TimeErr;
     Wall-clock timestamp anchored at the Unix epoch (`std.time.SystemTime`)
     and synchronous thread sleep (`std.time.sleep`).
 
-    Observation via `SystemTime.now()` is intentionally non-`pure` because wall
-    time is external and non-monotonic (NTP adjustments may step backwards,
-    signaled via `TimeErr.NonMonotonic`).
-
-    On Linux x86-64, queries `CLOCK_REALTIME` directly via the `clock_gettime`
-    syscall with zero libc dependency. Non-Linux/non-x86-64 targets retain the
-    process-local wall-clock tick fallback.
+    Queries the host HAL realtime clock directly with zero synthetic counter
+    fallback. Supports checked arithmetic operators and two-phase comparisons.
 -}
-static wall_clock_nanos: AtomicU64 = static_atomic_u64(1);
-
 pub struct SystemTime {
-    pub const UNIX_EPOCH: SystemTime = SystemTime { raw_secs: 0, raw_nanos: 0 }
+    pub const UNIX_EPOCH: SystemTime = SystemTime { raw_secs: 0u64, raw_nanos: 0u32 }
 
     raw_secs: u64,
     raw_nanos: u32,
@@ -32,40 +26,25 @@ pub const UNIX_EPOCH: SystemTime = SystemTime.UNIX_EPOCH;
 pure fn raw_diff(later_secs: u64, later_nanos: u32, earlier_secs: u64, earlier_nanos: u32) -> ?Duration {
     let later_sub = later_nanos'bitvec.as(u64);
     let earlier_sub = earlier_nanos'bitvec.as(u64);
-    if later_sub >= 1000000000 or earlier_sub >= 1000000000 {
-        return null;
-    }
-    if later_secs < earlier_secs {
-        return null;
-    }
+    return null while later_sub >= 1000000000u64 or earlier_sub >= 1000000000u64;
+    return null while later_secs < earlier_secs;
     if later_secs == earlier_secs {
-        if later_sub < earlier_sub {
-            return null;
-        }
-        let diff_nanos = later_sub - earlier_sub;
-        return Duration.new(0, diff_nanos'bitvec[0..32].as(u32));
+        return null while later_sub < earlier_sub;
+        return Duration.new(0u64, (later_sub - earlier_sub)'bitvec[0..32].as(u32));
     }
     if later_sub >= earlier_sub {
-        let diff_secs = later_secs - earlier_secs;
-        let diff_nanos = later_sub - earlier_sub;
-        Duration.new(diff_secs, diff_nanos'bitvec[0..32].as(u32))
+        Duration.new(later_secs - earlier_secs, (later_sub - earlier_sub)'bitvec[0..32].as(u32))
     } else {
-        let diff_secs = later_secs - 1 - earlier_secs;
-        let borrowed = later_sub + 1000000000 - earlier_sub;
+        let diff_secs = later_secs - 1u64 - earlier_secs;
+        let borrowed = later_sub + 1000000000u64 - earlier_sub;
         Duration.new(diff_secs, borrowed'bitvec[0..32].as(u32))
     }
 }
 
 impl SystemTime {
     pub fn now() -> SystemTime {
-        let (secs, nanos) = sys.realtime_now();
-        if secs != 0u64 or nanos != 0u32 {
-            return SystemTime { raw_secs: secs, raw_nanos: nanos }
-        }
-        let tick = wall_clock_nanos.fetch_add(1, AtomicOrdering.relaxed);
-        let fb_secs = tick / 1000000000;
-        let fb_nanos = tick % 1000000000;
-        SystemTime { raw_secs: fb_secs, raw_nanos: fb_nanos'bitvec[0..32].as(u32) }
+        let (secs, nanos) = hal.realtime_now();
+        SystemTime { raw_secs: secs, raw_nanos: nanos }
     }
 
     pub pure fn duration_since(self, earlier: SystemTime) -> !TimeErr Duration {
@@ -89,20 +68,14 @@ impl SystemTime {
         let base_secs = self.raw_secs;
         let lhs_nanos = self.raw_nanos'bitvec.as(u64);
         let rhs_nanos = duration.subsec_nanos()'bitvec.as(u64);
-        if lhs_nanos >= 1000000000 or rhs_nanos >= 1000000000 {
-            return null;
-        }
+        return null while lhs_nanos >= 1000000000u64 or rhs_nanos >= 1000000000u64;
         let total_nanos = lhs_nanos + rhs_nanos;
-        let carry = total_nanos / 1000000000;
-        let rem_nanos = total_nanos % 1000000000;
-        if carry > 18446744073709551615 - base_secs {
-            return null;
-        }
+        let carry = total_nanos / 1000000000u64;
+        let rem_nanos = total_nanos % 1000000000u64;
+        return null while carry > 18446744073709551615u64 - base_secs;
         let partial_secs = base_secs + carry;
         let add_secs = duration.as_secs();
-        if add_secs > 18446744073709551615 - partial_secs {
-            return null;
-        }
+        return null while add_secs > 18446744073709551615u64 - partial_secs;
         SystemTime { raw_secs: partial_secs + add_secs, raw_nanos: rem_nanos'bitvec[0..32].as(u32) }
     }
 
@@ -111,22 +84,50 @@ impl SystemTime {
         let lhs_nanos = self.raw_nanos'bitvec.as(u64);
         let rhs_nanos = duration.subsec_nanos()'bitvec.as(u64);
         let sub_secs = duration.as_secs();
-        if lhs_nanos >= 1000000000 or rhs_nanos >= 1000000000 {
-            return null;
-        }
-        if base_secs < sub_secs {
-            return null;
-        }
+        return null while lhs_nanos >= 1000000000u64 or rhs_nanos >= 1000000000u64;
+        return null while base_secs < sub_secs;
         if lhs_nanos >= rhs_nanos {
             SystemTime { raw_secs: base_secs - sub_secs, raw_nanos: (lhs_nanos - rhs_nanos)'bitvec[0..32].as(u32) }
         } else {
-            if base_secs == sub_secs {
-                return null;
-            }
-            let secs = base_secs - 1 - sub_secs;
-            let nanos = lhs_nanos + 1000000000 - rhs_nanos;
+            return null while base_secs == sub_secs;
+            let secs = base_secs - 1u64 - sub_secs;
+            let nanos = lhs_nanos + 1000000000u64 - rhs_nanos;
             SystemTime { raw_secs: secs, raw_nanos: nanos'bitvec[0..32].as(u32) }
         }
+    }
+}
+
+impl Add<.Rhs = Duration> for SystemTime {
+    assoc Output: Type = SystemTime;
+
+    fn add(self, rhs: Duration) -> SystemTime {
+        self.checked_add(rhs) match {
+            v? => v,
+            null => panic("overflow when adding duration to system time"),
+        }
+    }
+}
+
+impl AddAssign<.Rhs = Duration> for SystemTime {
+    fn add_assign(*self, rhs: Duration) {
+        self.* = self.* + rhs;
+    }
+}
+
+impl Sub<.Rhs = Duration> for SystemTime {
+    assoc Output: Type = SystemTime;
+
+    fn sub(self, rhs: Duration) -> SystemTime {
+        self.checked_sub(rhs) match {
+            v? => v,
+            null => panic("underflow when subtracting duration from system time"),
+        }
+    }
+}
+
+impl SubAssign<.Rhs = Duration> for SystemTime {
+    fn sub_assign(*self, rhs: Duration) {
+        self.* = self.* - rhs;
     }
 }
 
@@ -143,6 +144,24 @@ impl Splice for SystemTime {
 }
 
 derive Clone, Copy, Eq, Ord, Hash for SystemTime;
+
+comptime impl ComptimeEq for SystemTime {
+    comptime fn eq(self, other: Self) -> bool {
+        self.raw_secs == other.raw_secs and self.raw_nanos == other.raw_nanos
+    }
+}
+
+comptime impl ComptimeOrd for SystemTime {
+    comptime fn cmp(self, other: Self) -> Order {
+        when {
+            self.raw_secs < other.raw_secs => .less,
+            self.raw_secs > other.raw_secs => .greater,
+            self.raw_nanos < other.raw_nanos => .less,
+            self.raw_nanos > other.raw_nanos => .greater,
+            else => .equal,
+        }
+    }
+}
 
 impl Debug for SystemTime {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {

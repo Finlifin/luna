@@ -1,21 +1,18 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
-use sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
+use hal;
+use meta.{ComptimeEq, ComptimeOrd}
+use panic.hook.panic;
 use sync.marker.{Send, Sync}
-use sys;
 use time.duration.{Duration, ZERO}
 
 {-
     Monotonic clock timestamp (`std.time.Instant`).
 
-    Observation via `Instant.now()` is intentionally non-`pure` because reading
-    a clock depends on external elapsed time.
-
-    On Linux x86-64, queries `CLOCK_MONOTONIC` directly via the `clock_gettime`
-    syscall with zero libc dependency. Non-Linux/non-x86-64 targets retain the
-    process-local monotonic atomic tick fallback.
+    Observation via `Instant.now()` queries the target's real monotonic HAL
+    clock directly (`CLOCK_MONOTONIC` on Linux/POSIX, `QueryPerformanceCounter`
+    on Windows, `CLOCKID_MONOTONIC` on WASI) with zero synthetic atomic-counter
+    fallback.
 -}
-static monotonic_clock_nanos: AtomicU64 = static_atomic_u64(1);
-
 pub struct Instant {
     raw_secs: u64,
     raw_nanos: u32,
@@ -24,26 +21,17 @@ pub struct Instant {
 pure fn duration_between(later_secs: u64, later_nanos: u32, earlier_secs: u64, earlier_nanos: u32) -> ?Duration {
     let later_sub = later_nanos'bitvec.as(u64);
     let earlier_sub = earlier_nanos'bitvec.as(u64);
-    if later_sub >= 1000000000 or earlier_sub >= 1000000000 {
-        return null;
-    }
-    if later_secs < earlier_secs {
-        return null;
-    }
+    return null while later_sub >= 1000000000u64 or earlier_sub >= 1000000000u64;
+    return null while later_secs < earlier_secs;
     if later_secs == earlier_secs {
-        if later_sub < earlier_sub {
-            return null;
-        }
-        let diff_nanos = later_sub - earlier_sub;
-        return Duration.new(0, diff_nanos'bitvec[0..32].as(u32));
+        return null while later_sub < earlier_sub;
+        return Duration.new(0u64, (later_sub - earlier_sub)'bitvec[0..32].as(u32));
     }
     if later_sub >= earlier_sub {
-        let diff_secs = later_secs - earlier_secs;
-        let diff_nanos = later_sub - earlier_sub;
-        Duration.new(diff_secs, diff_nanos'bitvec[0..32].as(u32))
+        Duration.new(later_secs - earlier_secs, (later_sub - earlier_sub)'bitvec[0..32].as(u32))
     } else {
-        let diff_secs = later_secs - 1 - earlier_secs;
-        let borrowed = later_sub + 1000000000 - earlier_sub;
+        let diff_secs = later_secs - 1u64 - earlier_secs;
+        let borrowed = later_sub + 1000000000u64 - earlier_sub;
         Duration.new(diff_secs, borrowed'bitvec[0..32].as(u32))
     }
 }
@@ -51,20 +39,14 @@ pure fn duration_between(later_secs: u64, later_nanos: u32, earlier_secs: u64, e
 pure fn add_duration_parts(base_secs: u64, base_nanos: u32, duration: Duration) -> ?Instant {
     let lhs_nanos = base_nanos'bitvec.as(u64);
     let rhs_nanos = duration.subsec_nanos()'bitvec.as(u64);
-    if lhs_nanos >= 1000000000 or rhs_nanos >= 1000000000 {
-        return null;
-    }
+    return null while lhs_nanos >= 1000000000u64 or rhs_nanos >= 1000000000u64;
     let total_nanos = lhs_nanos + rhs_nanos;
-    let carry = total_nanos / 1000000000;
-    let rem_nanos = total_nanos % 1000000000;
-    if carry > 18446744073709551615 - base_secs {
-        return null;
-    }
+    let carry = total_nanos / 1000000000u64;
+    let rem_nanos = total_nanos % 1000000000u64;
+    return null while carry > 18446744073709551615u64 - base_secs;
     let partial_secs = base_secs + carry;
     let add_secs = duration.as_secs();
-    if add_secs > 18446744073709551615 - partial_secs {
-        return null;
-    }
+    return null while add_secs > 18446744073709551615u64 - partial_secs;
     Instant { raw_secs: partial_secs + add_secs, raw_nanos: rem_nanos'bitvec[0..32].as(u32) }
 }
 
@@ -72,34 +54,22 @@ pure fn sub_duration_parts(base_secs: u64, base_nanos: u32, duration: Duration) 
     let lhs_nanos = base_nanos'bitvec.as(u64);
     let rhs_nanos = duration.subsec_nanos()'bitvec.as(u64);
     let sub_secs = duration.as_secs();
-    if lhs_nanos >= 1000000000 or rhs_nanos >= 1000000000 {
-        return null;
-    }
-    if base_secs < sub_secs {
-        return null;
-    }
+    return null while lhs_nanos >= 1000000000u64 or rhs_nanos >= 1000000000u64;
+    return null while base_secs < sub_secs;
     if lhs_nanos >= rhs_nanos {
         Instant { raw_secs: base_secs - sub_secs, raw_nanos: (lhs_nanos - rhs_nanos)'bitvec[0..32].as(u32) }
     } else {
-        if base_secs == sub_secs {
-            return null;
-        }
-        let secs = base_secs - 1 - sub_secs;
-        let nanos = lhs_nanos + 1000000000 - rhs_nanos;
+        return null while base_secs == sub_secs;
+        let secs = base_secs - 1u64 - sub_secs;
+        let nanos = lhs_nanos + 1000000000u64 - rhs_nanos;
         Instant { raw_secs: secs, raw_nanos: nanos'bitvec[0..32].as(u32) }
     }
 }
 
 impl Instant {
     pub fn now() -> Instant {
-        let (secs, nanos) = sys.monotonic_now();
-        if secs != 0u64 or nanos != 0u32 {
-            return Instant { raw_secs: secs, raw_nanos: nanos }
-        }
-        let tick = monotonic_clock_nanos.fetch_add(1, AtomicOrdering.relaxed);
-        let fb_secs = tick / 1000000000;
-        let fb_nanos = tick % 1000000000;
-        Instant { raw_secs: fb_secs, raw_nanos: fb_nanos'bitvec[0..32].as(u32) }
+        let (secs, nanos) = hal.monotonic_now();
+        Instant { raw_secs: secs, raw_nanos: nanos }
     }
 
     pub pure fn checked_duration_since(self, earlier: Instant) -> ?Duration {
@@ -130,7 +100,73 @@ impl Instant {
     }
 }
 
+impl Add<.Rhs = Duration> for Instant {
+    assoc Output: Type = Instant;
+
+    fn add(self, rhs: Duration) -> Instant {
+        self.checked_add(rhs) match {
+            v? => v,
+            null => panic("overflow when adding duration to instant"),
+        }
+    }
+}
+
+impl AddAssign<.Rhs = Duration> for Instant {
+    fn add_assign(*self, rhs: Duration) {
+        self.* = self.* + rhs;
+    }
+}
+
+impl Sub<.Rhs = Duration> for Instant {
+    assoc Output: Type = Instant;
+
+    fn sub(self, rhs: Duration) -> Instant {
+        self.checked_sub(rhs) match {
+            v? => v,
+            null => panic("underflow when subtracting duration from instant"),
+        }
+    }
+}
+
+impl SubAssign<.Rhs = Duration> for Instant {
+    fn sub_assign(*self, rhs: Duration) {
+        self.* = self.* - rhs;
+    }
+}
+
+impl Sub<.Rhs = Instant> for Instant {
+    assoc Output: Type = Duration;
+
+    fn sub(self, rhs: Instant) -> Duration = self.saturating_duration_since(rhs);
+}
+
+impl Splice for Instant {
+    assoc RuntimeTarget: Type = Instant;
+
+    fn splice(comptime data: Instant) -> Instant {
+        Instant { raw_secs: data.raw_secs, raw_nanos: data.raw_nanos }
+    }
+}
+
 derive Clone, Copy, Eq, Ord, Hash for Instant;
+
+comptime impl ComptimeEq for Instant {
+    comptime fn eq(self, other: Self) -> bool {
+        self.raw_secs == other.raw_secs and self.raw_nanos == other.raw_nanos
+    }
+}
+
+comptime impl ComptimeOrd for Instant {
+    comptime fn cmp(self, other: Self) -> Order {
+        when {
+            self.raw_secs < other.raw_secs => .less,
+            self.raw_secs > other.raw_secs => .greater,
+            self.raw_nanos < other.raw_nanos => .less,
+            self.raw_nanos > other.raw_nanos => .greater,
+            else => .equal,
+        }
+    }
+}
 
 impl Debug for Instant {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {

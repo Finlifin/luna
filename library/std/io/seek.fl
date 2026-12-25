@@ -1,11 +1,11 @@
 {-
     Stream seeking (`std.io.Seek`, `std.io.SeekFrom`) implemented for
-    `std.fs.File` and `std.io.Cursor`.
+    `std.fs.File`, `std.io.Cursor`, and `std.io.SliceCursor`.
 -}
 use builtin.fmt.Debug;
 use fs.file.File;
 use io.errors.IoErr;
-use io.reader.Cursor;
+use io.reader.{Cursor, SliceCursor}
 use mem.allocator.Allocator;
 use sys;
 
@@ -23,11 +23,11 @@ pub trait Seek {
     fn seek(*self, pos: SeekFrom) -> !Err u64;
 
     fn stream_position(*self) -> !Err u64 {
-        self.seek(SeekFrom.current(0))
+        self.seek(SeekFrom.current(0i64))
     }
 
     fn rewind(*self) -> !Err void {
-        let _ = self.seek(SeekFrom.start(0))!;
+        let _ = self.seek(SeekFrom.start(0u64))!;
     }
 }
 
@@ -38,15 +38,28 @@ impl Seek for File {
         pos match {
             SeekFrom.start(n) => {
                 let signed = n'bitvec.as(i64);
-                if signed < 0 {
-                    return error IoErr.Os(22);
-                }
-                sys.seek_handle(self.as_raw_handle(), signed, 0)
+                return error IoErr.Os(22i64) while signed < 0i64;
+                sys.seek_handle(self.as_raw_handle(), signed, 0i32)
             },
-            SeekFrom.current(delta) => sys.seek_handle(self.as_raw_handle(), delta, 1),
-            SeekFrom.end(delta) => sys.seek_handle(self.as_raw_handle(), delta, 2),
+            SeekFrom.current(delta) => sys.seek_handle(self.as_raw_handle(), delta, 1i32),
+            SeekFrom.end(delta) => sys.seek_handle(self.as_raw_handle(), delta, 2i32),
         }
     }
+}
+
+fn compute_memory_seek(cur_pos: usize, total_len: usize, pos: SeekFrom) -> !IoErr Tuple<usize, u64> {
+    let base_i64: i64 = pos match {
+        SeekFrom.start(n) => {
+            let target? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(22i64); }
+            return (target, n);
+        },
+        SeekFrom.current(delta) => cur_pos.as(i64) + delta,
+        SeekFrom.end(delta) => total_len.as(i64) + delta,
+    }
+    return error IoErr.Os(22i64) while base_i64 < 0i64;
+    let target_u64 = base_i64.as(u64);
+    let target_usize? = builtin.compiler.try_u64_to_usize(target_u64) else { return error IoErr.Os(22i64); }
+    (target_usize, target_u64)
 }
 
 impl Seek for Cursor<.A = A, .allocator = alloc>
@@ -58,26 +71,17 @@ where
     assoc Err: Type = IoErr;
 
     fn seek(*self, pos: SeekFrom) -> !IoErr u64 {
-        let base_i64: i64 = pos match {
-            SeekFrom.start(n) => {
-                let target? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(22); }
-                self.set_position(target);
-                return n;
-            },
-            SeekFrom.current(delta) => {
-                let cur = self.position().as(i64);
-                cur + delta
-            },
-            SeekFrom.end(delta) => {
-                let end_pos = self.len().as(i64);
-                end_pos + delta
-            },
-        }
-        if base_i64 < 0 {
-            return error IoErr.Os(22);
-        }
-        let target_u64 = base_i64.as(u64);
-        let target_usize? = builtin.compiler.try_u64_to_usize(target_u64) else { return error IoErr.Os(22); }
+        let (target_usize, target_u64) = compute_memory_seek(self.position(), self.len(), pos)!;
+        self.set_position(target_usize);
+        target_u64
+    }
+}
+
+impl Seek for SliceCursor {
+    assoc Err: Type = IoErr;
+
+    fn seek(*self, pos: SeekFrom) -> !IoErr u64 {
+        let (target_usize, target_u64) = compute_memory_seek(self.position(), self.len(), pos)!;
         self.set_position(target_usize);
         target_u64
     }

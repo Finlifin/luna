@@ -1,8 +1,11 @@
 {-
-    Algebraic `Clock` effect (`std.time.Clock`) enabling deterministic mock
-    time in tests and dependency-injected time observation across production
-    code via Flurry's zero-overhead direct-passing effect handlers.
+    Algebraic `Clock` effect (`std.time.Clock`) and first-class `SystemClock`
+    `HandleEffect` handler value enabling both deterministic mock clocks and
+    zero-overhead host clock injection.
 -}
+use builtin.HandleEffect;
+use builtin.fmt.Debug;
+use sync.marker.{Send, Sync}
 use time.duration.Duration;
 use time.instant.Instant;
 use time.system_time.{SystemTime, sleep as os_sleep}
@@ -13,7 +16,58 @@ pub effect enum Clock {
     sleep(dur: Duration) -> void,
 }
 
-pub fn with_system_clock(body: %c fn() -> #Clock R) -> R where R: Type, c: Type.vars.Closure {
+{- Zero-sized host clock handler implementing `HandleEffect` for `Clock` operations. -}
+pub struct SystemClock {
+    pub const default: SystemClock = SystemClock {}
+}
+
+derive Clone, Copy, Eq, Debug for SystemClock;
+
+impl Default for SystemClock {
+    fn default() -> Self = SystemClock {}
+}
+
+unsafe impl Send for SystemClock {}
+
+unsafe impl Sync for SystemClock {}
+
+impl SystemClock {
+    pub pure fn new() -> Self = SystemClock {}
+
+    pub fn now(*self) -> Instant = Instant.now();
+
+    pub fn system_now(*self) -> SystemTime = SystemTime.now();
+
+    pub fn sleep(*self, dur: Duration) {
+        os_sleep(dur);
+    }
+
+    pub fn run(*self, body: %c fn() -> #Clock R) -> &body R where R: Type, c: Type.vars.Closure {
+        body()# {
+            Clock.now() => self.now(),
+            Clock.system_now() => self.system_now(),
+            Clock.sleep(dur) => {
+                self.sleep(dur);
+            },
+        }
+    }
+}
+
+impl HandleEffect<void, Instant> for SystemClock {
+    fn handle_effect(*self, _args: void) -> Instant = Instant.now();
+}
+
+impl HandleEffect<void, SystemTime> for SystemClock {
+    fn handle_effect(*self, _args: void) -> SystemTime = SystemTime.now();
+}
+
+impl HandleEffect<Duration, void> for SystemClock {
+    fn handle_effect(*self, dur: Duration) -> void {
+        os_sleep(dur);
+    }
+}
+
+pub fn with_system_clock(body: %c fn() -> #Clock R) -> &body R where R: Type, c: Type.vars.Closure {
     body()# {
         Clock.now() => Instant.now(),
         Clock.system_now() => SystemTime.now(),

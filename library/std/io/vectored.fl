@@ -3,17 +3,25 @@ use io.errors.IoErr;
 use std.os.unix;
 
 {-
-    Vectored I/O scatter/gather descriptors (`IoSlice` / `IoSliceMut`) layout-
-    compatible with Linux `struct iovec { void *iov_base; size_t iov_len; }`
-    plus zero-copy `writev` / `readv` descriptor helpers.
+    Vectored I/O scatter/gather descriptor (`IoSlice` / `IoSliceMut`) marked
+    `^attrs.abi(.c)` for guaranteed layout compatibility with POSIX/Linux
+    `struct iovec { void *iov_base; size_t iov_len; }`.
+
+    `IoSliceMut` is unified transparently with `IoSlice` as a `typealias`
+    because Flurry's `Slice<u8>` unifies read/write buffer views under
+    capability and reachability checking.
 -}
+^attrs.abi(.c)
 pub struct IoSlice {
-    buf: Slice<u8>,
+    iov_base: usize,
+    iov_len: usize,
 }
+
+pub typealias IoSliceMut = IoSlice;
 
 impl AsCell for IoSlice {
     spec fn as_cell(self) -> MemoryView {
-        self.buf
+        empty_view()
     }
 }
 
@@ -23,7 +31,7 @@ impl Clone for IoSlice {
     }
 
     fn clone(*self) -> Self {
-        IoSlice { buf: self.buf.* }
+        IoSlice { iov_base: self.iov_base.*, iov_len: self.iov_len.* }
     }
 }
 
@@ -31,23 +39,23 @@ impl Copy for IoSlice {}
 
 impl Eq for IoSlice {
     fn eq(*self, other: *Self) -> bool {
-        self.buf.as_addr() == other.buf.as_addr() and self.buf.len() == other.buf.len()
+        self.iov_base.* == other.iov_base.* and self.iov_len.* == other.iov_len.*
     }
 }
 
 impl IoSlice {
     pub unsafe fn from_raw_parts(addr: usize, len: usize) -> Self
     where
-        outcomes system(),
+        outcomes empty_effect(),
     {
-        IoSlice { buf: Slice<u8>.from_raw_parts(addr, len) }
+        IoSlice { iov_base: addr, iov_len: len }
     }
 
     pub fn from_slice(slice: Slice<u8>) -> &slice Self
     where
-        outcomes empty_effect(),
+        outcomes system(),
     {
-        IoSlice { buf: slice }
+        IoSlice { iov_base: slice.as_addr(), iov_len: slice.len() }
     }
 
     pub fn from_str(text: str) -> &text Self
@@ -55,194 +63,85 @@ impl IoSlice {
         outcomes system(),
     {
         let len = text.len();
-        if len == 0 {
-            return IoSlice { buf: Slice<u8>.empty() }
-        }
+        return IoSlice { iov_base: 0usize, iov_len: 0usize } while len == 0usize;
         let addr = unsafe { builtin.mem.ptr_addr(text.ptr()) }
-        IoSlice { buf: unsafe { Slice<u8>.from_raw_parts(addr, len) } }
+        IoSlice { iov_base: addr, iov_len: len }
     }
 
     pub fn as_slice(self) -> &self Slice<u8>
     where
-        outcomes empty_effect(),
-    {
-        self.buf
-    }
-
-    pub fn as_addr(self) -> usize
-    where
         outcomes system(),
     {
-        self.buf.as_addr()
+        return Slice<u8>.empty() while self.iov_len == 0usize;
+        unsafe { Slice<u8>.from_raw_parts(self.iov_base, self.iov_len) }
     }
 
-    pub fn len(self) -> usize
-    where
-        outcomes empty_effect(),
-    {
-        self.buf.len()
-    }
+    pub pure fn as_addr(self) -> usize = self.iov_base;
 
-    pub fn is_empty(self) -> bool
-    where
-        outcomes system(),
-    {
-        self.buf.is_empty()
-    }
-}
+    pub pure fn len(self) -> usize = self.iov_len;
 
-pub struct IoSliceMut {
-    buf: Slice<u8>,
-}
-
-impl AsCell for IoSliceMut {
-    spec fn as_cell(self) -> MemoryView {
-        self.buf
-    }
-}
-
-impl Clone for IoSliceMut {
-    spec fn clone_view(*self) -> MemoryView {
-        self.*
-    }
-
-    fn clone(*self) -> Self {
-        IoSliceMut { buf: self.buf.* }
-    }
-}
-
-impl Copy for IoSliceMut {}
-
-impl Eq for IoSliceMut {
-    fn eq(*self, other: *Self) -> bool {
-        self.buf.as_addr() == other.buf.as_addr() and self.buf.len() == other.buf.len()
-    }
-}
-
-impl IoSliceMut {
-    pub unsafe fn from_raw_parts(addr: usize, len: usize) -> Self
-    where
-        outcomes system(),
-    {
-        IoSliceMut { buf: Slice<u8>.from_raw_parts(addr, len) }
-    }
-
-    pub fn from_slice(slice: Slice<u8>) -> &slice Self
-    where
-        outcomes empty_effect(),
-    {
-        IoSliceMut { buf: slice }
-    }
-
-    pub fn as_slice(self) -> &self Slice<u8>
-    where
-        outcomes empty_effect(),
-    {
-        self.buf
-    }
-
-    pub fn as_addr(self) -> usize
-    where
-        outcomes system(),
-    {
-        self.buf.as_addr()
-    }
-
-    pub fn len(self) -> usize
-    where
-        outcomes empty_effect(),
-    {
-        self.buf.len()
-    }
-
-    pub fn is_empty(self) -> bool
-    where
-        outcomes system(),
-    {
-        self.buf.is_empty()
-    }
+    pub pure fn is_empty(self) -> bool = self.iov_len == 0usize;
 }
 
 const IOV_MAX_STACK: usize = 64;
 
 pub unsafe fn write_vectored_fd(fd: i32, bufs: Slice<IoSlice>) -> !IoErr usize {
     let count = bufs.len();
-    if count == 0 {
-        return 0;
-    }
-    let eff: i32 = if count > 1024 { 1024 } else { builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32) }
+    return 0usize while count == 0usize;
+    let eff: i32 = if count > 1024usize { 1024i32 } else { builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32) }
     unix.writev(fd, bufs.as_addr(), eff)
 }
 
 pub unsafe fn read_vectored_fd(fd: i32, bufs: Slice<IoSliceMut>) -> !IoErr usize {
     let count = bufs.len();
-    if count == 0 {
-        return 0;
-    }
-    let eff: i32 = if count > 1024 { 1024 } else { builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32) }
+    return 0usize while count == 0usize;
+    let eff: i32 = if count > 1024usize { 1024i32 } else { builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32) }
     unix.readv(fd, bufs.as_addr(), eff)
 }
 
 pub unsafe fn write_all_vectored_fd(fd: i32, bufs: Slice<IoSlice>) -> !IoErr void {
     let count = bufs.len();
-    if count == 0 {
-        return;
-    }
+    return while count == 0usize;
 
     -- Fast path: single writev syscall for <= IOV_MAX_STACK segments
-    var idx: usize = 0;
-    var seg_off: usize = 0;
+    var idx: usize = 0usize;
+    var seg_off: usize = 0usize;
     var local_iov: Array<IoSlice, 64> = builtin.mem.zeroed(Array<IoSlice, 64>);
     let local_base = builtin.mem.ptr_addr(local_iov.ref);
 
     while idx < count {
-        let cur = bufs.get(idx) match {
-            v? => v,
-            null => break,
-        }
+        let cur? = bufs.get(idx) else { break; }
         if seg_off >= cur.len() {
-            idx = idx + 1;
-            seg_off = 0;
+            idx += 1usize;
+            seg_off = 0usize;
             continue;
         }
-        var batch: usize = 0;
+        var batch: usize = 0usize;
         var scan = idx;
         while scan < count and batch < IOV_MAX_STACK {
-            let item = bufs.get(scan) match {
-                v? => v,
-                null => break,
-            }
-            let off: usize = if scan == idx { seg_off } else { 0 }
+            let item? = bufs.get(scan) else { break; }
+            let off: usize = if scan == idx { seg_off } else { 0usize }
             if off < item.len() {
-                let adj = IoSlice {
-                    buf: Slice<u8>.from_raw_parts(builtin.math.wrapping_add(item.as_addr(), off), item.len() - off),
-                };
+                let adj = IoSlice { iov_base: builtin.math.wrapping_add(item.as_addr(), off), iov_len: item.len() - off }
                 builtin.mem.raw_write(builtin.math.wrapping_add(local_base, batch * Type.size_of(IoSlice)), adj);
-                batch = batch + 1;
+                batch += 1usize;
             }
-            scan = scan + 1;
+            scan += 1usize;
         }
-        if batch == 0 {
-            return;
-        }
+        return while batch == 0usize;
         let iovcnt = builtin.compiler.usize_representation(batch)'bitvec[0..32].as(i32);
         var n = unix.writev(fd, local_base, iovcnt)!;
-        if n == 0 {
-            return error IoErr.WriteZero;
-        }
-        while n > 0 and idx < count {
-            let item = bufs.get(idx) match {
-                v? => v,
-                null => break,
-            }
-            let rem = if seg_off < item.len() { item.len() - seg_off } else { 0 }
+        return error IoErr.WriteZero while n == 0usize;
+        while n > 0usize and idx < count {
+            let item? = bufs.get(idx) else { break; }
+            let rem = if seg_off < item.len() { item.len() - seg_off } else { 0usize }
             if n >= rem {
-                n = n - rem;
-                idx = idx + 1;
-                seg_off = 0;
+                n -= rem;
+                idx += 1usize;
+                seg_off = 0usize;
             } else {
-                seg_off = seg_off + n;
-                n = 0;
+                seg_off += n;
+                n = 0usize;
             }
         }
     }

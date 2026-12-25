@@ -1,0 +1,614 @@
+{-
+    Zero-`libc` Linux x86-64 subprocess spawner (`std.process.spawn_linux`).
+
+    Eliminates all 19 `libc` externs and the multi-threaded deadlock UB of
+    calling `clearenv` / `setenv` / `execvp` after `fork()`:
+    - Parent pre-builds flat contiguous NUL-terminated `argv`, merged `envp`
+      (from cached `/proc/self/environ` + command env mutations), and pure-Flurry
+      `PATH` search candidates BEFORE `sys_fork`.
+    - Child executes strictly async-signal-safe raw Linux kernel syscalls
+      (`sys_close`, `sys_dup2`, `sys_openat`, `sys_chdir_raw`, `sys_execve`,
+      `sys_write_raw`, `sys_exit_group`) with ZERO heap allocations and ZERO
+      `libc` calls.
+    - Exec/setup failures are reported back to the parent via a `O_CLOEXEC`
+      error pipe so `ENOENT` / `EACCES` / `chdir` failures return `IoErr.Os(errno)`
+      cleanly.
+-}
+use child.{Child, reap_pid_blocking}
+use collections.slice.Slice;
+use collections.vec.Vec;
+use env.env.cached_environ_bytes;
+use hal;
+use hal.fd.OwnedFd;
+use io.errors.{IoErr, check}
+use mem.allocator.{AllocErr, Allocator}
+use stdio.Stdio;
+use string.string.String;
+
+const LINUX_ENOENT: i32 = 2i32;
+const LINUX_EIO: i32 = 5i32;
+const LINUX_ENOTDIR: i32 = 20i32;
+const LINUX_EINVAL: i32 = 22i32;
+const DEFAULT_PATH: str = "/bin:/usr/bin";
+
+pub struct EnvMutation
+where
+    .A: Type = mem.allocator.DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = mem.allocator.DefaultAllocator.default,
+{
+    pub key: String<.A = A, .allocator = allocator>,
+    pub value: ?String<.A = A, .allocator = allocator>,
+}
+
+fn push_cstr_to_blob(
+    blob: *Vec<u8, .A = A, .allocator = alloc>,
+    offsets: *Vec<usize, .A = A, .allocator = alloc>,
+    text: str,
+) -> ![AllocErr, IoErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(blob, offsets),
+    requires separated(blob, alloc),
+    requires separated(offsets, alloc),
+{
+    let len = text.len();
+    let start = blob.len();
+    blob.try_reserve(len + 1usize)!;
+    if len > 0usize {
+        let src = unsafe { builtin.text.str_data_addr(text) }
+        for i in 0usize..len {
+            let b = unsafe { builtin.mem.raw_read(u8, src +% i) }
+            return error IoErr.Os(LINUX_EINVAL.as(i64)) while b == 0u8;
+            blob.try_push(b)!;
+        }
+    }
+    blob.try_push(0u8)!;
+    offsets.try_push(start)!;
+}
+
+fn push_kv_to_blob(
+    blob: *Vec<u8, .A = A, .allocator = alloc>,
+    offsets: *Vec<usize, .A = A, .allocator = alloc>,
+    key: str,
+    val: str,
+) -> ![AllocErr, IoErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(blob, offsets),
+    requires separated(blob, alloc),
+    requires separated(offsets, alloc),
+{
+    let klen = key.len();
+    let vlen = val.len();
+    return error IoErr.Os(LINUX_EINVAL.as(i64)) while klen == 0usize;
+    let start = blob.len();
+    blob.try_reserve(klen + vlen + 2usize)!;
+    let ksrc = unsafe { builtin.text.str_data_addr(key) }
+    for i in 0usize..klen {
+        let b = unsafe { builtin.mem.raw_read(u8, ksrc +% i) }
+        return error IoErr.Os(LINUX_EINVAL.as(i64)) while b == 0u8 or b == 61u8;
+        blob.try_push(b)!;
+    }
+    blob.try_push(61u8)!;
+    if vlen > 0usize {
+        let vsrc = unsafe { builtin.text.str_data_addr(val) }
+        for i in 0usize..vlen {
+            let b = unsafe { builtin.mem.raw_read(u8, vsrc +% i) }
+            return error IoErr.Os(LINUX_EINVAL.as(i64)) while b == 0u8;
+            blob.try_push(b)!;
+        }
+    }
+    blob.try_push(0u8)!;
+    offsets.try_push(start)!;
+}
+
+fn bytes_eq_str(base: usize, start: usize, len: usize, s: str) -> bool {
+    return false while len != s.len();
+    let src = unsafe { builtin.text.str_data_addr(s) }
+    for i in 0usize..len {
+        let a = unsafe { builtin.mem.raw_read(u8, base +% (start + i)) }
+        let b = unsafe { builtin.mem.raw_read(u8, src +% i) }
+        return false while a != b;
+    }
+    true
+}
+
+fn has_env_mutation_key(
+    envs: *Vec<EnvMutation<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    base: usize,
+    start: usize,
+    len: usize,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = envs.len();
+    for i in 0usize..n {
+        let em? = envs.get_ref(i) else { break; }
+        return true while bytes_eq_str(base, start, len, em.key.as_str());
+    }
+    false
+}
+
+fn has_later_env_mutation(envs: *Vec<EnvMutation<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>, after_idx: usize, key: str) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = envs.len();
+    var j = after_idx + 1usize;
+    while j < n {
+        let em? = envs.get_ref(j) else { break; }
+        return true while em.key.as_str() == key;
+        j += 1usize;
+    }
+    false
+}
+
+fn build_envp_blob(
+    envs: *Vec<EnvMutation<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    env_cleared: bool,
+    env_blob: *Vec<u8, .A = A, .allocator = alloc>,
+    env_offsets: *Vec<usize, .A = A, .allocator = alloc>,
+) -> ![AllocErr, IoErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(env_blob, env_offsets),
+    requires separated(env_blob, alloc),
+    requires separated(env_offsets, alloc),
+    requires separated(envs, env_blob),
+    requires separated(envs, env_offsets),
+{
+    -- 1. Copy inherited entries not overridden/removed by `envs`.
+    if not env_cleared {
+        let raw = cached_environ_bytes() match {
+            s! => s,
+            error _ => Slice<u8>.empty(),
+        }
+        let len = raw.len();
+        let base = raw.as_addr();
+        var start: usize = 0usize;
+        var i: usize = 0usize;
+        while i <= len {
+            let at_end = i == len or unsafe { builtin.mem.raw_read(u8, base +% i) } == 0u8;
+            if at_end {
+                if i > start {
+                    var eq_pos: usize = i;
+                    var j = start;
+                    while j < i {
+                        let b = unsafe { builtin.mem.raw_read(u8, base +% j) }
+                        if b == 61u8 {
+                            eq_pos = j;
+                            break;
+                        }
+                        j += 1usize;
+                    }
+                    if eq_pos < i and not has_env_mutation_key<A, alloc>(envs, base, start, eq_pos - start) {
+                        let entry_len = i - start;
+                        let off = env_blob.len();
+                        env_blob.try_reserve(entry_len + 1usize)!;
+                        unsafe {
+                            env_blob.extend_from_raw(base +% start, entry_len)!;
+                        }
+                        env_blob.try_push(0u8)!;
+                        env_offsets.try_push(off)!;
+                    }
+                }
+                start = i + 1usize;
+            }
+            i += 1usize;
+        }
+    }
+
+    -- 2. Append final effective values of all command env mutations.
+    let env_count = envs.len();
+    for i in 0usize..env_count {
+        let em? = envs.get_ref(i) else { break; }
+        let k = em.key.as_str();
+        continue while has_later_env_mutation<A, alloc>(envs, i, k);
+        em.value match {
+            v? => push_kv_to_blob<A, alloc>(env_blob, env_offsets, k, v.as_str())!,
+            null => {},
+        }
+    }
+}
+
+fn find_effective_path(env_blob: *Vec<u8, .A = A, .allocator = alloc>, env_offsets: *Vec<usize, .A = A, .allocator = alloc>) -> ?Tuple<usize, usize>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let base = env_blob.as_addr();
+    let total = env_blob.len();
+    let count = env_offsets.len();
+    for i in 0usize..count {
+        let off? = env_offsets.get(i) else { break; }
+        if off + 5usize <= total {
+            let is_path =
+                unsafe { builtin.mem.raw_read(u8, base +% off) } == 80u8 -- 'P'
+                    and unsafe { builtin.mem.raw_read(u8, base +% (off + 1usize)) } == 65u8 -- 'A'
+                    and unsafe { builtin.mem.raw_read(u8, base +% (off + 2usize)) } == 84u8 -- 'T'
+                    and unsafe { builtin.mem.raw_read(u8, base +% (off + 3usize)) } == 72u8 -- 'H'
+                    and unsafe { builtin.mem.raw_read(u8, base +% (off + 4usize)) } == 61u8; -- '='
+            if is_path {
+                let val_start = off + 5usize;
+                var end = val_start;
+                while end < total {
+                    let b = unsafe { builtin.mem.raw_read(u8, base +% end) }
+                    break while b == 0u8;
+                    end += 1usize;
+                }
+                return (val_start, end - val_start);
+            }
+        }
+    }
+    null
+}
+
+fn build_exec_candidates(
+    program: str,
+    env_blob: *Vec<u8, .A = A, .allocator = alloc>,
+    env_offsets: *Vec<usize, .A = A, .allocator = alloc>,
+    cand_blob: *Vec<u8, .A = A, .allocator = alloc>,
+    cand_offsets: *Vec<usize, .A = A, .allocator = alloc>,
+) -> ![AllocErr, IoErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(cand_blob, cand_offsets),
+    requires separated(cand_blob, alloc),
+    requires separated(cand_offsets, alloc),
+    requires separated(env_blob, cand_blob),
+{
+    let plen = program.len();
+    return error IoErr.Os(LINUX_ENOENT.as(i64)) while plen == 0usize;
+
+    -- Validate no NUL byte and check whether `program` already contains '/'.
+    let psrc = unsafe { builtin.text.str_data_addr(program) }
+    var has_slash = false;
+    for i in 0usize..plen {
+        let b = unsafe { builtin.mem.raw_read(u8, psrc +% i) }
+        return error IoErr.Os(LINUX_EINVAL.as(i64)) while b == 0u8;
+        if b == 47u8 {
+            has_slash = true;
+        }
+    }
+    if has_slash {
+        push_cstr_to_blob<A, alloc>(cand_blob, cand_offsets, program)!;
+        return;
+    }
+
+    -- Pure-Flurry PATH splitting in the parent process (zero libc `execvp`).
+    let (path_base, path_len) = find_effective_path<A, alloc>(env_blob, env_offsets) match {
+        pair? => {
+            let (off, l) = pair;
+            (env_blob.as_addr() +% off, l)
+        },
+        null => (unsafe { builtin.text.str_data_addr(DEFAULT_PATH) }, DEFAULT_PATH.len()),
+    }
+
+    var seg_start: usize = 0usize;
+    var i: usize = 0usize;
+    while i <= path_len {
+        let at_sep = i == path_len or unsafe { builtin.mem.raw_read(u8, path_base +% i) } == 58u8; -- ':'
+        if at_sep {
+            let dir_len = i - seg_start;
+            let off = cand_blob.len();
+            if dir_len == 0usize {
+                cand_blob.try_reserve(plen + 1usize)!;
+                unsafe {
+                    cand_blob.extend_from_raw(psrc, plen)!;
+                }
+                cand_blob.try_push(0u8)!;
+            } else {
+                let last_b = unsafe { builtin.mem.raw_read(u8, path_base +% (i - 1usize)) }
+                let need_slash = last_b != 47u8;
+                let extra = if need_slash { 2usize } else { 1usize }
+                cand_blob.try_reserve(dir_len + plen + extra)!;
+                unsafe {
+                    cand_blob.extend_from_raw(path_base +% seg_start, dir_len)!;
+                }
+                if need_slash {
+                    cand_blob.try_push(47u8)!;
+                }
+                unsafe {
+                    cand_blob.extend_from_raw(psrc, plen)!;
+                }
+                cand_blob.try_push(0u8)!;
+            }
+            cand_offsets.try_push(off)!;
+            seg_start = i + 1usize;
+        }
+        i += 1usize;
+    }
+}
+
+fn child_fail_and_exit(err_w: i32, raw_err: i64) -> NoReturn {
+    let neg = if raw_err < 0i64 { -raw_err } else { raw_err }
+    var code: i32 = if neg <= 0i64 or neg > 4095i64 { LINUX_EIO } else { neg.as(i32) }
+    let _ = unsafe { hal.linux.sys_write_raw(err_w, builtin.mem.ptr_addr(code.ref), 4u64) }
+    let _ = unsafe { hal.linux.sys_close(err_w) }
+    hal.linux.sys_exit_group(127i32);
+    builtin.control.runtime_abort()
+}
+
+fn child_dup2_retry(oldfd: i32, newfd: i32, err_w: i32) {
+    return while oldfd == newfd;
+    while true {
+        let rc = unsafe { hal.linux.sys_dup2(oldfd, newfd) }
+        continue while rc == hal.linux.interrupted;
+        if rc < 0i64 {
+            child_fail_and_exit(err_w, rc);
+        }
+        return;
+    }
+}
+
+fn child_redirect_null(target_fd: i32, read_only: bool, err_w: i32) {
+    -- "/dev/null\0" on stack — zero heap allocation after fork.
+    var path: Array<u8, 10> = [47u8, 100u8, 101u8, 118u8, 47u8, 110u8, 117u8, 108u8, 108u8, 0u8];
+    let flags = if read_only { hal.linux.read_only } else { hal.linux.write_only }
+    let dn = unsafe { hal.linux.sys_openat(hal.linux.AT_FDCWD, builtin.mem.ptr_addr(path.ref), flags, 0u32) }
+    if dn < 0i64 {
+        child_fail_and_exit(err_w, dn);
+    }
+    let dn_i32 = dn.as(i32);
+    child_dup2_retry(dn_i32, target_fd, err_w);
+    if dn_i32 != target_fd {
+        let _ = unsafe { hal.linux.sys_close(dn_i32) }
+    }
+}
+
+fn read_child_exec_errno(err_r: i32) -> ?i32 {
+    var buf: i32 = 0i32;
+    var got: usize = 0usize;
+    let base = unsafe { builtin.mem.ptr_addr(buf.ref) }
+    while got < 4usize {
+        let rc = unsafe { hal.linux.sys_read_raw(err_r, base +% got, (4usize - got).as(u64)) }
+        continue while rc == hal.linux.interrupted;
+        break while rc == 0i64;
+        if rc < 0i64 {
+            return (-rc).as(i32);
+        }
+        got += rc.as(usize);
+    }
+    if got >= 4usize { buf } else { null }
+}
+
+pub fn try_spawn_linux(
+    program: str,
+    args: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    cwd: *?String<.A = A, .allocator = alloc>,
+    envs: *Vec<EnvMutation<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    env_cleared: bool,
+    stdin_cfg: Stdio,
+    stdout_cfg: Stdio,
+    stderr_cfg: Stdio,
+) -> ![AllocErr, IoErr] Child
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- 1. Build flat `argv` blob + pointer table.
+    let arg_count = args.len();
+    var argv_blob = Vec<u8, .A = A, .allocator = alloc>.new();
+    var argv_offsets = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(arg_count + 1usize)!;
+    push_cstr_to_blob<A, alloc>(argv_blob.ref, argv_offsets.ref, program)!;
+    for i in 0usize..arg_count {
+        let a_ref? = args.get_ref(i) else { break; }
+        push_cstr_to_blob<A, alloc>(argv_blob.ref, argv_offsets.ref, a_ref.as_str())!;
+    }
+    var argv_ptrs = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(argv_offsets.len() + 1usize)!;
+    let argv_base = argv_blob.as_addr();
+    for i in 0usize..argv_offsets.len() {
+        let off? = argv_offsets.get(i) else { break; }
+        argv_ptrs.try_push(argv_base +% off)!;
+    }
+    argv_ptrs.try_push(0usize)!;
+
+    -- 2. Build flat `envp` blob + pointer table.
+    var env_blob = Vec<u8, .A = A, .allocator = alloc>.new();
+    var env_offsets = Vec<usize, .A = A, .allocator = alloc>.new();
+    build_envp_blob<A, alloc>(envs, env_cleared, env_blob.ref, env_offsets.ref)!;
+    var envp_ptrs = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(env_offsets.len() + 1usize)!;
+    let env_base = env_blob.as_addr();
+    for i in 0usize..env_offsets.len() {
+        let off? = env_offsets.get(i) else { break; }
+        envp_ptrs.try_push(env_base +% off)!;
+    }
+    envp_ptrs.try_push(0usize)!;
+
+    -- 3. Pre-build pure-Flurry `PATH` search candidates in parent.
+    var cand_blob = Vec<u8, .A = A, .allocator = alloc>.new();
+    var cand_offsets = Vec<usize, .A = A, .allocator = alloc>.new();
+    build_exec_candidates<A, alloc>(program, env_blob.ref, env_offsets.ref, cand_blob.ref, cand_offsets.ref)!;
+    var cand_ptrs = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(cand_offsets.len())!;
+    let cand_base = cand_blob.as_addr();
+    for i in 0usize..cand_offsets.len() {
+        let off? = cand_offsets.get(i) else { break; }
+        cand_ptrs.try_push(cand_base +% off)!;
+    }
+
+    -- 4. Optional working directory NUL-terminated buffer.
+    var cwd_blob = Vec<u8, .A = A, .allocator = alloc>.new();
+    var cwd_offsets = Vec<usize, .A = A, .allocator = alloc>.new();
+    var has_cwd = false;
+    cwd match {
+        d? => {
+            push_cstr_to_blob<A, alloc>(cwd_blob.ref, cwd_offsets.ref, d.as_str())!;
+            has_cwd = true;
+        },
+        null => {},
+    }
+    let cwd_addr: usize = if has_cwd { cwd_blob.as_addr() } else { 0usize }
+
+    -- 5. Open O_CLOEXEC exec-error pipe + requested stdio pipes (`OwnedFd` RAII guards!).
+    let (err_r_fd, err_w_fd) = hal.linux.pipe_cloexec()!;
+    var stdin_r_opt: ?OwnedFd = null;
+    var stdin_w_opt: ?OwnedFd = null;
+    var stdout_r_opt: ?OwnedFd = null;
+    var stdout_w_opt: ?OwnedFd = null;
+    var stderr_r_opt: ?OwnedFd = null;
+    var stderr_w_opt: ?OwnedFd = null;
+
+    if stdin_cfg matches .piped {
+        let (r, w) = hal.linux.pipe_cloexec()!;
+        stdin_r_opt = r;
+        stdin_w_opt = w;
+    }
+    if stdout_cfg matches .piped {
+        let (r, w) = hal.linux.pipe_cloexec()!;
+        stdout_r_opt = r;
+        stdout_w_opt = w;
+    }
+    if stderr_cfg matches .piped {
+        let (r, w) = hal.linux.pipe_cloexec()!;
+        stderr_r_opt = r;
+        stderr_w_opt = w;
+    }
+
+    -- Snapshot raw integer fds and addresses before `sys_fork` so child never
+    -- runs `OwnedFd` / `Vec` destructors or allocates on the heap.
+    let err_r_raw = err_r_fd.as_raw_i32();
+    let err_w_raw = err_w_fd.as_raw_i32();
+    let stdin_r_raw: i32 = stdin_r_opt.ref match {
+        f? => f.as_raw_i32(),
+        null => -1i32,
+    }
+    let stdin_w_raw: i32 = stdin_w_opt.ref match {
+        f? => f.as_raw_i32(),
+        null => -1i32,
+    }
+    let stdout_r_raw: i32 = stdout_r_opt.ref match {
+        f? => f.as_raw_i32(),
+        null => -1i32,
+    }
+    let stdout_w_raw: i32 = stdout_w_opt.ref match {
+        f? => f.as_raw_i32(),
+        null => -1i32,
+    }
+    let stderr_r_raw: i32 = stderr_r_opt.ref match {
+        f? => f.as_raw_i32(),
+        null => -1i32,
+    }
+    let stderr_w_raw: i32 = stderr_w_opt.ref match {
+        f? => f.as_raw_i32(),
+        null => -1i32,
+    }
+
+    let argv_addr = argv_ptrs.as_addr();
+    let envp_addr = envp_ptrs.as_addr();
+    let cand_ptrs_addr = cand_ptrs.as_addr();
+    let cand_count = cand_ptrs.len();
+    let ptr_stride = Type.size_of(usize);
+
+    let fork_res = unsafe { hal.linux.sys_fork() }
+    if fork_res < 0i64 {
+        let _ = check(fork_res)!;
+    }
+
+    if fork_res == 0i64 {
+        -- ── Child process: 100% raw kernel syscalls, ZERO libc, ZERO heap ────
+        let _ = unsafe { hal.linux.sys_close(err_r_raw) }
+        if stdin_w_raw >= 0i32 {
+            let _ = unsafe { hal.linux.sys_close(stdin_w_raw) }
+        }
+        if stdout_r_raw >= 0i32 {
+            let _ = unsafe { hal.linux.sys_close(stdout_r_raw) }
+        }
+        if stderr_r_raw >= 0i32 {
+            let _ = unsafe { hal.linux.sys_close(stderr_r_raw) }
+        }
+
+        stdin_cfg match {
+            .inherit => {},
+            .piped => {
+                child_dup2_retry(stdin_r_raw, 0i32, err_w_raw);
+                if stdin_r_raw != 0i32 {
+                    let _ = unsafe { hal.linux.sys_close(stdin_r_raw) }
+                }
+            },
+            .null_io => child_redirect_null(0i32, true, err_w_raw),
+        }
+
+        stdout_cfg match {
+            .inherit => {},
+            .piped => {
+                child_dup2_retry(stdout_w_raw, 1i32, err_w_raw);
+                if stdout_w_raw != 1i32 {
+                    let _ = unsafe { hal.linux.sys_close(stdout_w_raw) }
+                }
+            },
+            .null_io => child_redirect_null(1i32, false, err_w_raw),
+        }
+
+        stderr_cfg match {
+            .inherit => {},
+            .piped => {
+                child_dup2_retry(stderr_w_raw, 2i32, err_w_raw);
+                if stderr_w_raw != 2i32 {
+                    let _ = unsafe { hal.linux.sys_close(stderr_w_raw) }
+                }
+            },
+            .null_io => child_redirect_null(2i32, false, err_w_raw),
+        }
+
+        if cwd_addr != 0usize {
+            let ch_rc = unsafe { hal.linux.sys_chdir_raw(cwd_addr) }
+            if ch_rc < 0i64 {
+                child_fail_and_exit(err_w_raw, ch_rc);
+            }
+        }
+
+        var best_err: i64 = -LINUX_ENOENT.as(i64);
+        var saw_non_enoent = false;
+        for i in 0usize..cand_count {
+            let cand_cstr = unsafe { builtin.mem.raw_read(usize, cand_ptrs_addr +% (i * ptr_stride)) }
+            let ex_rc = unsafe { hal.linux.sys_execve(cand_cstr, argv_addr, envp_addr) }
+            if ex_rc < 0i64 {
+                let abs_e = (-ex_rc).as(i32);
+                if not saw_non_enoent and abs_e != LINUX_ENOENT and abs_e != LINUX_ENOTDIR {
+                    best_err = ex_rc;
+                    saw_non_enoent = true;
+                }
+            }
+        }
+        child_fail_and_exit(err_w_raw, best_err)
+    }
+
+    -- ── Parent process: close child ends and inspect exec-error pipe ─────────
+    let pid = fork_res.as(i32);
+    let _ = err_w_fd.close();
+    stdin_r_opt = null;
+    stdout_w_opt = null;
+    stderr_w_opt = null;
+
+    let exec_err = read_child_exec_errno(err_r_raw);
+    let _ = err_r_fd.close();
+    exec_err match {
+        errno_code? => {
+            stdin_w_opt = null;
+            stdout_r_opt = null;
+            stderr_r_opt = null;
+            var st: i32 = 0i32;
+            let _ = reap_pid_blocking(pid, st.ref);
+            return error IoErr.Os(errno_code.as(i64));
+        },
+        null => {},
+    }
+
+    Child.from_parts(pid, stdin_w_opt, stdout_r_opt, stderr_r_opt)
+}

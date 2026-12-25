@@ -1,28 +1,38 @@
+use builtin.text.str_data_addr;
 use collections.slice.Slice;
 use collections.vec.Vec;
 use io.errors.IoErr;
+use io.scan.find_byte;
 use io.writer.read_byte_handle;
 use mem.allocator.{AllocErr, Allocator, DefaultAllocator}
 use string.string.{String, Utf8Err}
 use sys;
 
 {-
-    Synchronous byte source Reader protocol, non-owning Stdin descriptor
-    handle, and in-memory Cursor reader over Vec<u8, .A, .allocator>.
+    Synchronous byte source `Reader` and zero-copy buffered `BufRead` protocols,
+    `impl Reader` / `impl BufRead` for `Slice<u8>`, borrowed `SliceCursor`,
+    non-owning `Stdin`, and owned `Cursor` over `Vec<u8, .A, .allocator>`.
+
+    `read_slice(*self, buf: Slice<u8>)` is the safe required primitive of
+    `Reader`; `unsafe fn read_raw` and `fn read_byte` are provided as defaults.
 -}
 pub trait Reader {
     assoc Err: Type;
 
-    unsafe fn read_raw(*self, dst: usize, len: usize) -> !Err usize;
+    fn read_slice(*self, buf: Slice<u8>) -> !Err usize;
 
-    fn read_slice(*self, buf: Slice<u8>) -> !Err usize {
-        if buf.is_empty() {
-            return 0usize;
-        }
-        unsafe { self.read_raw(buf.as_addr(), buf.len()) }
+    unsafe fn read_raw(*self, dst: usize, len: usize) -> !Err usize {
+        return 0usize while len == 0usize;
+        let buf = Slice<u8>.from_raw_parts(dst, len);
+        self.read_slice(buf)
     }
 
-    fn read_byte(*self) -> !Err ?u8;
+    fn read_byte(*self) -> !Err ?u8 {
+        var b: u8 = 0u8;
+        let buf = unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(b.ref), 1usize) }
+        let n = self.read_slice(buf)!;
+        if n == 0usize { null } else { b }
+    }
 
     fn read_into(*self, target: *Vec<u8, .A = A, .allocator = a>, max_bytes: usize) -> ![Err, AllocErr] usize
     where
@@ -39,18 +49,15 @@ pub trait Reader {
                 and kill(.heap)
                 and system(),
     {
-        if max_bytes == 0 {
-            return 0;
-        }
+        return 0usize while max_bytes == 0usize;
         target.try_reserve(max_bytes)!;
         let old_len = target.len();
         let dst? = builtin.mem.checked_add_usize(target.as_addr(), old_len) else { return error AllocErr.InvalidLayout; }
-        let n = unsafe { self.read_raw(dst, max_bytes) }!;
-        if n > max_bytes {
-            return error AllocErr.InvalidLayout;
-        }
+        let spare = unsafe { Slice<u8>.from_raw_parts(dst, max_bytes) }
+        let n = self.read_slice(spare)!;
+        return error AllocErr.InvalidLayout while n > max_bytes;
         let new_len? = builtin.mem.checked_add_usize(old_len, n) else { return error AllocErr.InvalidLayout; }
-        if n > 0 {
+        if n > 0usize {
             unsafe {
                 target.set_len(new_len);
             }
@@ -73,20 +80,14 @@ pub trait Reader {
                 and kill(.heap)
                 and system(),
     {
-        if count == 0 {
-            return;
-        }
+        return while count == 0usize;
         target.try_reserve(count)!;
         var remaining: usize = count;
-        while remaining > 0 {
+        while remaining > 0usize {
             let n = self.read_into(target, remaining)!;
-            if n == 0 {
-                return error IoErr.UnexpectedEof;
-            }
-            if n > remaining {
-                return error IoErr.Os(5);
-            }
-            remaining = remaining - n;
+            return error IoErr.UnexpectedEof while n == 0usize;
+            return error IoErr.Os(5i64) while n > remaining;
+            remaining -= n;
         }
     }
 
@@ -105,17 +106,13 @@ pub trait Reader {
                 and kill(.heap)
                 and system(),
     {
-        var total: usize = 0;
-        let chunk: usize = 4096;
+        var total: usize = 0usize;
+        let chunk: usize = 4096usize;
         while true {
             let n = self.read_into(target, chunk)!;
-            if n == 0 {
-                break;
-            }
-            total = builtin.mem.checked_add_usize(total, n) match {
-                next? => next,
-                null => return error AllocErr.InvalidLayout,
-            }
+            break while n == 0usize;
+            let next? = builtin.mem.checked_add_usize(total, n) else { return error AllocErr.InvalidLayout; }
+            total = next;
         }
         total
     }
@@ -142,6 +139,256 @@ pub trait Reader {
     }
 }
 
+{-
+    Zero-copy buffered reader protocol (`BufRead :- Reader`).
+
+    Exposes the internal readable byte window via `fill_buf(*self)` without
+    copying, pairs it with `consume(*self, amt)`, and provides SIMD-accelerated
+    `read_until` and `read_line` defaults.
+-}
+pub trait BufRead :- Reader {
+    spec fn buf_view(*self) -> MemoryView {
+        self'refcell
+    }
+
+    fn fill_buf(*self) -> &Self.as(BufRead).buf_view(self) !Self.as(Reader).Err Slice<u8>;
+
+    fn consume(*self, amt: usize);
+
+    fn read_until(*self, delim: u8, out: *Vec<u8, .A = A, .allocator = a>) -> ![Self.as(Reader).Err, AllocErr] usize
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote a: lift *A,
+        requires separated(self, out),
+        requires separated(self, a),
+        outcomes
+            modify(self, out, A.as(Allocator).alloc_state_view(a))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self'refcell, out.buffer(), .heap)
+                and system(),
+    {
+        var total: usize = 0usize;
+        while true {
+            let avail = self.fill_buf()!;
+            let avail_len = avail.len();
+            return total while avail_len == 0usize;
+            let (found, take) = find_byte(avail, delim) match {
+                idx? => (true, idx + 1usize),
+                null => (false, avail_len),
+            }
+            let next_total? = builtin.mem.checked_add_usize(total, take) else { return error AllocErr.InvalidLayout; }
+            if take > 0usize {
+                out.try_reserve(take)!;
+                let old_len = out.len();
+                let next_out_len? = builtin.mem.checked_add_usize(old_len, take) else { return error AllocErr.InvalidLayout; }
+                let dst = builtin.math.wrapping_add(out.as_addr(), old_len);
+                unsafe {
+                    builtin.mem.copy_bytes_nonoverlapping(dst, avail.as_addr(), take);
+                    out.set_len(next_out_len);
+                }
+            }
+            self.consume(take);
+            total = next_total;
+            return total while found;
+        }
+        total
+    }
+
+    fn read_line(*self, out: *String<.A = A, .allocator = a>) -> ![Self.as(Reader).Err, AllocErr, Utf8Err] usize
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote a: lift *A,
+        requires separated(self, out),
+        requires separated(self, a),
+        outcomes
+            modify(self, out, A.as(Allocator).alloc_state_view(a))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self'refcell, out.buffer(), .heap)
+                and system(),
+    {
+        var tmp = Vec<u8, .A = A, .allocator = a>.new();
+        let total = self.read_until(10u8, tmp.ref)!;
+        return 0usize while total == 0usize;
+        let line = String<.A = A, .allocator = a>.from_utf8_vec(tmp)!;
+        out.try_push_string(line.ref)!;
+        total
+    }
+}
+
+-- ── `Slice<u8>` Reader & BufRead ─────────────────────────────────────────────
+impl Reader for Slice<u8> {
+    assoc Err: Type = IoErr;
+
+    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize {
+        let cur = self.*;
+        let avail = cur.len();
+        let want = buf.len();
+        return 0usize while avail == 0usize or want == 0usize;
+        let to_copy = if avail < want { avail } else { want }
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(buf.as_addr(), cur.as_addr(), to_copy);
+        }
+        self.* = cur.slice(to_copy, avail) match {
+            rest? => rest,
+            null => Slice<u8>.empty(),
+        }
+        to_copy
+    }
+
+    fn read_byte(*self) -> !IoErr ?u8 {
+        let cur = self.*;
+        let avail = cur.len();
+        return null while avail == 0usize;
+        let b? = cur.get(0usize) else { return null; }
+        self.* = cur.slice(1usize, avail) match {
+            rest? => rest,
+            null => Slice<u8>.empty(),
+        }
+        b
+    }
+}
+
+impl BufRead for Slice<u8> {
+    spec fn buf_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn fill_buf(*self) -> &self.* !IoErr Slice<u8> {
+        self.*
+    }
+
+    fn consume(*self, amt: usize) {
+        let cur = self.*;
+        let avail = cur.len();
+        let step = if amt < avail { amt } else { avail }
+        self.* = cur.slice(step, avail) match {
+            rest? => rest,
+            null => Slice<u8>.empty(),
+        }
+    }
+}
+
+-- ── `SliceCursor` (Zero-Copy Borrowed Cursor over `Slice<u8>`) ───────────────
+pub struct SliceCursor {
+    data: Slice<u8>,
+    pos: usize,
+}
+
+impl AsCell for SliceCursor {
+    spec fn as_cell(self) -> MemoryView {
+        self.data
+    }
+}
+
+impl Clone for SliceCursor {
+    spec fn clone_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn clone(*self) -> Self {
+        SliceCursor { data: self.data.*, pos: self.pos.* }
+    }
+}
+
+impl Copy for SliceCursor {}
+
+impl Eq for SliceCursor {
+    fn eq(*self, other: *Self) -> bool {
+        self.data.as_addr() == other.data.as_addr() and self.data.len() == other.data.len() and self.pos.* == other.pos.*
+    }
+}
+
+impl SliceCursor {
+    pub pure fn new(data: Slice<u8>) -> &data Self {
+        SliceCursor { data: data, pos: 0usize }
+    }
+
+    pub fn from_str(text: str) -> &text Self {
+        let len = text.len();
+        if len == 0usize {
+            return SliceCursor { data: Slice<u8>.empty(), pos: 0usize }
+        }
+        let addr = unsafe { str_data_addr(text) }
+        SliceCursor { data: unsafe { Slice<u8>.from_raw_parts(addr, len) }, pos: 0usize }
+    }
+
+    pub fn position(*self) -> usize = self.pos.*;
+
+    pub fn set_position(*self, pos: usize) {
+        self.pos.* = pos;
+    }
+
+    pub fn len(*self) -> usize = self.data.len();
+
+    pub fn remaining(*self) -> usize {
+        let len = self.data.len();
+        let pos = self.pos.*;
+        if pos >= len { 0usize } else { len - pos }
+    }
+
+    pub fn is_empty(*self) -> bool = self.remaining() == 0usize;
+
+    pub fn as_slice(*self) -> &self.* Slice<u8> = self.data.*;
+
+    pub fn remaining_slice(*self) -> &self.* Slice<u8> {
+        let cur = self.data.*;
+        let len = cur.len();
+        let pos = self.pos.*;
+        return Slice<u8>.empty() while pos >= len;
+        cur.slice(pos, len) match {
+            s? => s,
+            null => Slice<u8>.empty(),
+        }
+    }
+}
+
+impl Reader for SliceCursor {
+    assoc Err: Type = IoErr;
+
+    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize {
+        let rem = self.remaining_slice();
+        let avail = rem.len();
+        let want = buf.len();
+        return 0usize while avail == 0usize or want == 0usize;
+        let to_copy = if avail < want { avail } else { want }
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(buf.as_addr(), rem.as_addr(), to_copy);
+        }
+        self.pos.* += to_copy;
+        to_copy
+    }
+
+    fn read_byte(*self) -> !IoErr ?u8 {
+        let pos = self.pos.*;
+        let len = self.data.len();
+        return null while pos >= len;
+        let b? = self.data.get(pos) else { return null; }
+        self.pos.* = pos + 1usize;
+        b
+    }
+}
+
+impl BufRead for SliceCursor {
+    spec fn buf_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn fill_buf(*self) -> &self.* !IoErr Slice<u8> {
+        self.remaining_slice()
+    }
+
+    fn consume(*self, amt: usize) {
+        let avail = self.remaining();
+        let step = if amt < avail { amt } else { avail }
+        self.pos.* += step;
+    }
+}
+
+-- ── `Stdin` ──────────────────────────────────────────────────────────────────
 pub struct Stdin {
     handle: i64,
 }
@@ -155,11 +402,9 @@ pub fn stdin() -> Stdin {
 impl Reader for Stdin {
     assoc Err: Type = IoErr;
 
-    unsafe fn read_raw(*self, dst: usize, len: usize) -> !IoErr usize {
-        if len == 0 {
-            return 0;
-        }
-        sys.read_raw(self.handle.*, dst, len)
+    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize {
+        return 0usize while buf.is_empty();
+        unsafe { sys.read_raw(self.handle.*, buf.as_addr(), buf.len()) }
     }
 
     fn read_byte(*self) -> !IoErr ?u8 {
@@ -167,6 +412,7 @@ impl Reader for Stdin {
     }
 }
 
+-- ── `Cursor` (Owned `Vec<u8>` Cursor) ────────────────────────────────────────
 pub struct Cursor
 where
     .A: Type = DefaultAllocator,
@@ -184,34 +430,43 @@ where
     quote alloc: lift *A,
 {
     pub fn new(data: Vec<u8, .A = A, .allocator = alloc>) -> Self {
-        Cursor<.A = A, .allocator = alloc> { data: data, pos: 0 }
+        Cursor<.A = A, .allocator = alloc> { data: data, pos: 0usize }
     }
 
-    pub fn position(*self) -> usize {
-        self.pos.*
+    pub spec fn buffer(*self) -> MemoryView {
+        self.data.buffer()
     }
+
+    pub fn position(*self) -> usize = self.pos.*;
 
     pub fn set_position(*self, pos: usize) {
         self.pos.* = pos;
     }
 
-    pub fn len(*self) -> usize {
-        self.data.len()
-    }
+    pub fn len(*self) -> usize = self.data.len();
 
     pub fn remaining(*self) -> usize {
         let len = self.data.len();
         let pos = self.pos.*;
-        if pos >= len { 0 } else { len - pos }
+        if pos >= len { 0usize } else { len - pos }
     }
 
-    pub fn is_empty(*self) -> bool {
-        self.remaining() == 0
+    pub fn is_empty(*self) -> bool = self.remaining() == 0usize;
+
+    pub fn as_slice(*self) -> &self.buffer() Slice<u8> = self.data.as_slice();
+
+    pub fn remaining_slice(*self) -> &self.buffer() Slice<u8> {
+        let len = self.data.len();
+        let pos = self.pos.*;
+        return Slice<u8>.empty() while pos >= len;
+        let full = self.data.as_slice();
+        full.slice(pos, len) match {
+            s? => s,
+            null => Slice<u8>.empty(),
+        }
     }
 
-    pub fn into_inner(self) -> Vec<u8, .A = A, .allocator = alloc> {
-        self.data
-    }
+    pub fn into_inner(self) -> Vec<u8, .A = A, .allocator = alloc> = self.data;
 }
 
 impl Reader for Cursor<.A = A, .allocator = alloc>
@@ -222,16 +477,17 @@ where
 {
     assoc Err: Type = IoErr;
 
-    unsafe fn read_raw(*self, dst: usize, len: usize) -> !IoErr usize {
+    fn read_slice(*self, buf: Slice<u8>) -> !IoErr usize {
         let data_len = self.data.len();
         let pos = self.pos.*;
-        if pos >= data_len or len == 0 {
-            return 0;
-        }
+        let want = buf.len();
+        return 0usize while pos >= data_len or want == 0usize;
         let avail = data_len - pos;
-        let to_copy = if avail < len { avail } else { len }
-        let src? = builtin.mem.checked_add_usize(self.data.as_addr(), pos) else { return error IoErr.Os(22); }
-        builtin.mem.copy_bytes_nonoverlapping(dst, src, to_copy);
+        let to_copy = if avail < want { avail } else { want }
+        let src? = builtin.mem.checked_add_usize(self.data.as_addr(), pos) else { return error IoErr.Os(22i64); }
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(buf.as_addr(), src, to_copy);
+        }
         self.pos.* = pos + to_copy;
         to_copy
     }
@@ -239,15 +495,30 @@ where
     fn read_byte(*self) -> !IoErr ?u8 {
         let pos = self.pos.*;
         let data_len = self.data.len();
-        if pos >= data_len {
-            return null;
-        }
-        self.data.get(pos) match {
-            byte? => {
-                self.pos.* = pos + 1;
-                byte
-            },
-            null => null,
-        }
+        return null while pos >= data_len;
+        let byte? = self.data.get(pos) else { return null; }
+        self.pos.* = pos + 1usize;
+        byte
+    }
+}
+
+impl BufRead for Cursor<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn buf_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
+    fn fill_buf(*self) -> &self.buffer() !IoErr Slice<u8> {
+        self.remaining_slice()
+    }
+
+    fn consume(*self, amt: usize) {
+        let avail = self.remaining();
+        let step = if amt < avail { amt } else { avail }
+        self.pos.* += step;
     }
 }

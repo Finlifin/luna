@@ -1,4 +1,84 @@
-use builtin.fmt.Debug;
+use builtin.fmt.{ByteWriter, Debug, Display}
+
+{-
+    Cross-platform I/O error classification (`IoErrKind`) and `IoErr`.
+
+    `IoErr.Os(code)` preserves the raw platform error code without loss, while
+    `IoErr.kind()` maps OS codes cleanly across Linux, macOS/BSD, Windows
+    (Win32), and WASI into portable `IoErrKind` categories.
+-}
+pub enum IoErrKind {
+    not_found,
+    permission_denied,
+    connection_refused,
+    connection_reset,
+    connection_aborted,
+    not_connected,
+    addr_in_use,
+    addr_not_available,
+    broken_pipe,
+    already_exists,
+    would_block,
+    invalid_input,
+    invalid_data,
+    timed_out,
+    write_zero,
+    interrupted,
+    unsupported,
+    unexpected_eof,
+    out_of_memory,
+    is_a_directory,
+    not_a_directory,
+    directory_not_empty,
+    read_only_filesystem,
+    resource_busy,
+    cross_device,
+    name_too_long,
+    other,
+}
+
+derive Clone, Copy, Eq, Debug for IoErrKind;
+
+impl IoErrKind {
+    pub pure fn as_str(self) -> str {
+        self match {
+            .not_found => "entity not found",
+            .permission_denied => "permission denied",
+            .connection_refused => "connection refused",
+            .connection_reset => "connection reset",
+            .connection_aborted => "connection aborted",
+            .not_connected => "not connected",
+            .addr_in_use => "address in use",
+            .addr_not_available => "address not available",
+            .broken_pipe => "broken pipe",
+            .already_exists => "entity already exists",
+            .would_block => "operation would block",
+            .invalid_input => "invalid input parameter",
+            .invalid_data => "invalid data",
+            .timed_out => "timed out",
+            .write_zero => "write zero",
+            .interrupted => "operation interrupted",
+            .unsupported => "unsupported",
+            .unexpected_eof => "unexpected end of file",
+            .out_of_memory => "out of memory",
+            .is_a_directory => "is a directory",
+            .not_a_directory => "not a directory",
+            .directory_not_empty => "directory not empty",
+            .read_only_filesystem => "read-only filesystem",
+            .resource_busy => "resource busy",
+            .cross_device => "cross-device link",
+            .name_too_long => "file name too long",
+            .other => "other I/O error",
+        }
+    }
+}
+
+impl Display for IoErrKind {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let _ = format;
+        output.write_str(self.*.as_str())
+    }
+}
 
 pub enum IoErr {
     Os(i64),
@@ -7,6 +87,180 @@ pub enum IoErr {
 }
 
 derive Clone, Copy, Eq, Debug for IoErr;
+
+pure fn classify_linux_errno(code: i64) -> IoErrKind {
+    code match {
+        1i64 or 13i64 => IoErrKind.permission_denied, -- EPERM, EACCES
+        2i64 => IoErrKind.not_found,                    -- ENOENT
+        4i64 => IoErrKind.interrupted,                  -- EINTR
+        11i64 => IoErrKind.would_block,                 -- EAGAIN / EWOULDBLOCK
+        12i64 => IoErrKind.out_of_memory,               -- ENOMEM
+        16i64 => IoErrKind.resource_busy,               -- EBUSY
+        17i64 => IoErrKind.already_exists,              -- EEXIST
+        18i64 => IoErrKind.cross_device,                -- EXDEV
+        20i64 => IoErrKind.not_a_directory,             -- ENOTDIR
+        21i64 => IoErrKind.is_a_directory,              -- EISDIR
+        22i64 => IoErrKind.invalid_input,               -- EINVAL
+        30i64 => IoErrKind.read_only_filesystem,        -- EROFS
+        32i64 => IoErrKind.broken_pipe,                 -- EPIPE
+        36i64 => IoErrKind.name_too_long,               -- ENAMETOOLONG
+        38i64 or 95i64 => IoErrKind.unsupported, -- ENOSYS, EOPNOTSUPP
+        39i64 => IoErrKind.directory_not_empty,         -- ENOTEMPTY
+        84i64 => IoErrKind.invalid_data,                -- EILSEQ
+        98i64 => IoErrKind.addr_in_use,                 -- EADDRINUSE
+        99i64 => IoErrKind.addr_not_available,          -- EADDRNOTAVAIL
+        103i64 => IoErrKind.connection_aborted,         -- ECONNABORTED
+        104i64 => IoErrKind.connection_reset,           -- ECONNRESET
+        107i64 => IoErrKind.not_connected,              -- ENOTCONN
+        110i64 => IoErrKind.timed_out,                  -- ETIMEDOUT
+        111i64 => IoErrKind.connection_refused,         -- ECONNREFUSED
+        _ => IoErrKind.other,
+    }
+}
+
+pure fn classify_bsd_errno(code: i64) -> IoErrKind {
+    code match {
+        1i64 or 13i64 => IoErrKind.permission_denied, -- EPERM, EACCES
+        2i64 => IoErrKind.not_found,                    -- ENOENT
+        4i64 => IoErrKind.interrupted,                  -- EINTR
+        12i64 => IoErrKind.out_of_memory,               -- ENOMEM
+        16i64 => IoErrKind.resource_busy,               -- EBUSY
+        17i64 => IoErrKind.already_exists,              -- EEXIST
+        18i64 => IoErrKind.cross_device,                -- EXDEV
+        20i64 => IoErrKind.not_a_directory,             -- ENOTDIR
+        21i64 => IoErrKind.is_a_directory,              -- EISDIR
+        22i64 => IoErrKind.invalid_input,               -- EINVAL
+        30i64 => IoErrKind.read_only_filesystem,        -- EROFS
+        32i64 => IoErrKind.broken_pipe,                 -- EPIPE
+        35i64 => IoErrKind.would_block,                 -- EAGAIN / EWOULDBLOCK
+        45i64 or 78i64 => IoErrKind.unsupported, -- EOPNOTSUPP, ENOSYS
+        48i64 => IoErrKind.addr_in_use,                 -- EADDRINUSE
+        49i64 => IoErrKind.addr_not_available,          -- EADDRNOTAVAIL
+        53i64 => IoErrKind.connection_aborted,          -- ECONNABORTED
+        54i64 => IoErrKind.connection_reset,            -- ECONNRESET
+        57i64 => IoErrKind.not_connected,               -- ENOTCONN
+        60i64 => IoErrKind.timed_out,                   -- ETIMEDOUT
+        61i64 => IoErrKind.connection_refused,          -- ECONNREFUSED
+        63i64 => IoErrKind.name_too_long,               -- ENAMETOOLONG
+        66i64 => IoErrKind.directory_not_empty,         -- ENOTEMPTY
+        _ => IoErrKind.other,
+    }
+}
+
+pure fn classify_windows_err(code: i64) -> IoErrKind {
+    code match {
+        2i64 or 3i64 => IoErrKind.not_found, -- ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+        5i64 => IoErrKind.permission_denied, -- ERROR_ACCESS_DENIED
+        8i64 or 14i64 => IoErrKind.out_of_memory, -- ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY
+        17i64 => IoErrKind.cross_device,                -- ERROR_NOT_SAME_DEVICE
+        19i64 => IoErrKind.read_only_filesystem,        -- ERROR_WRITE_PROTECT
+        32i64 or 33i64 or 170i64 => IoErrKind.resource_busy,
+        80i64 or 183i64 => IoErrKind.already_exists, -- ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+        87i64 => IoErrKind.invalid_input, -- ERROR_INVALID_PARAMETER
+        109i64 or 232i64 => IoErrKind.broken_pipe,       -- ERROR_BROKEN_PIPE, ERROR_NO_DATA
+        120i64 or 50i64 => IoErrKind.unsupported,        -- ERROR_CALL_NOT_IMPLEMENTED, ERROR_NOT_SUPPORTED
+        145i64 => IoErrKind.directory_not_empty,        -- ERROR_DIR_NOT_EMPTY
+        206i64 => IoErrKind.name_too_long,              -- ERROR_FILENAME_EXCED_RANGE
+        267i64 => IoErrKind.not_a_directory,            -- ERROR_DIRECTORY
+        1460i64 or 10060i64 => IoErrKind.timed_out, -- ERROR_TIMEOUT, WSAETIMEDOUT
+        10004i64 => IoErrKind.interrupted,              -- WSAEINTR
+        10013i64 => IoErrKind.permission_denied,        -- WSAEACCES
+        10022i64 => IoErrKind.invalid_input,            -- WSAEINVAL
+        10035i64 => IoErrKind.would_block,              -- WSAEWOULDBLOCK
+        10048i64 => IoErrKind.addr_in_use,              -- WSAEADDRINUSE
+        10049i64 => IoErrKind.addr_not_available,       -- WSAEADDRNOTAVAIL
+        10053i64 => IoErrKind.connection_aborted,       -- WSAECONNABORTED
+        10054i64 => IoErrKind.connection_reset,         -- WSAECONNRESET
+        10057i64 => IoErrKind.not_connected,            -- WSAENOTCONN
+        10061i64 => IoErrKind.connection_refused,       -- WSAECONNREFUSED
+        _ => IoErrKind.other,
+    }
+}
+
+pure fn classify_wasi_errno(code: i64) -> IoErrKind {
+    code match {
+        2i64 or 63i64 => IoErrKind.permission_denied, -- EACCES, EPERM
+        3i64 => IoErrKind.addr_in_use,                  -- EADDRINUSE
+        4i64 => IoErrKind.addr_not_available,           -- EADDRNOTAVAIL
+        6i64 => IoErrKind.would_block,                  -- EAGAIN
+        10i64 => IoErrKind.resource_busy,               -- EBUSY
+        13i64 => IoErrKind.connection_aborted,          -- ECONNABORTED
+        14i64 => IoErrKind.connection_refused,          -- ECONNREFUSED
+        15i64 => IoErrKind.connection_reset,            -- ECONNRESET
+        20i64 => IoErrKind.already_exists,              -- EEXIST
+        25i64 => IoErrKind.invalid_data,                -- EILSEQ
+        27i64 => IoErrKind.interrupted,                 -- EINTR
+        28i64 => IoErrKind.invalid_input,               -- EINVAL
+        31i64 => IoErrKind.is_a_directory,              -- EISDIR
+        37i64 => IoErrKind.name_too_long,               -- ENAMETOOLONG
+        44i64 => IoErrKind.not_found,                   -- ENOENT
+        48i64 => IoErrKind.out_of_memory,               -- ENOMEM
+        52i64 or 58i64 => IoErrKind.unsupported, -- ENOSYS, ENOTSUP
+        53i64 => IoErrKind.not_connected,               -- ENOTCONN
+        54i64 => IoErrKind.not_a_directory,             -- ENOTDIR
+        55i64 => IoErrKind.directory_not_empty,         -- ENOTEMPTY
+        64i64 => IoErrKind.broken_pipe,                 -- EPIPE
+        69i64 => IoErrKind.read_only_filesystem,        -- EROFS
+        73i64 => IoErrKind.timed_out,                   -- ETIMEDOUT
+        75i64 => IoErrKind.cross_device,                -- EXDEV
+        _ => IoErrKind.other,
+    }
+}
+
+impl IoErr {
+    pub pure fn from_raw_os_error(code: i64) -> Self = IoErr.Os(code);
+
+    pub pure fn raw_os_error(self) -> ?i64 {
+        self match {
+            .Os(code) => code,
+            _ => null,
+        }
+    }
+
+    pub pure fn kind(self) -> IoErrKind {
+        self match {
+            .WriteZero => IoErrKind.write_zero,
+            .UnexpectedEof => IoErrKind.unexpected_eof,
+            .Os(code) => {
+                inline if build.target.is_windows() {
+                    classify_windows_err(code)
+                } else if build.target.is_wasi() {
+                    classify_wasi_errno(code)
+                } else if build.target.is_macos() {
+                    classify_bsd_errno(code)
+                } else {
+                    classify_linux_errno(code)
+                }
+            },
+        }
+    }
+
+    pub pure fn is_not_found(self) -> bool = self.kind() matches .not_found;
+
+    pub pure fn is_would_block(self) -> bool = self.kind() matches .would_block;
+
+    pub pure fn is_interrupted(self) -> bool = self.kind() matches .interrupted;
+
+    pub pure fn is_permission_denied(self) -> bool = self.kind() matches .permission_denied;
+
+    pub pure fn is_already_exists(self) -> bool = self.kind() matches .already_exists;
+}
+
+impl Display for IoErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let _ = format;
+        self.* match {
+            .Os(code) => {
+                output.write_str(self.*.kind().as_str())!;
+                output.write_str(" (os error ")!;
+                code.fmt(output)!;
+                output.write_byte(41u8)
+            },
+            .WriteZero => output.write_str("write zero"),
+            .UnexpectedEof => output.write_str("unexpected end of file"),
+        }
+    }
+}
 
 -- Preserve the platform error before another operation changes errno.
 pub fn check(result: i64) -> !IoErr i64 {
