@@ -68,18 +68,19 @@ where
     T.as(Decode).decode(row.column_value(index)!)
 }
 
-fn seed() -> !SqlErr void {
-    ()
+fn seed() -> !SqlErr Tuple<> {
+    let empty: Tuple<> = ();
+    empty
 }
 
-fn append(comptime F: Type, row: *R, label: str, prev: !SqlErr P) -> !SqlErr meta.structs.TupleAppend(P, F)
+fn append(comptime F: Type, row: *R, label: str, prev: !SqlErr Tuple<.Es = Es>) -> !SqlErr Tuple<.Es = Es ++ [F]>
 where
     R :- RowAccessor,
-    P,
+    Es: List<Type>,
     requires F :- Decode,
 {
     let values = prev!;
-    meta.structs.tuple_append(values, field(F, row, label)!)
+    values.append(field(F, row, label)!)
 }
 
 fn read(comptime T: Type, row: *R) -> !SqlErr T where R :- RowAccessor {

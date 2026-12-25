@@ -286,3 +286,6 @@ pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin;
 pub const MaybeUninitStorage: pure comptime fn<T: Type> -> Type = .MaybeUninitStorage'builtin;
 pub const ManuallyDropStorage: pure comptime fn<T: Type> -> Type = .ManuallyDropStorage'builtin;
 pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin;
+pub const Pointer: pure comptime fn<T: Type> -> Type = .Pointer'builtin;
+pub const Optional: pure comptime fn<T: Type> -> Type = .Optional'builtin;
+pub const ErrorQualified: pure comptime fn<Errors: List<Type>, Value: Type> -> Type = .ErrorQualified'builtin;

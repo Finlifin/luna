@@ -78,7 +78,6 @@ const BINDINGS: &str = "Compiler binding overrides:
   --concat-pattern-protocol, --stable-concat-pattern-protocol,
   --map-pattern-protocol, --stable-map-pattern-protocol,
   --struct-pattern-protocol, --stable-struct-pattern-protocol,
-  --type-pattern-protocol,
   --literal-into-protocol, --implies-protocol, --comptime-implies-protocol,
   --deref-protocol, --deref-mut-protocol,
   --reference-protocol, --implicit-passing-protocol, --call-context-type,

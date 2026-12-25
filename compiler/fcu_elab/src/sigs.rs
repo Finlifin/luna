@@ -2258,9 +2258,11 @@ pub fn eval_type_expr(
             if let Some(prim) = builtin_name_to_primitive(name) {
                 return Ok(pool.intern_term(tid, &TermKey::Primitive(prim)));
             }
-            if name == "Tuple" {
-                // `Tuple` is a generic normal-form head with ZERO special-casing.
-                let sym = pool.intern_sym(tid, "Tuple");
+            if matches!(
+                name.as_str(),
+                "Tuple" | "Pointer" | "Optional" | "ErrorQualified"
+            ) {
+                let sym = pool.intern_sym(tid, name);
                 if let Some(d) = lookup_module_or_prelude_export(pt, file.module, file.pkg, sym) {
                     return Ok(pool.intern_term(tid, &TermKey::ValFunction { decl: d, args: &[] }));
                 }
@@ -3762,6 +3764,67 @@ pub fn eval_type_expr(
                         None => TermId::ANY_TYPE,
                     })
                 }
+                _ if matches!(op, B::Add(p) if p.as_str() == "+") => {
+                    // Comptime list concatenation `lhs ++ rhs` in type/signature position
+                    // (e.g. `Tuple<.Es = Es ++ [E]>`, `Tuple<.Es = Es ++ OtherEs>`).
+                    let domain_of = |t: TermId| -> Option<TermId> {
+                        if let TermData::ValListConcat { ty, .. } = pool.view(t) {
+                            if ty != TermId::ANY_TYPE {
+                                return Some(ty);
+                            }
+                        }
+                        scope
+                            .params
+                            .iter()
+                            .rev()
+                            .find(|p| p.2 == t)
+                            .map(|p| p.3)
+                            .filter(|&d| extract_list_elem_domain(pt, d).is_some())
+                    };
+                    let l_is_list = matches!(pool.view(lv), TermData::ValListConcat { .. })
+                        || domain_of(lv).is_some();
+                    let r_is_list = matches!(pool.view(rv), TermData::ValListConcat { .. })
+                        || domain_of(rv).is_some();
+                    if l_is_list || r_is_list {
+                        let list_ty = domain_of(lv)
+                            .or_else(|| domain_of(rv))
+                            .or_else(|| {
+                                pt.fcu.protocols.list_nf_decl.map(|ld| {
+                                    pool.intern_term(
+                                        tid,
+                                        &TermKey::NormalForm {
+                                            head: ld,
+                                            sort: Sort::Type,
+                                            args: &[TermId::TYPE],
+                                        },
+                                    )
+                                })
+                            })
+                            .unwrap_or(TermId::ANY_TYPE);
+                        let mut parts: SmallVec<[TermId; 8]> = SmallVec::new();
+                        match pool.view(lv) {
+                            TermData::ValListConcat { parts: lp, .. } => {
+                                parts.extend(lp.into_iter());
+                            }
+                            _ => parts.push(lv),
+                        }
+                        match pool.view(rv) {
+                            TermData::ValListConcat { parts: rp, .. } => {
+                                parts.extend(rp.into_iter());
+                            }
+                            _ => parts.push(rv),
+                        }
+                        Ok(pool.intern_term(
+                            tid,
+                            &TermKey::ValListConcat {
+                                ty: list_ty,
+                                parts: &parts,
+                            },
+                        ))
+                    } else {
+                        Ok(TermId::ANY_TYPE)
+                    }
+                }
                 _ => Ok(TermId::ANY_TYPE),
             }
         }
@@ -4591,6 +4654,35 @@ pub(crate) fn bind_and_canonicalize_nf_args(
             );
             return Err(ElabError::Failed(diag));
         }
+    }
+
+    if pt.fcu.protocols.pointer_nf_decl == Some(decl) && final_args.len() == 1 {
+        return Ok(pool.intern_term(tid, &TermKey::Pointer(final_args[0])));
+    }
+    if pt.fcu.protocols.optional_nf_decl == Some(decl) && final_args.len() == 1 {
+        return Ok(pool.intern_term(tid, &TermKey::Optional(final_args[0])));
+    }
+    if pt.fcu.protocols.error_qualified_nf_decl == Some(decl) && final_args.len() == 2 {
+        let errs_arg = final_args[0];
+        let val_arg = final_args[1];
+        if matches!(pool.view(errs_arg), TermData::ComptimeCall { .. }) {
+            return Ok(pool.intern_term(
+                tid,
+                &TermKey::DeferredErrorResult {
+                    errors: errs_arg,
+                    result: val_arg,
+                },
+            ));
+        }
+        let mut flat: SmallVec<[TermId; 4]> = SmallVec::new();
+        flatten_error_row_term(pool, errs_arg, &mut flat, 0);
+        return Ok(pool.intern_term(
+            tid,
+            &TermKey::ErrorResult {
+                errors: &flat,
+                result: val_arg,
+            },
+        ));
     }
 
     Ok(pool.intern_term(
@@ -6276,6 +6368,20 @@ pub(crate) fn normalize_error_result_with_self(
         }
         TermData::DeferredErrorResult { errors, result } => {
             let norm_res = normalize_error_result_rec(exec, pt, result, depth + 1);
+            if matches!(
+                pt.fcu.pool.view(errors),
+                TermData::ValListConcat { .. } | TermData::ValNominal { variant: None, .. }
+            ) {
+                let mut err_items: SmallVec<[TermId; 4]> = SmallVec::new();
+                flatten_error_row_term(&pt.fcu.pool, errors, &mut err_items, 0);
+                return pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::ErrorResult {
+                        errors: &err_items,
+                        result: norm_res,
+                    },
+                );
+            }
             let TermData::ComptimeCall { decl, args, .. } = pt.fcu.pool.view(errors) else {
                 if norm_res != result {
                     return pt.fcu.pool.intern_term(
@@ -6686,52 +6792,6 @@ pub(crate) fn normalize_error_result_with_self(
                 }
             }
             resolve_decl_as_type(exec, pt, decl, &args_vec).unwrap_or(ty)
-        }
-        TermData::TupleAppend { tuple, element } => {
-            let t_n = normalize_error_result_rec(exec, pt, tuple, depth + 1);
-            let e_n = normalize_error_result_rec(exec, pt, element, depth + 1);
-            if t_n == TermId::VOID {
-                return pt.fcu.pool.intern_term(pt.tid, &TermKey::Tuple(&[e_n]));
-            }
-            match pt.fcu.pool.view(t_n) {
-                TermData::Tuple(mut items) => {
-                    items.push(e_n);
-                    return pt.fcu.pool.intern_term(pt.tid, &TermKey::Tuple(&items));
-                }
-                TermData::NormalForm { head, args, .. }
-                    if pt
-                        .fcu
-                        .cold_meta
-                        .decl_path(head)
-                        .is_some_and(|p| p == "builtin.Tuple") =>
-                {
-                    let mut items: SmallVec<[TermId; 8]> = SmallVec::new();
-                    if args.len() == 1 {
-                        match pt.fcu.pool.view(args[0]) {
-                            TermData::ValTuple(elems) | TermData::Tuple(elems) => {
-                                items.extend(elems.into_iter());
-                            }
-                            _ => items.push(args[0]),
-                        }
-                    } else {
-                        items.extend(args.into_iter());
-                    }
-                    items.push(e_n);
-                    return pt.fcu.pool.intern_term(pt.tid, &TermKey::Tuple(&items));
-                }
-                _ => {}
-            }
-            if t_n != tuple || e_n != element {
-                pt.fcu.pool.intern_term(
-                    pt.tid,
-                    &TermKey::TupleAppend {
-                        tuple: t_n,
-                        element: e_n,
-                    },
-                )
-            } else {
-                ty
-            }
         }
         TermData::FieldType { .. } => normalize_field_at_depth(exec, pt, ty, depth),
         TermData::AssociatedType {
@@ -9007,7 +9067,30 @@ pub fn elaborate_trait_assoc(
     }
     let eq_term = match &item.kind {
         OwnedItemKind::Associated(a) => match a.default {
-            Some(e) => Some(eval_type_expr(exec, pt, &file, e, &scope)?),
+            Some(e) => {
+                let raw = eval_type_expr(exec, pt, &file, e, &scope)?;
+                if let TermData::ValListConcat {
+                    ty: TermId::ANY_TYPE,
+                    parts,
+                } = pt.fcu.pool.view(raw)
+                {
+                    if let Ok(dom) = eval_type_expr(exec, pt, &file, a.ty, &scope)
+                        && extract_list_elem_domain(pt, dom).is_some()
+                    {
+                        Some(pt.fcu.pool.intern_term(
+                            pt.tid,
+                            &TermKey::ValListConcat {
+                                ty: dom,
+                                parts: &parts,
+                            },
+                        ))
+                    } else {
+                        Some(raw)
+                    }
+                } else {
+                    Some(raw)
+                }
+            }
             None => Some(eval_type_expr(exec, pt, &file, a.ty, &scope)?),
         },
         OwnedItemKind::TypeAlias { target, .. } => {
@@ -10188,7 +10271,7 @@ pub fn resolve_expr_to_decl(
         }
         OwnedExprKind::NFApplication(head, _) => resolve_expr_to_decl(pt, file, *head),
         OwnedExprKind::Projection(base, name) => {
-            // Module-qualified declaration path (e.g. `builtin.mem.transmute`, `meta.structs.tuple_append`):
+            // Module-qualified declaration path (e.g. `builtin.mem.transmute`, `builtin.bindings.tuple_concat`):
             // collect dotted identifier chain and walk `packages` -> `modules` -> `exports` first,
             // falling back to module/prelude export lookup.
             let mut segs: SmallVec<[&str; 4]> = SmallVec::new();

@@ -712,7 +712,6 @@ fn visit_flow_exprs(
             | ExprView::ObjectQuery { .. }
             | ExprView::TypeListIndex(_, _)
             | ExprView::ListConcat(_, _)
-            | ExprView::TupleAppend { .. }
             | ExprView::TypeHasField { .. }
             | ExprView::TypeFieldType { .. }
             | ExprView::StructFieldType { .. }
@@ -3985,7 +3984,6 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             | ExprView::ObjectQuery { .. }
             | ExprView::TypeListIndex(_, _)
             | ExprView::ListConcat(_, _)
-            | ExprView::TupleAppend { .. }
             | ExprView::TypeHasField { .. }
             | ExprView::TypeFieldType { .. }
             | ExprView::StructFieldType { .. }

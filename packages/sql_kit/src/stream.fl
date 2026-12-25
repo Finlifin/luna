@@ -80,9 +80,14 @@ fn view_field(comptime T: Type, row: *sqlite.Cursor, label: str) -> &row !SqlErr
     }
 }
 
-fn append_view(comptime F: Type, row: *sqlite.Cursor, label: str, prev: !SqlErr P) -> &(row, prev) !SqlErr meta.structs.TupleAppend(P, F) where P {
+fn append_view(
+    comptime F: Type,
+    row: *sqlite.Cursor,
+    label: str,
+    prev: !SqlErr Tuple<.Es = Es>,
+) -> &(row, prev) !SqlErr Tuple<.Es = Es ++ [F]> where Es: List<Type> {
     let values = prev!;
-    meta.structs.tuple_append(values, view_field(F, row, label)!)
+    values.append(view_field(F, row, label)!)
 }
 
 fn read_view(comptime T: Type, row: *sqlite.Cursor) -> &row !SqlErr T {

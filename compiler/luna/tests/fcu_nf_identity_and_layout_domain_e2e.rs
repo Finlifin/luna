@@ -37,9 +37,10 @@ fn check_source(name: &str, src: &str) -> (usize, String) {
     let dir = temp_case_dir(name);
     let src_path = dir.join("main.fl");
     fs::write(&src_path, src).expect("write source");
-    let report = check_path_fcu(&src_path, &sysroot_dir(), shared_cache_dir(), 2)
-        .expect("check_path_fcu should not panic");
-    (report.error_count, report.diagnostics.join("\n"))
+    match check_path_fcu(&src_path, &sysroot_dir(), shared_cache_dir(), 2) {
+        Ok(report) => (report.error_count, report.diagnostics.join("\n")),
+        Err(err) => (1, err),
+    }
 }
 
 fn assert_check_rejects(name: &str, src: &str, expected_substrings: &[&str]) {
@@ -950,4 +951,357 @@ fn main() -> i32 { accept(0) }
             &["[E2237]"],
         );
     }
+}
+
+// ── Stage 1: Builtin NF heads (`Pointer`, `Optional`, `ErrorQualified`),
+//    generic named variadic-pack NF patterns, `Tuple.append`/`concat`,
+//    and removal of `TypePatternView` / `TupleAppend` ─────────────────────────
+
+#[test]
+fn stage1_builtin_nf_heads_pointer_optional_error_qualified_e2e() {
+    let src = r#"
+enum ErrA { FailA }
+enum ErrB { FailB }
+
+effect tick() -> i32;
+
+pure comptime fn make_ptr(T: Type) -> Type = Pointer<T>;
+pure comptime fn make_opt(T: Type) -> Type = Optional<T>;
+pure comptime fn make_err(Es: meta.List<Type>, V: Type) -> Type = ErrorQualified<Es, V>;
+
+pure comptime fn peel_ptr(ty: Type) -> Type {
+    ty match {
+        Pointer<Pointee> => Pointee,
+        _ => void,
+    }
+}
+
+pure comptime fn peel_ptr_named(ty: Type) -> Type {
+    ty match {
+        Pointer<.T = Pointee> => Pointee,
+        _ => void,
+    }
+}
+
+pure comptime fn peel_ptr2(ty: Type) -> Type {
+    ty match {
+        Pointer<Pointer<Leaf>> => Leaf,
+        _ => void,
+    }
+}
+
+pure comptime fn peel_opt(ty: Type) -> Type {
+    ty match {
+        Optional<Inner> => Inner,
+        _ => void,
+    }
+}
+
+pure comptime fn peel_opt_named(ty: Type) -> Type {
+    ty match {
+        Optional<.T = Inner> => Inner,
+        _ => void,
+    }
+}
+
+pure comptime fn peel_opt2(ty: Type) -> Type {
+    ty match {
+        Optional<Optional<Leaf>> => Leaf,
+        _ => void,
+    }
+}
+
+pure comptime fn classify_err(ty: Type) -> Integer {
+    ty match {
+        ErrorQualified<[Only], V> => {
+            if Only == ErrA and V == i32 { 10 } else { 11 }
+        },
+        ErrorQualified<.Errors = Es, .Value = V> => {
+            Es.len() * 100 + if V == u64 { 1 } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+pure comptime fn matches_any_builtin_nf(ty: Type) -> bool {
+    ty match {
+        Pointer<_> => true,
+        Optional<_> => true,
+        ErrorQualified<_, _> => true,
+        _ => false,
+    }
+}
+
+const ok_ptr_id = (Pointer<i32> == *i32)
+    and (Pointer<*i32> == **i32)
+    and (Pointer<Pointer<u8>> == **u8)
+    and (make_ptr(i64) == *i64);
+
+const ok_ptr_peel = (peel_ptr(*i32) == i32)
+    and (peel_ptr(**i32) == *i32)
+    and (peel_ptr_named(*u16) == u16)
+    and (peel_ptr2(**u32) == u32)
+    and (peel_ptr2(*u32) == void)
+    and (peel_ptr(i32) == void)
+    and (peel_ptr(?i32) == void);
+
+const ok_opt_id = (Optional<i32> == ?i32)
+    and (Optional<?i32> == ??i32)
+    and (Optional<Optional<u8>> == ??u8)
+    and (make_opt(bool) == ?bool);
+
+const ok_opt_peel = (peel_opt(?i32) == i32)
+    and (peel_opt(??i32) == ?i32)
+    and (peel_opt_named(?u16) == u16)
+    and (peel_opt2(??u32) == u32)
+    and (peel_opt2(?u32) == void)
+    and (peel_opt(i32) == void)
+    and (peel_opt(*i32) == void);
+
+const ok_err_id = (ErrorQualified<[ErrA], i32> == !ErrA i32)
+    and (ErrorQualified<[ErrB, ErrA, ErrA], u64> == ![ErrA, ErrB] u64)
+    and (ErrorQualified<[], i32> == i32)
+    and (make_err([], i32) == i32)
+    and (make_err([ErrA], i32) == !ErrA i32);
+
+const ok_err_peel = (classify_err(!ErrA i32) == 10)
+    and (classify_err(![ErrB, ErrA] u64) == 201)
+    and (classify_err(![ErrA, ErrB, ErrA] u64) == 201)
+    and (classify_err(![] i32) == 0)
+    and (classify_err(ErrorQualified<[], i32>) == 0)
+    and (classify_err(i32) == 0);
+
+-- Non-destructured compound types (`#Eff T`, `fn(...) -> ...`, `%c ...`, runtime-dependent structs)
+-- must NOT match `Pointer`/`Optional`/`ErrorQualified`.
+struct DepBox where T, quote owner: lift *T {
+    val: T,
+}
+
+fn inline_classify(x: T) -> i32 where T {
+    let _ = x;
+    comptime {
+        T match {
+            Pointer<P> => Type.size_of(P).as(i32) + 100i32,
+            Optional<Inner> => Type.size_of(Inner).as(i32) + 200i32,
+            ErrorQualified<Es, V> => Type.size_of(V).as(i32) + Es.len().as(i32) * 300i32,
+            _ => 0i32,
+        }
+    }
+}
+
+const ok_non_match = (not matches_any_builtin_nf(#tick i32))
+    and (not matches_any_builtin_nf(fn(i32) -> i32))
+    and (not matches_any_builtin_nf(Tuple<i32, bool>))
+    and (not matches_any_builtin_nf(i32));
+
+fn main() -> i32 {
+    if not (ok_ptr_id
+        and ok_ptr_peel
+        and ok_opt_id
+        and ok_opt_peel
+        and ok_err_id
+        and ok_err_peel
+        and ok_non_match)
+    {
+        return 1i32;
+    }
+    let v = 7i32;
+    let dep = DepBox<i32, v.ref> { val: 7i32 };
+    if inline_classify(dep) != 0i32 { return 2i32; }
+    let clos = |a: i32| -> i32 { a + v };
+    if inline_classify(clos) != 0i32 { return 3i32; }
+    if inline_classify(v.ref) != 104i32 { return 4i32; }
+    let o: ?u16 = null;
+    if inline_classify(o) != 202i32 { return 5i32; }
+    42i32
+}
+"#;
+    assert_runs_same_at_o0_and_o2("stage1_builtin_nf_heads", src, 42);
+}
+
+#[test]
+fn stage1_generic_named_variadic_pack_nf_pattern_and_tuple_ops_e2e() {
+    let src = r#"
+pure comptime fn TaggedPack<Tag: Symbol, ...Items: meta.List<Type>> -> Type { i32 }
+
+pure comptime fn pack_info(ty: Type) -> Integer {
+    ty match {
+        TaggedPack<T, .Items = Xs> => {
+            let tag_bias = if T == .alpha { 1000 } else { 2000 };
+            tag_bias + Xs.len()
+        },
+        _ => -1,
+    }
+}
+
+pure comptime fn pack_arity_pos(ty: Type) -> Integer {
+    ty match {
+        TaggedPack<.alpha> => 10,
+        TaggedPack<.alpha, A> => if A == i32 { 20 } else { 21 },
+        TaggedPack<.alpha, A, B> => if A == i32 and B == bool { 30 } else { 31 },
+        _ => 0,
+    }
+}
+
+pure comptime fn pack_append_ty(ty: Type, Extra: Type) -> Type {
+    ty match {
+        TaggedPack<.Tag = T, .Items = Xs> => TaggedPack<T, .Items = Xs ++ [Extra]>,
+        _ => ty,
+    }
+}
+
+pure comptime fn tuple_pack_len(ty: Type) -> Integer {
+    ty match {
+        Tuple<.Es = OriginEs> => OriginEs.len(),
+        _ => -1,
+    }
+}
+
+pure comptime fn tuple_pos_distinction(ty: Type) -> Integer {
+    ty match {
+        Tuple<> => 0,
+        Tuple<A> => if A == i32 { 1 } else { 11 },
+        Tuple<A, B> => if A == i32 and B == bool { 2 } else { 12 },
+        Tuple<.Es = OriginEs> => 100 + OriginEs.len(),
+        _ => -1,
+    }
+}
+
+pure comptime fn tuple_append_ty(ty: Type, Extra: Type) -> Type {
+    ty match {
+        Tuple<.Es = OriginEs> => Tuple<.Es = OriginEs ++ [Extra]>,
+        _ => ty,
+    }
+}
+
+const ok_user_nf_named = (pack_info(TaggedPack<.alpha>) == 1000)
+    and (pack_info(TaggedPack<.alpha, i32>) == 1001)
+    and (pack_info(TaggedPack<.alpha, i32, bool>) == 1002)
+    and (pack_info(TaggedPack<.beta, u8, u16, u32>) == 2003)
+    and (pack_info(i32) == -1);
+
+const ok_user_nf_pos = (pack_arity_pos(TaggedPack<.alpha>) == 10)
+    and (pack_arity_pos(TaggedPack<.alpha, i32>) == 20)
+    and (pack_arity_pos(TaggedPack<.alpha, i32, bool>) == 30)
+    and (pack_arity_pos(TaggedPack<.alpha, i32, bool, u8>) == 0);
+
+const ok_user_nf_reconstruct =
+    pack_append_ty(TaggedPack<.alpha, i32>, bool) == TaggedPack<.alpha, i32, bool>;
+
+const ok_tuple_named = (tuple_pack_len(Tuple<>) == 0)
+    and (tuple_pack_len(Tuple<i32>) == 1)
+    and (tuple_pack_len(Tuple<i32, bool>) == 2)
+    and (tuple_pack_len(Tuple<u8, u16, u32>) == 3)
+    and (tuple_pack_len(i32) == -1);
+
+const ok_tuple_pos = (tuple_pos_distinction(Tuple<>) == 0)
+    and (tuple_pos_distinction(Tuple<i32>) == 1)
+    and (tuple_pos_distinction(Tuple<i32, bool>) == 2)
+    and (tuple_pos_distinction(Tuple<u8, u16, u32>) == 103);
+
+const ok_tuple_reconstruct =
+    tuple_append_ty(Tuple<i32>, bool) == Tuple<i32, bool>;
+
+-- Comptime tuple append & concat via `Tuple` inherent methods
+const ct_t0: Tuple<> = ();
+const ct_t1 = ct_t0.comptime_append(10i32);
+const ct_t2 = ct_t1.comptime_append(20i32);
+const ct_t3 = ct_t2.comptime_concat((12i32,));
+
+fn main() -> i32 {
+    if not (ok_user_nf_named
+        and ok_user_nf_pos
+        and ok_user_nf_reconstruct
+        and ok_tuple_named
+        and ok_tuple_pos
+        and ok_tuple_reconstruct)
+    {
+        return 1i32;
+    }
+
+    let (ca, cb, cc) = ct_t3;
+    if ca + cb + cc != 42i32 {
+        return 2i32;
+    }
+
+    -- Runtime tuple append & concat via `Tuple` inherent methods
+    let empty: Tuple<> = ();
+    let r1 = empty.append(7i32);
+    let r2 = r1.append(true);
+    let r3 = r2.concat((35i32,));
+    let (x, flag, y) = r3;
+    if flag and (x + y == 42i32) {
+        42i32
+    } else {
+        3i32
+    }
+}
+"#;
+    assert_runs_same_at_o0_and_o2("stage1_variadic_pack_nf_and_tuple_ops", src, 42);
+}
+
+#[test]
+fn stage1_removed_type_pattern_view_and_tuple_append_rejected() {
+    assert_check_rejects(
+        "reject_type_pattern_view_import",
+        r#"
+use meta.patterns.TypePatternView;
+fn main() -> i32 = 0i32;
+"#,
+        &["meta.patterns"],
+    );
+    assert_check_rejects(
+        "reject_meta_structs_tuple_append_type",
+        r#"
+typealias Bad = meta.structs.TupleAppend(Tuple<i32>, bool);
+fn main() -> i32 = 0i32;
+"#,
+        &["TupleAppend"],
+    );
+    assert_check_rejects(
+        "reject_meta_structs_tuple_append_fn",
+        r#"
+fn main() -> i32 {
+    let _ = meta.structs.tuple_append((), 1i32);
+    0i32
+}
+"#,
+        &["tuple_append"],
+    );
+    assert_check_rejects(
+        "reject_meta_structs_comptime_tuple_append_fn",
+        r#"
+const bad = meta.structs.comptime_tuple_append((), 1i32);
+fn main() -> i32 = 0i32;
+"#,
+        &["comptime_tuple_append"],
+    );
+    assert_check_rejects(
+        "reject_pointer_nf_wrong_arity",
+        r#"
+pure comptime fn bad(ty: Type) -> Integer {
+    ty match {
+        Pointer<A, B> => 1,
+        _ => 0,
+    }
+}
+const r = bad(*i32);
+fn main() -> i32 = 0i32;
+"#,
+        &["Pointer"],
+    );
+    assert_check_rejects(
+        "reject_pointer_nf_unknown_named_arg",
+        r#"
+pure comptime fn bad(ty: Type) -> Integer {
+    ty match {
+        Pointer<.NoSuch = A> => 1,
+        _ => 0,
+    }
+}
+const r = bad(*i32);
+fn main() -> i32 = 0i32;
+"#,
+        &["NoSuch"],
+    );
 }

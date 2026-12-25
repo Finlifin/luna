@@ -7,8 +7,8 @@
 //! - `ErrorResult` flattens nested error rows, deduplicates, sorts in canonical
 //!   thread-independent order, and collapses empty rows to `result`.
 //! - `ContextualClosure` collapses empty closure contexts to `signature`.
-//! - `FieldType` reduces closed `Record` + `ValSymbol` directly; `TupleAppend` reduces
-//!   closed `Tuple` directly.
+//! - `FieldType` reduces closed `Record` + `ValSymbol` directly; `ValListConcat` flattens
+//!   nested list concatenations of the same list type.
 //! - `ValIntI32` vs `ValIntBig` picks zero-extra `ValIntI32` whenever a value fits in `i32`,
 //!   strips leading zero limbs, and normalizes `-0` to `+0`.
 //! - `ValBitVec` masks high padding bits above `width` to zero.
@@ -568,10 +568,6 @@ pub enum TermKey<'a> {
         variant: TermId,
         field: TermId,
     },
-    TupleAppend {
-        tuple: TermId,
-        element: TermId,
-    },
     AssociatedType {
         interface: DeclId,
         member: DeclId,
@@ -782,10 +778,6 @@ pub enum TermData {
         subject: TermId,
         variant: TermId,
         field: TermId,
-    },
-    TupleAppend {
-        tuple: TermId,
-        element: TermId,
     },
     AssociatedType {
         interface: DeclId,

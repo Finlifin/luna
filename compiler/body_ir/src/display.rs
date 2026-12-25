@@ -1845,9 +1845,6 @@ fn fmt_expr(
         }
         ExprView::TypeListIndex(l, i) => fmt_bin_op("type-list-index", l, i, b, pool, decls, f),
         ExprView::ListConcat(l, r) => fmt_bin_op("list-concat", l, r, b, pool, decls, f),
-        ExprView::TupleAppend { tuple, element } => {
-            fmt_bin_op("tuple-append", tuple, element, b, pool, decls, f)
-        }
         ExprView::TypeHasField { subject, field } => {
             fmt_bin_op("type-has-field", subject, field, b, pool, decls, f)
         }

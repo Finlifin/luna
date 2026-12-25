@@ -398,7 +398,7 @@ impl Parser<'_> {
                     // 钻石模式调用
                     let nodes = p.try_multi_with_bracket(
                         &[Rule::comma("type pattern argument", move |p| {
-                            let named = p.try_property_pattern(option)?;
+                            let named = p.try_named_type_pattern_arg(option)?;
                             if named != 0 {
                                 Ok(named)
                             } else {
@@ -758,8 +758,7 @@ impl Parser<'_> {
     /// 尝试解析从表达式构建的模式 `<expr>` 或 `< expr >`
     fn try_pattern_from_expr(&mut self) -> ParseResult {
         self.scoped(|p| {
-            if !p.eat_token(TokenKind::SeparatedLt(OpPostfix::EMPTY))
-                && !p.eat_token(TokenKind::Lt)
+            if !p.eat_token(TokenKind::SeparatedLt(OpPostfix::EMPTY)) && !p.eat_token(TokenKind::Lt)
             {
                 return Ok(0);
             }
@@ -777,8 +776,7 @@ impl Parser<'_> {
                 node => node,
             };
 
-            if !p.eat_token(TokenKind::SeparatedGt(OpPostfix::EMPTY))
-                && !p.eat_token(TokenKind::Gt)
+            if !p.eat_token(TokenKind::SeparatedGt(OpPostfix::EMPTY)) && !p.eat_token(TokenKind::Gt)
             {
                 return Err(ParseError::invalid_syntax(
                     "Expected `>` after expression".to_string(),
@@ -830,6 +828,44 @@ impl Parser<'_> {
                 p.try_symbol()
             }
         })
+    }
+
+    /// Parses a named type-pattern argument: `.name = pattern` (Flurry named clause syntax)
+    /// or `name: pattern` (property pattern syntax).
+    fn try_named_type_pattern_arg(&mut self, option: PatternOption) -> ParseResult {
+        if self.peek(&[TokenKind::Dot, TokenKind::Id, TokenKind::Eq]) {
+            return self.scoped(|p| {
+                p.eat_tokens(1); // consume `.`
+                let id = match p.try_id()? {
+                    0 => {
+                        return Err(ParseError::invalid_syntax(
+                            "Expected an identifier after `.`".to_string(),
+                            p.peek_next_token().kind,
+                            p.next_token_span(),
+                        ));
+                    }
+                    node => node,
+                };
+                p.eat_tokens(1); // consume `=`
+                let pattern = match p.try_pattern_with_option(option)? {
+                    0 => {
+                        return Err(ParseError::invalid_syntax(
+                            "Expected a pattern after `=`".to_string(),
+                            p.peek_next_token().kind,
+                            p.next_token_span(),
+                        ));
+                    }
+                    node => node,
+                };
+                Ok(
+                    NodeBuilder::new(NodeKind::PropertyPattern, p.current_span())
+                        .add_single_child(id)
+                        .add_single_child(pattern)
+                        .build(&mut p.ast),
+                )
+            });
+        }
+        self.try_property_pattern(option)
     }
 
     /// 尝试解析属性模式 (id: pattern)

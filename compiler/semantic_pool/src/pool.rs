@@ -687,7 +687,6 @@ impl SemanticPool {
             | RawTag::RECORD
             | RawTag::FIELD_TYPE
             | RawTag::VARIANT_FIELD_TYPE
-            | RawTag::TUPLE_APPEND
             | RawTag::ASSOCIATED_TYPE
             | RawTag::ASSOCIATED_TYPE_CALL
             | RawTag::CODE_EXPR
@@ -1007,13 +1006,6 @@ impl SemanticPool {
                     subject: rt(w[0]),
                     variant: rt(w[1]),
                     field: rt(w[2]),
-                }
-            }
-            RawTag::TUPLE_APPEND => {
-                let w = self.read_term_extra_exact(id, data, 2);
-                TermData::TupleAppend {
-                    tuple: rt(w[0]),
-                    element: rt(w[1]),
                 }
             }
             RawTag::ASSOCIATED_TYPE => {
@@ -1780,12 +1772,68 @@ impl SemanticPool {
                     }
                 }
             }
-            TermKey::TupleAppend { tuple, element } => {
-                if self.raw_tag(tuple) == RawTag::TUPLE {
-                    if let TermData::Tuple(mut items) = self.view(tuple) {
-                        items.push(element);
-                        return self.intern_term(tid, &TermKey::Tuple(&items));
+            TermKey::ValListConcat { ty, parts } if ty != TermId::ANY_TYPE => {
+                // An untyped list literal (`ty == ANY_TYPE`, e.g. `[E]` substituted into
+                // `As ++ Bs` of type `List<Type>`) can never be a single element of a
+                // list whose element type is a concrete non-`Any` primitive (like `Type`,
+                // `Symbol`, `Integer`), so flatten it alongside same-typed sub-lists.
+                let flatten_untyped = match self.view(ty) {
+                    TermData::NormalForm { args, .. } if args.len() == 1 => {
+                        matches!(
+                            self.view(args[0]),
+                            TermData::Primitive(p) if p != crate::Primitive::Object
+                        )
                     }
+                    _ => false,
+                };
+                let needs_flatten = parts.iter().any(|&p| {
+                    matches!(
+                        self.view(p),
+                        TermData::ValListConcat { ty: p_ty, .. }
+                            if p_ty == ty || (flatten_untyped && p_ty == TermId::ANY_TYPE)
+                    )
+                });
+                if needs_flatten {
+                    let mut flat: SmallVec<[TermId; 8]> = SmallVec::with_capacity(parts.len());
+                    fn flatten_same_ty(
+                        pool: &SemanticPool,
+                        list_ty: TermId,
+                        flatten_untyped: bool,
+                        items: &[TermId],
+                        out: &mut SmallVec<[TermId; 8]>,
+                        depth: u32,
+                    ) {
+                        for &p in items {
+                            if depth < 16
+                                && let TermData::ValListConcat {
+                                    ty: p_ty,
+                                    parts: sub,
+                                } = pool.view(p)
+                                && (p_ty == list_ty
+                                    || (flatten_untyped && p_ty == TermId::ANY_TYPE))
+                            {
+                                flatten_same_ty(
+                                    pool,
+                                    list_ty,
+                                    flatten_untyped,
+                                    &sub,
+                                    out,
+                                    depth + 1,
+                                );
+                            } else {
+                                out.push(p);
+                            }
+                        }
+                    }
+                    flatten_same_ty(self, ty, flatten_untyped, parts, &mut flat, 0);
+                    let mut extra: SmallVec<[u32; 16]> = SmallVec::new();
+                    let mut h = StableHasher::new(domains::TERM);
+                    let (tag, inline_data) = self.encode_term_key(
+                        &TermKey::ValListConcat { ty, parts: &flat },
+                        &mut extra,
+                        &mut h,
+                    );
+                    return self.intern_encoded(tid, tag, inline_data, &extra, h.finish());
                 }
             }
             TermKey::ValIntBig { negative, limbs } => {
@@ -1816,14 +1864,31 @@ impl SemanticPool {
         errors: &[TermId],
         mut result: TermId,
     ) -> TermId {
-        let mut flat: SmallVec<[TermId; 8]> = SmallVec::from_slice(errors);
+        let mut flat: SmallVec<[TermId; 8]> = SmallVec::with_capacity(errors.len());
+        fn push_err_items(
+            pool: &SemanticPool,
+            items: &[TermId],
+            out: &mut SmallVec<[TermId; 8]>,
+            depth: u32,
+        ) {
+            for &e in items {
+                if depth < 16
+                    && let TermData::ValListConcat { parts, .. } = pool.view(e)
+                {
+                    push_err_items(pool, &parts, out, depth + 1);
+                } else {
+                    out.push(e);
+                }
+            }
+        }
+        push_err_items(self, errors, &mut flat, 0);
         while self.raw_tag(result) == RawTag::ERROR_RESULT {
             if let TermData::ErrorResult {
                 errors: inner_errs,
                 result: inner_res,
             } = self.view(result)
             {
-                flat.extend_from_slice(&inner_errs);
+                push_err_items(self, &inner_errs, &mut flat, 0);
                 result = inner_res;
             } else {
                 break;
@@ -1858,6 +1923,9 @@ impl SemanticPool {
         errors: TermId,
         mut result: TermId,
     ) -> TermId {
+        if let TermData::ValListConcat { parts, .. } = self.view(errors) {
+            return self.intern_error_result_canonical(tid, &parts, result);
+        }
         // Lift known outer `ErrorResult` layers above `DeferredErrorResult`.
         let mut lifted: SmallVec<[TermId; 4]> = SmallVec::new();
         while self.raw_tag(result) == RawTag::ERROR_RESULT {
@@ -2301,14 +2369,6 @@ impl SemanticPool {
                 extra.push(variant.0);
                 extra.push(field.0);
                 (RawTag::VARIANT_FIELD_TYPE, 0)
-            }
-            TermKey::TupleAppend { tuple, element } => {
-                h.write_u8(RawTag::TUPLE_APPEND.0);
-                h.write_u64(self.stable_hash(tuple));
-                h.write_u64(self.stable_hash(element));
-                extra.push(tuple.0);
-                extra.push(element.0);
-                (RawTag::TUPLE_APPEND, 0)
             }
             TermKey::AssociatedType {
                 interface,
@@ -2846,7 +2906,6 @@ impl SemanticPool {
             | RawTag::DEFERRED_ERROR_RESULT
             | RawTag::CONTEXTUAL_CLOSURE
             | RawTag::FIELD_TYPE
-            | RawTag::TUPLE_APPEND
             | RawTag::RUNTIME_FIELD
             | RawTag::VAL_FLOAT64
             | RawTag::VAL_OPT_SOME
@@ -3113,14 +3172,6 @@ impl SemanticPool {
                     subject: *subject,
                     variant: *variant,
                     field: *field,
-                },
-                extra,
-                h,
-            ),
-            TermData::TupleAppend { tuple, element } => self.encode_term_key(
-                &TermKey::TupleAppend {
-                    tuple: *tuple,
-                    element: *element,
                 },
                 extra,
                 h,
@@ -3518,13 +3569,6 @@ impl SemanticPool {
                     subject: *subject,
                     variant: *variant,
                     field: *field,
-                },
-            ),
-            TermData::TupleAppend { tuple, element } => self.intern_term(
-                tid,
-                &TermKey::TupleAppend {
-                    tuple: *tuple,
-                    element: *element,
                 },
             ),
             TermData::AssociatedType {

@@ -1934,17 +1934,6 @@ impl<'a> UnitLowerer<'a> {
                 if norm_args.len() == 2
                     && decl_path
                         .as_deref()
-                        .is_some_and(|p| p == "meta.TupleAppend" || p.ends_with(".TupleAppend"))
-                {
-                    if let Some(reduced) =
-                        reduce_tuple_append(self.fcu, self.tid, norm_args[0], norm_args[1])
-                    {
-                        return reduced;
-                    }
-                }
-                if norm_args.len() == 2
-                    && decl_path
-                        .as_deref()
                         .is_some_and(|p| p == "meta.FieldType" || p.ends_with(".FieldType"))
                 {
                     if let Some(reduced) =
@@ -1977,24 +1966,6 @@ impl<'a> UnitLowerer<'a> {
                             ty,
                             type_args: &ta_vec,
                             args: &norm_args,
-                        },
-                    )
-                } else {
-                    term
-                }
-            }
-            TermData::TupleAppend { tuple, element } => {
-                let t_n = self.normalize_field_types(tuple, depth + 1);
-                let e_n = self.normalize_field_types(element, depth + 1);
-                if let Some(reduced) = reduce_tuple_append(self.fcu, self.tid, t_n, e_n) {
-                    return reduced;
-                }
-                if t_n != tuple || e_n != element {
-                    pool.intern_term(
-                        self.tid,
-                        &TermKey::TupleAppend {
-                            tuple: t_n,
-                            element: e_n,
                         },
                     )
                 } else {
@@ -4807,10 +4778,6 @@ impl<'a> UnitLowerer<'a> {
                     || self.term_has_runtime_hole(variant, depth + 1)
                     || self.term_has_runtime_hole(field, depth + 1)
             }
-            TermData::TupleAppend { tuple, element } => {
-                self.term_has_runtime_hole(tuple, depth + 1)
-                    || self.term_has_runtime_hole(element, depth + 1)
-            }
             TermData::AssociatedType { subject, args, .. } => {
                 self.term_has_runtime_hole(subject, depth + 1)
                     || args
@@ -6350,7 +6317,7 @@ impl<'a> UnitLowerer<'a> {
                     }
                 }
                 // Lower named runtime builtin intrinsics (`BUILTIN_OP_FAMILY_ID = 0x4249_4C54`),
-                // e.g. `.field_ptr'builtin`, `.field_value'builtin`, `.tuple_append'builtin`,
+                // e.g. `.field_ptr'builtin`, `.field_value'builtin`, `.tuple_concat'builtin`,
                 // `.construct_struct'builtin`, `.construct_enum'builtin`, `.enum_variant_field_ptr'builtin`.
                 if family == DeclId(0x4249_4C54) {
                     let bname = self.fcu.pool.sym_str(fcu::SymId(variant));
@@ -6428,13 +6395,13 @@ impl<'a> UnitLowerer<'a> {
                                 ));
                             }
                         }
-                    } else if bname == "tuple_append" {
+                    } else if bname == "tuple_concat" {
                         let mut inp_it = inputs.iter();
-                        if let (Some(tup_e), Some(elem_e)) = (inp_it.next(), inp_it.next()) {
-                            let tup_v = self.lower_expr(tup_e)?;
-                            let elem_v = self.lower_expr(elem_e)?;
-                            let mut items = self.unpack_tuple_value(tup_v, span);
-                            items.push(elem_v);
+                        if let (Some(lhs_e), Some(rhs_e)) = (inp_it.next(), inp_it.next()) {
+                            let lhs_v = self.lower_expr(lhs_e)?;
+                            let rhs_v = self.lower_expr(rhs_e)?;
+                            let mut items = self.unpack_tuple_value(lhs_v, span);
+                            items.extend(self.unpack_tuple_value(rhs_v, span));
                             let item_tys: SmallVec<[TermId; 8]> = items
                                 .iter()
                                 .map(|it| self.unit.tys[it.index()].core)
@@ -10826,37 +10793,6 @@ fn reduce_variant_field_type(
         cursor += field_count * 2;
     }
     None
-}
-
-fn reduce_tuple_append(
-    fcu: &Fcu,
-    tid: ThreadId,
-    tuple_ty: TermId,
-    elem_ty: TermId,
-) -> Option<TermId> {
-    let pool = &fcu.pool;
-    if tuple_ty == TermId::VOID {
-        return Some(pool.intern_term(tid, &TermKey::Tuple(&[elem_ty])));
-    }
-    match pool.view(tuple_ty) {
-        TermData::Tuple(mut items) => {
-            items.push(elem_ty);
-            Some(pool.intern_term(tid, &TermKey::Tuple(&items)))
-        }
-        TermData::NormalForm { head, args, .. }
-            if classify_builtin_nf_head(fcu, head) == Some(BuiltinNfLayoutKind::Tuple) =>
-        {
-            let mut items: SmallVec<[TermId; 8]> = SmallVec::new();
-            if args.len() == 1 {
-                flatten_tuple_list_arg(pool, args[0], &mut items, 0);
-            } else {
-                items.extend(args.into_iter());
-            }
-            items.push(elem_ty);
-            Some(pool.intern_term(tid, &TermKey::Tuple(&items)))
-        }
-        _ => None,
-    }
 }
 
 fn flatten_tuple_list_arg(

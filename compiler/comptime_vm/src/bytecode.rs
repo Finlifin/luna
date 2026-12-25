@@ -114,8 +114,6 @@ pub mod bc_op {
 
     pub const LIST_INDEX: u8 = 0x26;
 
-    pub const TUPLE_APPEND: u8 = 0x27;
-
     pub const BIT_AND: u8 = 0x28;
 
     pub const BIT_OR: u8 = 0x29;
@@ -1800,10 +1798,6 @@ impl<'a> BcCompiler<'a> {
                 let (lr, rr) = self.compile_pair(l, r, dst, expr)?;
                 let (mode, imm) = self.push_desc(&[u32::from(rr), ty.0])?;
                 self.emit_a(bc_op::LIST_CONCAT, mode, dst, lr, imm, expr);
-            }
-            ExprView::TupleAppend { tuple, element } => {
-                let (tr, er) = self.compile_pair(tuple, element, dst, expr)?;
-                self.emit_r(bc_op::TUPLE_APPEND, dst, tr, er, 0, expr);
             }
             ExprView::TypeHasField { subject, field } => {
                 let (sr, fr) = self.compile_pair(subject, field, dst, expr)?;

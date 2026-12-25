@@ -6,7 +6,7 @@
 //!    params, env_params, return_ty, error_row, effect_row, locals, instruction types, match plans,
 //!    or folded constants.
 //! 2. **Zero pending comptime computations**: rejects `ComptimeCall`, `DeferredErrorResult`,
-//!    `FieldType`, `VariantFieldType`, `TupleAppend`, `AssociatedType`, `AssociatedValue`,
+//!    `FieldType`, `VariantFieldType`, `AssociatedType`, `AssociatedValue`,
 //!    `AssociatedTypeCall`, `CodeExpr`, `CodePattern`, and `ValListConcat`. Legitimate closed
 //!    `NormalForm` heads ARE preserved and validated recursively on their arguments!
 //! 3. **Zero dangling runtime environments**: every `RuntimeAtom` inside every `RuntimeEnvId` must
@@ -1145,13 +1145,6 @@ impl<'a> VerifyCtx<'a> {
                     .push(IirVerifyError::PendingComptimeComputation {
                         location: location.to_string(),
                         kind: "VariantFieldType",
-                    });
-            }
-            TermData::TupleAppend { .. } => {
-                self.errors
-                    .push(IirVerifyError::PendingComptimeComputation {
-                        location: location.to_string(),
-                        kind: "TupleAppend",
                     });
             }
             TermData::AssociatedType { .. } => {
@@ -3633,9 +3626,13 @@ mod capturing_tests {
         let body_ir = b.finish(unit_lit);
         let sum = summary_with_flags(&fcu, VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED));
         let mut pt = fcu.per_thread(tid);
-        let base_unit =
-            lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body_ir.as_ref(), &sum)
-                .expect("lower base unit");
+        let base_unit = lower_mono_unit(
+            &mut pt,
+            MonoKey::monomorphic(fn_decl),
+            body_ir.as_ref(),
+            &sum,
+        )
+        .expect("lower base unit");
 
         // 1. Match arm with PatView::Then containing an unhandled EffectRequest.
         let mut unit = base_unit.clone();
@@ -3805,9 +3802,13 @@ mod capturing_tests {
                 sp(0, 7),
             );
             let body_ir = b.finish(eq_e);
-            let unit =
-                lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body_ir.as_ref(), &sum)
-                    .expect("lower borrowed field cmp");
+            let unit = lower_mono_unit(
+                &mut pt,
+                MonoKey::monomorphic(fn_decl),
+                body_ir.as_ref(),
+                &sum,
+            )
+            .expect("lower borrowed field cmp");
             let cleanup_count = unit
                 .ops
                 .iter()
@@ -3846,9 +3847,13 @@ mod capturing_tests {
                 sp(0, 8),
             );
             let body_ir = b.finish(eq_e);
-            let unit =
-                lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body_ir.as_ref(), &sum)
-                    .expect("lower ptr read cmp");
+            let unit = lower_mono_unit(
+                &mut pt,
+                MonoKey::monomorphic(fn_decl),
+                body_ir.as_ref(),
+                &sum,
+            )
+            .expect("lower ptr read cmp");
             let cleanup_count = unit
                 .ops
                 .iter()
@@ -3877,8 +3882,7 @@ mod capturing_tests {
                 0,
             ));
             let c_e = b.emit_local(c_loc, TypeRef::from_closed(cont_ty), sp(0, 1));
-            let opt_e =
-                b.emit_optional_present(c_e, TypeRef::from_closed(opt_cont_ty), sp(0, 2));
+            let opt_e = b.emit_optional_present(c_e, TypeRef::from_closed(opt_cont_ty), sp(0, 2));
             let null_e = b.emit_optional_absent(TypeRef::from_closed(opt_cont_ty), sp(3, 7));
             let eq_e = b.emit_binary(
                 body_ir::RawOp::SCALAR_EQ,
@@ -3888,9 +3892,13 @@ mod capturing_tests {
                 sp(0, 7),
             );
             let body_ir = b.finish(eq_e);
-            let unit =
-                lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body_ir.as_ref(), &sum)
-                    .expect("lower rvalue temp cmp");
+            let unit = lower_mono_unit(
+                &mut pt,
+                MonoKey::monomorphic(fn_decl),
+                body_ir.as_ref(),
+                &sum,
+            )
+            .expect("lower rvalue temp cmp");
             let cleanup_count = unit
                 .ops
                 .iter()

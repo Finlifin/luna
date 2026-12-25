@@ -49,8 +49,8 @@ use crate::val_ops::{
     eval_bit_window_val, eval_error_convert_val, eval_field_read_val, eval_float_binary_val,
     eval_float_neg_val, eval_int_binary_val, eval_int_neg_val, eval_list_concat_val,
     eval_named_field_read_val, eval_optional_absent_val, eval_optional_present_val,
-    eval_scalar_cmp_val, eval_scalar_eq_val, eval_tuple_append_val, eval_type_list_index_val,
-    eval_unary_conv_val, nominal_decl_of, read_usize_val, try_read_bitvec_val,
+    eval_scalar_cmp_val, eval_scalar_eq_val, eval_type_list_index_val, eval_unary_conv_val,
+    nominal_decl_of, read_usize_val, try_read_bitvec_val,
 };
 use crate::value::{ComptimeVal, SlotRefId, VmVal};
 use crate::world::ComptimeHost;
@@ -3026,12 +3026,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     args.push(self.eval_nf_arg(body, a)?);
                 }
                 let canon_args = self.canonicalize_variadic_nf_args(head, &args);
-                Ok(EvalFlow::Value(VmVal::term(eval_normal_form_type(
-                    self.pool(),
-                    tid,
-                    head,
-                    &canon_args,
-                ))))
+                Ok(EvalFlow::Value(VmVal::term(
+                    self.eval_normal_form_with_role(head, &canon_args),
+                )))
             }
             ExprView::ApplyNormalForm {
                 callee,
@@ -3085,15 +3082,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             .ensure_decl_meta(decl)
             .map(|m| m.kind == fcu::DeclKind::NormalFormHead)
             .unwrap_or(false)
-            || self.host.normal_form_role(decl).is_some();
+            || self.effective_nf_role(decl).is_some();
         if is_nf {
             let final_args = self.canonicalize_variadic_nf_args(decl, raw_args);
-            return Ok(VmVal::term(eval_normal_form_type(
-                self.pool(),
-                tid,
-                decl,
-                &final_args,
-            )));
+            return Ok(VmVal::term(
+                self.eval_normal_form_with_role(decl, &final_args),
+            ));
         }
         let has_ordinary_params = self.host.ensure_decl_sig(decl).is_ok_and(|sig| {
             let mut cur = sig.sig;
@@ -3125,6 +3119,108 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
         let vm_args: SmallVec<[VmVal; 8]> = raw_args.iter().copied().map(VmVal::term).collect();
         self.call_decl_val(decl, &vm_args)
+    }
+
+    pub(crate) fn effective_nf_role(
+        &mut self,
+        head: DeclId,
+    ) -> Option<semantic_pool::NormalFormRole> {
+        if let Some(role) = self.host.normal_form_role(head) {
+            return Some(role);
+        }
+        let fcu = self.host.fcu()?;
+        if fcu.protocols.tuple_nf_decl == Some(head) {
+            Some(semantic_pool::NormalFormRole::Tuple)
+        } else if fcu.protocols.list_nf_decl == Some(head) {
+            Some(semantic_pool::NormalFormRole::List)
+        } else if fcu.protocols.array_nf_decl == Some(head) {
+            Some(semantic_pool::NormalFormRole::Array)
+        } else if fcu.protocols.pointer_nf_decl == Some(head) {
+            Some(semantic_pool::NormalFormRole::Pointer)
+        } else if fcu.protocols.optional_nf_decl == Some(head) {
+            Some(semantic_pool::NormalFormRole::Optional)
+        } else if fcu.protocols.error_qualified_nf_decl == Some(head) {
+            Some(semantic_pool::NormalFormRole::ErrorQualified)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn list_of_type_term(&self, tid: semantic_pool::ThreadId) -> TermId {
+        self.host
+            .fcu()
+            .and_then(|f| f.protocols.list_nf_decl)
+            .map(|list_decl| {
+                self.host.pool().intern_term(
+                    tid,
+                    &TermKey::NormalForm {
+                        head: list_decl,
+                        sort: semantic_pool::Sort::Type,
+                        args: &[TermId::TYPE],
+                    },
+                )
+            })
+            .unwrap_or(TermId::ANY_TYPE)
+    }
+
+    pub(crate) fn eval_normal_form_with_role(
+        &mut self,
+        head: DeclId,
+        canon_args: &[TermId],
+    ) -> TermId {
+        let tid = self.host.tid();
+        match self.effective_nf_role(head) {
+            Some(semantic_pool::NormalFormRole::Pointer) if canon_args.len() == 1 => self
+                .pool()
+                .intern_term(tid, &TermKey::Pointer(canon_args[0])),
+            Some(semantic_pool::NormalFormRole::Optional) if canon_args.len() == 1 => self
+                .pool()
+                .intern_term(tid, &TermKey::Optional(canon_args[0])),
+            Some(semantic_pool::NormalFormRole::ErrorQualified) if canon_args.len() == 2 => {
+                let mut errs: SmallVec<[TermId; 8]> = SmallVec::new();
+                fn collect_errs(
+                    pool: &SemanticPool,
+                    term: TermId,
+                    out: &mut SmallVec<[TermId; 8]>,
+                    depth: u32,
+                ) {
+                    if depth > 16 || term == TermId::VOID || term == TermId::TY_EMPTY_TUPLE {
+                        return;
+                    }
+                    match pool.view(term) {
+                        TermData::ValListConcat { parts, .. } => {
+                            for p in parts {
+                                collect_errs(pool, p, out, depth + 1);
+                            }
+                        }
+                        TermData::ValNominal {
+                            variant: None,
+                            fields,
+                            ..
+                        } => {
+                            for f in fields {
+                                collect_errs(pool, f, out, depth + 1);
+                            }
+                        }
+                        TermData::ValTuple(elems) | TermData::Tuple(elems) => {
+                            for e in elems {
+                                collect_errs(pool, e, out, depth + 1);
+                            }
+                        }
+                        _ => out.push(term),
+                    }
+                }
+                collect_errs(self.pool(), canon_args[0], &mut errs, 0);
+                self.pool().intern_term(
+                    tid,
+                    &TermKey::ErrorResult {
+                        errors: &errs,
+                        result: canon_args[1],
+                    },
+                )
+            }
+            _ => eval_normal_form_type(self.pool(), tid, head, canon_args),
+        }
     }
 
     /// Canonicalize variadic collector arguments of any `NormalFormFunction` (e.g.
@@ -3393,20 +3489,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     l,
                     r,
                     ty,
-                )?))
-            }
-            ExprView::TupleAppend { tuple, element } => {
-                let (t, e) = match self.eval_pair_vals(body, tuple, element)? {
-                    Ok(p) => p,
-                    Err(flow) => return Ok(flow),
-                };
-                let pool = self.host.pool();
-                Ok(EvalFlow::Value(eval_tuple_append_val(
-                    &mut self.arena,
-                    pool,
-                    tid,
-                    t,
-                    e,
                 )?))
             }
             ExprView::TypeHasField { subject, field } => {
@@ -5973,86 +6055,22 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     },
                 ))
             }
-            "tuple_append_type" => {
+            "tuple_concat" => {
                 if args.len() < 2 {
-                    return Ok(TermId::ANY_TYPE);
+                    return Ok(TermId::VAL_UNIT);
                 }
-                let tup = args[0];
-                let elem = args[1];
-                match self.pool().view(tup) {
-                    TermData::NormalForm {
-                        head,
-                        sort,
-                        args: targs,
-                    } => {
-                        let targs_vec: SmallVec<[TermId; 4]> = targs.into_iter().collect();
-                        if targs_vec.len() == 1 {
-                            match self.pool().view(targs_vec[0]) {
-                                TermData::ValListConcat { ty, parts } => {
-                                    let mut next: SmallVec<[TermId; 8]> =
-                                        parts.into_iter().collect();
-                                    next.push(elem);
-                                    let next_list = self.pool().intern_term(
-                                        tid,
-                                        &TermKey::ValListConcat { ty, parts: &next },
-                                    );
-                                    return Ok(self.pool().intern_term(
-                                        tid,
-                                        &TermKey::NormalForm {
-                                            head,
-                                            sort,
-                                            args: &[next_list],
-                                        },
-                                    ));
-                                }
-                                TermData::ValNominal {
-                                    ty,
-                                    variant,
-                                    fields,
-                                } => {
-                                    let mut next: SmallVec<[TermId; 8]> =
-                                        fields.into_iter().collect();
-                                    next.push(elem);
-                                    let next_list = self.pool().intern_term(
-                                        tid,
-                                        &TermKey::ValNominal {
-                                            ty,
-                                            variant,
-                                            fields: &next,
-                                        },
-                                    );
-                                    return Ok(self.pool().intern_term(
-                                        tid,
-                                        &TermKey::NormalForm {
-                                            head,
-                                            sort,
-                                            args: &[next_list],
-                                        },
-                                    ));
-                                }
-                                _ => {}
-                            }
-                        }
-                        Ok(self.pool().intern_term(
-                            tid,
-                            &TermKey::TupleAppend {
-                                tuple: tup,
-                                element: elem,
-                            },
-                        ))
+                let mut combined: SmallVec<[TermId; 8]> = SmallVec::new();
+                for &t in &args[..2] {
+                    match self.pool().view(t) {
+                        TermData::ValUnit => {}
+                        TermData::ValTuple(elems) => combined.extend(elems),
+                        _ => combined.push(t),
                     }
-                    TermData::Tuple(elems) => {
-                        let mut next: SmallVec<[TermId; 8]> = elems.into_iter().collect();
-                        next.push(elem);
-                        Ok(self.pool().intern_term(tid, &TermKey::Tuple(&next)))
-                    }
-                    _ => Ok(self.pool().intern_term(
-                        tid,
-                        &TermKey::TupleAppend {
-                            tuple: tup,
-                            element: elem,
-                        },
-                    )),
+                }
+                if combined.is_empty() {
+                    Ok(TermId::VAL_UNIT)
+                } else {
+                    Ok(self.pool().intern_term(tid, &TermKey::ValTuple(&combined)))
                 }
             }
             "try_integer_convert" => {
@@ -9509,6 +9527,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     TermData::Tuple(it) if it.len() == f_pats.len() => {
                         Some(it.into_iter().collect())
                     }
+                    TermData::ValListConcat { parts, .. } if parts.len() == f_pats.len() => {
+                        Some(parts.into_iter().collect())
+                    }
+                    TermData::ValTuple(it) if it.len() == f_pats.len() => {
+                        Some(it.into_iter().collect())
+                    }
+                    TermData::ValNominal {
+                        variant: None,
+                        fields,
+                        ..
+                    } if fields.len() == f_pats.len() => Some(fields.into_iter().collect()),
                     _ => None,
                 };
                 let Some(items) = items else {
@@ -9553,22 +9582,72 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 arguments: arg_pats,
             } => {
                 let a_pats: SmallVec<[body_ir::PatId; 8]> = arg_pats.iter().collect();
-                let nf_role = self.host.normal_form_role(head);
+                let nf_role = self.effective_nf_role(head);
                 let head_is_tuple = nf_role == Some(semantic_pool::NormalFormRole::Tuple)
                     || self
                         .host
                         .decl_path(head)
                         .is_some_and(|p| p == "builtin.Tuple");
-                let args: Option<SmallVec<[TermId; 8]>> = match self.host.pool().view(scrutinee) {
-                    TermData::NormalForm {
-                        head: s_head, args, ..
-                    } if s_head == head && args.len() == a_pats.len() => {
-                        Some(args.into_iter().collect())
+                let tid = self.host.tid();
+                let list_of_type = self.list_of_type_term(tid);
+                let args: Option<SmallVec<[TermId; 8]>> = match nf_role {
+                    Some(semantic_pool::NormalFormRole::Pointer) => {
+                        match self.host.pool().view(scrutinee) {
+                            TermData::Pointer(inner) if a_pats.len() == 1 => {
+                                Some(smallvec::smallvec![inner])
+                            }
+                            _ => None,
+                        }
                     }
-                    TermData::Tuple(items) if head_is_tuple && items.len() == a_pats.len() => {
-                        Some(items.into_iter().collect())
+                    Some(semantic_pool::NormalFormRole::Optional) => {
+                        match self.host.pool().view(scrutinee) {
+                            TermData::Optional(inner) if a_pats.len() == 1 => {
+                                Some(smallvec::smallvec![inner])
+                            }
+                            _ => None,
+                        }
                     }
-                    _ => None,
+                    Some(semantic_pool::NormalFormRole::ErrorQualified) => {
+                        match self.host.pool().view(scrutinee) {
+                            TermData::ErrorResult { errors, result }
+                                if !errors.is_empty() && a_pats.len() == 2 =>
+                            {
+                                let err_list = self.host.pool().intern_term(
+                                    tid,
+                                    &TermKey::ValListConcat {
+                                        ty: list_of_type,
+                                        parts: &errors,
+                                    },
+                                );
+                                Some(smallvec::smallvec![err_list, result])
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => match self.host.pool().view(scrutinee) {
+                        TermData::NormalForm {
+                            head: s_head, args, ..
+                        } if s_head == head && args.len() == a_pats.len() => {
+                            Some(args.into_iter().collect())
+                        }
+                        TermData::Tuple(items) if head_is_tuple => {
+                            if a_pats.len() == 1 {
+                                let packed = self.host.pool().intern_term(
+                                    tid,
+                                    &TermKey::ValListConcat {
+                                        ty: list_of_type,
+                                        parts: &items,
+                                    },
+                                );
+                                Some(smallvec::smallvec![packed])
+                            } else if items.len() == a_pats.len() {
+                                Some(items.into_iter().collect())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    },
                 };
                 let Some(args) = args else {
                     return Ok(false);

@@ -794,8 +794,6 @@ impl RawTag {
 
     pub const VARIANT_FIELD_TYPE: Self = Self(28);
 
-    pub const TUPLE_APPEND: Self = Self(29);
-
     pub const ASSOCIATED_TYPE: Self = Self(30);
 
     pub const ASSOCIATED_VALUE: Self = Self(31);

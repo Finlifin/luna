@@ -59,8 +59,8 @@ impl TargetData {
     pub fn for_arch_os(arch: &str, os: &str, pointer_bits: u32) -> Result<Self, &'static str> {
         let a = arch.to_ascii_lowercase();
         let o = os.to_ascii_lowercase();
-        let is_x86_32 = pointer_bits == 32
-            && matches!(a.as_str(), "x86" | "i386" | "i486" | "i586" | "i686");
+        let is_x86_32 =
+            pointer_bits == 32 && matches!(a.as_str(), "x86" | "i386" | "i486" | "i586" | "i686");
         let is_windows = o.contains("windows") || o.contains("msvc") || o.contains("mingw");
         if is_x86_32 && !is_windows {
             // LLVM `i686-unknown-linux-gnu` DataLayout: `i128:128-f64:32:64` + default `i64:32:64`.
@@ -201,6 +201,9 @@ pub enum NormalFormRole {
     ManuallyDropStorage = 4,
     SimdVector = 5,
     Other = 6,
+    Pointer = 7,
+    Optional = 8,
+    ErrorQualified = 9,
 }
 
 /// Struct packing mode (`attrs.packed.byte` / `attrs.packed.bit`).

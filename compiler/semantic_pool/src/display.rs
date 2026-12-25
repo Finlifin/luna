@@ -277,12 +277,6 @@ impl fmt::Display for TermDisplay<'_> {
                 TermDisplay(pool, variant),
                 TermDisplay(pool, field)
             ),
-            TermData::TupleAppend { tuple, element } => write!(
-                f,
-                "(tuple-append (tuple {}) (element {}))",
-                TermDisplay(pool, tuple),
-                TermDisplay(pool, element)
-            ),
             TermData::AssociatedType {
                 interface,
                 member,

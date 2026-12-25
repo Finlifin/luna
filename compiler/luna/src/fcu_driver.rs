@@ -1621,6 +1621,14 @@ fn prepare_fcu_session_once(
             "SimdStorage" => {
                 exec.register_normal_form_role(decl_id, semantic_pool::NormalFormRole::SimdVector)
             }
+            "Pointer" => {
+                exec.register_normal_form_role(decl_id, semantic_pool::NormalFormRole::Pointer)
+            }
+            "Optional" => {
+                exec.register_normal_form_role(decl_id, semantic_pool::NormalFormRole::Optional)
+            }
+            "ErrorQualified" => exec
+                .register_normal_form_role(decl_id, semantic_pool::NormalFormRole::ErrorQualified),
             _ => {}
         }
     }

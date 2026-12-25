@@ -361,10 +361,6 @@ pub pure comptime fn VariantFieldType(comptime E: Type, comptime v: usize, compt
     .variant_field_type'builtin(E, v, f)
 }
 
-pub pure comptime fn TupleAppend(comptime T: Type, comptime E: Type) -> Type {
-    .tuple_append_type'builtin(T, E)
-}
-
 pub pure fn field_ptr(ptr: *S, comptime name: Symbol) -> &ptr *FieldType(S, name)
 where
     S: Type,
@@ -379,14 +375,6 @@ where
     requires Type.predicates.has_field(S, name),
 {
     .field_value'builtin(value, name)
-}
-
-pub fn tuple_append(tuple: T, element: E) -> &tuple &element TupleAppend(T, E) where T: Type, E: Type {
-    .tuple_append'builtin(tuple, element)
-}
-
-pub pure comptime fn comptime_tuple_append(tuple: T, element: E) -> TupleAppend(T, E) where T: Type, E: Type {
-    .tuple_append'builtin(tuple, element)
 }
 
 pub fn construct_struct(comptime S: Type, fields: F) -> &fields S where F: Type {

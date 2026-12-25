@@ -1,4 +1,4 @@
-use builtin.{Any, Default, Symbol, Type}
+use builtin.{Any, Default, Symbol, Tuple, Type}
 use reflection.structure.struct_field_names;
 use structs as structs;
 
@@ -10,13 +10,13 @@ where
     fn default() -> Self {
         const code: < |- Any > = do {
             const names = struct_field_names(Self);
-            var acc: < |- Any > = '(());
+            var acc: < |- Any > = '(Tuple<>.default());
             inline for i in 0..names.len() {
                 const sym: Symbol = names[i];
                 inline if Type.predicates.has_field(Self, sym) {
                     const fty = structs.FieldType(Self, sym);
                     let prev: < |- Any > = acc;
-                    acc = '(structs.tuple_append(~<prev>, fty.as(Default).default()));
+                    acc = '(~<prev>.append(fty.as(Default).default()));
                 }
             }
             let final_acc: < |- Any > = acc;

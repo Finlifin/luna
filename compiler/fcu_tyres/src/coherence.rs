@@ -310,8 +310,7 @@ fn find_local_identity(
             | TermData::AssociatedTypeCall { .. }
             | TermData::ComptimeCall { .. }
             | TermData::FieldType { .. }
-            | TermData::VariantFieldType { .. }
-            | TermData::TupleAppend { .. } => {
+            | TermData::VariantFieldType { .. } => {
                 return Err(OwnershipError::OpenBeforeLocalIdentity { impl_pkg });
             }
             TermData::Nominal { decl, args } => {
@@ -878,7 +877,9 @@ fn clauses_mutually_contradictory(
                 ) => {
                     if tr_pos == tr_neg
                         && a_pos.len() == a_neg.len()
-                        && same_unified_clause_term(pool, tid, arena, *s_pos, metas_a, *s_neg, metas_b)
+                        && same_unified_clause_term(
+                            pool, tid, arena, *s_pos, metas_a, *s_neg, metas_b,
+                        )
                         && a_pos.iter().zip(a_neg.iter()).all(|(&pa, &pb)| {
                             same_unified_clause_term(pool, tid, arena, pa, metas_a, pb, metas_b)
                         })
@@ -900,7 +901,9 @@ fn clauses_mutually_contradictory(
                 ) => {
                     if tr_pos == tr_neg
                         && a_pos.len() == a_neg.len()
-                        && same_unified_clause_term(pool, tid, arena, *s_neg, metas_a, *s_pos, metas_b)
+                        && same_unified_clause_term(
+                            pool, tid, arena, *s_neg, metas_a, *s_pos, metas_b,
+                        )
                         && a_neg.iter().zip(a_pos.iter()).all(|(&pa, &pb)| {
                             same_unified_clause_term(pool, tid, arena, pa, metas_a, pb, metas_b)
                         })
@@ -909,17 +912,35 @@ fn clauses_mutually_contradictory(
                     }
                 }
                 (
-                    ClauseItem::TypeEq { left: la, right: ra },
-                    ClauseItem::TypeNeq { left: lb, right: rb },
+                    ClauseItem::TypeEq {
+                        left: la,
+                        right: ra,
+                    },
+                    ClauseItem::TypeNeq {
+                        left: lb,
+                        right: rb,
+                    },
                 )
                 | (
-                    ClauseItem::TypeNeq { left: la, right: ra },
-                    ClauseItem::TypeEq { left: lb, right: rb },
+                    ClauseItem::TypeNeq {
+                        left: la,
+                        right: ra,
+                    },
+                    ClauseItem::TypeEq {
+                        left: lb,
+                        right: rb,
+                    },
                 ) => {
-                    let direct = same_unified_clause_term(pool, tid, arena, *la, metas_a, *lb, metas_b)
-                        && same_unified_clause_term(pool, tid, arena, *ra, metas_a, *rb, metas_b);
-                    let swapped = same_unified_clause_term(pool, tid, arena, *la, metas_a, *rb, metas_b)
-                        && same_unified_clause_term(pool, tid, arena, *ra, metas_a, *lb, metas_b);
+                    let direct =
+                        same_unified_clause_term(pool, tid, arena, *la, metas_a, *lb, metas_b)
+                            && same_unified_clause_term(
+                                pool, tid, arena, *ra, metas_a, *rb, metas_b,
+                            );
+                    let swapped =
+                        same_unified_clause_term(pool, tid, arena, *la, metas_a, *rb, metas_b)
+                            && same_unified_clause_term(
+                                pool, tid, arena, *ra, metas_a, *lb, metas_b,
+                            );
                     if direct || swapped {
                         return true;
                     }

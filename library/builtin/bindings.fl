@@ -826,6 +826,22 @@ where
     .tuple_elem_ptr'builtin(ptr, index)
 }
 
+pub fn tuple_concat(left: Tuple<.Es = LeftEs>, right: Tuple<.Es = RightEs>) -> &left &right Tuple<.Es = LeftEs ++ RightEs>
+where
+    LeftEs: List<Type>,
+    RightEs: List<Type>,
+    outcomes empty_effect(),
+{
+    .tuple_concat'builtin(left, right)
+}
+
+pub pure comptime fn comptime_tuple_concat(
+    left: Tuple<.Es = LeftEs>,
+    right: Tuple<.Es = RightEs>,
+) -> Tuple<.Es = LeftEs ++ RightEs> where LeftEs: List<Type>, RightEs: List<Type> {
+    .tuple_concat'builtin(left, right)
+}
+
 pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
 pub const emit_diagnostic: comptime fn(u8, str, str, usize, usize) -> void = .emit_diagnostic'builtin;
 const bounded_stack_bytes_operation: pure comptime fn(comptime F: Type, F) -> ?usize = .bounded_stack_bytes'builtin;

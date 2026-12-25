@@ -395,6 +395,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         }
         let existing_first = match &mut self.active_quote_hole {
             Some(slot) => match *slot {
+                Some(first_span) if first_span == span => None,
                 Some(first_span) => Some(first_span),
                 None => {
                     *slot = Some(span);

@@ -1624,9 +1624,6 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "StableVariantPatternView", DeclKind::Trait) => {
             fcu.protocols.stable_variant_pattern_trait = Some(decl);
         }
-        ("meta", "TypePatternView", DeclKind::Trait) => {
-            fcu.protocols.type_pattern_trait = Some(decl);
-        }
         ("meta", "TuplePatternView", DeclKind::Trait) => {
             fcu.protocols.tuple_pattern_trait = Some(decl);
         }
@@ -1692,6 +1689,15 @@ pub(crate) fn register_protocol_if_match(
         }
         ("builtin", "Tuple", DeclKind::Const | DeclKind::NormalFormHead) => {
             fcu.protocols.tuple_nf_decl = Some(decl);
+        }
+        ("builtin", "Pointer", DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.pointer_nf_decl = Some(decl);
+        }
+        ("builtin", "Optional", DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.optional_nf_decl = Some(decl);
+        }
+        ("builtin", "ErrorQualified", DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.error_qualified_nf_decl = Some(decl);
         }
         ("meta", "List", DeclKind::Const | DeclKind::NormalFormHead) => {
             fcu.protocols.list_nf_decl = Some(decl);
@@ -1866,8 +1872,12 @@ fn syntactic_type_head(
 }
 
 pub(crate) fn builtin_name_to_type_head(name: &str) -> Option<TypeHeadKey> {
-    if name == "Tuple" {
-        return Some(TypeHeadKey::new(TypeHeadKind::Tuple, 0));
+    match name {
+        "Tuple" => return Some(TypeHeadKey::new(TypeHeadKind::Tuple, 0)),
+        "Pointer" => return Some(TypeHeadKey::pointer()),
+        "Optional" => return Some(TypeHeadKey::optional()),
+        "ErrorQualified" => return Some(TypeHeadKey::new(TypeHeadKind::ErrorResult, 0)),
+        _ => {}
     }
     builtin_name_to_prim_head(name)
 }

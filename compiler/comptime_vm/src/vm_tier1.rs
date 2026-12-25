@@ -37,8 +37,8 @@ use crate::jit::{
     OSR_HOTNESS_THRESHOLD, helper_box_f64_arena,
 };
 use crate::ops_kernel::{
-    eval_bit_replace, eval_function_type, eval_normal_form_type, eval_pending_num, eval_type_equal,
-    eval_type_unary, extract_message_text, parse_build_enum_packet, parse_build_newtype_packet,
+    eval_bit_replace, eval_function_type, eval_pending_num, eval_type_equal, eval_type_unary,
+    extract_message_text, parse_build_enum_packet, parse_build_newtype_packet,
     parse_build_struct_packet, reject_pointer_op,
 };
 use crate::reflection::{
@@ -53,8 +53,7 @@ use crate::val_ops::{
     eval_bit_window_val, eval_error_convert_val, eval_field_read_val, eval_float_binary_val,
     eval_float_neg_val, eval_int_binary_val, eval_int_neg_val, eval_list_concat_val,
     eval_optional_absent_val, eval_optional_present_val, eval_scalar_cmp_val, eval_scalar_eq_val,
-    eval_tuple_append_val, eval_type_list_index_val, eval_unary_conv_val, nominal_decl_of,
-    try_read_bitvec_val,
+    eval_type_list_index_val, eval_unary_conv_val, nominal_decl_of, try_read_bitvec_val,
 };
 use crate::value::{ComptimeVal, VmVal};
 use crate::vm::{
@@ -1111,12 +1110,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let i = self.materialize_val(regs[src2])?;
                 regs[dst] = eval_type_list_index_val(&self.arena, self.pool(), l, i)?;
             }
-            bc_op::TUPLE_APPEND => {
-                let t = self.materialize_val(regs[src1])?;
-                let e = self.materialize_val(regs[src2])?;
-                let pool = self.host.pool();
-                regs[dst] = eval_tuple_append_val(&mut self.arena, pool, tid, t, e)?;
-            }
 
             // ── Format A: Constants, Slots, Place Assignment, Conversions ───
             bc_op::LOAD => {
@@ -1782,12 +1775,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                 raw_args.push(self.eval_nf_arg(body, a)?);
                             }
                             let final_args = self.canonicalize_variadic_nf_args(head, &raw_args);
-                            regs[dst] = ComptimeVal::term(eval_normal_form_type(
-                                self.pool(),
-                                tid,
-                                head,
-                                &final_args,
-                            ));
+                            regs[dst] = ComptimeVal::term(
+                                self.eval_normal_form_with_role(head, &final_args),
+                            );
                         }
                     }
                     nf_ctor_sub::APPLY_NORMAL_FORM => {

@@ -4364,7 +4364,6 @@ fn issue_0010_pattern_protocols_e2e() {
     let positive_source = r#"
 use std.prelude.*;
 use std.collections.HashMap;
-use meta.patterns.TypePatternView;
 
 -- 1. `ListPatternViewEndless` + `StableListPatternViewEndless`
 struct CounterStream {
@@ -4458,7 +4457,7 @@ impl StructPatternView for PackedPair {
 unsafe impl StableStructPatternView for PackedPair {}
 
 -- 4. Comptime `ConcatPatternView` on `str`, `ComptimeListPatternView` on `meta.List`,
---    `MapPatternView` on `meta.Map<Symbol, Integer>`, and `TypePatternView`
+--    `MapPatternView` on `meta.Map<Symbol, Integer>`, and builtin NF head patterns
 pure comptime fn comptime_concat_test(s: str) -> str {
     s match {
         "pre_" ++ rest => rest,
@@ -4488,25 +4487,14 @@ pure comptime fn comptime_map_test() -> Integer {
     r1
 }
 
-struct BoxedPairView {}
+enum SampleErr { Boom, }
 
-comptime impl TypePatternView for BoxedPairView {
-    assoc Args: Type = Tuple<Type, Type>;
-
-    pure comptime fn type_pattern_view_destructure(target: Type) -> ?Tuple<Type, Type> {
-        if target == Tuple<i32, bool> {
-            (i32, bool)
-        } else if target == Tuple<u64, str> {
-            (u64, str)
-        } else {
-            null
-        }
-    }
-}
-
-pure comptime fn comptime_type_view_size(target: Type) -> usize {
+pure comptime fn comptime_nf_type_size(target: Type) -> usize {
     target match {
-        BoxedPairView<A, B> => Type.size_of(A) + Type.size_of(B),
+        Tuple<A, B> => Type.size_of(A) + Type.size_of(B),
+        Pointer<Pointee> => Type.size_of(Pointee) + 100usize,
+        Optional<Inner> => Type.size_of(Inner) + 200usize,
+        ErrorQualified<Errs, Val> => Type.size_of(Val) + Errs.len().as(usize) * 300usize,
         _ => 999usize,
     }
 }
@@ -4585,13 +4573,16 @@ pub fn main() -> i32 {
     };
     if plo != 42u32 or phi != 99u32 { return 21i32; }
 
-    -- 7. Comptime `ConcatPatternView`, `ComptimeListPatternView`, `MapPatternView`, `TypePatternView`
+    -- 7. Comptime `ConcatPatternView`, `ComptimeListPatternView`, `MapPatternView`, NF head patterns
     if comptime { comptime_concat_test("pre_abc") } != "abc" { return 22i32; }
     if comptime { comptime_concat_test("xyz_suf") } != "xyz" { return 23i32; }
     if comptime { comptime_list_test([2, 3, 4, 5]) }.as(i32) != 232i32 { return 24i32; }
     if comptime { comptime_map_test() }.as(i32) != 20i32 { return 25i32; }
-    if comptime { comptime_type_view_size(Tuple<i32, bool>) } != 5usize { return 26i32; }
-    if comptime { comptime_type_view_size(u64) } != 999usize { return 27i32; }
+    if comptime { comptime_nf_type_size(Tuple<i32, bool>) } != 5usize { return 26i32; }
+    if comptime { comptime_nf_type_size(*i32) } != 104usize { return 27i32; }
+    if comptime { comptime_nf_type_size(?u16) } != 202usize { return 28i32; }
+    if comptime { comptime_nf_type_size(!SampleErr u32) } != 304usize { return 29i32; }
+    if comptime { comptime_nf_type_size(u64) } != 999usize { return 30i32; }
 
     0i32
 }

@@ -3333,71 +3333,6 @@ pub fn elaborate_pattern(
                 );
                 return Err(ElabError::Failed(diag));
             };
-            if let Some(res) = try_elaborate_type_pattern_view(
-                exec,
-                elab,
-                file,
-                pat_id,
-                head_decl,
-                args,
-                scrutinee_ty,
-                mutable,
-                pat.span,
-                span,
-            )? {
-                return Ok(res);
-            }
-            // Extract expected argument domains from `head_decl`'s type_params or function signature.
-            let mut arg_domains: SmallVec<[(Option<String>, TermId); 4]> = SmallVec::new();
-            if let Ok(sig) = elab.pt.ensure_decl_sig(head_decl, exec).copied() {
-                let tparams = fcu_tyres::decode_param_decls(elab.pool(), sig.type_params);
-                if !tparams.is_empty() {
-                    for pd in tparams {
-                        let name = pd.name.get().map(|s| elab.pool().sym_str(s).to_string());
-                        arg_domains.push((name, pd.domain));
-                    }
-                } else {
-                    let mut cur = sig.sig;
-                    for _ in 0..6 {
-                        match elab.pool().view(cur) {
-                            TermData::ComptimeFunction(inner)
-                            | TermData::PureFunction(inner)
-                            | TermData::UnsafeFunction(inner)
-                            | TermData::AbiFunction { inner, .. }
-                            | TermData::NormalFormFunction { inner, .. } => cur = inner,
-                            TermData::Function { params, .. } => {
-                                for p in params {
-                                    arg_domains.push((None, p.ty));
-                                }
-                                break;
-                            }
-                            _ => break,
-                        }
-                    }
-                }
-            }
-            let mut sub_pats = SmallVec::<[PatId; 4]>::with_capacity(args.len());
-            for (ai, (opt_name, arg_pat_id)) in args.iter().enumerate() {
-                let dom = if let Some(nm) = opt_name {
-                    arg_domains
-                        .iter()
-                        .find(|(dn, _)| dn.as_deref() == Some(nm.as_str()))
-                        .map(|&(_, d)| d)
-                } else {
-                    arg_domains.get(ai).map(|&(_, d)| d)
-                }
-                .filter(|&d| d != TermId::ANY_TYPE)
-                .unwrap_or(TermId::TYPE);
-                let el = elaborate_pattern(
-                    exec,
-                    elab,
-                    file,
-                    *arg_pat_id,
-                    TypeRef::from_closed(dom),
-                    mutable,
-                )?;
-                sub_pats.push(el.pat_id);
-            }
             let is_nominal = elab.pt.fcu.decls.meta(head_decl).is_some_and(|m| {
                 matches!(
                     m.kind,
@@ -3408,11 +3343,258 @@ pub fn elaborate_pattern(
                         | DeclKind::Newtype
                 )
             });
-            let pat_ir = if is_nominal {
-                elab.body.pat_nominal_type(head_decl, &sub_pats, span)
-            } else {
-                elab.body.pat_normal_form(head_decl, &sub_pats, span)
-            };
+            let head_name = elab
+                .pt
+                .fcu
+                .decls
+                .meta(head_decl)
+                .map(|m| elab.pool().sym_str(m.name).to_string())
+                .unwrap_or_else(|| format!("decl#{}", head_decl.0));
+            let saved_collector = elab.match_view_collector.take();
+            let pat_res: ElabResult<PatId> = (|| {
+                let pat_ir = if is_nominal {
+                    // Nominal type pattern (`MyStruct<A, B>` / `MyStruct<.T = A>`).
+                    let mut arg_domains: SmallVec<[(Option<String>, TermId); 4]> = SmallVec::new();
+                    if let Ok(sig) = elab.pt.ensure_decl_sig(head_decl, exec).copied() {
+                        let tparams = fcu_tyres::decode_param_decls(elab.pool(), sig.type_params);
+                        for pd in tparams {
+                            let name = pd.name.get().map(|s| elab.pool().sym_str(s).to_string());
+                            arg_domains.push((name, pd.domain));
+                        }
+                    }
+                    let mut sub_pats = SmallVec::<[PatId; 4]>::with_capacity(args.len());
+                    for (ai, (opt_name, arg_pat_id)) in args.iter().enumerate() {
+                        let dom = if let Some(nm) = opt_name {
+                            arg_domains
+                                .iter()
+                                .find(|(dn, _)| dn.as_deref() == Some(nm.as_str()))
+                                .map(|&(_, d)| d)
+                        } else {
+                            arg_domains.get(ai).map(|&(_, d)| d)
+                        }
+                        .filter(|&d| d != TermId::ANY_TYPE)
+                        .unwrap_or(TermId::TYPE);
+                        let el = elaborate_pattern(
+                            exec,
+                            elab,
+                            file,
+                            *arg_pat_id,
+                            TypeRef::from_closed(dom),
+                            mutable,
+                        )?;
+                        sub_pats.push(el.pat_id);
+                    }
+                    elab.body.pat_nominal_type(head_decl, &sub_pats, span)
+                } else if let Some(nf_sig) =
+                    crate::sigs::extract_nf_head_sig(exec, elab.pt, head_decl)
+                {
+                    // Generic normal-form pattern binding for ANY NF head (builtin or user-defined),
+                    // supporting fixed positional/named arguments AND variadic collector clauses
+                    // in BOTH positional form (`Head<A, B>`) and named pack form (`Head<.Es = OriginEs>`).
+                    let tparams = &nf_sig.params;
+                    let collector_idx = nf_sig.collector_index;
+                    let mut slots: SmallVec<[Option<OwnedPatId>; 8]> =
+                        smallvec::smallvec![None; tparams.len()];
+                    let mut collector_direct: Option<OwnedPatId> = None;
+                    let mut collector_items: SmallVec<[OwnedPatId; 8]> = SmallVec::new();
+                    let mut collector_collecting = false;
+                    let mut pos_cursor = 0usize;
+
+                    let next_fixed_slot = |cursor: &mut usize,
+                                           slots: &[Option<OwnedPatId>],
+                                           tparams: &[fcu_tyres::ParamDecl],
+                                           collector_idx: Option<usize>|
+                     -> Option<usize> {
+                        while *cursor < tparams.len() {
+                            let i = *cursor;
+                            *cursor += 1;
+                            if Some(i) == collector_idx {
+                                continue;
+                            }
+                            if tparams[i].default_val != TermId::ANY_TYPE {
+                                continue;
+                            }
+                            if slots[i].is_none() {
+                                return Some(i);
+                            }
+                        }
+                        None
+                    };
+
+                    for (opt_name, arg_pat_id) in args {
+                        let arg_span = file.pat(*arg_pat_id).span;
+                        if let Some(nm) = opt_name {
+                            let sym = elab.intern_sym(nm);
+                            let Some(idx) =
+                                tparams.iter().position(|pd| pd.name == OptSymId::some(sym))
+                            else {
+                                let diag = elab.emit_error(
+                                arg_span,
+                                Some(2266),
+                                format!(
+                                    "unknown named parameter `.{nm}` in normal-form pattern `{head_name}`"
+                                ),
+                            );
+                                return Err(ElabError::Failed(diag));
+                            };
+                            if Some(idx) == collector_idx {
+                                if collector_direct.is_some() {
+                                    let diag = elab.emit_error(
+                                    arg_span,
+                                    Some(2266),
+                                    format!(
+                                        "duplicate pattern argument for parameter `.{nm}` in `{head_name}`"
+                                    ),
+                                );
+                                    return Err(ElabError::Failed(diag));
+                                }
+                                if collector_collecting {
+                                    let diag = elab.emit_error(
+                                    arg_span,
+                                    Some(2266),
+                                    format!(
+                                        "cannot mix positional variadic pattern arguments with named pack `.{nm}` in `{head_name}`"
+                                    ),
+                                );
+                                    return Err(ElabError::Failed(diag));
+                                }
+                                collector_direct = Some(*arg_pat_id);
+                            } else {
+                                if slots[idx].is_some() {
+                                    let diag = elab.emit_error(
+                                    arg_span,
+                                    Some(2266),
+                                    format!(
+                                        "duplicate pattern argument for parameter `.{nm}` in `{head_name}`"
+                                    ),
+                                );
+                                    return Err(ElabError::Failed(diag));
+                                }
+                                slots[idx] = Some(*arg_pat_id);
+                            }
+                        } else if let Some(slot_idx) =
+                            next_fixed_slot(&mut pos_cursor, &slots, tparams, collector_idx)
+                        {
+                            slots[slot_idx] = Some(*arg_pat_id);
+                        } else if let Some(ci) = collector_idx {
+                            if collector_direct.is_some() {
+                                let cname = tparams[ci]
+                                    .name
+                                    .get()
+                                    .map(|s| elab.pool().sym_str(s).to_string())
+                                    .unwrap_or_else(|| format!("#{ci}"));
+                                let diag = elab.emit_error(
+                                arg_span,
+                                Some(2266),
+                                format!(
+                                    "cannot pass positional variadic pattern arguments when `.{cname}` is supplied by name in `{head_name}`"
+                                ),
+                            );
+                                return Err(ElabError::Failed(diag));
+                            }
+                            collector_collecting = true;
+                            collector_items.push(*arg_pat_id);
+                        } else {
+                            let fixed_count = tparams
+                                .iter()
+                                .filter(|pd| pd.default_val == TermId::ANY_TYPE)
+                                .count();
+                            let diag = elab.emit_error(
+                            arg_span,
+                            Some(2267),
+                            format!(
+                                "too many positional arguments in normal-form pattern `{head_name}`: expected {fixed_count}"
+                            ),
+                        );
+                            return Err(ElabError::Failed(diag));
+                        }
+                    }
+
+                    let mut sub_pats = SmallVec::<[PatId; 4]>::with_capacity(tparams.len());
+                    for (i, pd) in tparams.iter().enumerate() {
+                        let dom = if pd.domain != TermId::ANY_TYPE {
+                            pd.domain
+                        } else {
+                            TermId::TYPE
+                        };
+                        if Some(i) == collector_idx {
+                            if let Some(direct_pat) = collector_direct {
+                                let el = elaborate_pattern(
+                                    exec,
+                                    elab,
+                                    file,
+                                    direct_pat,
+                                    TypeRef::from_closed(dom),
+                                    mutable,
+                                )?;
+                                sub_pats.push(el.pat_id);
+                            } else {
+                                let elem_dom = crate::sigs::extract_list_elem_domain(elab.pt, dom)
+                                    .filter(|&d| d != TermId::ANY_TYPE)
+                                    .unwrap_or(TermId::TYPE);
+                                let mut elem_pats =
+                                    SmallVec::<[PatId; 4]>::with_capacity(collector_items.len());
+                                for &item_pat in &collector_items {
+                                    let el = elaborate_pattern(
+                                        exec,
+                                        elab,
+                                        file,
+                                        item_pat,
+                                        TypeRef::from_closed(elem_dom),
+                                        mutable,
+                                    )?;
+                                    elem_pats.push(el.pat_id);
+                                }
+                                sub_pats.push(elab.body.pat_type_tuple(&elem_pats, span));
+                            }
+                        } else if let Some(slot_pat) = slots[i] {
+                            let el = elaborate_pattern(
+                                exec,
+                                elab,
+                                file,
+                                slot_pat,
+                                TypeRef::from_closed(dom),
+                                mutable,
+                            )?;
+                            sub_pats.push(el.pat_id);
+                        } else if pd.default_val != TermId::ANY_TYPE {
+                            sub_pats.push(elab.body.pat_wild(span));
+                        } else {
+                            let pname = pd
+                                .name
+                                .get()
+                                .map(|s| elab.pool().sym_str(s).to_string())
+                                .unwrap_or_else(|| format!("#{i}"));
+                            let diag = elab.emit_error(
+                            pat.span,
+                            Some(2267),
+                            format!(
+                                "missing required argument for parameter `{pname}` in normal-form pattern `{head_name}`"
+                            ),
+                        );
+                            return Err(ElabError::Failed(diag));
+                        }
+                    }
+                    elab.body.pat_normal_form(head_decl, &sub_pats, span)
+                } else {
+                    let mut sub_pats = SmallVec::<[PatId; 4]>::with_capacity(args.len());
+                    for (_, arg_pat_id) in args {
+                        let el = elaborate_pattern(
+                            exec,
+                            elab,
+                            file,
+                            *arg_pat_id,
+                            TypeRef::from_closed(TermId::TYPE),
+                            mutable,
+                        )?;
+                        sub_pats.push(el.pat_id);
+                    }
+                    elab.body.pat_normal_form(head_decl, &sub_pats, span)
+                };
+                Ok(pat_ir)
+            })();
+            elab.match_view_collector = saved_collector;
+            let pat_ir = pat_res?;
             Ok(ElabPattern::approx(
                 pat_ir,
                 PaPattern::EnumVariant {
@@ -7926,132 +8108,6 @@ fn try_elaborate_variant_pattern_view(
             is_predicate: true,
             payload_ty: None,
             payload: Box::new(PaPattern::Wild),
-        },
-    )))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_elaborate_type_pattern_view(
-    exec: &FcuElabExecutor,
-    elab: &mut UnitElab<'_, '_, '_>,
-    file: &OwnedFileHir,
-    pat_id: OwnedPatId,
-    head_decl: DeclId,
-    args: &[(Option<String>, OwnedPatId)],
-    scrutinee_ty: TypeRef,
-    mutable: bool,
-    pat_span: SourceSpan,
-    span: SourceRange,
-) -> ElabResult<Option<ElabPattern>> {
-    let Some(tpv_trait) = elab.pt.fcu.protocols.type_pattern_trait else {
-        return Ok(None);
-    };
-    let head_ty = elab.pool().intern_term(
-        elab.tid(),
-        &semantic_pool::TermKey::Nominal {
-            decl: head_decl,
-            args: &[],
-        },
-    );
-    let Some((_imp_d, hdr, matched, destr_m)) = find_protocol_impl(
-        exec,
-        elab,
-        tpv_trait,
-        head_ty,
-        true,
-        "type_pattern_view_destructure",
-    ) else {
-        return Ok(None);
-    };
-
-    let args_ty_core = resolve_impl_assoc_type(
-        exec,
-        elab,
-        &hdr,
-        &matched,
-        TypeRef::from_closed(head_ty),
-        "Args",
-        None,
-        TermId::ANY_TYPE,
-    );
-    let s_loc = elab.alloc_local(
-        scrutinee_ty,
-        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
-        crate::locals::NO_HIR_LOCAL,
-        OptSymId::NONE,
-    );
-    let wild = elab.body.pat_wild(span);
-    let obs = elab.body.pat_observe(s_loc, wild, span);
-    let scrut_e = elab.body.emit_local(s_loc, scrutinee_ty, span);
-    let opt_args_ty = (args_ty_core != TermId::ANY_TYPE).then(|| {
-        let opt_c = elab
-            .pool()
-            .intern_term(elab.tid(), &semantic_pool::TermKey::Optional(args_ty_core));
-        TypeRef::from_closed(opt_c)
-    });
-    let (destr_e, destr_ret_ty) = crate::exprs::finish_decl_call_full(
-        exec,
-        elab,
-        file,
-        destr_m,
-        vec![(scrut_e, scrutinee_ty)],
-        &matched,
-        &[],
-        &[],
-        &[],
-        &[],
-        opt_args_ty,
-        None,
-        pat_span,
-    )?;
-    let eff_args_core = if args_ty_core != TermId::ANY_TYPE {
-        args_ty_core
-    } else {
-        match elab.pool().view(destr_ret_ty.core) {
-            TermData::Optional(inner) => inner,
-            _ => TermId::ANY_TYPE,
-        }
-    };
-    let tuple_elems: SmallVec<[TermId; 8]> = match elab.pool().view(eff_args_core) {
-        TermData::Tuple(ts) => ts.into_iter().collect(),
-        TermData::NormalForm { head, .. } if elab.pt.fcu.protocols.tuple_nf_decl == Some(head) => {
-            crate::sigs::extract_subject_clause_args(elab.pool(), eff_args_core)
-        }
-        _ => SmallVec::new(),
-    };
-    let inner_pat = if args.len() == 1 && tuple_elems.is_empty() {
-        let el = elaborate_pattern(
-            exec,
-            elab,
-            file,
-            args[0].1,
-            TypeRef::from_closed(eff_args_core),
-            mutable,
-        )?;
-        el.pat_id
-    } else {
-        let mut sub_pats = SmallVec::<[PatId; 4]>::with_capacity(args.len());
-        for (i, &(_, arg_pid)) in args.iter().enumerate() {
-            let elem_t = tuple_elems.get(i).copied().unwrap_or(TermId::TYPE);
-            let el = elaborate_pattern(
-                exec,
-                elab,
-                file,
-                arg_pid,
-                TypeRef::from_closed(elem_t),
-                mutable,
-            )?;
-            sub_pats.push(el.pat_id);
-        }
-        elab.body.pat_tuple(&sub_pats, span)
-    };
-    let opt_present = elab.body.pat_optional_present(inner_pat, span);
-    let pat_ir = elab.body.pat_then(obs, destr_e, opt_present, span);
-    Ok(Some(ElabPattern::approx(
-        pat_ir,
-        PaPattern::EnumVariant {
-            tag: VariantTag::named(format!("type_view:{}:{}", head_decl.0, pat_id.0)),
-            payload: VariantPayloadPattern::Unit,
         },
     )))
 }

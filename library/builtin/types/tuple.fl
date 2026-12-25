@@ -1,4 +1,4 @@
-use bindings.{integer_to_usize, tuple_elem, tuple_elem_ptr, tuple_len}
+use bindings.{comptime_tuple_concat, integer_to_usize, tuple_concat, tuple_elem, tuple_elem_ptr, tuple_len}
 use primitives.{Integer, Type, bool, usize, void}
 use protocols.resources.Copy;
 use protocols.traits.Default;
@@ -59,6 +59,30 @@ impl Tuple<.Es = Es> where Es: List<Type> {
     pub pure fn is_empty(*self) -> bool {
         const N: usize = integer_to_usize(Es.len());
         N == 0
+    }
+
+    pub fn append(self, elem: E) -> &self &elem Tuple<.Es = Es ++ [E]>
+    where
+        E: Type,
+        outcomes empty_effect(),
+    {
+        tuple_concat<Es, [E]>(self, (elem,))
+    }
+
+    pub pure comptime fn comptime_append(self, elem: E) -> Tuple<.Es = Es ++ [E]> where E: Type {
+        comptime_tuple_concat<Es, [E]>(self, (elem,))
+    }
+
+    pub fn concat(self, other: Tuple<.Es = OtherEs>) -> &self &other Tuple<.Es = Es ++ OtherEs>
+    where
+        OtherEs: List<Type>,
+        outcomes empty_effect(),
+    {
+        tuple_concat<Es, OtherEs>(self, other)
+    }
+
+    pub pure comptime fn comptime_concat(self, other: Tuple<.Es = OtherEs>) -> Tuple<.Es = Es ++ OtherEs> where OtherEs: List<Type> {
+        comptime_tuple_concat<Es, OtherEs>(self, other)
     }
 }
 

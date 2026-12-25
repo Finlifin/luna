@@ -385,8 +385,7 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
             | TermData::ComptimeCall { .. }
             | TermData::DeferredErrorResult { .. }
             | TermData::FieldType { .. }
-            | TermData::VariantFieldType { .. }
-            | TermData::TupleAppend { .. } => Err(TypeIdError::Unresolved(ty)),
+            | TermData::VariantFieldType { .. } => Err(TypeIdError::Unresolved(ty)),
 
             TermData::Pointer(inner) => {
                 let mut d = CanonicalDigest::new(b"pointer");

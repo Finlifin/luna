@@ -1626,25 +1626,6 @@ pub fn eval_list_concat(
     ))
 }
 
-pub fn eval_tuple_append(
-    pool: &SemanticPool,
-    tid: ThreadId,
-    tuple: TermId,
-    element: TermId,
-) -> VmResult<TermId> {
-    match pool.view(tuple) {
-        TermData::Tuple(mut items) => {
-            items.push(element);
-            Ok(pool.intern_term(tid, &TermKey::Tuple(&items)))
-        }
-        TermData::ValTuple(mut items) => {
-            items.push(element);
-            Ok(pool.intern_term(tid, &TermKey::ValTuple(&items)))
-        }
-        _ => Ok(pool.intern_term(tid, &TermKey::TupleAppend { tuple, element })),
-    }
-}
-
 // ============================================================================
 // Type Constructors & Generic Normal Forms (ZERO Tuple / meta.List Special-Casing!)
 // ============================================================================
@@ -1949,19 +1930,37 @@ where
             }
             _ => false,
         },
-        PatView::TypeTuple(field_pats) => match pool.view(scrutinee) {
-            TermData::Tuple(items) if items.len() == field_pats.len() => {
+        PatView::TypeTuple(field_pats) => {
+            let items: Option<SmallVec<[TermId; 8]>> = match pool.view(scrutinee) {
+                TermData::Tuple(it) if it.len() == field_pats.len() => {
+                    Some(it.into_iter().collect())
+                }
+                TermData::ValListConcat { parts, .. } if parts.len() == field_pats.len() => {
+                    Some(parts.into_iter().collect())
+                }
+                TermData::ValTuple(it) if it.len() == field_pats.len() => {
+                    Some(it.into_iter().collect())
+                }
+                TermData::ValNominal {
+                    variant: None,
+                    fields,
+                    ..
+                } if fields.len() == field_pats.len() => Some(fields.into_iter().collect()),
+                _ => None,
+            };
+            if let Some(items) = items {
                 let mut all = true;
-                for (fp, &fv) in field_pats.iter().zip(items.iter()) {
+                for (fp, fv) in field_pats.iter().zip(items.into_iter()) {
                     if !match_pattern(pool, tid, budget, patterns, fp, fv, bindings, eval_expr)? {
                         all = false;
                         break;
                     }
                 }
                 all
+            } else {
+                false
             }
-            _ => false,
-        },
+        }
         PatView::NominalType {
             declaration,
             fields: arg_pats,

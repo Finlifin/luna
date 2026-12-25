@@ -353,15 +353,12 @@ impl<'a> Formatter<'a> {
 
     /// Check whether the first token of `slot` starts with `-` (requiring a space after `..` / `..=` / `-`).
     pub fn slot_starts_with_minus(&self, slot: TokenSlot) -> bool {
-        self.parsed
-            .sig_tokens
-            .get(slot.first)
-            .is_some_and(|t| {
-                matches!(
-                    t.kind,
-                    TokenKind::Minus | TokenKind::SeparatedMinus(ast::OpPostfix::EMPTY)
-                )
-            })
+        self.parsed.sig_tokens.get(slot.first).is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Minus | TokenKind::SeparatedMinus(ast::OpPostfix::EMPTY)
+            )
+        })
     }
 
     /// Format any pattern node in default (`Standalone`) mode.
@@ -633,14 +630,33 @@ impl<'a> Formatter<'a> {
                 Doc::concat([lo_doc, Doc::str(op_str), sep, hi_doc])
             }
             NodeKind::PropertyPattern => {
-                let id_str = self.decode_id(ch[0], slot.first);
-                let colon_tok = self
-                    .parsed
-                    .find_depth_zero_token(slot.first, slot.last, |k| k == TokenKind::Colon, false)
-                    .unwrap_or(slot.first + 1);
-                let pat_slot = slot.child_slot_from(self.parsed, colon_tok + 1, ch[1]);
-                let pat_doc = self.format_pattern(ch[1], pat_slot);
-                Doc::concat([Doc::text(id_str), Doc::str(": "), pat_doc])
+                if let Some(eq_tok) = self.parsed.find_depth_zero_token(
+                    slot.first,
+                    slot.last,
+                    |k| k == TokenKind::Eq,
+                    false,
+                ) && self.parsed.sig_tokens.get(slot.first).map(|t| t.kind)
+                    == Some(TokenKind::Dot)
+                {
+                    let id_str = self.decode_id(ch[0], slot.first + 1);
+                    let pat_slot = slot.child_slot_from(self.parsed, eq_tok + 1, ch[1]);
+                    let pat_doc = self.format_pattern(ch[1], pat_slot);
+                    Doc::concat([Doc::str("."), Doc::text(id_str), Doc::str(" = "), pat_doc])
+                } else {
+                    let id_str = self.decode_id(ch[0], slot.first);
+                    let colon_tok = self
+                        .parsed
+                        .find_depth_zero_token(
+                            slot.first,
+                            slot.last,
+                            |k| k == TokenKind::Colon,
+                            false,
+                        )
+                        .unwrap_or(slot.first + 1);
+                    let pat_slot = slot.child_slot_from(self.parsed, colon_tok + 1, ch[1]);
+                    let pat_doc = self.format_pattern(ch[1], pat_slot);
+                    Doc::concat([Doc::text(id_str), Doc::str(": "), pat_doc])
+                }
             }
             NodeKind::ListRestPattern => {
                 let target = ch.first().copied().unwrap_or(0);

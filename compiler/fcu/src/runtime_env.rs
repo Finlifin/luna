@@ -271,10 +271,6 @@ pub fn collect_carried_runtime_holes(
                 pending.push(variant);
                 pending.push(subject);
             }
-            TermData::TupleAppend { tuple, element } => {
-                pending.push(element);
-                pending.push(tuple);
-            }
             TermData::AssociatedType {
                 interface,
                 member: _,

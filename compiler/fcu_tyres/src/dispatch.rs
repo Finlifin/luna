@@ -363,10 +363,6 @@ fn term_mentions_target(pool: &semantic_pool::SemanticPool, root: TermId, target
                 stack.push(variant);
                 stack.push(field);
             }
-            TermData::TupleAppend { tuple, element } => {
-                stack.push(tuple);
-                stack.push(element);
-            }
             TermData::AssociatedType { subject, args, .. }
             | TermData::AssociatedValue { subject, args, .. } => {
                 stack.push(subject);

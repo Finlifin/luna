@@ -1,5 +1,5 @@
 use builtin.mem.{ManuallyDrop, read_unaligned}
-use builtin.{Any, Clone, Symbol, Type, usize}
+use builtin.{Any, Clone, Default, Symbol, Tuple, Type, usize}
 use enums as enums;
 use reflection.structure.{enum_variant_field_types, struct_field_names}
 use structs as structs;
@@ -64,7 +64,7 @@ where
             }
             inline if has_unaligned {
                 const code: unsafe < src: *Self |- Any > = do {
-                    var acc: unsafe < src: *Self |- Any > = '(unsafe { () });
+                    var acc: unsafe < src: *Self |- Any > = '(unsafe { Tuple<>.default() });
                     inline for i in 0..names.len() {
                         const sym: Symbol = names[i];
                         inline if Type.predicates.has_field(Self, sym) {
@@ -73,9 +73,8 @@ where
                             inline if Type.align_of(fty) > Type.align_of(Self) {
                                 acc =
                                     '(
-                                        structs
-                                            .tuple_append(
-                                                unsafe { ~[src = src]<prev> },
+                                        (unsafe { ~[src = src]<prev> })
+                                            .append(
                                                 do {
                                                     let md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(src, sym)) });
                                                     fty.as(Clone).clone(unsafe { md.as_ptr() })
@@ -83,7 +82,7 @@ where
                                             )
                                     );
                             } else {
-                                acc = '(structs.tuple_append(unsafe { ~[src = src]<prev> }, fty.as(Clone).clone(structs.field_ptr(src, sym))));
+                                acc = '((unsafe { ~[src = src]<prev> }).append(fty.as(Clone).clone(structs.field_ptr(src, sym))));
                             }
                         }
                     }
@@ -94,13 +93,13 @@ where
                 unsafe { ~[src = src_ptr]<code> }
             } else {
                 const code: < src: *Self |- Any > = do {
-                    var acc: < src: *Self |- Any > = '(());
+                    var acc: < src: *Self |- Any > = '(Tuple<>.default());
                     inline for i in 0..names.len() {
                         const sym: Symbol = names[i];
                         inline if Type.predicates.has_field(Self, sym) {
                             const fty = structs.FieldType(Self, sym);
                             let prev: < src: *Self |- Any > = acc;
-                            acc = '(structs.tuple_append(~[src = src]<prev>, fty.as(Clone).clone(structs.field_ptr(src, sym))));
+                            acc = '(~[src = src]<prev>.append(fty.as(Clone).clone(structs.field_ptr(src, sym))));
                         }
                     }
                     let final_acc: < src: *Self |- Any > = acc;
@@ -116,7 +115,7 @@ where
                 const v_u: usize = v.as(usize);
                 if lv == v_u {
                     const build_variant: < src: *Self |- Any > = do {
-                        var acc: < src: *Self |- Any > = '(());
+                        var acc: < src: *Self |- Any > = '(Tuple<>.default());
                         const field_count = vf_types[v].len();
                         inline if field_count > 0 {
                             inline for f in 0..field_count {
@@ -125,9 +124,8 @@ where
                                 let prev: < src: *Self |- Any > = acc;
                                 acc =
                                     '(
-                                        structs
-                                            .tuple_append(
-                                                ~[src = src]<prev>,
+                                        ~[src = src]<prev>
+                                            .append(
                                                 (enums.enum_variant_field_ptr(Self, src, v_u, f_u) match {
                                                     fp? => fty.as(Clone).clone(fp),
                                                     null => while true {},

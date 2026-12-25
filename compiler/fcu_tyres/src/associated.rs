@@ -848,6 +848,139 @@ fn normalize_inner<E: UnitExecutor>(
             }
         }
 
+        TermData::ErrorResult { result, errors } => {
+            let norm_ok = normalize_inner(
+                pt,
+                exec,
+                qctx,
+                caps,
+                TypeRef::new(result, ty_ref.env),
+                phase,
+                active,
+                depth + 1,
+                ptc,
+                budget,
+            )?;
+            let mut new_errs: SmallVec<[TermId; 4]> = SmallVec::with_capacity(errors.len());
+            let mut changed = norm_ok.core != result || norm_ok.env != ty_ref.env;
+            for e in errors {
+                let ne = normalize_inner(
+                    pt,
+                    exec,
+                    qctx,
+                    caps,
+                    TypeRef::new(e, ty_ref.env),
+                    phase,
+                    active,
+                    depth + 1,
+                    ptc,
+                    budget,
+                )?;
+                if ne.core != e {
+                    changed = true;
+                }
+                new_errs.push(ne.core);
+            }
+            if !changed {
+                Ok(ty_ref)
+            } else {
+                let core = pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::ErrorResult {
+                        result: norm_ok.core,
+                        errors: &new_errs,
+                    },
+                );
+                Ok(TypeRef::new(core, norm_ok.env))
+            }
+        }
+
+        TermData::DeferredErrorResult { result, errors } => {
+            let norm_ok = normalize_inner(
+                pt,
+                exec,
+                qctx,
+                caps,
+                TypeRef::new(result, ty_ref.env),
+                phase,
+                active,
+                depth + 1,
+                ptc,
+                budget,
+            )?;
+            let norm_errs = normalize_inner(
+                pt,
+                exec,
+                qctx,
+                caps,
+                TypeRef::new(errors, ty_ref.env),
+                phase,
+                active,
+                depth + 1,
+                ptc,
+                budget,
+            )?;
+            if norm_ok.core == result && norm_ok.env == ty_ref.env && norm_errs.core == errors {
+                Ok(ty_ref)
+            } else {
+                let core = pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::DeferredErrorResult {
+                        result: norm_ok.core,
+                        errors: norm_errs.core,
+                    },
+                );
+                Ok(TypeRef::new(core, norm_ok.env))
+            }
+        }
+
+        TermData::ValListConcat { ty, parts } => {
+            let norm_ty = normalize_inner(
+                pt,
+                exec,
+                qctx,
+                caps,
+                TypeRef::new(ty, ty_ref.env),
+                phase,
+                active,
+                depth + 1,
+                ptc,
+                budget,
+            )?;
+            let mut new_parts: SmallVec<[TermId; 8]> = SmallVec::with_capacity(parts.len());
+            let mut changed = norm_ty.core != ty;
+            for p in parts {
+                let np = normalize_inner(
+                    pt,
+                    exec,
+                    qctx,
+                    caps,
+                    TypeRef::new(p, ty_ref.env),
+                    phase,
+                    active,
+                    depth + 1,
+                    ptc,
+                    budget,
+                )?;
+                if np.core != p {
+                    changed = true;
+                }
+                new_parts.push(np.core);
+            }
+            if !changed {
+                Ok(ty_ref)
+            } else {
+                let core = pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::ValListConcat {
+                        ty: norm_ty.core,
+                        parts: &new_parts,
+                    },
+                );
+                Ok(TypeRef::new(core, ty_ref.env))
+            }
+        }
+
         _ => Ok(ty_ref),
     }
 }

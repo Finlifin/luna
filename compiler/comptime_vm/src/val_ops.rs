@@ -1528,39 +1528,6 @@ pub fn eval_list_concat_val(
     arena.alloc_list(result_ty, flat)
 }
 
-pub fn eval_tuple_append_val(
-    arena: &mut ComptimeArena,
-    pool: &SemanticPool,
-    tid: semantic_pool::ThreadId,
-    tuple: ComptimeVal,
-    element: ComptimeVal,
-) -> VmResult<ComptimeVal> {
-    if let Some(ArenaObj::Tuple { elems }) = arena.get(tuple) {
-        let mut next = Vec::with_capacity(elems.len() + 1);
-        next.extend_from_slice(elems);
-        next.push(element);
-        return arena.alloc_tuple(next);
-    }
-    if let Some(t) = tuple.as_term() {
-        match pool.view(t) {
-            TermData::ValTuple(items) => {
-                let mut next: Vec<ComptimeVal> = items.into_iter().map(ComptimeVal::term).collect();
-                next.push(element);
-                return arena.alloc_tuple(next);
-            }
-            _ => {
-                let elem_term = arena.freeze_val_to_term(pool, tid, element, false)?;
-                let res = crate::ops_kernel::eval_tuple_append(pool, tid, t, elem_term)?;
-                return Ok(ComptimeVal::term(res));
-            }
-        }
-    }
-    Err(VmError::TypeMismatch {
-        expected: "tuple",
-        detail: format!("TupleAppend on {tuple}"),
-    })
-}
-
 pub fn eval_optional_present_val(
     arena: &mut ComptimeArena,
     value: ComptimeVal,

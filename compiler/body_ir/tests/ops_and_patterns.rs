@@ -629,7 +629,6 @@ fn roundtrip_all_expr_op_families() {
         ty_unit,
         span(121, 122),
     );
-    let e_tapp = b.emit_binary(RawOp::TUPLE_APPEND, e_tup, e_i64, ty_unit, span(122, 123));
     let e_thf = b.emit_binary(
         RawOp::TYPE_HAS_FIELD,
         e_tyval,
@@ -858,7 +857,6 @@ fn roundtrip_all_expr_op_families() {
             e_tequal,
             e_tl_idx,
             e_lcat,
-            e_tapp,
             e_thf,
             e_tft,
             e_sft,

@@ -285,8 +285,6 @@ impl RawOp {
 
     pub const LIST_CONCAT: Self = Self(0x80);
 
-    pub const TUPLE_APPEND: Self = Self(0x81);
-
     pub const TYPE_HAS_FIELD: Self = Self(0x82);
 
     pub const TYPE_FIELD_TYPE: Self = Self(0x83);
@@ -518,7 +516,6 @@ impl RawOp {
             Self::TEXT_QUERY => "text-query",
             Self::TYPE_LIST_INDEX => "type-list-index",
             Self::LIST_CONCAT => "list-concat",
-            Self::TUPLE_APPEND => "tuple-append",
             Self::TYPE_HAS_FIELD => "type-has-field",
             Self::TYPE_FIELD_TYPE => "type-field-type",
             Self::STRUCT_FIELD_TYPE => "struct-field-type",
@@ -3735,10 +3732,6 @@ pub enum ExprView<'a> {
     },
     TypeListIndex(ExprId, ExprId),
     ListConcat(ExprId, ExprId),
-    TupleAppend {
-        tuple: ExprId,
-        element: ExprId,
-    },
     TypeHasField {
         subject: ExprId,
         field: ExprId,
@@ -4803,13 +4796,6 @@ pub fn decode_expr<'a>(op: RawOp, data: u64, extra: &'a [u32]) -> ExprView<'a> {
         RawOp::LIST_CONCAT => {
             let (l, r) = unpack2(data);
             ExprView::ListConcat(ExprId(l), ExprId(r))
-        }
-        RawOp::TUPLE_APPEND => {
-            let (tuple, element) = unpack2(data);
-            ExprView::TupleAppend {
-                tuple: ExprId(tuple),
-                element: ExprId(element),
-            }
         }
         RawOp::TYPE_HAS_FIELD => {
             let (subject, field) = unpack2(data);

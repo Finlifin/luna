@@ -2864,11 +2864,6 @@ pub(crate) fn push_children(data: TermData, depth: u32, stack: &mut SmallVec<[(T
             stack.push((field, depth));
         }
 
-        TermData::TupleAppend { tuple, element } => {
-            stack.push((tuple, depth));
-            stack.push((element, depth));
-        }
-
         TermData::AssociatedType { subject, args, .. }
         | TermData::AssociatedValue { subject, args, .. } => {
             stack.push((subject, depth));

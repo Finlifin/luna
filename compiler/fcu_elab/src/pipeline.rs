@@ -984,9 +984,11 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             {
                 assoc_map.insert(ameta.name, TermId(rec.equation_term.0));
             }
-            // Check unused values as eagerly as used ones. Type equations and
-            // type constructors are reduced through the associated recipe.
-            if let Some((_, aitem)) = exec.load_decl_hir(fcu, ad)
+            // Check unused closed associated values as eagerly as used ones.
+            // Parameterized impl associated values depend on impl type parameters and
+            // are reduced via their `assoc_recipes` equation upon instantiation.
+            if impl_hdr.type_params.is_empty()
+                && let Some((_, aitem)) = exec.load_decl_hir(fcu, ad)
                 && let crate::hir_repr::OwnedItemKind::Associated(assoc) = &aitem.kind
                 && assoc.default.is_some()
                 && let Ok(asig) = pt.ensure_decl_sig(ad, exec)
@@ -1872,8 +1874,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                 ));
             }
         }
-        let qctx =
-            ImplQueryContext::new(&empty_overlay, &empty_named).with_caller_pkg(umeta.pkg);
+        let qctx = ImplQueryContext::new(&empty_overlay, &empty_named).with_caller_pkg(umeta.pkg);
         let uname = fcu.pool.sym_str(umeta.name).to_string();
         let uspan = fcu
             .decls

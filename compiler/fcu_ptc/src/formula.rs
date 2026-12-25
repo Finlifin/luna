@@ -873,10 +873,6 @@ pub fn term_has_bound_or_hole(pool: &SemanticPool, root: TermId) -> bool {
                 stack.push(variant);
                 stack.push(field);
             }
-            TermData::TupleAppend { tuple, element } => {
-                stack.push(tuple);
-                stack.push(element);
-            }
             TermData::AssociatedType { subject, args, .. }
             | TermData::AssociatedValue { subject, args, .. } => {
                 stack.push(subject);

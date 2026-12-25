@@ -112,7 +112,6 @@ pub enum HeadKey {
         arg_arity: u32,
     },
     FieldType,
-    TupleAppend,
     RuntimeField(u32),
     /// Concrete value discriminants (distinct values conflict immediately).
     ValUnit,
@@ -178,7 +177,6 @@ impl HeadKey {
             | Self::AssociatedValue { .. }
             | Self::ComptimeCall { .. }
             | Self::FieldType
-            | Self::TupleAppend
             | Self::RuntimeField(_) => false,
         }
     }
@@ -1133,31 +1131,6 @@ impl EGraph {
                     depth + 1,
                 )?);
                 Some(HeadKey::FieldType)
-            }
-            TermData::TupleAppend { tuple, element } => {
-                let tenv = child_env_for(world.pool(), tuple);
-                children.push(self.intern_type_ref_inner(
-                    world,
-                    stack,
-                    TypeRef {
-                        core: tuple,
-                        env: tenv,
-                    },
-                    budget,
-                    depth + 1,
-                )?);
-                let eenv = child_env_for(world.pool(), element);
-                children.push(self.intern_type_ref_inner(
-                    world,
-                    stack,
-                    TypeRef {
-                        core: element,
-                        env: eenv,
-                    },
-                    budget,
-                    depth + 1,
-                )?);
-                Some(HeadKey::TupleAppend)
             }
             TermData::ValUnit => Some(HeadKey::ValUnit),
             TermData::ValBool(b) => Some(HeadKey::ValBool(b)),

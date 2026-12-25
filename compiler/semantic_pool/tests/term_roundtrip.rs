@@ -458,15 +458,6 @@ fn all_72_raw_tags_roundtrip_and_display() {
         },
     );
     check(vft, RawTag::VARIANT_FIELD_TYPE, Sort::Type);
-    // 29: TUPLE_APPEND (open subject)
-    let ta = pool.intern_term(
-        tid,
-        &TermKey::TupleAppend {
-            tuple: rigid_t,
-            element: TermId::BOOL,
-        },
-    );
-    check(ta, RawTag::TUPLE_APPEND, Sort::Type);
     // 30: ASSOCIATED_TYPE
     let at = pool.intern_term(
         tid,
@@ -806,8 +797,11 @@ fn all_72_raw_tags_roundtrip_and_display() {
     );
     check(vsh, RawTag::VAL_STORE_HANDLE, Sort::ComptimeValue);
 
-    // Ensure EVERY SINGLE ONE of the 72 RawTags (`0..=71`) was exercised!
+    // Ensure EVERY active RawTag (`0..=71`, excluding retired tag 29) was exercised!
     for (i, &seen) in seen_tags.iter().enumerate() {
+        if i == 29 {
+            continue;
+        }
         assert!(seen, "RawTag({i}) was not covered by round-trip test");
     }
 }
@@ -915,18 +909,68 @@ fn canonicalization_and_no_special_casing_invariants() {
         TermId::BOOL
     );
 
-    // TupleAppend reduces closed Tuple directly.
-    let t1 = pool.intern_term(tid, &TermKey::Tuple(&[TermId::I32]));
-    let t2 = pool.intern_term(
+    // ValListConcat flattens nested ValListConcat of the same list type.
+    let list_head = DeclId(899);
+    let list_ty = pool.intern_term(
         tid,
-        &TermKey::TupleAppend {
-            tuple: t1,
-            element: TermId::BOOL,
+        &TermKey::NormalForm {
+            head: list_head,
+            sort: Sort::Type,
+            args: &[TermId::TYPE],
+        },
+    );
+    let inner_list = pool.intern_term(
+        tid,
+        &TermKey::ValListConcat {
+            ty: list_ty,
+            parts: &[TermId::I32, TermId::BOOL],
+        },
+    );
+    let concat_list = pool.intern_term(
+        tid,
+        &TermKey::ValListConcat {
+            ty: list_ty,
+            parts: &[inner_list, TermId::STR],
         },
     );
     assert_eq!(
-        t2,
-        pool.intern_term(tid, &TermKey::Tuple(&[TermId::I32, TermId::BOOL]))
+        concat_list,
+        pool.intern_term(
+            tid,
+            &TermKey::ValListConcat {
+                ty: list_ty,
+                parts: &[TermId::I32, TermId::BOOL, TermId::STR],
+            }
+        )
+    );
+
+    // ErrorResult collapses empty ValListConcat and flattens non-empty ValListConcat.
+    let empty_list = pool.intern_term(
+        tid,
+        &TermKey::ValListConcat {
+            ty: list_ty,
+            parts: &[],
+        },
+    );
+    assert_eq!(
+        pool.intern_term(
+            tid,
+            &TermKey::ErrorResult {
+                errors: &[empty_list],
+                result: TermId::I32,
+            }
+        ),
+        TermId::I32
+    );
+    assert_eq!(
+        pool.intern_term(
+            tid,
+            &TermKey::DeferredErrorResult {
+                errors: empty_list,
+                result: TermId::I32,
+            }
+        ),
+        TermId::I32
     );
 
     // NormalForm head NEVER unfolds: Identity<i32> != i32, and Tuple<meta.List<Type>> is generic NF.

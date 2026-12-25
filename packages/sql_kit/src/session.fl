@@ -201,11 +201,11 @@ impl Session<E> where E :- Prepare {
         const code: < src: *Session<E> |- Any > = do {
             const names = meta.reflection.struct_field_names(S);
             const rows = meta.reflection.struct_field_types(S);
-            var acc: < src: *Session<E> |- Any > = '(());
+            var acc: < src: *Session<E> |- Any > = '(Tuple<>.default());
             inline for i in 0..names.len() {
                 const Handle: Type = rows[i];
                 let prev: < src: *Session<E> |- Any > = acc;
-                acc = '(meta.structs.tuple_append(~[src = src]<prev>, link(Handle, src)));
+                acc = '(~[src = src]<prev>.append(link(Handle, src)));
             }
             acc
         }

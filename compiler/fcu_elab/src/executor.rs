@@ -174,6 +174,11 @@ impl FcuElabExecutor {
                 match role {
                     NormalFormRole::Tuple => fcu.protocols.tuple_nf_decl == Some(head),
                     NormalFormRole::List => fcu.protocols.list_nf_decl == Some(head),
+                    NormalFormRole::Pointer => fcu.protocols.pointer_nf_decl == Some(head),
+                    NormalFormRole::Optional => fcu.protocols.optional_nf_decl == Some(head),
+                    NormalFormRole::ErrorQualified => {
+                        fcu.protocols.error_qualified_nf_decl == Some(head)
+                    }
                     NormalFormRole::Array
                     | NormalFormRole::MaybeUninitStorage
                     | NormalFormRole::ManuallyDropStorage

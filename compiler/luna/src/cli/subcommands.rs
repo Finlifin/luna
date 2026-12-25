@@ -1489,7 +1489,6 @@ fn is_single_value_frontend_flag(flag: &str) -> bool {
             | "--stable-map-pattern-protocol"
             | "--struct-pattern-protocol"
             | "--stable-struct-pattern-protocol"
-            | "--type-pattern-protocol"
             | "--literal-into-protocol"
             | "--implies-protocol"
             | "--comptime-implies-protocol"

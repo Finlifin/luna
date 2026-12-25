@@ -300,10 +300,6 @@ fn collect_value_type_params(
         TermData::FieldType { subject, .. } | TermData::VariantFieldType { subject, .. } => {
             collect_value_type_params(fcu, subject, depth + 1, out);
         }
-        TermData::TupleAppend { tuple, element } => {
-            collect_value_type_params(fcu, tuple, depth + 1, out);
-            collect_value_type_params(fcu, element, depth + 1, out);
-        }
         // Do NOT descend into `TermData::Pointer(_)` in return position: returning `*T` / `?*T`
         // creates a storage borrow that must be explicitly declared via `&self.buffer()`.
         _ => {}
@@ -447,10 +443,6 @@ fn term_contains_any_tparam_shifted(
         }
         TermData::FieldType { subject, .. } | TermData::VariantFieldType { subject, .. } => {
             term_contains_any_tparam_shifted(fcu, subject, tparams, binder_shift, depth + 1)
-        }
-        TermData::TupleAppend { tuple, element } => {
-            term_contains_any_tparam_shifted(fcu, tuple, tparams, binder_shift, depth + 1)
-                || term_contains_any_tparam_shifted(fcu, element, tparams, binder_shift, depth + 1)
         }
         _ => false,
     }
@@ -8198,7 +8190,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             | "field_ptr"
                             | "field_value"
                             | "tuple_elem_ptr"
-                            | "tuple_append"
+                            | "tuple_concat"
                             | "construct_struct"
                             | "construct_enum"
                             | "enum_variant_field_ptr"
@@ -10251,7 +10243,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             | ExprView::ObjectQuery { .. }
             | ExprView::TypeListIndex(_, _)
             | ExprView::ListConcat(_, _)
-            | ExprView::TupleAppend { .. }
             | ExprView::TypeHasField { .. }
             | ExprView::TypeFieldType { .. }
             | ExprView::StructFieldType { .. }

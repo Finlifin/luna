@@ -236,8 +236,7 @@ fn measure_depths(
         | TermData::AssociatedTypeCall { .. }
         | TermData::ComptimeCall { .. }
         | TermData::FieldType { .. }
-        | TermData::VariantFieldType { .. }
-        | TermData::TupleAppend { .. } => {
+        | TermData::VariantFieldType { .. } => {
             *min_open = Some(match *min_open {
                 Some(prev) => prev.min(dist),
                 None => dist,
@@ -380,8 +379,7 @@ fn cut_term(
         | TermData::AssociatedTypeCall { .. }
         | TermData::ComptimeCall { .. }
         | TermData::FieldType { .. }
-        | TermData::VariantFieldType { .. }
-        | TermData::TupleAppend { .. } => Ok(StructuralKey::Wildcard),
+        | TermData::VariantFieldType { .. } => Ok(StructuralKey::Wildcard),
 
         TermData::Primitive(_)
         | TermData::DomainMarker(_)

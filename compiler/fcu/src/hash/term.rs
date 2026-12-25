@@ -528,11 +528,6 @@ fn expand_term(fcu: &Fcu, term: TermId, work: &mut Work) {
             work.push(Part::Term(variant));
             work.push(Part::Term(field));
         }
-        TermData::TupleAppend { tuple, element } => {
-            work.push(Part::Byte(39));
-            work.push(Part::Term(tuple));
-            work.push(Part::Term(element));
-        }
         TermData::AssociatedType {
             interface,
             member,

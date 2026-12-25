@@ -4182,10 +4182,6 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             | ExprView::BitConcat(left, right)
             | ExprView::TypeEqual(left, right)
             | ExprView::ListConcat(left, right)
-            | ExprView::TupleAppend {
-                tuple: left,
-                element: right,
-            }
             | ExprView::TypeHasField {
                 subject: left,
                 field: right,

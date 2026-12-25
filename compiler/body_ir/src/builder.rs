@@ -3572,15 +3572,6 @@ impl BodyIrBuilder {
                 ExprView::ListConcat(l, r) => {
                     self.emit_binary(RawOp::LIST_CONCAT, map_expr(l), map_expr(r), ty, span);
                 }
-                ExprView::TupleAppend { tuple, element } => {
-                    self.emit_binary(
-                        RawOp::TUPLE_APPEND,
-                        map_expr(tuple),
-                        map_expr(element),
-                        ty,
-                        span,
-                    );
-                }
                 ExprView::TypeHasField { subject, field } => {
                     self.emit_binary(
                         RawOp::TYPE_HAS_FIELD,

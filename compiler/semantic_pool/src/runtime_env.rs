@@ -916,21 +916,6 @@ pub(crate) fn map_children(
                 )
             }
         }
-        TermData::TupleAppend { tuple, element } => {
-            let nt = f(tuple, 0);
-            let ne = f(element, 0);
-            if nt == tuple && ne == element {
-                orig
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::TupleAppend {
-                        tuple: nt,
-                        element: ne,
-                    },
-                )
-            }
-        }
         TermData::AssociatedType {
             interface,
             member,

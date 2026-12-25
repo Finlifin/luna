@@ -538,13 +538,6 @@ fn write_term(
             out.push('.');
             write_term(fcu, clause_scope, field, depth + 1, out);
         }
-        TermData::TupleAppend { tuple, element } => {
-            out.push_str("TupleAppend<");
-            write_term(fcu, clause_scope, tuple, depth + 1, out);
-            out.push_str(", ");
-            write_term(fcu, clause_scope, element, depth + 1, out);
-            out.push('>');
-        }
         TermData::AssociatedType {
             interface,
             member,

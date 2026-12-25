@@ -221,7 +221,6 @@ pub use patterns.{
     TuplePatternSlot,
     TuplePatternStart,
     TuplePatternView,
-    TypePatternView,
 }
 pub use range.ComptimeRangeBounds;
 pub use reflection_items.{
@@ -468,15 +467,6 @@ pub mod patterns {
         list,
         typed_binding,
         complex,
-    }
-
-    {- Protocol for custom comptime type constructors that expose destructuring
-       without unfolding normal-form head definitions. Returning `null` indicates a
-       pattern mismatch and transfers control to the next match arm. -}
-    pub pure comptime trait TypePatternView {
-        assoc Args: Type;
-
-        pure comptime fn type_pattern_view_destructure(target: Type) -> ?Args;
     }
 
     use .List;
