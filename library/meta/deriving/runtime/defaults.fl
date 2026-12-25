@@ -1,6 +1,7 @@
-use builtin.{Default, Type}
+use builtin.{Any, Default, Tuple, Type}
 use compilation;
 use reflection.struct_init.StructInit;
+use structs as structs;
 
 ^attrs.derivation.default
 pub derive fn by_fields for Default
@@ -8,19 +9,38 @@ where
     requires Type.predicates.is_struct(Self),
 {
     fn default() -> Self {
-        const fields = Self.fields(.include_private = true);
-        var builder = StructInit<Self>.new();
-        inline for i in 0..fields.len() {
-            const f = fields.get(i) match {
-                x? => x,
-                null => compilation.err("field index out of bounds"),
+        inline if Self.is_bit_packed() {
+            const code: < |- Any > = do {
+                const fields = Self.fields(.include_private = true);
+                var acc: < |- Any > = '(Tuple<>.default());
+                inline for i in 0..fields.len() {
+                    const f = fields.get(i) match {
+                        x? => x,
+                        null => compilation.err("field index out of bounds"),
+                    }
+                    const fty = f.Type();
+                    let prev: < |- Any > = acc;
+                    acc = '(~<prev>.append(fty.as(Default).default()));
+                }
+                let final_acc: < |- Any > = acc;
+                '(structs.construct_struct(Self, ~<final_acc>))
             }
-            const fty = f.Type();
-            builder.put(f, fty.as(Default).default());
-        }
-        builder.finish() match {
-            val? => val,
-            null => while true {},
+            ~<code>
+        } else {
+            const fields = Self.fields(.include_private = true);
+            var builder = StructInit<Self>.new();
+            inline for i in 0..fields.len() {
+                const f = fields.get(i) match {
+                    x? => x,
+                    null => compilation.err("field index out of bounds"),
+                }
+                const fty = f.Type();
+                builder.put(f, fty.as(Default).default());
+            }
+            builder.finish() match {
+                val? => val,
+                null => while true {},
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-use builtin.mem.ManuallyDrop;
+use builtin.mem.{ManuallyDrop, read}
 use builtin.{Any, Clone, Default, Tuple, Type, usize}
 use compilation;
 use enums as enums;
@@ -11,19 +11,23 @@ where
 {
     spec fn clone_view(*self) -> MemoryView {
         inline if Type.predicates.is_struct(Self) {
-            const fields = Self.fields(.include_private = true);
-            var acc: MemoryView = empty_view();
-            inline for i in 0..fields.len() {
-                const f = fields.get(i) match {
-                    x? => x,
-                    null => compilation.err("field index out of bounds"),
+            inline if Self.is_bit_packed() {
+                empty_view()
+            } else {
+                const fields = Self.fields(.include_private = true);
+                var acc: MemoryView = empty_view();
+                inline for i in 0..fields.len() {
+                    const f = fields.get(i) match {
+                        x? => x,
+                        null => compilation.err("field index out of bounds"),
+                    }
+                    const fty = f.Type();
+                    inline if not (Self.is_byte_packed() and Type.align_of(fty) > 1usize) {
+                        acc = union_view(acc, fty.as(Clone).clone_view(f.ptr(self)));
+                    }
                 }
-                const fty = f.Type();
-                inline if not (Self.is_byte_packed() and Type.align_of(fty) > 1usize) {
-                    acc = union_view(acc, fty.as(Clone).clone_view(f.ptr(self)));
-                }
+                acc
             }
-            acc
         } else {
             const variants = Self.variants();
             var acc: MemoryView = empty_view();
@@ -55,25 +59,29 @@ where
 
     fn clone(*self) -> Self {
         inline if Type.predicates.is_struct(Self) {
-            const fields = Self.fields(.include_private = true);
-            var builder = StructInit<Self>.new();
-            inline for i in 0..fields.len() {
-                const f = fields.get(i) match {
-                    x? => x,
-                    null => compilation.err("field index out of bounds"),
+            inline if Self.is_bit_packed() {
+                unsafe { read(self) }
+            } else {
+                const fields = Self.fields(.include_private = true);
+                var builder = StructInit<Self>.new();
+                inline for i in 0..fields.len() {
+                    const f = fields.get(i) match {
+                        x? => x,
+                        null => compilation.err("field index out of bounds"),
+                    }
+                    const fty = f.Type();
+                    let cloned = inline if Self.is_byte_packed() and Type.align_of(fty) > 1usize {
+                        let md = ManuallyDrop<fty>.new(f.read_unaligned(self));
+                        fty.as(Clone).clone(unsafe { md.as_ptr() })
+                    } else {
+                        fty.as(Clone).clone(f.ptr(self))
+                    }
+                    builder.put(f, cloned);
                 }
-                const fty = f.Type();
-                let cloned = inline if Self.is_byte_packed() and Type.align_of(fty) > 1usize {
-                    let md = ManuallyDrop<fty>.new(f.read_unaligned(self));
-                    fty.as(Clone).clone(unsafe { md.as_ptr() })
-                } else {
-                    fty.as(Clone).clone(f.ptr(self))
+                builder.finish() match {
+                    val? => val,
+                    null => while true {},
                 }
-                builder.put(f, cloned);
-            }
-            builder.finish() match {
-                val? => val,
-                null => while true {},
             }
         } else {
             const variants = Self.variants();
