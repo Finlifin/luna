@@ -11,13 +11,16 @@ use luna_base.{Digest128, ExtraSlice}
 use std.prelude.*;
 use term_ids.{TermId, TypeRef}
 
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
 pub enum NicheKind {
-    none,
-    bool_niche,
-    non_zero,
-    u32_max,
-    option_case_custom,
-    discrete_sentinel,
+    none = 0,
+    bool_niche = 1,
+    non_zero = 2,
+    u32_max = 3,
+    option_case_custom = 4,
+    discrete_sentinel = 5,
 }
 
 derive Clone, Copy, Eq, Debug for NicheKind;

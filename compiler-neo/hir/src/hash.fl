@@ -70,9 +70,11 @@ where
         .item(item) => hir.owner(item).unwrap().item_tag'tag_name,
         .expr(e) => {
             let tag = hir.expr_tag(e).unwrap();
-            if tag == HirExprTag.take_view and link.cold != u32.MAX {
-                if hir.views.get(link.cold.as(usize)) is view? do {
-                    return view.kind'tag_name;
+            if tag == HirExprTag.take_view {
+                if link.cold is slot? do {
+                    if hir.views.get(slot.index()) is view? do {
+                        return view.kind'tag_name;
+                    }
                 }
             }
             tag'tag_name
@@ -89,9 +91,9 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if link.cold != u32.MAX {
+    if link.cold is slot? do {
         if link.element is .expr(_) do {
-            return hir.views.get(link.cold.as(usize));
+            return hir.views.get(slot.index());
         }
     }
     null

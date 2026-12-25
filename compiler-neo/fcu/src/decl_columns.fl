@@ -31,6 +31,7 @@ struct Contract {
     -- Revision-local. Only a checked definition can publish this relation.
     proven_exit: ?ExtraSlice = null,
     effect_views: ?ExtraSlice,
+
     -- A spec's returned paths precede elaboration of its own clauses.
     pending_spec: bool = false,
     words: ExtraSlice,
@@ -56,6 +57,38 @@ derive Clone, Copy for RegisteredOwner;
 
 const MAX_LOCAL_DECLS: usize = 0x8000_0000usize;
 
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum BodySlotId {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for BodySlotId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for BodySlotId {}
+
+impl Eq for BodySlotId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+unsafe impl Send for BodySlotId {}
+
+unsafe impl Sync for BodySlotId {}
+
+impl BodySlotId {
+    pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
 struct DeclColumns {
     base: u32,
     headers: Vec<Box<headers.Row>>,
@@ -75,10 +108,10 @@ struct DeclColumns {
     contract_extra: Vec<u32>,
     layouts: Vec<?TypeLayout>,
     offsets: Vec<u64>,
-    body_indices: Vec<?u32>,
+    body_indices: Vec<?BodySlotId>,
     bodies: Vec<BodyIr>,
-    reusable_body_slots: Vec<u32>,
-    upstream_body_indices: Vec<?u32>,
+    reusable_body_slots: Vec<BodySlotId>,
+    upstream_body_indices: Vec<?BodySlotId>,
     fields: Vec<TermId>,
     field_names: Vec<SymId>,
     associated: Vec<DeclId>,
@@ -103,10 +136,10 @@ impl DeclColumns {
             contract_extra: Vec<u32>.new(),
             layouts: Vec<?TypeLayout>.new(),
             offsets: Vec<u64>.new(),
-            body_indices: Vec<?u32>.new(),
+            body_indices: Vec<?BodySlotId>.new(),
             bodies: Vec<BodyIr>.new(),
-            reusable_body_slots: Vec<u32>.new(),
-            upstream_body_indices: Vec<?u32>.new(),
+            reusable_body_slots: Vec<BodySlotId>.new(),
+            upstream_body_indices: Vec<?BodySlotId>.new(),
             fields: Vec<TermId>.new(),
             field_names: Vec<SymId>.new(),
             associated: Vec<DeclId>.new(),
@@ -457,7 +490,7 @@ impl DeclColumns {
     fn body(*self, id: DeclId) -> &self ?*BodyIr {
         let i? = self.local_index(id) else { return null; }
         let k? = self.body_indices.get(i).unwrap() else { return null; }
-        self.bodies.get_ref(k.as(usize))
+        self.bodies.get_ref(k.index())
     }
 
     -- Vacate a dirty body slot for in-place overwrite on incremental refresh.
@@ -474,7 +507,7 @@ impl DeclColumns {
     {
         let i? = self.local_index(id) else { return false; }
         let slot? = self.body_indices.get(i).unwrap() else { return true; }
-        self.bodies[slot.as(usize)].* = BodyIr.new(id);
+        self.bodies[slot.index()].* = BodyIr.new(id);
         self.body_indices[i].* = null;
         self.reusable_body_slots.push(slot);
         true
@@ -500,25 +533,24 @@ impl DeclColumns {
         return false while body.owner != id;
         if self.body_indices.get(i).unwrap() is existing? do {
             return false while not replace;
-            self.bodies[existing.as(usize)].* = body;
+            self.bodies[existing.index()].* = body;
             self.meta[i].transparent.* = transparent;
             return true;
         }
         if self.reusable_body_slots.pop() is slot? do {
-            self.bodies[slot.as(usize)].* = body;
+            self.bodies[slot.index()].* = body;
             self.body_indices[i].* = slot;
             self.meta[i].transparent.* = transparent;
             return true;
         }
-        let len = self.bodies.len();
-        return error AllocErr.OutOfMemory while len >= u32.MAX.as(usize);
+        let slot? = BodySlotId.from_index(self.bodies.len()) else { return error AllocErr.OutOfMemory; }
         self.bodies.try_push(body)!;
-        self.body_indices[i].* = len.as(u32);
+        self.body_indices[i].* = slot;
         self.meta[i].transparent.* = transparent;
         true
     }
 
-    fn upstream_body_slot(*self, id: DeclId) -> ?u32 {
+    fn upstream_body_slot(*self, id: DeclId) -> ?BodySlotId {
         return null while id.raw_u32() >= self.base.*;
         let i = id.index();
         return null while i >= self.upstream_body_indices.len();
@@ -527,7 +559,7 @@ impl DeclColumns {
 
     -- Demand-decoded upstream bodies share the body arena without entering
     -- local body_indices, so local export_flimg never republishes them.
-    fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr u32
+    fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr BodySlotId
     where
         outcomes
             modify(self, body'cell)
@@ -552,20 +584,21 @@ impl DeclColumns {
             return existing;
         }
         if self.reusable_body_slots.pop() is slot? do {
-            self.bodies[slot.as(usize)].* = body;
+            self.bodies[slot.index()].* = body;
             self.upstream_body_indices[i].* = slot;
             return slot;
         }
-        let len = self.bodies.len();
-        return error AllocErr.OutOfMemory while len >= u32.MAX.as(usize);
+        let slot? = BodySlotId.from_index(self.bodies.len()) else { return error AllocErr.OutOfMemory; }
         self.bodies.try_push(body)!;
-        let slot = len.as(u32);
         self.upstream_body_indices[i].* = slot;
         slot
     }
 }
 
 test decl_columns_checked_bounds_and_inplace_body_reuse {
+    std.panic.assert_eq(Type.size_of(BodySlotId), 4usize);
+    std.panic.assert_eq(Type.size_of(?BodySlotId), 4usize);
+
     var cols = DeclColumns.new();
     let d0 = cols.ref.add().unwrap();
     let d1 = cols.ref.add().unwrap();

@@ -63,25 +63,31 @@ where
 {
     rpo_num: Vec<u32, .A = A, .allocator = allocator>,
     rpo_order: Vec<u32, .A = A, .allocator = allocator>,
-    idom: Vec<u32, .A = A, .allocator = allocator>,
+    idom: Vec<?MachBlockId, .A = A, .allocator = allocator>,
 }
 
-fn intersect_idom(idom: Slice<u32>, rpo_num: Slice<u32>, b1_in: u32, b2_in: u32, max_steps: usize) -> u32 {
+fn intersect_idom(
+    idom: Slice<?MachBlockId>,
+    rpo_num: Slice<u32>,
+    b1_in: MachBlockId,
+    b2_in: MachBlockId,
+    max_steps: usize,
+) -> MachBlockId {
     var f1 = b1_in;
     var f2 = b2_in;
     var steps: usize = 0usize;
     while f1 != f2 and steps <= max_steps {
         steps += 1usize;
-        while rpo_num[f1.as(usize)].* > rpo_num[f2.as(usize)].* and steps <= max_steps {
+        while rpo_num[f1.index()].* > rpo_num[f2.index()].* and steps <= max_steps {
             steps += 1usize;
-            let nxt = idom[f1.as(usize)].*;
-            break while nxt == u32.MAX or nxt == f1;
+            let nxt? = idom[f1.index()].* else { break; }
+            break while nxt == f1;
             f1 = nxt;
         }
-        while rpo_num[f2.as(usize)].* > rpo_num[f1.as(usize)].* and steps <= max_steps {
+        while rpo_num[f2.index()].* > rpo_num[f1.index()].* and steps <= max_steps {
             steps += 1usize;
-            let nxt = idom[f2.as(usize)].*;
-            break while nxt == u32.MAX or nxt == f2;
+            let nxt? = idom[f2.index()].* else { break; }
+            break while nxt == f2;
             f2 = nxt;
         }
     }
@@ -102,14 +108,15 @@ where
 {
     let n = func.block_count();
     var rpo_num = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-    var idom = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var idom = Vec<?MachBlockId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     var rpo_order = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     if n == 0usize {
         return DomInfo<.A = A, .allocator = alloc> { rpo_num: rpo_num, rpo_order: rpo_order, idom: idom }
     }
+    let entry_id = MachBlockId.from_index(0usize).unwrap();
     if n == 1usize {
         rpo_num.try_push(0u32)!;
-        idom.try_push(0u32)!;
+        idom.try_push(entry_id)!;
         rpo_order.try_push(0u32)!;
         return DomInfo<.A = A, .allocator = alloc> { rpo_num: rpo_num, rpo_order: rpo_order, idom: idom }
     }
@@ -117,7 +124,7 @@ where
     var pred_head = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     for _ in 0usize..n {
         rpo_num.try_push(u32.MAX)!;
-        idom.try_push(u32.MAX)!;
+        idom.try_push(null)!;
         visited.try_push(false)!;
         pred_head.try_push(0u32)!;
     }
@@ -170,7 +177,7 @@ where
     }
 
     -- Cooper-Harvey-Kennedy iterative idom fixpoint over reachable RPO blocks.
-    idom.set(0usize, 0u32);
+    idom.set(0usize, entry_id);
     let max_steps = n * 2usize + 4usize;
     var changed = true;
     var iter: usize = 0usize;
@@ -181,23 +188,25 @@ where
         for oi in 1usize..rpo_order.len() {
             let b_u32 = rpo_order[oi].*;
             let b = b_u32.as(usize);
-            var new_idom = u32.MAX;
+            var new_idom: ?MachBlockId = null;
             var cur = pred_head.get(b).unwrap_or(0u32);
             while cur != 0u32 {
                 let ei = (cur - 1u32).as(usize);
                 let p_u32 = pred_from[ei].*;
                 cur = pred_next[ei].*;
-                continue while idom.get(p_u32.as(usize)).unwrap_or(u32.MAX) == u32.MAX;
-                if new_idom == u32.MAX {
-                    new_idom = p_u32;
+                continue while idom.get(p_u32.as(usize)).unwrap_or(null).is_none();
+                let pid = MachBlockId.new(p_u32).unwrap();
+                if new_idom is cur_dom? do {
+                    new_idom = intersect_idom(idom.as_slice(), rpo_num.as_slice(), pid, cur_dom, max_steps);
                 } else {
-                    new_idom =
-                        intersect_idom(idom.as_slice(), rpo_num.as_slice(), p_u32, new_idom, max_steps);
+                    new_idom = pid;
                 }
             }
-            if new_idom != u32.MAX and idom.get(b).unwrap_or(u32.MAX) != new_idom {
-                idom.set(b, new_idom);
-                changed = true;
+            if new_idom is nid? do {
+                if idom.get(b).unwrap_or(null) != nid {
+                    idom.set(b, nid);
+                    changed = true;
+                }
             }
         }
     }
@@ -205,7 +214,7 @@ where
     DomInfo<.A = A, .allocator = alloc> { rpo_num: rpo_num, rpo_order: rpo_order, idom: idom }
 }
 
-fn block_dominates(idom: Slice<u32>, rpo_num: Slice<u32>, dom_b: usize, target_b: usize) -> bool {
+fn block_dominates(idom: Slice<?MachBlockId>, rpo_num: Slice<u32>, dom_b: usize, target_b: usize) -> bool {
     return false while dom_b >= rpo_num.len() or target_b >= rpo_num.len();
     let dom_rpo = rpo_num[dom_b].*;
     let tgt_rpo = rpo_num[target_b].*;
@@ -218,9 +227,10 @@ fn block_dominates(idom: Slice<u32>, rpo_num: Slice<u32>, dom_b: usize, target_b
     let limit = rpo_num.len();
     while cur != dom_b and steps < limit {
         steps += 1usize;
-        let parent = idom[cur].*;
-        return false while parent == u32.MAX or parent.as(usize) == cur;
-        cur = parent.as(usize);
+        let parent? = idom[cur].* else { return false; }
+        let p = parent.index();
+        return false while p == cur;
+        cur = p;
         return false while rpo_num[cur].* < dom_rpo;
     }
     cur == dom_b
@@ -293,16 +303,15 @@ fn remat_and_alias_compatible(
     d_alias.is_none() and s_alias.is_none()
 }
 
-fn resolve_subst(subst: Slice<u32>, v: VReg) -> VReg {
+fn resolve_subst(subst: Slice<?VReg>, v: VReg) -> VReg {
     let n = subst.len();
     var cur = v;
     var hops: usize = 0usize;
     while hops < n {
         let idx = cur.index();
         break while idx >= n;
-        let next_raw = subst[idx].*;
-        break while next_raw == u32.MAX or next_raw == cur.raw_u32();
-        let nxt? = VReg.new(next_raw) else { break; }
+        let nxt? = subst[idx].* else { break; }
+        break while nxt == cur;
         cur = nxt;
         hops += 1usize;
     }
@@ -351,7 +360,7 @@ where
 pub fn compact_ssa_params(
     func: *MachFunc<.A = A, .allocator = alloc>,
     param_keep: Slice<bool>,
-    param_subst: Slice<u32>,
+    param_subst: Slice<?VReg>,
 ) -> u32
 where
     A :- Allocator,
@@ -534,11 +543,11 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     def_count: Vec<u32, .A = A, .allocator = allocator>,
-    def_block: Vec<u32, .A = A, .allocator = allocator>,
+    def_block: Vec<?MachBlockId, .A = A, .allocator = allocator>,
     def_pos: Vec<u32, .A = A, .allocator = allocator>,
     is_param: Vec<bool, .A = A, .allocator = allocator>,
     constrained: Vec<bool, .A = A, .allocator = allocator>,
-    copy_subst: Vec<u32, .A = A, .allocator = allocator>,
+    copy_subst: Vec<?VReg, .A = A, .allocator = allocator>,
     root_extended: Vec<bool, .A = A, .allocator = allocator>,
     dead_copy_blocks: Vec<u32, .A = A, .allocator = allocator>,
     dead_copy_slots: Vec<u32, .A = A, .allocator = allocator>,
@@ -587,11 +596,11 @@ where
     -- 1. Reset reusable O(V) scratch buffers.
     for vi in 0usize..vc {
         scratch.def_count.set(vi, 0u32);
-        scratch.def_block.set(vi, u32.MAX);
+        scratch.def_block.set(vi, null);
         scratch.def_pos.set(vi, 0u32);
         scratch.is_param.set(vi, false);
         scratch.constrained.set(vi, false);
-        scratch.copy_subst.set(vi, u32.MAX);
+        scratch.copy_subst.set(vi, null);
         scratch.root_extended.set(vi, false);
     }
     scratch.dead_copy_blocks.clear();
@@ -605,7 +614,7 @@ where
             let vi = b_params[pi].*.index();
             continue while vi >= vc;
             scratch.def_count.set(vi, scratch.def_count[vi].*.saturating_add(1u32));
-            scratch.def_block.set(vi, bi.as(u32));
+            scratch.def_block.set(vi, bid);
             scratch.def_pos.set(vi, 0u32);
             scratch.is_param.set(vi, true);
         }
@@ -620,7 +629,7 @@ where
                         let vi = dv.index();
                         if vi < vc {
                             scratch.def_count.set(vi, scratch.def_count[vi].*.saturating_add(1u32));
-                            scratch.def_block.set(vi, bi.as(u32));
+                            scratch.def_block.set(vi, bid);
                             scratch.def_pos.set(vi, (ii + 1usize).as(u32));
                             if op.role == .fixed_def or op.role == .early_def_vreg {
                                 scratch.constrained.set(vi, true);
@@ -669,17 +678,16 @@ where
                 continue while not remat_and_alias_compatible(func, dst, src);
 
                 -- Explicit dominance check: `src` must strictly precede `dst` in same block or dominate `bi`.
-                let sb = scratch.def_block[si].*;
-                let db = scratch.def_block[di].*;
-                continue while sb == u32.MAX or db == u32.MAX;
+                let sb? = scratch.def_block[si].* else { continue; }
+                let db? = scratch.def_block[di].* else { continue; }
                 let dom_ok = if sb == db {
                     scratch.def_pos[si].* < scratch.def_pos[di].*
                 } else {
-                    block_dominates(dom.idom.as_slice(), dom.rpo_num.as_slice(), sb.as(usize), db.as(usize))
+                    block_dominates(dom.idom.as_slice(), dom.rpo_num.as_slice(), sb.index(), db.index())
                 }
                 continue while not dom_ok;
 
-                scratch.copy_subst.set(di, src.raw_u32());
+                scratch.copy_subst.set(di, src);
                 scratch.dead_copy_blocks.try_push(bi.as(u32))!;
                 scratch.dead_copy_slots.try_push(ii.as(u32))!;
                 scratch.dead_copy_dsts.try_push(dst)!;
@@ -694,16 +702,16 @@ where
         -- Path-compress `copy_subst` to transitive roots (guarded against cycles) and mark
         -- every extended root VReg so stale `FLAG_KILL` bits on its pre-existing uses are cleared.
         for vi in 0usize..vc {
-            continue while scratch.copy_subst[vi].* == u32.MAX;
+            continue while scratch.copy_subst[vi].*.is_none();
             let v = VReg.from_index(vi).unwrap();
             let root = resolve_subst(scratch.copy_subst.as_slice(), v);
             if root != v {
-                scratch.copy_subst.set(vi, root.raw_u32());
+                scratch.copy_subst.set(vi, root);
                 if root.index() < vc {
                     scratch.root_extended.set(root.index(), true);
                 }
             } else {
-                scratch.copy_subst.set(vi, u32.MAX);
+                scratch.copy_subst.set(vi, null);
             }
         }
 
@@ -843,9 +851,9 @@ where
         }
     }
 
-    var param_subst = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
+    var param_subst = Vec<?VReg, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
     for _ in 0usize..vc {
-        param_subst.try_push(u32.MAX)!;
+        param_subst.try_push(null)!;
     }
 
     var elim_params_count: u32 = 0u32;
@@ -874,17 +882,17 @@ where
 
             -- Strict dominance: `x` MUST be defined in a strict dominator block of `bi`
             -- (mathematically prevents use-before-def AND intra-block param-to-param cycles!).
-            let x_blk = scratch.def_block[x_idx].*;
-            continue while x_blk == u32.MAX or x_blk.as(usize) == bi;
+            let x_blk? = scratch.def_block[x_idx].* else { continue; }
+            continue while x_blk == bid;
             continue while not block_dominates(
                 dom.idom.as_slice(),
                 dom.rpo_num.as_slice(),
-                x_blk.as(usize),
+                x_blk.index(),
                 bi,
             );
 
             param_keep.set(p_idx, false);
-            param_subst.set(p_idx, x.raw_u32());
+            param_subst.set(p_idx, x);
             elim_params_count += 1u32;
         }
     }
@@ -897,16 +905,16 @@ where
         scratch.root_extended.set(vi, false);
     }
     for vi in 0usize..vc {
-        continue while param_subst[vi].* == u32.MAX;
+        continue while param_subst[vi].*.is_none();
         let v = VReg.from_index(vi).unwrap();
         let root = resolve_subst(param_subst.as_slice(), v);
         if root != v {
-            param_subst.set(vi, root.raw_u32());
+            param_subst.set(vi, root);
             if root.index() < vc {
                 scratch.root_extended.set(root.index(), true);
             }
         } else {
-            param_subst.set(vi, u32.MAX);
+            param_subst.set(vi, null);
         }
     }
 
@@ -975,19 +983,19 @@ where
     var dom = try_compute_dom_info(func)!;
     let vc = func.vreg_count();
     var def_count = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
-    var def_block = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
+    var def_block = Vec<?MachBlockId, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
     var def_pos = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
     var is_param = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
     var constrained = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
-    var copy_subst = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
+    var copy_subst = Vec<?VReg, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
     var root_extended = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
     for _ in 0usize..vc {
         def_count.try_push(0u32)!;
-        def_block.try_push(u32.MAX)!;
+        def_block.try_push(null)!;
         def_pos.try_push(0u32)!;
         is_param.try_push(false)!;
         constrained.try_push(false)!;
-        copy_subst.try_push(u32.MAX)!;
+        copy_subst.try_push(null)!;
         root_extended.try_push(false)!;
     }
     var max_block_insts: usize = 0usize;

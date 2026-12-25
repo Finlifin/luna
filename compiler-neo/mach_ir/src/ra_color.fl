@@ -44,6 +44,34 @@ pub struct ChordalAllocResult {
 
 derive Clone, Copy, Eq, Debug for ChordalAllocResult;
 
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum NaturalLoopId {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for NaturalLoopId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for NaturalLoopId {}
+
+impl Eq for NaturalLoopId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl NaturalLoopId {
+    pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
 struct NaturalLoop {
     header: usize,
     depth: u16,
@@ -58,12 +86,16 @@ derive Clone, Copy for NaturalLoop;
 struct NaturalLoopMap {
     loops: Vec<NaturalLoop>,
     loop_blocks: Vec<usize>,
-    block_loop: Vec<?usize>,
+    block_loop: Vec<?NaturalLoopId>,
 }
 
 impl NaturalLoopMap {
     fn empty() -> Self {
-        Self { loops: Vec<NaturalLoop>.new(), loop_blocks: Vec<usize>.new(), block_loop: Vec<?usize>.new() }
+        Self {
+            loops: Vec<NaturalLoop>.new(),
+            loop_blocks: Vec<usize>.new(),
+            block_loop: Vec<?NaturalLoopId>.new(),
+        }
     }
 
     fn build(
@@ -84,7 +116,7 @@ impl NaturalLoopMap {
 
         var loops = Vec<NaturalLoop>.new();
         var loop_blocks = Vec<usize>.new();
-        var block_loop = Vec<?usize>.with_capacity(nb);
+        var block_loop = Vec<?NaturalLoopId>.with_capacity(nb);
         var in_cur = Vec<bool>.with_capacity(nb);
         for _ in 0usize..nb {
             block_loop.push(null);
@@ -220,7 +252,7 @@ impl NaturalLoopMap {
                     }
                 }
                 let bend = loop_blocks.len();
-                let lidx = loops.len();
+                let lidx = NaturalLoopId.from_index(loops.len()).unwrap();
                 loops
                     .push(
                         NaturalLoop {
@@ -235,7 +267,7 @@ impl NaturalLoopMap {
                 for k in 0usize..cur_blocks.len() {
                     let b = cur_blocks.get(k).unwrap();
                     if block_loop.get(b).unwrap() is prev_l? do {
-                        if hblk.loop_depth > loops.get(prev_l).unwrap().depth {
+                        if hblk.loop_depth > loops.get(prev_l.index()).unwrap().depth {
                             block_loop.set(b, lidx);
                         }
                     } else {
@@ -252,8 +284,8 @@ impl NaturalLoopMap {
         Self { loops: loops, loop_blocks: loop_blocks, block_loop: block_loop }
     }
 
-    fn contains(*self, loop_idx: usize, bi: usize) -> bool {
-        let lp = self.loops.get(loop_idx).unwrap();
+    fn contains(*self, loop_idx: NaturalLoopId, bi: usize) -> bool {
+        let lp = self.loops.get(loop_idx.index()).unwrap();
         for k in lp.blocks_start..lp.blocks_end {
             return true while self.loop_blocks.get(k).unwrap() == bi;
         }
@@ -266,15 +298,15 @@ impl NaturalLoopMap {
         *self,
         func: *MachFunc<.A = A, .allocator = alloc>,
         live: *LivenessInfo,
-        loop_idx: usize,
+        loop_idx: NaturalLoopId,
         av: VReg,
     ) -> bool where A :- Allocator, quote alloc: lift *A {
-        let lp = self.loops.get(loop_idx).unwrap();
+        let lp = self.loops.get(loop_idx.index()).unwrap();
         let avi = av.index();
         return false while not live.is_live_in(lp.header, avi);
         return false while live.dist_in(lp.header, avi) < LOOP_EXIT_PENALTY;
         let db? = live.def_block.get(avi).unwrap() else { return false; }
-        return false while self.contains(loop_idx, db);
+        return false while self.contains(loop_idx, db.index());
         for k in lp.blocks_start..lp.blocks_end {
             let b = self.loop_blocks.get(k).unwrap();
             let bid = MachBlockId.from_index(b).unwrap();
@@ -308,10 +340,10 @@ impl NaturalLoopMap {
         *self,
         func: *MachFunc<.A = A, .allocator = alloc>,
         live: *LivenessInfo,
-        loop_idx: usize,
+        loop_idx: NaturalLoopId,
         v: VReg,
     ) -> bool where A :- Allocator, quote alloc: lift *A {
-        let lp = self.loops.get(loop_idx).unwrap();
+        let lp = self.loops.get(loop_idx.index()).unwrap();
         let vi = v.index();
         for k in lp.blocks_start..lp.blocks_end {
             let b = self.loop_blocks.get(k).unwrap();
@@ -332,7 +364,7 @@ impl NaturalLoopMap {
 }
 
 struct LoopSplit {
-    loop_idx: usize,
+    loop_idx: NaturalLoopId,
     vreg: VReg,
     preg: PReg,
     slot: PhysLoc,
@@ -358,7 +390,7 @@ fn has_any_split_for_vreg(splits: *Vec<LoopSplit>, v: VReg) -> bool {
     false
 }
 
-fn has_split_for_preg_in_loop(splits: *Vec<LoopSplit>, loop_idx: usize, preg: PReg) -> bool {
+fn has_split_for_preg_in_loop(splits: *Vec<LoopSplit>, loop_idx: NaturalLoopId, preg: PReg) -> bool {
     for i in 0usize..splits.len() {
         let sp = splits.get(i).unwrap();
         if sp.loop_idx == loop_idx and sp.preg == preg {
@@ -657,7 +689,7 @@ where
                     let victim = active_vregs.get(sai).unwrap();
                     let vreg_pr = split_reg.unwrap();
                     let vcls = func.vreg_class(victim).unwrap_or(.gpr64);
-                    let lp = loop_map.loops.get(loop_idx).unwrap();
+                    let lp = loop_map.loops.get(loop_idx.index()).unwrap();
                     let slot = func
                         .try_add_spill_slot(
                             SpillSlotDesc {
@@ -1429,7 +1461,7 @@ where
         let sp = loop_splits.get(si).unwrap();
         let reg_loc = PhysLoc.from_reg(sp.preg);
         continue while func.assigned_loc(sp.vreg).unwrap() != reg_loc;
-        let lp = loop_map.loops.get(sp.loop_idx).unwrap();
+        let lp = loop_map.loops.get(sp.loop_idx.index()).unwrap();
         let h_id = MachBlockId.from_index(lp.header).unwrap();
 
         -- Entry saves: on every predecessor edge `pre -> header` from outside the loop.
@@ -1532,4 +1564,12 @@ where
 {
     var live = compute_liveness_and_next_use(func);
     allocate_chordal_with_liveness(func, target, live.ref)
+}
+
+test ra_compact_niche_handle_layouts {
+    std.panic.assert_eq(Type.size_of(NaturalLoopId), 4usize);
+    std.panic.assert_eq(Type.size_of(?NaturalLoopId), 4usize);
+    std.panic.assert_eq(Type.size_of(?MachBlockId), 4usize);
+    std.panic.assert_eq(Type.size_of(?VReg), 4usize);
+    std.panic.assert_eq(Type.size_of(?ra_liveness.RpoOrder), 4usize);
 }

@@ -56,11 +56,11 @@ where
 {
     let i? = cols.local_index(id) else { return false; }
     let slot? = cols.body_indices.get(i).unwrap() else { return false; }
-    let _? = cols.bodies.swap_remove(slot.as(usize)) else { return false; }
+    let _? = cols.bodies.swap_remove(slot.index()) else { return false; }
     cols.body_indices[i].* = null;
     let moved_from = cols.bodies.len();
-    if slot.as(usize) < moved_from {
-        let old_tail = moved_from.as(u32);
+    if slot.index() < moved_from {
+        let old_tail = decl_columns.BodySlotId.from_index(moved_from).unwrap();
         var repaired_free = false;
         for k in 0usize..cols.reusable_body_slots.len() {
             if cols.reusable_body_slots[k].* == old_tail {
@@ -70,7 +70,8 @@ where
             }
         }
         if not repaired_free {
-            let moved = cols.bodies[slot.as(usize)].owner.*;
+            let moved = cols.bodies[slot.index()].owner.*;
+
             -- The dense arena is shared. Repair the moved owner's original
             -- index even when the last row was demand-loaded from an image.
             if moved.raw_u32() < cols.first_local() {
@@ -100,7 +101,16 @@ fn commit_set_contract(
 where
     outcomes
         modify(cols)
-            and read(words, forwarding, trait_bound, trait_bound_views, conditions, effect_views, .heap, .external)
+            and read(
+                words,
+                forwarding,
+                trait_bound,
+                trait_bound_views,
+                conditions,
+                effect_views,
+                .heap,
+                .external,
+            )
             and write(.heap, .external)
             and kill(cols.contract_extra.buffer(), .heap, .external)
             and system(),
@@ -142,11 +152,13 @@ where
         views = ExtraSlice.new(last.as(u32), effect_views.len().as(u32));
         return false while views.is_none();
     }
+
     -- Applied and declared contracts have independent fact indices.
     let views_end = last + effect_views.len();
     var bound_views: ?ExtraSlice = null;
     if not trait_bound_views.is_empty() {
-        return false while bound.is_none() or trait_bound_views.len() % 3usize != 0usize
+        return false while bound.is_none()
+            or trait_bound_views.len() % 3usize != 0usize
             or trait_bound_views.len() > u32.MAX.as(usize) - views_end;
         bound_views = ExtraSlice.new(views_end.as(u32), trait_bound_views.len().as(u32));
         return false while bound_views.is_none();
@@ -191,7 +203,8 @@ where
 {
     -- The input records contain borrowed word slices. Pack and relocate
     -- the entire batch before growing either destination buffer.
-    return false while cols.summary_extra.len() > u32.MAX.as(usize) or cols.contract_extra.len() > u32.MAX.as(usize);
+    return false while cols.summary_extra.len() > u32.MAX.as(usize)
+        or cols.contract_extra.len() > u32.MAX.as(usize);
     var cursor = cols.summary_extra.len().as(u32);
     var local_end = cols.contract_extra.len().as(u32);
     var batch = Vec<VerifiedRow>.with_capacity(records.len());
@@ -257,7 +270,16 @@ impl:verified_products DenseDeclTable {
     where
         outcomes
             modify(self)
-                and read(words, forwarding, trait_bound, trait_bound_views, conditions, effect_views, .heap, .external)
+                and read(
+                    words,
+                    forwarding,
+                    trait_bound,
+                    trait_bound_views,
+                    conditions,
+                    effect_views,
+                    .heap,
+                    .external,
+                )
                 and write(.heap, .external)
                 and kill(self.storage, .heap, .external)
                 and system(),
@@ -492,11 +514,7 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
         cols.summaries[i].* = null;
         cols.effect_members[i].* = ExtraSlice.EMPTY;
         return true while cols.body_indices.get(i).unwrap().is_none();
-        if reuse_body_slot {
-            cols.vacate_body_for_reuse(id)
-        } else {
-            commit_discard_body(cols, id)
-        }
+        if reuse_body_slot { cols.vacate_body_for_reuse(id) } else { commit_discard_body(cols, id) }
     }
 
     -- Materialize only the requested function's seven ranges. The original
@@ -647,13 +665,19 @@ test applied_trait_views_keep_their_own_fact_indices {
     let bound = [13u32, 21u32];
     let member = [0u32, 41u32, 51u32];
     let applied = [1u32, 42u32, 52u32];
-    std.panic.assert(not table.set_contract(
-        id, own.as_slice(), .trait_bound_views = applied.as_slice(),
-    ));
-    std.panic.assert(table.set_contract(
-        id, own.as_slice(), .trait_bound = bound.as_slice(),
-        .effect_views = member.as_slice(), .trait_bound_views = applied.as_slice(),
-    ));
+    std.panic.assert(not table.set_contract(id, own.as_slice(), .trait_bound_views = applied.as_slice()));
+    std
+        .panic
+        .assert(
+            table
+                .set_contract(
+                    id,
+                    own.as_slice(),
+                    .trait_bound = bound.as_slice(),
+                    .effect_views = member.as_slice(),
+                    .trait_bound_views = applied.as_slice(),
+                ),
+        );
     let direct = table.effect_views(id).unwrap();
     let inherited = table.effect_views(id, .trait_bound = true).unwrap();
     for i in 0usize..3usize {

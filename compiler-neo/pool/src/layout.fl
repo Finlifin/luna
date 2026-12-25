@@ -68,6 +68,7 @@ where
 
     pool: *SemanticPool<.A = A, .allocator = allocator>,
     pointer_bytes: u32,
+
     -- A query may touch just one late declaration in a large mounted unit.
     defs: HashMap<DeclId, Definition, .A = A, .allocator = allocator>,
     missing: ?DeclId = null,
@@ -183,7 +184,9 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 }
                 let id? = DeclId.new(head) else { break; }
                 if self.missing.* != id and not self.defs.contains_key(id) {
-                    self.siblings.try_push(id)! { _ => return, }
+                    self.siblings.try_push(id)! {
+                        _ => return,
+                    }
                     self.remaining_siblings.* += 1usize;
                 }
                 break;
@@ -280,6 +283,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         let previous = self.defs.try_insert(decl, def)!;
         self.members.try_extend_from_slice(fields)!;
         self.missing.* = null;
+
         -- Completed sublayouts cannot have used an absent definition.
         -- A replacement, however, can change every enclosing layout.
         if previous.is_some() {
@@ -364,18 +368,37 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
             let start = pad(size, alignment)!;
             offsets.try_push(start)!;
-            if can_propagate and propagated.is_none() and field.niche == .discrete_sentinel {
-                if self.discrete_niches.get(field_id) is child_dn? do {
-                    if start <= (u32.MAX / 8u32).as(u64) {
-                        let base_bits = (start * 8u64).as(u32);
-                        if base_bits <= u32.MAX - child_dn.bit_offset {
-                            propagated = DiscreteNiche {
-                                bit_offset: base_bits + child_dn.bit_offset,
-                                bit_width: child_dn.bit_width,
-                                sentinel: child_dn.sentinel,
+            if can_propagate and propagated.is_none() and start <= (u32.MAX / 8u32).as(u64) {
+                let base_bits = (start * 8u64).as(u32);
+                field.niche match {
+                    .discrete_sentinel => {
+                        if self.discrete_niches.get(field_id) is child_dn? do {
+                            if base_bits <= u32.MAX - child_dn.bit_offset {
+                                propagated = DiscreteNiche {
+                                    bit_offset: base_bits + child_dn.bit_offset,
+                                    bit_width: child_dn.bit_width,
+                                    sentinel: child_dn.sentinel,
+                                }
                             }
                         }
-                    }
+                    },
+                    .non_zero => {
+                        if field.size > 0u64 and field.size <= 8u64 {
+                            propagated = DiscreteNiche {
+                                bit_offset: base_bits,
+                                bit_width: (field.size * 8u64).as(u32),
+                                sentinel: 0u128,
+                            }
+                        }
+                    },
+                    .bool_niche => {
+                        propagated = DiscreteNiche {
+                            bit_offset: base_bits,
+                            bit_width: 8u32,
+                            sentinel: 2u128,
+                        }
+                    },
+                    _ => {},
                 }
             }
             size = start.checked_add(field.size).ok_or(LayoutErr.LayoutOverflow)!;
@@ -383,7 +406,25 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
         if kind == .enumeration {
             var result = tagged(size, align, fields.len())!;
-            result.niche = if is_volatile or niche == .discrete_sentinel { .none } else { niche }
+            if is_volatile {
+                result.niche = .none;
+            } else if niche != .none and niche != .discrete_sentinel {
+                result.niche = niche;
+            } else if size == 0u64 and fields.len() > 0usize and fields.len() < 256usize {
+                if owner is owner_id? do {
+                    result.niche = .discrete_sentinel;
+                    let dn = DiscreteNiche {
+                        bit_offset: 0u32,
+                        bit_width: 8u32,
+                        sentinel: fields.len().as(u128),
+                    }
+                    let _ = self.discrete_niches.try_insert(owner_id, dn)!;
+                } else {
+                    result.niche = .none;
+                }
+            } else {
+                result.niche = .none;
+            }
 
             return result;
         }

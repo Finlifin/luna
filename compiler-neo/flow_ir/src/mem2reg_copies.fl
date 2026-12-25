@@ -20,12 +20,63 @@ use ops.{FlowNodeFlags, FlowOpKind}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum CopyDenseU32 {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for CopyDenseU32 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for CopyDenseU32 {}
+
+struct CopyIdx where Tag {
+    raw: CopyDenseU32,
+}
+
+impl Clone for CopyIdx<Tag> where Tag {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for CopyIdx<Tag> where Tag {}
+
+impl Eq for CopyIdx<Tag> where Tag {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl CopyIdx<Tag> where Tag {
+    pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self { raw: CopyDenseU32.at(i.as(u32)) }
+    }
+
+    pure fn raw_u32(self) -> u32 = self.raw'bitvec.as(u32);
+
+    pure fn index(self) -> usize = self.raw'bitvec.as(usize);
+}
+
+struct TransferTag {}
+
+struct ProjectionTag {}
+
+struct SlotLaneTag {}
+
+struct CopyEdgeTag {}
+
+typealias TransferId = CopyIdx<TransferTag>;
+typealias ProjectionId = CopyIdx<ProjectionTag>;
+typealias SlotLaneId = CopyIdx<SlotLaneTag>;
+typealias CopyEdgeId = CopyIdx<CopyEdgeTag>;
+
 struct Transfer {
     slot: FlowNodeId,
     load: FlowNodeId,
     size: u32,
     store: ?FlowNodeId = null,
-    head: ?usize = null,
+    head: ?ProjectionId = null,
     covered: u64 = 0u64,
     valid: bool = true,
 }
@@ -36,7 +87,7 @@ struct Projection {
     node: FlowNodeId,
     offset: u32,
     width: u32,
-    next: ?usize,
+    next: ?ProjectionId,
 }
 
 derive Clone, Copy for Projection;
@@ -107,19 +158,20 @@ where
     }
     return while copies.is_empty();
 
-    var owners = Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var owners = Vec<?TransferId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     for _ in 0usize..n {
         owners.try_push(null)!;
     }
-    var first = Vec<?usize, .A = A, .allocator = alloc>.new();
+    var first = Vec<?ProjectionId, .A = A, .allocator = alloc>.new();
     for i in 0usize..copies.len() {
+        let tid? = TransferId.from_index(i) else { return error AllocErr.OutOfMemory; }
         let slot = copies[i].slot.*.index();
         if owners[slot].* is other? do {
-            copies[other].valid.* = false;
+            copies[other.index()].valid.* = false;
             copies[i].valid.* = false;
         }
-        owners.set(slot, i);
-        owners.set(copies[i].load.*.index(), i);
+        owners.set(slot, tid);
+        owners.set(copies[i].load.*.index(), tid);
         for _ in 0usize..64usize {
             first.try_push(null)!;
         }
@@ -129,8 +181,8 @@ where
         for at in row.results.start_usize()..row.results.end_usize() {
             let v? = FlowValId.new(graph.extra_word(at).unwrap()) else { continue; }
             continue while not v.is_node_out();
-            if owners[v.slot_index()].* is i? do {
-                copies[i].valid.* = false;
+            if owners[v.slot_index()].* is tid? do {
+                copies[tid.index()].valid.* = false;
             }
         }
     }
@@ -144,7 +196,8 @@ where
         for k in 0usize..pkt.val_in.len_usize() {
             let v = graph.packet_val_in(pkt, k).unwrap();
             continue while not v.is_node_out();
-            let i? = owners[v.slot_index()].* else { continue; }
+            let tid? = owners[v.slot_index()].* else { continue; }
+            let i = tid.index();
             let copy = copies[i].*;
             continue while not copy.valid or id == copy.load;
             let slot_use = v.slot_index() == copy.slot.index();
@@ -177,7 +230,7 @@ where
                     copies[i].valid.* = false;
                 } else {
                     copies[i].store.* = id;
-                    owners.set(ni, i);
+                    owners.set(ni, tid);
                 }
                 continue;
             }
@@ -193,24 +246,25 @@ where
                 copies[i].valid.* = false;
                 continue;
             }
+            let pid? = ProjectionId.from_index(fields.len()) else { return error AllocErr.OutOfMemory; }
             let idx = i * 64usize + off.as(usize);
             let mask = (1u64.wrapping_shl(width) - 1u64).wrapping_shl(off);
             if builtin.math.bit_and(copy.covered, mask) == 0u64 {
                 copies[i].covered.* = builtin.math.bit_or(copy.covered, mask);
-                first.set(idx, fields.len());
+                first.set(idx, pid);
             } else {
                 let earlier? = first[idx].* else {
                     copies[i].valid.* = false;
                     continue;
                 }
-                let prev = fields[earlier].*;
+                let prev = fields[earlier.index()].*;
                 if prev.width != width or graph.result_ty_of(prev.node) != hot.result_ty {
                     copies[i].valid.* = false;
                     continue;
                 }
             }
-            owners.set(ni, i);
-            copies[i].head.* = fields.len();
+            owners.set(ni, tid);
+            copies[i].head.* = pid;
             fields.try_push(Projection { node: id, offset: off, width: width, next: copy.head })!;
         }
     }
@@ -232,10 +286,11 @@ where
         for at in row.nodes.start_usize()..row.nodes.end_usize() {
             let raw = graph.extra_word(at).unwrap();
             let id = FlowNodeId.new(raw).unwrap();
-            let i? = owners[id.index()].* else {
+            let tid? = owners[id.index()].* else {
                 nodes.try_push(raw)!;
                 continue;
             }
+            let i = tid.index();
             let copy = copies[i].*;
             if not copy.valid or id == copy.slot {
                 nodes.try_push(raw)!;
@@ -253,8 +308,8 @@ where
             let env = graph.env_of(id).unwrap();
             if id == copy.load {
                 var next = copy.head;
-                while next is index? do {
-                    let field = fields[index].*;
+                while next is pid? do {
+                    let field = fields[pid.index()].*;
                     next = field.next;
                     let ty = graph.result_ty_of(field.node).unwrap();
                     var read = hot;
@@ -285,8 +340,8 @@ where
                     chains.as_slice()
                 }
                 for off in 0usize..copy.size.as(usize) {
-                    let index? = first[i * 64usize + off].* else { continue; }
-                    let field = fields[index].*;
+                    let pid? = first[i * 64usize + off].* else { continue; }
+                    let field = fields[pid.index()].*;
                     let ty = graph.result_ty_of(field.node).unwrap();
                     let part = [field.offset, field.width];
                     var read = hot;
@@ -335,7 +390,7 @@ where
 struct SlotNode {
     slot: FlowNodeId,
     size: u32,
-    first_lane: ?usize = null,
+    first_lane: ?SlotLaneId = null,
     valid: bool = true,
     has_copy: bool = false,
 }
@@ -346,7 +401,7 @@ struct SlotLane {
     offset: u32,
     width: u32,
     ty: ?TypeId,
-    next: ?usize,
+    next: ?SlotLaneId,
 }
 
 derive Clone, Copy for SlotLane;
@@ -384,7 +439,8 @@ where
         return false;
     }
     var cur = obj.first_lane;
-    while cur is idx? do {
+    while cur is lane_id? do {
+        let idx = lane_id.index();
         let other = lanes[idx].*;
         cur = other.next;
         continue while off >= other.offset + other.width or other.offset >= off + width;
@@ -404,9 +460,9 @@ where
         }
         return false;
     }
-    let idx = lanes.len();
+    let lane_id? = SlotLaneId.from_index(lanes.len()) else { return error AllocErr.OutOfMemory; }
     lanes.try_push(SlotLane { offset: off, width: width, ty: ty_opt, next: obj.first_lane })!;
-    objs[obj_idx].first_lane.* = idx;
+    objs[obj_idx].first_lane.* = lane_id;
     true
 }
 
@@ -742,8 +798,8 @@ where
 
             -- Propagate dst lanes -> src lanes.
             var cur = objs[c.dst_obj].first_lane.*;
-            while cur is idx? do {
-                let lane = lanes[idx].*;
+            while cur is lane_id? do {
+                let lane = lanes[lane_id.index()].*;
                 cur = lane.next;
                 let end = lane.offset + lane.width;
                 continue while end <= c.dst_off or lane.offset >= c.dst_off + c.size;
@@ -764,8 +820,8 @@ where
 
             -- Propagate src lanes -> dst lanes.
             var scur = objs[c.src_obj].first_lane.*;
-            while scur is idx? do {
-                let lane = lanes[idx].*;
+            while scur is lane_id? do {
+                let lane = lanes[lane_id.index()].*;
                 scur = lane.next;
                 let end = lane.offset + lane.width;
                 continue while end <= c.src_off or lane.offset >= c.src_off + c.size;
@@ -797,8 +853,8 @@ where
         var count: usize = 0usize;
         var all_typed = true;
         var cur = objs[c.dst_obj].first_lane.*;
-        while cur is idx? do {
-            let lane = lanes[idx].*;
+        while cur is lane_id? do {
+            let lane = lanes[lane_id.index()].*;
             cur = lane.next;
             continue while lane.offset < c.dst_off or lane.offset + lane.width > c.dst_off + c.size;
             if lane.ty.is_none() {
@@ -816,13 +872,14 @@ where
     return 0u32 while not any_valid;
 
     -- Map store_nid -> copy index for O(1) region rewrite.
-    var copy_by_store = Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var copy_by_store = Vec<?CopyEdgeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     for _ in 0usize..n {
         copy_by_store.try_push(null)!;
     }
     for ci in 0usize..copies.len() {
         continue while not copies[ci].valid.*;
-        copy_by_store.set(copies[ci].store_nid.*.index(), ci);
+        let cid? = CopyEdgeId.from_index(ci) else { return error AllocErr.OutOfMemory; }
+        copy_by_store.set(copies[ci].store_nid.*.index(), cid);
     }
 
     var split_count: u32 = 0u32;
@@ -835,11 +892,11 @@ where
         for pos in row.nodes.start_usize()..row.nodes.end_usize() {
             let raw = graph.extra_word(pos).unwrap();
             let id = FlowNodeId.new(raw).unwrap();
-            let ci? = copy_by_store[id.index()].* else {
+            let cid? = copy_by_store[id.index()].* else {
                 nodes.try_push(raw)!;
                 continue;
             }
-            let c = copies[ci].*;
+            let c = copies[cid.index()].*;
             if not c.valid {
                 nodes.try_push(raw)!;
                 continue;
@@ -857,8 +914,8 @@ where
             var loaded_offs = Vec<u32, .A = A, .allocator = alloc>.new();
             var loaded_widths = Vec<u32, .A = A, .allocator = alloc>.new();
             var cur = objs[c.dst_obj].first_lane.*;
-            while cur is idx? do {
-                let lane = lanes[idx].*;
+            while cur is lane_id? do {
+                let lane = lanes[lane_id.index()].*;
                 cur = lane.next;
                 continue while lane.offset < c.dst_off or lane.offset + lane.width > c.dst_off + c.size;
                 let lty = lane.ty.unwrap();
@@ -924,4 +981,15 @@ where
         }
     }
     split_count
+}
+
+test mem2reg_copies_compact_niche_handles {
+    std.panic.assert_eq(Type.size_of(TransferId), 4usize);
+    std.panic.assert_eq(Type.size_of(?TransferId), 4usize);
+    std.panic.assert_eq(Type.size_of(ProjectionId), 4usize);
+    std.panic.assert_eq(Type.size_of(?ProjectionId), 4usize);
+    std.panic.assert_eq(Type.size_of(SlotLaneId), 4usize);
+    std.panic.assert_eq(Type.size_of(?SlotLaneId), 4usize);
+    std.panic.assert_eq(Type.size_of(CopyEdgeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?CopyEdgeId), 4usize);
 }

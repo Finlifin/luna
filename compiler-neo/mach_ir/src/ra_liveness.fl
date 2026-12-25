@@ -249,7 +249,7 @@ pub struct LivenessInfo {
     pub live_out_offsets: Vec<usize>,
     pub live_out_vregs: Vec<u32>,
     pub live_out_dists: Vec<u32>,
-    pub def_block: Vec<?usize>,
+    pub def_block: Vec<?MachBlockId>,
     pub last_pos_global: Vec<u32>,
     pub first_pos_global: Vec<u32>,
     pub block_start_pos: Vec<u32>,
@@ -317,7 +317,7 @@ where
     let nb = func.block_count();
     let vc = func.vreg_count();
 
-    var def_block = Vec<?usize>.with_capacity(vc);
+    var def_block = Vec<?MachBlockId>.with_capacity(vc);
     var first_pos = Vec<u32>.with_capacity(vc);
     var last_pos = Vec<u32>.with_capacity(vc);
     var params_of = Vec<usize>.with_capacity(vc);
@@ -361,7 +361,7 @@ where
         let params = func.block_param_slice(bid);
         for pi in 0usize..params.len() {
             let vi = params[pi].*.index();
-            def_block.set(vi, bi);
+            def_block.set(vi, bid);
             params_of.set(vi, bi);
             if global_pos < first_pos.get(vi).unwrap() {
                 first_pos.set(vi, global_pos);
@@ -383,7 +383,7 @@ where
                 let vi = arg.index();
                 continue while in_ep.get(vi).unwrap() == epoch;
                 let param = params_of.get(vi).unwrap() == bi;
-                continue while not param and def_block.get(vi).unwrap().unwrap_or(nb) == bi;
+                continue while not param and def_block.get(vi).unwrap() == bid;
                 let node_idx = in_nodes.len().as(u32);
                 in_nodes
                     .push(DistNode { vi: vi.as(u32), dist: ii.as(u32), next: in_heads.get(bi).unwrap() });
@@ -399,7 +399,7 @@ where
                 if op.as_vreg() is v? do {
                     let vi = v.index();
                     if op.is_def() {
-                        def_block.set(vi, bi);
+                        def_block.set(vi, bid);
                     }
                     if global_pos < first_pos.get(vi).unwrap() {
                         first_pos.set(vi, global_pos);
@@ -532,7 +532,7 @@ where
                         }
 
                         let param = params_of.get(vi).unwrap() == bi;
-                        continue while not param and def_block.get(vi).unwrap().unwrap_or(nb) == bi;
+                        continue while not param and def_block.get(vi).unwrap() == bid;
                         let before = out.checked_add(blk.insts.len).unwrap_or(INF_DIST);
                         continue while before >= INF_DIST;
                         if in_ep.get(vi).unwrap() == epoch {
@@ -866,10 +866,38 @@ where
     mask
 }
 
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum RpoOrder {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for RpoOrder {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for RpoOrder {}
+
+impl Eq for RpoOrder {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl RpoOrder {
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
 pub struct DomTreeInfo {
     pub preorder: Vec<usize>,
-    pub idom: Vec<?usize>,
-    pub rpo_num: Vec<?usize>,
+    pub idom: Vec<?MachBlockId>,
+    pub rpo_num: Vec<?RpoOrder>,
 }
 
 impl DomTreeInfo {
@@ -879,16 +907,17 @@ impl DomTreeInfo {
         return true while dom_b == target_b;
         let dom_rpo? = self.rpo_num.get(dom_b).unwrap() else { return false; }
         let tgt_rpo? = self.rpo_num.get(target_b).unwrap() else { return false; }
-        return false while dom_rpo > tgt_rpo;
+        return false while dom_rpo.index() > tgt_rpo.index();
         var cur = target_b;
         var steps = 0usize;
         while cur != dom_b and steps < nb {
             steps += 1usize;
             let parent? = self.idom.get(cur).unwrap() else { return false; }
-            return false while parent == cur;
-            cur = parent;
+            let p = parent.index();
+            return false while p == cur;
+            cur = p;
             if self.rpo_num.get(cur).unwrap() is cr? do {
-                return false while cr < dom_rpo;
+                return false while cr.index() < dom_rpo.index();
             } else {
                 return false;
             }
@@ -906,15 +935,16 @@ where
 {
     let nb = func.block_count();
     var preorder = Vec<usize>.with_capacity(nb);
-    var idom = Vec<?usize>.with_capacity(nb);
-    var rpo_num = Vec<?usize>.with_capacity(nb);
+    var idom = Vec<?MachBlockId>.with_capacity(nb);
+    var rpo_num = Vec<?RpoOrder>.with_capacity(nb);
     if nb == 0usize {
         return DomTreeInfo { preorder: preorder, idom: idom, rpo_num: rpo_num }
     }
+    let entry_id = MachBlockId.from_index(0usize).unwrap();
     if nb == 1usize {
         preorder.push(0usize);
-        idom.push(0usize);
-        rpo_num.push(0usize);
+        idom.push(entry_id);
+        rpo_num.push(RpoOrder.at(0u32));
         return DomTreeInfo { preorder: preorder, idom: idom, rpo_num: rpo_num }
     }
 
@@ -953,11 +983,11 @@ where
     var rpo = Vec<usize>.with_capacity(postorder.len());
     for rev_pi in 0usize..postorder.len() {
         let b = postorder.get(postorder.len() - 1usize - rev_pi).unwrap();
-        rpo_num.set(b, rpo.len());
+        rpo_num.set(b, RpoOrder.from_index(rpo.len()).unwrap());
         rpo.push(b);
     }
 
-    idom.set(0usize, 0usize);
+    idom.set(0usize, entry_id);
     var changed = true;
     for _ in 0usize..(nb * 8usize + 8usize) {
         break while not changed;
@@ -965,25 +995,25 @@ where
         for ri in 1usize..rpo.len() {
             let b = rpo.get(ri).unwrap();
             let preds = func.block_pred_slice(MachBlockId.from_index(b).unwrap());
-            var new_idom: ?usize = null;
+            var new_idom: ?MachBlockId = null;
             for k in 0usize..preds.len() {
-                let p = preds[k].*.index();
-                continue while idom.get(p).unwrap().is_none();
+                let pid = preds[k].*;
+                continue while idom.get(pid.index()).unwrap().is_none();
                 if new_idom is cur? do {
                     var f1 = cur;
-                    var f2 = p;
+                    var f2 = pid;
                     while f1 != f2 {
-                        let r1 = rpo_num.get(f1).unwrap().unwrap_or(nb);
-                        let r2 = rpo_num.get(f2).unwrap().unwrap_or(nb);
+                        let r1 = if rpo_num.get(f1.index()).unwrap() is r? do { r.index() } else { nb }
+                        let r2 = if rpo_num.get(f2.index()).unwrap() is r? do { r.index() } else { nb }
                         if r1 > r2 {
-                            f1 = idom.get(f1).unwrap().unwrap_or(0usize);
+                            f1 = idom.get(f1.index()).unwrap().unwrap_or(entry_id);
                         } else {
-                            f2 = idom.get(f2).unwrap().unwrap_or(0usize);
+                            f2 = idom.get(f2.index()).unwrap().unwrap_or(entry_id);
                         }
                     }
                     new_idom = f1;
                 } else {
-                    new_idom = p;
+                    new_idom = pid;
                 }
             }
             if new_idom is nid? do {
@@ -1008,7 +1038,7 @@ where
     var child_nodes = Vec<Tuple<usize, u32>>.with_capacity(rpo.len());
     for ri in 1usize..rpo.len() {
         let b = rpo.get(ri).unwrap();
-        let parent = idom.get(b).unwrap().unwrap_or(0usize);
+        let parent = idom.get(b).unwrap().unwrap_or(entry_id).index();
         let head = child_head.get(parent).unwrap();
         child_nodes.push((b, head));
         child_head.set(parent, child_nodes.len().as(u32));

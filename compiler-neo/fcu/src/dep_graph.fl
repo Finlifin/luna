@@ -54,26 +54,54 @@ impl Observation {
     }
 }
 
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum DepEdgeId {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for DepEdgeId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for DepEdgeId {}
+
+impl Eq for DepEdgeId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl DepEdgeId {
+    pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
 struct Edge {
     caller: AnalUnit,
     value: Observation,
-    prior_user: ?usize = null,
-    next_user: ?usize,
+    prior_user: ?DepEdgeId = null,
+    next_user: ?DepEdgeId,
     mismatch: bool = false,
     stale: bool = false,
-    next: ?usize,
+    next: ?DepEdgeId,
 }
 
 derive Clone, Copy for Edge;
 
 pub struct DepGraph {
     lock: RwLock<u8>,
-    heads: OrderedMap<AnalUnit, ?usize>,
-    users: HashMap<Dependee, usize>,
+    heads: OrderedMap<AnalUnit, ?DepEdgeId>,
+    users: HashMap<Dependee, DepEdgeId>,
     dirty_inputs: HashMap<Dependee, usize>,
     dirty: AtomicBool,
     edges: Vec<Edge>,
-    free: ?usize,
+    free: ?DepEdgeId,
 }
 
 pub struct FrozenDeps {
@@ -87,8 +115,8 @@ impl DepGraph {
     pub fn new() -> Self {
         Self {
             lock: RwLock<u8>.new(0u8),
-            heads: OrderedMap<AnalUnit, ?usize>.new(),
-            users: HashMap<Dependee, usize>.new(),
+            heads: OrderedMap<AnalUnit, ?DepEdgeId>.new(),
+            users: HashMap<Dependee, DepEdgeId>.new(),
             dirty_inputs: HashMap<Dependee, usize>.new(),
             dirty: AtomicBool.new(false),
             edges: Vec<Edge>.new(),
@@ -98,10 +126,11 @@ impl DepGraph {
 
     -- Detach both ends before recycling an edge. No scan of other
     -- dependents is required, even for popular export or trait slots.
-    fn detach(*self, i: usize) {
+    fn detach(*self, id: DepEdgeId) {
+        let i = id.index();
         let row = self.edges.get(i).unwrap();
         if row.prior_user is before? do {
-            self.edges[before].next_user.* = row.next_user;
+            self.edges[before.index()].next_user.* = row.next_user;
         } else {
             if row.next_user is next? do {
                 let _ = self.users.insert(row.value.dependee, next);
@@ -110,27 +139,30 @@ impl DepGraph {
             }
         }
         if row.next_user is next? do {
-            self.edges[next].prior_user.* = row.prior_user;
+            self.edges[next.index()].prior_user.* = row.prior_user;
         }
         self.edges[i].next.* = self.free.*;
-        self.free.* = i;
+        self.free.* = id;
     }
 
-    fn attach(*self, unit: AnalUnit, head: ?usize, obs: Observation) -> usize {
+    fn attach(*self, unit: AnalUnit, head: ?DepEdgeId, obs: Observation) -> DepEdgeId {
         let old = self.users.get(obs.dependee);
         let row = Edge { caller: unit, value: obs, next: head, next_user: old }
-        let i = self.free.*.unwrap_or(self.edges.len());
-        if i == self.edges.len() {
-            self.edges.push(row);
+        let id = if self.free.* is recycled? do {
+            let idx = recycled.index();
+            self.free.* = self.edges[idx].next.*;
+            self.edges[idx].* = row;
+            recycled
         } else {
-            self.free.* = self.edges[i].next.*;
-            self.edges[i].* = row;
+            let next_id = DepEdgeId.from_index(self.edges.len()).unwrap();
+            self.edges.push(row);
+            next_id
         }
         if old is next? do {
-            self.edges[next].prior_user.* = i;
+            self.edges[next.index()].prior_user.* = id;
         }
-        let _ = self.users.insert(obs.dependee, i);
-        i
+        let _ = self.users.insert(obs.dependee, id);
+        id
     }
 
     -- A change marks downstream products as suspect. A freshly published
@@ -141,7 +173,8 @@ impl DepGraph {
         let suspect = self.dirty_inputs.contains_key(key);
         var edge = self.users.get(key);
 
-        while edge is i? do {
+        while edge is id? do {
+            let i = id.index();
             var row = self.edges.get(i).unwrap();
             edge = row.next_user;
 
@@ -190,11 +223,11 @@ impl DepGraph {
         }
         let guard = self.lock.write();
         var old = self.heads.get(unit).unwrap_or(null);
-        while old is i? do {
-            old = self.edges[i].next.*;
-            self.detach(i);
+        while old is id? do {
+            old = self.edges[id.index()].next.*;
+            self.detach(id);
         }
-        var head: ?usize = null;
+        var head: ?DepEdgeId = null;
         for j in 0usize..seen.len() {
             let key = seen.key_at(j).unwrap();
             head = self.attach(unit, head, Observation { dependee: key, digest: seen.get(key).unwrap() });
@@ -235,8 +268,8 @@ impl DepGraph {
         let guard = self.lock.read();
         var cursor = self.users.get(key);
         var result = Vec<AnalUnit>.new();
-        while cursor is i? do {
-            let row = self.edges.get(i).unwrap();
+        while cursor is id? do {
+            let row = self.edges.get(id.index()).unwrap();
             result.push(row.caller);
             cursor = row.next_user;
         }
@@ -252,8 +285,8 @@ impl DepGraph {
     fn ordered(*self, unit: AnalUnit) -> Vec<Observation> {
         var edge = self.heads.get(unit).unwrap_or(null);
         var out = Vec<Observation>.new();
-        while edge is i? do {
-            let row = self.edges.get(i).unwrap();
+        while edge is id? do {
+            let row = self.edges.get(id.index()).unwrap();
             out.push(row.value);
             edge = row.next;
         }
@@ -301,4 +334,10 @@ impl DepGraph {
         }
         FrozenDeps { callers: callers, inputs: inputs, csr: graph.csr(), digests: digests }
     }
+}
+
+test dep_edge_compact_niche_layout {
+    std.panic.assert_eq(Type.size_of(DepEdgeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?DepEdgeId), 4usize);
+    std.panic.assert(Type.size_of(Edge) <= 64usize);
 }

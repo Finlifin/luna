@@ -359,7 +359,7 @@ where
             }
         }
         if state.incoming.len() > 0usize {
-            let _ = compact_ssa_params(func, state.live.as_slice(), Slice<u32>.empty());
+            let _ = compact_ssa_params(func, state.live.as_slice(), Slice<?VReg>.empty());
         }
         for bi in 0usize..n_blocks {
             let bid = MachBlockId.from_index(bi).unwrap();
@@ -448,8 +448,7 @@ where
 
 const NO_SPILL_SLOT: u32 = u32.MAX;
 
-pure fn is_forwardable_spill_class(cls: RegClass) -> bool =
-    cls matches .gpr64 or .vec128 or .vec256;
+pure fn is_forwardable_spill_class(cls: RegClass) -> bool = cls matches .gpr64 or .vec128 or .vec256;
 
 fn is_eligible_spill_slot(
     func: *MachFunc<.A = A, .allocator = alloc>,
@@ -482,10 +481,18 @@ fn invalidate_slot_equivalences(
 }
 
 fn invalidate_scratch_pregs(reg_slot: *Array<u32, 73usize>, target: RegTargetConfig) {
-    if target.gpr_scratch is p? do { reg_slot[p.flat_index()].* = NO_SPILL_SLOT; }
-    if target.gpr_scratch2 is p? do { reg_slot[p.flat_index()].* = NO_SPILL_SLOT; }
-    if target.vec_scratch is p? do { reg_slot[p.flat_index()].* = NO_SPILL_SLOT; }
-    if target.vec_scratch2 is p? do { reg_slot[p.flat_index()].* = NO_SPILL_SLOT; }
+    if target.gpr_scratch is p? do {
+        reg_slot[p.flat_index()].* = NO_SPILL_SLOT;
+    }
+    if target.gpr_scratch2 is p? do {
+        reg_slot[p.flat_index()].* = NO_SPILL_SLOT;
+    }
+    if target.vec_scratch is p? do {
+        reg_slot[p.flat_index()].* = NO_SPILL_SLOT;
+    }
+    if target.vec_scratch2 is p? do {
+        reg_slot[p.flat_index()].* = NO_SPILL_SLOT;
+    }
 }
 
 fn process_spill_edit(
@@ -496,20 +503,21 @@ fn process_spill_edit(
     reg_preg: *Array<?PReg, 73usize>,
     candidate_stores: *Vec<bool>,
     forwarded_slots: *Vec<bool>,
-) -> bool where
+) -> bool
+where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes
         modify(
-                func,
-                A.as(Allocator).alloc_state_view(alloc),
-                reg_slot,
-                reg_cls,
-                reg_preg,
-                candidate_stores,
-                forwarded_slots,
-                .heap,
-            )
+            func,
+            A.as(Allocator).alloc_state_view(alloc),
+            reg_slot,
+            reg_cls,
+            reg_preg,
+            candidate_stores,
+            forwarded_slots,
+            .heap,
+        )
             and kill(
                 func.state_view(),
                 candidate_stores.sub_view(0usize, candidate_stores.length()),
@@ -555,6 +563,7 @@ fn process_spill_edit(
                 forwarded_slots.set(si, true);
                 return true;
             }
+
             -- Forward from any other live physical register currently holding `stack(s)`.
             for pf in 0usize..73usize {
                 if reg_slot[pf].* == si_u32 and reg_cls[pf].* == ed.reg_class {
@@ -569,6 +578,7 @@ fn process_spill_edit(
                     }
                 }
             }
+
             -- Real reload: record `dp` now holds `stack(s)` for later same-block reloads.
             reg_slot[df].* = si_u32;
             reg_cls[df].* = ed.reg_class;

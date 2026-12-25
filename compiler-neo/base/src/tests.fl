@@ -4,7 +4,8 @@
 use hash.{Digest128, Digest256, FastHasher128, stable_hash64_str}
 use ids.{DeclId, DiskHandle, ExpansionId, GlobalRuntimeId, ModuleId, OpenInstanceId, PackageId, SymId}
 use modifiers.{FnModifiers, OpPostfix}
-use span.{ExtraSlice, ItemRelSpan}
+use source_map.FileId;
+use span.{DiagSpan, ExtraSlice, ItemRelSpan}
 use std.mem.ArenaAllocator;
 use std.prelude.*;
 use strings.{StringPool, str_as_bytes}
@@ -22,8 +23,20 @@ test option_case_zero_overhead_niches {
     std.panic.assert_eq(Type.size_of(?GlobalRuntimeId), 4usize);
     std.panic.assert_eq(Type.size_of(OpenInstanceId), 4usize);
     std.panic.assert_eq(Type.size_of(?OpenInstanceId), 4usize);
+    std.panic.assert_eq(Type.size_of(DiagSpan), 16usize);
+    std.panic.assert_eq(Type.size_of(?DiagSpan), 16usize);
     std.panic.assert(DeclId.new(u32.MAX) matches null);
     std.panic.assert(PackageId.new(u16.MAX) matches null);
+
+    let none_span: ?DiagSpan = null;
+    std.panic.assert(none_span.is_none());
+    let file0 = FileId.from_raw(0u32).unwrap();
+    let some_span: ?DiagSpan = DiagSpan.new(file0, 12u32, 5u32);
+    let unwrapped? = some_span else { std.panic.panic("expected DiagSpan"); }
+    std.panic.assert_eq(unwrapped.file, file0);
+    std.panic.assert_eq(unwrapped.start, 12u32);
+    std.panic.assert_eq(unwrapped.end(), 17u32);
+    std.panic.assert(unwrapped.expansion.is_none());
 }
 
 test packed_layouts_and_disk_handle {

@@ -93,7 +93,8 @@ impl Context {
             }
             if p.root == .env_param {
                 let _ty = alias_domain.scoped_formal(self.body, p.root, p.ordinal, closure)?;
-                return LocalIdx.new(self.body.extra_slice().get(closure.captures.start_usize() + 4usize * i)?);
+                return LocalIdx
+                    .new(self.body.extra_slice().get(closure.captures.start_usize() + 4usize * i)?);
             }
         }
         if p.root == .env_param {
@@ -765,9 +766,11 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
 }
 
 fn enclosing_closure(body: *BodyIr, site: ExprId) -> ?graphs.ClosureScope {
-    let map = cfg.build_cfg(body)! { _ => return null, }
+    let map = cfg.build_cfg(body)! {
+        _ => return null,
+    }
     let region = map.owner.get(site.index())??;
-    let literal = map.regions.get(region)?.closure?;
+    let literal = map.regions.get(region.index())?.closure?;
     let node = BodyExprView<.body = body> { id: literal }
     let .closure(c) = node else { return null; }
     graphs.ClosureScope { parameters: c.parameters, captures: c.captures }
@@ -873,11 +876,14 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
             label(d.ref, ctx.span(id), relation.as_str());
 
             if not other.overlaps(fact.place) and ctx.scope.is_none() {
-                let hint = std.fmt.format(
-                    "declare `requires separated({}, {})` if the two inputs are disjoint",
-                    ctx.path(fact.place).as_str(),
-                    ctx.path(other).as_str(),
-                );
+                let hint =
+                    std
+                        .fmt
+                        .format(
+                            "declare `requires separated({}, {})` if the two inputs are disjoint",
+                            ctx.path(fact.place).as_str(),
+                            ctx.path(other).as_str(),
+                        );
                 help(d.ref, hint.as_str());
             }
         } else {

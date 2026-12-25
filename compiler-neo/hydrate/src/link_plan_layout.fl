@@ -45,7 +45,7 @@ use luna_base.{Blake3Hasher, Digest256, StringPool, str_as_bytes}
 use luna_pipeline.{BB_FLAG_COLD, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, SectionKind}
 use std.mem.AllocErr;
 use std.prelude.*;
-use symtab.{GlobalSymbolTable, RANK_UNDEF, RANK_WEAK}
+use symtab.{GlobalSymbolTable, GotSlotId, PltSlotId, RANK_UNDEF, RANK_WEAK}
 
 pub struct PlacedSection {
     pub global_sec_id: GlobalSecId,
@@ -430,10 +430,13 @@ fn group_ipra_patches_by_cgu(
 -}
 fn pack_static_tables(layout: Elf64ImageLayout) -> Elf64ImageLayout {
     return layout while layout.is_dynamic or layout.is_pie;
-    let sizes = [
-        layout.symtab_size, layout.shdr_count.as(u64) * SHDR_SIZE.as(u64),
-        layout.strtab_size, layout.shstrtab_size,
-    ];
+    let sizes =
+        [
+            layout.symtab_size,
+            layout.shdr_count.as(u64) * SHDR_SIZE.as(u64),
+            layout.strtab_size,
+            layout.shstrtab_size,
+        ];
     var best = layout;
     for mask in 1u32..16u32 {
         var front = align_up(layout.rodata_file_off + layout.rodata_size, 8u64);
@@ -449,6 +452,7 @@ fn pack_static_tables(layout: Elf64ImageLayout) -> Elf64ImageLayout {
             }
         }
         let shift = align_up(front, ELF_PAGE_SIZE) - layout.text_file_off;
+
         -- A BSS-only PT_LOAD has an empty file interval. If every table
         -- precedes RX, anchor that empty interval at the aligned RX start
         -- instead of extending the file to another page boundary. No RW
@@ -498,6 +502,7 @@ pub fn layout_collected_link_graph(
 
     var placed = Vec<PlacedSection>.try_with_capacity(total_secs)!;
     var gc_dead_count: usize = 0usize;
+
     -- The debug/hot-patch path retains its original file layout. The
     -- presence of a separate DWARF stream need not affect section
     -- addresses and may only become known during product serialization.
@@ -506,8 +511,10 @@ pub fn layout_collected_link_graph(
         let h = headers[cgu_i].*;
         let sec_base = cgu_sec_base.get(cgu_i).unwrap();
         let wire = h.wire.*;
-        if wire.payload_kind != .native_sections
-            or builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) != 0u32 {
+        if
+            wire.payload_kind != .native_sections
+                or builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) != 0u32
+        {
             pack_tables = false;
         }
         for s in 0usize..h.section_tocs.len() {
@@ -565,7 +572,7 @@ pub fn layout_collected_link_graph(
             let d_idx = dyn_sym_indices.len();
             dyn_sym_indices.try_push(i)!;
             sym_dyn_slot.try_push(d_idx)!;
-            slot.plt_slot_idx.* = d_idx.as(u32);
+            slot.plt_slot_idx.* = PltSlotId.from_index(d_idx);
         } else {
             sym_dyn_slot.try_push(null)!;
         }
@@ -578,7 +585,7 @@ pub fn layout_collected_link_graph(
         if needs_got {
             data_cursor = align_up(data_cursor, 8u64);
             sym_got_rel_off.try_push(data_cursor)!;
-            slot.got_slot_idx.* = got_count;
+            slot.got_slot_idx.* = GotSlotId.new(got_count);
             got_count += 1u32;
             data_cursor += 8u64;
         } else {
@@ -629,6 +636,7 @@ pub fn layout_collected_link_graph(
     var sym_str_offs = Vec<u32>.try_with_capacity(symtab.len())!;
     for i in 0usize..symtab.len() {
         let slot = symtab.slot_ref(GlobalSymId.from_index(i).unwrap()).unwrap();
+
         -- Keep global IDs stable for relocations. A discarded definition
         -- has no address and must not alias the first byte of the segment.
         if slot.winner_cgu() is wc? do {
@@ -732,11 +740,12 @@ pub fn layout_collected_link_graph(
                     va = p.vaddr + slot.def_offset.*.as(u64);
                     shndx = p.kind match {
                         .text_hot or .text_normal => elf_layout.text_shndx,
-                        .text_cold => if elf_layout.text_cold_shndx != 0u16 {
-                            elf_layout.text_cold_shndx
-                        } else {
-                            elf_layout.text_shndx
-                        },
+                        .text_cold =>
+                            if elf_layout.text_cold_shndx != 0u16 {
+                                elf_layout.text_cold_shndx
+                            } else {
+                                elf_layout.text_shndx
+                            },
                         .rodata or .eh_frame or .flurry_meta or .custom_named => elf_layout.rodata_shndx,
                         .data_rw => elf_layout.data_shndx,
                         .bss_zero => elf_layout.bss_shndx,

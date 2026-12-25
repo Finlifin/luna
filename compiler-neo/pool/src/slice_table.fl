@@ -8,9 +8,37 @@ use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum SliceTableEntryId {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for SliceTableEntryId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for SliceTableEntryId {}
+
+impl Eq for SliceTableEntryId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl SliceTableEntryId {
+    pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
 struct Entry {
     range: ExtraSlice,
-    previous: ?u32,
+    previous: ?SliceTableEntryId,
 }
 
 derive Clone, Copy for Entry;
@@ -23,7 +51,7 @@ where
 {
     values: Vec<T, .A = A, .allocator = alloc>,
     ranges: Vec<Entry, .A = A, .allocator = alloc>,
-    heads: HashMap<u64, u32, .A = A, .allocator = alloc>,
+    heads: HashMap<u64, SliceTableEntryId, .A = A, .allocator = alloc>,
 }
 
 impl SliceTable<T, A, alloc>
@@ -36,7 +64,7 @@ where
         Self {
             values: Vec<T, .A = A, .allocator = alloc>.new(),
             ranges: Vec<Entry, .A = A, .allocator = alloc>.new(),
-            heads: HashMap<u64, u32, .A = A, .allocator = alloc>.new(),
+            heads: HashMap<u64, SliceTableEntryId, .A = A, .allocator = alloc>.new(),
         }
     }
 
@@ -66,19 +94,27 @@ where
         let head = self.heads.get(hash);
         var cursor = head;
         while cursor is i? do {
-            let entry = self.ranges.get(i.as(usize)).unwrap();
-            return i + 1u32 while self.equal(entry.range, input);
+            let entry = self.ranges.get(i.index()).unwrap();
+            return i.raw_u32() + 1u32 while self.equal(entry.range, input);
             cursor = entry.previous;
         }
         return error AllocErr.OutOfMemory while input.len() > u32.MAX.as(usize) - self.values.len()
             or self.ranges.len() >= last_id.as(usize);
+        let entry_id? = SliceTableEntryId.from_index(self.ranges.len()) else {
+            return error AllocErr.OutOfMemory;
+        }
         let range = ExtraSlice { start: self.values.len().as(u32), len: input.len().as(u32) }
-        let index = self.ranges.len().as(u32);
         self.values.try_reserve(input.len())!;
         self.ranges.try_reserve(1usize)!;
-        let _ = self.heads.try_insert(hash, index)!;
+        let _ = self.heads.try_insert(hash, entry_id)!;
         self.values.try_extend_from_slice(input)!;
         self.ranges.try_push(Entry { range: range, previous: head })!;
-        index + 1u32
+        entry_id.raw_u32() + 1u32
     }
+}
+
+test slice_table_entry_compact_niche_layout {
+    std.panic.assert_eq(Type.size_of(SliceTableEntryId), 4usize);
+    std.panic.assert_eq(Type.size_of(?SliceTableEntryId), 4usize);
+    std.panic.assert_eq(Type.size_of(Entry), 12usize);
 }

@@ -57,12 +57,42 @@ pub struct Region {
 
 derive Clone, Copy, Eq, Debug for Region;
 
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum RegionId {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for RegionId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for RegionId {}
+
+impl Eq for RegionId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl RegionId {
+    const ROOT: Self = Self.at(0u32);
+
+    pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
 pub struct Cfg {
     pub entry: ExprId,
     offsets: Vec<usize>,
     edges: Vec<Edge>,
     parents: Vec<?ExprId>,
-    owner: Vec<?usize>,
+    owner: Vec<?RegionId>,
     pub regions: Vec<Region>,
 }
 
@@ -77,14 +107,14 @@ impl Cfg {
     pub fn parent(*self, id: ExprId) -> ?ExprId = self.parents[id.index()].*;
 
     ^attrs.compilation.inline_always
-    pub fn reachable(*self, id: ExprId) -> bool = self.owner[id.index()].* == 0usize;
+    pub fn reachable(*self, id: ExprId) -> bool = self.owner[id.index()].* == RegionId.ROOT;
 
     ^attrs.compilation.inline_always
     pub fn reachable_including_closures(*self, id: ExprId) -> bool = self.owner[id.index()].*.is_some();
 
     pub fn active(*self, id: ExprId, region: Region) -> bool {
-        let index? = self.owner[id.index()].* else { return false; }
-        self.regions[index].closure.* == region.closure
+        let reg? = self.owner[id.index()].* else { return false; }
+        self.regions[reg.index()].closure.* == region.closure
     }
 
     -- Regions are discovered breadth first. Insert each closure immediately
@@ -95,7 +125,7 @@ impl Cfg {
         var next = Vec<usize>.new();
         return next while n <= 2usize;
         let last = self.regions[n - 1usize].closure.*.ok_or(VerifyErr.CfgMalformed)!;
-        return next while self.owner[last.index()].* == 0usize;
+        return next while self.owner[last.index()].* == RegionId.ROOT;
 
         var prev = Vec<usize>.with_capacity(n);
         next.reserve(n);
@@ -103,7 +133,7 @@ impl Cfg {
         next.push(0usize);
         for i in 1usize..n {
             let literal = self.regions[i].closure.*.ok_or(VerifyErr.CfgMalformed)!;
-            let parent = self.owner[literal.index()].*.ok_or(VerifyErr.CfgMalformed)!;
+            let parent = self.owner[literal.index()].*.ok_or(VerifyErr.CfgMalformed)!.index();
             return error VerifyErr.CfgMalformed while parent >= i;
             let before = prev[parent].*;
             next[before].* = i;
@@ -118,10 +148,11 @@ impl Cfg {
         var work = Worklist.new(self.owner.len());
         var r = 0usize;
         while r < self.regions.len() {
+            let rid = RegionId.from_index(r).ok_or(VerifyErr.CfgMalformed)!;
             let region = self.regions[r].*;
             let entry = region.entry.index();
             return error VerifyErr.CfgMalformed while self.owner[entry].*.is_some();
-            self.owner[entry].* = r;
+            self.owner[entry].* = rid;
 
             let _ = work.schedule(entry).unwrap();
             while work.pop() is i? do {
@@ -139,11 +170,11 @@ impl Cfg {
                     let to = list[j].to.*.index();
 
                     if self.owner[to].* is prior? do {
-                        return error VerifyErr.CfgMalformed while prior != r;
+                        return error VerifyErr.CfgMalformed while prior != rid;
                         continue;
                     }
 
-                    self.owner[to].* = r;
+                    self.owner[to].* = rid;
                     let _ = work.schedule(to).unwrap();
                 }
             }
@@ -971,7 +1002,7 @@ pub fn build_cfg(body: *BodyIr) -> !VerifyErr Cfg {
     }
 
     var offsets = Vec<usize>.with_capacity(n + 1usize);
-    var owner = Vec<?usize>.with_capacity(n);
+    var owner = Vec<?RegionId>.with_capacity(n);
     offsets.push(0usize);
 
     for i in 0usize..n {
@@ -1141,4 +1172,6 @@ test nested_closures_precede_their_callers_without_reordering_siblings {
         std.panic.assert(graph.regions[pos].closure.* == expected);
     }
     std.panic.assert_eq(next[pos].*, 0usize);
+    std.panic.assert_eq(Type.size_of(RegionId), 4usize);
+    std.panic.assert_eq(Type.size_of(?RegionId), 4usize);
 }

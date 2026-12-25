@@ -24,6 +24,7 @@ pub struct DeclMeta {
     -- The containing module index is shared by all its members.
     -- Only the declaration introducing a namespace has this identity.
     pub is_module: bool = false,
+
     -- Layout roles are not declaration kinds. In particular a trait and
     -- an empty structure can both have the default layout role.
     pub is_struct: bool = false,
@@ -63,26 +64,60 @@ derive Clone, Copy, Eq, Debug for DeclSource;
 
 use decl_columns.DeclColumns;
 
+-- Owned heap pointer to a synthesized `FileHir` with a 0-address `OptionCase`
+-- niche. Intentionally does NOT implement `AsCell`, because `SynthHirEntry`
+-- owns its heap allocation rather than borrowing an external `*FileHir` view.
+struct OwnedHirPtr {
+    addr: usize,
+}
+
+impl Clone for OwnedHirPtr {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for OwnedHirPtr {}
+
+unsafe impl OptionCase for OwnedHirPtr {
+    ^attrs.compilation.inline_always
+    pure fn option_case_is_some(*self) -> bool = self.addr.* != 0usize;
+
+    ^attrs.compilation.inline_always
+    unsafe fn option_case_null() -> Self = Self { addr: 0usize }
+}
+
+impl OwnedHirPtr {
+    pure fn from_addr(addr: usize) -> ?Self {
+        return null while addr == 0usize;
+        Self { addr: addr }
+    }
+
+    pure fn addr(self) -> usize = self.addr;
+
+    unsafe fn write(self, value: FileHir) {
+        builtin.mem.raw_write(self.addr, value);
+    }
+
+    unsafe fn read(self) -> FileHir = builtin.mem.raw_read(FileHir, self.addr);
+}
+
 struct SynthHirEntry {
     id: DeclId,
-    raw_addr: usize,
+    ptr: ?OwnedHirPtr,
     raw_layout: Layout,
 }
 
 impl Drop for SynthHirEntry {
     fn drop(*self) {
-        let addr = self.raw_addr.*;
-        if addr != 0usize {
-            let layout = self.raw_layout.*;
-            self.raw_addr.* = 0usize;
-            builtin.mem.drop(unsafe { builtin.mem.raw_read(FileHir, addr) });
-            if layout.byte_size() != 0u64 {
-                unsafe {
-                    DefaultAllocator
-                        .default
-                        .as(Allocator)
-                        .deallocate(RawBlock.from_raw_parts(addr, layout));
-                }
+        let ptr? = self.ptr.* else { return; }
+        let layout = self.raw_layout.*;
+        self.ptr.* = null;
+        builtin.mem.drop(unsafe { ptr.read() });
+        if layout.byte_size() != 0u64 {
+            unsafe {
+                DefaultAllocator
+                    .default
+                    .as(Allocator)
+                    .deallocate(RawBlock.from_raw_parts(ptr.addr(), layout));
             }
         }
     }
@@ -154,10 +189,18 @@ impl DenseDeclTable {
         let block = DefaultAllocator.default.as(Allocator).allocate(layout)! {
             _ => return false,
         }
-        unsafe {
-            builtin.mem.raw_write(block.address(), hir);
+        let ptr? = OwnedHirPtr.from_addr(block.address()) else {
+            if block.layout().byte_size() != 0u64 {
+                unsafe {
+                    DefaultAllocator.default.as(Allocator).deallocate(block);
+                }
+            }
+            return false;
         }
-        let entry = SynthHirEntry { id: id, raw_addr: block.address(), raw_layout: block.layout() }
+        unsafe {
+            ptr.write(hir);
+        }
+        let entry = SynthHirEntry { id: id, ptr: ptr, raw_layout: block.layout() }
         let guard = self.synth_hirs.write();
         guard.as_ptr().entries.push(entry);
         true
@@ -171,8 +214,8 @@ impl DenseDeclTable {
             i -= 1usize;
             let entry = list.get_ref(i).unwrap();
             if entry.id.* == id {
-                let addr = entry.raw_addr.*;
-                return unsafe { builtin.mem.raw_ptr(FileHir, addr) }
+                let ptr = entry.ptr.*?;
+                return unsafe { builtin.mem.raw_ptr(FileHir, ptr.addr()) }
             }
         }
         null
@@ -602,7 +645,7 @@ impl DenseDeclTable {
                 cols.upstream_body_slot(id)?
             }
         }
-        BodyRead { guard: guard, slot: slot.as(usize) }
+        BodyRead { guard: guard, slot: slot.index() }
     }
 
     pub fn try_set_body(
@@ -664,6 +707,8 @@ impl DenseDeclTable {
 }
 
 test field_names_follow_the_published_domain_range {
+    std.panic.assert_eq(Type.size_of(OwnedHirPtr), 8usize);
+    std.panic.assert_eq(Type.size_of(?OwnedHirPtr), 8usize);
     var table = DenseDeclTable.new();
     let a = table.add();
     let b = table.add();

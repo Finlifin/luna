@@ -7,75 +7,52 @@ use luna_body_ir.{BodyIr, ExprId, LocalIdx}
 use passes.VerifyErr;
 use std.prelude.*;
 
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
 enum Root {
-    constant,
-    heap,
-    stack,
-    global,
-    tls,
-    external,
-    param,
-    env_param,
-    temporary,
-    impl_quote,
-    immortal,
+    constant = 0,
+    heap = 1,
+    stack = 2,
+    global = 3,
+    tls = 4,
+    external = 5,
+    param = 6,
+    env_param = 7,
+    temporary = 8,
+    impl_quote = 9,
+    immortal = 10,
 }
 
 derive Clone, Copy, Eq, Debug for Root;
 
 impl Root {
-    fn tag(self) -> u32 {
-        self match {
-            .constant => 0u32,
-            .heap => 1u32,
-            .stack => 2u32,
-            .global => 3u32,
-            .tls => 4u32,
-            .external => 5u32,
-            .param => 6u32,
-            .env_param => 7u32,
-            .temporary => 8u32,
-            .impl_quote => 9u32,
-            .immortal => 10u32,
-        }
-    }
+    fn tag(self) -> u32 = self'bitvec.as(u32);
 
     fn decode(tag: u32) -> ?Self {
-        tag match {
-            0u32 => .constant,
-            1u32 => .heap,
-            2u32 => .stack,
-            3u32 => .global,
-            4u32 => .tls,
-            5u32 => .external,
-            6u32 => .param,
-            7u32 => .env_param,
-            8u32 => .temporary,
-            9u32 => .impl_quote,
-            10u32 => .immortal,
-            _ => null,
-        }
+        return null while tag > u8.MAX.as(u32);
+        Self.try_from(tag.as(u8))
     }
 }
 
 struct Place {
-    root: Root,
+    path: u64 = 0u64,
     ordinal: u32,
     depth: u32 = 0u32,
-    path: u64 = 0u64,
 
     -- One bit per step. A dereference and field zero have distinct
     -- provenance even though both use an zero ordinal.
     indirect: u32 = 0u32,
 
-    -- A formal carried view may be empty after specialization.
-    -- This bit describes the substitution, not a new alias class.
-    carried: bool = false,
-
     -- View contracts use this refinement. Alias, kill and
     -- separation checks still see the full receiver. Encoding erases
     -- the local proof and retains that same conservative footprint.
     projection: ?luna_base.DeclId = null,
+    root: Root,
+
+    -- A formal carried view may be empty after specialization.
+    -- This bit describes the substitution, not a new alias class.
+    carried: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for Place;
@@ -446,8 +423,12 @@ impl Fact {
     -- Separation is symmetric. Put a sole projection first so that
     -- its side-table row has the same meaning as a unary effect.
     fn projected_first(self) -> Self {
-        if self.action == .separated and self.place.projection.is_none() and self.target.projection.is_some() {
-            return Self { action: .separated, place: self.target, target: self.place };
+        if
+            self.action == .separated
+                and self.place.projection.is_none()
+                and self.target.projection.is_some()
+        {
+            return Self { action: .separated, place: self.target, target: self.place }
         }
         self
     }
@@ -482,7 +463,11 @@ impl Fact {
         if self.action == .returned {
             return true;
         }
-        if self.action == .write and self.target == Place.EXTERNAL and other.target == Place.DEFAULT_VALUE_WRITE {
+        if
+            self.action == .write
+                and self.target == Place.EXTERNAL
+                and other.target == Place.DEFAULT_VALUE_WRITE
+        {
             return true;
         }
         if self.action == .kill {
@@ -669,4 +654,20 @@ test obligation_bounds_allow_external_and_system_without_weakening_exact_covers 
     std.panic.assert(not ret_ext.covers_bound(ret_p));
     std.panic.assert(sys.covers_bound(te));
     std.panic.assert(not sys.covers_bound(drop_eff));
+}
+
+test root_discrete_tag_gives_place_zero_cost_optional_niche {
+    std.panic.assert_eq(Type.size_of(Root), 1usize);
+    std.panic.assert_eq(Type.size_of(?Root), 1usize);
+    std.panic.assert_eq(Type.size_of(Place), 32usize);
+    std.panic.assert_eq(Type.size_of(?Place), Type.size_of(Place));
+    std.panic.assert_eq(Root.decode(0u32), Root.constant);
+    std.panic.assert_eq(Root.decode(10u32), Root.immortal);
+    std.panic.assert(Root.decode(11u32).is_none());
+    std.panic.assert(Root.decode(256u32).is_none());
+    let none_place: ?Place = null;
+    std.panic.assert(none_place.is_none());
+    let some_place: ?Place = Place { root: .param, ordinal: 3u32 }
+    std.panic.assert_eq(some_place.unwrap().root, Root.param);
+    std.panic.assert_eq(some_place.unwrap().ordinal, 3u32);
 }

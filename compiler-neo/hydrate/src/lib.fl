@@ -264,8 +264,10 @@ pub use product_format.{
 }
 pub use symtab.{
     GlobalSymbolTable,
+    GotSlotId,
     LockFreeSymbolSlot,
     MAX_FILE_PRIO,
+    PltSlotId,
     RANK_COMMON,
     RANK_EMPTY,
     RANK_SHARED,

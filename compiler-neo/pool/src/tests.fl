@@ -1484,3 +1484,143 @@ test optional_layout_requests_distinguish_negative_answers_from_missing_witnesse
     world.register_option_case(TermId.ty_u32, .present = false);
     std.panic.assert_eq(world.layout_of(outer).unwrap().size, 12u64);
 }
+
+test niche_kind_type_layout_and_p2_niche_propagation {
+    -- NicheKind is a 1B discrete_tag enum so TypeLayout gets an automatic zero-cost niche.
+    std.panic.assert_eq(Type.size_of(NicheKind), 1usize);
+    std.panic.assert_eq(Type.size_of(?NicheKind), 1usize);
+    std.panic.assert_eq(Type.size_of(worlds.TypeLayout), 24usize);
+    std.panic.assert_eq(Type.size_of(?worlds.TypeLayout), 24usize);
+
+    var pool = SemanticPool.new();
+
+    -- Pointer-bearing struct (`{ len: u32, ptr: *u8 }`) and packed.byte variant.
+    let ptr_struct_decl = DeclId.new(70u32).unwrap();
+    let ptr_struct = pool.alloc_term(RawTermTag.nominal_nullary, ptr_struct_decl.raw_u32());
+    let opt_ptr_struct = pool.alloc_term(RawTermTag.optional, ptr_struct.raw_u32());
+
+    let packed_ptr_decl = DeclId.new(71u32).unwrap();
+    let packed_ptr = pool.alloc_term(RawTermTag.nominal_nullary, packed_ptr_decl.raw_u32());
+    let opt_packed_ptr = pool.alloc_term(RawTermTag.optional, packed_ptr.raw_u32());
+
+    -- Bool-bearing struct (`{ tag: u32, flag: bool }`).
+    let bool_struct_decl = DeclId.new(72u32).unwrap();
+    let bool_struct = pool.alloc_term(RawTermTag.nominal_nullary, bool_struct_decl.raw_u32());
+    let opt_bool_struct = pool.alloc_term(RawTermTag.optional, bool_struct.raw_u32());
+
+    -- Regular payloadless C-like enum (3 unit variants) + enclosing struct.
+    let c_enum_decl = DeclId.new(73u32).unwrap();
+    let c_enum = pool.alloc_term(RawTermTag.nominal_nullary, c_enum_decl.raw_u32());
+    let opt_c_enum = pool.alloc_term(RawTermTag.optional, c_enum.raw_u32());
+
+    let enum_wrap_decl = DeclId.new(74u32).unwrap();
+    let enum_wrap = pool.alloc_term(RawTermTag.nominal_nullary, enum_wrap_decl.raw_u32());
+    let opt_enum_wrap = pool.alloc_term(RawTermTag.optional, enum_wrap.raw_u32());
+
+    -- Negative boundaries: 256-variant payloadless enum, payload-bearing enum, volatile, union, packed.bit.
+    let full_enum_decl = DeclId.new(75u32).unwrap();
+    let full_enum = pool.alloc_term(RawTermTag.nominal_nullary, full_enum_decl.raw_u32());
+    let opt_full_enum = pool.alloc_term(RawTermTag.optional, full_enum.raw_u32());
+
+    let payload_enum_decl = DeclId.new(76u32).unwrap();
+    let payload_enum = pool.alloc_term(RawTermTag.nominal_nullary, payload_enum_decl.raw_u32());
+    let opt_payload_enum = pool.alloc_term(RawTermTag.optional, payload_enum.raw_u32());
+
+    let vol_ptr_decl = DeclId.new(77u32).unwrap();
+    let vol_ptr = pool.alloc_term(RawTermTag.nominal_nullary, vol_ptr_decl.raw_u32());
+    let opt_vol_ptr = pool.alloc_term(RawTermTag.optional, vol_ptr.raw_u32());
+
+    let union_bool_decl = DeclId.new(78u32).unwrap();
+    let union_bool = pool.alloc_term(RawTermTag.nominal_nullary, union_bool_decl.raw_u32());
+    let opt_union_bool = pool.alloc_term(RawTermTag.optional, union_bool.raw_u32());
+
+    let bit_bool_decl = DeclId.new(79u32).unwrap();
+    let bit_bool = pool.alloc_term(RawTermTag.nominal_nullary, bit_bool_decl.raw_u32());
+    let opt_bit_bool = pool.alloc_term(RawTermTag.optional, bit_bool.raw_u32());
+
+    -- Fat pointer (`*dyn Trait`, 16B) must NOT emit an oversized >64-bit discrete niche.
+    let trait_decl = DeclId.new(80u32).unwrap();
+    let dyn_ty = pool.alloc_term(RawTermTag.trait_object_nullary, trait_decl.raw_u32());
+    let fat_ptr = pool.alloc_term(RawTermTag.pointer, dyn_ty.raw_u32());
+    let fat_wrap_decl = DeclId.new(81u32).unwrap();
+    let fat_wrap = pool.alloc_term(RawTermTag.nominal_nullary, fat_wrap_decl.raw_u32());
+
+    var world = PoolLayoutWorld.new(pool.ref, .pointer_bytes = 8u32);
+
+    -- 1. Pointer `.non_zero` propagation into struct & packed.byte.
+    world.register(ptr_struct_decl, .structure, [TermId.ty_u32, TermId.ty_ptr_u8].as_slice());
+    let ptr_layout = world.layout_of(ptr_struct).unwrap();
+    std.panic.assert_eq(ptr_layout.size, 16u64);
+    std.panic.assert_eq(ptr_layout.niche, NicheKind.discrete_sentinel);
+    let ptr_dn = world.discrete_niche(ptr_struct).unwrap();
+    std.panic.assert_eq(ptr_dn.bit_offset, 64u32);
+    std.panic.assert_eq(ptr_dn.bit_width, 64u32);
+    std.panic.assert_eq(ptr_dn.sentinel, 0u128);
+    std.panic.assert_eq(world.layout_of(opt_ptr_struct).unwrap().size, 16u64);
+
+    world.register(packed_ptr_decl, .packed_byte, [TermId.ty_u8, TermId.ty_ptr_u8].as_slice());
+    std.panic.assert_eq(world.layout_of(packed_ptr).unwrap().niche, NicheKind.discrete_sentinel);
+    let packed_dn = world.discrete_niche(packed_ptr).unwrap();
+    std.panic.assert_eq(packed_dn.bit_offset, 8u32);
+    std.panic.assert_eq(packed_dn.bit_width, 64u32);
+    std.panic.assert_eq(packed_dn.sentinel, 0u128);
+    std.panic.assert_eq(world.layout_of(opt_packed_ptr).unwrap().size, 9u64);
+
+    -- 2. `.bool_niche` propagation into struct.
+    world.register(bool_struct_decl, .structure, [TermId.ty_u32, TermId.ty_bool].as_slice());
+    let bool_layout = world.layout_of(bool_struct).unwrap();
+    std.panic.assert_eq(bool_layout.size, 8u64);
+    std.panic.assert_eq(bool_layout.niche, NicheKind.discrete_sentinel);
+    let bool_dn = world.discrete_niche(bool_struct).unwrap();
+    std.panic.assert_eq(bool_dn.bit_offset, 32u32);
+    std.panic.assert_eq(bool_dn.bit_width, 8u32);
+    std.panic.assert_eq(bool_dn.sentinel, 2u128);
+    std.panic.assert_eq(world.layout_of(opt_bool_struct).unwrap().size, 8u64);
+
+    -- 3. Payloadless regular enum gets sentinel == variant count and propagates into parent struct.
+    world.register(c_enum_decl, .enumeration, [TermId.ty_unit, TermId.ty_unit, TermId.ty_unit].as_slice());
+    let ce_layout = world.layout_of(c_enum).unwrap();
+    std.panic.assert_eq(ce_layout.size, 1u64);
+    std.panic.assert_eq(ce_layout.niche, NicheKind.discrete_sentinel);
+    let ce_dn = world.discrete_niche(c_enum).unwrap();
+    std.panic.assert_eq(ce_dn.bit_offset, 0u32);
+    std.panic.assert_eq(ce_dn.bit_width, 8u32);
+    std.panic.assert_eq(ce_dn.sentinel, 3u128);
+    std.panic.assert_eq(world.layout_of(opt_c_enum).unwrap().size, 1u64);
+
+    world.register(enum_wrap_decl, .structure, [TermId.ty_u32, c_enum].as_slice());
+    std.panic.assert_eq(world.layout_of(enum_wrap).unwrap().niche, NicheKind.discrete_sentinel);
+    let ew_dn = world.discrete_niche(enum_wrap).unwrap();
+    std.panic.assert_eq(ew_dn.bit_offset, 32u32);
+    std.panic.assert_eq(ew_dn.bit_width, 8u32);
+    std.panic.assert_eq(ew_dn.sentinel, 3u128);
+    std.panic.assert_eq(world.layout_of(opt_enum_wrap).unwrap().size, 8u64);
+
+    -- 4. Negative boundaries: 256 variants, payload enum, volatile, union, packed.bit, fat pointer.
+    var units256 = Vec<TermId>.with_capacity(256usize);
+    for _ in 0usize..256usize {
+        units256.push(TermId.ty_unit);
+    }
+    world.register(full_enum_decl, .enumeration, units256.as_slice());
+    std.panic.assert_eq(world.layout_of(full_enum).unwrap().niche, NicheKind.none);
+    std.panic.assert_eq(world.layout_of(opt_full_enum).unwrap().size, 2u64);
+
+    world.register(payload_enum_decl, .enumeration, [TermId.ty_unit, TermId.ty_u32].as_slice());
+    std.panic.assert_eq(world.layout_of(payload_enum).unwrap().niche, NicheKind.none);
+    std.panic.assert_eq(world.layout_of(opt_payload_enum).unwrap().size, 12u64);
+
+    world.register(vol_ptr_decl, .structure, [TermId.ty_ptr_u8].as_slice(), .is_volatile = true);
+    std.panic.assert_eq(world.layout_of(vol_ptr).unwrap().niche, NicheKind.none);
+    std.panic.assert_eq(world.layout_of(opt_vol_ptr).unwrap().size, 16u64);
+
+    world.register(union_bool_decl, .shared_storage, [TermId.ty_bool, TermId.ty_u8].as_slice());
+    std.panic.assert_eq(world.layout_of(union_bool).unwrap().niche, NicheKind.none);
+    std.panic.assert_eq(world.layout_of(opt_union_bool).unwrap().size, 2u64);
+
+    world.register(bit_bool_decl, .packed_bit, [TermId.ty_bool].as_slice());
+    std.panic.assert_eq(world.layout_of(bit_bool).unwrap().niche, NicheKind.none);
+    std.panic.assert_eq(world.layout_of(opt_bit_bool).unwrap().size, 2u64);
+
+    world.register(fat_wrap_decl, .structure, [fat_ptr].as_slice());
+    std.panic.assert_eq(world.layout_of(fat_wrap).unwrap().niche, NicheKind.none);
+}

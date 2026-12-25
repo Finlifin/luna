@@ -412,12 +412,14 @@ impl Machine {
         self.begin_walk(entry, if slot.param { State.live } else { State.absent });
         while self.work.pop() is first? do {
             var i = first;
+
             -- Drain identity transfers directly only when the FIFO would
             -- immediately pop this successor. Materialize every cell for
             -- backward cleanup queries and stop before an existing join.
             while true {
                 let k = program.straight[i].*;
-                break while k == usize.MAX or program.relevant(i, slot.local, slot.life)
+                break while k == usize.MAX
+                    or program.relevant(i, slot.local, slot.life)
                     or slot.life.guard == ExprId.new(i.as(u32)).unwrap()
                     or self.cells[k].epoch.* == self.epoch.*;
                 self.cells[k].* = self.cells[i].*;
@@ -523,12 +525,21 @@ impl Machine {
             break while i == usize.MAX;
             if i == x {
                 a += 1usize;
-                while local.get(a) == i { a += 1usize; }
+                while local.get(a) == i {
+                    a += 1usize;
+                }
             }
-            if i == y { b += 1usize; }
-            if i == scope { scope = usize.MAX; }
-            if i == pattern { pattern = usize.MAX; }
-            continue while graph.owner.get(i).unwrap_or(null) != program.current.*;
+            if i == y {
+                b += 1usize;
+            }
+            if i == scope {
+                scope = usize.MAX;
+            }
+            if i == pattern {
+                pattern = usize.MAX;
+            }
+            let owner_reg? = graph.owner.get(i).unwrap_or(null) else { continue; }
+            continue while owner_reg.index() != program.current.*;
             let cell = self.current(i);
             let before = cell.state;
             continue while before == State.unseen;
@@ -981,10 +992,7 @@ fn check_locals(
         active = scope.overlay;
         evidence.ptc = scope.ptc;
     }
-    var m = Machine {
-        cells: Vec<FlowCell>.with_capacity(n),
-        work: Worklist.new(n),
-    }
+    var m = Machine { cells: Vec<FlowCell>.with_capacity(n), work: Worklist.new(n) }
 
     m.plan.callback_evidence = callbacks.declared(body)!;
     if not body.contracts.outcomes_exprs.*.is_empty() {

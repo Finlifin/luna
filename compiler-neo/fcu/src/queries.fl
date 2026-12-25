@@ -7,8 +7,8 @@ use decl_table.{BodyRead, DeclMeta}
 use fcu.Fcu;
 use flimg.FlimgErr;
 use flimg_body.MappedBody;
-use flimg_reader.MappedFlimg;
 use flimg_impl.MappedCandidates;
+use flimg_reader.MappedFlimg;
 use flimg_terms.decode_term_in;
 use impl_index.{Head, ImplEntry, ImplRequirement, MOUNTED_LANE_BASE, NAMED}
 use luna_base.{DeclId, ExtraSlice, SymId}
@@ -121,7 +121,11 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
     pub fn image_at(*self, image_idx: u32) -> &self ?*MappedFlimg =
         self.mounted_images.get_ref(image_idx.as(usize));
 
-    pub fn image(*self, lane: L) -> &self ?*MappedFlimg where L: Type, requires L :- ImplLane {
+    pub fn image(*self, lane: L) -> &self ?*MappedFlimg
+    where
+        L: Type,
+        requires L :- ImplLane,
+    {
         let raw = lane.lane_u32();
         return null while raw < MOUNTED_LANE_BASE or raw == u32.MAX;
         self.mounted_images.get_ref((raw - MOUNTED_LANE_BASE).as(usize))
@@ -133,6 +137,7 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
         requires L :- ImplLane,
     {
         let img? = self.image(lane) else { return error FlimgErr.InvalidHandle; }
+
         -- Image installation fixes both lane and pool identity. Concurrent
         -- readers may borrow the immutable index for the image lifetime.
         unsafe { img.candidates.get_or_try_init(|| img.build_candidates(self.pool)) }
@@ -180,6 +185,7 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
         var ids = Vec<DeclId>.new();
         for i in 0usize..self.mounted_images.len() {
             let img = self.mounted_images[i];
+
             -- An unsuccessful scan publishes nothing. Retain the original
             -- checked lookup path on that lane, including its error policy.
             let index = unsafe { img.names.get_or_try_init(|| self.index_names(img)) }! {
@@ -199,7 +205,11 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
         ids
     }
 
-    pub fn impl_count(*self, lane: L) -> !FlimgErr usize where L: Type, requires L :- ImplLane {
+    pub fn impl_count(*self, lane: L) -> !FlimgErr usize
+    where
+        L: Type,
+        requires L :- ImplLane,
+    {
         let raw = lane.lane_u32();
         return self.impl_index.len() while raw == 0u32;
         let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
@@ -317,12 +327,16 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     }
 
     pub fn contract_words(*self, id: DeclId, .trait_bound: bool = false) -> !FlimgErr ?Vec<u32> {
-        let image? = self.upstream(id) else { return self.decls.contract_words(id, .trait_bound = trait_bound); }
+        let image? = self.upstream(id) else {
+            return self.decls.contract_words(id, .trait_bound = trait_bound);
+        }
         image.contract_words(id.raw_u32() - image.decl_base.*, .trait_bound = trait_bound)
     }
 
     pub fn effect_views(*self, id: DeclId, .trait_bound: bool = false) -> !FlimgErr ?Vec<u32> {
-        let image? = self.upstream(id) else { return self.decls.effect_views(id, .trait_bound = trait_bound); }
+        let image? = self.upstream(id) else {
+            return self.decls.effect_views(id, .trait_bound = trait_bound);
+        }
         image.effect_views(self.pool, id.raw_u32() - image.decl_base.*, .trait_bound = trait_bound)
     }
 
@@ -400,10 +414,10 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 cols.upstream_body_slot(id)?
             }
         }
-        BodyRead { guard: guard, slot: slot.as(usize) }
+        BodyRead { guard: guard, slot: slot.index() }
     }
 
-    fn install_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr u32
+    fn install_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr decl_columns.BodySlotId
     where
         outcomes
             modify(self, body'cell)

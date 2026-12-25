@@ -1,18 +1,38 @@
 -- Portable words for a single lowered file. The enclosing resolution
 -- image seals the records and supplies the symbol and source mappings.
 -- No compiler pointers, allocator handles or enum padding are persisted.
-use graph.{HirClauseTag, HirElement, HirNodeId, HirTakeView, Link}
+use graph.{ColdLinkId, HirClauseTag, HirElement, HirNodeId, HirTakeView, Link}
 use ir.{
-    FileHir, HirExprId, HirExprRow, HirExprTag, HirItemId, HirItemTag,
-    HirOwnerRecord, HirPatId, HirPatRow, HirPatTag, HirTakeViewKind,
+    FileHir,
+    HirExprId,
+    HirExprRow,
+    HirExprTag,
+    HirItemId,
+    HirItemTag,
+    HirOwnerRecord,
+    HirPatId,
+    HirPatRow,
+    HirPatTag,
+    HirTakeViewKind,
 }
-use luna_base.{DeclId, Digest128, ExtraSlice, FnModifiers, ItemRelSpan, ModuleId, PackageId, SymId, Visibility}
+use luna_base.{
+    DeclId,
+    Digest128,
+    ExtraSlice,
+    FnModifiers,
+    ItemRelSpan,
+    ModuleId,
+    PackageId,
+    SymId,
+    Visibility,
+}
 use source_map.FileId;
 use std.prelude.*;
 
 fn sym_word(id: ?SymId) -> u32 = if id is s? do { s.raw_u32() } else { u32.MAX }
 fn decl_word(id: ?DeclId) -> u32 = if id is d? do { d.raw_u32() } else { u32.MAX }
 fn node_word(id: ?HirNodeId) -> u32 = if id is n? do { n.raw_u32() } else { u32.MAX }
+
 fn put_range(out: *Vec<u32>, r: ExtraSlice) {
     out.push(r.start);
     out.push(r.len);
@@ -22,7 +42,13 @@ fn put_digest(out: *Vec<u32>, d: Digest128) {
     let bytes = d.bytes;
     for i in 0usize..4usize {
         let k = i * 4usize;
-        out.push(u32.from_le_bytes([bytes[k].*, bytes[k + 1usize].*, bytes[k + 2usize].*, bytes[k + 3usize].*]));
+        out
+            .push(
+                u32
+                    .from_le_bytes(
+                        [bytes[k].*, bytes[k + 1usize].*, bytes[k + 2usize].*, bytes[k + 3usize].*],
+                    ),
+            );
     }
 }
 
@@ -36,16 +62,22 @@ fn put_spans(out: *Vec<u32>, spans: Slice<ItemRelSpan>) {
 
 pub fn append_hir_words(f: *FileHir, out: *Vec<u32>)
 where
-    outcomes modify(f, out, .heap) and read(.heap) and write(.heap)
-        and kill(out.buffer(), .heap) and system(),
+    outcomes
+        modify(f, out, .heap) and read(.heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
 {
     out.push(node_word(f.root.*));
     out.push(sym_word(f.source_name.*));
     if f.generated_at.* is (name, line)? do {
         out.push(name.raw_u32());
         out.push(line);
-    } else { out.push(u32.MAX); }
-    if f.strategy_pkg.* is p? do { out.push(p.raw_u16().as(u32)); } else { out.push(u32.MAX); }
+    } else {
+        out.push(u32.MAX);
+    }
+    if f.strategy_pkg.* is p? do {
+        out.push(p.raw_u16().as(u32));
+    } else {
+        out.push(u32.MAX);
+    }
     out.push(f.line_starts.len().as(u32));
     out.extend_from_slice(f.line_starts.as_slice());
     out.push(f.extra.len().as(u32));
@@ -89,7 +121,11 @@ where
         put_range(out, row.children);
         out.push(sym_word(row.name));
         out.push(sym_word(row.token));
-        out.push(row.cold);
+        if row.cold is c? do {
+            out.push(c.raw_u32());
+        } else {
+            out.push(u32.MAX);
+        }
     }
     out.push(f.views.len().as(u32));
     for i in 0usize..f.views.len() {
@@ -97,7 +133,11 @@ where
         out.push(v.kind.code().as(u32));
         out.push(v.operand.raw_u32());
         out.push(v.called.select(1u32, 0u32));
-        if v.output is x? do { out.push(x.raw_u32()); } else { out.push(u32.MAX); }
+        if v.output is x? do {
+            out.push(x.raw_u32());
+        } else {
+            out.push(u32.MAX);
+        }
     }
     put_spans(out, f.other_spans.as_slice());
     out.push(f.owners.len().as(u32));
@@ -111,8 +151,19 @@ where
         out.push(o.name.raw_u32());
         out.push(o.module.raw_u32());
         out.push(decl_word(o.lexical_parent));
-        if o.template_module is m? do { out.push(m.raw_u32()); } else { out.push(u32.MAX); }
-        out.push(o.visibility match { .public => 0u32, .package => 1u32, .private_vis => 2u32, });
+        if o.template_module is m? do {
+            out.push(m.raw_u32());
+        } else {
+            out.push(u32.MAX);
+        }
+        out
+            .push(
+                o.visibility match {
+                    .public => 0u32,
+                    .package => 1u32,
+                    .private_vis => 2u32,
+                },
+            );
         out.push(o.modifiers.to_u16().as(u32));
         out.push(sym_word(o.named_impl_or_derive));
         out.push(decl_word(o.mount_parent));
@@ -199,7 +250,9 @@ impl Reader {
     fn remap(*self, raw: u32) -> ?SymId {
         return null while raw == u32.MAX;
         let value = self.symbols.*.get(raw.as(usize));
-        if value.is_none() { self.bad_symbol.* = true; }
+        if value.is_none() {
+            self.bad_symbol.* = true;
+        }
         value
     }
 
@@ -214,7 +267,9 @@ impl Reader {
         var bytes = Digest128.ZERO.bytes;
         for i in 0usize..4usize {
             let part = self.word()?.to_le_bytes();
-            for j in 0usize..4usize { bytes[i * 4usize + j].* = part[j].*; }
+            for j in 0usize..4usize {
+                bytes[i * 4usize + j].* = part[j].*;
+            }
         }
         Digest128 { bytes: bytes }
     }
@@ -276,16 +331,24 @@ fn decode_modifiers(word: u32) -> FnModifiers {
 }
 
 pub fn read_hir_words(
-    pkg: PackageId, file: FileId, module: ModuleId, words: Slice<u32>, symbols: Slice<SymId>,
+    pkg: PackageId,
+    file: FileId,
+    module: ModuleId,
+    words: Slice<u32>,
+    symbols: Slice<SymId>,
 ) -> ?FileHir {
     var f = FileHir.new(pkg, file, module);
     var r = Reader { words: words, symbols: symbols }
     f.root = HirNodeId.new(r.word()?.as(usize));
     f.source_name = r.opt_symbol();
-    if r.opt_symbol() is name? do { f.generated_at = (name, r.word()?); }
+    if r.opt_symbol() is name? do {
+        f.generated_at = (name, r.word()?);
+    }
     let strategy = r.word()?;
     return null while strategy != u32.MAX and strategy > u16.MAX.as(u32);
-    if strategy != u32.MAX { f.strategy_pkg = PackageId.new(strategy.as(u16))?; }
+    if strategy != u32.MAX {
+        f.strategy_pkg = PackageId.new(strategy.as(u16))?;
+    }
     return null while not r.words_into(f.line_starts.ref) or not r.words_into(f.extra.ref);
     let names = r.count()?;
     return null while names > (words.len() - r.pos) / 2usize;
@@ -318,6 +381,7 @@ pub fn read_hir_words(
     let nodes = r.count()?;
     return null while nodes > (words.len() - r.pos) / 7usize;
     f.nodes.reserve(nodes);
+
     -- The count check covers the entire fixed-width section. Keep
     -- symbol relocation and child range checks on each decoded link.
     for i in 0usize..nodes {
@@ -338,10 +402,18 @@ pub fn read_hir_words(
             or children.len_usize() > f.extra.len() - children.start_usize();
         let name = r.remap(words[at + 4usize].*);
         let token = r.remap(words[at + 5usize].*);
-        f.nodes.push(Link {
-            element: element, children: children, name: name, token: token,
-            flags: flags'bitvec[16..32].as(u16), cold: words[at + 6usize].*,
-        });
+        f
+            .nodes
+            .push(
+                Link {
+                    element: element,
+                    children: children,
+                    name: name,
+                    token: token,
+                    flags: flags'bitvec[16..32].as(u16),
+                    cold: ColdLinkId.new(words[at + 6usize].*),
+                },
+            );
     }
     r.pos += nodes * 7usize;
     let views = r.count()?;
@@ -351,9 +423,16 @@ pub fn read_hir_words(
         let kind = take_kind(r.word()?)?;
         let operand = HirExprId.new(r.word()?)?;
         let called = r.flag()?;
-        f.views.push(HirTakeView {
-            kind: kind, operand: operand, called: called, output: HirExprId.new(r.word()?),
-        });
+        f
+            .views
+            .push(
+                HirTakeView {
+                    kind: kind,
+                    operand: operand,
+                    called: called,
+                    output: HirExprId.new(r.word()?),
+                },
+            );
     }
     let _ = r.spans(f.other_spans.ref)?;
     let owners = r.count()?;
@@ -385,13 +464,31 @@ pub fn read_hir_words(
         let header_hash = r.digest()?;
         let body_hash = r.digest()?;
         let attributes = r.range()?;
-        f.owners.push(HirOwnerRecord {
-            decl_id: decl_id, item_id: item_id, node: node, body: body, item_tag: item_tag, name: name,
-            module: scope, lexical_parent: parent, template_module: template_scope, visibility: vis,
-            modifiers: modifiers, named_impl_or_derive: named, mount_parent: mount, mount_scopes: scopes,
-            is_transparent_body: transparent, header_hash: header_hash, body_hash: body_hash,
-            attrs: attributes, configs: r.range()?,
-        });
+        f
+            .owners
+            .push(
+                HirOwnerRecord {
+                    decl_id: decl_id,
+                    item_id: item_id,
+                    node: node,
+                    body: body,
+                    item_tag: item_tag,
+                    name: name,
+                    module: scope,
+                    lexical_parent: parent,
+                    template_module: template_scope,
+                    visibility: vis,
+                    modifiers: modifiers,
+                    named_impl_or_derive: named,
+                    mount_parent: mount,
+                    mount_scopes: scopes,
+                    is_transparent_body: transparent,
+                    header_hash: header_hash,
+                    body_hash: body_hash,
+                    attrs: attributes,
+                    configs: r.range()?,
+                },
+            );
     }
     let exprs = r.count()?;
     return null while exprs > (words.len() - r.pos) / 3usize;
@@ -399,7 +496,9 @@ pub fn read_hir_words(
     for _ in 0usize..exprs {
         let tag = HirExprTag.try_from(r.tag()?)?;
         var data = r.wide()?;
-        if tag == .path { data = symbols.get(data.as(usize))?.raw_u32().as(u64); }
+        if tag == .path {
+            data = symbols.get(data.as(usize))?.raw_u32().as(u64);
+        }
         f.exprs.push(HirExprRow { tag: tag, data: data });
     }
     let pats = r.count()?;

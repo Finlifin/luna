@@ -154,12 +154,16 @@ fn record_binding(bound: *Vec<?usize>, local: LocalIdx, region: usize) {
 
 fn record_pattern(body: *BodyIr, bound: *Vec<?usize>, pat: PatId, region: usize, depth: usize) {
     return while depth >= 256usize;
-    let node = pattern_tree.Node.read(body, pat)! { _ => return, }
+    let node = pattern_tree.Node.read(body, pat)! {
+        _ => return,
+    }
     if node.local is local? do {
         record_binding(bound, local, region);
     }
     for i in 0usize..node.children {
-        let child = node.child(body, i)! { _ => continue, }
+        let child = node.child(body, i)! {
+            _ => continue,
+        }
         record_pattern(body, bound, child, region, depth + 1usize);
     }
 }
@@ -636,7 +640,9 @@ impl Program {
     ^attrs.compilation.inline_always
     fn relevant(*self, index: usize, local: LocalIdx, life: Lifetime) -> bool {
         let code = self.activity[index].*;
-        return true while code == usize.MAX or code == local.index() + 1usize or life.scope.index() == index;
+        return true while code == usize.MAX
+            or code == local.index() + 1usize
+            or life.scope.index() == index;
         if life.pattern_at is id? do { id.index() == index } else { false }
     }
 
@@ -728,6 +734,7 @@ impl Program {
                     pos += 4usize;
                 }
                 let borrow_first = self.env_borrows.len();
+
                 -- Child regions have already recorded their call-environment
                 -- reads in expression order. Captures are handled above.
                 if self.outer.get_ptr(id.ref) is borrows? do {
@@ -1074,15 +1081,16 @@ impl Program {
             program.straight.push(next);
             let owner = graph.owner[i].*;
             if owner is r? do {
-                program.members[r].push(i);
+                program.members[r.index()].push(i);
             }
             continue while graph.regions.len() == 1usize;
-            let region = owner.unwrap_or(usize.MAX);
+            let region = if owner is r? do { r.index() } else { usize.MAX }
             let view = BodyExprView<.body = body> { id: ExprId.new(i.as(u32)).unwrap() }
             view match {
                 .local_write(.bind { local, ... }) => record_binding(program.bound_in.ref, local, region),
-                .local_write(.pattern { pattern, ... }) =>
-                    record_pattern(body, program.bound_in.ref, pattern, region, 0usize),
+                .local_write(
+                    .pattern { pattern, ... },
+                ) => record_pattern(body, program.bound_in.ref, pattern, region, 0usize),
                 _ => {},
             }
         }
@@ -1163,8 +1171,15 @@ impl Program {
                 self.activate(slot.index());
                 self.by_local[slot.index()].push(i);
             }
-            self.activity[i].* = if ev.returns or ev.loop_exit.is_some() or ev.barrier or ev.error_exit
-                or not ev.captured.is_empty() or not ev.borrowed.is_empty()
+            self
+                .activity[i]
+                .* = if
+                ev.returns
+                    or ev.loop_exit.is_some()
+                    or ev.barrier
+                    or ev.error_exit
+                    or not ev.captured.is_empty()
+                    or not ev.borrowed.is_empty()
             {
                 usize.MAX
             } else if ev.local is slot? do {

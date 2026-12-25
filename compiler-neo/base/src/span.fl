@@ -105,3 +105,20 @@ impl DiagSpan {
 
     pub pure fn end(self) -> u32 = self.start.saturating_add(self.len);
 }
+
+-- `FileId` encapsulates its private `raw: u32` niche (`u32.MAX`), so delegating
+-- `OptionCase` shrinks `?DiagSpan` from 20B to 16B with zero API changes.
+unsafe impl OptionCase for DiagSpan {
+    ^attrs.compilation.inline_always
+    pure fn option_case_is_some(*self) -> bool = self.file.as(OptionCase).option_case_is_some();
+
+    ^attrs.compilation.inline_always
+    unsafe fn option_case_null() -> Self {
+        Self {
+            file: unsafe { FileId.as(OptionCase).option_case_null() },
+            start: 0u32,
+            len: 0u32,
+            expansion: null,
+        }
+    }
+}

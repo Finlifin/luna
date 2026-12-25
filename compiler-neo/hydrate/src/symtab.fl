@@ -12,12 +12,134 @@
       1 = Undefined Reference (`SHN_UNDEF`)
       0 = Empty slot
 -}
+use builtin.fmt.{ByteWriter, Debug}
 use errors.HydrateErr;
 use ids.{GlobalSymId, InputCguId}
 use luna_base.{Digest128, SymId, stable_hash64_str}
+use std.hash.{Hash, Hasher}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use std.sync.{AtomicOrdering, AtomicU32, AtomicU64, Send, Sync}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum GotSlotId {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for GotSlotId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for GotSlotId {}
+
+impl Eq for GotSlotId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for GotSlotId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for GotSlotId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for GotSlotId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("GotSlotId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for GotSlotId {}
+
+unsafe impl Sync for GotSlotId {}
+
+impl GotSlotId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum PltSlotId {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for PltSlotId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for PltSlotId {}
+
+impl Eq for PltSlotId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for PltSlotId {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for PltSlotId {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for PltSlotId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("PltSlotId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for PltSlotId {}
+
+unsafe impl Sync for PltSlotId {}
+
+impl PltSlotId {
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
 
 pub const RANK_EMPTY: u8 = 0u8;
 pub const RANK_UNDEF: u8 = 1u8;
@@ -40,8 +162,8 @@ pub struct LockFreeSymbolSlot {
     pub is_flurry_cgu: bool,
     pub is_extern_c_import: bool,
     pub interface_hash: ?Digest128,
-    pub got_slot_idx: ?u32,
-    pub plt_slot_idx: ?u32,
+    pub got_slot_idx: ?GotSlotId,
+    pub plt_slot_idx: ?PltSlotId,
 }
 
 unsafe impl Send for LockFreeSymbolSlot {}
@@ -148,7 +270,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     slots: Vec<LockFreeSymbolSlot, .A = A, .allocator = allocator>,
-    buckets: Vec<u32, .A = A, .allocator = allocator>,
+    buckets: Vec<?GlobalSymId, .A = A, .allocator = allocator>,
 }
 
 impl GlobalSymbolTable<.A = A, .allocator = alloc>
@@ -164,9 +286,9 @@ where
         while cap < expected_syms * 2usize {
             cap *= 2usize;
         }
-        var buckets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(cap)!;
+        var buckets = Vec<?GlobalSymId, .A = A, .allocator = alloc>.try_with_capacity(cap)!;
         for _ in 0usize..cap {
-            buckets.try_push(u32.MAX)!;
+            buckets.try_push(null)!;
         }
         Self {
             slots: Vec<LockFreeSymbolSlot, .A = A, .allocator = alloc>.try_with_capacity(expected_syms)!,
@@ -186,18 +308,19 @@ where
 
     fn try_rehash(*self) -> !AllocErr void {
         let new_cap = self.buckets.len() * 2usize;
-        var next = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(new_cap)!;
+        var next = Vec<?GlobalSymId, .A = A, .allocator = alloc>.try_with_capacity(new_cap)!;
         for _ in 0usize..new_cap {
-            next.try_push(u32.MAX)!;
+            next.try_push(null)!;
         }
         let mask = new_cap - 1usize;
         for i in 0usize..self.slots.len() {
+            let gid = GlobalSymId.from_index(i).unwrap();
             let h = self.slots.get_ref(i).unwrap().name_hash.*;
             var pos = builtin.math.bit_and(h.as(usize), mask);
-            while next.get(pos).unwrap() != u32.MAX {
+            while next[pos].*.is_some() {
                 pos = builtin.math.bit_and(pos + 1usize, mask);
             }
-            next.set(pos, i.as(u32));
+            next.set(pos, gid);
         }
         self.buckets.* = next;
     }
@@ -208,10 +331,9 @@ where
         let mask = cap - 1usize;
         var pos = builtin.math.bit_and(name_hash.as(usize), mask);
         for _ in 0usize..cap {
-            let idx = self.buckets.get(pos).unwrap();
-            return null while idx == u32.MAX;
-            let slot = self.slots.get_ref(idx.as(usize)).unwrap();
-            return GlobalSymId.new(idx) while slot.name.* == name;
+            let gid? = self.buckets[pos].* else { return null; }
+            let slot = self.slots.get_ref(gid.index()).unwrap();
+            return gid while slot.name.* == name;
             pos = builtin.math.bit_and(pos + 1usize, mask);
         }
         null
@@ -241,10 +363,10 @@ where
 
         let mask = self.buckets.len() - 1usize;
         var pos = builtin.math.bit_and(name_hash.as(usize), mask);
-        while self.buckets.get(pos).unwrap() != u32.MAX {
+        while self.buckets[pos].*.is_some() {
             pos = builtin.math.bit_and(pos + 1usize, mask);
         }
-        self.buckets.set(pos, idx.as(u32));
+        self.buckets.set(pos, id);
         id
     }
 
@@ -304,3 +426,12 @@ where
 }
 
 pub fn hash_sym_name(text: str) -> u64 = stable_hash64_str(text);
+
+test symtab_slot_handles_compact_niche_layout {
+    std.panic.assert_eq(Type.size_of(GotSlotId), 4usize);
+    std.panic.assert_eq(Type.size_of(?GotSlotId), 4usize);
+    std.panic.assert_eq(Type.size_of(PltSlotId), 4usize);
+    std.panic.assert_eq(Type.size_of(?PltSlotId), 4usize);
+    std.panic.assert(GotSlotId.new(u32.MAX).is_none());
+    std.panic.assert(PltSlotId.new(u32.MAX).is_none());
+}

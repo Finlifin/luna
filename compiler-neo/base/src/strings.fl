@@ -21,8 +21,6 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_allo
 use std.prelude.*;
 use std.sync.Mutex;
 
-const EMPTY_SLOT: u32 = u32.MAX;
-
 const INITIAL_BUCKETS: usize = 64usize;
 
 pub fn str_as_bytes(text: str) -> &text Slice<u8> {
@@ -55,7 +53,7 @@ where
     generated_bytes: usize = 0usize,
     bytes: Vec<u8, .A = A, .allocator = allocator>,
     entries: Vec<SymEntry, .A = A, .allocator = allocator>,
-    buckets: Vec<u32, .A = A, .allocator = allocator>,
+    buckets: Vec<?SymId, .A = A, .allocator = allocator>,
 }
 
 impl StringPool<.A = A, .allocator = alloc>
@@ -82,13 +80,13 @@ where
         let bytes = Vec<u8, .A = A, .allocator = alloc>.new();
         var entries = Vec<SymEntry, .A = A, .allocator = alloc>.try_with_capacity(16usize)!;
         entries.try_push(SymEntry { offset: 0u32, len: 0u32 })!;
-        var buckets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(INITIAL_BUCKETS)!;
+        var buckets = Vec<?SymId, .A = A, .allocator = alloc>.try_with_capacity(INITIAL_BUCKETS)!;
         for _ in 0usize..INITIAL_BUCKETS {
-            buckets.try_push(EMPTY_SLOT)!;
+            buckets.try_push(null)!;
         }
         let h = stable_hash64_str("");
         let slot = h.as(usize) % INITIAL_BUCKETS;
-        buckets.set(slot, 0u32);
+        buckets.set(slot, SymId.empty);
         Self {
             gate: Mutex<u8>.new(0u8),
             generated: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
@@ -135,11 +133,10 @@ where
         unsafe { std.text.from_utf8_unchecked(sub.ref) }
     }
 
-    fn entry_matches(*self, sym_idx: u32, needle: Slice<u8>) -> bool {
-        if sym_idx.as(usize) >= self.entries.len() {
-            let text? = self.generated.get_ref(sym_idx.as(usize) - self.entries.len()) else {
-                return false;
-            }
+    fn entry_matches(*self, sym: SymId, needle: Slice<u8>) -> bool {
+        let sym_idx = sym.index();
+        if sym_idx >= self.entries.len() {
+            let text? = self.generated.get_ref(sym_idx - self.entries.len()) else { return false; }
             let bytes = str_as_bytes(text.as_str());
             return false while bytes.len() != needle.len();
             for i in 0usize..needle.len() {
@@ -147,7 +144,7 @@ where
             }
             return true;
         }
-        let entry? = self.entries.get(sym_idx.as(usize)) else { return false; }
+        let entry? = self.entries.get(sym_idx) else { return false; }
         return false while entry.len.as(usize) != needle.len();
         let start = entry.offset.as(usize);
         let hay = self.bytes.as_slice();
@@ -169,9 +166,8 @@ where
         let h = stable_hash64_str(text);
         var pos = h.as(usize) % bcount;
         for _ in 0usize..bcount {
-            let slot? = self.buckets.get(pos) else { return null; }
-            return null while slot == EMPTY_SLOT;
-            return SymId.new(slot) while self.entry_matches(slot, needle);
+            let sym? = self.buckets[pos].* else { return null; }
+            return sym while self.entry_matches(sym, needle);
             pos = (pos + 1usize) % bcount;
         }
         null
@@ -179,14 +175,14 @@ where
 
     fn try_grow_buckets(*self) -> !AllocErr void {
         let new_cap = self.buckets.len() * 2usize;
-        var next = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(new_cap)!;
+        var next = Vec<?SymId, .A = A, .allocator = alloc>.try_with_capacity(new_cap)!;
         for _ in 0usize..new_cap {
-            next.try_push(EMPTY_SLOT)!;
+            next.try_push(null)!;
         }
 
         let n = self.count();
         for i in 0usize..n {
-            let id? = SymId.new(i.as(u32)) else { continue; }
+            let id? = SymId.from_index(i) else { continue; }
             let s = if i < self.entries.len() {
                 self.get(id).unwrap()
             } else {
@@ -195,16 +191,10 @@ where
 
             let h = stable_hash64_str(s);
             var pos = h.as(usize) % new_cap;
-            while true {
-                let cur? = next.get(pos) else { break; }
-
-                if cur == EMPTY_SLOT {
-                    next.set(pos, i.as(u32));
-                    break;
-                }
-
+            while next[pos].*.is_some() {
                 pos = (pos + 1usize) % new_cap;
             }
+            next.set(pos, id);
         }
         self.buckets.* = next;
     }
@@ -212,10 +202,10 @@ where
     fn add_slot(*self, sym: SymId, text: str) {
         let bcount = self.buckets.len();
         var pos = stable_hash64_str(text).as(usize) % bcount;
-        while self.buckets.get(pos) != EMPTY_SLOT {
+        while self.buckets[pos].*.is_some() {
             pos = (pos + 1usize) % bcount;
         }
-        self.buckets.set(pos, sym.raw_u32());
+        self.buckets.set(pos, sym);
     }
 
     -- Once a worker has published text, future exclusive insertions also
@@ -285,6 +275,7 @@ where
         return error BaseErr.BufferOverflow while start_u64 + len_u64 > u32.MAX.as(u64);
 
         let prev_byte_len = self.bytes.len();
+
         -- Reserve both columns before publishing any part of the symbol.
         self.entries.try_reserve(1usize)!;
         self.bytes.try_reserve(raw.len())!;
@@ -313,6 +304,7 @@ test published_text_preserves_existing_views_and_dense_identity {
     var strings = StringPool.new();
     let first = strings.intern("source").unwrap();
     let made = strings.intern_generated("generated").unwrap();
+
     -- Compare the allocation addresses without dereferencing a saved pointer.
     let published = unsafe { strings.get(made).unwrap().ptr().addr() }
     for i in 0u32..256u32 {

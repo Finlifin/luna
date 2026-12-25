@@ -93,6 +93,39 @@ pub struct HirNode {
 
 derive Clone, Copy, Eq, Debug for HirNode;
 
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum ColdLinkId {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for ColdLinkId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for ColdLinkId {}
+
+impl Eq for ColdLinkId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl ColdLinkId {
+    pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
+
+    pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
+    }
+
+    pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
 -- Dense links contain no spans or inline optional view payloads.
 -- The element selects either an existing expression/pattern span or
 -- the sparse span table. A take view uses the same slot for its payload.
@@ -102,7 +135,7 @@ struct Link {
     name: ?SymId,
     token: ?SymId,
     flags: u16,
-    cold: u32,
+    cold: ?ColdLinkId,
 }
 
 derive Clone, Copy, SoaRecord for Link;
@@ -114,22 +147,22 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
 
     fn push_link(*self, node: HirNode) -> !AllocErr void {
         return error AllocErr.OutOfMemory while HirNodeId.from_index(self.nodes.len()).is_none();
-        var cold = u32.MAX;
+        var cold: ?ColdLinkId = null;
         var pushed_view = false;
         var pushed_span = false;
         if node.view is view? do {
-            let idx = self.views.len();
-            return error AllocErr.OutOfMemory while idx >= u32.MAX.as(usize);
-            cold = idx.as(u32);
+            let cid? = ColdLinkId.from_index(self.views.len()) else { return error AllocErr.OutOfMemory; }
+            cold = cid;
             self.views.try_push(view)!;
             pushed_view = true;
         } else {
             node.element match {
                 .expr(_) or .pattern(_) => {},
                 _ => {
-                    let idx = self.other_spans.len();
-                    return error AllocErr.OutOfMemory while idx >= u32.MAX.as(usize);
-                    cold = idx.as(u32);
+                    let cid? = ColdLinkId.from_index(self.other_spans.len()) else {
+                        return error AllocErr.OutOfMemory;
+                    }
+                    cold = cid;
                     self.other_spans.try_push(node.span)!;
                     pushed_span = true;
                 },
@@ -150,10 +183,10 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
             )! {
             _ as e => {
                 if pushed_view {
-                    self.views.truncate(cold.as(usize));
+                    self.views.truncate(cold.unwrap().index());
                 }
                 if pushed_span {
-                    self.other_spans.truncate(cold.as(usize));
+                    self.other_spans.truncate(cold.unwrap().index());
                 }
                 return error e;
             },
@@ -176,13 +209,13 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
         var view: ?HirTakeView = null;
         let span = link.element match {
             .expr(e) => {
-                if link.cold != u32.MAX {
-                    view = self.views.get(link.cold.as(usize));
+                if link.cold is slot? do {
+                    view = self.views.get(slot.index());
                 }
                 self.expr_span(e)?
             },
             .pattern(p) => self.pat_span(p)?,
-            _ => self.other_spans.get(link.cold.as(usize))?,
+            _ => self.other_spans.get(link.cold?.index())?,
         }
         HirNode {
             element: link.element,
@@ -224,9 +257,10 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
             .expr(e) => {
                 let tag = self.expr_tag(e).unwrap();
                 if tag == HirExprTag.take_view {
-                    let slot = self.nodes.col_get(.cold, id.index()).unwrap();
-                    if self.views.get(slot.as(usize)) is view? do {
-                        return view.kind'tag_name;
+                    if self.nodes.col_get(.cold, id.index()).unwrap() is slot? do {
+                        if self.views.get(slot.index()) is view? do {
+                            return view.kind'tag_name;
+                        }
                     }
                 }
                 tag'tag_name
@@ -235,4 +269,10 @@ impl:node_access FileHir<.A = A, .allocator = alloc> where A :- Allocator, quote
             .clause(c) => c'tag_name,
         }
     }
+}
+
+test cold_link_id_compact_niche_layout {
+    std.panic.assert_eq(Type.size_of(ColdLinkId), 4usize);
+    std.panic.assert_eq(Type.size_of(?ColdLinkId), 4usize);
+    std.panic.assert(ColdLinkId.new(u32.MAX).is_none());
 }
