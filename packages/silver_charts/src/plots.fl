@@ -45,7 +45,7 @@ derive Clone, Copy for FocusMarker;
 impl FocusMarker {
     pub fn paint(self, items: *Vec<BezierPrimitive>, p: Vec2)
     where
-        outcomes modify(items) and read(.heap) and write(.heap) and kill(items.buffer()) and kill(.heap) and system(),
+        outcomes modify(items) and kill(items.buffer()) and heap_effect(),
     {
         let widths = [self.halo, self.diameter * 2.0f32, self.diameter];
         let alpha = [0.065f32, 0.17f32, 1.0f32];

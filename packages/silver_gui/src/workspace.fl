@@ -103,14 +103,7 @@ impl PageStack {
 
     pub fn show(*self, page: usize)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(self.back.buffer())
-                and kill(self.forward.sub_view(0usize, self.forward.length()))
-                and system(),
+        outcomes modify(self) and kill(self.back.buffer(), self.forward.live_view()) and heap_effect(),
     {
         return while page == self.index.*;
         self.forward.clear();
@@ -120,13 +113,7 @@ impl PageStack {
 
     pub fn navigate(*self, forward: bool) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(self.back.storage_view(), self.forward.storage_view())
-                and system(),
+        outcomes modify(self) and kill(self.back.storage_view(), self.forward.storage_view()) and heap_effect(),
     {
         let page? = if forward { self.forward.pop() } else { self.back.pop() } else { return false; }
         if forward {
@@ -184,7 +171,7 @@ impl DocumentTabs<T> where T: Type {
 
     pub fn open(*self, value: T)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self.items.buffer()) and system(),
+        outcomes modify(self) and kill(self.items.buffer()) and heap_effect(),
     {
         self.selected.* = self.items.len();
         self.items.push(value);
@@ -203,7 +190,7 @@ impl DocumentTabs<T> where T: Type {
 
     pub fn close(*self, i: usize) -> &self ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self.items.sub_view(i, self.items.length())) and system(),
+        outcomes modify(self) and kill(self.items.sub_view(i, self.items.length())) and heap_effect(),
     {
         return null while self.len() == 1usize or i >= self.len();
         let old = self.items.remove(i);

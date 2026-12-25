@@ -10,7 +10,7 @@
       zero `AllocErr`, custom allocators with deterministic `AllocErr` recovery).
 -}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 -- ── Compact 4-Byte Niche Handles (`OptionCase`) ──────────────────────────────
@@ -448,18 +448,18 @@ where
 
     pub spec fn live_views(*self) -> MemoryView =
         union_view(
-            self.source.sub_view(0usize, self.source.length()),
-            self.pool.sub_view(0usize, self.pool.length()),
-            self.blocks.sub_view(0usize, self.blocks.length()),
-            self.top_blocks.sub_view(0usize, self.top_blocks.length()),
-            self.inlines.sub_view(0usize, self.inlines.length()),
-            self.links.sub_view(0usize, self.links.length()),
-            self.tables.sub_view(0usize, self.tables.length()),
-            self.table_aligns.sub_view(0usize, self.table_aligns.length()),
-            self.table_cells.sub_view(0usize, self.table_cells.length()),
-            self.headings.sub_view(0usize, self.headings.length()),
-            self.link_refs.sub_view(0usize, self.link_refs.length()),
-            self.footnotes.sub_view(0usize, self.footnotes.length()),
+            self.source.live_view(),
+            self.pool.live_view(),
+            self.blocks.live_view(),
+            self.top_blocks.live_view(),
+            self.inlines.live_view(),
+            self.links.live_view(),
+            self.tables.live_view(),
+            self.table_aligns.live_view(),
+            self.table_cells.live_view(),
+            self.headings.live_view(),
+            self.link_refs.live_view(),
+            self.footnotes.live_view(),
         );
 
     pub spec fn all_storage(*self) -> MemoryView =
@@ -493,10 +493,14 @@ where
             self.footnotes.buffer(),
         );
 
+    pub spec fn mutate_effect(*self, killed: MemoryView, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, killed, allocator)
+    }
+
     -- Rewind all arena cursors while preserving heap capacity for zero-allocation re-parsing.
     pub fn clear(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.live_views()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.live_views()) and heap_effect(),
     {
         self.source.clear();
         self.pool.clear();
@@ -571,14 +575,7 @@ where
     -- Internal arena mutators (package-visible for `parser.fl`)
     fn try_set_source(*self, bytes: Slice<u8>) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(bytes)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.source.storage_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(self.source.storage_view(), alloc) and read(bytes),
     {
         self.source.clear();
         self.source.try_reserve(bytes.len())!;
@@ -589,14 +586,7 @@ where
 
     fn try_intern_bytes(*self, bytes: Slice<u8>) -> !AllocErr TextSlice
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(bytes)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.pool.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(self.pool.buffer(), alloc) and read(bytes),
     {
         return TextSlice.empty() while bytes.len() == 0usize;
         let start = self.pool.len();
@@ -609,28 +599,14 @@ where
 
     fn try_intern_str(*self, s: str) -> !AllocErr TextSlice
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(s)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.pool.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(self.pool.buffer(), alloc) and read(s),
     {
         self.try_intern_bytes(str_bytes(s))
     }
 
     fn try_push_block(*self, node: BlockNode) -> !AllocErr BlockId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.blocks.buffer())
-                and kill(self.top_blocks.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.blocks.buffer(), self.top_blocks.buffer()),
     {
         let id = BlockId.new(self.blocks.len());
         self.blocks.try_push(node)!;
@@ -650,13 +626,7 @@ where
 
     fn try_push_inline(*self, span: InlineSpan) -> !AllocErr InlineId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.inlines.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(self.inlines.buffer(), alloc),
     {
         let id = InlineId.new(self.inlines.len());
         self.inlines.try_push(span)!;
@@ -665,13 +635,7 @@ where
 
     fn try_push_link(*self, meta: LinkMeta) -> !AllocErr LinkMetaId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.links.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(self.links.buffer(), alloc),
     {
         let id = LinkMetaId.new(self.links.len());
         self.links.try_push(meta)!;
@@ -680,13 +644,7 @@ where
 
     fn try_push_table(*self, col_count: u16, row_count: u32, align_start: u32, cell_start: u32) -> !AllocErr TableId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.tables.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(self.tables.buffer(), alloc),
     {
         let id = TableId.new(self.tables.len());
         self.tables.try_push(TableData { col_count: col_count, row_count: row_count, align_start: align_start, cell_start: cell_start })!;

@@ -1,7 +1,7 @@
 use builtin.fmt.ByteWriter;
 use encode.{write_f64_clean, write_i64_dec, write_json_escaped_string, write_logfmt_string, write_string_bytes, write_u64_dec}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use telemetry.{FieldScalar, LogField, LogFieldSink, LogValue, SpanId}
@@ -70,12 +70,7 @@ where
 {
     pub fn from_scalar(key: str, scalar: FieldScalar) -> !AllocErr Self
     where
-        outcomes
-            modify(A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(key, scalar'cell, scalar'reach, .heap)
-                and verification.write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes alloc_effect(alloc) and read(key, scalar'cell, scalar'reach),
     {
         let k = String<.A = A, .allocator = alloc>.from_str(key)!;
         var kind = OwnedFieldKind.bool_val;
@@ -127,12 +122,7 @@ where
 
     pub fn from_wire(field: WireField) -> !AllocErr Self
     where
-        outcomes
-            modify(A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(field'cell, .heap)
-                and verification.write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes alloc_effect(alloc) and read(field'cell),
     {
         let k = field.key.to_string<.A = A, .allocator = alloc>()!;
         let wkind = field.kind();
@@ -191,12 +181,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
-    outcomes
-        modify(A.as(Allocator).alloc_state_view(allocator))
-            and verification.read(fields, fields'cell, fields'reach, .heap)
-            and verification.write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes alloc_effect(allocator) and read(fields, fields'cell, fields'reach),
 {
     let n = fields.len();
     var out = Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.with_capacity(n)!;
@@ -218,12 +203,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
-    outcomes
-        modify(A.as(Allocator).alloc_state_view(allocator))
-            and verification.read(batch'cell, .heap)
-            and verification.write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes alloc_effect(allocator) and read(batch'cell),
 {
     let n = batch.len();
     var out = Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.with_capacity(n)!;
@@ -307,13 +287,7 @@ where
 {
     fn emit_field(*self, key: str, value: FieldScalar)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(key, value'cell, value'reach, .heap)
-                and verification.write(.heap)
-                and kill(self.fields.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.fields.buffer(), alloc) and read(key, value'cell, value'reach),
     {
         let owned = OwnedField<.A = A, .allocator = alloc>.from_scalar(key, value) match {
             o! => o,

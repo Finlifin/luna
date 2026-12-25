@@ -32,7 +32,7 @@ pub pure fn is_digit_byte(b: u8) -> bool {
 -- ── Typed-Pointer & SIMD Byte Scanning Helpers ───────────────────────────────
 pub unsafe fn read_byte_ptr(ptr: *u8, idx: usize) -> u8
 where
-    outcomes verification.read(ptr) and system(),
+    outcomes read(ptr) and system(),
 {
     builtin.mem.read(ptr.padding_add(idx))
 }
@@ -40,7 +40,7 @@ where
 -- SWAR 8-byte word equality + scalar tail for fast prefix/literal verification.
 pub unsafe fn bytes_eq_ptr(a: *u8, b: *u8, len: usize) -> bool
 where
-    outcomes verification.read(a, b) and system(),
+    outcomes read(a, b) and system(),
 {
     var i: usize = 0;
 
@@ -66,7 +66,7 @@ where
 -- to skip non-matching prefixes at AVX-512 / AVX2 / SSE2 throughput.
 pub fn find_literal_simd(text_ptr: *u8, text_len: usize, start: usize, pat_ptr: *u8, pat_len: usize) -> ?usize
 where
-    outcomes verification.read(text_ptr, pat_ptr) and system(),
+    outcomes read(text_ptr, pat_ptr) and system(),
 {
     if pat_len == 0 {
         if start <= text_len {

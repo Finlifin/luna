@@ -6,7 +6,7 @@
 use key.{DenseEntry, DenseView, SlotKey, usize_to_u32_checked}
 use slot_map.SlotMap;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 struct SparseSlot {
@@ -42,11 +42,30 @@ where
     quote alloc: lift *A,
 {
     pub spec fn entries_view(*self) -> MemoryView {
-        self.entries.sub_view(0usize, self.entries.length())
+        self.entries.live_view()
     }
 
     pub spec fn buffer(*self) -> MemoryView {
         self.entries.buffer()
+    }
+
+    spec fn insert_effect(*self, val_cell: MemoryView, val_reach: MemoryView, allocator: *A) -> MemoryEffect {
+        modify(self, val_cell, val_reach)
+            and alloc_effect(allocator)
+            and connect(val_cell, self)
+            and kill(self.entries.storage_view(), self.sparse.buffer())
+    }
+
+    spec fn replace_effect(*self, val_cell: MemoryView, val_reach: MemoryView, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.entries_view(), allocator) and modify(val_cell, val_reach) and connect(val_cell, self)
+    }
+
+    spec fn remove_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(allocator) and kill(self.entries_view(), self.sparse.buffer())
+    }
+
+    spec fn callback_effect(*self) -> MemoryEffect {
+        modify(self) and read(.external) and write(.external) and kill(self.buffer(), .external) and system()
     }
 
     pub fn new() -> Self {
@@ -107,15 +126,7 @@ where
 
     pub fn try_insert(*self, key: SlotKey, value: V) -> !AllocErr ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
-                and verification.read(value'reach, .heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.entries.storage_view())
-                and kill(self.sparse.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(value'cell, value'reach, alloc),
     {
         return null while not key.is_valid_parity();
         let index = key.index().as(usize);
@@ -142,15 +153,7 @@ where
 
     pub fn insert(*self, key: SlotKey, value: V) -> !DecideAllocErr(alloc) ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
-                and verification.read(value'reach, .heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.entries.storage_view())
-                and kill(self.sparse.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(value'cell, value'reach, alloc),
     {
         deliver_alloc<alloc>(self.try_insert(key, value))
     }
@@ -160,8 +163,7 @@ where
         R,
         c: Type.vars.Closure,
         requires nonescaping_args(f),
-        outcomes
-            modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        outcomes self.callback_effect(),
     {
         let dense_idx? = self.dense_index_of(key) else { return null; }
         f(self.entries[dense_idx].value_ptr())
@@ -169,14 +171,7 @@ where
 
     pub fn replace(*self, key: SlotKey, value: V) -> ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
-                and verification.read(value'reach, .heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.entries_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.replace_effect(value'cell, value'reach, alloc),
     {
         let dense_idx? = self.dense_index_of(key) else { return null; }
         let old? = self.entries.replace(dense_idx, DenseEntry<V>.new(key, value)) else { return null; }
@@ -185,14 +180,7 @@ where
 
     pub fn set(*self, key: SlotKey, value: V) -> bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell, value'reach)
-                and verification.read(value'reach, .heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.entries_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.replace_effect(value'cell, value'reach, alloc),
     {
         let dense_idx? = self.dense_index_of(key) else { return false; }
         self.entries.set(dense_idx, DenseEntry<V>.new(key, value))
@@ -200,14 +188,7 @@ where
 
     pub fn remove(*self, key: SlotKey) -> ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.entries_view())
-                and kill(self.sparse.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.remove_effect(alloc),
     {
         let dense_idx? = self.dense_index_of(key) else { return null; }
         let removed? = self.entries.swap_remove(dense_idx) else { return null; }
@@ -218,14 +199,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.entries_view())
-                and kill(self.sparse.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.remove_effect(alloc),
     {
         for i in 0usize..self.len() {
             let key = self.entries[i].key();
@@ -242,14 +216,7 @@ where
         requires B :- Allocator,
         quote b: lift *B,
         requires separated(self, primary),
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(primary, .heap)
-                and write(.heap)
-                and kill(self.entries_view())
-                and kill(self.sparse.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.remove_effect(alloc) and read(primary),
     {
         let before = self.len();
         var i = 0usize;
@@ -268,10 +235,8 @@ where
     pub fn for_each_ref(*self, f: %c fn(SlotKey, *V))
     where
         c: Type.vars.Closure,
-        requires repeatable(f),
-        requires nonescaping_args(f),
-        outcomes
-            modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        requires repeatable_scoped(f),
+        outcomes self.callback_effect(),
     {
         for i in 0usize..self.len() {
             let entry = self.entries[i];

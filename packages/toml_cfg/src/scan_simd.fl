@@ -10,7 +10,7 @@ const BYTE_CR: u8 = 0x0Du8; -- '\r'
 
 pub unsafe fn find_byte_from(base: *u8, start: usize, len: usize, needle: u8) -> usize
 where
-    outcomes verification.read(base, .heap) and system(),
+    outcomes read(base, .heap) and system(),
 {
     return len while start >= len;
     let rem = len -% start;
@@ -24,7 +24,7 @@ where
 -- Scans `base[start..len]` for TOML basic-string stops: `"` (0x22), `\` (0x5C), or `< 0x20`.
 pub unsafe fn find_basic_str_stop(base: *u8, start: usize, len: usize) -> usize
 where
-    outcomes verification.read(base, .heap) and system(),
+    outcomes read(base, .heap) and system(),
 {
     return len while start >= len;
     let addr = base.padding_add(start).addr();
@@ -57,7 +57,7 @@ where
 -- Scans `base[start..len]` for literal-string stop bytes: `'` (0x27), `\n` (0x0A), `\r` (0x0D).
 pub unsafe fn find_literal_str_stop(base: *u8, start: usize, len: usize) -> usize
 where
-    outcomes verification.read(base, .heap) and system(),
+    outcomes read(base, .heap) and system(),
 {
     return len while start >= len;
     let rem = len -% start;

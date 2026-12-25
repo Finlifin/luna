@@ -3,7 +3,7 @@ use encode.{flush_vec_to_writer, write_string_bytes, write_u64_dec}
 use fields.{FieldBag, OwnedField, clone_fields_slice, clone_wire_field_batch, write_owned_field_logfmt}
 use rings.TraceRing;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use telemetry.{LogField, SpanId, TelemetryErr}
@@ -114,10 +114,23 @@ where
 
     -- A ring can only add fields to records created by this batch.
     pub spec fn batch_view(*self) -> MemoryView {
-        union_view(
-            self.spans.buffer(),
-            self.spans.sub_view(self.spans.length(), self.spans.cap()),
-        )
+        union_view(self.spans.buffer(), self.spans.sub_view(self.spans.length(), self.spans.cap()))
+    }
+
+    pub spec fn enter_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(allocator) and kill(self.spans.buffer(), self.active_stack.buffer())
+    }
+
+    pub spec fn exit_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.active_stack.live_view(), allocator)
+    }
+
+    pub spec fn field_effect(*self, id: SpanId, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.field_view(id), allocator)
+    }
+
+    pub spec fn flush_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(allocator) and kill(self.batch_view(), self.active_stack.storage_view())
     }
 
     fn find_span_idx(*self, id: SpanId) -> ?usize {
@@ -162,14 +175,7 @@ where
 
     pub fn enter_span(*self, name: str, target: str, fields: Slice<LogField>) -> !AllocErr SpanId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, target, fields, fields'cell, fields'reach, .heap)
-                and verification.write(.heap)
-                and kill(self.spans.buffer())
-                and kill(self.active_stack.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.enter_effect(alloc) and read(name, target, fields, fields'cell, fields'reach),
     {
         let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
         let owned_target = String<.A = A, .allocator = alloc>.from_str(target)!;
@@ -179,15 +185,7 @@ where
 
     pub fn enter_span_with_bag(*self, name: str, target: str, bag: FieldBag<.A = A, .allocator = alloc>) -> !AllocErr SpanId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), bag'cell)
-                and verification.read(name, target, .heap)
-                and verification.write(.heap)
-                and connect(bag'cell, self)
-                and kill(self.spans.buffer())
-                and kill(self.active_stack.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.enter_effect(alloc) and modify(bag'cell) and read(name, target) and connect(bag'cell, self),
     {
         let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
         let owned_target = String<.A = A, .allocator = alloc>.from_str(target)!;
@@ -196,14 +194,7 @@ where
 
     pub fn enter_wire_span(*self, name: InlineBytes32, target: InlineBytes32, fields: WireFieldBatch) -> !AllocErr SpanId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name'cell, target'cell, fields'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.spans.buffer())
-                and kill(self.active_stack.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.enter_effect(alloc) and read(name'cell, target'cell, fields'cell),
     {
         let owned_name = name.to_string<.A = A, .allocator = alloc>()!;
         let owned_target = target.to_string<.A = A, .allocator = alloc>()!;
@@ -213,14 +204,7 @@ where
 
     pub fn flush_ring(*self, ring: TraceRing) -> ![TelemetryErr, AllocErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), ring'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.batch_view())
-                and kill(self.active_stack.storage_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.flush_effect(alloc) and modify(ring'cell),
     {
         -- Each ring numbers its own enters starting at one. Resolve ids
         -- only against entries already accepted from this batch.
@@ -244,13 +228,7 @@ where
 
     pub fn exit_span(*self, id: SpanId) -> !TelemetryErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.active_stack.sub_view(0usize, self.active_stack.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.exit_effect(alloc),
     {
         let idx? = self.find_span_idx(id) else { return error TelemetryErr.InvalidSpan; }
         let span? = self.spans.get_ref(idx) else { return error TelemetryErr.InvalidSpan; }
@@ -278,13 +256,7 @@ where
 
     pub fn record_field(*self, id: SpanId, field: LogField) -> ![TelemetryErr, AllocErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(field'cell, field'reach, .heap)
-                and verification.write(.heap)
-                and kill(self.field_view(id))
-                and kill(.heap)
-                and system(),
+        outcomes self.field_effect(id, alloc) and read(field'cell, field'reach),
     {
         let owned = OwnedField<.A = A, .allocator = alloc>.from_scalar(field.key(), field.value())!;
         self.push_span_field(id, owned)
@@ -292,13 +264,7 @@ where
 
     pub fn record_wire_field(*self, id: SpanId, field: WireField) -> ![TelemetryErr, AllocErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(field'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.field_view(id))
-                and kill(.heap)
-                and system(),
+        outcomes self.field_effect(id, alloc) and read(field'cell),
     {
         let owned = OwnedField<.A = A, .allocator = alloc>.from_wire(field)!;
         self.push_span_field(id, owned)
@@ -381,14 +347,7 @@ impl SpanToken {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes
-            modify(tracer, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, target, .heap)
-                and verification.write(.heap)
-                and kill(tracer.active_stack.buffer())
-                and kill(tracer.spans.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes tracer.enter_effect(alloc) and read(name, target),
     {
         let id = tracer.enter_span(name, target, Slice<LogField>.empty())!;
         let started_at = std.time.Clock.now()#;
@@ -404,13 +363,7 @@ impl SpanToken {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes
-            modify(tracer, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(tracer.active_stack.sub_view(0usize, tracer.active_stack.length()))
-                and kill(.heap)
-                and system(),
+        outcomes tracer.exit_effect(alloc),
     {
         let SpanToken { id, started_at } = self;
         let ended_at = std.time.Clock.now()#;

@@ -311,15 +311,7 @@ impl SdfInstanceBatch {
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.layers.buffer())
-                and kill(self.instances.buffer())
-                and kill(self.clip_stack.sub_view(0usize, self.clip_stack.length()))
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.layers.buffer(), self.instances.buffer(), self.clip_stack.live_view()) and heap_effect(),
     {
         -- Both arenas contain only POD records. Rewind their typed cursors.
         unsafe {
@@ -365,14 +357,7 @@ impl SdfInstanceBatch {
         .pinned_bytes: u64 = 0u64,
     ) -> SdfPassPlan
     where
-        outcomes
-            modify(self)
-                and modify(stream)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(self.buffers())
-                and system(),
+        outcomes modify(self, stream) and kill(self.buffers()) and heap_effect(),
     {
         self.clear();
         let vp_rect = Rect.new(0.0f32, 0.0f32, viewport_w.as(f32), viewport_h.as(f32));

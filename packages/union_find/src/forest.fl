@@ -1,5 +1,5 @@
 use rollback_kit.{CheckpointErr, UndoLog}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum UnionErr {
@@ -111,41 +111,27 @@ impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote a
     -- the existing nodes changes their values but keeps their storage.
     pub spec fn checkpoint_view(*self) -> MemoryView = self.log.checkpoint_view();
 
+    spec fn log_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.log.buffer(), allocator)
+    }
+
     pub fn try_checkpoint(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.log_effect(alloc),
     {
         self.log.try_checkpoint()
     }
 
     pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.log_effect(alloc),
     {
         self.log.checkpoint()
     }
 
     pub fn commit(*self) -> !CheckpointErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.checkpoint_view())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.checkpoint_view(), alloc),
     {
         self.log.commit()
     }
@@ -168,13 +154,7 @@ impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote a
 
     pub fn try_merge(*self, a: usize, b: usize) -> ![AllocErr, UnionErr] bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.log_effect(alloc),
     {
         let edge? = self.sets.plan(a, b, false)! else { return false; }
         self.apply(edge)
@@ -182,13 +162,7 @@ impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote a
 
     pub fn merge(*self, a: usize, b: usize) -> !DecideAllocErr(alloc) !UnionErr bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.log_effect(alloc),
     {
         let edge? = self.sets.plan(a, b, false)! else { return false; }
         deliver_alloc<alloc>(self.apply(edge))
@@ -196,12 +170,7 @@ impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote a
 
     pub fn rollback(*self) -> !CheckpointErr void
     where
-        outcomes
-            modify(self)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.checkpoint_view(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.checkpoint_view()) and heap_effect(),
     {
         while self.log.rollback_step()! is edge? do {
             self.sets.nodes[edge.child].parent.* = edge.child;

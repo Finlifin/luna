@@ -7,7 +7,7 @@
 -}
 use locale.{I18nErr, LocaleTag, PluralCategory}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 
 {-
@@ -288,14 +288,7 @@ where
 
     pub fn register_template(*self, pattern: str) -> !DecideAllocErr(alloc) !I18nErr MessageKey
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(pattern)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.entries.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.entries.buffer(), alloc) and read(pattern),
     {
         let compiled = CompiledMessage.compile_template(pattern)!;
         self.register_compiled(compiled)!
@@ -303,13 +296,7 @@ where
 
     pub fn register_compiled(*self, msg: CompiledMessage) -> !DecideAllocErr(alloc) MessageKey
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.entries.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.entries.buffer(), alloc),
     {
         let idx = self.entries.len();
         self.entries.push(msg)!;

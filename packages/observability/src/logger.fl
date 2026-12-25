@@ -3,7 +3,7 @@ use encode.{flush_vec_to_writer, write_json_escaped_string, write_logfmt_string}
 use fields.{FieldBag, OwnedField, clone_fields_slice, clone_wire_field_batch, write_owned_field_json, write_owned_field_logfmt}
 use rings.LogRing;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use telemetry.{LogField, Severity}
@@ -87,6 +87,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn append_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.records.buffer(), allocator)
+    }
+
     pub fn new(.min_level: Severity = Severity.info) -> Self {
         LogCollector<
             .A = A,
@@ -123,13 +127,7 @@ where
 
     pub fn record_event(*self, level: Severity, target: str, message: str, fields: Slice<LogField>) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(message, target, fields, fields'cell, fields'reach, .heap)
-                and verification.write(.heap)
-                and kill(self.records.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.append_effect(alloc) and read(message, target, fields, fields'cell, fields'reach),
     {
         if not self.is_enabled(level, target) {
             self.dropped_count.* = self.dropped_count.*.wrapping_add(1usize);
@@ -143,13 +141,7 @@ where
 
     pub fn record_wire_event(*self, level: Severity, target: InlineBytes32, message: InlineBytes32, fields: WireFieldBatch) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(message'cell, target'cell, fields'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.records.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.append_effect(alloc) and read(message'cell, target'cell, fields'cell),
     {
         if level.as_rank() < self.min_level.*.as_rank() {
             self.dropped_count.* = self.dropped_count.*.wrapping_add(1usize);
@@ -163,13 +155,7 @@ where
 
     pub fn flush_ring(*self, ring: LogRing) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), ring'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.records.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.append_effect(alloc) and modify(ring'cell),
     {
         self.dropped_count.* = self.dropped_count.*.wrapping_add(ring.dropped_count());
         let n = ring.len();
@@ -181,14 +167,7 @@ where
 
     pub fn record_event_with_bag(*self, level: Severity, target: str, message: str, bag: FieldBag<.A = A, .allocator = alloc>) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), bag'cell)
-                and verification.read(message, target, .heap)
-                and verification.write(.heap)
-                and connect(bag'cell, self)
-                and kill(self.records.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.append_effect(alloc) and modify(bag'cell) and read(message, target) and connect(bag'cell, self),
     {
         if not self.is_enabled(level, target) {
             self.dropped_count.* = self.dropped_count.*.wrapping_add(1usize);

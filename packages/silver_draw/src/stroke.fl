@@ -27,7 +27,7 @@ derive Clone, Copy for PathStroke;
 impl PathStroke {
     pub fn dot(self, items: *Vec<BezierPrimitive>, p: Vec2)
     where
-        outcomes modify(items) and read(.heap) and write(.heap) and kill(items.buffer()) and kill(.heap) and system(),
+        outcomes modify(items) and kill(items.buffer()) and heap_effect(),
     {
         var ink = self.color;
         var width = self.width;
@@ -43,7 +43,7 @@ impl PathStroke {
     -- so a join neither doubles a point nor restarts a dash pattern.
     pub fn quad(self, items: *Vec<BezierPrimitive>, a: Vec2, b: Vec2, c: Vec2, phase: f32) -> f32
     where
-        outcomes modify(items) and read(.heap) and write(.heap) and kill(items.buffer()) and kill(.heap) and system(),
+        outcomes modify(items) and kill(items.buffer()) and heap_effect(),
     {
         let pitch = self.pattern match {
             .solid => {

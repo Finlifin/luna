@@ -6,7 +6,7 @@
 -}
 use meta;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use types.str_bytes;
 
@@ -169,8 +169,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(out.buffer()) and kill(.heap) and system(),
+    outcomes out.grow_effect(alloc),
 {
     -- CommonMark §2.3: U+0000 and invalid surrogates map to U+FFFD replacement character.
     let valid = if cp == 0u32 or cp > 0x10FFFFu32 or (cp >= 0xD800u32 and cp <= 0xDFFFu32) { 0xFFFDu32 } else { cp }
@@ -404,14 +403,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(alloc, out.buffer()),
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(bytes)
-            and read(.heap)
-            and write(.heap)
-            and kill(out.storage_view())
-            and kill(.heap)
-            and system(),
+    outcomes realloc_effect(out, out.storage_view(), alloc) and read(bytes),
 {
     var needs_decode = false;
     for i in start..end {
@@ -459,14 +451,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(bytes)
-            and read(.heap)
-            and write(.heap)
-            and kill(out.storage_view())
-            and kill(.heap)
-            and system(),
+    outcomes realloc_effect(out, out.storage_view(), alloc) and read(bytes),
 {
     out.clear();
     var lo = start;
@@ -498,14 +483,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(text)
-            and read(.heap)
-            and write(.heap)
-            and kill(out.storage_view())
-            and kill(.heap)
-            and system(),
+    outcomes realloc_effect(out, out.storage_view(), alloc) and read(text),
 {
     out.clear();
     var pending_dash = false;

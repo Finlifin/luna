@@ -207,18 +207,12 @@ impl EditBuffer {
     pub fn cursor(*self) -> usize = self.now.cursor.*;
     pub fn anchor(*self) -> usize = self.now.anchor.*;
 
+    spec fn edit_effect(*self) -> MemoryEffect =
+        modify(self) and kill(self.past.buffer(), self.future.buffer(), self.now.text.buffer()) and heap_effect();
+
     pub fn paste(*self, text: str) -> bool
     where
-        outcomes
-            modify(self)
-                and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system()
-                and kill(self.past.buffer())
-                and kill(self.future.buffer())
-                and kill(self.now.text.buffer()),
+        outcomes self.edit_effect() and read(text),
     {
         return false while text.len() == 0usize;
         for ch in text.chars() {
@@ -229,15 +223,7 @@ impl EditBuffer {
 
     pub fn apply(*self, edit: Edit, .selecting: bool = false) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system()
-                and kill(self.past.buffer())
-                and kill(self.future.buffer())
-                and kill(self.now.text.buffer()),
+        outcomes self.edit_effect(),
     {
         let cursor = self.now.cursor.*;
         let lo = cursor.min(self.now.anchor.*);
@@ -330,17 +316,7 @@ impl EditBuffer {
 
     pub fn input(*self, event: WidgetEvent, win: *DesktopWindow) -> bool
     where
-        outcomes
-            modify(self)
-                and modify(win)
-                and kill(self.preedit.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system()
-                and kill(self.past.buffer())
-                and kill(self.future.buffer())
-                and kill(self.now.text.buffer()),
+        outcomes self.edit_effect() and modify(win) and kill(self.preedit.buffer()),
     {
         if event is .caret_at(offset, extending) do {
             var pos = offset.min(self.now.text.len());
@@ -413,7 +389,7 @@ impl EditBuffer {
 
     pub fn set_preedit(*self, value: str, cursor: i32)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.preedit.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.preedit.buffer()) and heap_effect(),
     {
         self.preedit.* = String.from_str(value);
         let offset = if cursor < 0i32 { self.preedit.len() } else { cursor.as(usize).min(self.preedit.len()) }

@@ -50,19 +50,7 @@ where
 
     pub fn add_layer(*self, toml_src: str) -> !DecideAllocErr(alloc) !TomlErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(toml_src, .heap)
-                and verification.write(.heap)
-                and kill(self.doc.nodes.buffer())
-                and kill(self.doc.string_slab.buffer())
-                and kill(self.doc.raw_bytes.buffer())
-                and kill(self.doc.tables.buffer())
-                and kill(self.doc.table_entries.buffer())
-                and kill(self.doc.arrays.buffer())
-                and kill(self.doc.array_items.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and self.doc.full_mutate_effect(alloc) and read(toml_src),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.apply_layer_alloc(toml_src)! {

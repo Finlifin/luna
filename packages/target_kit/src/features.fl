@@ -9,7 +9,7 @@ pub struct CpuFeatures {
 derive Clone, Copy, Eq, Debug for CpuFeatures;
 
 impl AsCell for CpuFeatures {
-    spec fn as_cell(self) -> verification.MemoryView = self.overrides;
+    spec fn as_cell(self) -> MemoryView = self.overrides;
 }
 
 impl CpuFeatures {

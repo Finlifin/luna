@@ -397,14 +397,7 @@ impl TermGrid {
 
     pub fn drain_replies(*self, out: *Vec<u8>) -> usize
     where
-        outcomes
-            modify(self, out)
-                and read(.heap)
-                and write(.heap)
-                and kill(out.buffer())
-                and kill(self.pending_reply.sub_view(0usize, self.pending_reply.length()))
-                and kill(.heap)
-                and system(),
+        outcomes modify(self, out) and kill(out.buffer(), self.pending_reply.live_view()) and heap_effect(),
     {
         let n = self.pending_reply.len();
         for i in 0usize..n {
@@ -520,15 +513,7 @@ impl TermGrid {
 
     pub fn resize(*self, new_cols: u16, new_rows: u16) -> !TermErr void
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.ring.buffer())
-                and kill(self.tabs.buffer())
-                and kill(self.alt_cells.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.ring.buffer(), self.tabs.buffer(), self.alt_cells.buffer()) and heap_effect(),
     {
         return error TermErr.InvalidGeometry while not geometry(new_cols, new_rows, self.max_scrollback.*);
         return while (new_cols == self.cols.* and new_rows == self.rows.*);

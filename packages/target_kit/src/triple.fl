@@ -107,7 +107,7 @@ pub struct Triple {
 derive Clone, Copy, Eq, Debug for Triple;
 
 impl AsCell for Triple {
-    spec fn as_cell(self) -> verification.MemoryView = self.vendor;
+    spec fn as_cell(self) -> MemoryView = self.vendor;
 }
 
 impl Triple {

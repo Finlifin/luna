@@ -1,5 +1,5 @@
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc}
 use std.prelude.*;
 
 struct Row where K, V {
@@ -37,7 +37,7 @@ where
 
     pub fn index_of(*self, key: K) -> ?usize
     where
-        outcomes modify(self) and verification.read(key'reach, .heap) and verification.write(.heap) and system(),
+        outcomes modify(self) and read(key'reach, .heap) and write(.heap) and system(),
     {
         self.positions.get(key)
     }
@@ -67,18 +67,29 @@ where
         slot.*
     }
 
+    spec fn insert_effect(
+        *self,
+        key_cell: MemoryView,
+        key_reach: MemoryView,
+        val_cell: MemoryView,
+        val_reach: MemoryView,
+        allocator: *A,
+    ) -> MemoryEffect {
+        modify(self, key_cell, val_cell, val_reach)
+            and alloc_effect(allocator)
+            and read(key_reach, val_reach)
+            and connect(key_cell, self)
+            and connect(val_cell, self)
+            and kill(self.buffer(), self.positions.buffer())
+    }
+
+    spec fn remove_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(allocator) and kill(self.rows.live_view(), self.positions.buffer())
+    }
+
     pub fn try_insert(*self, key: K, value: V) -> !AllocErr ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell, value'reach)
-                and verification.read(key'reach, value'reach, .heap)
-                and verification.write(.heap)
-                and connect(key'cell, self)
-                and connect(value'cell, self)
-                and kill(self.buffer())
-                and kill(self.positions.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(key'cell, key'reach, value'cell, value'reach, alloc),
     {
         if self.index_of(key) is i? do {
             self.rows[i].key.* = key;
@@ -98,30 +109,14 @@ where
 
     pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell, value'reach)
-                and verification.read(key'reach, value'reach, .heap)
-                and verification.write(.heap)
-                and connect(key'cell, self)
-                and connect(value'cell, self)
-                and kill(self.buffer())
-                and kill(self.positions.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(key'cell, key'reach, value'cell, value'reach, alloc),
     {
         deliver_alloc<alloc>(self.try_insert(key, value))
     }
 
     pub fn remove(*self, key: K) -> ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(key'reach, .heap)
-                and verification.write(.heap)
-                and kill(self.rows.sub_view(0usize, self.rows.length()))
-                and kill(self.positions.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.remove_effect(alloc) and read(key'reach),
     {
         let i? = self.positions.remove(key) else { return null; }
         let old = self.rows.remove(i).unwrap();
@@ -134,14 +129,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.rows.sub_view(0usize, self.rows.length()))
-                and kill(self.positions.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.remove_effect(alloc),
     {
         self.positions.clear();
         self.rows.clear();
@@ -171,45 +159,35 @@ where
     pub fn at(*self, i: usize) -> ?K = self.entries.key_at(i);
     pub fn contains(*self, key: K) -> bool = self.entries.contains(key);
 
+    spec fn remove_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(allocator) and kill(self.entries.rows.live_view(), self.entries.positions.buffer())
+    }
+
+    spec fn insert_effect(*self, key_cell: MemoryView, key_reach: MemoryView, allocator: *A) -> MemoryEffect {
+        modify(self, key_cell)
+            and alloc_effect(allocator)
+            and read(key_reach)
+            and connect(key_cell, self)
+            and kill(self.entries.buffer(), self.entries.positions.buffer())
+    }
+
     pub fn remove(*self, key: K) -> bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(key'reach, .heap)
-                and verification.write(.heap)
-                and kill(self.entries.rows.sub_view(0usize, self.entries.rows.length()))
-                and kill(self.entries.positions.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.remove_effect(alloc) and read(key'reach),
     {
         self.entries.remove(key).is_some()
     }
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.entries.rows.sub_view(0usize, self.entries.rows.length()))
-                and kill(self.entries.positions.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.remove_effect(alloc),
     {
         self.entries.clear();
     }
 
     pub fn try_insert(*self, key: K) -> !AllocErr bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and verification.read(key'reach, .heap)
-                and verification.write(.heap)
-                and connect(key'cell, self)
-                and kill(self.entries.buffer())
-                and kill(self.entries.positions.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(key'cell, key'reach, alloc),
     {
         let old = self.entries.try_insert(key, true)!;
         old.is_none()
@@ -217,15 +195,7 @@ where
 
     pub fn insert(*self, key: K) -> !DecideAllocErr(alloc) bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and verification.read(key'reach, .heap)
-                and verification.write(.heap)
-                and connect(key'cell, self)
-                and kill(self.entries.buffer())
-                and kill(self.entries.positions.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(key'cell, key'reach, alloc),
     {
         deliver_alloc<alloc>(self.try_insert(key))
     }

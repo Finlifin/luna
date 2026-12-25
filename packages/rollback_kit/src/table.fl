@@ -1,6 +1,6 @@
 use journal.{CheckpointErr, UndoLog}
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 -- A transactional deletion hides a value without moving it out. A
@@ -45,36 +45,52 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        Self { slots: HashMap<K, Slot<V>, .A = A, .allocator = alloc>.new(), log: UndoLog<Edit<K, V>, .A = A, .allocator = alloc>.new(), count: 0usize }
+        Self {
+            slots: HashMap<K, Slot<V>, .A = A, .allocator = alloc>.new(),
+            log: UndoLog<Edit<K, V>, .A = A, .allocator = alloc>.new(),
+            count: 0usize,
+        }
     }
 
     pub spec fn buffer(*self) -> MemoryView = union_view(self.slots.buffer(), self.log.buffer());
+
+    spec fn checkpoint_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.log.buffer(), allocator)
+    }
+
+    spec fn mutate_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(allocator) and connect(self, self) and kill(self.slots.buffer(), self.log.buffer())
+    }
+
+    spec fn insert_effect(*self, key: MemoryView, value: MemoryView, allocator: *A) -> MemoryEffect {
+        self.mutate_effect(allocator) and modify(key, value) and connect(key, self) and connect(value, self)
+    }
+
+    spec fn remove_effect(*self, key: MemoryView, allocator: *A) -> MemoryEffect {
+        self.mutate_effect(allocator) and modify(key) and connect(key, self)
+    }
+
+    spec fn finish_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self, A.as(Allocator).alloc_state_view(allocator))
+            and read(.external)
+            and write(.external)
+            and kill(self.slots.buffer(), self.log.checkpoint_view(), .external)
+            and system()
+    }
 
     pub fn len(*self) -> usize = self.count.*;
     pub fn depth(*self) -> usize = self.log.depth();
 
     pub fn try_checkpoint(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.checkpoint_effect(alloc),
     {
         self.log.try_checkpoint()
     }
 
     pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.checkpoint_effect(alloc),
     {
         self.log.checkpoint()
     }
@@ -90,11 +106,7 @@ where
 
     pub fn contains(*self, key: K) -> bool
     where
-        outcomes
-            modify(self)
-                and verification.read(key'cell, .heap)
-                and verification.write(.heap)
-                and system(),
+        outcomes modify(self) and read(key'cell, .heap) and write(.heap) and system(),
     {
         let slot? = self.slots.get_ptr(key.ref) else { return false; }
         slot.live.*
@@ -102,17 +114,7 @@ where
 
     pub fn try_insert(*self, key: K, value: V) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(key'cell, self)
-                and connect(value'cell, self)
-                and connect(self, self)
-                and kill(self.slots.buffer())
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(key'cell, value'cell, alloc),
     {
         let fresh = not self.contains(key);
         self.log.try_reserve_entry()!;
@@ -125,17 +127,7 @@ where
 
     pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(key'cell, self)
-                and connect(value'cell, self)
-                and connect(self, self)
-                and kill(self.slots.buffer())
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(key'cell, value'cell, alloc),
     {
         deliver_alloc<alloc>(self.try_insert(key, value))
     }
@@ -143,16 +135,7 @@ where
     -- Keep a vacant slot until the outermost commit, so undo never grows the hash table.
     pub fn try_remove(*self, key: K) -> !AllocErr bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(key'cell, self)
-                and connect(self, self)
-                and kill(self.slots.buffer())
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.remove_effect(key'cell, alloc),
     {
         return false while not self.contains(key);
         if self.depth() == 0usize {
@@ -168,31 +151,14 @@ where
 
     pub fn remove(*self, key: K) -> !DecideAllocErr(alloc) bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(key'cell, self)
-                and connect(self, self)
-                and kill(self.slots.buffer())
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.remove_effect(key'cell, alloc),
     {
         deliver_alloc<alloc>(self.try_remove(key))
     }
 
     pub fn commit(*self) -> !CheckpointErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.external)
-                and verification.write(.external)
-                and connect(self.slots.buffer(), self.slots.buffer())
-                and kill(self.slots.buffer())
-                and kill(self.log.checkpoint_view())
-                and kill(.external)
-                and system(),
+        outcomes self.finish_effect(alloc) and connect(self.slots.buffer(), self.slots.buffer()),
     {
         let start = self.log.finish_checkpoint()!;
         return while self.log.depth() != 0usize;
@@ -207,15 +173,7 @@ where
 
     pub fn rollback(*self) -> !CheckpointErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.external)
-                and verification.write(.external)
-                and connect(self, self)
-                and kill(self.slots.buffer())
-                and kill(self.log.checkpoint_view())
-                and kill(.external)
-                and system(),
+        outcomes self.finish_effect(alloc) and connect(self, self),
     {
         let start = self.log.finish_checkpoint()!;
         while self.log.pop_since(start) is entry? do {
@@ -260,31 +218,27 @@ where
     A :- Allocator,
     quote alloc: lift *A,
 {
+    spec fn enter_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.names.buffer(), allocator)
+    }
+
+    spec fn bind_effect(*self, key: MemoryView, value: MemoryView, allocator: *A) -> MemoryEffect {
+        self.enter_effect(allocator) and modify(key, value) and connect(key, self) and connect(value, self) and connect(self, self)
+    }
+
     pub fn new() -> Self = Self { names: RollbackMap<K, V, .A = A, .allocator = alloc>.new() }
     pub fn depth(*self) -> usize = self.names.depth();
 
     pub fn try_enter(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.names.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.enter_effect(alloc),
     {
         self.names.try_checkpoint()
     }
 
     pub fn enter(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.names.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.enter_effect(alloc),
     {
         self.names.checkpoint()
     }
@@ -293,11 +247,10 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.external)
-                and verification.write(.external)
+                and read(.external)
+                and write(.external)
                 and connect(self, self)
-                and kill(self.names.slots.buffer(), self.names.log.checkpoint_view())
-                and kill(.external)
+                and kill(self.names.slots.buffer(), self.names.log.checkpoint_view(), .external)
                 and system(),
     {
         self.names.rollback()
@@ -305,32 +258,14 @@ where
 
     pub fn try_bind_name(*self, key: K, value: V) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(key'cell, self)
-                and connect(value'cell, self)
-                and connect(self, self)
-                and kill(self.names.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.bind_effect(key'cell, value'cell, alloc),
     {
         self.names.try_insert(key, value)
     }
 
     pub fn bind_name(*self, key: K, value: V) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(key'cell, self)
-                and connect(value'cell, self)
-                and connect(self, self)
-                and kill(self.names.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.bind_effect(key'cell, value'cell, alloc),
     {
         self.names.insert(key, value)
     }

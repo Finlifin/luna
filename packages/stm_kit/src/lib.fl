@@ -328,17 +328,7 @@ where
         requires TA :- Allocator,
         quote ta: lift *TA,
         requires separated(self, tx.reads.buffer()),
-        outcomes
-            verification.modify(self)
-                and verification.modify(tx, TA.as(Allocator).alloc_state_view(ta))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(tx.reads.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes tx.read_effect(self),
     {
         tx.try_read(self)
     }
@@ -349,17 +339,7 @@ where
         requires TA :- Allocator,
         quote ta: lift *TA,
         requires separated(self, tx.reads.buffer()),
-        outcomes
-            verification.modify(self)
-                and verification.modify(tx, TA.as(Allocator).alloc_state_view(ta))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(tx.reads.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes tx.read_effect(self),
     {
         tx.read(self)
     }
@@ -369,17 +349,7 @@ where
         TA: Type,
         requires TA :- Allocator,
         quote ta: lift *TA,
-        outcomes
-            verification.modify(self)
-                and verification.modify(tx, TA.as(Allocator).alloc_state_view(ta))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(tx.writes.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes tx.write_effect(self),
     {
         tx.try_write(self, value)
     }
@@ -389,17 +359,7 @@ where
         TA: Type,
         requires TA :- Allocator,
         quote ta: lift *TA,
-        outcomes
-            verification.modify(self)
-                and verification.modify(tx, TA.as(Allocator).alloc_state_view(ta))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(tx.writes.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes tx.write_effect(self),
     {
         tx.write(self, value)
     }
@@ -410,21 +370,9 @@ where
         requires TA :- Allocator,
         quote ta: lift *TA,
         c: Type.vars.Closure,
-        requires separated(self, tx.reads.buffer()),
-        requires separated(f'reach, tx.reads.buffer()),
+        requires tx.can_modify(self, f'reach),
         requires returns_only(f),
-        outcomes
-            verification.modify(self)
-                and verification.modify(tx, TA.as(Allocator).alloc_state_view(ta))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(tx.reads.buffer())
-                and kill(tx.writes.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes tx.modify_effect(self),
     {
         let cur = tx.try_read(self)!;
         tx.try_write(self, f(cur))
@@ -436,21 +384,9 @@ where
         requires TA :- Allocator,
         quote ta: lift *TA,
         c: Type.vars.Closure,
-        requires separated(self, tx.reads.buffer()),
-        requires separated(f'reach, tx.reads.buffer()),
+        requires tx.can_modify(self, f'reach),
         requires returns_only(f),
-        outcomes
-            verification.modify(self)
-                and verification.modify(tx, TA.as(Allocator).alloc_state_view(ta))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(tx.reads.buffer())
-                and kill(tx.writes.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes tx.modify_effect(self),
     {
         deliver_stm_alloc<ta, void>(self.try_modify(tx, f))
     }
@@ -530,6 +466,30 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn read_effect(*self, tv: MemoryView) -> MemoryEffect {
+        verification.modify(self, tv, A.as(Allocator).alloc_state_view(alloc)) and kill(self.reads.buffer()) and io_effect()
+    }
+
+    pub spec fn write_effect(*self, tv: MemoryView) -> MemoryEffect {
+        verification.modify(self, tv, A.as(Allocator).alloc_state_view(alloc)) and kill(self.writes.buffer()) and io_effect()
+    }
+
+    pub spec fn tx_effect(*self) -> MemoryEffect {
+        verification.modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.reads.buffer(), self.writes.buffer()) and io_effect()
+    }
+
+    pub spec fn modify_effect(*self, tv: MemoryView) -> MemoryEffect {
+        verification.modify(tv) and self.tx_effect()
+    }
+
+    pub spec fn can_modify(*self, tv: MemoryView, f_reach: MemoryView) -> bool {
+        separated(tv, self.reads.buffer()) and separated(f_reach, self.reads.buffer())
+    }
+
+    pub spec fn can_modify_with_alloc(*self, tv: MemoryView, va: MemoryView, f_reach: MemoryView) -> bool {
+        separated(tv, self.reads.buffer()) and separated(va, self.reads.buffer()) and separated(f_reach, self.reads.buffer())
+    }
+
     fn release_write_entry(entry: WriteEntry) {
         let addr = entry.staged_addr;
         let layout = entry.staged_layout;
@@ -622,17 +582,7 @@ where
         VA: Type,
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
-        outcomes
-            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.modify(tv)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.reads.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes self.read_effect(tv),
     {
         let h_addr = tv.header_addr();
         if self.find_staged_addr_chain(h_addr) is staged_addr? do {
@@ -666,17 +616,7 @@ where
         VA: Type,
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
-        outcomes
-            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.modify(tv)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.reads.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes self.read_effect(tv),
     {
         deliver_stm_alloc<alloc, T>(self.try_read(tv))
     }
@@ -688,17 +628,7 @@ where
         VA: Type,
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
-        outcomes
-            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.modify(tv)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.writes.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes self.write_effect(tv),
     {
         let h_addr = tv.header_addr();
         if self.find_local_write(h_addr) is idx? do {
@@ -746,17 +676,7 @@ where
         VA: Type,
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
-        outcomes
-            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.modify(tv)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.writes.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes self.write_effect(tv),
     {
         deliver_stm_alloc<alloc, void>(self.try_write(tv, value))
     }
@@ -769,22 +689,9 @@ where
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
         c: Type.vars.Closure,
-        requires separated(tv, self.reads.buffer()),
-        requires separated(va, self.reads.buffer()),
-        requires separated(f'reach, self.reads.buffer()),
+        requires self.can_modify_with_alloc(tv, va, f'reach),
         requires returns_only(f),
-        outcomes
-            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.modify(tv)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.reads.buffer())
-                and kill(self.writes.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes self.modify_effect(tv),
     {
         let cur = self.try_read(tv)!;
         self.try_write(tv, f(cur))
@@ -798,22 +705,9 @@ where
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
         c: Type.vars.Closure,
-        requires separated(tv, self.reads.buffer()),
-        requires separated(va, self.reads.buffer()),
-        requires separated(f'reach, self.reads.buffer()),
+        requires self.can_modify_with_alloc(tv, va, f'reach),
         requires returns_only(f),
-        outcomes
-            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.modify(tv)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.reads.buffer())
-                and kill(self.writes.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes self.modify_effect(tv),
     {
         deliver_stm_alloc<alloc, void>(self.try_modify(tv, f))
     }
@@ -868,17 +762,7 @@ where
         c2: Type.vars.Closure,
         requires nonescaping_args(primary),
         requires nonescaping_args(fallback),
-        outcomes
-            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.reads.buffer())
-                and kill(self.writes.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes self.tx_effect(),
     {
         let self_addr = unsafe { builtin.mem.ptr_addr(self) }
         var child = Tx<.A = A, .allocator = alloc>.new_child(self.read_version.*, self_addr);
@@ -919,17 +803,7 @@ where
         c2: Type.vars.Closure,
         requires nonescaping_args(primary),
         requires nonescaping_args(fallback),
-        outcomes
-            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.reads.buffer())
-                and kill(self.writes.buffer())
-                and kill(.heap)
-                and kill(.external)
-                and system(),
+        outcomes self.tx_effect(),
     {
         deliver_stm_alloc<alloc, R>(self.try_or_else(primary, fallback))
     }
@@ -1068,17 +942,7 @@ where
     c2: Type.vars.Closure,
     requires nonescaping_args(primary),
     requires nonescaping_args(fallback),
-    outcomes
-        verification.modify(tx, A.as(Allocator).alloc_state_view(alloc))
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and verification.read(.external)
-            and verification.write(.external)
-            and kill(tx.reads.buffer())
-            and kill(tx.writes.buffer())
-            and kill(.heap)
-            and kill(.external)
-            and system(),
+    outcomes tx.tx_effect(),
 {
     tx.or_else(primary, fallback)
 }
@@ -1101,8 +965,7 @@ pub fn try_atomically(body: %c fn(*Tx<.A = A, .allocator = allocator>) -> ![Allo
 where
     R: Type,
     c: Type.vars.Closure,
-    requires repeatable(body),
-    requires nonescaping_args(body),
+    requires repeatable_scoped(body),
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
@@ -1158,8 +1021,7 @@ pub fn atomically(body: %c fn(*Tx<.A = A, .allocator = allocator>) -> ![AllocErr
 where
     R: Type,
     c: Type.vars.Closure,
-    requires repeatable(body),
-    requires nonescaping_args(body),
+    requires repeatable_scoped(body),
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
@@ -1171,8 +1033,7 @@ pub fn try_atomically_bounded(max_retries: usize, body: %c fn(*Tx<.A = A, .alloc
 where
     R: Type,
     c: Type.vars.Closure,
-    requires repeatable(body),
-    requires nonescaping_args(body),
+    requires repeatable_scoped(body),
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
@@ -1232,8 +1093,7 @@ pub fn atomically_bounded(
 where
     R: Type,
     c: Type.vars.Closure,
-    requires repeatable(body),
-    requires nonescaping_args(body),
+    requires repeatable_scoped(body),
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,

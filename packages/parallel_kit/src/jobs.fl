@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, is_default_allocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, is_default_allocator, realloc_effect}
 use std.prelude.*;
 use std.sync.Send;
 
@@ -43,11 +43,11 @@ impl GroupStats {
 -- Rank only indices. The submitting thread owns the permutation and
 -- workers never see the weights or touch the allocator. The secondary
 -- key is unique, so heapsort preserves submission order for equal work.
-fn lpt_order(count: usize, weights: Slice<u32>, cancelled: bool) -> ![AllocErr, PoolErr] Vec<usize, .A = A, .allocator = alloc>
-where
-    A :- Allocator,
-    quote alloc: lift *A,
-{
+fn lpt_order(
+    count: usize,
+    weights: Slice<u32>,
+    cancelled: bool,
+) -> ![AllocErr, PoolErr] Vec<usize, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     return error PoolErr.InvalidRange while weights.len() != count;
     return Vec<usize, .A = A, .allocator = alloc>.new() while cancelled;
     var order = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(count)!;
@@ -82,6 +82,14 @@ where
     A :- Allocator,
     quote alloc: lift *A,
 {
+    spec fn push_effect(*self, job: MemoryView) -> MemoryEffect {
+        realloc_effect(self, self.jobs.buffer(), alloc) and modify(job) and connect(job, self)
+    }
+
+    spec fn lpt_effect(self, weights: Slice<u32>) -> MemoryEffect {
+        modify(self'cell, self'reach, A.as(Allocator).alloc_state_view(alloc)) and read(weights) and io_effect()
+    }
+
     pub pure fn new() -> Self = Self { jobs: Vec<?T, .A = A, .allocator = alloc>.new(), cancelled: false }
     pub fn len(*self) -> usize = self.jobs.len();
 
@@ -91,28 +99,14 @@ where
 
     pub fn try_push(*self, job: T) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), job'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(job'cell, self)
-                and kill(self.jobs.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.push_effect(job'cell),
     {
         self.jobs.try_push(job)
     }
 
     pub fn push(*self, job: T) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), job'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(job'cell, self)
-                and kill(self.jobs.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.push_effect(job'cell),
     {
         deliver_alloc<alloc>(self.try_push(job))
     }
@@ -120,12 +114,7 @@ where
     -- No threads or pool are needed for a single-worker submission.
     pub fn try_run_lpt_inline(self, weights: Slice<u32>) -> ![AllocErr, PoolErr] GroupStats
     where
-        outcomes
-            modify(self'cell, self'reach, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(weights, .heap, .external)
-                and verification.write(.heap, .external)
-                and kill(.heap, .external)
-                and system(),
+        outcomes self.lpt_effect(weights),
     {
         var jobs = self.jobs;
         var cancelled = self.cancelled;
@@ -138,12 +127,7 @@ where
             cancelled = job.run(0usize) == Control.cancel;
             completed += 1usize;
         }
-        GroupStats {
-            completed: completed,
-            skipped: total - completed,
-            stolen: 0usize,
-            cancelled: cancelled,
-        }
+        GroupStats { completed: completed, skipped: total - completed, stolen: 0usize, cancelled: cancelled }
     }
 
     pub fn run_in_order(self) -> GroupStats {
@@ -156,22 +140,12 @@ where
             cancelled = job.run(0usize) == Control.cancel;
             completed += 1usize;
         }
-        GroupStats {
-            completed: completed,
-            skipped: total - completed,
-            stolen: 0usize,
-            cancelled: cancelled,
-        }
+        GroupStats { completed: completed, skipped: total - completed, stolen: 0usize, cancelled: cancelled }
     }
 
     pub fn run_lpt_inline(self, weights: Slice<u32>) -> !DecideAllocErr(alloc) !PoolErr GroupStats
     where
-        outcomes
-            modify(self'cell, self'reach, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(weights, .heap, .external)
-                and verification.write(.heap, .external)
-                and kill(.heap, .external)
-                and system(),
+        outcomes self.lpt_effect(weights),
     {
         inline if is_default_allocator(alloc) {
             self.try_run_lpt_inline(weights)! {
@@ -197,8 +171,8 @@ where
         requires repeatable(make),
         outcomes
             modify(A.as(Allocator).alloc_state_view(alloc), make'cell, make'reach)
-                and verification.read(.external)
-                and verification.write(.external)
+                and read(.external)
+                and write(.external)
                 and kill(.external)
                 and system(),
     {

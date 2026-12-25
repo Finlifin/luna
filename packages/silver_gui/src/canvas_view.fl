@@ -87,12 +87,7 @@ pub trait CanvasView {
     -- Return false to discard an incomplete paint and remount error UI.
     fn paint(*self, target: *RasterCanvas, frame: CanvasFrame) -> bool
     where
-        outcomes
-            modify(self, target)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(target.paint_buffers(), .heap, .external)
-                and system();
+        outcomes modify(self, target) and kill(target.paint_buffers()) and io_effect();
 }
 
 pub struct CanvasSurface {
@@ -129,7 +124,7 @@ impl CanvasSurface {
         requires T :- CanvasView,
         requires T :- Component,
         requires separated(self, view),
-        outcomes modify(self) and modify(view) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(self, view) and io_effect(),
     {
         return false while not self.dirty.*;
         view.prepare(self.size.*);

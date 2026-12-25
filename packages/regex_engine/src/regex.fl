@@ -1,7 +1,7 @@
 use charset.{CharClass, bytes_eq_ptr, find_literal_simd, read_byte_ptr}
 use compiler.{FastKind, Inst, compile_program}
 use errors.RegexErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, alloc_effect, deliver_alloc}
 use std.prelude.*;
 use vm.pike_search_raw;
 
@@ -62,7 +62,7 @@ where
 
     pub fn span(*self, index: usize) -> ?MatchSpan
     where
-        outcomes verification.read(self) and system(),
+        outcomes read(self) and system(),
     {
         let s_idx = index * 2;
         let e_idx = s_idx + 1;
@@ -85,7 +85,7 @@ where
 
     pub fn get_str(*self, index: usize, text: str) -> &text ?str
     where
-        outcomes verification.read(self, text) and system(),
+        outcomes read(self, text) and system(),
     {
         self.span(index) match {
             sp? => text.slice(sp.start().as(u64), sp.end().as(u64)),
@@ -119,8 +119,8 @@ fn match_fast_literal(fast_kind: FastKind, lit: Slice<u8>, text: str, start_pos:
         return null;
     }
     let lit_len = lit.len();
-    let text_ptr = unsafe { text.ptr() };
-    let lit_ptr = unsafe { lit.ref.as_ptr() };
+    let text_ptr = unsafe { text.ptr() }
+    let lit_ptr = unsafe { lit.ref.as_ptr() }
 
     fast_kind match {
         .exact_lit => {
@@ -166,20 +166,14 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and verification.read(text, caps, replacement, .heap)
-            and verification.write(.heap)
-            and kill(out.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes out.grow_effect(alloc) and read(text, caps, replacement),
 {
     if not expand_captures {
         out.push_str(replacement)!;
         return;
     }
     let rlen = replacement.len();
-    let rptr = unsafe { replacement.ptr() };
+    let rptr = unsafe { replacement.ptr() }
     var i: usize = 0;
     var chunk_start: usize = 0;
     while i < rlen {
@@ -410,12 +404,7 @@ where
 
     fn replace_all_raw(*self, text: str, replacement: str, expand_captures: bool) -> !AllocErr String<.A = A, .allocator = alloc>
     where
-        outcomes
-            modify(A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(self, text, replacement, .heap)
-                and verification.write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes alloc_effect(alloc) and read(self, text, replacement),
     {
         var out = String<.A = A, .allocator = alloc>.new();
         let text_len = text.len();

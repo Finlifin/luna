@@ -16,7 +16,7 @@ use lexer.{
     scan_clean_literal_string,
 }
 use scan_simd.find_byte_from;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, is_default_allocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, is_default_allocator}
 use std.prelude.*;
 use types.{TomlNode, TomlNodeId, TomlSpan, TomlTableData}
 
@@ -317,19 +317,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(cur, doc, A.as(Allocator).alloc_state_view(alloc))
-            and verification.read(cur.input.*, .heap)
-            and verification.write(.heap)
-            and kill(doc.nodes.buffer())
-            and kill(doc.string_slab.buffer())
-            and kill(doc.raw_bytes.buffer())
-            and kill(doc.tables.buffer())
-            and kill(doc.table_entries.buffer())
-            and kill(doc.arrays.buffer())
-            and kill(doc.array_items.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes modify(cur) and doc.full_mutate_effect(alloc) and read(cur.input.*),
 {
     cur.advance(1usize);
     let arr_id = doc.alloc_array(false)!;
@@ -360,19 +348,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(cur, doc, A.as(Allocator).alloc_state_view(alloc))
-            and verification.read(cur.input.*, .heap)
-            and verification.write(.heap)
-            and kill(doc.nodes.buffer())
-            and kill(doc.string_slab.buffer())
-            and kill(doc.raw_bytes.buffer())
-            and kill(doc.tables.buffer())
-            and kill(doc.table_entries.buffer())
-            and kill(doc.arrays.buffer())
-            and kill(doc.array_items.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes modify(cur) and doc.full_mutate_effect(alloc) and read(cur.input.*),
 {
     cur.advance(1usize);
     let tbl_id = doc.alloc_table(true, true)!;
@@ -412,19 +388,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(cur, doc, A.as(Allocator).alloc_state_view(alloc))
-            and verification.read(cur.input.*, .heap)
-            and verification.write(.heap)
-            and kill(doc.nodes.buffer())
-            and kill(doc.string_slab.buffer())
-            and kill(doc.raw_bytes.buffer())
-            and kill(doc.tables.buffer())
-            and kill(doc.table_entries.buffer())
-            and kill(doc.arrays.buffer())
-            and kill(doc.array_items.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes modify(cur) and doc.full_mutate_effect(alloc) and read(cur.input.*),
 {
     return error TomlErr.DepthLimitExceeded while depth > 64usize;
     cur.skip_hws();
@@ -515,12 +479,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
-    outcomes
-        modify(A.as(Allocator).alloc_state_view(allocator))
-            and verification.read(input, .heap)
-            and verification.write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes alloc_effect(allocator) and read(input),
 {
     var out_doc = TomlDoc<.A = A, .allocator = allocator>.new_with_hint(input.len())!;
     var cur = TomlCursor.new(input);

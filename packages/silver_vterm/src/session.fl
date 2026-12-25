@@ -86,15 +86,7 @@ impl Session {
 
     pub fn resize(*self, grid: *TermGrid, cols: u16, rows: u16) -> !SessionErr void
     where
-        outcomes
-            modify(self, grid)
-                and read(.heap)
-                and write(.heap)
-                and kill(grid.ring.buffer())
-                and kill(grid.tabs.buffer())
-                and kill(grid.alt_cells.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self, grid) and kill(grid.ring.buffer(), grid.tabs.buffer(), grid.alt_cells.buffer()) and heap_effect(),
     {
         grid.resize(cols, rows)! {
             _ => return error SessionErr.InvalidGeometry,
@@ -105,7 +97,7 @@ impl Session {
 
     pub fn send(*self, text: str) -> !SessionErr void
     where
-        outcomes modify(self) and read(text, .heap) and write(.heap) and kill(self.outgoing.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(text) and kill(self.outgoing.buffer()) and heap_effect(),
     {
         return error SessionErr.QueueFull while text.len() > 1048576usize - self.outgoing.len();
         var bytes = text.bytes();
@@ -133,15 +125,16 @@ impl Session {
     where
         outcomes
             modify(self, grid)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.outgoing.storage_view())
-                and kill(self.read_buf.buffer())
-                and kill(self.parser.params.storage_view(), self.parser.osc_buf.storage_view())
-                and kill(grid.title.buffer(), grid.title.sub_view(0usize, grid.title.length()))
-                and kill(grid.pending_reply.storage_view())
-                and kill(.heap)
-                and system(),
+                and kill(
+                    self.outgoing.storage_view(),
+                    self.read_buf.buffer(),
+                    self.parser.params.storage_view(),
+                    self.parser.osc_buf.storage_view(),
+                    grid.title.buffer(),
+                    grid.title.live_view(),
+                    grid.pending_reply.storage_view(),
+                )
+                and heap_effect(),
     {
         self.flush()!;
 

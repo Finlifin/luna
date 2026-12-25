@@ -1,7 +1,7 @@
 use logger.LogCollector;
 use metrics.MetricsRegistry;
 use rings.{LogRing, MetricRing, TraceRing}
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect, realloc_effect}
 use std.prelude.*;
 use telemetry.{LogField, Severity, SpanId, TelemetryErr}
 use tracer.SpanTracer;
@@ -31,6 +31,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    spec fn hub_effect(*self, killed: MemoryView, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, killed, allocator)
+    }
+
     pub fn new(.min_level: Severity = Severity.info) -> Self {
         ObservabilityHub<.A = A, .allocator = alloc> {
             logger: LogCollector<.A = A, .allocator = alloc>.new(.min_level = min_level),
@@ -51,17 +55,16 @@ where
     pub fn flush_rings(*self, logs: LogRing, traces: TraceRing, metrics: MetricRing) -> ![TelemetryErr, AllocErr] void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), logs'cell, traces'cell, metrics'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.logger.records.buffer())
-                and kill(self.tracer.batch_view())
-                and kill(self.tracer.active_stack.storage_view())
-                and kill(self.metrics.histograms.buffer())
-                and kill(self.metrics.counters.buffer())
-                and kill(self.metrics.gauges.buffer())
-                and kill(.heap)
-                and system(),
+            modify(self, logs'cell, traces'cell, metrics'cell)
+                and alloc_effect(alloc)
+                and kill(
+                    self.logger.records.buffer(),
+                    self.tracer.batch_view(),
+                    self.tracer.active_stack.storage_view(),
+                    self.metrics.histograms.buffer(),
+                    self.metrics.counters.buffer(),
+                    self.metrics.gauges.buffer(),
+                ),
     {
         self.logger.flush_ring(logs)!;
         self.tracer.flush_ring(traces)!;
@@ -76,13 +79,7 @@ where
     -- Tier 2 `telemetry.{Log, Trace, Metric}` handler adapters.
     pub fn handle_log_event(*self, level: Severity, target: str, message: str, fields: Slice<LogField>)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(fields, fields'cell, fields'reach, target, message, .heap)
-                and verification.write(.heap)
-                and kill(self.logger.records.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.hub_effect(self.logger.records.buffer(), alloc) and read(fields, fields'cell, fields'reach, target, message),
     {
         self.logger.record_event(level, target, message, fields)! {
             _ => self.note_failure(),
@@ -94,13 +91,10 @@ where
     pub fn handle_enter_span(*self, name: str, target: str, fields: Slice<LogField>) -> SpanId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(fields, fields'cell, fields'reach, target, name, .heap)
-                and verification.write(.heap)
-                and kill(self.tracer.spans.buffer())
-                and kill(self.tracer.active_stack.buffer())
-                and kill(.heap)
-                and system(),
+            modify(self)
+                and alloc_effect(alloc)
+                and read(fields, fields'cell, fields'reach, target, name)
+                and kill(self.tracer.spans.buffer(), self.tracer.active_stack.buffer()),
     {
         self.tracer.enter_span(name, target, fields)! {
             _ => {
@@ -112,13 +106,7 @@ where
 
     pub fn handle_exit_span(*self, id: SpanId)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.tracer.active_stack.sub_view(0usize, self.tracer.active_stack.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.hub_effect(self.tracer.active_stack.live_view(), alloc),
     {
         self.tracer.exit_span(id)! {
             _ => self.note_failure(),
@@ -127,13 +115,7 @@ where
 
     pub fn handle_record_field(*self, id: SpanId, field: LogField)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(field'cell, field'reach, .heap)
-                and verification.write(.heap)
-                and kill(self.tracer.field_view(id))
-                and kill(.heap)
-                and system(),
+        outcomes self.hub_effect(self.tracer.field_view(id), alloc) and read(field'cell, field'reach),
     {
         self.tracer.record_field(id, field)! {
             _ => self.note_failure(),
@@ -142,13 +124,7 @@ where
 
     pub fn handle_counter_add(*self, name: str, delta: u64, labels: Slice<LogField>)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(labels, labels'cell, labels'reach, name, .heap)
-                and verification.write(.heap)
-                and kill(self.metrics.counters.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.hub_effect(self.metrics.counters.buffer(), alloc) and read(labels, labels'cell, labels'reach, name),
     {
         self.metrics.counter_add(name, delta, labels)! {
             _ => self.note_failure(),
@@ -157,13 +133,7 @@ where
 
     pub fn handle_gauge_set(*self, name: str, value: f64, labels: Slice<LogField>)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(labels, labels'cell, labels'reach, name, .heap)
-                and verification.write(.heap)
-                and kill(self.metrics.gauges.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.hub_effect(self.metrics.gauges.buffer(), alloc) and read(labels, labels'cell, labels'reach, name),
     {
         self.metrics.gauge_set(name, value, labels)! {
             _ => self.note_failure(),
@@ -172,13 +142,7 @@ where
 
     pub fn handle_histogram_record(*self, name: str, value: f64, labels: Slice<LogField>)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(labels, labels'cell, labels'reach, name, .heap)
-                and verification.write(.heap)
-                and kill(self.metrics.histograms.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.hub_effect(self.metrics.histograms.buffer(), alloc) and read(labels, labels'cell, labels'reach, name),
     {
         self.metrics.histogram_record(name, value, labels)! {
             _ => self.note_failure(),
@@ -187,13 +151,7 @@ where
 
     pub fn handle_wire_log_event(*self, level: Severity, target: InlineBytes32, message: InlineBytes32, fields: WireFieldBatch)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(fields'cell, target'cell, message'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.logger.records.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.hub_effect(self.logger.records.buffer(), alloc) and read(fields'cell, target'cell, message'cell),
     {
         self.logger.record_wire_event(level, target, message, fields)! {
             _ => self.note_failure(),
@@ -203,13 +161,10 @@ where
     pub fn handle_wire_enter_span(*self, name: InlineBytes32, target: InlineBytes32, fields: WireFieldBatch) -> SpanId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(fields'cell, target'cell, name'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.tracer.spans.buffer())
-                and kill(self.tracer.active_stack.buffer())
-                and kill(.heap)
-                and system(),
+            modify(self)
+                and alloc_effect(alloc)
+                and read(fields'cell, target'cell, name'cell)
+                and kill(self.tracer.spans.buffer(), self.tracer.active_stack.buffer()),
     {
         self.tracer.enter_wire_span(name, target, fields)! {
             _ => {
@@ -221,13 +176,7 @@ where
 
     pub fn handle_wire_record_field(*self, id: SpanId, field: WireField)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(field'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.tracer.field_view(id))
-                and kill(.heap)
-                and system(),
+        outcomes self.hub_effect(self.tracer.field_view(id), alloc) and read(field'cell),
     {
         self.tracer.record_wire_field(id, field)! {
             _ => self.note_failure(),
@@ -236,13 +185,7 @@ where
 
     pub fn handle_wire_counter_add(*self, name: InlineBytes32, delta: u64, labels: WireFieldBatch)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(labels'cell, name'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.metrics.counters.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.hub_effect(self.metrics.counters.buffer(), alloc) and read(labels'cell, name'cell),
     {
         self.metrics.wire_counter_add(name, delta, labels)! {
             _ => self.note_failure(),
@@ -251,13 +194,7 @@ where
 
     pub fn handle_wire_gauge_set(*self, name: InlineBytes32, value: f64, labels: WireFieldBatch)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(labels'cell, name'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.metrics.gauges.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.hub_effect(self.metrics.gauges.buffer(), alloc) and read(labels'cell, name'cell),
     {
         self.metrics.wire_gauge_set(name, value, labels)! {
             _ => self.note_failure(),
@@ -266,13 +203,7 @@ where
 
     pub fn handle_wire_histogram_record(*self, name: InlineBytes32, value: f64, labels: WireFieldBatch)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(labels'cell, name'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.metrics.histograms.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.hub_effect(self.metrics.histograms.buffer(), alloc) and read(labels'cell, name'cell),
     {
         self.metrics.wire_histogram_record(name, value, labels)! {
             _ => self.note_failure(),

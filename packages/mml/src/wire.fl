@@ -86,13 +86,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        read(nodes, facts, .heap)
-            and modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and kill(out.buffer())
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes out.grow_effect(alloc) and read(nodes, facts),
 {
     let needed = 20usize + 12usize * nodes.len() + 8usize * facts.len();
     out.try_reserve(needed)!;
@@ -143,13 +137,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        read(nodes, facts, .heap)
-            and modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and kill(out.buffer())
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes out.grow_effect(alloc) and read(nodes, facts),
 {
     deliver_alloc<alloc>(try_encode_v1_task_into(nodes, facts, body, upper, out))
 }
@@ -184,13 +172,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        read(task, steps, .heap)
-            and modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and kill(out.buffer())
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes out.grow_effect(alloc) and read(task, steps),
 {
     let needed = 8usize + task.len() + 12usize * steps.len();
     out.try_reserve(needed)!;
@@ -228,13 +210,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        read(task, steps, .heap)
-            and modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and kill(out.buffer())
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes out.grow_effect(alloc) and read(task, steps),
 {
     deliver_alloc<alloc>(try_encode_v1_proof_into(task, steps, out))
 }

@@ -46,7 +46,7 @@ impl Drop for Mapping {
 }
 
 impl Mapping {
-    pub spec fn buffer(*self) -> verification.MemoryView = verification.ptr_from_addr<u8>(self.base.*.addr())'refcell(0usize..self.count.*);
+    pub spec fn buffer(*self) -> MemoryView = ptr_from_addr<u8>(self.base.*.addr())'refcell(0usize..self.count.*);
 
     fn create(fd: i32, offset: i64, length: usize, access: Access, flags: i32) -> !MapErr Self {
         return error MapErr.Empty while length == 0usize;

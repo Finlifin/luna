@@ -46,7 +46,7 @@ impl Outline<T> where T :- Copy {
 
     pub fn set(*self, key: usize, data: T) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and connect(data'cell, self),
+        outcomes modify(self) and connect(data'cell, self) and heap_effect(),
     {
         let i? = self.index(key) else { return false; }
         self.items[i].data.* = data;
@@ -82,8 +82,7 @@ impl Outline<T> where T :- Copy {
 
     pub fn append(*self, parent: ?usize, data: T, .folder: bool = false) -> ?usize
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.items.buffer()) and connect(data'cell, self),
+        outcomes modify(self) and kill(self.items.buffer()) and connect(data'cell, self) and heap_effect(),
     {
         var at = self.len();
         var depth = 0usize;
@@ -102,14 +101,7 @@ impl Outline<T> where T :- Copy {
 
     pub fn erase(*self, key: usize) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system()
-                and kill(self.items.buffer())
-                and connect(self.items.buffer(), self.items.buffer()),
+        outcomes modify(self) and kill(self.items.buffer()) and connect(self.items.buffer(), self.items.buffer()) and heap_effect(),
     {
         let i? = self.index(key) else { return false; }
         let end = self.end_index(i);
@@ -130,7 +122,7 @@ impl Outline<T> where T :- Copy {
 
     pub fn relocate(*self, key: usize, target: usize, place: Placement) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.items.buffer()),
+        outcomes modify(self) and kill(self.items.buffer()) and heap_effect(),
     {
         return false while not self.accepts(key, target, place);
         let a = self.index(key).unwrap();

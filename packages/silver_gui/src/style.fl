@@ -1,6 +1,6 @@
 -- Paint and typography only. Geometry, clocks and compositing are separate.
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use wgpu_kit.LinearColor;
 
@@ -191,13 +191,7 @@ where
 
     pub fn add(*self, selector: Selector<R>, patch: Appearance) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.rules.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.rules.buffer(), alloc),
     {
         deliver_alloc<alloc>(self.try_add(selector, patch))
     }
@@ -205,13 +199,7 @@ where
     -- Stable insertion preserves source order. No per-frame sorting or allocation.
     pub fn try_add(*self, selector: Selector<R>, patch: Appearance) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.rules.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.rules.buffer(), alloc),
     {
         var condition = selector;
         let priority = condition.priority();

@@ -70,7 +70,7 @@ impl ImageRow {
 impl Monochrome {
     pub fn load(atlas: *GlyphAtlas, width: u32, height: u32, pixels: Slice<u8>) -> !FontErr Self
     where
-        outcomes modify(atlas) and read(pixels) and read(.heap) and write(.heap) and kill(atlas.mask_view()) and kill(.heap) and system(),
+        outcomes modify(atlas) and read(pixels) and kill(atlas.mask_view()) and heap_effect(),
     {
         return error FontErr.AtlasFull while width == 0u32 or height == 0u32 or width > 8192u32 or height > 8192u32;
         return error FontErr.TruncatedTable while pixels.len() != (width * height).as(usize);

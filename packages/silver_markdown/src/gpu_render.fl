@@ -51,6 +51,10 @@ pub struct GpuRenderStats {
 
 derive Clone, Copy, Debug for GpuRenderStats;
 
+spec fn render_inputs_separated(scene: MemoryView, stream: MemoryView, shaper: MemoryView, atlas: MemoryView) -> bool {
+    separated(scene, stream) and separated(scene, shaper) and separated(scene, atlas) and separated(shaper, atlas)
+}
+
 -- Emit visible blocks of `scene` into `stream` clipped to `viewport` at `scroll_y`.
 pub fn emit_scene_to_stream(
     scene: *MarkdownScene,
@@ -67,20 +71,8 @@ pub fn emit_scene_to_stream(
     .draw_scrollbar: bool = true,
 ) -> !MarkdownErr GpuRenderStats
 where
-    requires separated(scene, stream),
-    requires separated(scene, shaper),
-    requires separated(scene, atlas),
-    requires separated(shaper, atlas),
-    outcomes
-        modify(scene, stream, shaper, atlas)
-            and read(selection_rects)
-            and read(.heap)
-            and write(.heap)
-            and kill(stream)
-            and kill(shaper)
-            and kill(atlas)
-            and kill(.heap)
-            and system(),
+    requires render_inputs_separated(scene, stream, shaper, atlas),
+    outcomes modify(scene, stream, shaper, atlas) and read(selection_rects) and kill(stream, shaper, atlas) and heap_effect(),
 {
     let scroll =
         ScrollView
@@ -109,10 +101,7 @@ fn emit_scene_inner(
     draw_scrollbar: bool,
 ) -> !MarkdownErr GpuRenderStats
 where
-    requires separated(scene, stream),
-    requires separated(scene, shaper),
-    requires separated(scene, atlas),
-    requires separated(shaper, atlas),
+    requires render_inputs_separated(scene, stream, shaper, atlas),
 {
     return error MarkdownErr.InvalidViewport while viewport.width <= 0.0f32 or viewport.height <= 0.0f32 or scale <= 0.0f32;
 
@@ -384,16 +373,18 @@ impl MarkdownGpuRenderer {
         self.hovered.* = region;
     }
 
+    spec fn gpu_batch_effect(*self) -> MemoryEffect = modify(self) and kill(self.stream, self.shaper, self.atlas, self.batch) and heap_effect();
+
     pub fn set_selection_rects(*self, rects: Vec<Rect>)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sel_rects.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.sel_rects.buffer()) and heap_effect(),
     {
         self.sel_rects.* = rects;
     }
 
     pub fn clear_selection(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sel_rects.sub_view(0usize, self.sel_rects.length())) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.sel_rects.live_view()) and heap_effect(),
     {
         self.sel_rects.clear();
     }
@@ -407,15 +398,7 @@ impl MarkdownGpuRenderer {
         requires A :- Allocator,
         quote alloc: lift *A,
         requires separated(self, doc),
-        outcomes
-            modify(self, doc)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.shaper)
-                and kill(self.atlas)
-                and kill(self.scene)
-                and kill(.heap)
-                and system(),
+        outcomes modify(self, doc) and kill(self.shaper, self.atlas, self.scene) and heap_effect(),
     {
         let logical_w = self.width.*.as(f32) / self.scale.*;
         layout_markdown_inner(doc, logical_w, self.theme.*, self.shaper, self.atlas, self.scene, direction, .recycle_atlas = true)!;
@@ -447,16 +430,7 @@ impl MarkdownGpuRenderer {
     -- Compile the visible viewport into a single-pass std430 `SdfInstance` GPU batch.
     pub fn compile_gpu_batch(*self, .damage: ?Rect = null) -> !MarkdownErr SdfPassPlan
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.stream)
-                and kill(self.shaper)
-                and kill(self.atlas)
-                and kill(self.batch)
-                and kill(.heap)
-                and system(),
+        outcomes self.gpu_batch_effect(),
     {
         -- Commands in a batch must all reference the same atlas generation.
         -- Rebuild the entire frame once. A viewport that cannot fit even
@@ -482,17 +456,7 @@ impl MarkdownGpuRenderer {
     -- Execute a full GPU/offscreen frame submission via `DualRenderBackend`.
     pub fn render_frame(*self, .damage: ?Rect = null) -> !MarkdownErr FrameSubmission
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.stream)
-                and kill(self.shaper)
-                and kill(self.atlas)
-                and kill(self.batch)
-                and kill(self.backend)
-                and kill(.heap)
-                and system(),
+        outcomes self.gpu_batch_effect() and kill(self.backend),
     {
         let _ = self.compile_gpu_batch(.damage = damage)!;
         self.backend.submit_frame(self.stream, self.atlas, damage).use(render_to_markdown_err)

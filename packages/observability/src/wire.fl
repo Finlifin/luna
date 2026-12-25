@@ -1,6 +1,6 @@
 use builtin.fmt.ByteWriter;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect}
 use std.prelude.*;
 use std.string.String;
 use telemetry.{Log, LogField, Metric, Severity, SpanId, Trace}
@@ -74,12 +74,7 @@ impl InlineBytes32 {
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
-        outcomes
-            modify(A.as(Allocator).alloc_state_view(allocator))
-                and verification.read(self'cell, .heap)
-                and verification.write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes alloc_effect(allocator) and read(self'cell),
     {
         let n = self.len.as(usize);
         return error AllocErr.InvalidLayout while n > 32usize;

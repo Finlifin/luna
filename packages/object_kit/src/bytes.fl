@@ -20,7 +20,7 @@ pub struct Name {
 derive Clone, Copy for Name;
 
 impl AsCell for Name {
-    spec fn as_cell(self) -> verification.MemoryView = self.data;
+    spec fn as_cell(self) -> MemoryView = self.data;
 }
 
 impl Name {
@@ -43,7 +43,7 @@ struct Bytes {
 derive Clone, Copy for Bytes;
 
 impl AsCell for Bytes {
-    spec fn as_cell(self) -> verification.MemoryView = self.data;
+    spec fn as_cell(self) -> MemoryView = self.data;
 }
 
 impl Bytes {
@@ -97,7 +97,7 @@ struct Table {
 derive Clone, Copy for Table;
 
 impl AsCell for Table {
-    spec fn as_cell(self) -> verification.MemoryView = self.rows;
+    spec fn as_cell(self) -> MemoryView = self.rows;
 }
 
 impl Table {

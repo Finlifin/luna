@@ -27,30 +27,32 @@ impl CommandEncoder {
         CommandEncoder { commands: Vec<DrawCmd>.new() }
     }
 
+    spec fn emit_effect(*self) -> MemoryEffect = modify(self) and kill(self.commands.buffer()) and heap_effect();
+
     pub fn clear(*self, color: LinearColor)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes self.emit_effect(),
     {
         self.commands.push(DrawCmd.clear(color));
     }
 
     pub fn set_scissor(*self, rect: ScissorRect)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes self.emit_effect(),
     {
         self.commands.push(DrawCmd.set_scissor(rect));
     }
 
     pub fn fill_rect(*self, x: i32, y: i32, w: u32, h: u32, color: LinearColor)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes self.emit_effect(),
     {
         self.commands.push(DrawCmd.fill_rect(x, y, w, h, color));
     }
 
     pub fn dispatch_compute(*self, gx: u32, gy: u32, gz: u32)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+        outcomes self.emit_effect(),
     {
         self.commands.push(DrawCmd.dispatch_compute(gx, gy, gz));
     }

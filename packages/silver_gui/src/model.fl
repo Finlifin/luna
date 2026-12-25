@@ -19,7 +19,7 @@ pub trait ItemModel {
 pub trait EditableModel {
     fn set_cell(*self, row: usize, column: usize, value: str) -> bool
     where
-        outcomes modify(self) and kill(self) and read(value) and read(.heap) and write(.heap) and kill(.heap) and system();
+        outcomes modify(self) and kill(self) and read(value) and heap_effect();
 }
 
 pub struct Record {
@@ -82,7 +82,7 @@ impl SelectionModel {
 
     pub fn clear(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.keys.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.keys.buffer()) and heap_effect(),
     {
         self.keys.clear();
         self.current.* = null;
@@ -91,7 +91,7 @@ impl SelectionModel {
 
     pub fn select(*self, map: *RowMap, visible: usize, mode: Select) -> bool
     where
-        outcomes modify(self) and modify(map) and read(.heap) and write(.heap) and kill(self.keys.buffer()) and kill(.heap) and system(),
+        outcomes modify(self, map) and kill(self.keys.buffer()) and heap_effect(),
     {
         let row? = map.row(visible) else { return false; }
         if mode == .range {
@@ -129,7 +129,7 @@ impl Expansion {
 
     pub fn toggle(*self, key: u64) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.open.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.open.buffer()) and heap_effect(),
     {
         return false while self.open.remove(key);
         self.open.insert(key)

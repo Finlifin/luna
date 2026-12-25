@@ -75,19 +75,29 @@ impl FrameScheduler {
         id.index < self.slots.len() and self.slots[id.index].mounted.* and self.slots[id.index].generation.* == id.generation
     }
 
+    spec fn arm_effect(*self) -> MemoryEffect = modify(self) and kill(self.frames.buffer(), self.idle.buffer()) and heap_effect();
+
+    spec fn dispatch_effect(*self, queue: MemoryView) -> MemoryEffect =
+        modify(self) and kill(queue, self.frames.buffer(), self.idle.buffer(), self.spare.buffer(), self.slots.live_view()) and heap_effect();
+
+    spec fn reconcile_effect(*self, list: ListId, build_cell: MemoryView) -> MemoryEffect =
+        modify(self)
+            and kill(self.lists.at_view(list.index), self.spare.storage_view(), self.frames.buffer(), self.idle.buffer(), self.slots.storage_view())
+            and connect(build_cell, self)
+            and heap_effect();
+
     pub fn mount(*self, stack: StackInstance, parent: ?SlotId) -> SlotId
     where
         outcomes
             modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.frames.buffer())
-                and kill(self.idle.buffer())
-                and kill(self.slots.storage_view())
-                and kill(self.spare.sub_view(self.spare.length().saturating_sub(1usize), self.spare.length()))
+                and kill(
+                    self.frames.buffer(),
+                    self.idle.buffer(),
+                    self.slots.storage_view(),
+                    self.spare.sub_view(self.spare.length().saturating_sub(1usize), self.spare.length()),
+                )
                 and connect(stack'cell, self)
-                and kill(.heap)
-                and system(),
+                and heap_effect(),
     {
         var depth = 0usize;
         if parent is owner? do {
@@ -135,7 +145,7 @@ impl FrameScheduler {
 
     pub fn unmount(*self, id: SlotId)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.spare.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.spare.buffer()) and heap_effect(),
     {
         return while not self.active(id);
         self.slots[id.index].mounted.* = false;
@@ -179,7 +189,7 @@ impl FrameScheduler {
 
     pub fn post(*self, target: SlotId, event: WidgetEvent)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.urgent.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.urgent.buffer()) and heap_effect(),
     {
         return while not self.active(target);
         self.urgent.push(Delivery { target: target, event: event });
@@ -187,7 +197,7 @@ impl FrameScheduler {
 
     pub fn invalidate(*self, id: SlotId, bit: u8)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.normal.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.normal.buffer()) and heap_effect(),
     {
         var mask = DirtyMask.empty();
         mask.mark(bit);
@@ -196,7 +206,7 @@ impl FrameScheduler {
 
     pub fn enqueue(*self, id: SlotId, mask: DirtyMask)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.normal.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.normal.buffer()) and heap_effect(),
     {
         return while not self.active(id) or not mask.any_dirty();
         let queued = self.slots[id.index].pending.any_dirty() or self.slots[id.index].completions.len() > 0usize;
@@ -209,14 +219,7 @@ impl FrameScheduler {
     -- A completion carries the generation captured when its task started.
     pub fn complete(*self, id: SlotId, token: u64)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.normal.buffer())
-                and kill(self.slots.at_view(id.index))
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.normal.buffer(), self.slots.at_view(id.index)) and heap_effect(),
     {
         return while not self.active(id);
         let slot = self.slots[id.index];
@@ -241,7 +244,7 @@ impl FrameScheduler {
 
     pub fn defer_idle(*self, id: SlotId)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.idle.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.idle.buffer()) and heap_effect(),
     {
         return while not self.active(id) or self.slots[id.index].idle.*;
         self.slots[id.index].idle.* = true;
@@ -266,8 +269,7 @@ impl FrameScheduler {
 
     pub fn request_frame(*self, id: SlotId)
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(.heap) and system(),
+        outcomes self.arm_effect(),
     {
         return while not self.active(id);
         self.slots[id.index].requested.* = true;
@@ -276,8 +278,7 @@ impl FrameScheduler {
 
     pub fn set_visible(*self, id: SlotId, visible: bool)
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(.heap) and system(),
+        outcomes self.arm_effect(),
     {
         return while not self.active(id) or self.slots[id.index].visible.* == visible;
         self.slots[id.index].visible.* = visible;
@@ -298,14 +299,7 @@ impl FrameScheduler {
     -- only for the next pulse. Hidden slots rejoin through set_visible.
     pub fn pulse(*self, tick: FrameTick)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.frames.sub_view(0usize, self.frames.length()))
-                and kill(self.urgent.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.frames.live_view(), self.urgent.buffer()) and heap_effect(),
     {
         for i in 0usize..self.frames.len() {
             let id = self.frames[i].*;
@@ -408,17 +402,7 @@ impl FrameScheduler {
 
     pub fn drain_input(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.urgent.sub_view(0usize, self.urgent.length()))
-                and kill(self.frames.buffer())
-                and kill(self.idle.buffer())
-                and kill(self.spare.buffer())
-                and kill(self.slots.sub_view(0usize, self.slots.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.dispatch_effect(self.urgent.live_view()),
     {
         for i in 0usize..self.urgent.len() {
             let entry = self.urgent[i].*;
@@ -429,17 +413,7 @@ impl FrameScheduler {
 
     pub fn flush_updates(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.normal.sub_view(0usize, self.normal.length()))
-                and kill(self.frames.buffer())
-                and kill(self.idle.buffer())
-                and kill(self.spare.buffer())
-                and kill(self.slots.sub_view(0usize, self.slots.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.dispatch_effect(self.normal.live_view()),
     {
         for i in 0usize..self.normal.len() {
             let id = self.normal[i].*;
@@ -462,16 +436,7 @@ impl FrameScheduler {
 
     pub fn run_idle(*self, budget_us: u64)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.idle.storage_view())
-                and kill(self.frames.buffer())
-                and kill(self.spare.buffer())
-                and kill(self.slots.sub_view(0usize, self.slots.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.dispatch_effect(self.idle.storage_view()),
     {
         let start = std.time.Instant.now();
         let end = self.idle.len();
@@ -506,7 +471,7 @@ impl FrameScheduler {
 impl Drop for FrameScheduler {
     fn drop(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.spare.buffer(), .heap) and system(),
+        outcomes modify(self) and kill(self.spare.buffer()) and heap_effect(),
     {
         self.shutdown();
     }
@@ -543,7 +508,7 @@ derive Clone, Copy, Eq for ListId;
 impl FrameScheduler {
     pub fn keyed_list(*self, parent: ?SlotId) -> ListId
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.lists.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.lists.buffer()) and heap_effect(),
     {
         let id = ListId { index: self.lists.len() }
         self.lists.push(KeyedList.new(parent));
@@ -559,19 +524,7 @@ impl FrameScheduler {
         c: Type.vars.Closure,
         requires repeatable(build),
         requires separated(build'reach, self),
-        outcomes
-            modify(self)
-                and read(keys)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.lists.at_view(list.index))
-                and kill(self.spare.storage_view())
-                and kill(self.frames.buffer())
-                and kill(self.idle.buffer())
-                and kill(self.slots.storage_view())
-                and connect(build'cell, self)
-                and kill(.heap)
-                and system(),
+        outcomes self.reconcile_effect(list, build'cell) and read(keys),
     {
         if self.lists[list.index].parent.* is owner? do {
             return false while not self.active(owner);
@@ -608,18 +561,7 @@ impl FrameScheduler {
         c: Type.vars.Closure,
         requires repeatable(build),
         requires separated(build'reach, self),
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.lists.at_view(list.index))
-                and kill(self.spare.storage_view())
-                and kill(self.frames.buffer())
-                and kill(self.idle.buffer())
-                and kill(self.slots.storage_view())
-                and connect(build'cell, self)
-                and kill(.heap)
-                and system(),
+        outcomes self.reconcile_effect(list, build'cell),
     {
         return false while window.start > window.end;
         var keys = Vec<u64>.with_capacity(window.end - window.start);
@@ -631,14 +573,7 @@ impl FrameScheduler {
 
     pub fn clear_list(*self, list: ListId)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.lists.at_view(list.index))
-                and kill(self.spare.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.lists.at_view(list.index), self.spare.buffer()) and heap_effect(),
     {
         for i in 0usize..self.lists[list.index].order.len() {
             let id? = self.lists[list.index].at(i) else { continue; }

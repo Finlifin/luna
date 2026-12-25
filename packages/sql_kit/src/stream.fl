@@ -40,7 +40,7 @@ impl Views<T> where T {
     where
         Err,
         c: Type.vars.Closure,
-        requires repeatable(visit) and nonescaping_args(visit),
+        requires repeatable_scoped(visit),
     {
         while (self.cursor.advance()!) {
             let view = read_view(T, self.cursor.ref)!;

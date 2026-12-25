@@ -1,6 +1,6 @@
 use charset.{CharClass, find_literal_simd, is_word_byte}
 use compiler.Inst;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect}
 use std.prelude.*;
 
 -- Captures.span uses negative offsets for unmatched groups. Keep the
@@ -176,12 +176,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(A.as(Allocator).alloc_state_view(alloc))
-            and verification.read(inst_slice'cell, class_slice'cell, prefix_slice'cell, text, .heap)
-            and verification.write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes alloc_effect(alloc) and read(inst_slice'cell, class_slice'cell, prefix_slice'cell, text),
 {
     let text_len = text.len();
     return null while start_pos > text_len;

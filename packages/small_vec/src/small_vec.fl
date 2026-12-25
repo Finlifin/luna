@@ -134,6 +134,10 @@ where
         }
     }
 
+    spec fn callback_effect(*self) -> MemoryEffect {
+        modify(self) and read(.external) and write(.external) and kill(self.buffer(), .external) and system()
+    }
+
     pub fn as_ptr(*self) -> &self *T {
         if builtin.mem.size_of(T) == 0usize {
             return dangling_ptr(T);
@@ -495,7 +499,7 @@ where
         R,
         c: Type.vars.Closure,
         requires nonescaping_args(f),
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        outcomes self.callback_effect(),
     {
         if index >= self.raw_len.* {
             return null;
@@ -506,9 +510,8 @@ where
     pub fn for_each_ref(*self, f: %c fn(*T))
     where
         c: Type.vars.Closure,
-        requires repeatable(f),
-        requires nonescaping_args(f),
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        requires repeatable_scoped(f),
+        outcomes self.callback_effect(),
     {
         let len = self.raw_len.*;
         var i: usize = 0usize;
@@ -522,9 +525,8 @@ where
     where
         E,
         c: Type.vars.Closure,
-        requires repeatable(f),
-        requires nonescaping_args(f),
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        requires repeatable_scoped(f),
+        outcomes self.callback_effect(),
     {
         let len = self.raw_len.*;
         var i: usize = 0usize;

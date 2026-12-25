@@ -159,7 +159,7 @@ struct Owned {
 impl Clone for Owned {
     fn clone(*self) -> Self
     where
-        outcomes verification.read(self, .heap) and verification.write(.heap) and kill(self.token.pointee()) and system(),
+        outcomes read(self, .heap) and write(.heap) and kill(self.token.pointee()) and system(),
     {
         Self { depth: self.depth.*, token: Rc<usize>.as(Clone).clone(self.token) }
     }
@@ -174,7 +174,7 @@ impl Arbitrary<.owned> for Owned {
 impl Shrink for Owned {
     inline fn shrink(*self) -> #emit_item<Self> void
     where
-        outcomes verification.read(self, .external) and verification.write(.external) and kill(self.token.pointee(), .external) and system(),
+        outcomes read(self, .external) and write(.external) and kill(self.token.pointee(), .external) and system(),
     {
         if self.depth.* > 0usize {
             emit_item(Self { depth: self.depth.* - 1usize, token: Rc<usize>.as(Clone).clone(self.token) })#;

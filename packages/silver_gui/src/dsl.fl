@@ -509,7 +509,7 @@ impl UiNode {
     -- Append a disjoint half-open range in the original UTF-8 text.
     pub fn add_ink(*self, start: usize, end: usize, rgb: u32) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.decoration) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.decoration) and heap_effect(),
     {
         return false while start >= end or end > self.text.len() or not self.text.is_char_boundary(start) or not self.text.is_char_boundary(end);
         let decoration = self.take_decoration();
@@ -567,12 +567,12 @@ impl UiNode {
 pub trait Component {
     fn view(*self) -> #[theme_ctx] UiNode
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system();
+        outcomes modify(self) and io_effect();
 
     fn present(*self, scene: *app.SilverApp) -> !app.GuiErr silver_draw.FrameSubmission
     where
         requires separated(self, scene),
-        outcomes modify(self, scene) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(self, scene) and io_effect(),
     {
         let theme = scene.theme();
         let root = self.view()# {
@@ -586,7 +586,7 @@ pub fn components(data: Slice<T>) -> #[theme_ctx] UiChildren
 where
     T: Type,
     requires T :- Component,
-    outcomes modify(data) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    outcomes modify(data) and io_effect(),
 {
     var children = UiChildren.with_capacity(data.len());
     for i in 0usize..data.len() {
@@ -607,14 +607,14 @@ impl UiChildren {
 
     pub fn push(*self, node: UiNode)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.items.buffer()) and heap_effect(),
     {
         self.items.push(node);
     }
 
     pub fn append(*self, group: UiChildren)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.items.buffer()) and heap_effect(),
     {
         if self.items.len() == 0usize {
             self.items.* = group.items;

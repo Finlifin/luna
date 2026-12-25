@@ -2,7 +2,7 @@ use layout.{col_base_ptr as layout_col_base_ptr, col_ptr_at, col_replace_at, col
 use meta;
 use record.SoaRecord;
 use std.collections.Slice;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, NonNull, RawBlock, deliver_alloc, drop as retire_value}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, NonNull, RawBlock, alloc_effect, deliver_alloc, drop as retire_value}
 use std.prelude.*;
 
 {-
@@ -99,12 +99,7 @@ where
 
     pub fn try_with_capacity(capacity: usize) -> !AllocErr Self
     where
-        outcomes
-            modify(A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes alloc_effect(alloc),
     {
         if capacity == 0usize or T.soa_is_all_zst() {
             return Self.new();
@@ -117,12 +112,7 @@ where
 
     pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self
     where
-        outcomes
-            modify(A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes alloc_effect(alloc),
     {
         deliver_alloc<alloc>(Self.try_with_capacity(capacity))
     }

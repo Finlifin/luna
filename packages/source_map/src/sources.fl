@@ -2,7 +2,7 @@ use builtin.fmt.{ByteWriter, Debug}
 use std.collections.HashMap;
 use std.hash.rapid_hash_str;
 use std.io.IoErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, alloc_effect, deliver_alloc}
 use std.prelude.*;
 use std.string.Utf8Err;
 use width.scalar_width;
@@ -438,18 +438,13 @@ where
         id
     }
 
+    spec fn add_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(allocator) and kill(self.files.buffer(), self.names.buffer())
+    }
+
     pub fn try_add(*self, name: str, text: str) -> ![AllocErr, SourceMapErr] FileId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(name)
-                and read(text)
-                and kill(self.files.buffer())
-                and kill(self.names.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc) and read(name, text),
     {
         check_capacity(self.first.* + self.files.len(), text.len().as(u64), self.next_global.*)!;
         self.publish(name, String<.A = A, .allocator = alloc>.from_str(text)!)
@@ -457,16 +452,7 @@ where
 
     pub fn add(*self, name: str, text: str) -> !DecideAllocErr(alloc) FileId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(name)
-                and read(text)
-                and kill(self.files.buffer())
-                and kill(self.names.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc) and read(name, text),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.try_add(name, text)! {
@@ -517,14 +503,12 @@ where
     where
         c: Type.vars.Closure,
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), read'reach)
-                and verification.read(name, .heap, .external)
-                and write(.heap, .external)
+            self.add_effect(alloc)
+                and modify(read'reach)
+                and verification.read(name, .external)
+                and write(.external)
                 and connect(name, .external)
-                and kill(self.files.buffer())
-                and kill(self.names.buffer())
-                and kill(.heap, .external)
-                and system(),
+                and kill(.external),
     {
         if self.latest(name) is cached? do {
             return cached;
@@ -536,14 +520,7 @@ where
 
     pub fn try_load(*self, path: str) -> ![AllocErr, SourceMapErr, IoErr, Utf8Err] FileId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(path, .heap, .external)
-                and kill(self.files.buffer())
-                and kill(self.names.buffer())
-                and write(.heap, .external)
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc) and read(path, .external) and write(.external),
     {
         if self.latest(path) is cached? do {
             return cached;
@@ -554,14 +531,7 @@ where
 
     pub fn load(*self, path: str) -> !DecideAllocErr(alloc) ![SourceMapErr, IoErr, Utf8Err] FileId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(path, .heap, .external)
-                and kill(self.files.buffer())
-                and kill(self.names.buffer())
-                and write(.heap, .external)
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc) and read(path, .external) and write(.external),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.try_load(path)! {

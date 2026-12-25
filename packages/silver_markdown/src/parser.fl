@@ -35,7 +35,7 @@ use entities.{
 }
 use errors.{MarkdownErr, alloc_to_markdown_err}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use types.{
     BlockId,
@@ -379,14 +379,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out_aligns, A.as(Allocator).alloc_state_view(alloc))
-            and read(bytes)
-            and read(.heap)
-            and write(.heap)
-            and kill(out_aligns.storage_view())
-            and kill(.heap)
-            and system(),
+    outcomes realloc_effect(out_aligns, out_aligns.storage_view(), alloc) and read(bytes),
 {
     out_aligns.clear();
     let (lo, hi) = trim_range(bytes, start, end);
@@ -1113,14 +1106,7 @@ impl MarkdownParser {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes
-            modify(doc, A.as(Allocator).alloc_state_view(alloc))
-                and read(self, input)
-                and read(.heap)
-                and write(.heap)
-                and kill(doc.all_storage())
-                and kill(.heap)
-                and system(),
+        outcomes doc.mutate_effect(doc.all_storage(), alloc) and read(self, input),
     {
         let opts = self.options.*;
         let raw_bytes = str_bytes(input);
@@ -1240,15 +1226,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(doc, jobs, A.as(Allocator).alloc_state_view(alloc))
-            and read(lines)
-            and read(.heap)
-            and write(.heap)
-            and kill(doc.all_buffers())
-            and kill(jobs.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes modify(doc, jobs) and alloc_effect(alloc) and read(lines) and kill(doc.all_buffers(), jobs.buffer()),
 {
     return error MarkdownErr.MaxDepthExceeded while depth.as(usize) > opts.max_depth;
     let ext = opts.extensions;
@@ -1945,13 +1923,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(doc, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(doc.pool.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes doc.mutate_effect(doc.pool.buffer(), alloc),
 {
     var has_esc_pipe = false;
     for i in lo..hi {
@@ -1980,13 +1952,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(doc, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(doc.pool.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes doc.mutate_effect(doc.pool.buffer(), alloc),
 {
     return TextSlice.empty() while hi <= lo;
     var scratch = Vec<u8>.new();
@@ -1999,13 +1965,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(doc, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(doc.pool.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes doc.mutate_effect(doc.pool.buffer(), alloc),
 {
     var base = Vec<u8>.new();
     slugify_into(str_bytes(doc.slice_str(title)), base.ref).use(alloc_to_markdown_err)!;
@@ -2033,15 +1993,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(doc, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(doc.pool.buffer())
-            and kill(doc.inlines.buffer())
-            and kill(doc.links.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes modify(doc) and alloc_effect(alloc) and kill(doc.pool.buffer(), doc.inlines.buffer(), doc.links.buffer()),
 {
     return while raw.len == 0u32;
 
@@ -2067,14 +2019,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(doc, A.as(Allocator).alloc_state_view(alloc))
-            and read(work)
-            and read(.heap)
-            and write(.heap)
-            and kill(doc.pool.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes doc.mutate_effect(doc.pool.buffer(), alloc) and read(work),
 {
     return TextSlice.empty() while hi <= lo;
     origin match {
@@ -2097,16 +2042,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(doc, A.as(Allocator).alloc_state_view(alloc))
-            and read(bytes)
-            and read(.heap)
-            and write(.heap)
-            and kill(doc.pool.buffer())
-            and kill(doc.inlines.buffer())
-            and kill(doc.links.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes modify(doc) and alloc_effect(alloc) and read(bytes) and kill(doc.pool.buffer(), doc.inlines.buffer(), doc.links.buffer()),
 {
     let n = bytes.len();
     return while n == 0usize;
@@ -2857,13 +2793,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(doc, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(doc.inlines.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes doc.mutate_effect(doc.inlines.buffer(), alloc),
 {
     return while text.len == 0u32 and kind == InlineKind.text;
     let n = doc.inlines.len();

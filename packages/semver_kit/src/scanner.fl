@@ -1,5 +1,5 @@
 use errors.SemVerErr;
-use std.mem.{AllocErr, Allocator}
+use std.mem.{AllocErr, Allocator, realloc_effect}
 use std.prelude.*;
 
 const DIGITS_10: str = "0123456789";
@@ -288,7 +288,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote a: lift *A,
-    outcomes modify(out, A.as(Allocator).alloc_state_view(a)) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes realloc_effect(out, out.buffer(), a),
 {
     if value == 0 {
         out.push_str("0")!;

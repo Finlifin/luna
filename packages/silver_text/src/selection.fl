@@ -197,14 +197,8 @@ impl TextPos {
         outcomes
             read(source)
                 and modify(shaper, atlas)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(shaper.advance_cache.buffer())
-                and kill(atlas.entries.buffer())
-                and kill(atlas.buckets.buffer())
-                and kill(atlas.fonts.faces.buffer())
-                and system(),
+                and kill(shaper.advance_cache.buffer(), atlas.entries.buffer(), atlas.buckets.buffer(), atlas.fonts.faces.buffer())
+                and heap_effect(),
     {
         return null while candidates.start >= candidates.end.min(source.run_count());
         var best: ?usize = null;
@@ -349,14 +343,8 @@ impl TextSelection {
         outcomes
             read(source)
                 and modify(shaper, atlas)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(shaper.advance_cache.buffer())
-                and kill(atlas.entries.buffer())
-                and kill(atlas.buckets.buffer())
-                and kill(atlas.fonts.faces.buffer())
-                and system(),
+                and kill(shaper.advance_cache.buffer(), atlas.entries.buffer(), atlas.buckets.buffer(), atlas.fonts.faces.buffer())
+                and heap_effect(),
     {
         var result = Vec<Rect>.new();
         let (start, end) = self.ordered();

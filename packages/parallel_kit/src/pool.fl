@@ -26,6 +26,29 @@ where
     A :- Allocator + Send + Sync,
     quote alloc: lift *A,
 {
+    spec fn ext_kill_effect(killed: MemoryView) -> MemoryEffect {
+        read(.external) and write(.external) and kill(killed, .external) and system()
+    }
+
+    spec fn submit_effect(*self, ga: *G, group_cell: MemoryView, group_reach: MemoryView) -> MemoryEffect where G :- Allocator {
+        modify(self, G.as(Allocator).alloc_state_view(ga), group_cell, group_reach) and Self.ext_kill_effect(self.shared.pointee())
+    }
+
+    spec fn lpt_effect(*self, ga: *G, group_cell: MemoryView, group_reach: MemoryView, weights: Slice<u32>) -> MemoryEffect where G :- Allocator {
+        modify(self, A.as(Allocator).alloc_state_view(alloc), G.as(Allocator).alloc_state_view(ga), group_cell, group_reach)
+            and read(weights)
+            and kill(self.shared.pointee())
+            and io_effect()
+    }
+
+    spec fn parallel_for_effect(*self, make_cell: MemoryView, make_reach: MemoryView) -> MemoryEffect {
+        modify(self, A.as(Allocator).alloc_state_view(alloc), make_cell, make_reach) and Self.ext_kill_effect(self.shared.pointee())
+    }
+
+    spec fn close_effect(*self) -> MemoryEffect {
+        modify(self, A.as(Allocator).alloc_state_view(alloc)) and Self.ext_kill_effect(self.threads.buffer())
+    }
+
     pub fn try_new(workers: usize) -> ![AllocErr, IoErr, PoolErr] Self {
         return error PoolErr.NoWorkers while workers == 0usize;
         inline if not (build.target.is_linux() or build.target.is_unix()) {
@@ -84,12 +107,7 @@ where
     where
         G :- Allocator,
         quote ga: lift *G,
-        outcomes
-            modify(self, G.as(Allocator).alloc_state_view(ga), group'cell, group'reach)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.shared.pointee(), .external)
-                and system(),
+        outcomes self.submit_effect(ga, group'cell, group'reach),
     {
         self.submit(group, ranked)
     }
@@ -100,14 +118,10 @@ where
     where
         G :- Allocator,
         quote ga: lift *G,
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), G.as(Allocator).alloc_state_view(ga), group'cell, group'reach)
-                and verification.read(weights, .heap, .external)
-                and verification.write(.heap, .external)
-                and kill(self.shared.pointee(), .heap, .external)
-                and system(),
+        outcomes self.lpt_effect(ga, group'cell, group'reach, weights),
     {
         let order = lpt_order<A, alloc>(group.jobs.len(), weights, group.cancelled)!;
+
         -- Apply each cycle once before lending the jobs. Workers never
         -- borrow the temporary permutation or the caller's weight slice.
         var ranked = group;
@@ -128,12 +142,7 @@ where
     where
         G :- Allocator,
         quote ga: lift *G,
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), G.as(Allocator).alloc_state_view(ga), group'cell, group'reach)
-                and verification.read(weights, .heap, .external)
-                and verification.write(.heap, .external)
-                and kill(self.shared.pointee(), .heap, .external)
-                and system(),
+        outcomes self.lpt_effect(ga, group'cell, group'reach, weights),
     {
         inline if is_default_allocator(alloc) {
             self.try_run_lpt(group, weights)! {
@@ -148,12 +157,7 @@ where
     where
         G :- Allocator,
         quote ga: lift *G,
-        outcomes
-            modify(self, G.as(Allocator).alloc_state_view(ga), group'cell, group'reach)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.shared.pointee(), .external)
-                and system(),
+        outcomes self.submit_effect(ga, group'cell, group'reach),
     {
         var jobs = group.jobs;
         let count = jobs.len();
@@ -177,12 +181,7 @@ where
     where
         c: Type.vars.Closure,
         requires repeatable(make),
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), make'cell, make'reach)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.shared.pointee(), .external)
-                and system(),
+        outcomes self.parallel_for_effect(make'cell, make'reach),
     {
         let group = TaskGroup<T, .A = A, .allocator = alloc>.try_generate(start, end, make)!;
         self.run(group)
@@ -192,12 +191,7 @@ where
     where
         c: Type.vars.Closure,
         requires repeatable(make),
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), make'cell, make'reach)
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.shared.pointee(), .external)
-                and system(),
+        outcomes self.parallel_for_effect(make'cell, make'reach),
     {
         inline if is_default_allocator(alloc) {
             self.try_parallel_for(start, end, make)! {
@@ -210,13 +204,7 @@ where
 
     pub fn close(*self) -> !PoolErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.threads.buffer())
-                and kill(.external)
-                and system(),
+        outcomes self.close_effect(),
     {
         self.shared.as_ptr().stop()!;
         var failed = false;
@@ -241,13 +229,7 @@ where
 {
     fn drop(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.threads.buffer())
-                and kill(.external)
-                and system(),
+        outcomes self.close_effect(),
     {
         self.close()! {
             _ => std.process.abort(),

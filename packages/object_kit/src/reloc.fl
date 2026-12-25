@@ -10,7 +10,7 @@ pub struct Relocations {
 derive Clone, Copy for Relocations;
 
 impl AsCell for Relocations {
-    spec fn as_cell(self) -> verification.MemoryView = self.rows;
+    spec fn as_cell(self) -> MemoryView = self.rows;
 }
 
 pub struct Relocation {

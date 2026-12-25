@@ -315,15 +315,15 @@ impl MarkdownView {
         v
     }
 
-    spec fn selection_rects_view(*self) -> MemoryView {
-        self.sel_rects.sub_view(0usize, self.sel_rects.length())
-    }
+    spec fn selection_rects_view(*self) -> MemoryView = self.sel_rects.live_view();
 
-    spec fn selection_views(*self) -> MemoryView = union_view(self.shaper, self.atlas, self.sel_rects.sub_view(0usize, self.sel_rects.length()));
+    spec fn selection_views(*self) -> MemoryView = union_view(self.shaper, self.atlas, self.sel_rects.live_view());
+
+    spec fn selection_effect(*self) -> MemoryEffect = modify(self) and kill(self.selection_views()) and heap_effect();
 
     pub fn set_doc(*self, doc: MarkdownDoc)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.doc) and kill(self.selection_rects_view()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.doc, self.selection_rects_view()) and heap_effect(),
     {
         self.doc.* = doc;
         self.scroll.resize(Size.new(self.width.*, self.height.*), 0.0f32);
@@ -346,7 +346,7 @@ impl MarkdownView {
 
     pub fn ensure_layout(*self, md_theme: MarkdownTheme) -> !MarkdownErr void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.scene) and kill(self.selection_views()) and kill(.heap) and system(),
+        outcomes self.selection_effect() and kill(self.scene),
     {
         let need = self.layout_dirty.* or self.last_layout_w.* != self.width.* or self.last_theme.* != md_theme;
         return while not need;
@@ -413,7 +413,7 @@ impl MarkdownView {
 
     pub fn begin_selection(*self, local_point: Vec2) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_views()) and kill(.heap) and system(),
+        outcomes self.selection_effect(),
     {
         let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else {
             self.clear_selection();
@@ -426,7 +426,7 @@ impl MarkdownView {
 
     pub fn extend_selection(*self, local_point: Vec2) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_views()) and kill(.heap) and system(),
+        outcomes self.selection_effect(),
     {
         let cur? = self.selection.* else { return false; }
         let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else { return false; }
@@ -438,7 +438,7 @@ impl MarkdownView {
 
     pub fn select_word_at_point(*self, local_point: Vec2) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_views()) and kill(.heap) and system(),
+        outcomes self.selection_effect(),
     {
         let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else { return false; }
         self.selection.* = select_word_at(self.scene, pos);
@@ -448,7 +448,7 @@ impl MarkdownView {
 
     pub fn select_block_at_point(*self, local_point: Vec2) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_views()) and kill(.heap) and system(),
+        outcomes self.selection_effect(),
     {
         let pos? = hit_test_caret_inner(self.scene, local_point, self.scroll.state.*.offset(), self.shaper, self.atlas) else { return false; }
         self.selection.* = select_block_at(self.scene, pos);
@@ -458,7 +458,7 @@ impl MarkdownView {
 
     pub fn select_all_text(*self) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_views()) and kill(.heap) and system(),
+        outcomes self.selection_effect(),
     {
         let sel? = select_all(self.scene) else { return false; }
         self.selection.* = sel;
@@ -468,7 +468,7 @@ impl MarkdownView {
 
     pub fn clear_selection(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.selection_rects_view()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.selection_rects_view()) and heap_effect(),
     {
         self.selection.* = null;
         self.invalidate_selection();
@@ -506,16 +506,7 @@ impl MarkdownView {
 
     pub fn build_node(*self, md_theme: MarkdownTheme) -> #[theme_ctx] UiNode
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.scene)
-                and kill(self.shaper)
-                and kill(self.atlas)
-                and kill(self.selection_rects_view(), self.sel_rects.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.selection_effect() and kill(self.scene, self.sel_rects.buffer()),
     {
         let _ = self.ensure_layout(md_theme);
         self.refresh_selection_rects();

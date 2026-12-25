@@ -276,19 +276,16 @@ impl FrameArena {
     where
         requires separated(self, atlas),
         outcomes
-            modify(self)
-                and modify(stream)
-                and modify(atlas)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.batch.buffers())
-                and kill(self.tracks.buffer())
-                and kill(self.samples.buffer())
-                and kill(self.regions.storage_view())
-                and kill(self.mask.storage_view())
-                and kill(self.color.storage_view())
-                and kill(.heap)
-                and system(),
+            modify(self, stream, atlas)
+                and kill(
+                    self.batch.buffers(),
+                    self.tracks.buffer(),
+                    self.samples.buffer(),
+                    self.regions.storage_view(),
+                    self.mask.storage_view(),
+                    self.color.storage_view(),
+                )
+                and heap_effect(),
     {
         self.commands.* = stream.command_count();
         self.scale.* = scale;
@@ -427,15 +424,7 @@ impl Compositor {
 
     pub fn sample(*self, arena: *FrameArena, dt: f32)
     where
-        outcomes
-            modify(self)
-                and modify(arena)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.tracks.buffer())
-                and kill(self.layers.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self, arena) and kill(self.tracks.buffer(), self.layers.buffer()) and heap_effect(),
     {
         self.active.* = false;
         for i in 0usize..arena.tracks.len() {
@@ -702,7 +691,7 @@ impl DualRenderBackend {
 
     pub fn resize_canvas(*self, width: u32, height: u32) -> !RasterErr void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.canvas_buffers(), .heap) and system(),
+        outcomes modify(self) and kill(self.canvas_buffers()) and heap_effect(),
     {
         return while self.canvas.width() == width and self.canvas.height() == height;
         let next = RasterCanvas.new(width, height)!;
@@ -727,16 +716,7 @@ impl DualRenderBackend {
     -}
     pub fn submit_frame(*self, stream: *PrimitiveStream, atlas: *GlyphAtlas, damage_rect: ?Rect) -> !RenderErr FrameSubmission
     where
-        outcomes
-            modify(self)
-                and modify(stream)
-                and modify(atlas)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(self.canvas)
-                and kill(self.sdf_batch)
-                and system(),
+        outcomes modify(self, stream, atlas) and kill(self.canvas, self.sdf_batch) and heap_effect(),
     {
         -- 1. Build RenderGraph DAG & synthesize Vulkan 1.3 Sync2 barriers
         var rg = RenderGraph.new();

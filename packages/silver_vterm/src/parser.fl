@@ -53,14 +53,15 @@ impl VtParser {
     where
         outcomes
             modify(self, grid)
-                and read(data, .heap)
-                and write(.heap)
-                and kill(self.params.storage_view())
-                and kill(self.osc_buf.storage_view())
-                and kill(grid.title.buffer(), grid.title.sub_view(0usize, grid.title.length()))
-                and kill(grid.pending_reply.buffer())
-                and kill(.heap)
-                and system(),
+                and read(data)
+                and kill(
+                    self.params.storage_view(),
+                    self.osc_buf.storage_view(),
+                    grid.title.buffer(),
+                    grid.title.live_view(),
+                    grid.pending_reply.buffer(),
+                )
+                and heap_effect(),
     {
         let len = data.len();
         var skip_until: usize = 0usize;

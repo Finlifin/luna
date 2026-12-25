@@ -82,7 +82,7 @@ where
 
     pub fn set(*self, r: usize, c: usize, val: f64) -> bool
     where
-        outcomes modify(self) and kill(self.data.at_view(r * self.cols.* + c)) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.data.at_view(r * self.cols.* + c)) and heap_effect(),
     {
         return false while r >= self.rows.* or c >= self.cols.*;
         self.data.set(r * self.cols.* + c, val)

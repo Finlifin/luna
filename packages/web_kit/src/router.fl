@@ -134,7 +134,7 @@ unsafe fn bytes_equal_raw(a: *u8, b: *u8, len: usize) -> bool {
 fn next_segment(path: str, pos: usize) -> Tuple<usize, usize, usize> {
     let n = path.len();
     var p = pos;
-    let base = unsafe { path.ptr() };
+    let base = unsafe { path.ptr() }
     while p < n and unsafe { base.read_padding(p, u8) } == 47u8 {
         p += 1usize;
     }
@@ -152,7 +152,7 @@ fn next_segment(path: str, pos: usize) -> Tuple<usize, usize, usize> {
 
 fn strip_query_end(path: str) -> usize {
     let n = path.len();
-    let base = unsafe { path.ptr() };
+    let base = unsafe { path.ptr() }
     var i: usize = 0usize;
     while i < n {
         if unsafe { base.read_padding(i, u8) } == 63u8 {
@@ -241,17 +241,9 @@ impl RadixRouter {
 
     pub fn add_route(*self, method: Method, pattern: str, handler_id: usize)
     where
-        outcomes
-            modify(self)
-                and read(pattern)
-                and kill(self.nodes.buffer())
-                and kill(self.seg_buf.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(pattern) and kill(self.nodes.buffer(), self.seg_buf.buffer()) and heap_effect(),
     {
-        let base = unsafe { pattern.ptr() };
+        let base = unsafe { pattern.ptr() }
         let end = strip_query_end(pattern);
         var node: usize = 0usize;
         var pos: usize = 0usize;
@@ -274,7 +266,7 @@ impl RadixRouter {
     }
 
     pub fn match_path(*self, method: Method, path: str) -> ?RouteMatch {
-        let base = unsafe { path.ptr() };
+        let base = unsafe { path.ptr() }
         let end = strip_query_end(path);
         var node: usize = 0usize;
         var pos: usize = 0usize;

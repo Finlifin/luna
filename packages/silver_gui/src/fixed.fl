@@ -11,15 +11,15 @@ pub trait FixedNode {
         M,
         S :- Copy + Eq,
         A :- Copy,
-        outcomes modify(self, scope, model) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system();
+        outcomes modify(self, scope, model) and io_effect();
 
     fn flatten_fixed(self, scene: *app.SilverApp) -> !app.GuiErr silver_layout.NodeId
     where
-        outcomes modify(scene) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system();
+        outcomes modify(scene) and io_effect();
 
     fn patch_fixed(self, scene: *app.SilverApp, parent: silver_layout.NodeId) -> !app.GuiErr Tuple<bool, bool>
     where
-        outcomes modify(scene) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system();
+        outcomes modify(scene) and io_effect();
 }
 
 pub trait FixedSlot where N: Type {
@@ -53,7 +53,7 @@ where
         M,
         S :- Copy + Eq,
         A :- Copy,
-        outcomes modify(self, scope, model) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(self, scope, model) and io_effect(),
     {
         scope.resolve(model, self.node)#;
         self.validate()!;
@@ -62,14 +62,14 @@ where
 
     fn flatten_fixed(self, scene: *app.SilverApp) -> !app.GuiErr silver_layout.NodeId
     where
-        outcomes modify(scene) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(scene) and io_effect(),
     {
         scene.flatten_parts(self.node, self.parts)
     }
 
     fn patch_fixed(self, scene: *app.SilverApp, parent: silver_layout.NodeId) -> !app.GuiErr Tuple<bool, bool>
     where
-        outcomes modify(scene) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(scene) and io_effect(),
     {
         scene.patch_parts(self.node, parent, self.parts)
     }

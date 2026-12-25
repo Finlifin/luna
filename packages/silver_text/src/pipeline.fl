@@ -12,7 +12,7 @@ use sfnt.FontErr;
 use silver_i18n.Direction;
 use silver_layout.{Rect, Size, f32_abs, f32_max}
 use std.collections.{HashMap, Vec}
-use std.mem.{Allocator, DefaultAllocator}
+use std.mem.{Allocator, DefaultAllocator, alloc_effect}
 use std.prelude.*;
 
 pub enum ScriptKind {
@@ -217,7 +217,7 @@ impl InkSpans {
 
     pub fn push(*self, start: usize, end: usize, rgb: u32) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.items.buffer()) and heap_effect(),
     {
         let count = self.items.len();
         return false while start >= end or (count > 0usize and self.items[count - 1usize].end.* > start);
@@ -265,14 +265,14 @@ impl TextLayout {
 
     pub fn clear_inks(*self)
     where
-        outcomes modify(self) and read(.heap) and kill(self.inks.items.sub_view(0usize, self.inks.items.length())) and system(),
+        outcomes modify(self) and read(.heap) and kill(self.inks.items.live_view()) and system(),
     {
         self.inks.items.clear();
     }
 
     pub fn set_inks(*self, inks: *InkSpans)
     where
-        outcomes modify(self) and read(inks) and read(.heap) and write(.heap) and kill(self.inks.items.storage_view()) and kill(.heap) and system(),
+        outcomes modify(self) and read(inks) and kill(self.inks.items.storage_view()) and heap_effect(),
     {
         self.clear_inks();
         if inks.items.len() > 0usize {
@@ -479,17 +479,10 @@ where
     where
         requires separated(self, atlas),
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, atlas)
+                and alloc_effect(alloc)
                 and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(self.advance_cache.buffer())
-                and system()
-                and modify(atlas)
-                and kill(atlas.entries.buffer())
-                and kill(atlas.buckets.buffer())
-                and kill(atlas.fonts.faces.buffer()),
+                and kill(self.advance_cache.buffer(), atlas.entries.buffer(), atlas.buckets.buffer(), atlas.fonts.faces.buffer()),
     {
         let base_level: u8 = if style.base_direction.is_rtl() { 1u8 } else { 0u8 }
 

@@ -11,7 +11,7 @@ pub struct ReadView {
 derive Clone, Copy for ReadView;
 
 impl AsCell for ReadView {
-    spec fn as_cell(self) -> verification.MemoryView = self.owner;
+    spec fn as_cell(self) -> MemoryView = self.owner;
 }
 
 impl ReadView {

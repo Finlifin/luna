@@ -76,7 +76,7 @@ pub struct EditorView {
 impl EditorView {
     pub fn reveal(*self, doc: *Editor, rows: usize, cols: usize)
     where
-        outcomes modify(self, doc) and read(.heap) and write(.heap) and kill(doc.display_buffer()) and kill(.heap) and system(),
+        outcomes modify(self, doc) and kill(doc.display_buffer()) and heap_effect(),
     {
         let pos = doc.position();
         let width = cols.saturating_sub(margin(doc)).max(1usize);
@@ -86,7 +86,7 @@ impl EditorView {
 
     pub fn hit(*self, doc: *Editor, x: usize, row: usize) -> usize
     where
-        outcomes modify(self, doc) and read(.heap) and write(.heap) and kill(doc.display_buffer()) and kill(.heap) and system(),
+        outcomes modify(self, doc) and kill(doc.display_buffer()) and heap_effect(),
     {
         doc.hit(self.first.* + row, self.left.* + x.saturating_sub(margin(doc)))
     }
@@ -100,7 +100,7 @@ impl EditorView {
 
     pub fn paint(*self, doc: *Editor, screen: *Surface, top: usize, rows: usize, focused: bool)
     where
-        outcomes modify(self, doc, screen) and read(.heap) and write(.heap) and kill(doc.display_buffer()) and kill(.heap) and system(),
+        outcomes modify(self, doc, screen) and kill(doc.display_buffer()) and heap_effect(),
     {
         let gutter = margin(doc);
         let active = doc.cursor_line();

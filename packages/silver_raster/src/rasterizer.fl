@@ -190,7 +190,7 @@ impl RasterCanvas {
 
     pub fn push_clip(*self, clip: Rect)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.clip_stack.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.clip_stack.buffer()) and heap_effect(),
     {
         -- A damage rect only limits the current redraw. Never store it in the stack.
         let next = self.stack_clip().intersect(clip).unwrap_or(Rect.zero());
@@ -199,7 +199,7 @@ impl RasterCanvas {
 
     pub fn pop_clip(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.clip_stack.sub_view(self.clip_stack.length() - 1usize, self.clip_stack.length())) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.clip_stack.sub_view(self.clip_stack.length() - 1usize, self.clip_stack.length())) and heap_effect(),
     {
         let _ = self.clip_stack.pop();
     }
@@ -336,7 +336,7 @@ impl RasterCanvas {
 
     pub fn fill_rounded_rect(*self, rect: Rect, radii: CornerRadii, fill: FillStyle, border_width: f32, border_color: LinearColor, use_squircle: bool)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self.tiles.storage_view()) and system(),
+        outcomes modify(self) and kill(self.tiles.storage_view()) and heap_effect(),
     {
         let expanded = Rect.new(rect.x - 1.0f32, rect.y - 1.0f32, rect.width + 2.0f32, rect.height + 2.0f32);
         let (x0, y0, x1, y1)? = self.pixel_bounds(expanded) else { return; }
@@ -662,7 +662,7 @@ impl RasterCanvas {
 
     pub fn blit_luma(*self, atlas: *GlyphAtlas, rect: Rect, radius: f32, paint: monochrome.LumaPaint)
     where
-        outcomes modify(self, atlas) and read(.heap) and write(.heap) and kill(self.image_bytes.storage_view()) and kill(.heap) and system(),
+        outcomes modify(self, atlas) and kill(self.image_bytes.storage_view()) and heap_effect(),
     {
         return while not paint.valid(atlas.identity(), atlas.pinned_mask_rows().as(u64) * atlas.r8_width().as(u64))
             or rect.width <= 0.0f32
@@ -757,6 +757,7 @@ impl RasterCanvas {
                 and (y1 - y0).as(f32) == rect.height
         {
             self.image_bytes.clear();
+
             -- pixel_bounds gives a nonempty region inside the checked
             -- RGBA allocation, so both the pitch and span fit in usize.
             let pitch = self.width.*.as(usize) * 4usize;
@@ -891,16 +892,15 @@ impl RasterCanvas {
         let header = out.len();
         let payload = pixels * 3usize;
         out.reserve(payload);
+
         -- The two buffers are distinct. The RGB result is shorter than
         -- the allocated RGBA source, and reserve covers the entire suffix.
         unsafe {
             let dst = out.as_ptr().padding_add(header);
             var i = 0usize;
             inline if std.simd.x86.has_ssse3() {
-                let order = u8x16.from_array([
-                    0u8, 1u8, 2u8, 4u8, 5u8, 6u8, 8u8, 9u8,
-                    10u8, 12u8, 13u8, 14u8, 0u8, 0u8, 0u8, 0u8,
-                ]);
+                let order = u8x16.from_array([0u8, 1u8, 2u8, 4u8, 5u8, 6u8, 8u8, 9u8, 10u8, 12u8, 13u8, 14u8, 0u8, 0u8, 0u8, 0u8]);
+
                 -- Keep at least two more pixels for each four-pixel
                 -- shuffle. Its four surplus bytes stay inside the suffix
                 -- and are overwritten by the next block or the tail.
@@ -944,7 +944,9 @@ test mesh_cache_evicts_old_tiles_without_changing_new_samples {
 
 test ppm_copies_rgb_channels_in_row_order_across_vector_tails {
     for n in 1u32..20u32 {
-        var canvas = RasterCanvas.new(n, 3u32)! { _ => builtin.control.runtime_abort(), }
+        var canvas = RasterCanvas.new(n, 3u32)! {
+            _ => builtin.control.runtime_abort(),
+        }
         for y in 0u32..3u32 {
             for x in 0u32..n {
                 canvas.framebuffer().write_srgb(x, y, x.as(u8), y.as(u8), (x * 7u32 + y).as(u8));
@@ -954,7 +956,9 @@ test ppm_copies_rgb_channels_in_row_order_across_vector_tails {
         let header = std.fmt.format("P6\n{} 3\n255\n", n);
         let start = header.len();
         assert(bytes.len() == start + n.as(usize) * 9usize);
-        for k in 0usize..start { assert(bytes[k].* == header.as_bytes()[k].*); }
+        for k in 0usize..start {
+            assert(bytes[k].* == header.as_bytes()[k].*);
+        }
         for y in 0u32..3u32 {
             for x in 0u32..n {
                 let pos = start + (y * n + x).as(usize) * 3usize;

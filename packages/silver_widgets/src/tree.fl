@@ -48,7 +48,7 @@ impl TreeView {
     pub fn motion(*self, tree: *Outline<T>, key: usize, p: Vec2, origin: Vec2, finish: bool) -> bool
     where
         T :- Copy,
-        outcomes modify(self, tree) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(tree.items.buffer()),
+        outcomes modify(self, tree) and kill(tree.items.buffer()) and heap_effect(),
     {
         let gesture = DragGesture { origin: origin }
         return false while not self.dragging.* and not gesture.started(p);
@@ -96,7 +96,7 @@ impl TreeView {
 
     pub fn place(*self, key: usize, index: usize, row: UiNode) -> &row UiNode
     where
-        outcomes modify(self) and kill(self.reflow) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.reflow) and heap_effect(),
     {
         let pitch = self.area.height.* / self.count.*.max(1usize).as(f32);
         let y = self.reflow.place(key, index.saturating_sub(self.first.*).as(f32) * pitch, .entry = -pitch * 0.25f32);
@@ -105,7 +105,7 @@ impl TreeView {
 
     pub fn view(*self, items: UiChildren) -> &items UiNode
     where
-        outcomes modify(self) and kill(self.reflow) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.reflow) and heap_effect(),
     {
         self.reflow.finish();
         stack { width: px(self.area.width.*), height: px(self.area.height.*), clip: true, interaction: silver_gui.Interaction { role: .tree }, items }
@@ -225,7 +225,7 @@ impl ReorderableList {
     pub fn transfer(source: *Vec<T>, index: usize, dest: *Vec<T>, slot: usize) -> bool
     where
         T :- Copy,
-        outcomes modify(source, dest) and kill(source.buffer()) and kill(dest.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes modify(source, dest) and kill(source.buffer(), dest.buffer()) and heap_effect(),
     {
         let item? = source.remove(index) else { return false; }
         let _ = dest.insert(slot.min(dest.len()), item);

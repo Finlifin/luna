@@ -630,7 +630,7 @@ impl DesktopWindow {
 
     pub fn begin_frame(*self, bg: Rgb8)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frame.pixels.storage_view()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.frame.pixels.storage_view()) and heap_effect(),
     {
         let (w, h) = self.physical_size();
         self.frame.begin(w, h, bg);
@@ -649,14 +649,14 @@ impl DesktopWindow {
 
     pub fn upload_atlas_region(*self, rect: GpuRect, pixels: *Vec<u32>)
     where
-        outcomes modify(self, pixels) and read(.heap) and write(.heap) and kill(self.frame.atlas.buffer()) and kill(.heap) and system(),
+        outcomes modify(self, pixels) and kill(self.frame.atlas.buffer()) and heap_effect(),
     {
         self.frame.upload(rect, pixels.as_slice());
     }
 
     pub fn clear_atlas_texture(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frame.atlas.sub_view(0usize, self.frame.atlas.length())) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.frame.atlas.live_view()) and heap_effect(),
     {
         self.frame.atlas.clear();
     }

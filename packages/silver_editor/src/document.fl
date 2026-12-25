@@ -203,9 +203,14 @@ impl Editor {
         LineWindow { text: self.span(a.byte, limit), start: a.byte, column: a.column, clipped: a.byte != start or limit != end }
     }
 
+    spec fn display_effect(*self) -> MemoryEffect = modify(self) and kill(self.display_buffer()) and heap_effect();
+
+    spec fn edit_effect(*self) -> MemoryEffect =
+        modify(self) and kill(self.text, self.stops.live_view(), self.undo_stack.buffer(), self.redo_stack.live_view()) and heap_effect();
+
     pub fn viewport(*self, index: usize, column: usize, width: usize) -> ?LineWindow
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.display_buffer()) and kill(.heap) and system(),
+        outcomes self.display_effect(),
     {
         let start? = self.line_start(index) else { return null; }
         self.window(start, self.line_end(index, start), column, column.saturating_add(width.max(1usize)), true)
@@ -224,7 +229,7 @@ impl Editor {
 
     pub fn position(*self) -> Position
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.display_buffer()) and kill(.heap) and system(),
+        outcomes self.display_effect(),
     {
         let index = self.cursor_line();
         let start = self.line_start(index).unwrap();
@@ -236,7 +241,7 @@ impl Editor {
 
     pub fn hit(*self, line: usize, column: usize) -> usize
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.display_buffer()) and kill(.heap) and system(),
+        outcomes self.display_effect(),
     {
         let part? = self.viewport(line, column, 1usize) else { return self.byte_len(); }
         part.start + locate(part.text.as_str(), column, part.column)
@@ -248,7 +253,7 @@ impl Editor {
 
     pub fn navigate(*self, dir: Move, .selecting: bool = false)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.display_buffer()) and kill(.heap) and system(),
+        outcomes self.display_effect(),
     {
         let sel = self.selection.*;
         let index = self.cursor_line();
@@ -333,13 +338,12 @@ impl Editor {
     where
         outcomes
             modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.stops.sub_view(0usize, self.stops.length()))
-                and kill(self.undo_stack.sub_view(self.undo_stack.length().saturating_sub(1usize), self.undo_stack.length()))
-                and kill(self.redo_stack.buffer())
-                and kill(.heap)
-                and system(),
+                and kill(
+                    self.stops.live_view(),
+                    self.undo_stack.sub_view(self.undo_stack.length().saturating_sub(1usize), self.undo_stack.length()),
+                    self.redo_stack.buffer(),
+                )
+                and heap_effect(),
     {
         let previous? = self.undo_stack.pop() else { return false; }
         self.redo_stack.push(self.snapshot(previous.changed));
@@ -351,13 +355,12 @@ impl Editor {
     where
         outcomes
             modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.stops.sub_view(0usize, self.stops.length()))
-                and kill(self.undo_stack.buffer())
-                and kill(self.redo_stack.sub_view(self.redo_stack.length().saturating_sub(1usize), self.redo_stack.length()))
-                and kill(.heap)
-                and system(),
+                and kill(
+                    self.stops.live_view(),
+                    self.undo_stack.buffer(),
+                    self.redo_stack.sub_view(self.redo_stack.length().saturating_sub(1usize), self.redo_stack.length()),
+                )
+                and heap_effect(),
     {
         let next? = self.redo_stack.pop() else { return false; }
         self.undo_stack.push(self.snapshot(next.changed));
@@ -367,15 +370,7 @@ impl Editor {
 
     pub fn compact(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.text)
-                and kill(self.undo_stack.sub_view(0usize, self.undo_stack.length()))
-                and kill(self.redo_stack.sub_view(0usize, self.redo_stack.length()))
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.text, self.undo_stack.live_view(), self.redo_stack.live_view()) and heap_effect(),
     {
         self.text.compact();
         self.undo_stack.clear();
@@ -384,16 +379,7 @@ impl Editor {
 
     pub fn insert(*self, value: str) -> !EditErr void
     where
-        outcomes
-            modify(self)
-                and read(value, .heap)
-                and write(.heap)
-                and kill(self.text)
-                and kill(self.stops.sub_view(0usize, self.stops.length()))
-                and kill(self.undo_stack.buffer())
-                and kill(self.redo_stack.sub_view(0usize, self.redo_stack.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.edit_effect() and read(value),
     {
         let before = self.snapshot(self.selection.*.start());
         let sel = before.selection;
@@ -406,16 +392,7 @@ impl Editor {
 
     pub fn erase(*self, .backward: bool = true, .word: bool = false) -> !EditErr void
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.text)
-                and kill(self.display_buffer())
-                and kill(self.undo_stack.buffer())
-                and kill(self.redo_stack.sub_view(0usize, self.redo_stack.length()))
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.text, self.display_buffer(), self.undo_stack.buffer(), self.redo_stack.live_view()) and heap_effect(),
     {
         let original = self.selection.*;
         if original.empty() {
@@ -452,16 +429,7 @@ impl Editor {
 
     pub fn edit_lines(*self, action: LineEdit) -> !EditErr void
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.text)
-                and kill(self.stops.sub_view(0usize, self.stops.length()))
-                and kill(self.undo_stack.buffer())
-                and kill(self.redo_stack.sub_view(0usize, self.redo_stack.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.edit_effect(),
     {
         let original = self.selection.*;
         let span = self.whole_lines();
@@ -586,16 +554,7 @@ impl Editor {
     -- order. Validate first, splice backwards, publish just one undo entry.
     pub fn replace_ranges(*self, ranges: Slice<Selection>, text: str) -> !EditErr void
     where
-        outcomes
-            modify(self)
-                and read(ranges, text, .heap)
-                and write(.heap)
-                and kill(self.text)
-                and kill(self.stops.sub_view(0usize, self.stops.length()))
-                and kill(self.undo_stack.buffer())
-                and kill(self.redo_stack.sub_view(0usize, self.redo_stack.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.edit_effect() and read(ranges, text),
     {
         return while ranges.len() == 0usize;
         var end = 0usize;

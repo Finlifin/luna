@@ -9,7 +9,7 @@ use outline.Mask;
 use sfnt.{FontErr, GlyphId}
 use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min}
 use std.collections.Vec;
-use std.mem.{Allocator, DefaultAllocator}
+use std.mem.{Allocator, DefaultAllocator, alloc_effect, realloc_effect}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
 use std.sync.{AtomicOrdering, AtomicU64}
@@ -355,7 +355,7 @@ where
     -- Each allocation rewrites its full bitmap. Sampling is bounded to the entry.
     pub fn reset(*self)
     where
-        outcomes modify(self) and read(.heap) and kill(self.entries.sub_view(0usize, self.entries.length())) and write(self.buckets.buffer()) and system(),
+        outcomes modify(self) and read(.heap) and kill(self.entries.live_view()) and write(self.buckets.buffer()) and system(),
     {
         self.generation.* = self.generation.*.wrapping_add(1u32);
         self.entries.clear();
@@ -371,14 +371,7 @@ where
     -- glyphs. Byte offsets survive resets, including DPI and font changes.
     pub fn pin_mask(*self, pixels: Slice<u8>) -> !FontErr u32
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(pixels)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.r8_pixels.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.r8_pixels.buffer(), alloc) and read(pixels),
     {
         let w = self.r8_width();
         let h = self.r8_height();
@@ -422,9 +415,13 @@ where
 
     pub spec fn mask_view(*self) -> MemoryView = self.r8_pixels.buffer();
     pub spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
-    pub spec fn initialized_entries(*self) -> MemoryView = self.entries.sub_view(0usize, self.entries.length());
+    pub spec fn initialized_entries(*self) -> MemoryView = self.entries.live_view();
     pub spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
     pub spec fn faces_view(*self) -> MemoryView = self.fonts.faces.buffer();
+
+    pub spec fn rasterize_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(allocator) and kill(self.entries.buffer(), self.buckets.buffer(), self.fonts.faces.buffer())
+    }
 
     pub fn generation(*self) -> u32 = self.generation.*;
     pub fn mask_bytes(*self) -> &self.r8_pixels.buffer() Slice<u8> = self.r8_pixels.as_slice();
@@ -460,15 +457,7 @@ where
     ^attrs.compilation.inline_always
     pub fn get_or_rasterize(*self, codepoint: u32, font_px: u16, subpixel_phase: u8) -> !FontErr GlyphEntry
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(self.entries.buffer())
-                and kill(self.buckets.buffer())
-                and kill(self.fonts.faces.buffer())
-                and system(),
+        outcomes self.rasterize_effect(alloc),
     {
         let phase = subpixel_phase % 4u8;
         let color = is_color_emoji(codepoint);
@@ -494,14 +483,7 @@ where
     -- by Unicode codepoint, even when the text index is rebuilt.
     pub fn insert_bitmap(*self, w: u32, h: u32, pixels: Slice<u8>) -> !FontErr GlyphEntry
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(pixels)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(self.entries.buffer())
-                and system(),
+        outcomes realloc_effect(self, self.entries.buffer(), alloc) and read(pixels),
     {
         return error FontErr.AtlasFull while w == 0u32 or h == 0u32 or w > 65535u32 or h > 65535u32;
         let stride = w.as(usize) * 4usize;
@@ -571,15 +553,7 @@ where
     ^attrs.compilation.inline_never
     fn insert_glyph(*self, codepoint: u32, font_px: u16, eff_phase: u8, color: bool, hash: usize) -> !FontErr GlyphEntry
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(self.entries.buffer())
-                and kill(self.buckets.buffer())
-                and kill(self.fonts.faces.buffer())
-                and system(),
+        outcomes self.rasterize_effect(alloc),
     {
         let index = self.entries.len();
         if index >= self.buckets.len() / 2usize {
@@ -600,13 +574,7 @@ where
 
     fn rasterize(*self, codepoint: u32, font_px: u16, eff_phase: u8, color: bool) -> !FontErr GlyphEntry
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(self.fonts.faces.buffer())
-                and system(),
+        outcomes realloc_effect(self, self.fonts.faces.buffer(), alloc),
     {
         let px_f = f32_max(6.0f32, font_px.as(f32));
         let wide = is_wide_codepoint(codepoint);

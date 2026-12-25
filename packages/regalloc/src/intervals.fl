@@ -1,6 +1,6 @@
 use index_vec.{Idx, IndexVec}
 use plan.Allocation;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum RegErr {
@@ -48,26 +48,14 @@ impl Intervals<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
 
     pub fn try_add(*self, span: Interval) -> !AllocErr VReg
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.rows.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.rows.buffer(), alloc),
     {
         self.rows.try_push(span)
     }
 
     pub fn add(*self, span: Interval) -> !DecideAllocErr(alloc) VReg
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.rows.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.rows.buffer(), alloc),
     {
         self.rows.push(span)
     }

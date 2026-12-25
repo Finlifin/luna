@@ -165,7 +165,7 @@ pub struct RuleBuilder {}
 impl RuleBuilder {
     pub fn add(tree: *Outline<Rule>, parent: ?usize, item: Rule) -> ?usize
     where
-        outcomes modify(tree) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(tree.items.buffer()),
+        outcomes modify(tree) and kill(tree.items.buffer()) and heap_effect(),
     {
         tree.append(parent, item, .folder = item matches .group(_))
     }

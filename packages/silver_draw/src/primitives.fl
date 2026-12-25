@@ -8,7 +8,7 @@ use silver_layout.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp}
 use silver_raster.FillStyle;
 use silver_text.{FontErr, GlyphAtlas, InkSpans, TextLayout, TextShaper, TextStyle}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, realloc_effect}
 use std.prelude.*;
 use wgpu_kit.LinearColor;
 
@@ -402,17 +402,15 @@ where
         }
     }
 
-    pub spec fn command_view(*self) -> MemoryView = self.commands.sub_view(0usize, self.commands.length());
+    pub spec fn command_view(*self) -> MemoryView = self.commands.live_view();
+
+    spec fn cmd_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.commands.buffer(), allocator)
+    }
 
     pub fn clear_commands(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.sub_view(0usize, self.commands.length()))
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.command_view()) and heap_effect(),
     {
         self.commands.clear();
 
@@ -432,15 +430,7 @@ where
 
     pub fn reuse_line(*self, text: str, px: u16, rect: Rect, align: f32, dy: f32, color: LinearColor) -> !DecideAllocErr(alloc) bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(self.text_runs.at_view(self.text_count.*))
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and alloc_effect(alloc) and read(text) and kill(self.commands.buffer(), self.text_runs.at_view(self.text_count.*)),
     {
         let i = self.text_count.*;
         return false while i >= self.text_runs.len()
@@ -488,7 +478,7 @@ where
 
     pub fn add_spring(*self, spring: SpringTrack) -> u32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.springs.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.springs.buffer()) and heap_effect(),
     {
         let id = self.springs.len().as(u32);
         self.springs.push(spring);
@@ -498,7 +488,7 @@ where
     -- A single layer owns five contiguous channels. Reuse only whole groups.
     pub fn mount_motion(*self, config: Motion) -> u32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.springs.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.springs.buffer()) and heap_effect(),
     {
         var base = self.springs.len().as(u32);
         if self.free_motion.* is free? do {
@@ -564,26 +554,14 @@ where
 
     pub fn begin_layer(*self, slot: u32, bounds: Rect) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.cmd_effect(alloc),
     {
         self.commands.push(DrawCmd.begin_layer(slot, bounds))!;
     }
 
     pub fn end_layer(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.cmd_effect(alloc),
     {
         self.commands.push(DrawCmd.end_layer)!;
     }
@@ -626,52 +604,28 @@ where
 
     pub fn emit_clear(*self, color: LinearColor) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.cmd_effect(alloc),
     {
         self.commands.push(DrawCmd.clear(color))!;
     }
 
     pub fn emit_push_clip(*self, rect: Rect) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.cmd_effect(alloc),
     {
         self.commands.push(DrawCmd.push_clip(rect))!;
     }
 
     pub fn emit_pop_clip(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.cmd_effect(alloc),
     {
         self.commands.push(DrawCmd.pop_clip)!;
     }
 
     pub fn emit_shadow(*self, shadow: ShadowPrimitive) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.cmd_effect(alloc),
     {
         self.commands.push(DrawCmd.shadow(shadow))!;
         self.shadow_count.* = self.shadow_count.* + 1usize;
@@ -679,13 +633,7 @@ where
 
     pub fn emit_quad(*self, quad: QuadPrimitive) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.cmd_effect(alloc),
     {
         self.commands.push(DrawCmd.quad(quad))!;
         self.quad_count.* = self.quad_count.* + 1usize;
@@ -693,26 +641,14 @@ where
 
     pub fn emit_luma(*self, rect: Rect, radius: f32, paint: silver_raster.LumaPaint) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.cmd_effect(alloc),
     {
         self.commands.push(DrawCmd.luma(rect, radius, paint))!;
     }
 
     pub fn emit_bitmap(*self, entry: silver_text.GlyphEntry, origin: Vec2) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.cmd_effect(alloc),
     {
         let rect = Rect.new(origin.x.round(), origin.y.round(), entry.width.as(f32), entry.height.as(f32));
         self.commands.push(DrawCmd.bitmap(rect, entry.atlas_x, entry.atlas_y))!;
@@ -720,13 +656,7 @@ where
 
     pub fn emit_bezier(*self, bezier: BezierPrimitive) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.cmd_effect(alloc),
     {
         self.commands.push(DrawCmd.bezier(bezier))!;
     }
@@ -758,18 +688,17 @@ where
     where
         requires separated(shaper, atlas),
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), shaper, atlas)
+            modify(self, shaper, atlas)
+                and alloc_effect(alloc)
                 and read(text, inks)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.text_runs.storage_view())
-                and kill(self.commands.buffer())
-                and kill(shaper.advance_view())
-                and kill(atlas.entries_view())
-                and kill(atlas.buckets_view())
-                and kill(atlas.faces_view())
-                and kill(.heap)
-                and system(),
+                and kill(
+                    self.text_runs.storage_view(),
+                    self.commands.buffer(),
+                    shaper.advance_view(),
+                    atlas.entries_view(),
+                    atlas.buckets_view(),
+                    atlas.faces_view(),
+                ),
     {
         let key = ShapeKey { atlas: atlas.identity(), generation: atlas.generation(), style: style, wrap: wrap, scale: raster_scale }
         let i = self.text_count.*;
@@ -806,14 +735,7 @@ where
         .px: u16 = 0u16,
     ) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.commands.buffer())
-                and kill(self.text_runs.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.commands.buffer(), self.text_runs.buffer()),
     {
         let run_idx = self.text_count.*;
         let run = PositionedRun { shape: null, text: String.from_str(line), font_px: px, layout: layout, offset_y: offset_y }

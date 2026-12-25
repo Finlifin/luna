@@ -73,7 +73,7 @@ fn open_handle(port: *Native, title: str, decorated: bool) -> usize =
     }
 
 impl Surface {
-    pub fn ready(*self) -> bool = unsafe { self.api.sg_ready(self.handle.*) != 0i32 };
+    pub fn ready(*self) -> bool = unsafe { self.api.sg_ready(self.handle.*) != 0i32 }
     pub fn is_gpu(*self) -> bool = unsafe { self.api.sg_is_gpu(self.handle.*) != 0i32 }
 
     pub fn open(title: str, .decorated: bool = true) -> !GridErr Self {
@@ -91,7 +91,7 @@ impl Surface {
 
     pub fn resize(*self) -> !GridErr void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.cells.storage_view()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.cells.storage_view()) and heap_effect(),
     {
         let w = unsafe { self.api.sg_size(self.handle.*, 0i32) }
         let h = unsafe { self.api.sg_size(self.handle.*, 1i32) }

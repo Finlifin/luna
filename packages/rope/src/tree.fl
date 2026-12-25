@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
 use std.sync.{AtomicOrdering, AtomicU64}
@@ -356,15 +356,13 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
         )
     }
 
+    spec fn edit_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.edit_view(), allocator)
+    }
+
     pub fn try_replace(*self, lo: usize, hi: usize, text: str) -> ![AllocErr, EditErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and verification.write(.heap)
-                and kill(self.edit_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.edit_effect(alloc) and read(text),
     {
         self.check(lo, hi)!;
         return error EditErr.TooLong while text.len() > usize.MAX - (self.byte_len() - (hi - lo));
@@ -382,52 +380,28 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
 
     pub fn replace(*self, lo: usize, hi: usize, text: str) -> !DecideAllocErr(alloc) !EditErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and verification.write(.heap)
-                and kill(self.edit_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.edit_effect(alloc) and read(text),
     {
         deliver<alloc>(self.try_replace(lo, hi, text))
     }
 
     pub fn insert(*self, at: usize, text: str) -> !DecideAllocErr(alloc) !EditErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and verification.write(.heap)
-                and kill(self.edit_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.edit_effect(alloc) and read(text),
     {
         self.replace(at, at, text)
     }
 
     pub fn delete(*self, lo: usize, hi: usize) -> !DecideAllocErr(alloc) !EditErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and verification.write(.heap)
-                and kill(self.edit_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.edit_effect(alloc),
     {
         self.replace(lo, hi, "")
     }
 
     pub fn replace_chars(*self, lo: usize, hi: usize, text: str) -> !DecideAllocErr(alloc) !EditErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and verification.write(.heap)
-                and kill(self.edit_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.edit_effect(alloc) and read(text),
     {
         let start? = self.char_to_byte(lo) else { return error EditErr.InvalidRange; }
         let end? = self.char_to_byte(hi) else { return error EditErr.InvalidRange; }
@@ -472,14 +446,7 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
     -- Reclaim old paths and source fragments in one transactional rebuild.
     pub fn compact(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.sources.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.nodes.buffer(), self.sources.buffer()),
     {
         let text = self.to_string()!;
         let fresh = Self.from_str(text.as_str())!;

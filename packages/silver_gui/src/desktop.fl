@@ -50,7 +50,7 @@ pub trait DesktopController {
     fn advance(*self, dt: f32, app: *SilverApp) -> !GuiErr bool
     where
         requires separated(self, app),
-        outcomes modify(self, app) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(self, app) and io_effect(),
     {
         self.tick(dt)
     }
@@ -58,7 +58,7 @@ pub trait DesktopController {
     fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void
     where
         requires separated(self, app),
-        outcomes modify(self, app) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system();
+        outcomes modify(self, app) and io_effect();
 }
 
 struct DriverState {
@@ -238,7 +238,7 @@ where
 
     pub fn watch_widget(*self, bit: u8, factory: fn(*T, *SilverApp) -> #widget_wait CoroutineStep)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.factories.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.factories.buffer()) and heap_effect(),
     {
         assert(bit < 64u8);
         let _ = self.factories.insert(bit.as(u64), factory);
@@ -261,16 +261,11 @@ where
         self.keyboard_navigation.* = true;
     }
 
+    spec fn run_effect(*self) -> MemoryEffect = modify(self) and kill(self.app, self.view) and io_effect();
+
     pub fn run(*self) -> i32
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.app)
-                and kill(self.view)
-                and kill(.heap, .external)
-                and system(),
+        outcomes self.run_effect(),
     {
         self.run_with(null)
     }
@@ -280,14 +275,7 @@ where
         control: ?(refines { nonescaping_args(itself) } (fn(*SilverLoopDriver) -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] void)),
     ) -> i32
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.app)
-                and kill(self.view)
-                and kill(.heap, .external)
-                and system(),
+        outcomes self.run_effect(),
     {
         let choice = self.renderer.* match {
             .vulkan_native? => QueueChoice.vulkan,

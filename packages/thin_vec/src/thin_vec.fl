@@ -103,6 +103,10 @@ where
 
     pub spec fn buffer(*self) -> MemoryView = ptr_from_addr<T>(self.header.*.addr())'refcell;
 
+    spec fn callback_effect(*self) -> MemoryEffect {
+        modify(self) and read(.external) and write(.external) and kill(self.buffer(), .external) and system()
+    }
+
     pub fn as_ptr(*self) -> &self *T {
         let header = self.header.*;
         if header == sentinel_header() {
@@ -418,14 +422,7 @@ where
 
     pub fn set(*self, index: usize, value: T) -> bool
     where
-        outcomes
-            modify(self, value'cell, value'reach)
-                and connect(value'cell, self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self, value'cell, value'reach) and connect(value'cell, self) and kill(self.buffer()) and heap_effect(),
     {
         let header = self.header.*;
         let hdr = read_header(header);
@@ -483,7 +480,7 @@ where
         R,
         c: Type.vars.Closure,
         requires nonescaping_args(f),
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        outcomes self.callback_effect(),
     {
         let header = self.header.*;
         let hdr = read_header(header);
@@ -496,9 +493,8 @@ where
     pub fn for_each_ref(*self, f: %c fn(*T))
     where
         c: Type.vars.Closure,
-        requires repeatable(f),
-        requires nonescaping_args(f),
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        requires repeatable_scoped(f),
+        outcomes self.callback_effect(),
     {
         let len = read_header(self.header.*).len;
         var i: usize = 0usize;
@@ -512,9 +508,8 @@ where
     where
         E,
         c: Type.vars.Closure,
-        requires repeatable(f),
-        requires nonescaping_args(f),
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        requires repeatable_scoped(f),
+        outcomes self.callback_effect(),
     {
         let len = read_header(self.header.*).len;
         var i: usize = 0usize;

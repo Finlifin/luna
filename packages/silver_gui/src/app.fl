@@ -467,7 +467,7 @@ impl SilverApp {
     -- Register immutable image data at startup before creating icons or text.
     pub fn monochrome(*self, width: u32, height: u32, pixels: Slice<u8>) -> !GuiErr silver_raster.Monochrome
     where
-        outcomes modify(self) and read(pixels) and read(.heap) and write(.heap) and kill(self.atlas.mask_view()) and kill(.heap) and system(),
+        outcomes modify(self) and read(pixels) and kill(self.atlas.mask_view()) and heap_effect(),
     {
         silver_raster.Monochrome.load(self.atlas, width, height, pixels)! {
             e => return error GuiErr.FontFailed(e),
@@ -477,15 +477,7 @@ impl SilverApp {
     -- Load at the application boundary, never inside a per-frame view.
     pub fn load_svg_icon(*self, path: str, .size: u16 = 20u16) -> !GuiErr SvgIcon
     where
-        outcomes
-            modify(self)
-                and read(path)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap)
-                and kill(self.icons.buffer())
-                and kill(self.atlas)
-                and system(),
+        outcomes modify(self) and read(path, .external) and write(.external) and kill(self.icons.buffer(), self.atlas) and heap_effect(),
     {
         let info = std.fs.metadata(path)! {
             _ => return error GuiErr.IconReadFailed,
@@ -500,15 +492,7 @@ impl SilverApp {
 
     pub fn svg_icon(*self, source: str, .size: u16 = 20u16) -> !GuiErr SvgIcon
     where
-        outcomes
-            modify(self)
-                and read(source)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and kill(self.icons.buffer())
-                and kill(self.atlas)
-                and system(),
+        outcomes modify(self) and read(source) and kill(self.icons.buffer(), self.atlas) and heap_effect(),
     {
         return error GuiErr.SvgFailed(silver_svg.SvgErr.InvalidViewport) while size == 0u16;
         let owner = self.atlas.identity();
@@ -639,15 +623,7 @@ impl SilverApp {
     -- Fit a logical scene onto an SDR surface without reflowing its layout.
     pub fn fit_surface(*self, width: u32, height: u32) -> !GuiErr void
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.backend.canvas_buffers())
-                and kill(self.stream.command_view())
-                and kill(self.atlas.initialized_entries())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.backend.canvas_buffers(), self.stream.command_view(), self.atlas.initialized_entries()) and heap_effect(),
     {
         let metrics = self.windows.window_metrics_of(self.window_id.*)! {
             e => return error GuiErr.WindowFailed(e),
@@ -706,7 +682,7 @@ impl SilverApp {
         T: Type,
         requires T :- Component,
         requires separated(self, component),
-        outcomes modify(self) and modify(component) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(self, component) and io_effect(),
     {
         component.present(self)
     }
@@ -742,7 +718,7 @@ impl SilverApp {
 
     pub fn add_spring(*self, spring: SpringTrack) -> u32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.stream) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.stream) and heap_effect(),
     {
         self.springs_dirty.* = true;
         self.stream.add_spring(spring)
@@ -811,7 +787,7 @@ impl SilverApp {
         union_view(
             self.mounted.storage_view(),
             self.feedback.storage_view(),
-            self.widths.sub_view(0usize, self.widths.length()),
+            self.widths.live_view(),
             self.free_nodes.storage_view(),
             self.bindings.buffer(),
         );
@@ -829,14 +805,7 @@ impl SilverApp {
     where
         c: Type.vars.Closure,
         requires separated(self, dirty_mask),
-        outcomes
-            modify(self)
-                and modify(dirty_mask)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and kill(self.render_buffers())
-                and system(),
+        outcomes modify(self, dirty_mask) and kill(self.render_buffers()) and io_effect(),
     {
         let metrics = self.windows.window_metrics_of(self.window_id.*)! {
             e => return error GuiErr.WindowFailed(e),
@@ -887,13 +856,7 @@ impl SilverApp {
 
     pub fn render_tree(*self, root_ui: UiNode, damage: ?Rect) -> !GuiErr FrameSubmission
     where
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.render_buffers())
-                and kill(.heap, .external)
-                and system(),
+        outcomes modify(self) and kill(self.render_buffers()) and io_effect(),
     {
         self.render_parts(root_ui, Tuple<>.default(), damage)
     }
@@ -1139,7 +1102,7 @@ impl SilverApp {
     -- share the current geometry. Retargeting preserves the velocity.
     pub fn transition_width(*self, binding: u32, target: f32) -> !GuiErr void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.widths.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.widths.buffer()) and heap_effect(),
     {
         let id = self.bound_node(binding)!;
         self.transition_node(id, binding.as(u64), target)
@@ -1175,8 +1138,7 @@ impl SilverApp {
 
     pub fn step_layout(*self, dt: f32) -> !GuiErr bool
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.widths.sub_view(0usize, self.widths.length())) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.widths.live_view()) and heap_effect(),
     {
         var i = self.widths.len();
         while i > 0usize {
@@ -1209,14 +1171,7 @@ impl SilverApp {
     -- directly and include both the old and new ink in the next presentation.
     pub fn set_label(*self, binding: u32, text: str, color: LinearColor) -> !GuiErr void
     where
-        outcomes
-            modify(self)
-                and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.mounted.sub_view(0usize, self.mounted.length()))
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(text) and kill(self.mounted.live_view()) and heap_effect(),
     {
         let id = self.bound_node(binding)!;
         let idx = id.index();
@@ -1305,16 +1260,7 @@ impl SilverApp {
 
     pub fn patch_binding(*self, binding: u32, node: UiNode) -> !GuiErr void
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.mount_buffers())
-                and kill(self.scene)
-                and kill(self.atlas)
-                and kill(self.shaper)
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.mount_buffers(), self.scene, self.atlas, self.shaper) and heap_effect(),
     {
         let id = self.bound_node(binding)!;
         var patch = node;
@@ -1377,20 +1323,19 @@ impl SilverApp {
         T: Type,
         requires T :- Animator,
         outcomes
-            modify(self)
-                and modify(animator)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.motion_nodes.storage_view())
-                and kill(self.surfaces.storage_view())
-                and kill(self.scene)
-                and kill(self.raster.even, self.raster.odd)
-                and kill(self.stream)
-                and kill(self.atlas)
-                and kill(self.shaper)
-                and kill(self.backend)
-                and kill(.heap)
-                and system(),
+            modify(self, animator)
+                and kill(
+                    self.motion_nodes.storage_view(),
+                    self.surfaces.storage_view(),
+                    self.scene,
+                    self.raster.even,
+                    self.raster.odd,
+                    self.stream,
+                    self.atlas,
+                    self.shaper,
+                    self.backend,
+                )
+                and heap_effect(),
     {
         let plan = self.sample_frame(animator, true)!;
         plan match {

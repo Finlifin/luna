@@ -76,14 +76,14 @@ impl InputResampler {
 
     pub fn push_sample(*self, sample: PointerSample)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.samples.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.samples.buffer()) and heap_effect(),
     {
         deliver_alloc<DefaultAllocator.default>(self.try_push_sample(sample))
     }
 
     pub fn try_push_sample(*self, sample: PointerSample) -> !AllocErr void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.samples.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.samples.buffer()) and heap_effect(),
     {
         if self.samples.len() == 32 {
             let _ = self.samples.pop_front();
@@ -93,7 +93,7 @@ impl InputResampler {
 
     pub fn clear(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.samples.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.samples.buffer()) and heap_effect(),
     {
         self.samples.clear();
     }

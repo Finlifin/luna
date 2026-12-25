@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum CheckpointErr {
@@ -26,10 +26,19 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     -- Finishing a checkpoint retires its mark and may drain the inverse
     -- entries. Neither operation releases the backing vectors.
     pub spec fn checkpoint_view(*self) -> MemoryView {
-        union_view(
-            self.marks.sub_view(self.marks.length().saturating_sub(1usize), self.marks.length()),
-            self.entries.sub_view(0usize, self.entries.length()),
-        )
+        union_view(self.marks.sub_view(self.marks.length().saturating_sub(1usize), self.marks.length()), self.entries.live_view())
+    }
+
+    spec fn grow_marks_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.marks.buffer(), allocator)
+    }
+
+    spec fn grow_entries_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.entries.buffer(), allocator)
+    }
+
+    spec fn record_effect(*self, inverse: MemoryView, allocator: *A) -> MemoryEffect {
+        self.grow_entries_effect(allocator) and modify(inverse) and connect(inverse, self)
     }
 
     pub fn depth(*self) -> usize = self.marks.len();
@@ -37,39 +46,21 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
 
     pub fn try_checkpoint(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.marks.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_marks_effect(alloc),
     {
         self.marks.try_push(self.len())
     }
 
     pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.marks.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_marks_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_checkpoint())
     }
 
     pub fn try_reserve_entry(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.entries.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_entries_effect(alloc),
     {
         if self.depth() > 0usize {
             self.entries.try_reserve(1usize)!;
@@ -79,14 +70,7 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     -- Outside a transaction changes are permanent. Discard the inverse action immediately.
     pub fn try_record(*self, inverse: T) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), inverse'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(inverse'cell, self)
-                and kill(self.entries.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.record_effect(inverse'cell, alloc),
     {
         if self.depth() > 0usize {
             self.entries.try_push(inverse)!;
@@ -95,27 +79,14 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
 
     pub fn record(*self, inverse: T) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), inverse'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(inverse'cell, self)
-                and kill(self.entries.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.record_effect(inverse'cell, alloc),
     {
         deliver_alloc<alloc>(self.try_record(inverse))
     }
 
     pub fn commit(*self) -> !CheckpointErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.checkpoint_view())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.checkpoint_view(), alloc),
     {
         let _? = self.marks.pop() else { return error CheckpointErr.NoCheckpoint; }
         if self.depth() == 0usize {
@@ -138,12 +109,7 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     -- Between steps the caller owns the inverse and the log stays valid.
     pub fn rollback_step(*self) -> !CheckpointErr ?T
     where
-        outcomes
-            modify(self)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.checkpoint_view(), .heap)
-                and system(),
+        outcomes modify(self) and kill(self.checkpoint_view()) and heap_effect(),
     {
         let start? = self.marks.last() else { return error CheckpointErr.NoCheckpoint; }
         return self.entries.pop() while self.entries.len() > start;
@@ -158,11 +124,10 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
         requires separated(undo'reach, self.buffer()),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.external)
-                and verification.write(.external)
+                and read(.external)
+                and write(.external)
                 and undo(self.entries.elements().*)'call_outcomes
-                and kill(self.checkpoint_view())
-                and kill(.external)
+                and kill(self.checkpoint_view(), .external)
                 and system(),
     {
         let start = self.finish_checkpoint()!;

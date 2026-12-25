@@ -136,7 +136,7 @@ impl Reflow {
 
     pub fn place(*self, key: usize, goal: f32, .entry: f32 = 0.0f32) -> f32
     where
-        outcomes modify(self) and kill(self.next.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.next.buffer()) and heap_effect(),
     {
         var t = Tween.at(if self.ready.* { goal + entry } else { goal });
         for i in 0usize..self.current.len() {
@@ -152,16 +152,11 @@ impl Reflow {
 
     pub fn finish(*self)
     where
-        outcomes
-            modify(self)
-                and kill(self.current.storage_view(), self.next.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.current.storage_view(), self.next.buffer()) and heap_effect(),
     {
         -- Retire the old tracks before handing their storage to the next pass.
         self.current.clear();
+
         -- Disjoint, initialized fields of the same owner.
         unsafe { std.mem.swap(self.current, self.next) }
         self.ready.* = true;

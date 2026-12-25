@@ -562,7 +562,7 @@ impl EpollEngine {
     -- Clearing a registration can move the last record into its slot.
     -- A poll batch may retire several slots without releasing the allocation.
     spec fn active_interests(*self) -> MemoryView {
-        self.fd_interests.sub_view(0usize, self.fd_interests.length())
+        self.fd_interests.live_view()
     }
 
     fn empty() -> Self {
@@ -726,6 +726,10 @@ pub struct IoReactor {
 }
 
 impl IoReactor {
+    spec fn poll_effect(*self) -> MemoryEffect {
+        modify(self) and kill(self.epoll.active_interests()) and heap_effect()
+    }
+
     fn from_engines(backend: IoBackendKind, uring: IoUringEngine, epoll: EpollEngine, event_fd: i32) -> Self {
         IoReactor {
             backend: backend,
@@ -849,7 +853,7 @@ impl IoReactor {
     -}
     pub fn submit_op(*self, node: *IoWaitNode) -> bool
     where
-        outcomes modify(self) and kill(self) and modify(node) and read(.heap) and write(.heap) and kill(.heap) and system() and connect(node, self),
+        outcomes modify(self, node) and kill(self) and heap_effect() and connect(node, self),
     {
         self.total_submitted.* += 1u64;
         let op = node.op_kind.*;
@@ -970,7 +974,7 @@ impl IoReactor {
     -}
     pub fn cancel_op(*self, node: *IoWaitNode)
     where
-        outcomes modify(self) and modify(node) and read(.heap) and write(.heap) and kill(self.epoll.active_interests()) and kill(.heap) and system(),
+        outcomes self.poll_effect() and modify(node),
     {
         let token = node.token.*;
         return while token == 0u64 or node.completed.*;
@@ -1150,7 +1154,7 @@ impl IoReactor {
 
     pub fn poll_once(*self, max_wait_ns: u64) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.epoll.active_interests()) and kill(.heap) and system(),
+        outcomes self.poll_effect(),
     {
         self.backend.* match {
             IoBackendKind.io_uring => self.poll_uring(max_wait_ns),
@@ -1194,7 +1198,7 @@ impl IoWaitGuard {
 impl Drop for IoWaitGuard {
     fn drop(*self)
     where
-        outcomes modify(self, self.reactor.*, self.node.*) and read(.heap) and write(.heap) and kill(self.active_interests(), .heap) and system(),
+        outcomes modify(self, self.reactor.*, self.node.*) and kill(self.active_interests()) and heap_effect(),
     {
         if self.active.* {
             self.active.* = false;

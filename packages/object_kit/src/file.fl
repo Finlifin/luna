@@ -23,7 +23,7 @@ pub struct ObjectFile {
 derive Clone, Copy for ObjectFile;
 
 impl AsCell for ObjectFile {
-    spec fn as_cell(self) -> verification.MemoryView = self.input;
+    spec fn as_cell(self) -> MemoryView = self.input;
 }
 
 pub struct Section {
@@ -36,7 +36,7 @@ pub struct Section {
 derive Clone, Copy for Section;
 
 impl AsCell for Section {
-    spec fn as_cell(self) -> verification.MemoryView = verification.union_view(self.name, self.payload);
+    spec fn as_cell(self) -> MemoryView = union_view(self.name, self.payload);
 }
 
 impl Section {
@@ -57,7 +57,7 @@ pub struct ObjectSymbol {
 derive Clone, Copy for ObjectSymbol;
 
 impl AsCell for ObjectSymbol {
-    spec fn as_cell(self) -> verification.MemoryView = self.name;
+    spec fn as_cell(self) -> MemoryView = self.name;
 }
 
 impl ObjectSymbol {

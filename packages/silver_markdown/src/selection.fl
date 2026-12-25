@@ -17,7 +17,7 @@ fn runs_between(scene: *MarkdownScene, top: f32, bottom: f32) -> RunRange {
 pub fn hit_test_caret(scene: *MarkdownScene, point: Vec2, scroll_y: f32, shaper: *TextShaper, atlas: *GlyphAtlas) -> ?TextPos
 where
     requires separated(shaper, atlas),
-    outcomes modify(scene, shaper, atlas) and read(.heap) and write(.heap) and kill(shaper) and kill(atlas) and kill(.heap) and system(),
+    outcomes modify(scene, shaper, atlas) and kill(shaper, atlas) and heap_effect(),
 {
     hit_test_caret_inner(scene, point, scroll_y, shaper, atlas)
 }
@@ -38,7 +38,7 @@ pub fn selection_rects(scene: *MarkdownScene, sel: TextSelection, shaper: *TextS
 where
     requires separated(scene, shaper),
     requires separated(shaper, atlas),
-    outcomes read(scene) and modify(shaper, atlas) and read(.heap) and write(.heap) and kill(shaper) and kill(atlas) and kill(.heap) and system(),
+    outcomes read(scene) and modify(shaper, atlas) and kill(shaper, atlas) and heap_effect(),
 {
     sel.rects(scene, RunRange.new(0usize, scene.text_runs.len()), shaper, atlas)
 }

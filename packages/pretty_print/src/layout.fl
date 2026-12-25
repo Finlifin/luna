@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use unicode_kit.display_width;
 
@@ -78,6 +78,10 @@ where
 }
 
 impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    spec fn add_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.nodes.buffer(), allocator)
+    }
+
     pub fn new() -> Self {
         Self { nodes: Vec<Node<A, alloc>, .A = A, .allocator = alloc>.new() }
     }
@@ -113,13 +117,7 @@ impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
 
     pub fn try_text(*self, text: str) -> !AllocErr Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc) and read(text),
     {
         var it = text.split("\n");
         var doc = self.add(.text, .literal = it.next().unwrap_or(""))!;
@@ -134,117 +132,63 @@ impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
 
     pub fn text(*self, text: str) -> !DecideAllocErr(alloc) Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text, .heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc) and read(text),
     {
         deliver_alloc<alloc>(self.try_text(text))
     }
 
     pub fn line(*self) -> !DecideAllocErr(alloc) Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc),
     {
         deliver_alloc<alloc>(self.add(.line))
     }
 
     pub fn soft_line(*self) -> !DecideAllocErr(alloc) Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc),
     {
         deliver_alloc<alloc>(self.add(.soft_line))
     }
 
     pub fn hard_line(*self) -> !DecideAllocErr(alloc) Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc),
     {
         deliver_alloc<alloc>(self.add(.hard_line))
     }
 
     pub fn concat(*self, left: Doc, right: Doc) -> !DecideAllocErr(alloc) Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc),
     {
         deliver_alloc<alloc>(self.add(.concat { left: left, right: right }))
     }
 
     pub fn group(*self, body: Doc) -> !DecideAllocErr(alloc) Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc),
     {
         deliver_alloc<alloc>(self.add(.group { body: body }))
     }
 
     pub fn nest(*self, step: usize, body: Doc) -> !DecideAllocErr(alloc) Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc),
     {
         deliver_alloc<alloc>(self.add(.nest { step: step, body: body }))
     }
 
     pub fn align(*self, body: Doc) -> !DecideAllocErr(alloc) Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc),
     {
         deliver_alloc<alloc>(self.add(.align { body: body }))
     }
 
     pub fn try_quoted(*self, value: str) -> !AllocErr Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(value, .heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc) and read(value),
     {
         var text = String<.A = A, .allocator = alloc>.new();
         text.push_char('"')!;
@@ -265,26 +209,14 @@ impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
 
     pub fn quoted(*self, value: str) -> !DecideAllocErr(alloc) Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(value, .heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc) and read(value),
     {
         deliver_alloc<alloc>(self.try_quoted(value))
     }
 
     pub fn join(*self, separator: Doc, items: Slice<Doc>) -> !DecideAllocErr(alloc) Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(items, .heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc) and read(items),
     {
         let first? = items.get(0usize) else { return self.text(""); }
         var doc = first;
@@ -297,13 +229,7 @@ impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
 
     pub fn sexpr(*self, items: Slice<Doc>) -> !DecideAllocErr(alloc) Doc
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(items, .heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_effect(alloc) and read(items),
     {
         let open = self.text("(")!;
         let space = self.line()!;

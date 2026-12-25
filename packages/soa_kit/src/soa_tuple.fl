@@ -19,7 +19,7 @@ use layout.{
 }
 use meta;
 use std.collections.Slice;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, NonNull, RawBlock, deliver_alloc, drop as retire_value}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, NonNull, RawBlock, alloc_effect, deliver_alloc, drop as retire_value}
 use std.prelude.*;
 
 {-
@@ -284,12 +284,7 @@ where
 
     pub fn try_with_capacity(capacity: usize) -> !AllocErr Self
     where
-        outcomes
-            modify(A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes alloc_effect(alloc),
     {
         if capacity == 0usize or tuple_is_all_zst<Tup>() {
             return Self.new();
@@ -302,12 +297,7 @@ where
 
     pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self
     where
-        outcomes
-            modify(A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes alloc_effect(alloc),
     {
         deliver_alloc<alloc>(Self.try_with_capacity(capacity))
     }

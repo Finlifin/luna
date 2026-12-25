@@ -36,14 +36,7 @@ where
 
     fn present_view(*self, scope: *BindingSet<Self, S, A>, app: *SilverApp, slots: *H) -> !GuiErr ?silver_draw.FrameSubmission
     where
-        outcomes
-            modify(self, scope, app, slots)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and modify(next_projection'cell)
-                and kill(scope.all_buffers())
-                and kill(app, self, .heap, .external)
-                and system(),
+        outcomes modify(self, scope, app, slots, next_projection'cell) and kill(scope.all_buffers(), app, self) and io_effect(),
     {
         let theme = app.theme();
         let tree = self.compose(scope)# {
@@ -126,13 +119,16 @@ impl Handle<.label> {
     pub fn set_text(*self, app: *SilverApp, text: String) -> !GuiErr void
     where
         outcomes
-            read(self, .heap)
+            read(self)
                 and modify(app, text'reach)
-                and write(.heap)
-                and kill(app.mounted.storage_view(), app.shaper.advance_view())
-                and kill(app.atlas.entries_view(), app.atlas.buckets_view(), app.atlas.faces_view())
-                and kill(.heap)
-                and system(),
+                and kill(
+                    app.mounted.storage_view(),
+                    app.shaper.advance_view(),
+                    app.atlas.entries_view(),
+                    app.atlas.buckets_view(),
+                    app.atlas.faces_view(),
+                )
+                and heap_effect(),
     {
         let id? = self.current(app) else { return error GuiErr.NotMounted; }
         app.update_text(id, text, null)
@@ -200,6 +196,8 @@ where
 
     pub spec fn cell_buffers(*self) -> MemoryView = union_view(self.cells.buffer(), self.entries.buffer(), self.dirty.buffer());
 
+    spec fn bind_effect(*self) -> MemoryEffect = modify(self, next_projection'cell) and kill(self.binding_buffers()) and heap_effect();
+
     pub fn new() -> Self {
         BindingSet<M, S, A> {
             entries: Vec<Entry<M>>.new(),
@@ -226,7 +224,7 @@ where
 
     pub fn action(*self, tag: u32, message: A) -> u32
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.actions.buffer()),
+        outcomes modify(self) and kill(self.actions.buffer()) and heap_effect(),
     {
         let _ = self.actions.insert(tag, message);
         tag
@@ -236,7 +234,7 @@ where
     -- action tags instead for reorderable lists with persistent identities.
     pub fn on(*self, message: A, node: UiNode) -> &node UiNode
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.actions.buffer()),
+        outcomes modify(self) and kill(self.actions.buffer()) and heap_effect(),
     {
         var tagged = node;
         assert(tagged.props.tag matches null);
@@ -265,14 +263,7 @@ where
     -- Retain the node, its input capture and its animation across value updates.
     pub fn value(*self, input: S, node: UiNode, project: ModelFn<M, f32>) -> &node UiNode
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system()
-                and modify(next_projection'cell)
-                and kill(self.binding_buffers()),
+        outcomes self.bind_effect(),
     {
         assert(node.kind() == dsl.UiNodeKind.slider or node.kind() == dsl.UiNodeKind.progress);
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
@@ -281,14 +272,7 @@ where
 
     pub fn surface(*self, input: S, node: UiNode) -> &node UiNode
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system()
-                and modify(next_projection'cell)
-                and kill(self.binding_buffers()),
+        outcomes self.bind_effect(),
     {
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
         assert(node.kind() == dsl.UiNodeKind.framebuffer);
@@ -297,14 +281,7 @@ where
 
     pub fn bind(*self, input: S, project: ViewBuilderFn<M>, .index: usize = 0usize) -> UiNode
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system()
-                and modify(next_projection'cell)
-                and kill(self.binding_buffers()),
+        outcomes self.bind_effect(),
     {
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
         self.attach(dsl.spacer(), index, Projection<M>.view(project))
@@ -313,14 +290,7 @@ where
     -- Fixed labels update ink locally. Intrinsic text also invalidates layout.
     pub fn text(*self, input: S, node: UiNode, content: ModelFn<M, String>, .color: ?ModelFn<M, LinearColor> = null) -> &node UiNode
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system()
-                and modify(next_projection'cell)
-                and kill(self.binding_buffers()),
+        outcomes self.bind_effect(),
     {
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
         self.attach(node, 0usize, Projection<M>.text(content, color))
@@ -328,7 +298,7 @@ where
 
     pub fn also(*self, input: S)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.inputs.buffer()),
+        outcomes modify(self) and kill(self.inputs.buffer()) and heap_effect(),
     {
         assert(self.entries.len() > 0usize);
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() - 1usize });
@@ -336,14 +306,7 @@ where
 
     pub fn width(*self, input: S, node: UiNode, project: ModelFn<M, f32>) -> &node UiNode
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system()
-                and modify(next_projection'cell)
-                and kill(self.binding_buffers()),
+        outcomes self.bind_effect(),
     {
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
         self.attach(node, 0usize, Projection<M>.width(project))
@@ -360,8 +323,7 @@ where
         effect_of: IndexedModelFn<M, CellEffect>,
     ) -> &template_node UiNode
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and modify(next_projection'cell) and kill(self.cell_buffers()),
+        outcomes modify(self, next_projection'cell) and kill(self.cell_buffers()) and heap_effect(),
     {
         assert(slot == self.cells.len());
         self.cells.push(self.entries.len());
@@ -424,7 +386,7 @@ where
 
     pub fn mount(*self, model: *M, tree: UiNode) -> #[theme_ctx] &tree UiNode
     where
-        outcomes modify(self) and modify(model) and kill(model) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes modify(self, model) and kill(model) and heap_effect(),
     {
         var root = tree;
         self.resolve(model, root.ref)#;
@@ -445,18 +407,7 @@ where
         T: Type,
         requires Type.predicates.is_tuple(H),
         requires Type.predicates.is_tuple(T),
-        outcomes
-            modify(self)
-                and modify(model)
-                and kill(model)
-                and modify(slots)
-                and modify(app)
-                and kill(app)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and system()
-                and modify(next_projection'cell),
+        outcomes modify(self, model, slots, app, next_projection'cell) and kill(model, app) and io_effect(),
     {
         let theme = app.theme();
         var root = container;
@@ -637,16 +588,7 @@ where
     pub fn flush(*self, app: *SilverApp) -> !GuiErr void
     where
         requires separated(self, app),
-        outcomes
-            modify(self)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and system()
-                and modify(app)
-                and kill(app)
-                and kill(self.model)
-                and kill(self.scope),
+        outcomes modify(self, app) and kill(app, self.model, self.scope) and io_effect(),
     {
         if self.scope.rebuild.* {
             let target? = app.bindings.get(self.scope.root.*) else { return error GuiErr.NotMounted; }

@@ -221,9 +221,11 @@ impl Mesh {
         m
     }
 
+    spec fn edit_effect(*self) -> MemoryEffect = modify(self) and kill(self.pts.buffer(), self.faces.buffer()) and heap_effect();
+
     pub fn extrude(*self, index: usize, distance: f32, inset: f32) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.pts.buffer()) and kill(self.faces.buffer()),
+        outcomes self.edit_effect(),
     {
         return false while index >= self.faces.len() or inset >= 1.0;
         let f = self.faces[index].*;
@@ -271,14 +273,7 @@ impl Mesh {
     -- Linear subdivision preserves shared edges and the original surface.
     pub fn subdivide(*self)
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system()
-                and kill(self.pts.buffer())
-                and kill(self.faces.buffer(), self.faces.sub_view(0usize, self.faces.length())),
+        outcomes self.edit_effect() and kill(self.faces.live_view()),
     {
         var edges = Vec<Split>.new();
         let old = Vec<Face>.clone(self.faces);
@@ -329,7 +324,7 @@ impl Mesh {
     -- The new face runs opposite to the source along their shared edge.
     pub fn pull_edge(*self, index: usize, corner: usize, delta: V) -> ?usize
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.pts.buffer()) and kill(self.faces.buffer()),
+        outcomes self.edit_effect(),
     {
         return null while index >= self.faces.len();
         let f = self.faces[index].*;
@@ -350,7 +345,7 @@ impl Mesh {
     -- once. A triangular end cap terminates a strip at its opposite vertex.
     pub fn loop_cut(*self, index: usize, corner: usize) -> usize
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.pts.buffer()) and kill(self.faces.buffer()),
+        outcomes self.edit_effect(),
     {
         let count = self.faces.len();
         return 0usize while index >= count;

@@ -7,7 +7,7 @@
 use builtin.fmt.ByteWriter;
 use errors.TomlErr;
 use scan_simd.{find_basic_str_stop, find_byte_from, find_literal_str_stop}
-use std.mem.{AllocErr, Allocator}
+use std.mem.{AllocErr, Allocator, alloc_effect}
 use std.prelude.*;
 
 pub pure fn is_toml_ws(b: u8) -> bool {
@@ -27,13 +27,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and kill(out.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes out.grow_effect(alloc),
 {
     if cp > 1114111u32 or (cp >= 55296u32 and cp <= 57343u32) {
         return error TomlErr.InvalidEscape;
@@ -200,13 +194,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(buf, A.as(Allocator).alloc_state_view(alloc))
-            and verification.read(input, .heap)
-            and verification.write(.heap)
-            and kill(buf.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes buf.grow_effect(alloc) and read(input),
 {
     let len = input.len();
     var p = if multiline {
@@ -279,13 +267,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(buf, A.as(Allocator).alloc_state_view(alloc))
-            and verification.read(input, .heap)
-            and verification.write(.heap)
-            and kill(buf.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes buf.grow_effect(alloc) and read(input),
 {
     let len = input.len();
     var p = unsafe { trim_leading_newline(input.ptr(), start_pos, len) }
@@ -444,8 +426,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(A.as(Allocator).alloc_state_view(alloc)) and verification.read(raw, .heap) and verification.write(.heap) and kill(.heap) and system(),
+    outcomes alloc_effect(alloc) and read(raw),
 {
     if raw == "inf" or raw == "+inf" {
         return 1.0 / 0.0;

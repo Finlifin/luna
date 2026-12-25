@@ -27,7 +27,7 @@ pub struct Assembler {
 }
 
 impl AsCell for Assembler {
-    spec fn as_cell(self) -> verification.MemoryView = self.out;
+    spec fn as_cell(self) -> MemoryView = self.out;
 }
 
 impl Assembler {

@@ -1,5 +1,5 @@
 use std.io.IoErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum Backing {
@@ -137,15 +137,13 @@ where
 impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn new(.backing: Backing = .disk) -> Self = Self { backing: backing, overlay: Snapshot<.A = A, .allocator = alloc>.empty() }
 
+    spec fn overlay_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.overlay.buffer(), allocator)
+    }
+
     pub fn try_set(*self, path: str, bytes: Slice<u8>) -> ![AllocErr, VfsErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(path, bytes'cell, .heap)
-                and write(.heap)
-                and kill(self.overlay.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.overlay_effect(alloc) and verification.read(path, bytes'cell),
     {
         check_path(path)!;
         var data = Vec<u8, .A = A, .allocator = alloc>.new();
@@ -155,13 +153,7 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
 
     pub fn set(*self, path: str, bytes: Slice<u8>) -> !DecideAllocErr(alloc) !VfsErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(path, bytes'cell, .heap)
-                and write(.heap)
-                and kill(self.overlay.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.overlay_effect(alloc) and verification.read(path, bytes'cell),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.try_set(path, bytes)! {
@@ -175,13 +167,7 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
 
     pub fn set_text(*self, path: str, text: str) -> !DecideAllocErr(alloc) !VfsErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(path, text, .heap)
-                and write(.heap)
-                and kill(self.overlay.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.overlay_effect(alloc) and verification.read(path, text),
     {
         check_path(path)!;
         let data = String<.A = A, .allocator = alloc>.from_str(text)!;
@@ -191,13 +177,7 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
     -- A whiteout hides the disk file as well. Clearing it exposes the current backing.
     pub fn hide(*self, path: str) -> !DecideAllocErr(alloc) !VfsErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(path, .heap)
-                and write(.heap)
-                and kill(self.overlay.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.overlay_effect(alloc) and verification.read(path),
     {
         check_path(path)!;
         let empty = Vec<u8, .A = A, .allocator = alloc>.new();
@@ -206,13 +186,7 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
 
     pub fn clear_overlay(*self, path: str) -> bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(path, .heap)
-                and write(.heap)
-                and kill(self.overlay.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.overlay_effect(alloc) and verification.read(path),
     {
         let index? = self.overlay.find(path) else { return false; }
         let removed = self.overlay.files.remove(index);

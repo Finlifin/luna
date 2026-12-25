@@ -1,5 +1,5 @@
 use journal.{CheckpointErr, UndoLog}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 enum Change where T {
@@ -19,6 +19,22 @@ where
 }
 
 impl RollbackVec<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: lift *A {
+    spec fn checkpoint_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.log.buffer(), allocator)
+    }
+
+    spec fn push_effect(*self, item: MemoryView, allocator: *A) -> MemoryEffect {
+        modify(self, item) and alloc_effect(allocator) and connect(item, self) and kill(self.log.buffer(), self.items.buffer())
+    }
+
+    spec fn set_effect(*self, i: usize, item: MemoryView, allocator: *A) -> MemoryEffect {
+        modify(self, item)
+            and alloc_effect(allocator)
+            and connect(item, self)
+            and connect(self, self)
+            and kill(self.log.buffer(), self.items.at_view(i))
+    }
+
     pub pure fn new() -> Self {
         Self { items: Vec<T, .A = A, .allocator = alloc>.new(), log: UndoLog<Change<T>, .A = A, .allocator = alloc>.new() }
     }
@@ -27,39 +43,21 @@ impl RollbackVec<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote a
 
     pub fn try_checkpoint(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.checkpoint_effect(alloc),
     {
         self.log.try_checkpoint()
     }
 
     pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.log.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.checkpoint_effect(alloc),
     {
         self.log.checkpoint()
     }
 
     pub fn commit(*self) -> !CheckpointErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.log.checkpoint_view())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.log.checkpoint_view(), alloc),
     {
         self.log.commit()
     }
@@ -72,15 +70,7 @@ impl RollbackVec<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote a
 
     pub fn try_push(*self, item: T) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), item'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(item'cell, self)
-                and kill(self.log.buffer())
-                and kill(self.items.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.push_effect(item'cell, alloc),
     {
         self.log.try_reserve_entry()!;
         self.items.try_push(item)!;
@@ -89,31 +79,14 @@ impl RollbackVec<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote a
 
     pub fn push(*self, item: T) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), item'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(item'cell, self)
-                and kill(self.log.buffer())
-                and kill(self.items.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.push_effect(item'cell, alloc),
     {
         deliver_alloc<alloc>(self.try_push(item))
     }
 
     pub fn try_set(*self, i: usize, item: T) -> !AllocErr ?void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), item'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(item'cell, self)
-                and connect(self, self)
-                and kill(self.log.buffer())
-                and kill(self.items.at_view(i))
-                and kill(.heap)
-                and system(),
+        outcomes self.set_effect(i, item'cell, alloc),
     {
         return null while i >= self.len();
         self.log.try_reserve_entry()!;
@@ -124,16 +97,7 @@ impl RollbackVec<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote a
 
     pub fn set(*self, i: usize, item: T) -> !DecideAllocErr(alloc) ?void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), item'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(item'cell, self)
-                and connect(self, self)
-                and kill(self.log.buffer())
-                and kill(self.items.at_view(i))
-                and kill(.heap)
-                and system(),
+        outcomes self.set_effect(i, item'cell, alloc),
     {
         deliver_alloc<alloc>(self.try_set(i, item))
     }
@@ -142,12 +106,10 @@ impl RollbackVec<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote a
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.external)
-                and verification.write(.external)
+                and read(.external)
+                and write(.external)
                 and connect(self, self)
-                and kill(self.log.checkpoint_view())
-                and kill(self.items.sub_view(0usize, self.items.length()))
-                and kill(.external)
+                and kill(self.log.checkpoint_view(), self.items.live_view(), .external)
                 and system(),
     {
         let start = self.log.finish_checkpoint()!;

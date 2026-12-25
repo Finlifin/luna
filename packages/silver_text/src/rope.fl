@@ -108,7 +108,7 @@ impl TextRope {
     -}
     pub fn insert(*self, byte_offset: usize, insertion: str) -> !FontErr void
     where
-        outcomes modify(self) and read(insertion) and read(.heap) and write(.heap) and kill(self.chunks.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(insertion) and kill(self.chunks.buffer()) and heap_effect(),
     {
         if insertion.len() == 0usize {
             return;

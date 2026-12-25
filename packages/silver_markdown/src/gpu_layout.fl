@@ -194,12 +194,12 @@ impl MarkdownScene {
 
     pub spec fn live_views(*self) -> MemoryView =
         union_view(
-            self.blocks.sub_view(0usize, self.blocks.length()),
-            self.shadows.sub_view(0usize, self.shadows.length()),
-            self.quads.sub_view(0usize, self.quads.length()),
-            self.text_runs.sub_view(0usize, self.text_runs.length()),
-            self.hits.sub_view(0usize, self.hits.length()),
-            self.anchors.sub_view(0usize, self.anchors.length()),
+            self.blocks.live_view(),
+            self.shadows.live_view(),
+            self.quads.live_view(),
+            self.text_runs.live_view(),
+            self.hits.live_view(),
+            self.anchors.live_view(),
         );
 
     pub spec fn all_storage(*self) -> MemoryView =
@@ -214,7 +214,7 @@ impl MarkdownScene {
 
     pub fn clear(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.live_views()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.live_views()) and heap_effect(),
     {
         self.blocks.clear();
         self.shadows.clear();
@@ -375,6 +375,10 @@ impl LayoutCtx {
 }
 
 -- Compute the complete GPU layout for `doc` at `viewport_width` into `scene`.
+spec fn layout_inputs_separated(doc: MemoryView, scene: MemoryView, shaper: MemoryView, atlas: MemoryView) -> bool {
+    separated(doc, scene) and separated(shaper, atlas)
+}
+
 pub fn layout_markdown_into(
     doc: *MarkdownDoc<.A = A, .allocator = alloc>,
     viewport_width: f32,
@@ -388,17 +392,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(doc, scene),
-    requires separated(shaper, atlas),
-    outcomes
-        modify(doc, shaper, atlas, scene)
-            and read(.heap)
-            and write(.heap)
-            and kill(shaper)
-            and kill(atlas)
-            and kill(scene.all_storage())
-            and kill(.heap)
-            and system(),
+    requires layout_inputs_separated(doc, scene, shaper, atlas),
+    outcomes modify(doc, shaper, atlas, scene) and kill(shaper, atlas, scene.all_storage()) and heap_effect(),
 {
     layout_markdown_inner(doc, viewport_width, theme, shaper, atlas, scene, direction)
 }
@@ -417,8 +412,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(doc, scene),
-    requires separated(shaper, atlas),
+    requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     return error MarkdownErr.InvalidViewport while not viewport_width.is_finite() or viewport_width < 48.0f32;
     scene.clear();
@@ -488,7 +482,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     requires separated(shaper, atlas),
-    outcomes modify(doc, shaper, atlas) and read(.heap) and write(.heap) and kill(shaper) and kill(atlas) and kill(.heap) and system(),
+    outcomes modify(doc, shaper, atlas) and kill(shaper, atlas) and heap_effect(),
 {
     var scene = MarkdownScene.new();
     layout_markdown_inner(doc, viewport_width, theme, shaper, atlas, scene.ref, direction)!;
@@ -513,8 +507,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(doc, scene),
-    requires separated(shaper, atlas),
+    requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let blk = doc.block(bid);
     let th = ctx.theme.*;
@@ -730,8 +723,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(doc, scene),
-    requires separated(shaper, atlas),
+    requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let blk = doc.block(item_id);
     let th = ctx.theme.*;
@@ -842,8 +834,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(doc, scene),
-    requires separated(shaper, atlas),
+    requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let th = ctx.theme.*;
     let m = th.metrics;
@@ -1034,8 +1025,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(doc, scene),
-    requires separated(shaper, atlas),
+    requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let th = ctx.theme.*;
     let m = th.metrics;
@@ -1089,8 +1079,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(doc, scene),
-    requires separated(shaper, atlas),
+    requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let th = ctx.theme.*;
     let m = th.metrics;
@@ -1191,8 +1180,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(doc, scene),
-    requires separated(shaper, atlas),
+    requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     layout_inline_range_aligned(doc, start, count, x, y, max_width, font_px, base_ink, force_bold, TableAlign.none, ctx, shaper, atlas, scene)
 }
@@ -1217,8 +1205,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    requires separated(doc, scene),
-    requires separated(shaper, atlas),
+    requires layout_inputs_separated(doc, scene, shaper, atlas),
 {
     let lh = TextStyle.new(font_px).line_height();
     return y + lh while count == 0usize;

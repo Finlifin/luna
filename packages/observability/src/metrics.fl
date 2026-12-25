@@ -4,7 +4,7 @@ use fields.{OwnedField, clone_fields_slice, clone_wire_field_batch}
 use prometheus.export_prometheus_buf;
 use rings.MetricRing;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, alloc_effect, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use telemetry.LogField;
@@ -97,7 +97,9 @@ where
             }
             if value <= bound {
                 self.bucket_counts.get_ref(bi) match {
-                    count? => { count.* = count.*.wrapping_add(1u64); },
+                    count? => {
+                        count.* = count.*.wrapping_add(1u64);
+                    },
                     null => {},
                 }
             }
@@ -160,6 +162,14 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn record_effect(*self, buf: MemoryView, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, buf, allocator)
+    }
+
+    pub spec fn flush_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(allocator) and kill(self.counters.buffer(), self.gauges.buffer(), self.histograms.buffer())
+    }
+
     pub fn new() -> Self {
         MetricsRegistry<.A = A, .allocator = alloc> {
             counters: Vec<CounterSeries<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
@@ -171,13 +181,7 @@ where
 
     pub fn register_histogram_buckets(*self, name: str, bounds: Slice<f64>) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, bounds'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.bucket_configs.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.record_effect(self.bucket_configs.buffer(), alloc) and read(name, bounds'cell),
     {
         let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
         var owned_bounds = Vec<f64, .A = A, .allocator = alloc>.with_capacity(bounds.len())!;
@@ -312,13 +316,7 @@ where
 
     pub fn counter_add(*self, name: str, delta: u64, labels: Slice<LogField>) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, labels, labels'cell, labels'reach, .heap)
-                and verification.write(.heap)
-                and kill(self.counters.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.record_effect(self.counters.buffer(), alloc) and read(name, labels, labels'cell, labels'reach),
     {
         let lbls = clone_fields_slice<.A = A, .allocator = alloc>(labels)!;
         self.record_counter_owned(name, delta, lbls)
@@ -326,13 +324,7 @@ where
 
     pub fn gauge_set(*self, name: str, value: f64, labels: Slice<LogField>) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, labels, labels'cell, labels'reach, .heap)
-                and verification.write(.heap)
-                and kill(self.gauges.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.record_effect(self.gauges.buffer(), alloc) and read(name, labels, labels'cell, labels'reach),
     {
         let lbls = clone_fields_slice<.A = A, .allocator = alloc>(labels)!;
         self.record_gauge_owned(name, value, lbls)
@@ -340,13 +332,7 @@ where
 
     pub fn histogram_record(*self, name: str, value: f64, labels: Slice<LogField>) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, labels, labels'cell, labels'reach, .heap)
-                and verification.write(.heap)
-                and kill(self.histograms.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.record_effect(self.histograms.buffer(), alloc) and read(name, labels, labels'cell, labels'reach),
     {
         let lbls = clone_fields_slice<.A = A, .allocator = alloc>(labels)!;
         self.record_histogram_owned(name, value, lbls)
@@ -354,13 +340,7 @@ where
 
     pub fn wire_counter_add(*self, name: InlineBytes32, delta: u64, labels: WireFieldBatch) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name'cell, labels'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.counters.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.record_effect(self.counters.buffer(), alloc) and read(name'cell, labels'cell),
     {
         let name_s = name.to_string<.A = A, .allocator = alloc>()!;
         let lbls = clone_wire_field_batch<.A = A, .allocator = alloc>(labels)!;
@@ -369,13 +349,7 @@ where
 
     pub fn wire_gauge_set(*self, name: InlineBytes32, value: f64, labels: WireFieldBatch) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name'cell, labels'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.gauges.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.record_effect(self.gauges.buffer(), alloc) and read(name'cell, labels'cell),
     {
         let name_s = name.to_string<.A = A, .allocator = alloc>()!;
         let lbls = clone_wire_field_batch<.A = A, .allocator = alloc>(labels)!;
@@ -384,13 +358,7 @@ where
 
     pub fn wire_histogram_record(*self, name: InlineBytes32, value: f64, labels: WireFieldBatch) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name'cell, labels'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.histograms.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.record_effect(self.histograms.buffer(), alloc) and read(name'cell, labels'cell),
     {
         let name_s = name.to_string<.A = A, .allocator = alloc>()!;
         let lbls = clone_wire_field_batch<.A = A, .allocator = alloc>(labels)!;
@@ -399,15 +367,7 @@ where
 
     pub fn flush_ring(*self, ring: MetricRing) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), ring'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.counters.buffer())
-                and kill(self.gauges.buffer())
-                and kill(self.histograms.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.flush_effect(alloc) and modify(ring'cell),
     {
         let n = ring.len();
         var i: usize = 0usize;
