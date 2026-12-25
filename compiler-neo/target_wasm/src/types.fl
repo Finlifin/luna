@@ -1,9 +1,10 @@
 {-
-    Zero-niche `discrete_tag` Wasm32 handles (`Type.size_of(?Id) == 4usize`)
-    and WebAssembly Core 2.0 MVP + Bulk Memory (`0xFC`) + SIMD128 (`0xFD`)
-    `pattern enum` wire encodings.
+    Zero-niche `discrete_tag` Wasm32 handles (`Type.size_of(?Id) == 4usize`),
+    checked Wasm32 limits & natural alignment caps, and operand-shape-separated
+    WebAssembly Core 2.0 MVP + Bulk Memory (`0xFC`) + SIMD128 (`0xFD`) encodings.
 -}
 use builtin.fmt.{ByteWriter, Debug}
+use errors.WasmErr;
 use luna_base.ExtraSlice;
 use std.hash.{Hash, Hasher}
 use std.prelude.*;
@@ -88,6 +89,8 @@ pub struct WasmTypeTag {}
 
 pub struct WasmFuncTag {}
 
+pub struct WasmTableTag {}
+
 pub struct WasmLocalTag {}
 
 pub struct WasmGlobalTag {}
@@ -96,6 +99,7 @@ pub struct WasmMemoryTag {}
 
 pub typealias WasmTypeId = WasmId<WasmTypeTag>;
 pub typealias WasmFuncId = WasmId<WasmFuncTag>;
+pub typealias WasmTableId = WasmId<WasmTableTag>;
 pub typealias WasmLocalId = WasmId<WasmLocalTag>;
 pub typealias WasmGlobalId = WasmId<WasmGlobalTag>;
 pub typealias WasmMemoryId = WasmId<WasmMemoryTag>;
@@ -114,7 +118,11 @@ pub enum ValType {
     externref = 0x6F,
 }
 
-derive Clone, Copy, Eq, Debug for ValType;
+derive Clone, Copy, Debug for ValType;
+
+impl Eq for ValType {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
 
 impl ValType {
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
@@ -128,6 +136,41 @@ impl ValType {
             .f32 => "f32",
             .f64 => "f64",
             .v128 => "v128",
+            .funcref => "funcref",
+            .externref => "externref",
+        }
+    }
+}
+
+{- WebAssembly 2.0 reference types (1B zero-niche handle; prevents `ValType.i32` in tables & `ref.null`). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum RefType {
+    funcref = 0x70,
+    externref = 0x6F,
+}
+
+derive Clone, Copy, Debug for RefType;
+
+impl Eq for RefType {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+impl RefType {
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn to_val_type(self) -> ValType {
+        self match {
+            .funcref => ValType.funcref,
+            .externref => ValType.externref,
+        }
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
             .funcref => "funcref",
             .externref => "externref",
         }
@@ -161,7 +204,11 @@ pub enum SectionId {
     data_sec = 11,
 }
 
-derive Clone, Copy, Eq, Debug for SectionId;
+derive Clone, Copy, Debug for SectionId;
+
+impl Eq for SectionId {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
 
 impl SectionId {
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
@@ -180,7 +227,11 @@ pub enum ExternKind {
     global = 3,
 }
 
-derive Clone, Copy, Eq, Debug for ExternKind;
+derive Clone, Copy, Debug for ExternKind;
+
+impl Eq for ExternKind {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
 
 impl ExternKind {
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
@@ -195,12 +246,56 @@ impl ExternKind {
     }
 }
 
+pub const WASM32_MAX_MEMORY_PAGES: u32 = 65_536u32;
+
+{- Checked table / generic limits enforcing `max >= min` when bounded. -}
 pub struct Limits {
-    pub min: u32,
-    pub max: ?u32 = null,
+    min: u32,
+    max: ?u32,
 }
 
 derive Clone, Copy, Eq, Debug for Limits;
+
+impl Limits {
+    pub pure fn new(min: u32, max: ?u32) -> !WasmErr Self {
+        if max is max_val? do {
+            return error WasmErr.InvalidLimits while max_val < min;
+        }
+        Self { min: min, max: max }
+    }
+
+    pub pure fn unbounded(min: u32) -> Self = Self { min: min, max: null }
+
+    pub pure fn min(self) -> u32 = self.min;
+
+    pub pure fn max(self) -> ?u32 = self.max;
+}
+
+{- Checked Wasm32 linear memory limits enforcing `max >= min` and `<= 65_536` pages (4 GiB cap). -}
+pub struct MemoryLimits {
+    min: u32,
+    max: ?u32,
+}
+
+derive Clone, Copy, Eq, Debug for MemoryLimits;
+
+impl MemoryLimits {
+    pub pure fn new(min: u32, max: ?u32) -> !WasmErr Self {
+        return error WasmErr.InvalidLimits while min > WASM32_MAX_MEMORY_PAGES;
+        if max is max_val? do {
+            return error WasmErr.InvalidLimits while max_val < min or max_val > WASM32_MAX_MEMORY_PAGES;
+        }
+        Self { min: min, max: max }
+    }
+
+    pub pure fn unbounded(min: u32) -> !WasmErr Self = Self.new(min, null);
+
+    pub pure fn min(self) -> u32 = self.min;
+
+    pub pure fn max(self) -> ?u32 = self.max;
+
+    pub pure fn to_limits(self) -> Limits = Limits { min: self.min, max: self.max }
+}
 
 pub struct FuncType {
     pub params: ExtraSlice,
@@ -209,65 +304,160 @@ pub struct FuncType {
 
 derive Clone, Copy, Eq, Debug for FuncType;
 
-{- Exact WebAssembly Core 2.0 single-byte opcodes (MVP + 0xFC/0xFD prefix escape). -}
+{-
+    Natural alignment caps (Wasm Core 2.0 §4.4.7: `2^align <= access_bytes`).
+    Bit 6 (multi-memory flag `0x40`) is statically unrepresentable in all 5 types.
+-}
 ^attrs.layout.base_type(u8)
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
-pub enum WasmOp {
-    -- Control flow
+pub enum Align1 {
+    a1 = 0,
+}
+
+derive Clone, Copy, Debug for Align1;
+
+impl Eq for Align1 {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+impl Align1 {
+    pub pure fn log2(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn from_log2(raw: u8) -> ?Self = Self.try_from(raw);
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Align2 {
+    a1 = 0,
+    a2 = 1,
+}
+
+derive Clone, Copy, Debug for Align2;
+
+impl Eq for Align2 {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+impl Align2 {
+    pub pure fn log2(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn from_log2(raw: u8) -> ?Self = Self.try_from(raw);
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Align4 {
+    a1 = 0,
+    a2 = 1,
+    a4 = 2,
+}
+
+derive Clone, Copy, Debug for Align4;
+
+impl Eq for Align4 {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+impl Align4 {
+    pub pure fn log2(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn from_log2(raw: u8) -> ?Self = Self.try_from(raw);
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Align8 {
+    a1 = 0,
+    a2 = 1,
+    a4 = 2,
+    a8 = 3,
+}
+
+derive Clone, Copy, Debug for Align8;
+
+impl Eq for Align8 {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+impl Align8 {
+    pub pure fn log2(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn from_log2(raw: u8) -> ?Self = Self.try_from(raw);
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Align16 {
+    a1 = 0,
+    a2 = 1,
+    a4 = 2,
+    a8 = 3,
+    a16 = 4,
+}
+
+derive Clone, Copy, Debug for Align16;
+
+impl Eq for Align16 {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+impl Align16 {
+    pub pure fn log2(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn from_log2(raw: u8) -> ?Self = Self.try_from(raw);
+}
+
+{- Package-internal wire opcodes for operand-bearing instructions & prefixes (never exposed to nullary emission). -}
+const OP_BLOCK: u8 = 0x02u8;
+const OP_LOOP: u8 = 0x03u8;
+const OP_IF: u8 = 0x04u8;
+const OP_ELSE: u8 = 0x05u8;
+const OP_END: u8 = 0x0Bu8;
+const OP_BR: u8 = 0x0Cu8;
+const OP_BR_IF: u8 = 0x0Du8;
+const OP_BR_TABLE: u8 = 0x0Eu8;
+const OP_CALL: u8 = 0x10u8;
+const OP_CALL_INDIRECT: u8 = 0x11u8;
+const OP_LOCAL_GET: u8 = 0x20u8;
+const OP_LOCAL_SET: u8 = 0x21u8;
+const OP_LOCAL_TEE: u8 = 0x22u8;
+const OP_GLOBAL_GET: u8 = 0x23u8;
+const OP_GLOBAL_SET: u8 = 0x24u8;
+const OP_MEMORY_SIZE: u8 = 0x3Fu8;
+const OP_MEMORY_GROW: u8 = 0x40u8;
+const OP_I32_CONST: u8 = 0x41u8;
+const OP_I64_CONST: u8 = 0x42u8;
+const OP_F32_CONST: u8 = 0x43u8;
+const OP_F64_CONST: u8 = 0x44u8;
+const OP_REF_NULL: u8 = 0xD0u8;
+const OP_PREFIX_FC: u8 = 0xFCu8;
+const OP_PREFIX_FD: u8 = 0xFDu8;
+const SIMD_V128_CONST_CODE: u32 = 12u32;
+
+{-
+    Strictly 0-operand single-byte WebAssembly Core 2.0 instructions ONLY.
+    Operand-bearing opcodes (`call`, `br`, `local.*`, `*.load`, `*.const`,
+    `memory.size`, `memory.grow`, `block`/`loop`/`if`/`else`/`end`) and
+    multi-byte escape prefixes (`0xFC`/`0xFD`) are excluded by construction.
+-}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum WasmNullaryOp {
+    -- Control flow (0-immediate only)
     unreachable = 0x00,
     nop = 0x01,
-    block = 0x02,
-    loop_op = 0x03,
-    if_op = 0x04,
-    else_op = 0x05,
-    end = 0x0B,
-    br = 0x0C,
-    br_if = 0x0D,
-    br_table = 0x0E,
     ret = 0x0F,
-    call = 0x10,
-    call_indirect = 0x11,
 
     -- Parametric
     drop = 0x1A,
     select = 0x1B,
-
-    -- Variable access
-    local_get = 0x20,
-    local_set = 0x21,
-    local_tee = 0x22,
-    global_get = 0x23,
-    global_set = 0x24,
-
-    -- Linear memory
-    i32_load = 0x28,
-    i64_load = 0x29,
-    f32_load = 0x2A,
-    f64_load = 0x2B,
-    i32_load8_s = 0x2C,
-    i32_load8_u = 0x2D,
-    i32_load16_u = 0x2F,
-    i64_load8_u = 0x31,
-    i64_load16_u = 0x33,
-    i64_load32_u = 0x35,
-    i32_store = 0x36,
-    i64_store = 0x37,
-    f32_store = 0x38,
-    f64_store = 0x39,
-    i32_store8 = 0x3A,
-    i32_store16 = 0x3B,
-    i64_store8 = 0x3C,
-    i64_store16 = 0x3D,
-    i64_store32 = 0x3E,
-    memory_size = 0x3F,
-    memory_grow = 0x40,
-
-    -- Constants
-    i32_const = 0x41,
-    i64_const = 0x42,
-    f32_const = 0x43,
-    f64_const = 0x44,
 
     -- i32 comparisons
     i32_eqz = 0x45,
@@ -294,6 +484,22 @@ pub enum WasmOp {
     i64_le_u = 0x58,
     i64_ge_s = 0x59,
     i64_ge_u = 0x5A,
+
+    -- f32 comparisons
+    f32_eq = 0x5B,
+    f32_ne = 0x5C,
+    f32_lt = 0x5D,
+    f32_gt = 0x5E,
+    f32_le = 0x5F,
+    f32_ge = 0x60,
+
+    -- f64 comparisons
+    f64_eq = 0x61,
+    f64_ne = 0x62,
+    f64_lt = 0x63,
+    f64_gt = 0x64,
+    f64_le = 0x65,
+    f64_ge = 0x66,
 
     -- i32 arithmetic & bitops
     i32_clz = 0x67,
@@ -335,6 +541,12 @@ pub enum WasmOp {
     i64_rotl = 0x89,
     i64_rotr = 0x8A,
 
+    -- f32 arithmetic
+    f32_add = 0x92,
+    f32_sub = 0x93,
+    f32_mul = 0x94,
+    f32_div = 0x95,
+
     -- f64 arithmetic
     f64_add = 0xA0,
     f64_sub = 0xA1,
@@ -345,18 +557,102 @@ pub enum WasmOp {
     i32_wrap_i64 = 0xA7,
     i64_extend_i32_s = 0xAC,
     i64_extend_i32_u = 0xAD,
-
-    -- Multi-byte prefixes
-    prefix_fc = 0xFC,
-    prefix_fd = 0xFD,
 }
 
-derive Clone, Copy, Eq, Debug for WasmOp;
+derive Clone, Copy, Debug for WasmNullaryOp;
 
-impl WasmOp {
+impl Eq for WasmNullaryOp {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+impl WasmNullaryOp {
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
 
     pub pure fn from_code(raw: u8) -> ?Self = Self.try_from(raw);
+}
+
+{- Linear memory load/store instructions bound statically to their exact natural alignment cap. -}
+pub enum WasmMemOp {
+    i32_load(Align4),
+    i64_load(Align8),
+    f32_load(Align4),
+    f64_load(Align8),
+    i32_load8_s(Align1),
+    i32_load8_u(Align1),
+    i32_load16_s(Align2),
+    i32_load16_u(Align2),
+    i64_load8_s(Align1),
+    i64_load8_u(Align1),
+    i64_load16_s(Align2),
+    i64_load16_u(Align2),
+    i64_load32_s(Align4),
+    i64_load32_u(Align4),
+    i32_store(Align4),
+    i64_store(Align8),
+    f32_store(Align4),
+    f64_store(Align8),
+    i32_store8(Align1),
+    i32_store16(Align2),
+    i64_store8(Align1),
+    i64_store16(Align2),
+    i64_store32(Align4),
+}
+
+derive Clone, Copy, Eq, Debug for WasmMemOp;
+
+impl WasmMemOp {
+    pub pure fn code(self) -> u8 {
+        self match {
+            .i32_load(_) => 0x28u8,
+            .i64_load(_) => 0x29u8,
+            .f32_load(_) => 0x2Au8,
+            .f64_load(_) => 0x2Bu8,
+            .i32_load8_s(_) => 0x2Cu8,
+            .i32_load8_u(_) => 0x2Du8,
+            .i32_load16_s(_) => 0x2Eu8,
+            .i32_load16_u(_) => 0x2Fu8,
+            .i64_load8_s(_) => 0x30u8,
+            .i64_load8_u(_) => 0x31u8,
+            .i64_load16_s(_) => 0x32u8,
+            .i64_load16_u(_) => 0x33u8,
+            .i64_load32_s(_) => 0x34u8,
+            .i64_load32_u(_) => 0x35u8,
+            .i32_store(_) => 0x36u8,
+            .i64_store(_) => 0x37u8,
+            .f32_store(_) => 0x38u8,
+            .f64_store(_) => 0x39u8,
+            .i32_store8(_) => 0x3Au8,
+            .i32_store16(_) => 0x3Bu8,
+            .i64_store8(_) => 0x3Cu8,
+            .i64_store16(_) => 0x3Du8,
+            .i64_store32(_) => 0x3Eu8,
+        }
+    }
+
+    pub pure fn align_log2(self) -> u32 {
+        self match {
+            .i32_load(a)
+            or .f32_load(a)
+            or .i64_load32_s(a)
+            or .i64_load32_u(a)
+            or .i32_store(a)
+            or .f32_store(a)
+            or .i64_store32(a) => a.log2(),
+            .i64_load(a) or .f64_load(a) or .i64_store(a) or .f64_store(a) => a.log2(),
+            .i32_load8_s(a)
+            or .i32_load8_u(a)
+            or .i64_load8_s(a)
+            or .i64_load8_u(a)
+            or .i32_store8(a)
+            or .i64_store8(a) => a.log2(),
+            .i32_load16_s(a)
+            or .i32_load16_u(a)
+            or .i64_load16_s(a)
+            or .i64_load16_u(a)
+            or .i32_store16(a)
+            or .i64_store16(a) => a.log2(),
+        }
+    }
 }
 
 {- WebAssembly Bulk Memory sub-opcodes following `0xFC`. -}
@@ -368,29 +664,38 @@ pub enum WasmBulkOp {
     memory_fill = 11,
 }
 
-derive Clone, Copy, Eq, Debug for WasmBulkOp;
+derive Clone, Copy, Debug for WasmBulkOp;
+
+impl Eq for WasmBulkOp {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
 
 impl WasmBulkOp {
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);
 }
 
-{- WebAssembly 2.0 SIMD128 sub-opcodes following `0xFD` (LEB128-encoded). -}
+{- Strictly 0-immediate WebAssembly 2.0 SIMD128 instructions following `0xFD`. -}
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
-pub enum WasmSimdOp {
-    v128_load = 0,
-    v128_store = 11,
-    v128_const = 12,
-    i8x16_shuffle = 13,
+pub enum WasmSimdNullaryOp {
     i8x16_swizzle = 14,
     i8x16_splat = 15,
-    i8x16_extract_lane_u = 22,
+    i16x8_splat = 16,
+    i32x4_splat = 17,
+    i64x2_splat = 18,
+    f32x4_splat = 19,
+    f64x2_splat = 20,
     i8x16_eq = 35,
     i8x16_ne = 36,
+    i8x16_lt_s = 37,
     i8x16_lt_u = 38,
     i8x16_gt_s = 39,
     i8x16_gt_u = 40,
+    i8x16_le_s = 41,
+    i8x16_le_u = 42,
+    i8x16_ge_s = 43,
+    i8x16_ge_u = 44,
     v128_not = 77,
     v128_and = 78,
     v128_andnot = 79,
@@ -398,16 +703,185 @@ pub enum WasmSimdOp {
     v128_xor = 81,
     v128_bitselect = 82,
     v128_any_true = 83,
+    i8x16_all_true = 99,
     i8x16_bitmask = 100,
+    i8x16_shl = 107,
+    i8x16_shr_s = 108,
     i8x16_shr_u = 109,
     i8x16_add = 110,
     i8x16_sub = 113,
+    i8x16_min_s = 118,
     i8x16_min_u = 119,
+    i8x16_max_s = 120,
     i8x16_max_u = 121,
 }
 
-derive Clone, Copy, Eq, Debug for WasmSimdOp;
+derive Clone, Copy, Debug for WasmSimdNullaryOp;
 
-impl WasmSimdOp {
+impl Eq for WasmSimdNullaryOp {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
+
+impl WasmSimdNullaryOp {
     pub pure fn code(self) -> u32 = self'bitvec.as(u32);
 }
+
+{- WebAssembly 2.0 SIMD128 memory load/store instructions bound statically to their natural alignment cap. -}
+pub enum WasmSimdMemOp {
+    v128_load(Align16),
+    v128_load8x8_s(Align8),
+    v128_load8x8_u(Align8),
+    v128_load16x4_s(Align8),
+    v128_load16x4_u(Align8),
+    v128_load32x2_s(Align8),
+    v128_load32x2_u(Align8),
+    v128_load8_splat(Align1),
+    v128_load16_splat(Align2),
+    v128_load32_splat(Align4),
+    v128_load64_splat(Align8),
+    v128_store(Align16),
+    v128_load32_zero(Align4),
+    v128_load64_zero(Align8),
+}
+
+derive Clone, Copy, Eq, Debug for WasmSimdMemOp;
+
+impl WasmSimdMemOp {
+    pub pure fn code(self) -> u32 {
+        self match {
+            .v128_load(_) => 0u32,
+            .v128_load8x8_s(_) => 1u32,
+            .v128_load8x8_u(_) => 2u32,
+            .v128_load16x4_s(_) => 3u32,
+            .v128_load16x4_u(_) => 4u32,
+            .v128_load32x2_s(_) => 5u32,
+            .v128_load32x2_u(_) => 6u32,
+            .v128_load8_splat(_) => 7u32,
+            .v128_load16_splat(_) => 8u32,
+            .v128_load32_splat(_) => 9u32,
+            .v128_load64_splat(_) => 10u32,
+            .v128_store(_) => 11u32,
+            .v128_load32_zero(_) => 92u32,
+            .v128_load64_zero(_) => 93u32,
+        }
+    }
+
+    pub pure fn align_log2(self) -> u32 {
+        self match {
+            .v128_load(a) or .v128_store(a) => a.log2(),
+            .v128_load8x8_s(a)
+            or .v128_load8x8_u(a)
+            or .v128_load16x4_s(a)
+            or .v128_load16x4_u(a)
+            or .v128_load32x2_s(a)
+            or .v128_load32x2_u(a)
+            or .v128_load64_splat(a)
+            or .v128_load64_zero(a) => a.log2(),
+            .v128_load32_splat(a) or .v128_load32_zero(a) => a.log2(),
+            .v128_load16_splat(a) => a.log2(),
+            .v128_load8_splat(a) => a.log2(),
+        }
+    }
+}
+
+{- 16-lane `i8x16` immediate lane instructions (paired with exact `u4` lane index `0..=15`). -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum WasmSimdLane16Op {
+    i8x16_extract_lane_s = 21,
+    i8x16_extract_lane_u = 22,
+    i8x16_replace_lane = 23,
+}
+
+derive Clone, Copy, Debug for WasmSimdLane16Op;
+
+impl Eq for WasmSimdLane16Op {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
+
+impl WasmSimdLane16Op {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+}
+
+{- 8-lane `i16x8` immediate lane instructions (paired with exact `u3` lane index `0..=7`). -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum WasmSimdLane8Op {
+    i16x8_extract_lane_s = 24,
+    i16x8_extract_lane_u = 25,
+    i16x8_replace_lane = 26,
+}
+
+derive Clone, Copy, Debug for WasmSimdLane8Op;
+
+impl Eq for WasmSimdLane8Op {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
+
+impl WasmSimdLane8Op {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+}
+
+{- 4-lane `i32x4`/`f32x4` immediate lane instructions (paired with exact `u2` lane index `0..=3`). -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum WasmSimdLane4Op {
+    i32x4_extract_lane = 27,
+    i32x4_replace_lane = 28,
+    f32x4_extract_lane = 31,
+    f32x4_replace_lane = 32,
+}
+
+derive Clone, Copy, Debug for WasmSimdLane4Op;
+
+impl Eq for WasmSimdLane4Op {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
+
+impl WasmSimdLane4Op {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+}
+
+{- 2-lane `i64x2`/`f64x2` immediate lane instructions (paired with exact `u1` lane index `0..=1`). -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum WasmSimdLane2Op {
+    i64x2_extract_lane = 29,
+    i64x2_replace_lane = 30,
+    f64x2_extract_lane = 33,
+    f64x2_replace_lane = 34,
+}
+
+derive Clone, Copy, Debug for WasmSimdLane2Op;
+
+impl Eq for WasmSimdLane2Op {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
+
+impl WasmSimdLane2Op {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+}
+
+{- SIMD128 shuffle instruction (`i8x16.shuffle`, paired with `ShuffleLanes = Array<u5, 16usize>`). -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum WasmSimdShuffleOp {
+    i8x16_shuffle = 13,
+}
+
+derive Clone, Copy, Debug for WasmSimdShuffleOp;
+
+impl Eq for WasmSimdShuffleOp {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u32) == other.*'bitvec.as(u32);
+}
+
+impl WasmSimdShuffleOp {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+}
+
+pub typealias ShuffleLanes = Array<u5, 16usize>;

@@ -4,9 +4,19 @@
     Tier-1 Plugin sandbox, WAT S-expression Display, and `ArenaAllocator` tests.
 -}
 use display.{WasmModuleDisplay, dump_wasm_module}
-use encode.WasmFuncBody;
+use encode.{BlockGuard, ElseGuard, IfGuard, LoopGuard, WasmFuncBody}
 use errors.WasmErr;
-use leb128.{decode_sleb32, decode_sleb64, decode_uleb32, encode_sleb32, encode_sleb64, encode_uleb32}
+use leb128.{
+    decode_sleb32,
+    decode_sleb33,
+    decode_sleb64,
+    decode_uleb32,
+    encode_sleb32,
+    encode_sleb33_u32,
+    encode_sleb64,
+    encode_uleb32,
+    try_checked_u32_len,
+}
 use lower_flow.{WasmLowerConfig, lower_flow_to_wasm}
 use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PurityTier, SymId, str_as_bytes}
 use luna_flow_ir.{
@@ -32,20 +42,49 @@ use luna_pipeline.{
     ProductPayloadKind,
 }
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
-use module.{WasmImportDesc, WasmModule, verify_wasm_binary_header}
+use module.{WasmExportTarget, WasmGlobalInit, WasmImportDesc, WasmModule, verify_wasm_binary_header}
 use std.mem.ArenaAllocator;
 use std.prelude.*;
 use types.{
+    Align1,
+    Align16,
+    Align2,
+    Align4,
+    Align8,
+    BlockType,
     ExternKind,
     Limits,
+    MemoryLimits,
+    OP_BLOCK,
+    OP_BR_IF,
+    OP_BR_TABLE,
+    OP_ELSE,
+    OP_GLOBAL_GET,
+    OP_GLOBAL_SET,
+    OP_I32_CONST,
+    OP_IF,
+    OP_LOOP,
+    OP_PREFIX_FC,
+    OP_PREFIX_FD,
+    RefType,
     SectionId,
+    ShuffleLanes,
     ValType,
+    WASM32_MAX_MEMORY_PAGES,
     WasmFuncId,
     WasmGlobalId,
     WasmLocalId,
+    WasmMemOp,
     WasmMemoryId,
-    WasmOp,
-    WasmSimdOp,
+    WasmNullaryOp,
+    WasmSimdLane16Op,
+    WasmSimdLane2Op,
+    WasmSimdLane4Op,
+    WasmSimdLane8Op,
+    WasmSimdMemOp,
+    WasmSimdNullaryOp,
+    WasmSimdShuffleOp,
+    WasmTableId,
     WasmTypeId,
 }
 
@@ -119,18 +158,27 @@ test wasm_zero_niche_handles {
     std.panic.assert_eq(Type.size_of(?WasmGlobalId), 4usize);
     std.panic.assert_eq(Type.size_of(WasmMemoryId), 4usize);
     std.panic.assert_eq(Type.size_of(?WasmMemoryId), 4usize);
+    std.panic.assert_eq(Type.size_of(WasmTableId), 4usize);
+    std.panic.assert_eq(Type.size_of(?WasmTableId), 4usize);
     std.panic.assert(WasmFuncId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert(WasmFuncId.new(0x8000_0000u32).is_some());
+    std.panic.assert(WasmTableId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert_eq(WasmLocalId.new(42u32).unwrap().index(), 42usize);
 
     std.panic.assert_eq(Type.size_of(ValType), 1usize);
     std.panic.assert_eq(Type.size_of(?ValType), 1usize);
+    std.panic.assert_eq(Type.size_of(RefType), 1usize);
+    std.panic.assert_eq(Type.size_of(?RefType), 1usize);
     std.panic.assert_eq(Type.size_of(SectionId), 1usize);
     std.panic.assert_eq(Type.size_of(?SectionId), 1usize);
     std.panic.assert_eq(Type.size_of(ExternKind), 1usize);
     std.panic.assert_eq(Type.size_of(?ExternKind), 1usize);
-    std.panic.assert_eq(Type.size_of(WasmOp), 1usize);
-    std.panic.assert_eq(Type.size_of(?WasmOp), 1usize);
+    std.panic.assert_eq(Type.size_of(WasmNullaryOp), 1usize);
+    std.panic.assert_eq(Type.size_of(?WasmNullaryOp), 1usize);
+    std.panic.assert_eq(Type.size_of(Align1), 1usize);
+    std.panic.assert_eq(Type.size_of(?Align1), 1usize);
+    std.panic.assert_eq(Type.size_of(Align16), 1usize);
+    std.panic.assert_eq(Type.size_of(?Align16), 1usize);
 }
 
 test leb128_exact_vectors {
@@ -223,7 +271,7 @@ test wasm_mvp_bulk_simd_encoding {
     -- MVP: local.get 0 (0x20 0x00), i64.const 42 (0x42 0x2A), i64.add (0x7C)
     body.local_get(p0);
     body.i64_const(42i64);
-    body.op(WasmOp.i64_add);
+    body.op(WasmNullaryOp.i64_add);
     assert_bytes_eq(body.code_bytes(), [0x20u8, 0x00u8, 0x42u8, 0x2Au8, 0x7Cu8].as_slice());
 
     -- Bulk Memory: memory.copy 0 0 (0xFC 0x0A 0x00 0x00) + memory.fill 0 (0xFC 0x0B 0x00)
@@ -234,12 +282,12 @@ test wasm_mvp_bulk_simd_encoding {
 
     -- SIMD128: v128.load(0,0), i8x16.swizzle, i8x16.splat, i8x16.eq, i8x16.bitmask, i8x16.max_u
     var simd = WasmFuncBody.new(0u32);
-    simd.simd_mem(WasmSimdOp.v128_load, 0u32, 0u32);
-    simd.simd_op(WasmSimdOp.i8x16_swizzle);
-    simd.simd_op(WasmSimdOp.i8x16_splat);
-    simd.simd_op(WasmSimdOp.i8x16_eq);
-    simd.simd_op(WasmSimdOp.i8x16_bitmask);
-    simd.simd_op(WasmSimdOp.i8x16_max_u);
+    simd.simd_mem(WasmSimdMemOp.v128_load(Align16.a1), 0u32);
+    simd.simd_op(WasmSimdNullaryOp.i8x16_swizzle);
+    simd.simd_op(WasmSimdNullaryOp.i8x16_splat);
+    simd.simd_op(WasmSimdNullaryOp.i8x16_eq);
+    simd.simd_op(WasmSimdNullaryOp.i8x16_bitmask);
+    simd.simd_op(WasmSimdNullaryOp.i8x16_max_u);
     assert_bytes_eq(
         simd.code_bytes(),
         [
@@ -265,19 +313,22 @@ test wasm_mvp_bulk_simd_encoding {
 test wasm_module_binary_and_display {
     var m = WasmModule.new();
     let tid = m.add_type([ValType.i64].as_slice(), [ValType.i64].as_slice()).unwrap();
-    let mid = m.add_memory(Limits { min: 1u32, max: 4u32 }).unwrap();
-    let _gid = m.add_global(ValType.i32, true, 1024i64).unwrap();
+    let mid = m.add_memory(MemoryLimits.new(1u32, 4u32).unwrap()).unwrap();
+    let _gid = m.add_global(true, WasmGlobalInit.i32(1024i32)).unwrap();
 
     var body = WasmFuncBody.new(1u32);
     let _tmp = body.alloc_local(ValType.i64).unwrap();
+    let _tmp2 = body.alloc_local(ValType.i64).unwrap();
+    std.panic.assert_eq(body.local_runs_slice().len(), 1usize);
+    std.panic.assert_eq(body.local_runs_slice()[0usize].count.*, 2u32);
     body.local_get(WasmLocalId.new(0u32).unwrap());
     body.i64_const(7i64);
-    body.op(WasmOp.i64_add);
+    body.op(WasmNullaryOp.i64_add);
     let fid = m.add_func(tid, body).unwrap();
 
-    m.add_export("memory", ExternKind.memory, mid.raw_u32()).unwrap();
-    m.add_export("add7", ExternKind.func, fid.raw_u32()).unwrap();
-    m.add_data(mid.raw_u32(), 0i32, [0x46u8, 0x4Cu8].as_slice()).unwrap();
+    m.add_export("memory", WasmExportTarget.memory(mid)).unwrap();
+    m.add_export("add7", WasmExportTarget.func(fid)).unwrap();
+    m.add_data(mid, 0i32, [0x46u8, 0x4Cu8].as_slice()).unwrap();
     m.add_custom_section("flurry.meta", [0x01u8, 0x02u8].as_slice()).unwrap();
 
     m.validate_tier1_sandbox().unwrap();
@@ -587,12 +638,12 @@ test flow_to_wasm_structured_gamma_theta_simd_e2e {
     let fn_body = out.module.code_at(0usize).unwrap();
     std.panic.assert(fn_body.total_locals.* >= 6u32);
     let code = fn_body.code_bytes();
-    std.panic.assert(contains_byte(code, WasmOp.if_op.code()));
-    std.panic.assert(contains_byte(code, WasmOp.else_op.code()));
-    std.panic.assert(contains_byte(code, WasmOp.block.code()));
-    std.panic.assert(contains_byte(code, WasmOp.loop_op.code()));
-    std.panic.assert(contains_byte(code, WasmOp.br_if.code()));
-    std.panic.assert(contains_byte(code, WasmOp.prefix_fd.code()));
+    std.panic.assert(contains_byte(code, OP_IF));
+    std.panic.assert(contains_byte(code, OP_ELSE));
+    std.panic.assert(contains_byte(code, OP_BLOCK));
+    std.panic.assert(contains_byte(code, OP_LOOP));
+    std.panic.assert(contains_byte(code, OP_BR_IF));
+    std.panic.assert(contains_byte(code, OP_PREFIX_FD));
 
     -- Verify `.flprod` ProductPayload.wasm_module carries valid `\0asm\x01\0\0\0` bytes
     if out.product.payload.ref is .wasm_module { bytes } do {
@@ -631,7 +682,7 @@ test wasm_arena_allocator {
     let fid = m.add_func(tid, body)! {
         _ => std.panic.panic("arena add_func failed"),
     }
-    m.add_export("answer", ExternKind.func, fid.raw_u32())! {
+    m.add_export("answer", WasmExportTarget.func(fid))! {
         _ => std.panic.panic("arena add_export failed"),
     }
     let bin = m.emit_binary()! {
@@ -875,15 +926,15 @@ test flow_to_wasm_canonical_subops_ptr_elem_and_bit_slice {
     }
     let out = lower_flow_to_wasm(g.ref, cfg).unwrap();
     let code = out.module.code_at(0usize).unwrap().code_bytes();
-    std.panic.assert(contains_byte(code, WasmOp.i64_mul.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_rotl.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_popcnt.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_shr_u.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_and.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_xor.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_ne.code()));
-    std.panic.assert(contains_byte(code, WasmOp.select.code()));
-    std.panic.assert(not contains_byte(code, WasmOp.i32_wrap_i64.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_mul.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_rotl.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_popcnt.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_shr_u.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_and.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_xor.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_ne.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.select.code()));
+    std.panic.assert(not contains_byte(code, WasmNullaryOp.i32_wrap_i64.code()));
 }
 
 fn make_wasm_switch_arm(
@@ -1138,14 +1189,14 @@ test wave3_wasm_gamma_switch_dense_sparse_and_stack_slot_loop {
     }
     let out = lower_flow_to_wasm(g.ref, cfg).unwrap();
     let code = out.module.code_at(0usize).unwrap().code_bytes();
-    std.panic.assert(contains_byte(code, WasmOp.i64_store16.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_load16_u.code()));
-    std.panic.assert(contains_byte(code, WasmOp.prefix_fc.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_ge_u.code()));
-    std.panic.assert(contains_byte(code, WasmOp.br_table.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_eq.code()));
-    std.panic.assert(contains_byte(code, WasmOp.if_op.code()));
-    std.panic.assert(contains_byte(code, WasmOp.unreachable.code()));
+    std.panic.assert(contains_byte(code, WasmMemOp.i64_store16(Align2.a2).code()));
+    std.panic.assert(contains_byte(code, WasmMemOp.i64_load16_u(Align2.a2).code()));
+    std.panic.assert(contains_byte(code, OP_PREFIX_FC));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_ge_u.code()));
+    std.panic.assert(contains_byte(code, OP_BR_TABLE));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_eq.code()));
+    std.panic.assert(contains_byte(code, OP_IF));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.unreachable.code()));
 }
 
 test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
@@ -1488,15 +1539,15 @@ test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
     }
     let out = lower_flow_to_wasm(g.ref, cfg).unwrap();
     let code = out.module.code_at(0usize).unwrap().code_bytes();
-    std.panic.assert(contains_byte(code, WasmOp.global_get.code()));
-    std.panic.assert(contains_byte(code, WasmOp.global_set.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_le_u.code()));
-    std.panic.assert(contains_byte(code, WasmOp.prefix_fd.code()));
-    std.panic.assert(contains_byte(code, WasmSimdOp.v128_andnot.code().as(u8)));
-    std.panic.assert(contains_byte(code, WasmSimdOp.i8x16_shr_u.code().as(u8)));
-    std.panic.assert(contains_byte(code, WasmSimdOp.v128_bitselect.code().as(u8)));
-    std.panic.assert(contains_byte(code, WasmSimdOp.i8x16_extract_lane_u.code().as(u8)));
-    std.panic.assert(contains_byte(code, WasmOp.ret.code()));
+    std.panic.assert(contains_byte(code, OP_GLOBAL_GET));
+    std.panic.assert(contains_byte(code, OP_GLOBAL_SET));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_le_u.code()));
+    std.panic.assert(contains_byte(code, OP_PREFIX_FD));
+    std.panic.assert(contains_byte(code, WasmSimdNullaryOp.v128_andnot.code().as(u8)));
+    std.panic.assert(contains_byte(code, WasmSimdNullaryOp.i8x16_shr_u.code().as(u8)));
+    std.panic.assert(contains_byte(code, WasmSimdNullaryOp.v128_bitselect.code().as(u8)));
+    std.panic.assert(contains_byte(code, WasmSimdLane16Op.i8x16_extract_lane_u.code().as(u8)));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.ret.code()));
 }
 
 test wasm_wide_error_wrapper_copies_active_payload_in_full_result_slot {
@@ -1505,39 +1556,77 @@ test wasm_wide_error_wrapper_copies_active_payload_in_full_result_slot {
     let ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
     let src = g.alloc_region_arg_val().unwrap();
     var row = FlowRegionRow {
-        kind: .fn_region, purity_bound: .p4, owner_node: null, parent: null,
-        args: g.push_extra_words([src.raw_u32()].as_slice()), results: ExtraSlice.EMPTY,
-        state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+        kind: .fn_region,
+        purity_bound: .p4,
+        owner_node: null,
+        parent: null,
+        args: g.push_extra_words([src.raw_u32()].as_slice()),
+        results: ExtraSlice.EMPTY,
+        state_in: ExtraSlice.EMPTY,
+        state_out: ExtraSlice.EMPTY,
+        nodes: ExtraSlice.EMPTY,
     }
     let root = g.append_region(row);
     g.root_region = root;
     let cold = FlowNodeColdRow {
-        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
     }
-    let wrap = g.append_node(FlowNodeHotRow {
-        op: .err_wrap, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
-        data: g.encode_packet([src].as_slice(), Slice<StateChainId>.empty(), [ty].as_slice(),
-            Slice<StateChainId>.empty(), [1u32, 17u32, 48u32].as_slice()),
-    }, cold, RuntimeEnvId.empty);
+    let wrap =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .err_wrap,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g
+                        .encode_packet(
+                            [src].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [1u32, 17u32, 48u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
     let result = FlowValId.out_at(wrap.raw_u32()).unwrap();
     row.nodes = g.push_extra_words([wrap.raw_u32()].as_slice());
     row.results = g.push_extra_words([result.raw_u32()].as_slice());
-    g.try_update_region_row(root, row)! { _ => std.panic.panic("update root failed"), }
-    let out = lower_flow_to_wasm(g.ref, WasmLowerConfig {
-        key: make_wasm_cgu_key(), hydrate_group: HydrateGroupId.primary,
-        export_name: "err_variant", enable_simd128: true, tier1_plugin: true,
-    }).unwrap();
+    g.try_update_region_row(root, row)! {
+        _ => std.panic.panic("update root failed"),
+    }
+    let out =
+        lower_flow_to_wasm(
+            g.ref,
+            WasmLowerConfig {
+                key: make_wasm_cgu_key(),
+                hydrate_group: HydrateGroupId.primary,
+                export_name: "err_variant",
+                enable_simd128: true,
+                tier1_plugin: true,
+            },
+        )
+            .unwrap();
     let code = out.module.code_at(0usize).unwrap().code_bytes();
     var frame = false;
     var copy = false;
     for i in 0usize..code.len() {
-        continue while code[i].* != WasmOp.i32_const.code() or i + 2usize >= code.len();
-        if code[i + 1usize].* == 48u8 and code[i + 2usize].* == WasmOp.i32_sub.code() {
+        continue while code[i].* != OP_I32_CONST or i + 2usize >= code.len();
+        if code[i + 1usize].* == 48u8 and code[i + 2usize].* == WasmNullaryOp.i32_sub.code() {
             frame = true;
         }
-        if i + 5usize < code.len() and code[i + 1usize].* == 17u8
-            and code[i + 2usize].* == 0xFCu8 and code[i + 3usize].* == 10u8
-            and code[i + 4usize].* == 0u8 and code[i + 5usize].* == 0u8
+        if
+            i + 5usize < code.len()
+                and code[i + 1usize].* == 17u8
+                and code[i + 2usize].* == 0xFCu8
+                and code[i + 3usize].* == 10u8
+                and code[i + 4usize].* == 0u8
+                and code[i + 5usize].* == 0u8
         {
             copy = true;
         }
@@ -1786,9 +1875,628 @@ test wave4_wasm_region_out_and_mulhi_27_to_30 {
     }
     let out = lower_flow_to_wasm(g.ref, cfg).unwrap();
     let code = out.module.code_at(0usize).unwrap().code_bytes();
-    std.panic.assert(contains_byte(code, WasmOp.i64_mul.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_shr_u.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_shr_s.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i64_extend_i32_s.code()));
-    std.panic.assert(contains_byte(code, WasmOp.i32_wrap_i64.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_mul.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_shr_u.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_shr_s.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_extend_i32_s.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i32_wrap_i64.code()));
+}
+
+test wasm_sleb33_blocktype_no_collision {
+    var buf = Vec<u8>.new();
+
+    -- 0 -> [0x00]
+    encode_sleb33_u32(buf.ref, 0u32);
+    assert_bytes_eq(buf.as_slice(), [0x00u8].as_slice());
+    let (d0, p0) = decode_sleb33(buf.as_slice(), 0usize).unwrap();
+    std.panic.assert_eq(d0, 0i64);
+    std.panic.assert_eq(p0, 1usize);
+
+    -- 63 -> [0x3F]
+    buf.clear();
+    encode_sleb33_u32(buf.ref, 63u32);
+    assert_bytes_eq(buf.as_slice(), [0x3Fu8].as_slice());
+    let (d63, _) = decode_sleb33(buf.as_slice(), 0usize).unwrap();
+    std.panic.assert_eq(d63, 63i64);
+
+    -- 64 -> [0xC0, 0x00] (MUST NOT collide with 0x40 empty blocktype!)
+    buf.clear();
+    encode_sleb33_u32(buf.ref, 64u32);
+    assert_bytes_eq(buf.as_slice(), [0xC0u8, 0x00u8].as_slice());
+    let (d64, p64) = decode_sleb33(buf.as_slice(), 0usize).unwrap();
+    std.panic.assert_eq(d64, 64i64);
+    std.panic.assert_eq(p64, 2usize);
+
+    -- 127 -> [0xFF, 0x00] (MUST NOT collide with 0x7F ValType.i32!)
+    buf.clear();
+    encode_sleb33_u32(buf.ref, 127u32);
+    assert_bytes_eq(buf.as_slice(), [0xFFu8, 0x00u8].as_slice());
+    let (d127, _) = decode_sleb33(buf.as_slice(), 0usize).unwrap();
+    std.panic.assert_eq(d127, 127i64);
+
+    -- 0x8000_0000 (2^31) -> [0x80, 0x80, 0x80, 0x80, 0x08] (positive s33, NOT negative sleb32 0x78!)
+    buf.clear();
+    encode_sleb33_u32(buf.ref, 0x8000_0000u32);
+    assert_bytes_eq(buf.as_slice(), [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x08u8].as_slice());
+    let (d2p31, p2p31) = decode_sleb33(buf.as_slice(), 0usize).unwrap();
+    std.panic.assert_eq(d2p31, 2147483648i64);
+    std.panic.assert_eq(p2p31, 5usize);
+
+    -- 0xFFFF_FFFE (max valid WasmTypeId) -> [0xFE, 0xFF, 0xFF, 0xFF, 0x0F]
+    buf.clear();
+    encode_sleb33_u32(buf.ref, 0xFFFF_FFFEu32);
+    assert_bytes_eq(buf.as_slice(), [0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8].as_slice());
+    let (dmax, _) = decode_sleb33(buf.as_slice(), 0usize).unwrap();
+    std.panic.assert_eq(dmax, 4294967294i64);
+
+    -- Emit `block (type 0x8000_0000)` through `WasmFuncBody` and verify wire bytes
+    var body = WasmFuncBody.new(0u32);
+    let hi_tid = WasmTypeId.new(0x8000_0000u32).unwrap();
+    let blk = body.block(BlockType.type_idx(hi_tid))! {
+        _ => std.panic.panic("block failed"),
+    }
+    body.end_block(blk).unwrap();
+    assert_bytes_eq(body.code_bytes(), [0x02u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x08u8, 0x0Bu8].as_slice());
+
+    -- `decode_sleb33` rejects invalid 5th-byte upper bits (0x20 has bit 5 set != bit 4)
+    let bad_s33 = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x20u8];
+    var caught_s33_ovf = false;
+    let (_, _) = decode_sleb33(bad_s33.as_slice(), 0usize)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.Leb128Overflow);
+            caught_s33_ovf = true;
+            (0i64, 0usize)
+        },
+    }
+    std.panic.assert(caught_s33_ovf);
+
+    -- `try_checked_u32_len` accepts u32.MAX and rejects u32.MAX + 1 with `ModuleTooLarge`
+    std.panic.assert_eq(try_checked_u32_len(u32.MAX.as(usize)).unwrap(), u32.MAX);
+    var caught_len_ovf = false;
+    let _ = try_checked_u32_len(u32.MAX.as(usize) + 1usize)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.ModuleTooLarge);
+            caught_len_ovf = true;
+            0u32
+        },
+    }
+    std.panic.assert(caught_len_ovf);
+}
+
+test wasm_dedicated_memory_float_ref_and_table_ops {
+    var body = WasmFuncBody.new(0u32);
+    let mem0 = WasmMemoryId.new(0u32).unwrap();
+    let mem2 = WasmMemoryId.new(2u32).unwrap();
+    let tid0 = WasmTypeId.new(0u32).unwrap();
+    let tbl1 = WasmTableId.new(1u32).unwrap();
+
+    -- memory.size 0 -> [0x3F, 0x00]; memory.grow 2 -> [0x40, 0x02]
+    body.memory_size(mem0);
+    body.memory_grow(mem2);
+
+    -- f32.const 1.0f32 (0x3F80_0000 LE)
+    body.f32_const(0x3F80_0000u32);
+
+    -- f64.const 1.0f64 (0x3FF0_0000_0000_0000 LE)
+    body.f64_const(0x3FF0_0000_0000_0000u64);
+
+    -- ref.null funcref (0xD0 0x70), ref.null externref (0xD0 0x6F)
+    body.ref_null(RefType.funcref);
+    body.ref_null(RefType.externref);
+
+    -- call_indirect (type 0, table 1) -> [0x11, 0x00, 0x01]
+    body.call_indirect(tid0, tbl1);
+
+    assert_bytes_eq(
+        body.code_bytes(),
+        [
+            0x3Fu8,
+            0x00u8,
+            0x40u8,
+            0x02u8,
+            0x43u8,
+            0x00u8,
+            0x00u8,
+            0x80u8,
+            0x3Fu8,
+            0x44u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0xF0u8,
+            0x3Fu8,
+            0xD0u8,
+            0x70u8,
+            0xD0u8,
+            0x6Fu8,
+            0x11u8,
+            0x00u8,
+            0x01u8,
+        ]
+            .as_slice(),
+    );
+}
+
+test wasm_natural_align_and_exact_simd_lanes {
+    -- Natural alignment enums reject values exceeding 2^align <= access_bytes
+    std.panic.assert_eq(Align1.a1.log2(), 0u32);
+    std.panic.assert(Align1.from_log2(1u8).is_none());
+    std.panic.assert_eq(Align2.a2.log2(), 1u32);
+    std.panic.assert(Align2.from_log2(2u8).is_none());
+    std.panic.assert_eq(Align4.a4.log2(), 2u32);
+    std.panic.assert(Align4.from_log2(3u8).is_none());
+    std.panic.assert_eq(Align8.a8.log2(), 3u32);
+    std.panic.assert(Align8.from_log2(4u8).is_none());
+    std.panic.assert_eq(Align16.a16.log2(), 4u32);
+    std.panic.assert(Align16.from_log2(5u8).is_none());
+    std.panic.assert(Align16.from_log2(64u8).is_none()); -- bit 6 multi-memory flag unrepresentable
+
+    var body = WasmFuncBody.new(0u32);
+    body.mem_op(WasmMemOp.i32_load8_u(Align1.a1), 4u32);
+    body.mem_op(WasmMemOp.i64_load16_u(Align2.a2), 8u32);
+    body.mem_op(WasmMemOp.i32_store(Align4.a4), 12u32);
+    body.mem_op(WasmMemOp.i64_store(Align8.a8), 16u32);
+    body.simd_mem(WasmSimdMemOp.v128_store(Align16.a16), 32u32);
+
+    -- Exact-width SIMD lanes: u4 (0..15), u3 (0..7), u2 (0..3), u1 (0..1), ShuffleLanes (16 x u5)
+    body.simd_lane16(WasmSimdLane16Op.i8x16_extract_lane_u, 15u4);
+    body.simd_lane8(WasmSimdLane8Op.i16x8_extract_lane_s, 7u3);
+    body.simd_lane4(WasmSimdLane4Op.i32x4_replace_lane, 3u2);
+    body.simd_lane2(WasmSimdLane2Op.f64x2_extract_lane, 1u1);
+
+    let shuf: ShuffleLanes =
+        [0u5, 1u5, 2u5, 3u5, 4u5, 5u5, 6u5, 7u5, 16u5, 17u5, 18u5, 19u5, 20u5, 21u5, 22u5, 31u5];
+    body.simd_shuffle(WasmSimdShuffleOp.i8x16_shuffle, shuf);
+
+    let vconst = Array<u8, 16usize>.from_repeat(0xAAu8);
+    body.simd_v128_const(vconst);
+
+    let bytes = body.code_bytes();
+
+    -- Verify exact wire sequence for the first 5 memory ops + 4 lane ops
+    assert_bytes_eq(
+        bytes.slice(0usize, 28usize).unwrap(),
+        [
+            0x2Du8,
+            0x00u8,
+            0x04u8, -- i32.load8_u align=0 offset=4
+            0x33u8,
+            0x01u8,
+            0x08u8, -- i64.load16_u align=1 offset=8
+            0x36u8,
+            0x02u8,
+            0x0Cu8, -- i32.store align=2 offset=12
+            0x37u8,
+            0x03u8,
+            0x10u8, -- i64.store align=3 offset=16
+            0xFDu8,
+            0x0Bu8,
+            0x04u8,
+            0x20u8, -- v128.store align=4 offset=32
+            0xFDu8,
+            0x16u8,
+            0x0Fu8, -- i8x16.extract_lane_u 15
+            0xFDu8,
+            0x18u8,
+            0x07u8, -- i16x8.extract_lane_s 7
+            0xFDu8,
+            0x1Cu8,
+            0x03u8, -- i32x4.replace_lane 3
+            0xFDu8,
+            0x21u8,
+            0x01u8, -- f64x2.extract_lane 1
+        ]
+            .as_slice(),
+    );
+
+    -- Verify shuffle header `0xFD 0x0D` + 16 lanes (0..7, 16..22, 31)
+    std.panic.assert_eq(bytes[28usize].*, 0xFDu8);
+    std.panic.assert_eq(bytes[29usize].*, 13u8);
+    std.panic.assert_eq(bytes[30usize].*, 0u8);
+    std.panic.assert_eq(bytes[45usize].*, 31u8);
+
+    -- Verify v128.const header `0xFD 0x0C` + 16 x 0xAA
+    std.panic.assert_eq(bytes[46usize].*, 0xFDu8);
+    std.panic.assert_eq(bytes[47usize].*, 12u8);
+    std.panic.assert_eq(bytes[48usize].*, 0xAAu8);
+    std.panic.assert_eq(bytes[63usize].*, 0xAAu8);
+    std.panic.assert_eq(bytes.len(), 64usize);
+}
+
+test wasm_linear_control_guards_depth_and_unclosed_rejection {
+    var body = WasmFuncBody.new(0u32);
+
+    -- At depth 0, `br 0` targets implicit function label (valid), `br 1` is out of range!
+    body.br(0u32).unwrap();
+    var caught_br0 = false;
+    body.br(1u32)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidBranchDepth);
+            caught_br0 = true;
+        },
+    }
+    std.panic.assert(caught_br0);
+
+    -- Nested block -> loop -> if -> else with valid branch depths
+    let blk: BlockGuard = body.block(BlockType.empty)! {
+        _ => std.panic.panic("block failed"),
+    }
+    std.panic.assert_eq(body.control_depth(), 1u32);
+    let lp: LoopGuard = body.loop_start(BlockType.empty)! {
+        _ => {
+            blk.abort();
+            std.panic.panic("loop failed")
+        },
+    }
+    std.panic.assert_eq(body.control_depth(), 2u32);
+    body.i32_const(1i32);
+    let if_g: IfGuard = body.if_start(BlockType.empty)! {
+        _ => {
+            lp.abort();
+            blk.abort();
+            std.panic.panic("if failed")
+        },
+    }
+    std.panic.assert_eq(body.control_depth(), 3u32);
+
+    -- Depth 3 is valid (`<= 3`), depth 4 must be rejected for br / br_if / br_table
+    body.br_if(3u32).unwrap();
+    var caught_br_if = false;
+    body.br_if(4u32)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidBranchDepth);
+            caught_br_if = true;
+        },
+    }
+    std.panic.assert(caught_br_if);
+
+    var caught_br_table_target = false;
+    body.br_table([0u32, 4u32].as_slice(), 1u32)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidBranchDepth);
+            caught_br_table_target = true;
+        },
+    }
+    std.panic.assert(caught_br_table_target);
+
+    var caught_br_table_default = false;
+    body.br_table([0u32, 2u32].as_slice(), 4u32)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidBranchDepth);
+            caught_br_table_default = true;
+        },
+    }
+    std.panic.assert(caught_br_table_default);
+
+    body.br_table([0u32, 2u32].as_slice(), 3u32).unwrap();
+
+    let else_g: ElseGuard = body.else_branch(if_g)! {
+        _ => {
+            lp.abort();
+            blk.abort();
+            std.panic.panic("else failed")
+        },
+    }
+    std.panic.assert_eq(body.control_depth(), 3u32);
+    body.op(WasmNullaryOp.nop);
+    body.end_else(else_g).unwrap();
+    std.panic.assert_eq(body.control_depth(), 2u32);
+    body.end_loop(lp).unwrap();
+    std.panic.assert_eq(body.control_depth(), 1u32);
+    body.end_block(blk).unwrap();
+    std.panic.assert_eq(body.control_depth(), 0u32);
+
+    -- Closed body serializes cleanly
+    var encoded = Vec<u8>.new();
+    body.encode_code_entry(encoded.ref).unwrap();
+    std.panic.assert(encoded.len() > 0usize);
+
+    -- Unclosed block (abandoned guard leaves depth == 1) MUST be rejected by `try_encode_code_entry` & `add_func`
+    var unclosed = WasmFuncBody.new(0u32);
+    let leaked = unclosed.block(BlockType.empty)! {
+        _ => std.panic.panic("block failed"),
+    }
+    leaked.abort();
+    std.panic.assert_eq(unclosed.control_depth(), 1u32);
+    var caught_encode = false;
+    unclosed.encode_code_entry(encoded.ref)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidControlNesting);
+            caught_encode = true;
+        },
+    }
+    std.panic.assert(caught_encode);
+
+    var m = WasmModule.new();
+    let tid = m.add_type(Slice<ValType>.empty(), Slice<ValType>.empty()).unwrap();
+    var caught_add_func = false;
+    let _ = m.add_func(tid, unclosed)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidControlNesting);
+            caught_add_func = true;
+            WasmFuncId.new(0u32).unwrap()
+        },
+    }
+    std.panic.assert(caught_add_func);
+
+    -- Out-of-order closing (trying to close outer block while inner if is open) MUST be rejected
+    var bad_order = WasmFuncBody.new(0u32);
+    let outer = bad_order.block(BlockType.empty)! {
+        _ => std.panic.panic("block failed"),
+    }
+    bad_order.i32_const(1i32);
+    let inner = bad_order.if_start(BlockType.empty)! {
+        _ => {
+            outer.abort();
+            std.panic.panic("if failed")
+        },
+    }
+    var caught_order = false;
+    bad_order.end_block(outer)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidControlNesting);
+            caught_order = true;
+        },
+    }
+    inner.abort();
+    std.panic.assert(caught_order);
+}
+
+test wasm_limits_and_memory_limits_validation {
+    -- Valid Limits & MemoryLimits
+    let lim = Limits.new(2u32, 10u32).unwrap();
+    std.panic.assert_eq(lim.min(), 2u32);
+    std.panic.assert_eq(lim.max(), 10u32);
+
+    let mlim_max = MemoryLimits.new(1u32, WASM32_MAX_MEMORY_PAGES).unwrap();
+    std.panic.assert_eq(mlim_max.min(), 1u32);
+    std.panic.assert_eq(mlim_max.max(), 65_536u32);
+
+    let mlim_exact = MemoryLimits.unbounded(WASM32_MAX_MEMORY_PAGES).unwrap();
+    std.panic.assert_eq(mlim_exact.min(), 65_536u32);
+
+    -- Limits: max < min rejected
+    var caught_lim = false;
+    let _ = Limits.new(5u32, 4u32)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidLimits);
+            caught_lim = true;
+            Limits.unbounded(0u32)
+        },
+    }
+    std.panic.assert(caught_lim);
+
+    -- MemoryLimits: max < min rejected
+    var caught_mlim_order = false;
+    let _ = MemoryLimits.new(4u32, 2u32)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidLimits);
+            caught_mlim_order = true;
+            MemoryLimits.unbounded(0u32).unwrap()
+        },
+    }
+    std.panic.assert(caught_mlim_order);
+
+    -- MemoryLimits: min > 65_536 rejected
+    var caught_mlim_min_cap = false;
+    let _ = MemoryLimits.new(65_537u32, null)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidLimits);
+            caught_mlim_min_cap = true;
+            MemoryLimits.unbounded(0u32).unwrap()
+        },
+    }
+    std.panic.assert(caught_mlim_min_cap);
+
+    -- MemoryLimits: max > 65_536 rejected
+    var caught_mlim_max_cap = false;
+    let _ = MemoryLimits.new(1u32, 65_537u32)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidLimits);
+            caught_mlim_max_cap = true;
+            MemoryLimits.unbounded(0u32).unwrap()
+        },
+    }
+    std.panic.assert(caught_mlim_max_cap);
+}
+
+test wasm_module_table_global_export_and_bounds_invariants {
+    var m = WasmModule.new();
+    let tid = m.add_type([ValType.i32].as_slice(), Slice<ValType>.empty()).unwrap();
+    let tbl_id = m.add_table(RefType.funcref, Limits.new(1u32, 4u32).unwrap()).unwrap();
+    let mem_id = m.add_memory(MemoryLimits.new(1u32, 2u32).unwrap()).unwrap();
+
+    -- All 6 `WasmGlobalInit` variants derive exact `ValType` and emit cleanly
+    let g_i32 = m.add_global(false, WasmGlobalInit.i32(-7i32)).unwrap();
+    let _g_i64 = m.add_global(true, WasmGlobalInit.i64(99i64)).unwrap();
+    let _g_f32 = m.add_global(false, WasmGlobalInit.f32(0x3F80_0000u32)).unwrap();
+    let _g_f64 = m.add_global(false, WasmGlobalInit.f64(0x3FF0_0000_0000_0000u64)).unwrap();
+    let _g_v128 = m.add_global(false, WasmGlobalInit.v128(Array<u8, 16usize>.from_repeat(0x11u8))).unwrap();
+    let _g_ref = m.add_global(false, WasmGlobalInit.ref_null(RefType.externref)).unwrap();
+    std.panic.assert_eq(m.global_at(0usize).unwrap().ty(), ValType.i32);
+    std.panic.assert_eq(m.global_at(4usize).unwrap().ty(), ValType.v128);
+    std.panic.assert_eq(m.global_at(5usize).unwrap().ty(), ValType.externref);
+
+    var body = WasmFuncBody.new(1u32);
+    body.op(WasmNullaryOp.nop);
+    let fid = m.add_func(tid, body).unwrap();
+
+    -- Valid exports for all 4 target kinds
+    m.add_export("f", WasmExportTarget.func(fid)).unwrap();
+    m.add_export("t", WasmExportTarget.table(tbl_id)).unwrap();
+    m.add_export("m", WasmExportTarget.memory(mem_id)).unwrap();
+    m.add_export("g", WasmExportTarget.global(g_i32)).unwrap();
+
+    -- Duplicate export name rejection
+    var caught_dup = false;
+    m.add_export("f", WasmExportTarget.func(fid))! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.DuplicateExport);
+            caught_dup = true;
+        },
+    }
+    std.panic.assert(caught_dup);
+
+    -- Out-of-bounds export target rejection for func / table / memory / global
+    var caught_oob_f = false;
+    m.add_export("bad_f", WasmExportTarget.func(WasmFuncId.new(9u32).unwrap()))! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidFuncIndex);
+            caught_oob_f = true;
+        },
+    }
+    std.panic.assert(caught_oob_f);
+
+    var caught_oob_t = false;
+    m.add_export("bad_t", WasmExportTarget.table(WasmTableId.new(9u32).unwrap()))! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidTableIndex);
+            caught_oob_t = true;
+        },
+    }
+    std.panic.assert(caught_oob_t);
+
+    var caught_oob_m = false;
+    m.add_export("bad_m", WasmExportTarget.memory(WasmMemoryId.new(9u32).unwrap()))! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidMemoryIndex);
+            caught_oob_m = true;
+        },
+    }
+    std.panic.assert(caught_oob_m);
+
+    var caught_oob_g = false;
+    m.add_export("bad_g", WasmExportTarget.global(WasmGlobalId.new(99u32).unwrap()))! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidGlobalIndex);
+            caught_oob_g = true;
+        },
+    }
+    std.panic.assert(caught_oob_g);
+
+    -- Valid element segment + out-of-bounds table / func rejection
+    m.add_element(tbl_id, 0i32, [fid].as_slice()).unwrap();
+
+    var caught_elem_tbl = false;
+    m.add_element(WasmTableId.new(5u32).unwrap(), 0i32, [fid].as_slice())! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidTableIndex);
+            caught_elem_tbl = true;
+        },
+    }
+    std.panic.assert(caught_elem_tbl);
+
+    var caught_elem_fn = false;
+    m.add_element(tbl_id, 0i32, [WasmFuncId.new(5u32).unwrap()].as_slice())! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.InvalidFuncIndex);
+            caught_elem_fn = true;
+        },
+    }
+    std.panic.assert(caught_elem_fn);
+
+    -- Verify binary emission & balanced S-expression display with all 6 global types + table
+    let bin = m.emit_binary().unwrap();
+    std.panic.assert(verify_wasm_binary_header(bin.as_slice()));
+    let text = dump_wasm_module(m.ref);
+    assert_balanced_parens(text.as_str());
+}
+
+test wasm_import_freeze_order_and_signature_consistency {
+    var m = WasmModule.new();
+    let tid0 = m.add_type(Slice<ValType>.empty(), Slice<ValType>.empty()).unwrap();
+    let tid2 = m.add_type([ValType.i32, ValType.i64].as_slice(), Slice<ValType>.empty()).unwrap();
+
+    -- Import 1 of each kind BEFORE definitions -> defined IDs must start at 1!
+    m.add_import("env", "imp_f", WasmImportDesc.func(tid0)).unwrap();
+    m
+        .add_import(
+            "env",
+            "imp_t",
+            WasmImportDesc.table { elem_ty: RefType.funcref, limits: Limits.unbounded(1u32) },
+        )
+        .unwrap();
+    m.add_import("env", "imp_m", WasmImportDesc.memory(MemoryLimits.new(1u32, 4u32).unwrap())).unwrap();
+    m.add_import("env", "imp_g", WasmImportDesc.global { ty: ValType.i32, mutable: false }).unwrap();
+
+    std.panic.assert_eq(m.imported_func_count(), 1u32);
+    std.panic.assert_eq(m.imported_table_count(), 1u32);
+    std.panic.assert_eq(m.imported_memory_count(), 1u32);
+    std.panic.assert_eq(m.imported_global_count(), 1u32);
+
+    -- Param count mismatch in `add_func` MUST be rejected with `SignatureMismatch`
+    var bad_body = WasmFuncBody.new(1u32);
+    var caught_sig = false;
+    let _ = m.add_func(tid2, bad_body)! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.SignatureMismatch);
+            caught_sig = true;
+            WasmFuncId.new(0u32).unwrap()
+        },
+    }
+    std.panic.assert(caught_sig);
+
+    -- Now define 1 of each kind -> IDs MUST be 1 (accounting for imports at index 0)
+    let def_f = m.add_func(tid2, WasmFuncBody.new(2u32)).unwrap();
+    let def_t = m.add_table(RefType.externref, Limits.unbounded(2u32)).unwrap();
+    let def_m = m.add_memory(MemoryLimits.unbounded(1u32).unwrap()).unwrap();
+    let def_g = m.add_global(true, WasmGlobalInit.i64(0i64)).unwrap();
+
+    std.panic.assert_eq(def_f.raw_u32(), 1u32);
+    std.panic.assert_eq(def_t.raw_u32(), 1u32);
+    std.panic.assert_eq(def_m.raw_u32(), 1u32);
+    std.panic.assert_eq(def_g.raw_u32(), 1u32);
+
+    -- Adding an import AFTER any corresponding defined entity MUST fail with `ImportAfterDefinition`!
+    var caught_f = false;
+    m.add_import("env", "late_f", WasmImportDesc.func(tid0))! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.ImportAfterDefinition);
+            caught_f = true;
+        },
+    }
+    std.panic.assert(caught_f);
+
+    var caught_t = false;
+    m
+        .add_import(
+            "env",
+            "late_t",
+            WasmImportDesc.table { elem_ty: RefType.funcref, limits: Limits.unbounded(1u32) },
+        )! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.ImportAfterDefinition);
+            caught_t = true;
+        },
+    }
+    std.panic.assert(caught_t);
+
+    var caught_m = false;
+    m.add_import("env", "late_m", WasmImportDesc.memory(MemoryLimits.unbounded(1u32).unwrap()))! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.ImportAfterDefinition);
+            caught_m = true;
+        },
+    }
+    std.panic.assert(caught_m);
+
+    var caught_g = false;
+    m.add_import("env", "late_g", WasmImportDesc.global { ty: ValType.i32, mutable: false })! {
+        e => {
+            std.panic.assert_eq(e, WasmErr.ImportAfterDefinition);
+            caught_g = true;
+        },
+    }
+    std.panic.assert(caught_g);
+
+    -- Imported entities (index 0) and defined entities (index 1) are both valid export targets
+    m.add_export("imp_fn", WasmExportTarget.func(WasmFuncId.new(0u32).unwrap())).unwrap();
+    m.add_export("def_fn", WasmExportTarget.func(def_f)).unwrap();
+    m.add_data(WasmMemoryId.new(0u32).unwrap(), 0i32, [1u8, 2u8].as_slice()).unwrap();
+
+    let bin = m.emit_binary().unwrap();
+    std.panic.assert(verify_wasm_binary_header(bin.as_slice()));
 }

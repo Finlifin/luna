@@ -5,22 +5,28 @@
     Architecture:
     - Direct 1-to-1 structured RVSDG (`luna_flow_ir.FlowGraph`) -> Wasm32 lowering
       (ZERO Relooper, ZERO Stackifier, ZERO `MachIR` round-trip, ZERO LLVM dependency);
-    - Zero-niche `discrete_tag` handles (`Type.size_of(?WasmFuncId) == 4usize`);
+    - Zero-niche `discrete_tag` handles (`Type.size_of(?WasmFuncId) == 4usize`),
+      operand-shape-separated instructions, natural alignment types, exact SIMD lane widths,
+      and `Linear` structured control-flow guards;
     - Canonical `\0asm\x01\0\0\0` binary serializer compatible with `luna_hydrate.wasm_merge`;
     - Tier-1 Plugin sandbox validator enforcing zero host/WASI imports;
     - Canonical `.flprod` `CguProduct` (`ProductPayload.wasm_module`) output.
 -}
 pub use display.{WasmModuleDisplay, dump_wasm_module, write_wasm_module_sexpr, write_wasm_sexpr_bytes}
-pub use encode.{LocalRun, WasmFuncBody}
+pub use encode.{BlockGuard, ElseGuard, IfGuard, LocalRun, LoopGuard, WasmFuncBody}
 pub use errors.WasmErr;
 pub use leb128.{
     decode_sleb32,
+    decode_sleb33,
     decode_sleb64,
     decode_uleb32,
     encode_sleb32,
+    encode_sleb33_u32,
     encode_sleb64,
     encode_uleb32,
+    try_checked_u32_len,
     try_encode_sleb32,
+    try_encode_sleb33_u32,
     try_encode_sleb64,
     try_encode_uleb32,
     try_encode_uleb64,
@@ -36,7 +42,9 @@ pub use module.{
     WasmDataSegment,
     WasmElemSegment,
     WasmExport,
+    WasmExportTarget,
     WasmGlobalDesc,
+    WasmGlobalInit,
     WasmImport,
     WasmImportDesc,
     WasmModule,
@@ -44,12 +52,21 @@ pub use module.{
     verify_wasm_binary_header,
 }
 pub use types.{
+    Align1,
+    Align16,
+    Align2,
+    Align4,
+    Align8,
     BlockType,
     ExternKind,
     FuncType,
     Limits,
+    MemoryLimits,
+    RefType,
     SectionId,
+    ShuffleLanes,
     ValType,
+    WASM32_MAX_MEMORY_PAGES,
     WasmBulkOp,
     WasmFuncId,
     WasmFuncTag,
@@ -58,10 +75,19 @@ pub use types.{
     WasmId,
     WasmLocalId,
     WasmLocalTag,
+    WasmMemOp,
     WasmMemoryId,
     WasmMemoryTag,
-    WasmOp,
-    WasmSimdOp,
+    WasmNullaryOp,
+    WasmSimdLane16Op,
+    WasmSimdLane2Op,
+    WasmSimdLane4Op,
+    WasmSimdLane8Op,
+    WasmSimdMemOp,
+    WasmSimdNullaryOp,
+    WasmSimdShuffleOp,
+    WasmTableId,
+    WasmTableTag,
     WasmTypeId,
     WasmTypeTag,
 }

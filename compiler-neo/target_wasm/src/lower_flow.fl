@@ -11,6 +11,7 @@
 -}
 use encode.WasmFuncBody;
 use errors.WasmErr;
+use leb128.try_checked_u32_len;
 use luna_base.{Blake3Hasher, Digest128, deliver_domain_alloc}
 use luna_flow_ir.{FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
 use luna_pipeline.{
@@ -24,10 +25,10 @@ use luna_pipeline.{
     ProductPayloadKind,
     SymbolVisibility,
 }
-use module.WasmModule;
+use module.{WasmExportTarget, WasmGlobalInit, WasmModule}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use types.{ExternKind, Limits, ValType, WasmGlobalId, WasmLocalId, WasmOp}
+use types.{MemoryLimits, ValType, WasmGlobalId, WasmLocalId, WasmNullaryOp}
 
 pub struct WasmLowerConfig {
     pub key: CguAtomKey,
@@ -113,7 +114,7 @@ where
         self.try_emit_frame_base(body)!;
         if slot_off != 0u32 {
             body.try_i32_const(slot_off'bitvec.as(i32))!;
-            body.try_op(WasmOp.i32_add)!;
+            body.try_op(WasmNullaryOp.i32_add)!;
         }
     }
 
@@ -123,7 +124,7 @@ where
         slot_off: u32,
     ) -> !AllocErr void {
         self.try_emit_slot_addr_i32(body, slot_off)!;
-        body.try_op(WasmOp.i64_extend_i32_u)
+        body.try_op(WasmNullaryOp.i64_extend_i32_u)
     }
 
     fn try_emit_restore_sp(*self, body: *WasmFuncBody<.A = A, .allocator = alloc>) -> !AllocErr void {
@@ -320,7 +321,7 @@ where
                 .theta_loop => self.try_lower_theta_loop(graph, nid, body)!,
                 .seq_node => self.try_lower_seq_node(graph, nid, body)!,
                 .early_exit => self.try_lower_early_exit(graph, nid, body)!,
-                .runtime_trap => body.try_op(WasmOp.unreachable)!,
+                .runtime_trap => body.try_op(WasmNullaryOp.unreachable)!,
                 .osdc_drop_node => {},
                 _ => return error WasmErr.UnsupportedFlowOp,
             }
@@ -407,17 +408,18 @@ where
 
     var module = WasmModule<.A = A, .allocator = alloc>.new();
     let param_count = root_row.args.len_usize();
+    let param_count_u32 = try_checked_u32_len(param_count)!;
     var params = Vec<ValType, .A = A, .allocator = alloc>.try_with_capacity(param_count)!;
     for _ in 0usize..param_count {
         params.try_push(ValType.i64)!;
     }
     let type_id = module.try_add_type(params.as_slice(), [ValType.i64].as_slice())!;
 
-    let mem_id =
-        module.try_add_memory(Limits { min: config.initial_mem_pages, max: config.max_mem_pages })!;
-    module.try_add_export("memory", ExternKind.memory, mem_id.raw_u32())!;
+    let mem_limits = MemoryLimits.new(config.initial_mem_pages, config.max_mem_pages)!;
+    let mem_id = module.try_add_memory(mem_limits)!;
+    module.try_add_export("memory", WasmExportTarget.memory(mem_id))!;
 
-    var body = WasmFuncBody<.A = A, .allocator = alloc>.new(param_count.as(u32));
+    var body = WasmFuncBody<.A = A, .allocator = alloc>.new(param_count_u32);
     let ret_local = body.try_alloc_local(ValType.i64)!;
 
     -- Call/recursion-safe dynamic shadow-stack `$sp` prologue when frame slots are needed.
@@ -427,13 +429,14 @@ where
     var frame_base_local: ?WasmLocalId = null;
     if frame_bytes > 0u32 {
         let init_pages = if config.initial_mem_pages == 0u32 { 1u32 } else { config.initial_mem_pages }
-        let sp_g = module.try_add_global(ValType.i32, true, init_pages.as(i64) * 65536i64)!;
+        let sp_init = (init_pages.wrapping_mul(65536u32))'bitvec.as(i32);
+        let sp_g = module.try_add_global(true, WasmGlobalInit.i32(sp_init))!;
         let saved_sp = body.try_alloc_local(ValType.i32)!;
         let frame_base = body.try_alloc_local(ValType.i32)!;
         body.try_global_get(sp_g)!;
         body.try_local_tee(saved_sp)!;
         body.try_i32_const(frame_bytes'bitvec.as(i32))!;
-        body.try_op(WasmOp.i32_sub)!;
+        body.try_op(WasmNullaryOp.i32_sub)!;
         body.try_local_tee(frame_base)!;
         body.try_global_set(sp_g)!;
         sp_global = sp_g;
@@ -466,19 +469,21 @@ where
     }
 
     ctx.try_lower_region(graph, root_rid, body.ref)!;
-    return error WasmErr.InvalidControlNesting while ctx.nesting_depth != 0u32;
+    return error WasmErr.InvalidControlNesting while ctx.nesting_depth != 0u32
+        or body.control_depth() != 0u32;
 
     ctx.try_emit_restore_sp(body.ref)!;
     body.try_local_get(ctx.last_written)!;
 
     let func_id = module.try_add_func(type_id, body)!;
-    module.try_add_export(config.export_name, ExternKind.func, func_id.raw_u32())!;
+    module.try_add_export(config.export_name, WasmExportTarget.func(func_id))!;
     if config.tier1_plugin {
         module.validate_tier1_sandbox()!;
     }
 
     let wasm_bytes = module.try_emit_binary()!;
     let wasm_len = wasm_bytes.len();
+    let wasm_len_u32 = try_checked_u32_len(wasm_len)!;
 
     var hasher = Blake3Hasher.new();
     hasher.write_str("FLPROD1.wasm32");
@@ -505,7 +510,7 @@ where
                 section_idx: 0u32,
                 visibility: SymbolVisibility.global_export,
                 offset: 0u32,
-                size: wasm_len.as(u32),
+                size: wasm_len_u32,
                 align: 1u32,
             },
         )!;

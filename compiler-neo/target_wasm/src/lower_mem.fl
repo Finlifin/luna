@@ -8,7 +8,7 @@ use lower_flow.WasmLowerCtx;
 use luna_flow_ir.{FlowGraph, FlowNodeId, FlowRegionId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-use types.{BlockType, ValType, WasmOp}
+use types.{Align1, Align2, Align4, Align8, BlockType, ValType, WasmLocalId, WasmMemOp, WasmNullaryOp}
 
 impl:mem WasmLowerCtx<.A = A, .allocator = alloc>
 where
@@ -35,10 +35,10 @@ where
             let slot_off = self.alloc_stack_slot(16u32);
             self.try_emit_frame_base(body)!;
             body.try_i64_const(sym_id.as(i64))!;
-            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off)!;
+            body.try_mem_op(WasmMemOp.i64_store(Align8.a8), slot_off)!;
             self.try_emit_frame_base(body)!;
             body.try_i64_const(byte_len.as(i64))!;
-            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off + 8u32)!;
+            body.try_mem_op(WasmMemOp.i64_store(Align8.a8), slot_off + 8u32)!;
             self.try_emit_slot_addr_i64(body, slot_off)!;
         } else {
             body.try_i64_const(fallback_data'bitvec.as(i64))!;
@@ -115,7 +115,7 @@ where
                 let fl = self.try_ensure_val(body, fv)!;
                 self.try_emit_frame_base(body)!;
                 body.try_local_get(fl)!;
-                body.try_mem_op(WasmOp.i64_store, 3u32, slot_off + (fi * 8usize).as(u32))!;
+                body.try_mem_op(WasmMemOp.i64_store(Align8.a8), slot_off + (fi * 8usize).as(u32))!;
             }
         }
         let dst = self.try_ensure_node_out(body, nid)!;
@@ -141,13 +141,17 @@ where
         let slot_off = self.alloc_stack_slot(((n + 1usize) * 8usize).as(u32));
         self.try_emit_frame_base(body)!;
         body.try_i64_const(tag.as(i64))!;
-        body.try_mem_op(WasmOp.i64_store, 3u32, slot_off)!;
+        body.try_mem_op(WasmMemOp.i64_store(Align8.a8), slot_off)!;
         for fi in 0usize..n {
             if graph.packet_val_in(pkt, fi) is fv? do {
                 let fl = self.try_ensure_val(body, fv)!;
                 self.try_emit_frame_base(body)!;
                 body.try_local_get(fl)!;
-                body.try_mem_op(WasmOp.i64_store, 3u32, slot_off + ((fi + 1usize) * 8usize).as(u32))!;
+                body
+                    .try_mem_op(
+                        WasmMemOp.i64_store(Align8.a8),
+                        slot_off + ((fi + 1usize) * 8usize).as(u32),
+                    )!;
             }
         }
         let dst = self.try_ensure_node_out(body, nid)!;
@@ -190,29 +194,29 @@ where
                 width match {
                     1u32 => {
                         body.try_local_get(b_loc)!;
-                        body.try_op(WasmOp.i32_wrap_i64)!;
-                        body.try_mem_op(WasmOp.i64_load8_u, 0u32, byte_off)!;
+                        body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+                        body.try_mem_op(WasmMemOp.i64_load8_u(Align1.a1), byte_off)!;
                     },
                     2u32 => {
                         body.try_local_get(b_loc)!;
-                        body.try_op(WasmOp.i32_wrap_i64)!;
-                        body.try_mem_op(WasmOp.i64_load16_u, 1u32, byte_off)!;
+                        body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+                        body.try_mem_op(WasmMemOp.i64_load16_u(Align2.a2), byte_off)!;
                     },
                     4u32 => {
                         body.try_local_get(b_loc)!;
-                        body.try_op(WasmOp.i32_wrap_i64)!;
-                        body.try_mem_op(WasmOp.i64_load32_u, 2u32, byte_off)!;
+                        body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+                        body.try_mem_op(WasmMemOp.i64_load32_u(Align4.a4), byte_off)!;
                     },
                     8u32 => {
                         body.try_local_get(b_loc)!;
-                        body.try_op(WasmOp.i32_wrap_i64)!;
-                        body.try_mem_op(WasmOp.i64_load, 3u32, byte_off)!;
+                        body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+                        body.try_mem_op(WasmMemOp.i64_load(Align8.a8), byte_off)!;
                     },
                     _ => {
                         body.try_local_get(b_loc)!;
                         if byte_off != 0u32 {
                             body.try_i64_const(byte_off.as(i64))!;
-                            body.try_op(WasmOp.i64_add)!;
+                            body.try_op(WasmNullaryOp.i64_add)!;
                         }
                     },
                 }
@@ -221,12 +225,12 @@ where
                 body.try_local_get(b_loc)!;
                 if byte_off > 0u32 and byte_off < 8u32 {
                     body.try_i64_const((byte_off * 8u32).as(i64))!;
-                    body.try_op(WasmOp.i64_shr_u)!;
+                    body.try_op(WasmNullaryOp.i64_shr_u)!;
                 }
                 if width < 8u32 {
                     let mask = builtin.math.wrapping_shl(1u64, width * 8u32) - 1u64;
                     body.try_i64_const(mask'bitvec.as(i64))!;
-                    body.try_op(WasmOp.i64_and)!;
+                    body.try_op(WasmNullaryOp.i64_and)!;
                 }
             },
         }
@@ -252,7 +256,7 @@ where
         let dst = self.try_ensure_node_out(body, nid)!;
         body.try_local_get(base_loc)!;
         body.try_i64_const(offset.as(i64))!;
-        body.try_op(WasmOp.i64_add)!;
+        body.try_op(WasmNullaryOp.i64_add)!;
         body.try_local_set(dst)!;
         self.last_written.* = dst;
     }
@@ -280,12 +284,12 @@ where
         body.try_local_get(idx_loc)!;
         if elem_sz != 1u32 {
             body.try_i64_const(elem_sz.as(i64))!;
-            body.try_op(WasmOp.i64_mul)!;
+            body.try_op(WasmNullaryOp.i64_mul)!;
         }
-        body.try_op(WasmOp.i64_add)!;
+        body.try_op(WasmNullaryOp.i64_add)!;
         if disp != 0u32 {
             body.try_i64_const(disp.as(i64))!;
-            body.try_op(WasmOp.i64_add)!;
+            body.try_op(WasmNullaryOp.i64_add)!;
         }
         body.try_local_set(dst)!;
         self.last_written.* = dst;
@@ -312,32 +316,32 @@ where
             0u32 => body.try_i64_const(0i64)!,
             1u32 => {
                 body.try_local_get(p_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
-                body.try_mem_op(WasmOp.i64_load8_u, 0u32, disp)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+                body.try_mem_op(WasmMemOp.i64_load8_u(Align1.a1), disp)!;
             },
             2u32 => {
                 body.try_local_get(p_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
-                body.try_mem_op(WasmOp.i64_load16_u, 1u32, disp)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+                body.try_mem_op(WasmMemOp.i64_load16_u(Align2.a2), disp)!;
             },
             4u32 => {
                 body.try_local_get(p_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
-                body.try_mem_op(WasmOp.i64_load32_u, 2u32, disp)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+                body.try_mem_op(WasmMemOp.i64_load32_u(Align4.a4), disp)!;
             },
             8u32 => {
                 body.try_local_get(p_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
-                body.try_mem_op(WasmOp.i64_load, 3u32, disp)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+                body.try_mem_op(WasmMemOp.i64_load(Align8.a8), disp)!;
             },
             _ => {
                 let slot_off = self.alloc_stack_slot(width_hint);
                 self.try_emit_slot_addr_i32(body, slot_off)!;
                 body.try_local_get(p_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
                 if disp != 0u32 {
                     body.try_i32_const(disp'bitvec.as(i32))!;
-                    body.try_op(WasmOp.i32_add)!;
+                    body.try_op(WasmNullaryOp.i32_add)!;
                 }
                 body.try_i32_const(width_hint'bitvec.as(i32))!;
                 body.try_memory_copy()!;
@@ -370,37 +374,37 @@ where
             0u32 => {},
             1u32 => {
                 body.try_local_get(p_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
                 body.try_local_get(v_loc)!;
-                body.try_mem_op(WasmOp.i64_store8, 0u32, disp)!;
+                body.try_mem_op(WasmMemOp.i64_store8(Align1.a1), disp)!;
             },
             2u32 => {
                 body.try_local_get(p_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
                 body.try_local_get(v_loc)!;
-                body.try_mem_op(WasmOp.i64_store16, 1u32, disp)!;
+                body.try_mem_op(WasmMemOp.i64_store16(Align2.a2), disp)!;
             },
             4u32 => {
                 body.try_local_get(p_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
                 body.try_local_get(v_loc)!;
-                body.try_mem_op(WasmOp.i64_store32, 2u32, disp)!;
+                body.try_mem_op(WasmMemOp.i64_store32(Align4.a4), disp)!;
             },
             8u32 => {
                 body.try_local_get(p_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
                 body.try_local_get(v_loc)!;
-                body.try_mem_op(WasmOp.i64_store, 3u32, disp)!;
+                body.try_mem_op(WasmMemOp.i64_store(Align8.a8), disp)!;
             },
             _ => {
                 body.try_local_get(p_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
                 if disp != 0u32 {
                     body.try_i32_const(disp'bitvec.as(i32))!;
-                    body.try_op(WasmOp.i32_add)!;
+                    body.try_op(WasmNullaryOp.i32_add)!;
                 }
                 body.try_local_get(v_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
                 body.try_i32_const(width_hint'bitvec.as(i32))!;
                 body.try_memory_copy()!;
             },
@@ -450,12 +454,12 @@ where
         let slot_off = self.alloc_stack_slot(size);
         self.try_emit_frame_base(body)!;
         body.try_i64_const(graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(i64))!;
-        body.try_mem_op(WasmOp.i64_store, 3u32, slot_off)!;
+        body.try_mem_op(WasmMemOp.i64_store(Align8.a8), slot_off)!;
         if width > 8u32 {
             let src? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
             self.try_emit_slot_addr_i32(body, slot_off + 8u32)!;
             body.try_local_get(self.try_ensure_val(body, src)!)!;
-            body.try_op(WasmOp.i32_wrap_i64)!;
+            body.try_op(WasmNullaryOp.i32_wrap_i64)!;
             body.try_i32_const(width.as(i32))!;
             body.try_memory_copy()!;
         } else {
@@ -465,11 +469,44 @@ where
             } else {
                 body.try_i64_const(0i64)!;
             }
-            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off + 8u32)!;
+            body.try_mem_op(WasmMemOp.i64_store(Align8.a8), slot_off + 8u32)!;
         }
         self.try_emit_slot_addr_i64(body, slot_off)!;
         body.try_local_set(dst)!;
         self.last_written.* = dst;
+    }
+
+    fn try_lower_err_elim_inner(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        propagates: bool,
+        catch_raw: u32,
+        s_loc: WasmLocalId,
+        dst: WasmLocalId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        when {
+            propagates => {
+                self.try_emit_restore_sp(body)!;
+                body.try_local_get(s_loc)!;
+                body.try_op(WasmNullaryOp.ret)!;
+            },
+            catch_raw != 0u32 => {
+                if FlowRegionId.new(catch_raw) is catch_rid? do {
+                    self.try_lower_region(graph, catch_rid, body)!;
+                    body.try_local_get(self.last_written.*)!;
+                    body.try_local_set(dst)!;
+                } else {
+                    body.try_op(WasmNullaryOp.unreachable)!;
+                }
+            },
+            else => body.try_op(WasmNullaryOp.unreachable)!,
+        }
     }
 
     fn try_lower_err_elim(
@@ -492,38 +529,25 @@ where
         let tag_loc = body.try_alloc_local(ValType.i64)!;
 
         body.try_local_get(s_loc)!;
-        body.try_op(WasmOp.i32_wrap_i64)!;
-        body.try_mem_op(WasmOp.i64_load, 3u32, 0u32)!;
+        body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+        body.try_mem_op(WasmMemOp.i64_load(Align8.a8), 0u32)!;
         body.try_local_set(tag_loc)!;
 
         body.try_local_get(s_loc)!;
-        body.try_op(WasmOp.i32_wrap_i64)!;
-        body.try_mem_op(WasmOp.i64_load, 3u32, 8u32)!;
+        body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+        body.try_mem_op(WasmMemOp.i64_load(Align8.a8), 8u32)!;
         body.try_local_set(dst)!;
 
         body.try_local_get(tag_loc)!;
         body.try_i64_const(0i64)!;
-        body.try_op(WasmOp.i64_ne)!;
-        body.try_if(BlockType.empty)!;
+        body.try_op(WasmNullaryOp.i64_ne)!;
+        let if_g = body.try_if(BlockType.empty)!;
         self.nesting_depth.* += 1u32;
-        when {
-            propagates => {
-                self.try_emit_restore_sp(body)!;
-                body.try_local_get(s_loc)!;
-                body.try_op(WasmOp.ret)!;
-            },
-            catch_raw != 0u32 => {
-                if FlowRegionId.new(catch_raw) is catch_rid? do {
-                    self.try_lower_region(graph, catch_rid, body)!;
-                    body.try_local_get(self.last_written.*)!;
-                    body.try_local_set(dst)!;
-                } else {
-                    body.try_op(WasmOp.unreachable)!;
-                }
-            },
-            else => body.try_op(WasmOp.unreachable)!,
+        if self.try_lower_err_elim_inner(graph, propagates, catch_raw, s_loc, dst, body) is error e do {
+            if_g.abort();
+            return error e;
         }
-        body.try_op(WasmOp.end)!;
+        body.try_end_if(if_g)!;
         self.nesting_depth.* -= 1u32;
         self.last_written.* = dst;
     }

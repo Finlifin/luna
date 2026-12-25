@@ -1,7 +1,7 @@
 {-
     Scalar integer, comparison, bit-manipulation, boolean, and conversion lowering
     from `FlowGraph` into WebAssembly Core 2.0 instructions using canonical
-    `FlowIntBinOp` and `FlowCmpKind` enums (zero raw `u32` op codes).
+    `FlowIntBinOp`, `FlowCmpKind`, `WasmNullaryOp`, and `Linear` control guards.
 -}
 use encode.WasmFuncBody;
 use errors.WasmErr;
@@ -9,41 +9,41 @@ use lower_flow.WasmLowerCtx;
 use luna_flow_ir.{FlowCmpKind, FlowGraph, FlowIntBinOp, FlowNodeId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-use types.{BlockType, ValType, WasmLocalId, WasmOp}
+use types.{BlockType, ValType, WasmLocalId, WasmNullaryOp}
 
-pure fn map_cmp_kind_to_wasm(kind: FlowCmpKind) -> WasmOp {
+pure fn map_cmp_kind_to_wasm(kind: FlowCmpKind) -> WasmNullaryOp {
     kind match {
-        .eq => WasmOp.i64_eq,
-        .ne => WasmOp.i64_ne,
-        .slt => WasmOp.i64_lt_s,
-        .sge => WasmOp.i64_ge_s,
-        .sle => WasmOp.i64_le_s,
-        .sgt => WasmOp.i64_gt_s,
-        .ult => WasmOp.i64_lt_u,
-        .uge => WasmOp.i64_ge_u,
-        .ule => WasmOp.i64_le_u,
-        .ugt => WasmOp.i64_gt_u,
-        _ => WasmOp.i64_eq,
+        .eq => WasmNullaryOp.i64_eq,
+        .ne => WasmNullaryOp.i64_ne,
+        .slt => WasmNullaryOp.i64_lt_s,
+        .sge => WasmNullaryOp.i64_ge_s,
+        .sle => WasmNullaryOp.i64_le_s,
+        .sgt => WasmNullaryOp.i64_gt_s,
+        .ult => WasmNullaryOp.i64_lt_u,
+        .uge => WasmNullaryOp.i64_ge_u,
+        .ule => WasmNullaryOp.i64_le_u,
+        .ugt => WasmNullaryOp.i64_gt_u,
+        _ => WasmNullaryOp.i64_eq,
     }
 }
 
-pure fn map_simple_binop_to_wasm(op: FlowIntBinOp) -> ?WasmOp {
+pure fn map_simple_binop_to_wasm(op: FlowIntBinOp) -> ?WasmNullaryOp {
     op match {
-        .int_add => WasmOp.i64_add,
-        .int_sub => WasmOp.i64_sub,
-        .int_mul => WasmOp.i64_mul,
-        .bit_and => WasmOp.i64_and,
-        .bit_or => WasmOp.i64_or,
-        .bit_xor => WasmOp.i64_xor,
-        .bit_shl => WasmOp.i64_shl,
-        .bit_shr => WasmOp.i64_shr_u,
-        .bit_sar => WasmOp.i64_shr_s,
-        .int_sdiv => WasmOp.i64_div_s,
-        .int_udiv => WasmOp.i64_div_u,
-        .int_srem => WasmOp.i64_rem_s,
-        .int_urem => WasmOp.i64_rem_u,
-        .bit_rotl => WasmOp.i64_rotl,
-        .bit_rotr => WasmOp.i64_rotr,
+        .int_add => WasmNullaryOp.i64_add,
+        .int_sub => WasmNullaryOp.i64_sub,
+        .int_mul => WasmNullaryOp.i64_mul,
+        .bit_and => WasmNullaryOp.i64_and,
+        .bit_or => WasmNullaryOp.i64_or,
+        .bit_xor => WasmNullaryOp.i64_xor,
+        .bit_shl => WasmNullaryOp.i64_shl,
+        .bit_shr => WasmNullaryOp.i64_shr_u,
+        .bit_sar => WasmNullaryOp.i64_shr_s,
+        .int_sdiv => WasmNullaryOp.i64_div_s,
+        .int_udiv => WasmNullaryOp.i64_div_u,
+        .int_srem => WasmNullaryOp.i64_rem_s,
+        .int_urem => WasmNullaryOp.i64_rem_u,
+        .bit_rotl => WasmNullaryOp.i64_rotl,
+        .bit_rotr => WasmNullaryOp.i64_rotr,
         _ => null,
     }
 }
@@ -65,11 +65,98 @@ where
         body.try_local_get(dst)!;
         body.try_local_get(dst)!;
         body.try_i64_const(shifts[si].*)!;
-        body.try_op(WasmOp.i64_shl)!;
-        body.try_op(WasmOp.i64_xor)!;
+        body.try_op(WasmNullaryOp.i64_shl)!;
+        body.try_op(WasmNullaryOp.i64_xor)!;
         body.try_local_set(dst)!;
     }
     body.try_local_get(dst)
+}
+
+fn try_emit_pdep_or_bit(
+    body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    res_tmp: WasmLocalId,
+    bit_tmp: WasmLocalId,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    body.try_local_get(res_tmp)!;
+    body.try_local_get(bit_tmp)!;
+    body.try_op(WasmNullaryOp.i64_or)!;
+    body.try_local_set(res_tmp)
+}
+
+fn try_emit_pdep_loop_inner(
+    body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    src_tmp: WasmLocalId,
+    mask_tmp: WasmLocalId,
+    res_tmp: WasmLocalId,
+    bit_tmp: WasmLocalId,
+) -> ![AllocErr, WasmErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    body.try_local_get(mask_tmp)!;
+    body.try_op(WasmNullaryOp.i64_eqz)!;
+    body.try_br_if(1u32)!;
+
+    -- bit = mask & (0 - mask)
+    body.try_local_get(mask_tmp)!;
+    body.try_i64_const(0i64)!;
+    body.try_local_get(mask_tmp)!;
+    body.try_op(WasmNullaryOp.i64_sub)!;
+    body.try_op(WasmNullaryOp.i64_and)!;
+    body.try_local_set(bit_tmp)!;
+
+    -- if (src & 1) != 0 { res |= bit; }
+    body.try_local_get(src_tmp)!;
+    body.try_i64_const(1i64)!;
+    body.try_op(WasmNullaryOp.i64_and)!;
+    body.try_i64_const(0i64)!;
+    body.try_op(WasmNullaryOp.i64_ne)!;
+    let if_g = body.try_if(BlockType.empty)!;
+    if try_emit_pdep_or_bit(body, res_tmp, bit_tmp) is error e do {
+        if_g.abort();
+        return error e;
+    }
+    body.try_end_if(if_g)!;
+
+    -- src >>= 1; mask &= mask - 1;
+    body.try_local_get(src_tmp)!;
+    body.try_i64_const(1i64)!;
+    body.try_op(WasmNullaryOp.i64_shr_u)!;
+    body.try_local_set(src_tmp)!;
+    body.try_local_get(mask_tmp)!;
+    body.try_local_get(mask_tmp)!;
+    body.try_i64_const(1i64)!;
+    body.try_op(WasmNullaryOp.i64_sub)!;
+    body.try_op(WasmNullaryOp.i64_and)!;
+    body.try_local_set(mask_tmp)!;
+    body.try_br(0u32)!;
+}
+
+fn try_emit_pdep_block_inner(
+    body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    src_tmp: WasmLocalId,
+    mask_tmp: WasmLocalId,
+    res_tmp: WasmLocalId,
+    bit_tmp: WasmLocalId,
+) -> ![AllocErr, WasmErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let lp_g = body.try_loop(BlockType.empty)!;
+    if try_emit_pdep_loop_inner(body, src_tmp, mask_tmp, res_tmp, bit_tmp) is error e do {
+        lp_g.abort();
+        return error e;
+    }
+    body.try_end_loop(lp_g)!;
 }
 
 fn try_emit_bit_pdep_body(
@@ -93,48 +180,104 @@ where
     body.try_i64_const(0i64)!;
     body.try_local_set(res_tmp)!;
 
-    body.try_block(BlockType.empty)!;
-    body.try_loop(BlockType.empty)!;
-    body.try_local_get(mask_tmp)!;
-    body.try_op(WasmOp.i64_eqz)!;
-    body.try_br_if(1u32)!;
-
-    -- bit = mask & (0 - mask)
-    body.try_local_get(mask_tmp)!;
-    body.try_i64_const(0i64)!;
-    body.try_local_get(mask_tmp)!;
-    body.try_op(WasmOp.i64_sub)!;
-    body.try_op(WasmOp.i64_and)!;
-    body.try_local_set(bit_tmp)!;
-
-    -- if (src & 1) != 0 { res |= bit; }
-    body.try_local_get(src_tmp)!;
-    body.try_i64_const(1i64)!;
-    body.try_op(WasmOp.i64_and)!;
-    body.try_i64_const(0i64)!;
-    body.try_op(WasmOp.i64_ne)!;
-    body.try_if(BlockType.empty)!;
+    let blk_g = body.try_block(BlockType.empty)!;
+    if try_emit_pdep_block_inner(body, src_tmp, mask_tmp, res_tmp, bit_tmp) is error e do {
+        blk_g.abort();
+        return error e;
+    }
+    body.try_end_block(blk_g)!;
     body.try_local_get(res_tmp)!;
-    body.try_local_get(bit_tmp)!;
-    body.try_op(WasmOp.i64_or)!;
-    body.try_local_set(res_tmp)!;
-    body.try_op(WasmOp.end)!;
+}
 
-    -- src >>= 1; mask &= mask - 1;
-    body.try_local_get(src_tmp)!;
+fn try_emit_sub_i64_locals(
+    body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    hi_loc: WasmLocalId,
+    lo_loc: WasmLocalId,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    body.try_local_get(hi_loc)!;
+    body.try_local_get(lo_loc)!;
+    body.try_op(WasmNullaryOp.i64_sub)
+}
+
+fn try_emit_set_const_i64(
+    body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    dst: WasmLocalId,
+    val: i64,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    body.try_i64_const(val)!;
+    body.try_local_set(dst)
+}
+
+fn try_emit_copy_local(
+    body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    src: WasmLocalId,
+    dst: WasmLocalId,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    body.try_local_get(src)!;
+    body.try_local_set(dst)
+}
+
+fn try_emit_bit_window_masked(
+    body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    sh_tmp: WasmLocalId,
+    w_tmp: WasmLocalId,
+    dst: WasmLocalId,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    body.try_local_get(sh_tmp)!;
     body.try_i64_const(1i64)!;
-    body.try_op(WasmOp.i64_shr_u)!;
-    body.try_local_set(src_tmp)!;
-    body.try_local_get(mask_tmp)!;
-    body.try_local_get(mask_tmp)!;
+    body.try_local_get(w_tmp)!;
+    body.try_op(WasmNullaryOp.i64_shl)!;
     body.try_i64_const(1i64)!;
-    body.try_op(WasmOp.i64_sub)!;
-    body.try_op(WasmOp.i64_and)!;
-    body.try_local_set(mask_tmp)!;
-    body.try_br(0u32)!;
-    body.try_op(WasmOp.end)!;
-    body.try_op(WasmOp.end)!;
-    body.try_local_get(res_tmp)!;
+    body.try_op(WasmNullaryOp.i64_sub)!;
+    body.try_op(WasmNullaryOp.i64_and)!;
+    body.try_local_set(dst)
+}
+
+fn try_emit_bit_window_nonempty(
+    body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    w_tmp: WasmLocalId,
+    sh_tmp: WasmLocalId,
+    dst: WasmLocalId,
+) -> ![AllocErr, WasmErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    body.try_local_get(w_tmp)!;
+    body.try_i64_const(64i64)!;
+    body.try_op(WasmNullaryOp.i64_ge_u)!;
+    let inner_if = body.try_if(BlockType.empty)!;
+    if try_emit_copy_local(body, sh_tmp, dst) is error e do {
+        inner_if.abort();
+        return error e;
+    }
+    let inner_else = body.try_else(inner_if)!;
+    if try_emit_bit_window_masked(body, sh_tmp, w_tmp, dst) is error e do {
+        inner_else.abort();
+        return error e;
+    }
+    body.try_end_else(inner_else)!;
 }
 
 impl:arith WasmLowerCtx<.A = A, .allocator = alloc>
@@ -178,40 +321,40 @@ where
                 body.try_local_get(l_loc)!;
                 body.try_local_get(l_loc)!;
                 body.try_i64_const(1i64)!;
-                body.try_op(WasmOp.i64_sub)!;
-                body.try_op(WasmOp.i64_and)!;
+                body.try_op(WasmNullaryOp.i64_sub)!;
+                body.try_op(WasmNullaryOp.i64_and)!;
             },
             .bit_blsi => {
                 self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
                 body.try_i64_const(0i64)!;
                 body.try_local_get(l_loc)!;
-                body.try_op(WasmOp.i64_sub)!;
-                body.try_op(WasmOp.i64_and)!;
+                body.try_op(WasmNullaryOp.i64_sub)!;
+                body.try_op(WasmNullaryOp.i64_and)!;
             },
             .bit_popcnt => {
                 self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
-                body.try_op(WasmOp.i64_popcnt)!;
+                body.try_op(WasmNullaryOp.i64_popcnt)!;
             },
             .bit_tzcnt => {
                 self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
-                body.try_op(WasmOp.i64_ctz)!;
+                body.try_op(WasmNullaryOp.i64_ctz)!;
             },
             .bit_lzcnt => {
                 self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
-                body.try_op(WasmOp.i64_clz)!;
+                body.try_op(WasmNullaryOp.i64_clz)!;
             },
             .bit_andn => {
                 let r_loc? = r_loc_opt else { return error WasmErr.MalformedFlowGraph; }
                 self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
                 body.try_i64_const(-1i64)!;
-                body.try_op(WasmOp.i64_xor)!;
+                body.try_op(WasmNullaryOp.i64_xor)!;
                 body.try_local_get(r_loc)!;
-                body.try_op(WasmOp.i64_and)!;
+                body.try_op(WasmNullaryOp.i64_and)!;
             },
             .simd_prefix_xor => {
                 self.last_written.* = dst;
@@ -225,8 +368,8 @@ where
                 body.try_local_get(else_loc)!;
                 body.try_local_get(l_loc)!;
                 body.try_i64_const(0i64)!;
-                body.try_op(WasmOp.i64_ne)!;
-                body.try_op(WasmOp.select)!;
+                body.try_op(WasmNullaryOp.i64_ne)!;
+                body.try_op(WasmNullaryOp.select)!;
             },
             .bit_pdep => {
                 let r_loc? = r_loc_opt else { return error WasmErr.MalformedFlowGraph; }
@@ -277,7 +420,7 @@ where
         let dst = self.try_ensure_node_out(body, nid)!;
         body.try_i64_const(0i64)!;
         body.try_local_get(s_loc)!;
-        body.try_op(WasmOp.i64_sub)!;
+        body.try_op(WasmNullaryOp.i64_sub)!;
         body.try_local_set(dst)!;
         self.last_written.* = dst;
     }
@@ -306,7 +449,7 @@ where
         body.try_local_get(l_loc)!;
         body.try_local_get(r_loc)!;
         body.try_op(map_cmp_kind_to_wasm(cmp_kind))!;
-        body.try_op(WasmOp.i64_extend_i32_u)!;
+        body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
         body.try_local_set(dst)!;
         self.last_written.* = dst;
     }
@@ -335,12 +478,12 @@ where
             body.try_local_get(s_loc)!;
             if lo > 0u32 {
                 body.try_i64_const(lo.as(i64))!;
-                body.try_op(WasmOp.i64_shr_u)!;
+                body.try_op(WasmNullaryOp.i64_shr_u)!;
             }
             if width < 64u32 {
                 let mask = builtin.math.wrapping_shl(1u64, width) - 1u64;
                 body.try_i64_const(mask'bitvec.as(i64))!;
-                body.try_op(WasmOp.i64_and)!;
+                body.try_op(WasmNullaryOp.i64_and)!;
             }
         }
         body.try_local_set(dst)!;
@@ -367,9 +510,9 @@ where
         let dst = self.try_ensure_node_out(body, nid)!;
         body.try_local_get(hi_loc)!;
         body.try_i64_const(lo_width.as(i64))!;
-        body.try_op(WasmOp.i64_shl)!;
+        body.try_op(WasmNullaryOp.i64_shl)!;
         body.try_local_get(lo_loc)!;
-        body.try_op(WasmOp.i64_or)!;
+        body.try_op(WasmNullaryOp.i64_or)!;
         body.try_local_set(dst)!;
         self.last_written.* = dst;
     }
@@ -395,9 +538,9 @@ where
         } else {
             body.try_i64_const(graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(i64))!;
         }
-        body.try_op(WasmOp.i64_shr_u)!;
+        body.try_op(WasmNullaryOp.i64_shr_u)!;
         body.try_i64_const(1i64)!;
-        body.try_op(WasmOp.i64_and)!;
+        body.try_op(WasmNullaryOp.i64_and)!;
         body.try_local_set(dst)!;
         self.last_written.* = dst;
     }
@@ -433,19 +576,23 @@ where
                 let hi_loc = self.try_ensure_val(body, hi_v)!;
                 body.try_local_get(s_loc)!;
                 body.try_local_get(lo_loc)!;
-                body.try_op(WasmOp.i64_shr_u)!;
+                body.try_op(WasmNullaryOp.i64_shr_u)!;
                 body.try_local_set(sh_tmp)!;
 
                 body.try_local_get(hi_loc)!;
                 body.try_local_get(lo_loc)!;
-                body.try_op(WasmOp.i64_le_u)!;
-                body.try_if(BlockType.val(ValType.i64))!;
-                body.try_i64_const(0i64)!;
-                body.try_op(WasmOp.else_op)!;
-                body.try_local_get(hi_loc)!;
-                body.try_local_get(lo_loc)!;
-                body.try_op(WasmOp.i64_sub)!;
-                body.try_op(WasmOp.end)!;
+                body.try_op(WasmNullaryOp.i64_le_u)!;
+                let if_g = body.try_if(BlockType.val(ValType.i64))!;
+                if body.try_i64_const(0i64) is error e do {
+                    if_g.abort();
+                    return error e;
+                }
+                let else_g = body.try_else(if_g)!;
+                if try_emit_sub_i64_locals(body, hi_loc, lo_loc) is error e do {
+                    else_g.abort();
+                    return error e;
+                }
+                body.try_end_else(else_g)!;
                 body.try_local_set(w_tmp)!;
             },
             vin_n == 2usize => {
@@ -456,7 +603,7 @@ where
                 let w_imm = graph.packet_aux(pkt, 0usize).unwrap_or(64u32);
                 body.try_local_get(s_loc)!;
                 body.try_local_get(lo_loc)!;
-                body.try_op(WasmOp.i64_shr_u)!;
+                body.try_op(WasmNullaryOp.i64_shr_u)!;
                 body.try_local_set(sh_tmp)!;
                 body.try_i64_const(w_imm.as(i64))!;
                 body.try_local_set(w_tmp)!;
@@ -467,7 +614,7 @@ where
                 let w_imm = if hi_imm > lo_imm { hi_imm - lo_imm } else { 0u32 }
                 body.try_local_get(s_loc)!;
                 body.try_i64_const(lo_imm.as(i64))!;
-                body.try_op(WasmOp.i64_shr_u)!;
+                body.try_op(WasmNullaryOp.i64_shr_u)!;
                 body.try_local_set(sh_tmp)!;
                 body.try_i64_const(w_imm.as(i64))!;
                 body.try_local_set(w_tmp)!;
@@ -476,28 +623,18 @@ where
 
         -- if w == 0 -> 0; else if w >= 64 -> sh_tmp; else sh_tmp & ((1 << w) - 1)
         body.try_local_get(w_tmp)!;
-        body.try_op(WasmOp.i64_eqz)!;
-        body.try_if(BlockType.empty)!;
-        body.try_i64_const(0i64)!;
-        body.try_local_set(dst)!;
-        body.try_op(WasmOp.else_op)!;
-        body.try_local_get(w_tmp)!;
-        body.try_i64_const(64i64)!;
-        body.try_op(WasmOp.i64_ge_u)!;
-        body.try_if(BlockType.empty)!;
-        body.try_local_get(sh_tmp)!;
-        body.try_local_set(dst)!;
-        body.try_op(WasmOp.else_op)!;
-        body.try_local_get(sh_tmp)!;
-        body.try_i64_const(1i64)!;
-        body.try_local_get(w_tmp)!;
-        body.try_op(WasmOp.i64_shl)!;
-        body.try_i64_const(1i64)!;
-        body.try_op(WasmOp.i64_sub)!;
-        body.try_op(WasmOp.i64_and)!;
-        body.try_local_set(dst)!;
-        body.try_op(WasmOp.end)!;
-        body.try_op(WasmOp.end)!;
+        body.try_op(WasmNullaryOp.i64_eqz)!;
+        let outer_if = body.try_if(BlockType.empty)!;
+        if try_emit_set_const_i64(body, dst, 0i64) is error e do {
+            outer_if.abort();
+            return error e;
+        }
+        let outer_else = body.try_else(outer_if)!;
+        if try_emit_bit_window_nonempty(body, w_tmp, sh_tmp, dst) is error e do {
+            outer_else.abort();
+            return error e;
+        }
+        body.try_end_else(outer_else)!;
         self.last_written.* = dst;
     }
 
@@ -519,24 +656,24 @@ where
         let op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         if op == 0u32 {
             body.try_local_get(a_loc)!;
-            body.try_op(WasmOp.i64_eqz)!;
-            body.try_op(WasmOp.i64_extend_i32_u)!;
+            body.try_op(WasmNullaryOp.i64_eqz)!;
+            body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
         } else {
             let b_v? = graph.packet_val_in(pkt, 1usize) else { return error WasmErr.MalformedFlowGraph; }
             let b_loc = self.try_ensure_val(body, b_v)!;
             body.try_local_get(a_loc)!;
             body.try_i64_const(0i64)!;
-            body.try_op(WasmOp.i64_ne)!;
+            body.try_op(WasmNullaryOp.i64_ne)!;
             body.try_local_get(b_loc)!;
             body.try_i64_const(0i64)!;
-            body.try_op(WasmOp.i64_ne)!;
+            body.try_op(WasmNullaryOp.i64_ne)!;
             let wop = op match {
-                1u32 => WasmOp.i32_and,
-                2u32 => WasmOp.i32_or,
-                _ => WasmOp.i32_xor,
+                1u32 => WasmNullaryOp.i32_and,
+                2u32 => WasmNullaryOp.i32_or,
+                _ => WasmNullaryOp.i32_xor,
             }
             body.try_op(wop)!;
-            body.try_op(WasmOp.i64_extend_i32_u)!;
+            body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
         }
         body.try_local_set(dst)!;
         self.last_written.* = dst;

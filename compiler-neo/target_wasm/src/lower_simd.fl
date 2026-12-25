@@ -8,7 +8,7 @@ use lower_flow.WasmLowerCtx;
 use luna_flow_ir.{FlowGraph, FlowNodeId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-use types.{WasmOp, WasmSimdOp}
+use types.{Align1, Align16, WasmMemOp, WasmNullaryOp, WasmSimdLane16Op, WasmSimdMemOp, WasmSimdNullaryOp}
 
 impl:simd WasmLowerCtx<.A = A, .allocator = alloc>
 where
@@ -37,16 +37,16 @@ where
                 let s_loc = self.try_ensure_val(body, v0)!;
                 let dst = self.try_ensure_vec_node_out(body, nid)!;
                 body.try_local_get(s_loc)!;
-                body.try_op(WasmOp.i32_wrap_i64)!;
-                body.try_simd_op(WasmSimdOp.i8x16_splat)!;
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+                body.try_simd_op(WasmSimdNullaryOp.i8x16_splat)!;
                 body.try_local_set(dst)!;
             },
             sub == 13u32 => {
                 let a_loc = self.try_ensure_vec_val(body, v0)!;
                 let dst = self.try_ensure_node_out(body, nid)!;
                 body.try_local_get(a_loc)!;
-                body.try_simd_op(WasmSimdOp.i8x16_bitmask)!;
-                body.try_op(WasmOp.i64_extend_i32_u)!;
+                body.try_simd_op(WasmSimdNullaryOp.i8x16_bitmask)!;
+                body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
                 body.try_local_set(dst)!;
                 self.last_written.* = dst;
             },
@@ -55,7 +55,7 @@ where
                 let dst = self.try_ensure_vec_node_out(body, nid)!;
                 body.try_local_get(a_loc)!;
                 body.try_i32_const(4i32)!;
-                body.try_simd_op(WasmSimdOp.i8x16_shr_u)!;
+                body.try_simd_op(WasmSimdNullaryOp.i8x16_shr_u)!;
                 body.try_local_set(dst)!;
             },
             sub == 15u32 => {
@@ -68,16 +68,16 @@ where
                 body.try_local_get(t_loc)!;
                 body.try_local_get(f_loc)!;
                 body.try_local_get(m_loc)!;
-                body.try_simd_op(WasmSimdOp.v128_bitselect)!;
+                body.try_simd_op(WasmSimdNullaryOp.v128_bitselect)!;
                 body.try_local_set(dst)!;
             },
             sub == 16u32 => {
                 let a_loc = self.try_ensure_vec_val(body, v0)!;
                 let dst = self.try_ensure_node_out(body, nid)!;
-                let lane = builtin.math.bit_and(imm_u32, 15u32).as(u8);
+                let lane = imm_u32'bitvec[0..4].as(u4);
                 body.try_local_get(a_loc)!;
-                body.try_simd_lane(WasmSimdOp.i8x16_extract_lane_u, lane)!;
-                body.try_op(WasmOp.i64_extend_i32_u)!;
+                body.try_simd_lane16(WasmSimdLane16Op.i8x16_extract_lane_u, lane)!;
+                body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
                 body.try_local_set(dst)!;
                 self.last_written.* = dst;
             },
@@ -88,7 +88,7 @@ where
                 let dst = self.try_ensure_vec_node_out(body, nid)!;
                 body.try_local_get(b_loc)!;
                 body.try_local_get(a_loc)!;
-                body.try_simd_op(WasmSimdOp.v128_andnot)!;
+                body.try_simd_op(WasmSimdNullaryOp.v128_andnot)!;
                 body.try_local_set(dst)!;
             },
             sub >= 1u32 and sub <= 12u32 => {
@@ -97,17 +97,17 @@ where
                 let b_loc = self.try_ensure_vec_val(body, v1)!;
                 let dst = self.try_ensure_vec_node_out(body, nid)!;
                 let sop = sub match {
-                    1u32 => WasmSimdOp.i8x16_eq,
-                    2u32 => WasmSimdOp.i8x16_gt_s,
-                    3u32 => WasmSimdOp.i8x16_lt_u,
-                    4u32 => WasmSimdOp.v128_and,
-                    5u32 => WasmSimdOp.v128_or,
-                    6u32 => WasmSimdOp.v128_xor,
-                    8u32 => WasmSimdOp.i8x16_add,
-                    9u32 => WasmSimdOp.i8x16_sub,
-                    10u32 => WasmSimdOp.i8x16_min_u,
-                    11u32 => WasmSimdOp.i8x16_max_u,
-                    _ => WasmSimdOp.i8x16_swizzle,
+                    1u32 => WasmSimdNullaryOp.i8x16_eq,
+                    2u32 => WasmSimdNullaryOp.i8x16_gt_s,
+                    3u32 => WasmSimdNullaryOp.i8x16_lt_u,
+                    4u32 => WasmSimdNullaryOp.v128_and,
+                    5u32 => WasmSimdNullaryOp.v128_or,
+                    6u32 => WasmSimdNullaryOp.v128_xor,
+                    8u32 => WasmSimdNullaryOp.i8x16_add,
+                    9u32 => WasmSimdNullaryOp.i8x16_sub,
+                    10u32 => WasmSimdNullaryOp.i8x16_min_u,
+                    11u32 => WasmSimdNullaryOp.i8x16_max_u,
+                    _ => WasmSimdNullaryOp.i8x16_swizzle,
                 }
                 body.try_local_get(a_loc)!;
                 body.try_local_get(b_loc)!;
@@ -137,19 +137,19 @@ where
         let p_loc = self.try_ensure_val(body, ptr_v)!;
         if mode == 0u32 or mode == 1u32 {
             let dst = self.try_ensure_vec_node_out(body, nid)!;
-            let align_log2 = if mode == 1u32 { 4u32 } else { 0u32 }
+            let align = if mode == 1u32 { Align16.a16 } else { Align16.a1 }
             body.try_local_get(p_loc)!;
-            body.try_op(WasmOp.i32_wrap_i64)!;
-            body.try_simd_mem(WasmSimdOp.v128_load, align_log2, disp)!;
+            body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+            body.try_simd_mem(WasmSimdMemOp.v128_load(align), disp)!;
             body.try_local_set(dst)!;
         } else {
             let val_v? = graph.packet_val_in(pkt, 1usize) else { return error WasmErr.MalformedFlowGraph; }
             let v_loc = self.try_ensure_vec_val(body, val_v)!;
-            let align_log2 = if mode == 3u32 { 4u32 } else { 0u32 }
+            let align = if mode == 3u32 { Align16.a16 } else { Align16.a1 }
             body.try_local_get(p_loc)!;
-            body.try_op(WasmOp.i32_wrap_i64)!;
+            body.try_op(WasmNullaryOp.i32_wrap_i64)!;
             body.try_local_get(v_loc)!;
-            body.try_simd_mem(WasmSimdOp.v128_store, align_log2, disp)!;
+            body.try_simd_mem(WasmSimdMemOp.v128_store(align), disp)!;
         }
     }
 
@@ -172,22 +172,22 @@ where
         let dst = self.try_ensure_node_out(body, nid)!;
         if self.enable_simd128.* {
             body.try_local_get(p_loc)!;
-            body.try_op(WasmOp.i32_wrap_i64)!;
-            body.try_simd_mem(WasmSimdOp.v128_load, 0u32, 0u32)!;
+            body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+            body.try_simd_mem(WasmSimdMemOp.v128_load(Align16.a1), 0u32)!;
             body.try_local_get(n_loc)!;
-            body.try_op(WasmOp.i32_wrap_i64)!;
-            body.try_simd_op(WasmSimdOp.i8x16_splat)!;
-            body.try_simd_op(WasmSimdOp.i8x16_eq)!;
-            body.try_simd_op(WasmSimdOp.i8x16_bitmask)!;
-            body.try_op(WasmOp.i64_extend_i32_u)!;
+            body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+            body.try_simd_op(WasmSimdNullaryOp.i8x16_splat)!;
+            body.try_simd_op(WasmSimdNullaryOp.i8x16_eq)!;
+            body.try_simd_op(WasmSimdNullaryOp.i8x16_bitmask)!;
+            body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
         } else {
             body.try_local_get(p_loc)!;
-            body.try_op(WasmOp.i32_wrap_i64)!;
-            body.try_mem_op(WasmOp.i32_load8_u, 0u32, 0u32)!;
+            body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+            body.try_mem_op(WasmMemOp.i32_load8_u(Align1.a1), 0u32)!;
             body.try_local_get(n_loc)!;
-            body.try_op(WasmOp.i32_wrap_i64)!;
-            body.try_op(WasmOp.i32_eq)!;
-            body.try_op(WasmOp.i64_extend_i32_u)!;
+            body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+            body.try_op(WasmNullaryOp.i32_eq)!;
+            body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
         }
         body.try_local_set(dst)!;
         self.last_written.* = dst;

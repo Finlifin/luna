@@ -1,7 +1,8 @@
 {-
     Direct 1-to-1 structured RVSDG control-flow lowering (`gamma_branch`,
     `gamma_switch` dense `br_table` & sparse `if`, `theta_loop`, `region_out`,
-    `seq_node`, `apply_direct`, and `early_exit`) for `luna_target_wasm`.
+    `seq_node`, `apply_direct`, and `early_exit`) for `luna_target_wasm`
+    using `Linear` structured block/loop/if/else guards.
 -}
 use encode.WasmFuncBody;
 use errors.WasmErr;
@@ -9,7 +10,7 @@ use lower_flow.WasmLowerCtx;
 use luna_flow_ir.{EarlyExitKind, FlowGraph, FlowNodeId, FlowPacket, FlowRegionId, FlowValId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-use types.{BlockType, ValType, WasmFuncId, WasmLocalId, WasmOp}
+use types.{BlockType, ValType, WasmFuncId, WasmLocalId, WasmNullaryOp}
 
 impl:control WasmLowerCtx<.A = A, .allocator = alloc>
 where
@@ -46,6 +47,22 @@ where
                 self.last_written.* = dst_loc;
             }
         }
+    }
+
+    fn try_lower_region_and_copy(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        rid: FlowRegionId,
+        owner_nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        self.try_lower_region(graph, rid, body)!;
+        self.try_copy_region_results_to_owner(graph, rid, owner_nid, body)
     }
 
     fn try_lower_apply_direct(
@@ -116,27 +133,183 @@ where
         if graph.packet_val_in(pkt, 0usize) is cond_v? do {
             body.try_local_get(self.try_ensure_val(body, cond_v)!)!;
             body.try_i64_const(0i64)!;
-            body.try_op(WasmOp.i64_ne)!;
+            body.try_op(WasmNullaryOp.i64_ne)!;
         } else {
             body.try_i32_const(1i32)!;
         }
-        body.try_if(BlockType.empty)!;
+        let if_g = body.try_if(BlockType.empty)!;
         self.nesting_depth.* += 1u32;
         if graph.packet_aux(pkt, 0usize) is r0_raw? do {
             if FlowRegionId.new(r0_raw) is then_rid? do {
-                self.try_lower_region(graph, then_rid, body)!;
-                self.try_copy_region_results_to_owner(graph, then_rid, nid, body)!;
+                if self.try_lower_region_and_copy(graph, then_rid, nid, body) is error e do {
+                    if_g.abort();
+                    return error e;
+                }
             }
         }
-        if graph.packet_aux(pkt, 1usize) is r1_raw? do {
-            if FlowRegionId.new(r1_raw) is else_rid? do {
-                body.try_op(WasmOp.else_op)!;
-                self.try_lower_region(graph, else_rid, body)!;
-                self.try_copy_region_results_to_owner(graph, else_rid, nid, body)!;
-            }
+        let else_rid_opt: ?FlowRegionId = if graph.packet_aux(pkt, 1usize) is r1_raw? do {
+            FlowRegionId.new(r1_raw)
+        } else {
+            null
         }
-        body.try_op(WasmOp.end)!;
+        if else_rid_opt is else_rid? do {
+            let else_g = body.try_else(if_g)!;
+            if self.try_lower_region_and_copy(graph, else_rid, nid, body) is error e do {
+                else_g.abort();
+                return error e;
+            }
+            body.try_end_else(else_g)!;
+        } else {
+            body.try_end_if(if_g)!;
+        }
         self.nesting_depth.* -= 1u32;
+    }
+
+    fn try_emit_switch_dense_dispatch(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        pkt: FlowPacket,
+        sel_loc: WasmLocalId,
+        num_cases: usize,
+        min_tag: u64,
+        span: u64,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let def_depth = num_cases.as(u32);
+        let diff_loc = body.try_alloc_local(ValType.i64)!;
+        body.try_local_get(sel_loc)!;
+        if min_tag != 0u64 {
+            body.try_i64_const(min_tag'bitvec.as(i64))!;
+            body.try_op(WasmNullaryOp.i64_sub)!;
+        }
+        body.try_local_tee(diff_loc)!;
+        body.try_i64_const(span'bitvec.as(i64))!;
+        body.try_op(WasmNullaryOp.i64_ge_u)!;
+        body.try_br_if(def_depth)!;
+
+        body.try_local_get(diff_loc)!;
+        body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+
+        let span_n = span.as(usize);
+        var targets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(span_n)!;
+        for _ in 0usize..span_n {
+            targets.try_push(def_depth)!;
+        }
+        for ci in 0usize..num_cases {
+            let t = graph.packet_aux(pkt, 2usize + ci * 2usize).unwrap_or(0u32).as(u64);
+            let idx_t = (t - min_tag).as(usize);
+            if idx_t < span_n and targets.get(idx_t).unwrap() == def_depth {
+                targets.set(idx_t, ci.as(u32));
+            }
+        }
+        body.try_br_table(targets.as_slice(), def_depth)
+    }
+
+    {-
+        Recursively open `rem` nested `Linear` `BlockGuard`s (innermost = arm 0),
+        emit the `br_table` dispatch at `rem == 0`, then unwind arms `0..num_cases`
+        with compile-time balanced `try_end_block`.
+    -}
+    fn try_lower_switch_dense_arms(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        pkt: FlowPacket,
+        sel_loc: WasmLocalId,
+        num_cases: usize,
+        rem: usize,
+        min_tag: u64,
+        span: u64,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        if rem == 0usize {
+            return self.try_emit_switch_dense_dispatch(graph, pkt, sel_loc, num_cases, min_tag, span, body);
+        }
+        let arm_idx = rem - 1usize;
+        let arm_blk = body.try_block(BlockType.empty)!;
+        self.nesting_depth.* += 1u32;
+        if
+            self
+                .try_lower_switch_dense_arms(
+                    graph,
+                    nid,
+                    pkt,
+                    sel_loc,
+                    num_cases,
+                    rem - 1usize,
+                    min_tag,
+                    span,
+                    body,
+                ) is error e do
+        {
+            arm_blk.abort();
+            return error e;
+        }
+        body.try_end_block(arm_blk)!;
+        self.nesting_depth.* -= 1u32;
+        if graph.packet_aux(pkt, 3usize + arm_idx * 2usize) is arm_raw? do {
+            if FlowRegionId.new(arm_raw) is arm_rid? do {
+                self.try_lower_region_and_copy(graph, arm_rid, nid, body)!;
+            }
+        }
+        body.try_br((num_cases - arm_idx).as(u32))
+    }
+
+    fn try_lower_switch_dense_inner(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        pkt: FlowPacket,
+        sel_loc: WasmLocalId,
+        num_cases: usize,
+        default_raw: u32,
+        min_tag: u64,
+        span: u64,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let def_blk = body.try_block(BlockType.empty)!;
+        self.nesting_depth.* += 1u32;
+        if
+            self
+                .try_lower_switch_dense_arms(
+                    graph,
+                    nid,
+                    pkt,
+                    sel_loc,
+                    num_cases,
+                    num_cases,
+                    min_tag,
+                    span,
+                    body,
+                ) is error e do
+        {
+            def_blk.abort();
+            return error e;
+        }
+        body.try_end_block(def_blk)!;
+        self.nesting_depth.* -= 1u32;
+        if default_raw != 0u32 {
+            if FlowRegionId.new(default_raw) is def_rid? do {
+                self.try_lower_region_and_copy(graph, def_rid, nid, body)!;
+            }
+        } else {
+            body.try_op(WasmNullaryOp.unreachable)!;
+        }
     }
 
     fn try_lower_switch_dense(
@@ -156,65 +329,86 @@ where
         requires GA :- Allocator,
         quote ga: lift *GA,
     {
-        let total_arms = num_cases + 1usize;
-        let def_depth = num_cases.as(u32);
-        for _ in 0usize..(total_arms + 1usize) {
-            body.try_block(BlockType.empty)!;
-            self.nesting_depth.* += 1u32;
+        let outer_blk = body.try_block(BlockType.empty)!;
+        self.nesting_depth.* += 1u32;
+        if
+            self
+                .try_lower_switch_dense_inner(
+                    graph,
+                    nid,
+                    pkt,
+                    sel_loc,
+                    num_cases,
+                    default_raw,
+                    min_tag,
+                    span,
+                    body,
+                ) is error e do
+        {
+            outer_blk.abort();
+            return error e;
         }
+        body.try_end_block(outer_blk)!;
+        self.nesting_depth.* -= 1u32;
+    }
 
-        let diff_loc = body.try_alloc_local(ValType.i64)!;
-        body.try_local_get(sel_loc)!;
-        if min_tag != 0u64 {
-            body.try_i64_const(min_tag'bitvec.as(i64))!;
-            body.try_op(WasmOp.i64_sub)!;
+    fn try_lower_switch_sparse_arm_body(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        arm_raw_opt: ?u32,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        if arm_raw_opt is arm_raw? do {
+            if FlowRegionId.new(arm_raw) is arm_rid? do {
+                self.try_lower_region_and_copy(graph, arm_rid, nid, body)!;
+            }
         }
-        body.try_local_tee(diff_loc)!;
-        body.try_i64_const(span'bitvec.as(i64))!;
-        body.try_op(WasmOp.i64_ge_u)!;
-        body.try_br_if(def_depth)!;
+        body.try_br(1u32)
+    }
 
-        body.try_local_get(diff_loc)!;
-        body.try_op(WasmOp.i32_wrap_i64)!;
-
-        let span_n = span.as(usize);
-        var targets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(span_n)!;
-        for _ in 0usize..span_n {
-            targets.try_push(def_depth)!;
-        }
+    fn try_lower_switch_sparse_inner(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        pkt: FlowPacket,
+        sel_loc: WasmLocalId,
+        num_cases: usize,
+        default_raw: u32,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
         for ci in 0usize..num_cases {
             let t = graph.packet_aux(pkt, 2usize + ci * 2usize).unwrap_or(0u32).as(u64);
-            let idx_t = (t - min_tag).as(usize);
-            if idx_t < span_n and targets.get(idx_t).unwrap() == def_depth {
-                targets.set(idx_t, ci.as(u32));
+            body.try_local_get(sel_loc)!;
+            body.try_i64_const(t'bitvec.as(i64))!;
+            body.try_op(WasmNullaryOp.i64_eq)!;
+            let if_g = body.try_if(BlockType.empty)!;
+            self.nesting_depth.* += 1u32;
+            let arm_raw_opt = graph.packet_aux(pkt, 3usize + ci * 2usize);
+            if self.try_lower_switch_sparse_arm_body(graph, nid, arm_raw_opt, body) is error e do {
+                if_g.abort();
+                return error e;
             }
-        }
-        body.try_br_table(targets.as_slice(), def_depth)!;
-
-        for ci in 0usize..num_cases {
-            body.try_op(WasmOp.end)!;
+            body.try_end_if(if_g)!;
             self.nesting_depth.* -= 1u32;
-            if graph.packet_aux(pkt, 3usize + ci * 2usize) is arm_raw? do {
-                if FlowRegionId.new(arm_raw) is arm_rid? do {
-                    self.try_lower_region(graph, arm_rid, body)!;
-                    self.try_copy_region_results_to_owner(graph, arm_rid, nid, body)!;
-                }
-            }
-            body.try_br((total_arms - 1usize - ci).as(u32))!;
         }
-
-        body.try_op(WasmOp.end)!;
-        self.nesting_depth.* -= 1u32;
         if default_raw != 0u32 {
             if FlowRegionId.new(default_raw) is def_rid? do {
-                self.try_lower_region(graph, def_rid, body)!;
-                self.try_copy_region_results_to_owner(graph, def_rid, nid, body)!;
+                self.try_lower_region_and_copy(graph, def_rid, nid, body)!;
             }
         } else {
-            body.try_op(WasmOp.unreachable)!;
+            body.try_op(WasmNullaryOp.unreachable)!;
         }
-        body.try_op(WasmOp.end)!;
-        self.nesting_depth.* -= 1u32;
     }
 
     fn try_lower_switch_sparse(
@@ -232,34 +426,24 @@ where
         requires GA :- Allocator,
         quote ga: lift *GA,
     {
-        body.try_block(BlockType.empty)!;
+        let outer_blk = body.try_block(BlockType.empty)!;
         self.nesting_depth.* += 1u32;
-        for ci in 0usize..num_cases {
-            let t = graph.packet_aux(pkt, 2usize + ci * 2usize).unwrap_or(0u32).as(u64);
-            body.try_local_get(sel_loc)!;
-            body.try_i64_const(t'bitvec.as(i64))!;
-            body.try_op(WasmOp.i64_eq)!;
-            body.try_if(BlockType.empty)!;
-            self.nesting_depth.* += 1u32;
-            if graph.packet_aux(pkt, 3usize + ci * 2usize) is arm_raw? do {
-                if FlowRegionId.new(arm_raw) is arm_rid? do {
-                    self.try_lower_region(graph, arm_rid, body)!;
-                    self.try_copy_region_results_to_owner(graph, arm_rid, nid, body)!;
-                }
-            }
-            body.try_br(1u32)!;
-            body.try_op(WasmOp.end)!;
-            self.nesting_depth.* -= 1u32;
+        if
+            self
+                .try_lower_switch_sparse_inner(
+                    graph,
+                    nid,
+                    pkt,
+                    sel_loc,
+                    num_cases,
+                    default_raw,
+                    body,
+                ) is error e do
+        {
+            outer_blk.abort();
+            return error e;
         }
-        if default_raw != 0u32 {
-            if FlowRegionId.new(default_raw) is def_rid? do {
-                self.try_lower_region(graph, def_rid, body)!;
-                self.try_copy_region_results_to_owner(graph, def_rid, nid, body)!;
-            }
-        } else {
-            body.try_op(WasmOp.unreachable)!;
-        }
-        body.try_op(WasmOp.end)!;
+        body.try_end_block(outer_blk)!;
         self.nesting_depth.* -= 1u32;
     }
 
@@ -286,10 +470,9 @@ where
                 let def_rid? = FlowRegionId.new(default_raw) else {
                     return error WasmErr.MalformedFlowGraph;
                 }
-                self.try_lower_region(graph, def_rid, body)!;
-                self.try_copy_region_results_to_owner(graph, def_rid, nid, body)!;
+                self.try_lower_region_and_copy(graph, def_rid, nid, body)!;
             } else {
-                body.try_op(WasmOp.unreachable)!;
+                body.try_op(WasmNullaryOp.unreachable)!;
             }
             return;
         }
@@ -316,7 +499,7 @@ where
             z
         }
 
-        if span <= 128u64 {
+        if span <= 128u64 and num_cases <= 128usize {
             self
                 .try_lower_switch_dense(
                     graph,
@@ -334,10 +517,16 @@ where
         }
     }
 
-    fn try_lower_theta_loop(
+    fn try_lower_theta_loop_body(
         *self,
         graph: *FlowGraph<.A = GA, .allocator = ga>,
         nid: FlowNodeId,
+        body_rid: FlowRegionId,
+        arg_base: usize,
+        res_base: usize,
+        res_len: usize,
+        carried: usize,
+        out_loc: WasmLocalId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
     where
@@ -345,40 +534,9 @@ where
         requires GA :- Allocator,
         quote ga: lift *GA,
     {
-        let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
-        let body_raw? = graph.packet_aux(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
-        let body_rid? = FlowRegionId.new(body_raw) else { return error WasmErr.MalformedFlowGraph; }
-        let body_row? = graph.region_row(body_rid) else { return error WasmErr.MalformedFlowGraph; }
-
-        let n_args = body_row.args.len_usize();
-        let arg_base = body_row.args.start_usize();
-        for ai in 0usize..n_args {
-            let arg_raw? = graph.extra_word(arg_base + ai) else { continue; }
-            let arg_fv? = FlowValId.new(arg_raw) else { continue; }
-            let arg_loc = self.try_ensure_val(body, arg_fv)!;
-            if graph.packet_val_in(pkt, ai) is init_fv? do {
-                body.try_local_get(self.try_ensure_val(body, init_fv)!)!;
-                body.try_local_set(arg_loc)!;
-            }
-        }
-
-        let prev_break = self.loop_break_depth.*;
-        body.try_block(BlockType.empty)!;
-        body.try_loop(BlockType.empty)!;
-        self.nesting_depth.* += 2u32;
-        self.loop_break_depth.* = self.nesting_depth.*;
-
         self.try_lower_region(graph, body_rid, body)!;
 
         -- Capture non-carried extra outputs and predicate BEFORE overwriting `body_row.args`.
-        let res_len = body_row.results.len_usize();
-        let res_base = body_row.results.start_usize();
-        let carried = if n_args > 0usize and res_len > 1usize {
-            n_args.min(res_len - 1usize)
-        } else {
-            0usize
-        }
-        let out_loc = self.try_ensure_node_out(body, nid)!;
         if res_len > 1usize and res_len - 1usize > carried {
             for ri in carried..(res_len - 1usize) {
                 let res_raw? = graph.extra_word(res_base + 1usize + ri) else { continue; }
@@ -422,11 +580,111 @@ where
         }
 
         body.try_i64_const(0i64)!;
-        body.try_op(WasmOp.i64_ne)!;
-        body.try_br_if(0u32)!;
-        body.try_op(WasmOp.end)!; -- end loop
-        body.try_op(WasmOp.end)!; -- end block
-        self.nesting_depth.* -= 2u32;
+        body.try_op(WasmNullaryOp.i64_ne)!;
+        body.try_br_if(0u32)
+    }
+
+    fn try_lower_theta_loop_wrapped(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body_rid: FlowRegionId,
+        arg_base: usize,
+        res_base: usize,
+        res_len: usize,
+        carried: usize,
+        out_loc: WasmLocalId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let lp_g = body.try_loop(BlockType.empty)!;
+        self.nesting_depth.* += 1u32;
+        self.loop_break_depth.* = self.nesting_depth.*;
+        if
+            self
+                .try_lower_theta_loop_body(
+                    graph,
+                    nid,
+                    body_rid,
+                    arg_base,
+                    res_base,
+                    res_len,
+                    carried,
+                    out_loc,
+                    body,
+                ) is error e do
+        {
+            lp_g.abort();
+            return error e;
+        }
+        body.try_end_loop(lp_g)!;
+        self.nesting_depth.* -= 1u32;
+    }
+
+    fn try_lower_theta_loop(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
+        let body_raw? = graph.packet_aux(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
+        let body_rid? = FlowRegionId.new(body_raw) else { return error WasmErr.MalformedFlowGraph; }
+        let body_row? = graph.region_row(body_rid) else { return error WasmErr.MalformedFlowGraph; }
+
+        let n_args = body_row.args.len_usize();
+        let arg_base = body_row.args.start_usize();
+        for ai in 0usize..n_args {
+            let arg_raw? = graph.extra_word(arg_base + ai) else { continue; }
+            let arg_fv? = FlowValId.new(arg_raw) else { continue; }
+            let arg_loc = self.try_ensure_val(body, arg_fv)!;
+            if graph.packet_val_in(pkt, ai) is init_fv? do {
+                body.try_local_get(self.try_ensure_val(body, init_fv)!)!;
+                body.try_local_set(arg_loc)!;
+            }
+        }
+
+        let res_len = body_row.results.len_usize();
+        let res_base = body_row.results.start_usize();
+        let carried = if n_args > 0usize and res_len > 1usize {
+            n_args.min(res_len - 1usize)
+        } else {
+            0usize
+        }
+        let out_loc = self.try_ensure_node_out(body, nid)!;
+
+        let prev_break = self.loop_break_depth.*;
+        let blk_g = body.try_block(BlockType.empty)!;
+        self.nesting_depth.* += 1u32;
+        if
+            self
+                .try_lower_theta_loop_wrapped(
+                    graph,
+                    nid,
+                    body_rid,
+                    arg_base,
+                    res_base,
+                    res_len,
+                    carried,
+                    out_loc,
+                    body,
+                ) is error e do
+        {
+            blk_g.abort();
+            self.loop_break_depth.* = prev_break;
+            return error e;
+        }
+        body.try_end_block(blk_g)!;
+        self.nesting_depth.* -= 1u32;
         self.loop_break_depth.* = prev_break;
 
         when {
@@ -499,7 +757,7 @@ where
             .ret_val or .err_propagate => {
                 self.try_emit_restore_sp(body)!;
                 body.try_local_get(self.ret_local.*)!;
-                body.try_op(WasmOp.ret)!;
+                body.try_op(WasmNullaryOp.ret)!;
             },
             .break_loop => {
                 let loop_d? = self.loop_break_depth.* else { return error WasmErr.InvalidControlNesting; }

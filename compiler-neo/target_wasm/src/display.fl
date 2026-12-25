@@ -4,7 +4,7 @@
 -}
 use builtin.fmt.{ByteWriter, Display}
 use luna_base.ExtraSlice;
-use module.{WasmImportDesc, WasmModule}
+use module.{WasmGlobalInit, WasmImportDesc, WasmModule}
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
@@ -37,6 +37,32 @@ pub fn write_wasm_sexpr_bytes(
         }
     }
     output.write_str("\"")
+}
+
+fn write_global_init(output: *W, init: WasmGlobalInit) -> !W.Err void where W :- ByteWriter {
+    init match {
+        .i32(v) => {
+            let s = std.fmt.format("(i32.const {})", v);
+            output.write_str(s.as_str())
+        },
+        .i64(v) => {
+            let s = std.fmt.format("(i64.const {})", v);
+            output.write_str(s.as_str())
+        },
+        .f32(bits) => {
+            let s = std.fmt.format("(f32.const-bits {})", bits);
+            output.write_str(s.as_str())
+        },
+        .f64(bits) => {
+            let s = std.fmt.format("(f64.const-bits {})", bits);
+            output.write_str(s.as_str())
+        },
+        .v128(_) => output.write_str("(v128.const)"),
+        .ref_null(rt) => {
+            let s = std.fmt.format("(ref.null {})", rt.name());
+            output.write_str(s.as_str())
+        },
+    }
 }
 
 pub fn write_wasm_module_sexpr(module: *WasmModule<.A = A, .allocator = alloc>, output: *W) -> !W.Err void
@@ -86,11 +112,11 @@ where
                 output.write_str(s.as_str())!;
             },
             .memory(lim) => {
-                let s = std.fmt.format(" (memory {})", lim.min);
+                let s = std.fmt.format(" (memory {})", lim.min());
                 output.write_str(s.as_str())!;
             },
             .table { elem_ty, limits } => {
-                let s = std.fmt.format(" (table {} {})", limits.min, elem_ty.name());
+                let s = std.fmt.format(" (table {} {})", limits.min(), elem_ty.name());
                 output.write_str(s.as_str())!;
             },
             .global { ty, mutable } => {
@@ -102,25 +128,59 @@ where
         output.write_str(")")!;
     }
 
-    -- Memories
-    for i in 0usize..module.memory_count() {
-        let lim = module.memory_at(i).unwrap();
-        if lim.max is max_p? do {
-            let s = std.fmt.format("\n  (memory (id {}) (min {}) (max {}))", i, lim.min, max_p);
+    -- Tables
+    let imp_tables = module.imported_table_count().as(usize);
+    for i in 0usize..module.table_count() {
+        let tbl = module.table_at(i).unwrap();
+        if tbl.limits.max() is max_t? do {
+            let s =
+                std
+                    .fmt
+                    .format(
+                        "\n  (table (id {}) (min {}) (max {}) {})",
+                        imp_tables + i,
+                        tbl.limits.min(),
+                        max_t,
+                        tbl.elem_ty.name(),
+                    );
             output.write_str(s.as_str())!;
         } else {
-            let s = std.fmt.format("\n  (memory (id {}) (min {}))", i, lim.min);
+            let s =
+                std
+                    .fmt
+                    .format(
+                        "\n  (table (id {}) (min {}) {})",
+                        imp_tables + i,
+                        tbl.limits.min(),
+                        tbl.elem_ty.name(),
+                    );
+            output.write_str(s.as_str())!;
+        }
+    }
+
+    -- Memories
+    let imp_mems = module.imported_memory_count().as(usize);
+    for i in 0usize..module.memory_count() {
+        let lim = module.memory_at(i).unwrap();
+        if lim.max() is max_p? do {
+            let s =
+                std.fmt.format("\n  (memory (id {}) (min {}) (max {}))", imp_mems + i, lim.min(), max_p);
+            output.write_str(s.as_str())!;
+        } else {
+            let s = std.fmt.format("\n  (memory (id {}) (min {}))", imp_mems + i, lim.min());
             output.write_str(s.as_str())!;
         }
     }
 
     -- Globals
+    let imp_globals = module.imported_global_count().as(usize);
     for i in 0usize..module.global_count() {
         let g = module.global_at(i).unwrap();
         let mut_tag = if g.mutable { "mut" } else { "const" }
-        let s =
-            std.fmt.format("\n  (global (id {}) ({} {}) (init {}))", i, mut_tag, g.ty.name(), g.init_i64);
-        output.write_str(s.as_str())!;
+        let hdr = std.fmt.format("\n  (global (id {}) ({} {}) ", imp_globals + i, mut_tag, g.ty().name());
+        output.write_str(hdr.as_str())!;
+        write_global_init(output, g.init)!;
+        output.write_str(")")!;
     }
 
     -- Exports
@@ -128,7 +188,7 @@ where
         let exp = module.export_at(i).unwrap();
         output.write_str("\n  (export ")!;
         write_wasm_sexpr_bytes(output, str_slab, exp.name)!;
-        let s = std.fmt.format(" ({} {}))", exp.kind.name(), exp.index);
+        let s = std.fmt.format(" ({} {}))", exp.target.kind().name(), exp.target.raw_index());
         output.write_str(s.as_str())!;
     }
 

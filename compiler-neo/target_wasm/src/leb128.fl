@@ -1,10 +1,16 @@
 {-
     Exact WebAssembly Core 2.0 unsigned and signed LEB128 encoders and checked decoders.
-    Enforces strict 5-byte (32-bit) and 10-byte (64-bit) canonical upper-bit validation.
+    Enforces strict 5-byte (32-bit / 33-bit blocktype) and 10-byte (64-bit) canonical
+    upper-bit validation, plus checked `usize -> u32` wire length narrowing.
 -}
 use errors.WasmErr;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
+
+pub pure fn try_checked_u32_len(n: usize) -> !WasmErr u32 {
+    return error WasmErr.ModuleTooLarge while n > u32.MAX.as(usize);
+    n.as(u32)
+}
 
 pub fn try_encode_uleb32(out: *Vec<u8, .A = A, .allocator = alloc>, value: u32) -> !AllocErr void
 where
@@ -110,6 +116,51 @@ where
     deliver_alloc<alloc>(try_encode_sleb32<.A = A, .alloc = alloc>(out, value))
 }
 
+{-
+    Encode a non-negative `u32` type index as a canonical signed 33-bit LEB128 (`s33`, Wasm §5.3.2).
+    Never produces negative values or collides with `0x40..=0x7F` even when `raw >= 2^31`.
+-}
+pub fn try_encode_sleb33_u32(out: *Vec<u8, .A = A, .allocator = alloc>, raw: u32) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(out.buffer(), .heap)
+            and system(),
+{
+    var v = raw.as(u64);
+    while true {
+        var byte = builtin.math.bit_and(v, 0x7Fu64).as(u8);
+        let sign_bit = builtin.math.bit_and(byte, 0x40u8) != 0u8;
+        v = builtin.math.wrapping_shr(v, 7u32);
+        let done = v == 0u64 and not sign_bit;
+        if not done {
+            byte = builtin.math.bit_or(byte, 0x80u8);
+        }
+        out.try_push(byte)!;
+        break while done;
+    }
+}
+
+pub fn encode_sleb33_u32(out: *Vec<u8, .A = A, .allocator = alloc>, raw: u32) -> !DecideAllocErr(alloc) void
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(out.buffer(), .heap)
+            and system(),
+{
+    deliver_alloc<alloc>(try_encode_sleb33_u32<.A = A, .alloc = alloc>(out, raw))
+}
+
 pub fn try_encode_sleb64(out: *Vec<u8, .A = A, .allocator = alloc>, value: i64) -> !AllocErr void
 where
     A: Type,
@@ -197,6 +248,37 @@ pub fn decode_sleb32(buf: Slice<u8>, start: usize) -> !WasmErr Tuple<i32, usize>
                 result = builtin.math.bit_or(result, sign_mask);
             }
             return (result'bitvec.as(i32), pos);
+        }
+        return error WasmErr.Leb128Overflow while shift >= 35u32;
+    }
+    error WasmErr.Leb128Overflow
+}
+
+{- Decode canonical signed 33-bit LEB128 (`s33`, Wasm §5.3.2 blocktype). -}
+pub fn decode_sleb33(buf: Slice<u8>, start: usize) -> !WasmErr Tuple<i64, usize> {
+    var result = 0u64;
+    var shift = 0u32;
+    var pos = start;
+    while true {
+        return error WasmErr.UnexpectedEof while pos >= buf.len();
+        let byte = buf[pos].*;
+        pos += 1usize;
+        if shift == 28u32 {
+            let cont = builtin.math.bit_and(byte, 0x80u8) != 0u8;
+            let sign = builtin.math.bit_and(byte, 0x10u8) != 0u8;
+            let upper = builtin.math.bit_and(byte, 0x60u8);
+            let valid_upper = if sign { upper == 0x60u8 } else { upper == 0x00u8 }
+            return error WasmErr.Leb128Overflow while cont or not valid_upper;
+        }
+        let low = builtin.math.bit_and(byte, 0x7Fu8).as(u64);
+        result = builtin.math.bit_or(result, builtin.math.wrapping_shl(low, shift));
+        shift += 7u32;
+        if builtin.math.bit_and(byte, 0x80u8) == 0u8 {
+            if shift < 64u32 and builtin.math.bit_and(byte, 0x40u8) != 0u8 {
+                let sign_mask = builtin.math.wrapping_shl(u64.MAX, shift);
+                result = builtin.math.bit_or(result, sign_mask);
+            }
+            return (result'bitvec.as(i64), pos);
         }
         return error WasmErr.Leb128Overflow while shift >= 35u32;
     }
