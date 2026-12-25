@@ -1,5 +1,7 @@
 use std.ffi.c;
 use std.fs.File;
+use std.hal;
+use std.hal.flags.{MemProt, MmapFlags}
 use std.os.linux;
 use std.prelude.*;
 use view.ReadView;
@@ -29,7 +31,17 @@ derive Clone, Copy, Eq, Debug for Access;
 ^attrs.abi(.c)
 fn msync(addr: usize, len: usize, flags: i32) -> i32;
 
-const MS_SYNC: i32 = 4;
+^attrs.abi(.c)
+fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
+
+^attrs.abi(.c)
+fn munmap(addr: usize, len: usize) -> i32;
+
+const MS_SYNC: i32 = if build.target.is_linux() { 4i32 } else { 16i32 }
+
+pure comptime fn is_supported_platform() -> bool {
+    hal.linux.is_linux_native_arch() or build.target.is_unix()
+}
 
 pub struct Mapping {
     base: c.ConstPtr<u8>,
@@ -41,17 +53,23 @@ impl Drop for Mapping {
     fn drop(*self) {
         -- The affine owner always describes one complete live mapping.
         -- Drop has no error channel. Writeback errors are reported by flush.
-        let _ = unsafe { linux.munmap(self.base.*.addr(), self.count.*) }
+        inline if hal.linux.is_linux_native_arch() {
+            let _ = unsafe { linux.munmap(self.base.*.addr(), self.count.*) }
+        } else if build.target.is_unix() {
+            let _ = unsafe { munmap(self.base.*.addr(), self.count.*) }
+        }
     }
 }
 
 impl Mapping {
     pub spec fn buffer(*self) -> MemoryView = ptr_from_addr<u8>(self.base.*.addr())'refcell(0usize..self.count.*);
 
-    fn create(fd: i32, offset: i64, length: usize, access: Access, flags: i32) -> !MapErr Self {
+    fn create(fd: i32, offset: i64, length: usize, access: Access, map_flags: MmapFlags) -> !MapErr Self {
         return error MapErr.Empty while length == 0usize;
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-            let prot = if access matches .read_only { linux.PROT_READ } else { builtin.math.bit_or(linux.PROT_READ, linux.PROT_WRITE) }
+        let mem_prot = if access matches .read_only { MemProt.READ } else { MemProt.READ_WRITE }
+        inline if hal.linux.is_linux_native_arch() {
+            let prot = mem_prot.to_linux_bits();
+            let flags = map_flags.to_linux_bits();
 
             -- Non-fixed kernel-selected address, with bounded file range or anonymous pages.
             let addr = unsafe { linux.mmap(0usize, length, prot, flags, fd, offset) }
@@ -65,26 +83,41 @@ impl Mapping {
             -- mmap returned a live region of exactly the requested visible length.
             let base = unsafe { c.ConstPtr<u8>.from_raw_unchecked(addr.as(usize)) }
             Mapping { base: base, count: length, access: access }
+        } else if build.target.is_unix() {
+            let prot = mem_prot.to_posix_bits();
+            let flags = map_flags.to_posix_bits();
+
+            -- POSIX / macOS mmap fallback (`MAP_FAILED == usize.MAX`).
+            let addr = unsafe { mmap(0usize, length, prot, flags, fd, offset) }
+            return error MapErr.MapFailed while addr == usize.MAX;
+            if addr == 0usize {
+                let _ = unsafe { munmap(0usize, length) }
+                return error MapErr.MapFailed;
+            }
+
+            let base = unsafe { c.ConstPtr<u8>.from_raw_unchecked(addr) }
+            Mapping { base: base, count: length, access: access }
         } else {
             error MapErr.Unsupported
         }
     }
 
     pub fn anonymous(length: usize) -> !MapErr Self {
-        Self.create(-1i32, 0i64, length, .private_copy, builtin.math.bit_or(linux.MAP_PRIVATE, linux.MAP_ANONYMOUS))
+        Self.create(-1i32, 0i64, length, .private_copy, MmapFlags.PRIVATE_ANON)
     }
 
     -- Caller must prevent truncation and conflicting external writes while mapped.
     pub unsafe fn file(file: *File, offset: u64, length: usize, .access: Access = .read_only) -> !MapErr Self {
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        inline if is_supported_platform() {
             return error MapErr.Empty while length == 0usize;
-            return error MapErr.Unaligned while offset % std.mem.OS_PAGE_SIZE.as(u64) != 0u64;
+            let page_size = hal.runtime_page_size().as(u64);
+            return error MapErr.Unaligned while offset % page_size != 0u64;
             let meta = file.metadata()! {
                 _ => return error MapErr.Metadata,
             }
             let end? = offset.checked_add(length.as(u64)) else { return error MapErr.OutsideFile; }
             return error MapErr.OutsideFile while end > meta.len();
-            let flags = if access matches .shared_write { linux.MAP_SHARED } else { linux.MAP_PRIVATE }
+            let flags = if access matches .shared_write { MmapFlags.SHARED } else { MmapFlags.PRIVATE }
             Self.create(file.as_raw_fd(), offset.as(i64), length, access, flags)
         } else {
             error MapErr.Unsupported
@@ -92,6 +125,7 @@ impl Mapping {
     }
 
     pub fn len(*self) -> usize = self.count.*;
+
     pub fn view(*self) -> &self ReadView = ReadView { owner: self, start: 0usize, count: self.len() }
 
     pub fn get(*self, index: usize) -> ?u8 {

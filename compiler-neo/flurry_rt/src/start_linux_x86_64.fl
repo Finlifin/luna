@@ -17,7 +17,9 @@ pub const AT_PHENT: u64 = 4u64;
 pub const AT_PHNUM: u64 = 5u64;
 pub const AT_PAGESZ: u64 = 6u64;
 pub const AT_BASE: u64 = 7u64;
+pub const AT_HWCAP: u64 = 16u64;
 pub const AT_RANDOM: u64 = 25u64;
+pub const AT_HWCAP2: u64 = 26u64;
 pub const AT_SYSINFO_EHDR: u64 = 33u64;
 
 pub const DEFAULT_PAGE_SIZE: usize = 4096usize;
@@ -53,6 +55,8 @@ pub struct AuxvInfo {
     pub phent: u64,
     pub phnum: u64,
     pub base: u64,
+    pub hwcap: u64,
+    pub hwcap2: u64,
     pub random_addr: u64,
     pub vdso_ehdr: u64,
 }
@@ -67,6 +71,8 @@ impl AuxvInfo {
             phent: 0u64,
             phnum: 0u64,
             base: 0u64,
+            hwcap: 0u64,
+            hwcap2: 0u64,
             random_addr: 0u64,
             vdso_ehdr: 0u64,
         }
@@ -164,6 +170,8 @@ pub fn parse_auxv_words(words: Slice<u64>) -> AuxvInfo {
                 }
             },
             tag == AT_BASE => info.base = val,
+            tag == AT_HWCAP => info.hwcap = val,
+            tag == AT_HWCAP2 => info.hwcap2 = val,
             tag == AT_RANDOM => info.random_addr = val,
             tag == AT_SYSINFO_EHDR => info.vdso_ehdr = val,
             else => {},
@@ -239,6 +247,8 @@ pub unsafe fn flurry_rt_init_from_env(argc: usize, argv_addr: usize, envp_addr: 
                     }
                 },
                 tag == AT_BASE => info.base = val,
+                tag == AT_HWCAP => info.hwcap = val,
+                tag == AT_HWCAP2 => info.hwcap2 = val,
                 tag == AT_RANDOM => info.random_addr = val,
                 tag == AT_SYSINFO_EHDR => info.vdso_ehdr = val,
                 else => {},

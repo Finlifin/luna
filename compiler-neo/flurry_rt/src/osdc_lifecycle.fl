@@ -18,6 +18,7 @@ use abi_types.{
     FRAME_RESERVE,
     KEEP_NON_CANCEL,
     RtErr,
+    RtTargetArch,
     STATE_ABORTED,
     STATE_COMPLETED,
     STATE_PREPARED,
@@ -30,7 +31,13 @@ use abi_types.{
 use builtin.mem.NonNull;
 use mem_ops.flurry_memcpy;
 use osdc_stack.{flurry_current_thread_id, validate_stack_capacity}
-use osdc_switch.{AMD64_SWITCH_FRAME_BYTES, SwitchFrame64, flurry_ctx_seed_frame}
+use osdc_switch.{
+    SwitchFrame64,
+    SwitchFrameAarch64,
+    flurry_ctx_seed_frame,
+    flurry_ctx_seed_frame_aarch64,
+    switch_frame_bytes_for_arch,
+}
 use osdc_unwind.flurry_osdc_unwind_next;
 use std.prelude.*;
 use std.sync.AtomicOrdering;
@@ -72,8 +79,9 @@ pub fn flurry_cont_operation(k: *ContFrame) -> u64 = k.operation.*;
 pub fn flurry_cont_origin_thread_id(k: *ContFrame) -> u64 = k.origin_thread.*;
 
 {-
-    Compute aligned addresses for `ContFrame`, output slot, and initial 64B `SwitchFrame64`
-    inside a freshly acquired continuation stack `[base_addr .. base_addr + stack_bytes)`.
+    Compute aligned addresses for `ContFrame`, output slot, and initial switch frame
+    (`switch_frame_bytes`: 64B on x86-64, 176B on AArch64) inside a freshly acquired
+    continuation stack `[base_addr .. base_addr + stack_bytes)`.
 -}
 pub pure fn compute_cont_stack_layout(
     base_addr: usize,
@@ -82,13 +90,14 @@ pub pure fn compute_cont_stack_layout(
     output_bytes: usize,
     is_custom_pool: bool,
     receipt: StackReceipt,
+    .switch_frame_bytes: usize = switch_frame_bytes_for_arch(RtTargetArch.host()),
 ) -> !RtErr PreparedContLayout {
     let high =
         validate_stack_capacity(
             base_addr,
             stack_bytes,
             requested_min,
-            AMD64_SWITCH_FRAME_BYTES,
+            switch_frame_bytes,
             output_bytes,
             is_custom_pool,
             receipt,
@@ -97,30 +106,41 @@ pub pure fn compute_cont_stack_layout(
     let record_addr = builtin.math.wrapping_sub(aligned, FRAME_RESERVE);
     let out_raw = builtin.math.wrapping_sub(record_addr, output_bytes);
     let out_aligned = builtin.math.bit_and(out_raw, ALIGN_DOWN_16);
-    let initial_sp = builtin.math.wrapping_sub(out_aligned, AMD64_SWITCH_FRAME_BYTES);
+    let initial_sp = builtin.math.wrapping_sub(out_aligned, switch_frame_bytes);
     PreparedContLayout { frame_addr: record_addr, output_addr: out_aligned, initial_sp: initial_sp }
 }
 
-{-
-    Seed a `ContFrame` and its initial 64B switch frame on a freshly acquired stack,
-    inheriting `task_id`, `evidence_head`, and optional custom `pool` from `parent_ctx`.
--}
-pub unsafe fn flurry_cap_init_frame(
+pub pure fn compute_cont_stack_layout_for_arch(
+    arch: RtTargetArch,
+    base_addr: usize,
+    stack_bytes: usize,
+    requested_min: usize,
+    output_bytes: usize,
+    is_custom_pool: bool,
+    receipt: StackReceipt,
+) -> !RtErr PreparedContLayout {
+    compute_cont_stack_layout(
+        base_addr,
+        stack_bytes,
+        requested_min,
+        output_bytes,
+        is_custom_pool,
+        receipt,
+        .switch_frame_bytes = switch_frame_bytes_for_arch(arch),
+    )
+}
+
+unsafe fn init_cont_frame_record(
     layout: PreparedContLayout,
     base_addr: usize,
     stack_bytes: usize,
     entry_fn_addr: usize,
     env_addr: usize,
     output_bytes: u64,
-    trampoline_addr: usize,
-    cont_entry_addr: usize,
     parent_ctx: *TaskContext,
     custom_pool: ?StackPoolVtable,
     receipt: StackReceipt,
 ) -> *ContFrame {
-    let switch_ptr = builtin.mem.raw_ptr(SwitchFrame64, layout.initial_sp);
-    flurry_ctx_seed_frame(switch_ptr, layout.frame_addr, cont_entry_addr, trampoline_addr);
-
     let frame = builtin.mem.raw_ptr(ContFrame, layout.frame_addr);
     frame.* = ContFrame.zeroed();
     frame.saved_sp.* = layout.initial_sp;
@@ -140,6 +160,115 @@ pub unsafe fn flurry_cap_init_frame(
         frame.inner.pool.* = NonNull<StackPoolVtable>.from_addr(builtin.mem.ptr_addr(frame.pool));
     }
     frame
+}
+
+{-
+    Seed a `ContFrame` and its initial 64B x86-64 switch frame on a freshly acquired stack,
+    inheriting `task_id`, `evidence_head`, and optional custom `pool` from `parent_ctx`.
+-}
+pub unsafe fn flurry_cap_init_frame(
+    layout: PreparedContLayout,
+    base_addr: usize,
+    stack_bytes: usize,
+    entry_fn_addr: usize,
+    env_addr: usize,
+    output_bytes: u64,
+    trampoline_addr: usize,
+    cont_entry_addr: usize,
+    parent_ctx: *TaskContext,
+    custom_pool: ?StackPoolVtable,
+    receipt: StackReceipt,
+) -> *ContFrame {
+    let switch_ptr = builtin.mem.raw_ptr(SwitchFrame64, layout.initial_sp);
+    flurry_ctx_seed_frame(switch_ptr, layout.frame_addr, cont_entry_addr, trampoline_addr);
+    init_cont_frame_record(
+        layout,
+        base_addr,
+        stack_bytes,
+        entry_fn_addr,
+        env_addr,
+        output_bytes,
+        parent_ctx,
+        custom_pool,
+        receipt,
+    )
+}
+
+{-
+    Seed a `ContFrame` and its initial 176B AArch64 `SwitchFrameAarch64` on a freshly acquired stack.
+-}
+pub unsafe fn flurry_cap_init_frame_aarch64(
+    layout: PreparedContLayout,
+    base_addr: usize,
+    stack_bytes: usize,
+    entry_fn_addr: usize,
+    env_addr: usize,
+    output_bytes: u64,
+    trampoline_addr: usize,
+    cont_entry_addr: usize,
+    parent_ctx: *TaskContext,
+    custom_pool: ?StackPoolVtable,
+    receipt: StackReceipt,
+) -> *ContFrame {
+    let switch_ptr = builtin.mem.raw_ptr(SwitchFrameAarch64, layout.initial_sp);
+    flurry_ctx_seed_frame_aarch64(switch_ptr, layout.frame_addr, cont_entry_addr, trampoline_addr);
+    init_cont_frame_record(
+        layout,
+        base_addr,
+        stack_bytes,
+        entry_fn_addr,
+        env_addr,
+        output_bytes,
+        parent_ctx,
+        custom_pool,
+        receipt,
+    )
+}
+
+pub unsafe fn flurry_cap_init_frame_for_arch(
+    arch: RtTargetArch,
+    layout: PreparedContLayout,
+    base_addr: usize,
+    stack_bytes: usize,
+    entry_fn_addr: usize,
+    env_addr: usize,
+    output_bytes: u64,
+    trampoline_addr: usize,
+    cont_entry_addr: usize,
+    parent_ctx: *TaskContext,
+    custom_pool: ?StackPoolVtable,
+    receipt: StackReceipt,
+) -> *ContFrame {
+    arch match {
+        .x86_64 =>
+            flurry_cap_init_frame(
+                layout,
+                base_addr,
+                stack_bytes,
+                entry_fn_addr,
+                env_addr,
+                output_bytes,
+                trampoline_addr,
+                cont_entry_addr,
+                parent_ctx,
+                custom_pool,
+                receipt,
+            ),
+        .aarch64 =>
+            flurry_cap_init_frame_aarch64(
+                layout,
+                base_addr,
+                stack_bytes,
+                entry_fn_addr,
+                env_addr,
+                output_bytes,
+                trampoline_addr,
+                cont_entry_addr,
+                parent_ctx,
+                custom_pool,
+                receipt,
+            ),
+    }
 }
 
 {-

@@ -308,6 +308,110 @@ pub pure fn flurry_muloti4(a: i128, b: i128) -> Tuple<i128, bool> {
     (signed_val, u_ovf or sign_ovf)
 }
 
+pub const INT128_OP_ADD: u32 = 0u32;
+pub const INT128_OP_SUB: u32 = 1u32;
+pub const INT128_OP_MUL: u32 = 2u32;
+pub const INT128_OP_DIV: u32 = 3u32;
+pub const INT128_OP_REM: u32 = 4u32;
+pub const INT128_FLAG_SIGNED: u32 = 8u32;
+pub const INT128_FLAG_CHECKED: u32 = 16u32;
+pub const INT128_FLAG_OVF_PRED: u32 = 64u32;
+
+pure fn signed_add_ovf_u128(a: U128Parts, b: U128Parts, sum: U128Parts) -> bool {
+    let sa = builtin.math.bit_and(a.hi, 0x8000_0000_0000_0000u64);
+    let sb = builtin.math.bit_and(b.hi, 0x8000_0000_0000_0000u64);
+    let sr = builtin.math.bit_and(sum.hi, 0x8000_0000_0000_0000u64);
+    sa == sb and sr != sa
+}
+
+pure fn signed_sub_ovf_u128(a: U128Parts, b: U128Parts, diff: U128Parts) -> bool {
+    let sa = builtin.math.bit_and(a.hi, 0x8000_0000_0000_0000u64);
+    let sb = builtin.math.bit_and(b.hi, 0x8000_0000_0000_0000u64);
+    let sr = builtin.math.bit_and(diff.hi, 0x8000_0000_0000_0000u64);
+    sa != sb and sr != sa
+}
+
+pure fn sub_u128_borrow(a: U128Parts, b: U128Parts) -> Tuple<U128Parts, bool> {
+    let borrow_lo = a.lo < b.lo;
+    let lo = a.lo -% b.lo;
+    let b_hi_plus = b.hi +% (if borrow_lo { 1u64 } else { 0u64 });
+    let wrap_b = borrow_lo and b_hi_plus == 0u64;
+    let borrow_hi = a.hi < b_hi_plus or wrap_b;
+    let hi = a.hi -% b_hi_plus;
+    (U128Parts { lo: lo, hi: hi }, borrow_hi)
+}
+
+{-
+    Pure-Flurry target-independent implementation of `flurry_int128` matching the exact
+    `op_flags` contract of `int128_x86_64.fl`:
+      - bits 0..2: `0=add`, `1=sub`, `2=mul`, `3=div`, `4=rem`
+      - bit 3 (`8`): signed operands
+      - bit 4 (`16`): checked overflow
+      - bit 6 (`64`): return overflow predicate `{ lo: 0|1, hi: 0 }` instead of trapping
+-}
+pub pure fn flurry_int128_eval(lhs: U128Parts, rhs: U128Parts, op_flags: u32) -> !RtErr U128Parts {
+    let op = builtin.math.bit_and(op_flags, 7u32);
+    let is_signed = builtin.math.bit_and(op_flags, INT128_FLAG_SIGNED) != 0u32;
+    let checked = builtin.math.bit_and(op_flags, INT128_FLAG_CHECKED) != 0u32;
+    let pred_only = builtin.math.bit_and(op_flags, INT128_FLAG_OVF_PRED) != 0u32;
+
+    let (res, ovf) = when {
+        op == INT128_OP_ADD => {
+            let (sum, carry) = add_u128_carry(lhs, rhs);
+            (sum, if is_signed { signed_add_ovf_u128(lhs, rhs, sum) } else { carry })
+        },
+        op == INT128_OP_SUB => {
+            let (diff, borrow) = sub_u128_borrow(lhs, rhs);
+            (diff, if is_signed { signed_sub_ovf_u128(lhs, rhs, diff) } else { borrow })
+        },
+        op == INT128_OP_MUL => {
+            if is_signed {
+                let (p, o) = flurry_muloti4(lhs.to_u128()'bitvec.as(i128), rhs.to_u128()'bitvec.as(i128));
+                (U128Parts.from_u128(p'bitvec.as(u128)), o)
+            } else {
+                let (p, o) = flurry_umuloti4(lhs.to_u128(), rhs.to_u128());
+                (U128Parts.from_u128(p), o)
+            }
+        },
+        op == INT128_OP_DIV => {
+            if is_signed {
+                let q = flurry_sdivti3(lhs.to_u128()'bitvec.as(i128), rhs.to_u128()'bitvec.as(i128))!;
+                (U128Parts.from_u128(q'bitvec.as(u128)), false)
+            } else {
+                let q = flurry_udivti3(lhs.to_u128(), rhs.to_u128())!;
+                (U128Parts.from_u128(q), false)
+            }
+        },
+        else => {
+            if is_signed {
+                let r = flurry_smodti3(lhs.to_u128()'bitvec.as(i128), rhs.to_u128()'bitvec.as(i128))!;
+                (U128Parts.from_u128(r'bitvec.as(u128)), false)
+            } else {
+                let r = flurry_umodti3(lhs.to_u128(), rhs.to_u128())!;
+                (U128Parts.from_u128(r), false)
+            }
+        },
+    }
+
+    if checked and ovf {
+        if pred_only {
+            return U128Parts { lo: 1u64, hi: 0u64 };
+        }
+        return error RtErr.SignedDivisionOverflow;
+    }
+    if pred_only {
+        return U128Parts { lo: 0u64, hi: 0u64 };
+    }
+    res
+}
+
+pub fn flurry_int128(lhs: *U128Parts, rhs: *U128Parts, op_flags: u32) -> U128Parts {
+    flurry_int128_eval(lhs.*, rhs.*, op_flags) match {
+        val! => val,
+        error _ => builtin.control.runtime_abort(),
+    }
+}
+
 -- ── IEEE-754 binary16 (f16) & bfloat16 (bf16) Soft Conversions & Ops ─────────
 
 {-
@@ -459,71 +563,8 @@ pub pure fn flurry_bf16_add(a: u16, b: u16) -> u16 =
 pub pure fn flurry_bf16_mul(a: u16, b: u16) -> u16 =
     flurry_f32_to_bf16(flurry_bf16_to_f32(a) * flurry_bf16_to_f32(b));
 
--- ── Zero-libm Pure-Flurry Scalar Trigonometry (`sin`/`cos` for `f64` & `f32`) ─
--- Cody-Waite range reduction modulo `pi/2` + odd/even minimax polynomials on `[-pi/4, pi/4]`.
-pure fn flurry_sin_cos_kernel_f64(x: f64, is_cos: bool) -> f64 {
-    let bits = x'bitvec.as(u64);
-    let abs_bits = builtin.math.bit_and(bits, 0x7FFF_FFFF_FFFF_FFFFu64);
-    if abs_bits >= 0x7FF0_0000_0000_0000u64 {
-        return 0x7FF8_0000_0000_0000u64'bitvec.as(f64); -- NaN for NaN or +/-Inf
-    }
-    if abs_bits == 0u64 {
-        return if is_cos { 1.0f64 } else { x }
-    }
-    let inv_pio2 = 0.63661977236758134308f64; -- 2 / pi
-    let pio2_hi = 1.57079632673412561417f64;  -- 33-bit exact high part of pi/2
-    let pio2_lo = 6.07710050650619224932e-11f64;
-    let scaled = x * inv_pio2;
-    let q_f = if scaled >= 0.0f64 { scaled + 0.5f64 } else { scaled - 0.5f64 }
-    let q_i = q_f.as(i64);
-    let q_d = q_i.as(f64);
-    let r = x - q_d * pio2_hi - q_d * pio2_lo;
-    let r2 = r * r;
-
-    -- Sin polynomial on [-pi/4, pi/4]: r * (1 - r^2/6 + r^4/120 - r^6/5040 + r^8/362880 - r^10/39916800)
-    let sin_r =
-        r
-            * (1.0f64
-                + r2
-                    * (-1.66666666666666324348e-1f64
-                        + r2
-                            * (8.33333333332248946124e-3f64
-                                + r2
-                                    * (-1.98412698298579493134e-4f64
-                                        + r2
-                                            * (2.75573137070700676789e-6f64
-                                                + r2 * -2.50507602534068634195e-8f64)))));
-
-    -- Cos polynomial on [-pi/4, pi/4]: 1 - r^2/2 + r^4/24 - r^6/720 + r^8/40320 - r^10/3628800
-    let cos_r =
-        1.0f64
-            + r2
-                * (-0.5f64
-                    + r2
-                        * (4.16666666666666019037e-2f64
-                            + r2
-                                * (-1.38888888888741095749e-3f64
-                                    + r2
-                                        * (2.48015872894767294178e-5f64
-                                            + r2 * -2.75573143513906633035e-7f64))));
-
-    let q_u = (q_i +% (if is_cos { 1i64 } else { 0i64 }))'bitvec.as(u64);
-    let quad = builtin.math.bit_and(q_u, 3u64);
-    when {
-        quad == 0u64 => sin_r,
-        quad == 1u64 => cos_r,
-        quad == 2u64 => -sin_r,
-        else => -cos_r,
-    }
-}
-
-pub pure fn flurry_f64_sin(x: f64) -> f64 = flurry_sin_cos_kernel_f64(x, false);
-
-pub pure fn flurry_f64_cos(x: f64) -> f64 = flurry_sin_cos_kernel_f64(x, true);
-
-pub pure fn flurry_f32_sin(x: f32) -> f32 = flurry_sin_cos_kernel_f64(x.as(f64), false).as(f32);
-
-pub pure fn flurry_f32_cos(x: f32) -> f32 = flurry_sin_cos_kernel_f64(x.as(f64), true).as(f32);
+-- Re-export pure-Flurry `sin`/`cos` from `soft_math` for existing callers.
+pub use soft_math.{flurry_f32_cos, flurry_f32_sin, flurry_f64_cos, flurry_f64_sin}
 
 -- ── Wide BitVec<N> (Multi-Word Little-Endian u64 Slice) Helpers ──────────────
 pub fn flurry_wide_popcnt(words: Slice<u64>) -> u64 {

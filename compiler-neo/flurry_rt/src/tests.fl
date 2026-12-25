@@ -18,9 +18,12 @@ use abi_types.{
     DropNode,
     EvidenceBinding,
     RtErr,
+    RtTargetArch,
     StackPoolVtable,
     StackReceipt,
     TaskContext,
+    rt_primitive_min_frame_bytes,
+    rt_primitive_specs_for_arch,
 }
 use atomics.{Atomic128StripeTable, PaddedStripeLock, U128Word}
 use builtin.mem.NonNull;
@@ -51,8 +54,10 @@ use mem_ops_x86_64.{
 use osdc_lifecycle.{
     AbortDisposition,
     compute_cont_stack_layout,
+    compute_cont_stack_layout_for_arch,
     flurry_abort_enter_state,
     flurry_cap_init_frame,
+    flurry_cap_init_frame_aarch64,
     flurry_cont_abort,
     flurry_cont_args,
     flurry_cont_check_owner,
@@ -84,29 +89,66 @@ use osdc_stack.{
     flurry_system_stack_acquire,
     flurry_system_stack_drain_cache,
     flurry_system_stack_release,
+    min_certified_slot_bytes,
+    min_certified_slot_bytes_for_arch,
     round_stack_size,
     validate_stack_capacity,
+    validate_stack_capacity_for_arch,
 }
 use osdc_switch.{
+    AARCH64_DEFAULT_FPCR,
+    AARCH64_DEFAULT_FPSR,
+    AARCH64_SWITCH_FRAME_BYTES,
     AMD64_SWITCH_FRAME_BYTES,
     SwitchFrame64,
+    SwitchFrameAarch64,
     X86_DEFAULT_FCW,
     X86_DEFAULT_MXCSR,
     flurry_ctx_seed_frame,
+    flurry_ctx_seed_frame_aarch64,
     flurry_ctx_seed_x86_64_bytes,
     flurry_ctx_switch_x86_64_bytes,
     flurry_ctx_trampoline_x86_64_bytes,
     flurry_osdc_drop_noop_x86_64_bytes,
     flurry_osdc_unwind_x86_64_bytes,
+    switch_frame_bytes_for_arch,
+}
+use osdc_switch_aarch64.{
+    flurry_certified_slab_acquire_aarch64_bytes,
+    flurry_certified_slab_acquire_bytes_for_arch,
+    flurry_certified_slab_release_aarch64_bytes,
+    flurry_certified_slab_release_bytes_for_arch,
+    flurry_ctx_seed_aarch64_bytes,
+    flurry_ctx_seed_bytes_for_arch,
+    flurry_ctx_switch_aarch64_bytes,
+    flurry_ctx_switch_bytes_for_arch,
+    flurry_ctx_trampoline_aarch64_bytes,
+    flurry_ctx_trampoline_bytes_for_arch,
+    flurry_osdc_drop_noop_aarch64_bytes,
+    flurry_osdc_drop_noop_bytes_for_arch,
+    flurry_osdc_unwind_aarch64_bytes,
+    flurry_osdc_unwind_bytes_for_arch,
 }
 use osdc_unwind.{
+    AARCH64_OSDC_UNWIND_FRAME_BYTES,
+    AMD64_OSDC_UNWIND_FRAME_BYTES,
     UnwindStep,
     flurry_c_barrier_pop,
     flurry_c_barrier_push,
     flurry_cont_crosses_c_frame,
     flurry_osdc_unwind_with,
+    osdc_unwind_min_frame_bytes,
 }
 use soft_arith.{
+    INT128_FLAG_CHECKED,
+    INT128_FLAG_OVF_PRED,
+    INT128_FLAG_SIGNED,
+    INT128_OP_ADD,
+    INT128_OP_DIV,
+    INT128_OP_MUL,
+    INT128_OP_REM,
+    INT128_OP_SUB,
+    U128Parts,
     flurry_bf16_add,
     flurry_bf16_mul,
     flurry_bf16_to_f32,
@@ -115,12 +157,9 @@ use soft_arith.{
     flurry_f16_mul,
     flurry_f16_sub,
     flurry_f16_to_f32,
-    flurry_f32_cos,
-    flurry_f32_sin,
     flurry_f32_to_bf16,
     flurry_f32_to_f16,
-    flurry_f64_cos,
-    flurry_f64_sin,
+    flurry_int128_eval,
     flurry_muloti4,
     flurry_sdivti3,
     flurry_smodti3,
@@ -134,6 +173,48 @@ use soft_arith.{
     flurry_wide_shl,
     flurry_wide_shr,
 }
+use soft_math.{
+    flurry_f32_atan,
+    flurry_f32_atan2,
+    flurry_f32_cbrt,
+    flurry_f32_ceil,
+    flurry_f32_cos,
+    flurry_f32_exp,
+    flurry_f32_exp2,
+    flurry_f32_floor,
+    flurry_f32_fma,
+    flurry_f32_fmod,
+    flurry_f32_hypot,
+    flurry_f32_log,
+    flurry_f32_log10,
+    flurry_f32_log2,
+    flurry_f32_pow,
+    flurry_f32_round,
+    flurry_f32_sin,
+    flurry_f32_sqrt,
+    flurry_f32_tan,
+    flurry_f32_trunc,
+    flurry_f64_atan,
+    flurry_f64_atan2,
+    flurry_f64_cbrt,
+    flurry_f64_ceil,
+    flurry_f64_cos,
+    flurry_f64_exp,
+    flurry_f64_exp2,
+    flurry_f64_floor,
+    flurry_f64_fma,
+    flurry_f64_fmod,
+    flurry_f64_hypot,
+    flurry_f64_log,
+    flurry_f64_log10,
+    flurry_f64_log2,
+    flurry_f64_pow,
+    flurry_f64_round,
+    flurry_f64_sin,
+    flurry_f64_sqrt,
+    flurry_f64_tan,
+    flurry_f64_trunc,
+}
 use soft_math_x86_64.{
     flurry_f32_cos_x86_64_bytes,
     flurry_f32_pow_x86_64_bytes,
@@ -141,13 +222,52 @@ use soft_math_x86_64.{
     flurry_f64_cos_x86_64_bytes,
     flurry_f64_sin_x86_64_bytes,
 }
+use start_linux_aarch64.{
+    START_STUB_AARCH64_CALL_RELOC_OFF,
+    flurry_runtime_abort_aarch64_bytes,
+    flurry_runtime_abort_bytes_for_arch,
+    flurry_stack_probe_aarch64_bytes,
+    flurry_stack_probe_bytes_for_arch,
+    flurry_start_stub_aarch64_bytes,
+    flurry_start_stub_bytes_for_arch,
+    flurry_sys_exit_group_aarch64_bytes,
+    flurry_sys_exit_group_bytes_for_arch,
+    flurry_sys_gettid_aarch64_bytes,
+    flurry_sys_gettid_bytes_for_arch,
+    flurry_sys_mmap_aarch64_bytes,
+    flurry_sys_mmap_bytes_for_arch,
+    flurry_sys_mprotect_aarch64_bytes,
+    flurry_sys_mprotect_bytes_for_arch,
+    flurry_sys_munmap_aarch64_bytes,
+    flurry_sys_munmap_bytes_for_arch,
+    flurry_sys_write_aarch64_bytes,
+    flurry_sys_write_bytes_for_arch,
+    flurry_syscall0_aarch64_bytes,
+    flurry_syscall0_bytes_for_arch,
+    flurry_syscall1_aarch64_bytes,
+    flurry_syscall1_bytes_for_arch,
+    flurry_syscall2_aarch64_bytes,
+    flurry_syscall2_bytes_for_arch,
+    flurry_syscall3_aarch64_bytes,
+    flurry_syscall3_bytes_for_arch,
+    flurry_syscall4_aarch64_bytes,
+    flurry_syscall4_bytes_for_arch,
+    flurry_syscall5_aarch64_bytes,
+    flurry_syscall5_bytes_for_arch,
+    flurry_syscall6_aarch64_bytes,
+    flurry_syscall6_bytes_for_arch,
+    start_stub_call_reloc_off_for_arch,
+}
 use start_linux_x86_64.{
     AT_BASE,
+    AT_HWCAP,
+    AT_HWCAP2,
     AT_NULL,
     AT_PAGESZ,
     AT_PHDR,
     AT_PHNUM,
     AT_RANDOM,
+    START_STUB_CALL_RELOC_OFF,
     flurry_rt_entry,
     flurry_rt_mmap_anon,
     flurry_rt_munmap_anon,
@@ -168,6 +288,7 @@ use start_linux_x86_64.{
     flurry_syscall4_x86_64_bytes,
     flurry_syscall5_x86_64_bytes,
     flurry_syscall6_x86_64_bytes,
+    parse_auxv_words,
     parse_initial_stack_words,
 }
 use std.os.linux;
@@ -1158,4 +1279,506 @@ test fast_f32_pow_x86_64_accuracy_and_ieee_edges {
 
     let unmap_rc = unsafe { flurry_rt_munmap_anon(base, 4096usize) }
     std.panic.assert_eq(unmap_rc, 0i64);
+}
+
+fn read_u32_le(bytes: Slice<u8>, off: usize) -> u32 {
+    let b0 = bytes[off].*.as(u32);
+    let b1 = builtin.math.wrapping_shl(bytes[off + 1usize].*.as(u32), 8u32);
+    let b2 = builtin.math.wrapping_shl(bytes[off + 2usize].*.as(u32), 16u32);
+    let b3 = builtin.math.wrapping_shl(bytes[off + 3usize].*.as(u32), 24u32);
+    builtin.math.bit_or(builtin.math.bit_or(b0, b1), builtin.math.bit_or(b2, b3))
+}
+
+fn assert_f64_near(actual: f64, expected: f64, tol: f64) {
+    let diff = actual - expected;
+    std.panic.assert(diff >= -tol and diff <= tol);
+}
+
+fn assert_f32_near(actual: f32, expected: f32, tol: f32) {
+    let diff = actual - expected;
+    std.panic.assert(diff >= -tol and diff <= tol);
+}
+
+fn assert_f64_exact(actual: f64, expected: f64) {
+    std.panic.assert_eq(actual'bitvec.as(u64), expected'bitvec.as(u64));
+}
+
+fn assert_f32_exact(actual: f32, expected: f32) {
+    std.panic.assert_eq(actual'bitvec.as(u32), expected'bitvec.as(u32));
+}
+
+fn f64_is_nan_bits(x: f64) -> bool {
+    builtin.math.bit_and(x'bitvec.as(u64), 0x7FFF_FFFF_FFFF_FFFFu64) > 0x7FF0_0000_0000_0000u64
+}
+
+fn f32_is_nan_bits(x: f32) -> bool {
+    builtin.math.bit_and(x'bitvec.as(u32), 0x7FFF_FFFFu32) > 0x7F80_0000u32
+}
+
+test aarch64_switch_frame_osdc_contracts_and_slab_budget {
+    -- 1. Verify exact 176B `SwitchFrameAarch64` size and register offsets matching `rt_switch.fl`
+    std.panic.assert_eq(Type.size_of(SwitchFrameAarch64), AARCH64_SWITCH_FRAME_BYTES);
+    std.panic.assert_eq(AARCH64_SWITCH_FRAME_BYTES, 176usize);
+    std.panic.assert_eq(switch_frame_bytes_for_arch(.x86_64), 64usize);
+    std.panic.assert_eq(switch_frame_bytes_for_arch(.aarch64), 176usize);
+    std.panic.assert_eq(osdc_unwind_min_frame_bytes(.x86_64), AMD64_OSDC_UNWIND_FRAME_BYTES);
+    std.panic.assert_eq(osdc_unwind_min_frame_bytes(.aarch64), AARCH64_OSDC_UNWIND_FRAME_BYTES);
+
+    std.panic.assert_eq(Type.field_offset_of(SwitchFrameAarch64, .x19), 0x00usize);
+    std.panic.assert_eq(Type.field_offset_of(SwitchFrameAarch64, .x20), 0x08usize);
+    std.panic.assert_eq(Type.field_offset_of(SwitchFrameAarch64, .x29), 0x50usize);
+    std.panic.assert_eq(Type.field_offset_of(SwitchFrameAarch64, .x30), 0x58usize); -- 88
+    std.panic.assert_eq(Type.field_offset_of(SwitchFrameAarch64, .d8), 0x60usize);  -- 96
+    std.panic.assert_eq(Type.field_offset_of(SwitchFrameAarch64, .d15), 0x98usize); -- 152
+    std.panic.assert_eq(Type.field_offset_of(SwitchFrameAarch64, .fpcr), 0xA0usize); -- 160
+    std.panic.assert_eq(Type.field_offset_of(SwitchFrameAarch64, .fpsr), 0xA8usize); -- 168
+
+    -- 2. Verify `flurry_ctx_seed_frame_aarch64` & `compute_cont_stack_layout_for_arch(.aarch64)`
+    var ctx = TaskContext.zeroed();
+    ctx.task_id = 42u64;
+    var backing = Vec<u8>.with_capacity(8192usize);
+    for _ in 0usize..8192usize {
+        backing.push(0u8);
+    }
+    let base_addr = unsafe { backing.as_slice().ptr().addr() }
+
+    -- A stack of 900B fits x86-64 (256 + 512 + 64 = 832B) but MUST fail ARM64 (256 + 512 + 176 = 944B)!
+    std
+        .panic
+        .assert(
+            validate_stack_capacity_for_arch(.x86_64, base_addr, 900usize, 0usize, 0usize, false, StackReceipt.zeroed())
+                .is_ok(),
+        );
+    std
+        .panic
+        .assert(
+            validate_stack_capacity_for_arch(
+                .aarch64,
+                base_addr,
+                900usize,
+                0usize,
+                0usize,
+                false,
+                StackReceipt.zeroed(),
+            ) matches error RtErr.StackTooSmall,
+        );
+
+    let layout =
+        compute_cont_stack_layout_for_arch(
+            .aarch64,
+            base_addr,
+            8192usize,
+            4096usize,
+            64usize,
+            false,
+            StackReceipt.zeroed(),
+        )
+            .unwrap();
+    std.panic.assert_eq(layout.output_addr - layout.initial_sp, AARCH64_SWITCH_FRAME_BYTES);
+    std.panic.assert_eq(layout.initial_sp % 16usize, 0usize);
+
+    let k = unsafe {
+        flurry_cap_init_frame_aarch64(
+            layout,
+            base_addr,
+            8192usize,
+            0x1111usize,
+            0x2222usize,
+            64u64,
+            0xDEAD_BEEFusize,
+            0xCAFE_BABEusize,
+            ctx.ref,
+            null,
+            StackReceipt.zeroed(),
+        )
+    }
+    std.panic.assert_eq(k.saved_sp.*, layout.initial_sp);
+    let seeded = unsafe { builtin.mem.raw_ptr(SwitchFrameAarch64, layout.initial_sp).* }
+    std.panic.assert_eq(seeded.x19, layout.frame_addr.as(u64));
+    std.panic.assert_eq(seeded.x20, 0xCAFE_BABEu64);
+    std.panic.assert_eq(seeded.x30, 0xDEAD_BEEFu64);
+    std.panic.assert_eq(seeded.fpcr, AARCH64_DEFAULT_FPCR);
+    std.panic.assert_eq(seeded.fpsr, AARCH64_DEFAULT_FPSR);
+
+    -- 3. Verify `CertifiedSlabPool` rejects under-provisioned ARM64 slot budgets
+    std.panic.assert_eq(min_certified_slot_bytes(64usize), 320usize);
+    std.panic.assert_eq(min_certified_slot_bytes(176usize), 432usize);
+    std.panic.assert_eq(min_certified_slot_bytes_for_arch(.aarch64), 432usize);
+    std
+        .panic
+        .assert(
+            unsafe {
+                CertifiedSlabPool.new(320usize, .slab_bytes = 65536usize, .switch_frame_bytes = 176usize)
+            } matches error RtErr.StackTooSmall,
+        );
+    std
+        .panic
+        .assert(
+            unsafe {
+                CertifiedSlabPool.new(416usize, .slab_bytes = 65536usize, .switch_frame_bytes = 176usize)
+            } matches error RtErr.StackTooSmall,
+        );
+    var arm_pool =
+        unsafe { CertifiedSlabPool.new(512usize, .slab_bytes = 65536usize, .switch_frame_bytes = 176usize) }
+            .unwrap();
+    std.panic.assert_eq(arm_pool.slot_size_bytes(), 512usize);
+
+    -- 4. Verify arch-parameterized `RT_PRIMITIVE_SPECS` & `AT_HWCAP`/`AT_HWCAP2` auxv parsing
+    std.panic.assert_eq(rt_primitive_min_frame_bytes("flurry_ctx_switch", .x86_64), 64u32);
+    std.panic.assert_eq(rt_primitive_min_frame_bytes("flurry_ctx_switch", .aarch64), 176u32);
+    std.panic.assert_eq(rt_primitive_min_frame_bytes("flurry_osdc_unwind", .x86_64), 48u32);
+    std.panic.assert_eq(rt_primitive_min_frame_bytes("flurry_osdc_unwind", .aarch64), 64u32);
+    let arm_specs = rt_primitive_specs_for_arch(.aarch64);
+    std.panic.assert_eq(arm_specs[16usize].*.min_frame_bytes, 176u32);
+    std.panic.assert_eq(arm_specs[20usize].*.min_frame_bytes, 64u32);
+
+    let aux_words = [AT_PAGESZ, 65536u64, AT_HWCAP, 0x1234_5678u64, AT_HWCAP2, 0x9ABC_DEF0u64, AT_NULL, 0u64];
+    let parsed_aux = parse_auxv_words(aux_words.as_slice());
+    std.panic.assert_eq(parsed_aux.page_size, 65536usize);
+    std.panic.assert_eq(parsed_aux.hwcap, 0x1234_5678u64);
+    std.panic.assert_eq(parsed_aux.hwcap2, 0x9ABC_DEF0u64);
+}
+
+test soft_math_rounding_f64_f32 {
+    let qnan = 0x7FF8_0000_0000_0000u64'bitvec.as(f64);
+    assert_f64_exact(flurry_f64_trunc(3.9f64), 3.0f64);
+    assert_f64_exact(flurry_f64_trunc(-3.9f64), -3.0f64);
+    assert_f64_exact(flurry_f64_trunc(-0.5f64), -0.0f64);
+    assert_f64_exact(flurry_f64_floor(3.9f64), 3.0f64);
+    assert_f64_exact(flurry_f64_floor(-3.1f64), -4.0f64);
+    assert_f64_exact(flurry_f64_floor(-0.0f64), -0.0f64);
+    assert_f64_exact(flurry_f64_ceil(3.1f64), 4.0f64);
+    assert_f64_exact(flurry_f64_ceil(-3.9f64), -3.0f64);
+    assert_f64_exact(flurry_f64_ceil(-0.5f64), -0.0f64);
+    assert_f64_exact(flurry_f64_round(0.5f64), 1.0f64);
+    assert_f64_exact(flurry_f64_round(-0.5f64), -1.0f64);
+    assert_f64_exact(flurry_f64_round(2.5f64), 3.0f64);
+    assert_f64_exact(flurry_f64_round(-2.5f64), -3.0f64);
+    let just_below_half = 0x3FDF_FFFF_FFFF_FFFFu64'bitvec.as(f64); -- 0.49999999999999994
+    assert_f64_exact(flurry_f64_round(just_below_half), 0.0f64);
+    std.panic.assert(f64_is_nan_bits(flurry_f64_floor(qnan)));
+    assert_f32_exact(flurry_f32_floor(-1.2f32), -2.0f32);
+    assert_f32_exact(flurry_f32_ceil(1.2f32), 2.0f32);
+    assert_f32_exact(flurry_f32_trunc(-2.9f32), -2.0f32);
+    assert_f32_exact(flurry_f32_round(1.5f32), 2.0f32);
+    assert_f32_exact(flurry_f32_round(-1.5f32), -2.0f32);
+}
+
+test soft_math_sqrt_cbrt_f64_f32 {
+    let pos_inf = 0x7FF0_0000_0000_0000u64'bitvec.as(f64);
+    let neg_inf = 0xFFF0_0000_0000_0000u64'bitvec.as(f64);
+    let min_sub_f64 = 0x0000_0000_0000_0001u64'bitvec.as(f64);
+
+    assert_f64_exact(flurry_f64_sqrt(4.0f64), 2.0f64);
+    assert_f64_exact(flurry_f64_sqrt(-0.0f64), -0.0f64);
+    std.panic.assert(f64_is_nan_bits(flurry_f64_sqrt(-1.0f64)));
+    assert_f64_exact(flurry_f64_sqrt(pos_inf), pos_inf);
+    assert_f64_near(flurry_f64_sqrt(2.0f64), 1.4142135623730951f64, 1.0e-15f64);
+    let sub_sq = 0x0000_0000_0001_0000u64'bitvec.as(f64); -- 2^-1058
+    let sub_rt = flurry_f64_sqrt(sub_sq);
+    assert_f64_exact(sub_rt * sub_rt, sub_sq);
+    assert_f32_near(flurry_f32_sqrt(2.0f32), 1.41421356f32, 1.0e-6f32);
+    std.panic.assert(f32_is_nan_bits(flurry_f32_sqrt(-4.0f32)));
+
+    assert_f64_near(flurry_f64_cbrt(27.0f64), 3.0f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_cbrt(-8.0f64), -2.0f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_cbrt(0.125f64), 0.5f64, 1.0e-14f64);
+    assert_f64_exact(flurry_f64_cbrt(-0.0f64), -0.0f64);
+    assert_f64_exact(flurry_f64_cbrt(neg_inf), neg_inf);
+    assert_f64_near(flurry_f64_cbrt(min_sub_f64), 1.7031839360032603e-108f64, 1.0e-121f64);
+    assert_f32_near(flurry_f32_cbrt(-27.0f32), -3.0f32, 1.0e-6f32);
+}
+
+test soft_math_fma_hypot_fmod_f64_f32 {
+    let pos_inf = 0x7FF0_0000_0000_0000u64'bitvec.as(f64);
+    let neg_inf = 0xFFF0_0000_0000_0000u64'bitvec.as(f64);
+    let qnan = 0x7FF8_0000_0000_0000u64'bitvec.as(f64);
+    let pos_inf32 = 0x7F80_0000u32'bitvec.as(f32);
+    let qnan32 = 0x7FC0_0000u32'bitvec.as(f32);
+
+    let one_plus_eps = 1.0f64 + 2.220446049250313e-16f64; -- 1 + 2^-52
+    let fma_exact = flurry_f64_fma(one_plus_eps, one_plus_eps, -(1.0f64 + 4.440892098500626e-16f64));
+    assert_f64_near(fma_exact, 4.930380657631324e-32f64, 1.0e-46f64); -- exact 2^-104!
+    assert_f64_exact(flurry_f64_fma(3.0f64, 4.0f64, 5.0f64), 17.0f64);
+    std.panic.assert(f64_is_nan_bits(flurry_f64_fma(pos_inf, 0.0f64, 1.0f64)));
+    assert_f32_exact(flurry_f32_fma(2.0f32, 3.0f32, 4.0f32), 10.0f32);
+
+    assert_f64_near(flurry_f64_hypot(3.0f64, 4.0f64), 5.0f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_hypot(3.0e307f64, 4.0e307f64), 5.0e307f64, 1.0e293f64);
+    assert_f64_near(flurry_f64_hypot(3.0e-310f64, 4.0e-310f64), 5.0e-310f64, 1.0e-323f64);
+    assert_f64_exact(flurry_f64_hypot(neg_inf, qnan), pos_inf);
+    assert_f32_exact(flurry_f32_hypot(qnan32, pos_inf32), pos_inf32);
+    assert_f32_near(flurry_f32_hypot(5.0f32, 12.0f32), 13.0f32, 1.0e-6f32);
+
+    assert_f64_exact(flurry_f64_fmod(5.5f64, 2.0f64), 1.5f64);
+    assert_f64_exact(flurry_f64_fmod(-5.5f64, 2.0f64), -1.5f64);
+    assert_f64_exact(flurry_f64_fmod(-4.0f64, 2.0f64), -0.0f64);
+    std.panic.assert(f64_is_nan_bits(flurry_f64_fmod(1.0f64, 0.0f64)));
+    std.panic.assert(f64_is_nan_bits(flurry_f64_fmod(pos_inf, 1.0f64)));
+    assert_f32_exact(flurry_f32_fmod(7.5f32, 2.5f32), 0.0f32);
+}
+
+test soft_math_exp_log_f64_f32 {
+    let pos_inf = 0x7FF0_0000_0000_0000u64'bitvec.as(f64);
+    let neg_inf = 0xFFF0_0000_0000_0000u64'bitvec.as(f64);
+    let min_sub_f64 = 0x0000_0000_0000_0001u64'bitvec.as(f64);
+
+    assert_f64_exact(flurry_f64_exp(0.0f64), 1.0f64);
+    assert_f64_near(flurry_f64_exp(1.0f64), 2.71828182845904523536f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_exp(-1.0f64), 0.36787944117144232160f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_exp(10.0f64), 22026.465794806718f64, 1.0e-10f64);
+    assert_f64_exact(flurry_f64_exp(1000.0f64), pos_inf);
+    assert_f64_exact(flurry_f64_exp(-1000.0f64), 0.0f64);
+    assert_f64_exact(flurry_f64_exp(neg_inf), 0.0f64);
+    std.panic.assert(flurry_f64_exp(-720.0f64) > 0.0f64); -- subnormal output!
+    assert_f32_near(flurry_f32_exp(1.0f32), 2.7182818f32, 1.0e-6f32);
+
+    assert_f64_exact(flurry_f64_exp2(10.0f64), 1024.0f64);
+    assert_f64_exact(flurry_f64_exp2(-10.0f64), 0.0009765625f64);
+    assert_f64_near(flurry_f64_exp2(0.5f64), 1.4142135623730951f64, 1.0e-14f64);
+    assert_f32_exact(flurry_f32_exp2(8.0f32), 256.0f32);
+
+    assert_f64_exact(flurry_f64_log(1.0f64), 0.0f64);
+    assert_f64_near(flurry_f64_log(2.71828182845904523536f64), 1.0f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_log(2.0f64), 0.6931471805599453f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_log(min_sub_f64), -744.4400719213812f64, 1.0e-11f64);
+    assert_f64_exact(flurry_f64_log(0.0f64), neg_inf);
+    std.panic.assert(f64_is_nan_bits(flurry_f64_log(-1.0f64)));
+    assert_f64_exact(flurry_f64_log2(1024.0f64), 10.0f64);
+    assert_f64_exact(flurry_f64_log2(0.0625f64), -4.0f64);
+    assert_f64_near(flurry_f64_log10(1000.0f64), 3.0f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_log10(0.001f64), -3.0f64, 1.0e-14f64);
+    assert_f32_near(flurry_f32_log(2.7182818f32), 1.0f32, 1.0e-6f32);
+    assert_f32_near(flurry_f32_log2(32.0f32), 5.0f32, 1.0e-6f32);
+    assert_f32_near(flurry_f32_log10(100.0f32), 2.0f32, 1.0e-6f32);
+}
+
+test soft_math_pow_f64_f32 {
+    let pos_inf = 0x7FF0_0000_0000_0000u64'bitvec.as(f64);
+    let neg_inf = 0xFFF0_0000_0000_0000u64'bitvec.as(f64);
+    let qnan = 0x7FF8_0000_0000_0000u64'bitvec.as(f64);
+    let min_sub_f32 = 0x0000_0001u32'bitvec.as(f32);
+
+    assert_f64_exact(flurry_f64_pow(2.0f64, 10.0f64), 1024.0f64);
+    assert_f64_exact(flurry_f64_pow(-1.0f64, 3.0f64), -1.0f64);
+    assert_f64_exact(flurry_f64_pow(-1.0f64, 2.0f64), 1.0f64);
+    assert_f64_near(flurry_f64_pow(3.0f64, 4.0f64), 81.0f64, 1.0e-12f64);
+    assert_f64_near(flurry_f64_pow(-2.0f64, 3.0f64), -8.0f64, 1.0e-13f64);
+    assert_f64_near(flurry_f64_pow(-2.0f64, 4.0f64), 16.0f64, 1.0e-13f64);
+    std.panic.assert(f64_is_nan_bits(flurry_f64_pow(-2.0f64, 0.5f64)));
+    assert_f64_exact(flurry_f64_pow(qnan, 0.0f64), 1.0f64);
+    assert_f64_exact(flurry_f64_pow(1.0f64, qnan), 1.0f64);
+    assert_f64_exact(flurry_f64_pow(-1.0f64, pos_inf), 1.0f64);
+    assert_f64_exact(flurry_f64_pow(-1.0f64, neg_inf), 1.0f64);
+    assert_f64_exact(flurry_f64_pow(-0.0f64, -3.0f64), neg_inf);
+    assert_f64_exact(flurry_f64_pow(-0.0f64, -2.0f64), pos_inf);
+    assert_f64_exact(flurry_f64_pow(-0.0f64, 3.0f64), -0.0f64);
+    assert_f64_exact(flurry_f64_pow(neg_inf, 3.0f64), neg_inf);
+    assert_f64_exact(flurry_f64_pow(neg_inf, 2.0f64), pos_inf);
+    assert_f32_exact(flurry_f32_pow(min_sub_f32, 1.0f32), min_sub_f32);
+    assert_f32_near(flurry_f32_pow(0.5f32, 2.2f32), 0.21763764f32, 1.0e-6f32);
+    std.panic.assert(f32_is_nan_bits(flurry_f32_pow(-3.0f32, 1.5f32)));
+}
+
+test soft_math_trig_atan_f64_f32 {
+    let pi = 3.14159265358979323846f64;
+    let half_pi = pi * 0.5f64;
+    let quarter_pi = pi * 0.25f64;
+    let pos_inf = 0x7FF0_0000_0000_0000u64'bitvec.as(f64);
+    let neg_inf = 0xFFF0_0000_0000_0000u64'bitvec.as(f64);
+    let qnan32 = 0x7FC0_0000u32'bitvec.as(f32);
+
+    assert_f64_near(flurry_f64_sin(half_pi), 1.0f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_cos(pi), -1.0f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_tan(quarter_pi), 1.0f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_tan(-quarter_pi), -1.0f64, 1.0e-14f64);
+    assert_f64_exact(flurry_f64_tan(-0.0f64), -0.0f64);
+    let big_s = flurry_f64_sin(1.0e9f64);
+    let big_c = flurry_f64_cos(1.0e9f64);
+    assert_f64_near(big_s * big_s + big_c * big_c, 1.0f64, 1.0e-12f64);
+    assert_f32_near(flurry_f32_tan(0.78539816f32), 1.0f32, 1.0e-5f32);
+
+    assert_f64_near(flurry_f64_atan(0.0f64), 0.0f64, 1.0e-15f64);
+    assert_f64_near(flurry_f64_atan(1.0f64), quarter_pi, 1.0e-14f64);
+    assert_f64_near(flurry_f64_atan(-1.0f64), -quarter_pi, 1.0e-14f64);
+    assert_f64_near(flurry_f64_atan(1.7320508075688772f64), pi / 3.0f64, 1.0e-14f64);
+    assert_f64_near(flurry_f64_atan(pos_inf), half_pi, 1.0e-14f64);
+    assert_f64_near(flurry_f64_atan(neg_inf), -half_pi, 1.0e-14f64);
+    assert_f32_near(flurry_f32_atan(1.0f32), 0.78539816f32, 1.0e-6f32);
+
+    assert_f64_near(flurry_f64_atan2(1.0f64, 1.0f64), quarter_pi, 1.0e-14f64);
+    assert_f64_near(flurry_f64_atan2(1.0f64, -1.0f64), 3.0f64 * quarter_pi, 1.0e-14f64);
+    assert_f64_near(flurry_f64_atan2(-1.0f64, -1.0f64), -3.0f64 * quarter_pi, 1.0e-14f64);
+    assert_f64_near(flurry_f64_atan2(-1.0f64, 1.0f64), -quarter_pi, 1.0e-14f64);
+    assert_f64_near(flurry_f64_atan2(0.0f64, -0.0f64), pi, 1.0e-14f64);
+    assert_f64_near(flurry_f64_atan2(-0.0f64, -0.0f64), -pi, 1.0e-14f64);
+    assert_f64_exact(flurry_f64_atan2(-0.0f64, 0.0f64), -0.0f64);
+    assert_f64_near(flurry_f64_atan2(pos_inf, neg_inf), 3.0f64 * quarter_pi, 1.0e-14f64);
+    assert_f32_near(flurry_f32_atan2(-1.0f32, -1.0f32), -2.3561945f32, 1.0e-5f32);
+    std.panic.assert(f32_is_nan_bits(flurry_f32_atan2(qnan32, 1.0f32)));
+}
+
+test pure_flurry_int128_eval_matches_rt_contract {
+    let a = U128Parts.from_u128(100u128);
+    let b = U128Parts.from_u128(7u128);
+    std.panic.assert_eq(flurry_int128_eval(a, b, INT128_OP_ADD).unwrap().to_u128(), 107u128);
+    std.panic.assert_eq(flurry_int128_eval(a, b, INT128_OP_SUB).unwrap().to_u128(), 93u128);
+    std.panic.assert_eq(flurry_int128_eval(a, b, INT128_OP_MUL).unwrap().to_u128(), 700u128);
+    std.panic.assert_eq(flurry_int128_eval(a, b, INT128_OP_DIV).unwrap().to_u128(), 14u128);
+    std.panic.assert_eq(flurry_int128_eval(a, b, INT128_OP_REM).unwrap().to_u128(), 2u128);
+
+    -- Checked unsigned add overflow + predicate mode (bit 64)
+    let umax = U128Parts.from_u128(u128.MAX);
+    let one = U128Parts.from_u128(1u128);
+    std
+        .panic
+        .assert(
+            flurry_int128_eval(umax, one, builtin.math.bit_or(INT128_OP_ADD, INT128_FLAG_CHECKED)) matches error RtErr.SignedDivisionOverflow,
+        );
+    let pred_ovf =
+        flurry_int128_eval(
+            umax,
+            one,
+            builtin.math.bit_or(INT128_OP_ADD, builtin.math.bit_or(INT128_FLAG_CHECKED, INT128_FLAG_OVF_PRED)),
+        )
+            .unwrap();
+    std.panic.assert_eq(pred_ovf.lo, 1u64);
+    let pred_ok =
+        flurry_int128_eval(
+            a,
+            b,
+            builtin.math.bit_or(INT128_OP_ADD, builtin.math.bit_or(INT128_FLAG_CHECKED, INT128_FLAG_OVF_PRED)),
+        )
+            .unwrap();
+    std.panic.assert_eq(pred_ok.lo, 0u64);
+
+    -- Signed division & i128.MIN / -1 overflow
+    let neg100 = U128Parts.from_u128((-100i128)'bitvec.as(u128));
+    let sdiv_res =
+        flurry_int128_eval(neg100, b, builtin.math.bit_or(INT128_OP_DIV, INT128_FLAG_SIGNED)).unwrap();
+    std.panic.assert_eq(sdiv_res.to_u128()'bitvec.as(i128), -14i128);
+    let imin = U128Parts.from_u128(i128.MIN'bitvec.as(u128));
+    let neg1 = U128Parts.from_u128((-1i128)'bitvec.as(u128));
+    std
+        .panic
+        .assert(
+            flurry_int128_eval(imin, neg1, builtin.math.bit_or(INT128_OP_DIV, INT128_FLAG_SIGNED)) matches error RtErr.SignedDivisionOverflow,
+        );
+}
+
+test aarch64_minimal_runtime_stubs_encoding_and_arch_dispatch {
+    -- 1. Startup, stack probe, abort, and Linux AArch64 direct syscalls
+    let start = flurry_start_stub_aarch64_bytes();
+    std.panic.assert_eq(start.len(), 112usize);
+    std.panic.assert_eq(start.len() % 4usize, 0usize);
+    std.panic.assert_eq(start_stub_call_reloc_off_for_arch(.x86_64), START_STUB_CALL_RELOC_OFF);
+    std.panic.assert_eq(start_stub_call_reloc_off_for_arch(.aarch64), START_STUB_AARCH64_CALL_RELOC_OFF);
+    -- Verify `bl #0` at +96, `mov x8, #94` at +100, `svc #0` at +104, `brk #1` at +108
+    std.panic.assert_eq(read_u32_le(start.as_slice(), START_STUB_AARCH64_CALL_RELOC_OFF.as(usize)), 0x9400_0000u32);
+    std.panic.assert_eq(read_u32_le(start.as_slice(), 100usize), 0xD280_0BC8u32);
+    std.panic.assert_eq(read_u32_le(start.as_slice(), 104usize), 0xD400_0001u32);
+    std.panic.assert_eq(read_u32_le(start.as_slice(), 108usize), 0xD420_0020u32);
+
+    let probe = flurry_stack_probe_aarch64_bytes();
+    std.panic.assert_eq(probe.len(), 56usize);
+    std.panic.assert_eq(read_u32_le(probe.as_slice(), 52usize), 0xD65F_03C0u32); -- ret
+
+    let abort_s = flurry_runtime_abort_aarch64_bytes();
+    std.panic.assert_eq(abort_s.len(), 16usize);
+    std.panic.assert_eq(read_u32_le(abort_s.as_slice(), 0usize), 0xD280_10C0u32); -- mov x0, #134
+    std.panic.assert_eq(read_u32_le(abort_s.as_slice(), 4usize), 0xD280_0BC8u32); -- mov x8, #94
+    std.panic.assert_eq(read_u32_le(abort_s.as_slice(), 8usize), 0xD400_0001u32); -- svc #0
+    std.panic.assert_eq(read_u32_le(abort_s.as_slice(), 12usize), 0xD420_0020u32); -- brk #1
+
+    std.panic.assert_eq(flurry_sys_write_aarch64_bytes().len(), 20usize);
+    std.panic.assert_eq(flurry_sys_mmap_aarch64_bytes().len(), 12usize);
+    std.panic.assert_eq(flurry_sys_munmap_aarch64_bytes().len(), 12usize);
+    std.panic.assert_eq(flurry_sys_mprotect_aarch64_bytes().len(), 12usize);
+    std.panic.assert_eq(flurry_sys_exit_group_aarch64_bytes().len(), 12usize);
+    std.panic.assert_eq(flurry_sys_gettid_aarch64_bytes().len(), 12usize);
+
+    std.panic.assert_eq(flurry_syscall0_aarch64_bytes().len(), 12usize);
+    std.panic.assert_eq(flurry_syscall1_aarch64_bytes().len(), 16usize);
+    std.panic.assert_eq(flurry_syscall2_aarch64_bytes().len(), 20usize);
+    std.panic.assert_eq(flurry_syscall3_aarch64_bytes().len(), 24usize);
+    std.panic.assert_eq(flurry_syscall4_aarch64_bytes().len(), 28usize);
+    std.panic.assert_eq(flurry_syscall5_aarch64_bytes().len(), 32usize);
+    let sc6 = flurry_syscall6_aarch64_bytes();
+    std.panic.assert_eq(sc6.len(), 36usize);
+    std.panic.assert_eq(read_u32_le(sc6.as_slice(), 0usize), 0xAA00_03E8u32); -- mov x8, x0
+    std.panic.assert_eq(read_u32_le(sc6.as_slice(), 24usize), 0xAA06_03E5u32); -- mov x5, x6
+    std.panic.assert_eq(read_u32_le(sc6.as_slice(), 28usize), 0xD400_0001u32); -- svc #0
+    std.panic.assert_eq(read_u32_le(sc6.as_slice(), 32usize), 0xD65F_03C0u32); -- ret
+
+    -- 2. OSDC 176B switch, seed, trampoline, drop_noop, unwind, and certified slab fast stubs
+    let sw = flurry_ctx_switch_aarch64_bytes();
+    std.panic.assert_eq(sw.len(), 128usize);
+    std.panic.assert_eq(read_u32_le(sw.as_slice(), 0usize), 0xD102_C3FFu32);   -- sub sp, sp, #176
+    std.panic.assert_eq(read_u32_le(sw.as_slice(), 120usize), 0x9102_C3FFu32); -- add sp, sp, #176
+    std.panic.assert_eq(read_u32_le(sw.as_slice(), 124usize), 0xD65F_03C0u32); -- ret
+
+    let seed = flurry_ctx_seed_aarch64_bytes();
+    std.panic.assert_eq(seed.len(), 56usize);
+    std.panic.assert_eq(read_u32_le(seed.as_slice(), 0usize), 0xA900_0801u32);  -- stp x1, x2, [x0]
+    std.panic.assert_eq(read_u32_le(seed.as_slice(), 20usize), 0xA905_0C1Fu32); -- stp xzr, x3, [x0, #80]
+    std.panic.assert_eq(read_u32_le(seed.as_slice(), 52usize), 0xD65F_03C0u32); -- ret
+
+    let tramp = flurry_ctx_trampoline_aarch64_bytes();
+    std.panic.assert_eq(tramp.len(), 12usize);
+    std.panic.assert_eq(read_u32_le(tramp.as_slice(), 0usize), 0xAA13_03E0u32); -- mov x0, x19
+    std.panic.assert_eq(read_u32_le(tramp.as_slice(), 4usize), 0xD63F_0280u32); -- blr x20
+    std.panic.assert_eq(read_u32_le(tramp.as_slice(), 8usize), 0xD420_0000u32); -- brk #0
+
+    let noop = flurry_osdc_drop_noop_aarch64_bytes();
+    std.panic.assert_eq(noop.len(), 4usize);
+    std.panic.assert_eq(read_u32_le(noop.as_slice(), 0usize), 0xD65F_03C0u32); -- ret
+
+    let unw = flurry_osdc_unwind_aarch64_bytes();
+    std.panic.assert_eq(unw.len(), 144usize);
+    std.panic.assert_eq(read_u32_le(unw.as_slice(), 0usize), 0xA9BC_7BFDu32);   -- stp x29, x30, [sp, #-64]!
+    std.panic.assert_eq(read_u32_le(unw.as_slice(), 116usize), 0xD420_0020u32); -- brk #1
+    std.panic.assert_eq(read_u32_le(unw.as_slice(), 140usize), 0xD65F_03C0u32); -- ret
+
+    let acq = flurry_certified_slab_acquire_aarch64_bytes();
+    std.panic.assert_eq(acq.len(), 108usize);
+    std.panic.assert_eq(read_u32_le(acq.as_slice(), 104usize), 0xD65F_03C0u32); -- ret
+
+    let rel = flurry_certified_slab_release_aarch64_bytes();
+    std.panic.assert_eq(rel.len(), 44usize);
+    std.panic.assert_eq(read_u32_le(rel.as_slice(), 40usize), 0xD65F_03C0u32); -- ret
+
+    -- 3. Verify arch-dispatched constructors select x86-64 vs AArch64 cleanly
+    std.panic.assert_eq(flurry_start_stub_bytes_for_arch(.x86_64).len(), 36usize);
+    std.panic.assert_eq(flurry_start_stub_bytes_for_arch(.aarch64).len(), 112usize);
+    std.panic.assert_eq(flurry_stack_probe_bytes_for_arch(.x86_64).len(), 42usize);
+    std.panic.assert_eq(flurry_stack_probe_bytes_for_arch(.aarch64).len(), 56usize);
+    std.panic.assert_eq(flurry_runtime_abort_bytes_for_arch(.x86_64).len(), 14usize);
+    std.panic.assert_eq(flurry_runtime_abort_bytes_for_arch(.aarch64).len(), 16usize);
+    std.panic.assert_eq(flurry_sys_write_bytes_for_arch(.aarch64).len(), 20usize);
+    std.panic.assert_eq(flurry_sys_mmap_bytes_for_arch(.aarch64).len(), 12usize);
+    std.panic.assert_eq(flurry_sys_munmap_bytes_for_arch(.aarch64).len(), 12usize);
+    std.panic.assert_eq(flurry_sys_mprotect_bytes_for_arch(.aarch64).len(), 12usize);
+    std.panic.assert_eq(flurry_sys_exit_group_bytes_for_arch(.aarch64).len(), 12usize);
+    std.panic.assert_eq(flurry_sys_gettid_bytes_for_arch(.aarch64).len(), 12usize);
+    std.panic.assert_eq(flurry_syscall0_bytes_for_arch(.aarch64).len(), 12usize);
+    std.panic.assert_eq(flurry_syscall1_bytes_for_arch(.aarch64).len(), 16usize);
+    std.panic.assert_eq(flurry_syscall2_bytes_for_arch(.aarch64).len(), 20usize);
+    std.panic.assert_eq(flurry_syscall3_bytes_for_arch(.aarch64).len(), 24usize);
+    std.panic.assert_eq(flurry_syscall4_bytes_for_arch(.aarch64).len(), 28usize);
+    std.panic.assert_eq(flurry_syscall5_bytes_for_arch(.aarch64).len(), 32usize);
+    std.panic.assert_eq(flurry_syscall6_bytes_for_arch(.aarch64).len(), 36usize);
+    std.panic.assert_eq(flurry_ctx_switch_bytes_for_arch(.x86_64).len(), 51usize);
+    std.panic.assert_eq(flurry_ctx_switch_bytes_for_arch(.aarch64).len(), 128usize);
+    std.panic.assert_eq(flurry_ctx_seed_bytes_for_arch(.x86_64).len(), 44usize);
+    std.panic.assert_eq(flurry_ctx_seed_bytes_for_arch(.aarch64).len(), 56usize);
+    std.panic.assert_eq(flurry_ctx_trampoline_bytes_for_arch(.x86_64).len(), 8usize);
+    std.panic.assert_eq(flurry_ctx_trampoline_bytes_for_arch(.aarch64).len(), 12usize);
+    std.panic.assert_eq(flurry_osdc_drop_noop_bytes_for_arch(.x86_64).len(), 1usize);
+    std.panic.assert_eq(flurry_osdc_drop_noop_bytes_for_arch(.aarch64).len(), 4usize);
+    std.panic.assert_eq(flurry_osdc_unwind_bytes_for_arch(.x86_64).len(), 107usize);
+    std.panic.assert_eq(flurry_osdc_unwind_bytes_for_arch(.aarch64).len(), 144usize);
+    std.panic.assert_eq(flurry_certified_slab_acquire_bytes_for_arch(.x86_64).len(), 67usize);
+    std.panic.assert_eq(flurry_certified_slab_acquire_bytes_for_arch(.aarch64).len(), 108usize);
+    std.panic.assert_eq(flurry_certified_slab_release_bytes_for_arch(.x86_64).len(), 38usize);
+    std.panic.assert_eq(flurry_certified_slab_release_bytes_for_arch(.aarch64).len(), 44usize);
 }

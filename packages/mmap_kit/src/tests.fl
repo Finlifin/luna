@@ -1,6 +1,7 @@
 use mapping.{Access, MapErr, Mapping}
 use std.ffi.with_cstr;
 use std.fs.File;
+use std.hal;
 
 ^attrs.abi(.c)
 fn memfd_create(name: usize, flags: u32) -> i32;
@@ -14,7 +15,7 @@ fn expect(ok: bool) {
 }
 
 test anonymous_pages {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() or build.target.is_unix() {
         expect(Mapping.anonymous(0usize) matches error MapErr.Empty);
         let pages = Mapping.anonymous(4097usize)! {
             _ => fail(),
@@ -32,7 +33,7 @@ test anonymous_pages {
 }
 
 test unaligned_words_obey_view_bounds {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() or build.target.is_unix() {
         let pages = Mapping.anonymous(4101usize)! {
             _ => fail(),
         }
@@ -57,7 +58,7 @@ test unaligned_words_obey_view_bounds {
 }
 
 test file_writeback {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         -- Private kernel file. The name only lives through memfd_create.
         let fd = with_cstr("mmap-test", |p| unsafe { memfd_create(p.addr(), 0u32) })! {
             _ => fail(),

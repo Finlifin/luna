@@ -9,12 +9,14 @@ use abi_types.{
     DEFAULT_STACK_BYTES,
     FRAME_RESERVE,
     RtErr,
+    RtTargetArch,
     STACK_MARGIN,
     StackPoolVtable,
     StackReceipt,
     TaskContext,
 }
 use builtin.mem.NonNull;
+use osdc_switch.switch_frame_bytes_for_arch;
 use start_linux_x86_64.flurry_page_size;
 use std.os.linux;
 use std.prelude.*;
@@ -109,6 +111,44 @@ pub pure fn validate_stack_capacity(
     }
     high
 }
+
+{-
+    Architecture-dispatched stack capacity check using `switch_frame_bytes_for_arch(arch)`
+    (64B on x86-64, 176B on AArch64).
+-}
+pub pure fn validate_stack_capacity_for_arch(
+    arch: RtTargetArch,
+    base_addr: usize,
+    actual_len: usize,
+    requested_min: usize,
+    output_bytes: usize,
+    is_custom_pool: bool,
+    receipt: StackReceipt,
+) -> !RtErr usize {
+    validate_stack_capacity(
+        base_addr,
+        actual_len,
+        requested_min,
+        switch_frame_bytes_for_arch(arch),
+        output_bytes,
+        is_custom_pool,
+        receipt,
+    )
+}
+
+{-
+    Minimum certified slab slot size for a target architecture's switch frame budget.
+    Guarantees every slot fits `FRAME_RESERVE` (256B `ContFrame`) plus `switch_frame_bytes`,
+    rounded up to 16-byte stack alignment (320B on x86-64, 432B on AArch64).
+-}
+pub pure fn min_certified_slot_bytes(switch_frame_bytes: usize) -> usize {
+    let raw = FRAME_RESERVE +% switch_frame_bytes;
+    let rem = raw % 16usize;
+    if rem == 0usize { raw } else { raw +% (16usize - rem) }
+}
+
+pub pure fn min_certified_slot_bytes_for_arch(arch: RtTargetArch) -> usize =
+    min_certified_slot_bytes(switch_frame_bytes_for_arch(arch));
 
 {-
     Instance-owned 16-slot lock-free stack cache for isolated pools and deterministic tests.
@@ -283,8 +323,14 @@ pub struct CertifiedSlabPool {
 }
 
 impl CertifiedSlabPool {
-    pub unsafe fn new(slot_bytes: usize, .slab_bytes: usize = CERTIFIED_SLAB_BYTES) -> !RtErr Self {
-        return error RtErr.StackTooSmall while slot_bytes < 256usize or (slot_bytes % 16usize) != 0usize;
+    pub unsafe fn new(
+        slot_bytes: usize,
+        .slab_bytes: usize = CERTIFIED_SLAB_BYTES,
+        .switch_frame_bytes: usize = switch_frame_bytes_for_arch(RtTargetArch.host()),
+    ) -> !RtErr Self {
+        return error RtErr.StackTooSmall while switch_frame_bytes == 0usize;
+        let min_slot = min_certified_slot_bytes(switch_frame_bytes);
+        return error RtErr.StackTooSmall while slot_bytes < min_slot or (slot_bytes % 16usize) != 0usize;
         let ps = flurry_page_size();
         let min_slab = slot_bytes + ps;
         let raw_slab = if slab_bytes < min_slab { min_slab } else { slab_bytes }

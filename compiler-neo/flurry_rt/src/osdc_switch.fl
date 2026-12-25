@@ -7,6 +7,7 @@
     typed Flurry structures and direct machine-code bytes so `luna_hydrate` links
     OSDC context switches with zero external assembler or libc.
 -}
+use abi_types.RtTargetArch;
 use std.prelude.*;
 
 pub const AMD64_SWITCH_FRAME_BYTES: usize = 64usize;
@@ -14,6 +15,15 @@ pub const AARCH64_SWITCH_FRAME_BYTES: usize = 176usize;
 
 pub const X86_DEFAULT_MXCSR: u32 = 0x1F80u32;
 pub const X86_DEFAULT_FCW: u16 = 0x037Fu16;
+pub const AARCH64_DEFAULT_FPCR: u64 = 0u64;
+pub const AARCH64_DEFAULT_FPSR: u64 = 0u64;
+
+pub pure fn switch_frame_bytes_for_arch(arch: RtTargetArch) -> usize {
+    arch match {
+        .x86_64 => AMD64_SWITCH_FRAME_BYTES,
+        .aarch64 => AARCH64_SWITCH_FRAME_BYTES,
+    }
+}
 
 {-
     Exact 64-byte x86-64 saved register frame laid out on a suspended continuation stack:
@@ -81,6 +91,112 @@ pub fn flurry_ctx_seed_frame(
         rbx: 0u64,
         rbp: 0u64,
         rip: trampoline_addr.as(u64),
+    }
+}
+
+{-
+    Exact 176-byte AArch64 saved register frame laid out on a suspended continuation stack,
+    matching `backend_llvm/src/rt_switch.fl:69-113` and `osdc_switch_aarch64.fl` byte-for-byte:
+      +0x00: x19 (seeded with `ContFrame*` k)
+      +0x08: x20 (seeded with `flurry_cont_entry` address)
+      +0x10..+0x48: x21..x28
+      +0x50: x29 (fp), +0x58 (88): x30 (lr, seeded with `flurry_ctx_trampoline` address)
+      +0x60..+0x98: d8..d15 (8 x 8B = 64B)
+      +0xA0 (160): fpcr, +0xA8 (168): fpsr
+-}
+^attrs.packed.byte
+pub struct SwitchFrameAarch64 {
+    pub x19: u64,
+    pub x20: u64,
+    pub x21: u64,
+    pub x22: u64,
+    pub x23: u64,
+    pub x24: u64,
+    pub x25: u64,
+    pub x26: u64,
+    pub x27: u64,
+    pub x28: u64,
+    pub x29: u64,
+    pub x30: u64,
+    pub d8: u64,
+    pub d9: u64,
+    pub d10: u64,
+    pub d11: u64,
+    pub d12: u64,
+    pub d13: u64,
+    pub d14: u64,
+    pub d15: u64,
+    pub fpcr: u64,
+    pub fpsr: u64,
+}
+
+derive Clone, Copy, Eq, Debug for SwitchFrameAarch64;
+
+impl SwitchFrameAarch64 {
+    pub pure fn zeroed() -> Self {
+        Self {
+            x19: 0u64,
+            x20: 0u64,
+            x21: 0u64,
+            x22: 0u64,
+            x23: 0u64,
+            x24: 0u64,
+            x25: 0u64,
+            x26: 0u64,
+            x27: 0u64,
+            x28: 0u64,
+            x29: 0u64,
+            x30: 0u64,
+            d8: 0u64,
+            d9: 0u64,
+            d10: 0u64,
+            d11: 0u64,
+            d12: 0u64,
+            d13: 0u64,
+            d14: 0u64,
+            d15: 0u64,
+            fpcr: 0u64,
+            fpsr: 0u64,
+        }
+    }
+}
+
+{-
+    Pure-Flurry equivalent of `flurry_ctx_seed(sp, cont_frame, entry_fn, trampoline)` for AArch64.
+    Populates the 176B `SwitchFrameAarch64` so the first `flurry_ctx_switch` restores
+    `x19 = cont_addr`, `x20 = entry_addr`, `x30 (lr) = trampoline_addr`, and `fpcr/fpsr`.
+-}
+pub fn flurry_ctx_seed_frame_aarch64(
+    frame: *SwitchFrameAarch64,
+    cont_addr: usize,
+    entry_addr: usize,
+    trampoline_addr: usize,
+    .fpcr: u64 = AARCH64_DEFAULT_FPCR,
+    .fpsr: u64 = AARCH64_DEFAULT_FPSR,
+) {
+    frame.* = SwitchFrameAarch64 {
+        x19: cont_addr.as(u64),
+        x20: entry_addr.as(u64),
+        x21: 0u64,
+        x22: 0u64,
+        x23: 0u64,
+        x24: 0u64,
+        x25: 0u64,
+        x26: 0u64,
+        x27: 0u64,
+        x28: 0u64,
+        x29: 0u64,
+        x30: trampoline_addr.as(u64),
+        d8: 0u64,
+        d9: 0u64,
+        d10: 0u64,
+        d11: 0u64,
+        d12: 0u64,
+        d13: 0u64,
+        d14: 0u64,
+        d15: 0u64,
+        fpcr: fpcr,
+        fpsr: fpsr,
     }
 }
 

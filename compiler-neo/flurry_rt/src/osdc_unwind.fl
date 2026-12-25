@@ -4,9 +4,28 @@
     Directly absorbs `backend_llvm/src/rt_unwind.fl` and `rt_yield.fl::crosses_c_frame`
     in pure Flurry so cleanup thunks run deterministically on the host stack `S0`.
 -}
-use abi_types.{CLEANUP_BARRIER, CLEANUP_BOUNDARY, CLEANUP_DROP, ContFrame, DropNode, RtErr, TaskContext}
+use abi_types.{
+    CLEANUP_BARRIER,
+    CLEANUP_BOUNDARY,
+    CLEANUP_DROP,
+    ContFrame,
+    DropNode,
+    RtErr,
+    RtTargetArch,
+    TaskContext,
+}
 use builtin.mem.NonNull;
 use std.prelude.*;
+
+pub const AMD64_OSDC_UNWIND_FRAME_BYTES: u32 = 48u32;
+pub const AARCH64_OSDC_UNWIND_FRAME_BYTES: u32 = 64u32;
+
+pub pure fn osdc_unwind_min_frame_bytes(arch: RtTargetArch) -> u32 {
+    arch match {
+        .x86_64 => AMD64_OSDC_UNWIND_FRAME_BYTES,
+        .aarch64 => AARCH64_OSDC_UNWIND_FRAME_BYTES,
+    }
+}
 
 {-
     Push an FFI C-frame barrier onto `ctx.cleanup_head`. Any continuation unwind

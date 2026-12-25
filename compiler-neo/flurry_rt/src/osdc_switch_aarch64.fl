@@ -1,0 +1,288 @@
+{-
+    `flurry_rt.osdc_switch_aarch64` — Zero-TLS 176B AArch64 OSDC context-switch,
+    seeding, trampoline, cleanup unwind, and certified-slab fast-path CGU stubs.
+
+    Layout and calling conventions align byte-for-byte with:
+      - `SwitchFrameAarch64` (176B: `x19..x30` 96B + `d8..d15` 64B + `fpcr/fpsr` 16B)
+      - `compiler-neo/backend_llvm/src/rt_switch.fl:61-124`
+      - `TaskContext` / `DropNode` / `CertifiedSlabPool` field offsets in `abi_types.fl` & `osdc_stack.fl`.
+-}
+use abi_types.RtTargetArch;
+use osdc_stack.{
+    flurry_certified_slab_acquire_x86_64_bytes,
+    flurry_certified_slab_release_x86_64_bytes,
+}
+use osdc_switch.{
+    flurry_ctx_seed_x86_64_bytes,
+    flurry_ctx_switch_x86_64_bytes,
+    flurry_ctx_trampoline_x86_64_bytes,
+    flurry_osdc_drop_noop_x86_64_bytes,
+    flurry_osdc_unwind_x86_64_bytes,
+}
+use start_linux_aarch64.encode_aarch64_insns;
+use std.prelude.*;
+
+fn slice_to_vec(bytes: Slice<u8>) -> Vec<u8> {
+    var out = Vec<u8>.with_capacity(bytes.len());
+    out.extend_from_slice(bytes);
+    out
+}
+
+{-
+    Verified 128-byte (32-instruction) AArch64 `flurry_ctx_switch(x0=save_sp:*usize, x1=next_sp:usize)`:
+    Saves 176B (`x19..x30`, `d8..d15`, `fpcr`, `fpsr`), stores `sp` to `[x0]`, switches `sp <- x1`,
+    restores `fpcr`, `fpsr`, `d8..d15`, `x19..x30`, pops 176B, and returns into restored `x30`.
+-}
+pub fn flurry_ctx_switch_aarch64_bytes() -> Vec<u8> {
+    let insns =
+        [
+            0xD102_C3FFu32, -- sub sp, sp, #176
+            0xA900_53F3u32, -- stp x19, x20, [sp, #0]
+            0xA901_5BF5u32, -- stp x21, x22, [sp, #16]
+            0xA902_63F7u32, -- stp x23, x24, [sp, #32]
+            0xA903_6BF9u32, -- stp x25, x26, [sp, #48]
+            0xA904_73FBu32, -- stp x27, x28, [sp, #64]
+            0xA905_7BFDu32, -- stp x29, x30, [sp, #80]
+            0x6D06_27E8u32, -- stp d8, d9, [sp, #96]
+            0x6D07_2FEAu32, -- stp d10, d11, [sp, #112]
+            0x6D08_37ECu32, -- stp d12, d13, [sp, #128]
+            0x6D09_3FEEu32, -- stp d14, d15, [sp, #144]
+            0xD53B_4409u32, -- mrs x9, fpcr
+            0xD53B_442Au32, -- mrs x10, fpsr
+            0xA90A_2BE9u32, -- stp x9, x10, [sp, #160]
+            0x9100_03E9u32, -- mov x9, sp
+            0xF900_0009u32, -- str x9, [x0]
+            0x9100_003Fu32, -- mov sp, x1
+            0xA94A_2BE9u32, -- ldp x9, x10, [sp, #160]
+            0xD51B_4409u32, -- msr fpcr, x9
+            0xD51B_442Au32, -- msr fpsr, x10
+            0x6D49_3FEEu32, -- ldp d14, d15, [sp, #144]
+            0x6D48_37ECu32, -- ldp d12, d13, [sp, #128]
+            0x6D47_2FEAu32, -- ldp d10, d11, [sp, #112]
+            0x6D46_27E8u32, -- ldp d8, d9, [sp, #96]
+            0xA945_7BFDu32, -- ldp x29, x30, [sp, #80]
+            0xA944_73FBu32, -- ldp x27, x28, [sp, #64]
+            0xA943_6BF9u32, -- ldp x25, x26, [sp, #48]
+            0xA942_63F7u32, -- ldp x23, x24, [sp, #32]
+            0xA941_5BF5u32, -- ldp x21, x22, [sp, #16]
+            0xA940_53F3u32, -- ldp x19, x20, [sp, #0]
+            0x9102_C3FFu32, -- add sp, sp, #176
+            0xD65F_03C0u32, -- ret
+        ];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+{-
+    Verified 56-byte (14-instruction) AArch64 `flurry_ctx_seed(x0=frame:*SwitchFrameAarch64,
+    x1=cont_addr, x2=entry_fn, x3=trampoline_addr)`:
+    Zero-initializes unused callee-saved slots, seeds `x19=cont_addr`, `x20=entry_fn`,
+    `x30=trampoline_addr`, and snapshots current `fpcr`/`fpsr` at `+160/+168`.
+-}
+pub fn flurry_ctx_seed_aarch64_bytes() -> Vec<u8> {
+    let insns =
+        [
+            0xA900_0801u32, -- stp x1, x2, [x0, #0]
+            0xA901_7C1Fu32, -- stp xzr, xzr, [x0, #16]
+            0xA902_7C1Fu32, -- stp xzr, xzr, [x0, #32]
+            0xA903_7C1Fu32, -- stp xzr, xzr, [x0, #48]
+            0xA904_7C1Fu32, -- stp xzr, xzr, [x0, #64]
+            0xA905_0C1Fu32, -- stp xzr, x3, [x0, #80]
+            0xA906_7C1Fu32, -- stp xzr, xzr, [x0, #96]
+            0xA907_7C1Fu32, -- stp xzr, xzr, [x0, #112]
+            0xA908_7C1Fu32, -- stp xzr, xzr, [x0, #128]
+            0xA909_7C1Fu32, -- stp xzr, xzr, [x0, #144]
+            0xD53B_4409u32, -- mrs x9, fpcr
+            0xD53B_442Au32, -- mrs x10, fpsr
+            0xA90A_2809u32, -- stp x9, x10, [x0, #160]
+            0xD65F_03C0u32, -- ret
+        ];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+{-
+    Verified 12-byte (3-instruction) AArch64 `flurry_ctx_trampoline`:
+      mov x0, x19
+      blr x20
+      brk #0
+-}
+pub fn flurry_ctx_trampoline_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xAA13_03E0u32, 0xD63F_0280u32, 0xD420_0000u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+-- Verified 4-byte AArch64 `flurry_osdc_drop_noop(x0=target_ptr)`: `ret`
+pub fn flurry_osdc_drop_noop_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xD65F_03C0u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+{-
+    Verified 144-byte (36-instruction) AArch64 `flurry_osdc_unwind(x0=ctx:*TaskContext,
+    x1=stop_addr:usize) -> x0:usize`:
+    Walks `ctx.cleanup_head` (`[x0+0x00]`) over `DropNode` (`+0x00 prev`, `+0x08 thunk`,
+    `+0x10 frame`, `+0x18 live_mask:u32`, `+0x1C kind:u32`) until reaching `0`, `stop_addr`,
+    or `CLEANUP_BOUNDARY (1)`. Traps (`brk #1`) if `CLEANUP_BARRIER (2)` or unknown kind
+    is encountered. Unlinks `ctx.cleanup_head = node.prev` and zeroes `node.live_mask` BEFORE
+    calling `thunk(x0=frame, x1=live_mask, x2=ctx)` with 64B 16B-aligned frame.
+-}
+pub fn flurry_osdc_unwind_aarch64_bytes() -> Vec<u8> {
+    let insns =
+        [
+            0xA9BC_7BFDu32, -- stp x29, x30, [sp, #-64]!
+            0x9100_03FDu32, -- mov x29, sp
+            0xA901_53F3u32, -- stp x19, x20, [sp, #16]
+            0xA902_5BF5u32, -- stp x21, x22, [sp, #32]
+            0xA903_63F7u32, -- stp x23, x24, [sp, #48]
+            0xAA00_03F3u32, -- mov x19, x0
+            0xAA01_03F4u32, -- mov x20, x1
+            0xD280_0015u32, -- mov x21, #0
+            0xF940_0276u32, -- ldr x22, [x19]
+            -- .loop (0x24):
+            0xB400_02B6u32, -- cbz x22, 0x78
+            0xEB14_02DFu32, -- cmp x22, x20
+            0x5400_0260u32, -- b.eq 0x78
+            0xB940_1EC9u32, -- ldr w9, [x22, #0x1c]
+            0x7100_053Fu32, -- cmp w9, #1
+            0x5400_0200u32, -- b.eq 0x78
+            0x3500_01C9u32, -- cbnz w9, 0x74 (.barrier_trap)
+            0xF940_02D7u32, -- ldr x23, [x22]
+            0xF900_0277u32, -- str x23, [x19]
+            0xB940_1AC1u32, -- ldr w1, [x22, #0x18]
+            0xB900_1ADFu32, -- str wzr, [x22, #0x18]
+            0x3400_00E1u32, -- cbz w1, 0x6c (.next)
+            0xF940_06C9u32, -- ldr x9, [x22, #0x08]
+            0xB400_00A9u32, -- cbz x9, 0x6c (.next)
+            0xF940_0AC0u32, -- ldr x0, [x22, #0x10]
+            0xAA13_03E2u32, -- mov x2, x19
+            0xD63F_0120u32, -- blr x9
+            0x9100_06B5u32, -- add x21, x21, #1
+            -- .next (0x6c):
+            0xAA17_03F6u32, -- mov x22, x23
+            0x17FF_FFEDu32, -- b 0x24 (.loop)
+            -- .barrier_trap (0x74):
+            0xD420_0020u32, -- brk #1
+            -- .done (0x78):
+            0xAA15_03E0u32, -- mov x0, x21
+            0xA943_63F7u32, -- ldp x23, x24, [sp, #48]
+            0xA942_5BF5u32, -- ldp x21, x22, [sp, #32]
+            0xA941_53F3u32, -- ldp x19, x20, [sp, #16]
+            0xA8C4_7BFDu32, -- ldp x29, x30, [sp], #64
+            0xD65F_03C0u32, -- ret
+        ];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+{-
+    Verified 108-byte (27-instruction) AArch64 leaf fast path for
+    `flurry_certified_slab_acquire_fast(x0=pool:*CertifiedSlabPool, x1=min_bytes:usize) -> x0:usize`.
+    Zero frame, zero syscall, zero TLS; matches `SLAB_POOL_OFF_*` field layout exactly.
+-}
+pub fn flurry_certified_slab_acquire_aarch64_bytes() -> Vec<u8> {
+    let insns =
+        [
+            0xF940_0009u32, -- ldr x9, [x0, #0x00]   ; slot_bytes
+            0xEB09_003Fu32, -- cmp x1, x9
+            0x5400_02E8u32, -- b.hi 0x64 (.slow_zero)
+            0xF940_140Au32, -- ldr x10, [x0, #0x28]  ; free_head
+            0xB400_012Au32, -- cbz x10, 0x34 (.try_bump)
+            0x8B09_014Bu32, -- add x11, x10, x9
+            0xF85F_816Cu32, -- ldur x12, [x11, #-8]
+            0xF900_140Cu32, -- str x12, [x0, #0x28]
+            0xF940_200Du32, -- ldr x13, [x0, #0x40]  ; active_count
+            0x9100_05ADu32, -- add x13, x13, #1
+            0xF900_200Du32, -- str x13, [x0, #0x40]
+            0xAA0A_03E0u32, -- mov x0, x10
+            0xD65F_03C0u32, -- ret
+            -- .try_bump (0x34):
+            0xF940_1C0Bu32, -- ldr x11, [x0, #0x38]  ; bump_remaining
+            0xB400_016Bu32, -- cbz x11, 0x64 (.slow_zero)
+            0xF940_180Au32, -- ldr x10, [x0, #0x30]  ; bump_ptr
+            0x8B09_014Cu32, -- add x12, x10, x9
+            0xF900_180Cu32, -- str x12, [x0, #0x30]
+            0xD100_056Bu32, -- sub x11, x11, #1
+            0xF900_1C0Bu32, -- str x11, [x0, #0x38]
+            0xF940_200Du32, -- ldr x13, [x0, #0x40]
+            0x9100_05ADu32, -- add x13, x13, #1
+            0xF900_200Du32, -- str x13, [x0, #0x40]
+            0xAA0A_03E0u32, -- mov x0, x10
+            0xD65F_03C0u32, -- ret
+            -- .slow_zero (0x64):
+            0xD280_0000u32, -- mov x0, #0
+            0xD65F_03C0u32, -- ret
+        ];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+{-
+    Verified 44-byte (11-instruction) AArch64 leaf fast path for
+    `flurry_certified_slab_release_fast(x0=pool:*CertifiedSlabPool, x1=slot_base:usize)`.
+-}
+pub fn flurry_certified_slab_release_aarch64_bytes() -> Vec<u8> {
+    let insns =
+        [
+            0xB400_0141u32, -- cbz x1, 0x28 (.done)
+            0xF940_0009u32, -- ldr x9, [x0, #0x00]   ; slot_bytes
+            0xF940_140Au32, -- ldr x10, [x0, #0x28]  ; old free_head
+            0x8B09_002Bu32, -- add x11, x1, x9
+            0xF81F_816Au32, -- stur x10, [x11, #-8]
+            0xF900_1401u32, -- str x1, [x0, #0x28]   ; free_head = slot_base
+            0xF940_200Cu32, -- ldr x12, [x0, #0x40]  ; active_count
+            0xB400_006Cu32, -- cbz x12, 0x28 (.done)
+            0xD100_058Cu32, -- sub x12, x12, #1
+            0xF900_200Cu32, -- str x12, [x0, #0x40]
+            -- .done (0x28):
+            0xD65F_03C0u32, -- ret
+        ];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+-- ── Architecture-Dispatched OSDC & Slab Stub Constructors ────────────────────
+
+pub fn flurry_ctx_switch_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_ctx_switch_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_ctx_switch_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_ctx_seed_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_ctx_seed_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_ctx_seed_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_ctx_trampoline_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_ctx_trampoline_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_ctx_trampoline_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_osdc_drop_noop_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_osdc_drop_noop_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_osdc_drop_noop_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_osdc_unwind_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_osdc_unwind_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_osdc_unwind_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_certified_slab_acquire_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_certified_slab_acquire_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_certified_slab_acquire_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_certified_slab_release_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_certified_slab_release_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_certified_slab_release_aarch64_bytes(),
+    }
+}

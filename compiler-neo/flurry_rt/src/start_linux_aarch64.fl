@@ -1,0 +1,415 @@
+{-
+    `flurry_rt.start_linux_aarch64` — Minimal irreducible Linux AArch64 startup,
+    stack probe, abort, and direct syscall machine-code CGU stubs (`EntryRole.rt_primitive`).
+
+    Every stub is encoded directly as verified 32-bit AArch64 instruction words emitted
+    in little-endian byte order via `push_u32_le`. Zero TLS, zero external libc/crt
+    dependencies, and zero red-zone assumptions.
+-}
+use abi_types.RtTargetArch;
+use start_linux_x86_64.{
+    START_STUB_CALL_RELOC_OFF,
+    flurry_runtime_abort_x86_64_bytes,
+    flurry_stack_probe_x86_64_bytes,
+    flurry_start_stub_bytes,
+    flurry_sys_exit_group_x86_64_bytes,
+    flurry_sys_gettid_x86_64_bytes,
+    flurry_sys_mmap_x86_64_bytes,
+    flurry_sys_mprotect_x86_64_bytes,
+    flurry_sys_munmap_x86_64_bytes,
+    flurry_sys_write_x86_64_bytes,
+    flurry_syscall0_x86_64_bytes,
+    flurry_syscall1_x86_64_bytes,
+    flurry_syscall2_x86_64_bytes,
+    flurry_syscall3_x86_64_bytes,
+    flurry_syscall4_x86_64_bytes,
+    flurry_syscall5_x86_64_bytes,
+    flurry_syscall6_x86_64_bytes,
+}
+use std.prelude.*;
+
+pub const AARCH64_SYS_WRITE: u32 = 64u32;
+pub const AARCH64_SYS_EXIT_GROUP: u32 = 94u32;
+pub const AARCH64_SYS_GETTID: u32 = 178u32;
+pub const AARCH64_SYS_MUNMAP: u32 = 215u32;
+pub const AARCH64_SYS_MMAP: u32 = 222u32;
+pub const AARCH64_SYS_MPROTECT: u32 = 226u32;
+
+-- Byte offset of `bl #0` (`R_AARCH64_CALL26`) inside `flurry_start_stub_aarch64_bytes()`.
+pub const START_STUB_AARCH64_CALL_RELOC_OFF: u32 = 96u32;
+
+pub fn push_u32_le(out: *Vec<u8>, word: u32)
+where
+    outcomes modify(out) and kill(out.buffer()) and heap_effect(),
+{
+    out.push(builtin.math.bit_and(word, 0xFFu32).as(u8));
+    out.push(builtin.math.bit_and(builtin.math.wrapping_shr(word, 8u32), 0xFFu32).as(u8));
+    out.push(builtin.math.bit_and(builtin.math.wrapping_shr(word, 16u32), 0xFFu32).as(u8));
+    out.push(builtin.math.bit_and(builtin.math.wrapping_shr(word, 24u32), 0xFFu32).as(u8));
+}
+
+pub fn encode_aarch64_insns(words: Slice<u32>) -> Vec<u8> {
+    var out = Vec<u8>.with_capacity(words.len() * 4usize);
+    for i in 0usize..words.len() {
+        push_u32_le(out.ref, words[i].*);
+    }
+    out
+}
+
+fn slice_to_vec(bytes: Slice<u8>) -> Vec<u8> {
+    var out = Vec<u8>.with_capacity(bytes.len());
+    out.extend_from_slice(bytes);
+    out
+}
+
+{-
+    Verified 112-byte (28-instruction) Linux AArch64 `_start` entry stub:
+      0x00: mov  x29, #0                  ; clear FP (AAPCS64 root frame)
+      0x04: mov  x30, #0                  ; clear LR
+      0x08: ldr  x0, [sp]                 ; x0 = argc
+      0x0C: add  x1, sp, #8               ; x1 = argv
+      0x10: add  x2, x1, x0, lsl #3       ; x2 = argv + argc*8
+      0x14: add  x2, x2, #8               ; x2 = envp
+      0x18: mov  x9, x2                   ; walk envp to NULL
+      0x1C: ldr  x10, [x9], #8
+      0x20: cbnz x10, 0x1C
+      0x24: mov  x3, #4096                ; default AT_PAGESZ = 4096
+      0x28: mov  x4, #0                   ; default AT_HWCAP = 0
+      0x2C: mov  x5, #0                   ; default AT_HWCAP2 = 0
+      0x30: ldp  x10, x11, [x9], #16      ; walk auxv pairs (tag, val)
+      0x34: cbz  x10, 0x54                ; stop on AT_NULL (0)
+      0x38: cmp  x10, #6                  ; AT_PAGESZ (6)
+      0x3C: csel x3, x11, x3, eq
+      0x40: cmp  x10, #16                 ; AT_HWCAP (16)
+      0x44: csel x4, x11, x4, eq
+      0x48: cmp  x10, #26                 ; AT_HWCAP2 (26)
+      0x4C: csel x5, x11, x5, eq
+      0x50: b    0x30
+      0x54: mov  x9, sp
+      0x58: and  x9, x9, #-16             ; ensure sp % 16 == 0
+      0x5C: mov  sp, x9
+      0x60: bl   0x60                     ; R_AARCH64_CALL26 -> main / entry @ +96
+      0x64: mov  x8, #94                  ; SYS_exit_group (x0 = main exit code)
+      0x68: svc  #0
+      0x6C: brk  #1
+-}
+pub fn flurry_start_stub_aarch64_bytes() -> Vec<u8> {
+    let insns =
+        [
+            0xD280_001Du32,
+            0xD280_001Eu32,
+            0xF940_03E0u32,
+            0x9100_23E1u32,
+            0x8B00_0C22u32,
+            0x9100_2042u32,
+            0xAA02_03E9u32,
+            0xF840_852Au32,
+            0xB5FF_FFEAu32,
+            0xD282_0003u32,
+            0xD280_0004u32,
+            0xD280_0005u32,
+            0xA8C1_2D2Au32,
+            0xB400_010Au32,
+            0xF100_195Fu32,
+            0x9A83_0163u32,
+            0xF100_415Fu32,
+            0x9A84_0164u32,
+            0xF100_695Fu32,
+            0x9A85_0165u32,
+            0x17FF_FFF8u32,
+            0x9100_03E9u32,
+            0x927C_ED29u32,
+            0x9100_013Fu32,
+            0x9400_0000u32,
+            0xD280_0BC8u32,
+            0xD400_0001u32,
+            0xD420_0020u32,
+        ];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+{-
+    Verified 56-byte (14-instruction) Linux AArch64 `flurry_stack_probe(x0=frame_bytes)`.
+    Touches every 4 KiB page downward from `sp` so 4K/16K/64K guard pages are never skipped:
+      0x00: cbz  x0, 0x34
+      0x04: mov  x9, sp
+      0x08: mov  x10, x0
+      0x0C: cmp  x10, #0x1000
+      0x10: b.ls 0x28
+      0x14: sub  x9, x9, #0x1000
+      0x18: ldr  x11, [x9]
+      0x1C: str  x11, [x9]
+      0x20: sub  x10, x10, #0x1000
+      0x24: b    0x0C
+      0x28: sub  x9, x9, x10
+      0x2C: ldr  x11, [x9]
+      0x30: str  x11, [x9]
+      0x34: ret
+-}
+pub fn flurry_stack_probe_aarch64_bytes() -> Vec<u8> {
+    let insns =
+        [
+            0xB400_01A0u32,
+            0x9100_03E9u32,
+            0xAA00_03EAu32,
+            0xF140_055Fu32,
+            0x5400_00C9u32,
+            0xD140_0529u32,
+            0xF940_012Bu32,
+            0xF900_012Bu32,
+            0xD140_054Au32,
+            0x17FF_FFFAu32,
+            0xCB0A_0129u32,
+            0xF940_012Bu32,
+            0xF900_012Bu32,
+            0xD65F_03C0u32,
+        ];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+{-
+    Verified 16-byte Linux AArch64 `flurry_runtime_abort() -> noreturn`:
+      0x00: mov x0, #134 (EXIT_CODE_ABORT)
+      0x04: mov x8, #94  (SYS_exit_group)
+      0x08: svc #0
+      0x0C: brk #1
+-}
+pub fn flurry_runtime_abort_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xD280_10C0u32, 0xD280_0BC8u32, 0xD400_0001u32, 0xD420_0020u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+{-
+    Verified 20-byte EINTR-safe Linux AArch64 `flurry_sys_write(x0=fd, x1=buf, x2=len) -> x0`:
+      0x00: mov  x8, #64 (SYS_write)
+      0x04: svc  #0
+      0x08: cmn  x0, #4  (compare x0 with -4 / EINTR)
+      0x0C: b.eq 0x00
+      0x10: ret
+-}
+pub fn flurry_sys_write_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xD280_0808u32, 0xD400_0001u32, 0xB100_101Fu32, 0x54FF_FFA0u32, 0xD65F_03C0u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+-- `flurry_sys_mmap(x0..x5) -> x0` (12B): `mov x8, #222; svc #0; ret`
+pub fn flurry_sys_mmap_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xD280_1BC8u32, 0xD400_0001u32, 0xD65F_03C0u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+-- `flurry_sys_munmap(x0, x1) -> x0` (12B): `mov x8, #215; svc #0; ret`
+pub fn flurry_sys_munmap_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xD280_1AE8u32, 0xD400_0001u32, 0xD65F_03C0u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+-- `flurry_sys_mprotect(x0, x1, x2) -> x0` (12B): `mov x8, #226; svc #0; ret`
+pub fn flurry_sys_mprotect_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xD280_1C48u32, 0xD400_0001u32, 0xD65F_03C0u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+-- `flurry_sys_exit_group(x0=code) -> noreturn` (12B): `mov x8, #94; svc #0; brk #1`
+pub fn flurry_sys_exit_group_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xD280_0BC8u32, 0xD400_0001u32, 0xD420_0020u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+-- `flurry_sys_gettid() -> x0` (12B): `mov x8, #178; svc #0; ret`
+pub fn flurry_sys_gettid_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xD280_1648u32, 0xD400_0001u32, 0xD65F_03C0u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+{-
+    Generic Linux AArch64 `flurry_syscall0..flurry_syscall6` CGU stubs:
+    Calling convention `syscallN(x0=nr, x1=a0, ..., x{N}=a{N-1}) -> x0`:
+    Moves `x8 <- x0` and shifts `x0..x{N-1} <- x1..x{N}`, then executes `svc #0; ret`.
+-}
+pub fn flurry_syscall0_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xAA00_03E8u32, 0xD400_0001u32, 0xD65F_03C0u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+pub fn flurry_syscall1_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xAA00_03E8u32, 0xAA01_03E0u32, 0xD400_0001u32, 0xD65F_03C0u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+pub fn flurry_syscall2_aarch64_bytes() -> Vec<u8> {
+    let insns = [0xAA00_03E8u32, 0xAA01_03E0u32, 0xAA02_03E1u32, 0xD400_0001u32, 0xD65F_03C0u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+pub fn flurry_syscall3_aarch64_bytes() -> Vec<u8> {
+    let insns =
+        [0xAA00_03E8u32, 0xAA01_03E0u32, 0xAA02_03E1u32, 0xAA03_03E2u32, 0xD400_0001u32, 0xD65F_03C0u32];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+pub fn flurry_syscall4_aarch64_bytes() -> Vec<u8> {
+    let insns =
+        [
+            0xAA00_03E8u32,
+            0xAA01_03E0u32,
+            0xAA02_03E1u32,
+            0xAA03_03E2u32,
+            0xAA04_03E3u32,
+            0xD400_0001u32,
+            0xD65F_03C0u32,
+        ];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+pub fn flurry_syscall5_aarch64_bytes() -> Vec<u8> {
+    let insns =
+        [
+            0xAA00_03E8u32,
+            0xAA01_03E0u32,
+            0xAA02_03E1u32,
+            0xAA03_03E2u32,
+            0xAA04_03E3u32,
+            0xAA05_03E4u32,
+            0xD400_0001u32,
+            0xD65F_03C0u32,
+        ];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+pub fn flurry_syscall6_aarch64_bytes() -> Vec<u8> {
+    let insns =
+        [
+            0xAA00_03E8u32,
+            0xAA01_03E0u32,
+            0xAA02_03E1u32,
+            0xAA03_03E2u32,
+            0xAA04_03E3u32,
+            0xAA05_03E4u32,
+            0xAA06_03E5u32,
+            0xD400_0001u32,
+            0xD65F_03C0u32,
+        ];
+    encode_aarch64_insns(insns.as_slice())
+}
+
+-- ── Architecture-Dispatched Linux Startup & Syscall Stub Constructors ────────
+
+pub pure fn start_stub_call_reloc_off_for_arch(arch: RtTargetArch) -> u32 {
+    arch match {
+        .x86_64 => START_STUB_CALL_RELOC_OFF,
+        .aarch64 => START_STUB_AARCH64_CALL_RELOC_OFF,
+    }
+}
+
+pub fn flurry_start_stub_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_start_stub_bytes().as_slice()),
+        .aarch64 => flurry_start_stub_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_stack_probe_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_stack_probe_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_stack_probe_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_runtime_abort_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_runtime_abort_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_runtime_abort_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_sys_write_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_sys_write_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_sys_write_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_sys_mmap_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_sys_mmap_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_sys_mmap_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_sys_munmap_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_sys_munmap_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_sys_munmap_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_sys_mprotect_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_sys_mprotect_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_sys_mprotect_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_sys_exit_group_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_sys_exit_group_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_sys_exit_group_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_sys_gettid_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_sys_gettid_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_sys_gettid_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_syscall0_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_syscall0_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_syscall0_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_syscall1_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_syscall1_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_syscall1_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_syscall2_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_syscall2_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_syscall2_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_syscall3_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_syscall3_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_syscall3_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_syscall4_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_syscall4_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_syscall4_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_syscall5_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_syscall5_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_syscall5_aarch64_bytes(),
+    }
+}
+
+pub fn flurry_syscall6_bytes_for_arch(arch: RtTargetArch) -> Vec<u8> {
+    arch match {
+        .x86_64 => slice_to_vec(flurry_syscall6_x86_64_bytes().as_slice()),
+        .aarch64 => flurry_syscall6_aarch64_bytes(),
+    }
+}
