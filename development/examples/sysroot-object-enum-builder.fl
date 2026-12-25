@@ -6,13 +6,13 @@ comptime fn EventType() -> Type {
     draft.add_unit(.idle);
     draft.add_group(.net);
     let added = draft.add_named_from_object(.packet, { flag: bool, count: u32 }, .group = [.net]);
-    assumes added;
+    assumes (added matches _!);
     let inserted = draft.insert_named_from_object(1, .empty, {});
-    assumes inserted;
+    assumes (inserted matches _!);
     let replaced = draft.replace_named_from_object(2, .data, { ready: bool, count: u32 }, .group = [.net]);
-    assumes replaced;
+    assumes (replaced matches _!);
     let rejected = draft.replace_named_from_object(2, .broken, { ready: bool, invalid: true }, .group = [.net]);
-    assumes not rejected;
+    assumes (rejected matches error _);
     draft.Build()
 }
 

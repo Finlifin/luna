@@ -14,8 +14,8 @@ comptime fn Schema() -> Type {
                 },
             );
     let draft = meta.StructBuilder.from_object(expanded, .name = .Packet) match {
-        value? => value,
-        null => return bool,
+        value! => value,
+        error _ => return bool,
     }
     draft.Build()
 }
@@ -64,7 +64,16 @@ comptime fn observations() -> bool {
             },
         );
     let empty_filter = empty.filter(|entry| entry.value<bool>(0) matches true?);
-    let empty_map = empty.flat_map(|entry| entry.slice(0, 1));
+    let empty_map =
+        empty
+            .flat_map(
+                |entry| {
+                    entry.sliced(0, 1) match {
+                        v! => v,
+                        error _ => Object.empty(),
+                    }
+                },
+            );
     let seed =
         empty
             .fold(

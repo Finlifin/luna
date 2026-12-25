@@ -123,8 +123,8 @@ pure comptime fn gen_pow5_list(mode: Integer) -> meta.List<u64> {
             if val >= CT_POW2_127 {
                 val = val.div_trunc(2);
             }
-            neg_a.append((val.rem_trunc(CT_U64_BASE).as(u64)));
-            neg_b.append((val.div_trunc(CT_U64_BASE).as(u64)));
+            neg_a.push((val.rem_trunc(CT_U64_BASE).as(u64)));
+            neg_b.push((val.div_trunc(CT_U64_BASE).as(u64)));
         } else {
             let num = pow2.div_trunc(2) * CT_POW2_128;
             var val = num.div_trunc(p5) + 1;
@@ -132,9 +132,9 @@ pure comptime fn gen_pow5_list(mode: Integer) -> meta.List<u64> {
                 val = val.div_trunc(2);
             }
             if mode == 0 {
-                neg_a.append((val.div_trunc(CT_U64_BASE).as(u64)));
+                neg_a.push((val.div_trunc(CT_U64_BASE).as(u64)));
             } else {
-                neg_a.append((val.rem_trunc(CT_U64_BASE).as(u64)));
+                neg_a.push((val.rem_trunc(CT_U64_BASE).as(u64)));
             }
         }
         k = k + 1;
@@ -142,9 +142,9 @@ pure comptime fn gen_pow5_list(mode: Integer) -> meta.List<u64> {
     var out: meta.List<u64> = [];
     var r: Integer = 347;
     while r >= 0 {
-        out.append(neg_a[r]);
+        out.push(neg_a[r]);
         if mode == 2 {
-            out.append(neg_b[r]);
+            out.push(neg_b[r]);
         }
         r = r - 1;
     }
@@ -160,14 +160,14 @@ pure comptime fn gen_pow5_list(mode: Integer) -> meta.List<u64> {
         }
         if mode == 2 {
             let val = if pow2 <= CT_POW2_127 { p5 * CT_POW2_127.div_trunc(pow2) + 1 } else { p5.div_trunc(pow2.div_trunc(CT_POW2_127)) + 1 }
-            out.append((val.rem_trunc(CT_U64_BASE).as(u64)));
-            out.append((val.div_trunc(CT_U64_BASE).as(u64)));
+            out.push((val.rem_trunc(CT_U64_BASE).as(u64)));
+            out.push((val.div_trunc(CT_U64_BASE).as(u64)));
         } else {
             let val = if pow2 <= CT_POW2_128 { p5 * CT_POW2_128.div_trunc(pow2) } else { p5.div_trunc(pow2.div_trunc(CT_POW2_128)) }
             if mode == 0 {
-                out.append((val.div_trunc(CT_U64_BASE).as(u64)));
+                out.push((val.div_trunc(CT_U64_BASE).as(u64)));
             } else {
-                out.append((val.rem_trunc(CT_U64_BASE).as(u64)));
+                out.push((val.rem_trunc(CT_U64_BASE).as(u64)));
             }
         }
         q = q + 1;

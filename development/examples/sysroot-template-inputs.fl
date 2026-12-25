@@ -43,8 +43,8 @@ test {
 
 comptime fn Schema() -> Type {
     let draft = meta.StructBuilder.from_object({ ready: bool }) match {
-        value? => value,
-        null => return bool,
+        value! => value,
+        error _ => return bool,
     }
     draft.Build()
 }

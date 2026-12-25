@@ -107,7 +107,7 @@ pure comptime fn decode_table(alphabet: Alphabet) -> Array<Array<u8, 16>, 16> {
     var values: meta.List<u8> = [];
     var i: Integer = 0;
     while i < 256 {
-        values.append(decode_byte(i.as(u8), alphabet, digits));
+        values.push(decode_byte(i.as(u8), alphabet, digits));
         i = i + 1;
     }
     pack(values)
@@ -125,8 +125,8 @@ pure comptime fn hex_pairs(digits: str, start: u64) -> Array<Array<u8, 16>, 16> 
             b? => b,
             null => INVALID,
         }
-        values.append(high);
-        values.append(low);
+        values.push(high);
+        values.push(low);
         i = i + 1u64;
     }
     pack(values)
@@ -136,7 +136,7 @@ pure comptime fn unreserved_table() -> Array<Array<u8, 16>, 16> {
     var values: meta.List<u8> = [];
     var i: Integer = 0;
     while i < 256 {
-        values.append(if is_rfc3986_unreserved_ct(i.as(u8)) { 1u8 } else { 0u8 });
+        values.push(if is_rfc3986_unreserved_ct(i.as(u8)) { 1u8 } else { 0u8 });
         i = i + 1;
     }
     pack(values)

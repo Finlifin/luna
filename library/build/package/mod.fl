@@ -152,7 +152,7 @@ impl PackageManifest {
             }
             i += 1;
         }
-        self.dependencies.append(dep);
+        self.dependencies.push(dep);
     }
 
     pub pure comptime fn validate(self) -> !PackageErr void {
@@ -256,7 +256,7 @@ impl PackageGraph {
             _? => return error PackageErr.DuplicatePackageId,
             null => {},
         }
-        self.packages.append(manifest);
+        self.packages.push(manifest);
     }
 
     {- Compute a deterministic provider-before-requester topological order (Kahn's algorithm). -}
@@ -275,8 +275,8 @@ impl PackageGraph {
                 let _? = self.index_of(dep_id) else { return error PackageErr.UnknownPackageId; }
                 j += 1;
             }
-            indegree.append(dcount);
-            emitted.append(false);
+            indegree.push(dcount);
+            emitted.push(false);
             i += 1;
         }
 
@@ -293,9 +293,12 @@ impl PackageGraph {
                 cand += 1;
             }
             let next_idx? = picked else { return error PackageErr.CyclicPackageDependency; }
-            let _ = emitted.replace(next_idx, true);
+            emitted.set(next_idx, true) match {
+                _! => {},
+                error _ => {},
+            }
             let ready_id = self.packages[next_idx].id;
-            order.append(ready_id);
+            order.push(ready_id);
 
             -- Decrement indegree of every package that depends on `ready_id`.
             var k: Integer = 0;
@@ -311,7 +314,10 @@ impl PackageGraph {
                         d += 1;
                     }
                     if dec > 0 {
-                        let _ = indegree.replace(k, indegree[k] - dec);
+                        indegree.set(k, indegree[k] - dec) match {
+                            _! => {},
+                            error _ => {},
+                        }
                     }
                 }
                 k += 1;

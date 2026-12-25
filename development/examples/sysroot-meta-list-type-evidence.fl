@@ -14,7 +14,7 @@ comptime fn prefix_length(flag: bool) -> Integer {
     let types: meta.List<Type> = if flag { [bool, u8] } else { [bool] }
     let T = types[0];
     let value: T = flag;
-    types.length()
+    types.len()
 }
 
 comptime fn run() -> bool {

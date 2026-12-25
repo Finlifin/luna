@@ -5,9 +5,9 @@
 ## 导出接口
 
 - **位置与 token 序列**：
-  - `SourceSpan`（文件编号、字节起止区间、宏展开 ID）
+  - `SourceSpan`（文件编号、字节起止区间、宏展开 ID，直接提供固有访问器 `file`、`start`、`end`、`expansion_id`、`byte_len`、`is_empty`、`is_synthetic` 与 `merge`）
   - `Token`（`.id` / `.int` / `.string` / 运算符等 `.kind`、`text`、`spacing` 与 `span`）与常用构造函数（`Token.ident`、`Token.symbol`、`Token.literal_int`、`Token.punct` 等）
-  - `TokenBuffer`（支持值引用更新 `push`、`append`、`concat`、`join`、`to_list` 等）
+  - `TokenBuffer`（支持值引用更新 `push`、`extend_with` 与纯快照操作 `appended`、`concat`、`sliced`、`join`、`to_list` 等）
   - `ToTokens` comptime 协议及其标量/`Token`/`TokenBuffer`/`List`/`?T`/`Flurry*`/`PegNode` 实现，支撑 `{{ ... }}` 内的 `$name` 与 `${expr}` 插值
 - **通用与 typed AST 包装**：
   - `SyntaxNode`、`SyntaxTree`

@@ -72,7 +72,7 @@ impl CtTheory {
             return existing;
         }
         let id = self.raw_terms.len().as(usize);
-        self.raw_terms.append(term);
+        self.raw_terms.push(term);
         let _ = self.raw_ids.insert(term, id);
         id
     }
@@ -101,7 +101,7 @@ impl CtTheory {
         let token = self.next_token;
         self.next_token = token + 1u32;
         let level = self.set_scopes.len().as(u32);
-        self.set_scopes.append(token);
+        self.set_scopes.push(token);
         CtSetVar { token: token, level: level }
     }
 
@@ -127,7 +127,7 @@ impl CtTheory {
         let token = self.next_token;
         self.next_token = token + 1u32;
         let level = self.elem_scopes.len().as(u32);
-        self.elem_scopes.append(token);
+        self.elem_scopes.push(token);
         CtElemVar { token: token, level: level }
     }
 
@@ -367,8 +367,8 @@ pub comptime fn ct_replay_v1(task: List<u8>, certificate: List<u8>, .limits: Lim
         return error ReplayErr.Budget while depth > limits.depth or nodes.len().as(usize) >= limits.nodes;
         return error ReplayErr.InvalidEncoding while ids.get(form).is_some();
         let node = CtNode { id: idx, depth: depth, open_var: open_var }
-        nodes.append(node);
-        forms.append(form);
+        nodes.push(node);
+        forms.push(form);
         let _ = ids.insert(form, idx);
     }
 
@@ -384,7 +384,7 @@ pub comptime fn ct_replay_v1(task: List<u8>, certificate: List<u8>, .limits: Lim
         let lhs = nodes.get(lhs_id.as(Integer)).ok_or(ReplayErr.BadReference)!;
         let rhs = nodes.get(rhs_id.as(Integer)).ok_or(ReplayErr.BadReference)!;
         return error ReplayErr.OpenPattern while lhs.open_var or rhs.open_var;
-        facts.append(CtInclusion { lhs: lhs, rhs: rhs });
+        facts.push(CtInclusion { lhs: lhs, rhs: rhs });
     }
     return error ReplayErr.TrailingData while t_off != task_len;
 
@@ -404,20 +404,32 @@ pub comptime fn ct_replay_v1(task: List<u8>, certificate: List<u8>, .limits: Lim
                 return error ReplayErr.Budget while expression.id >= limits.substitutions;
                 var needed: List<bool> = [];
                 for _ in 0usize..expression.id + 1usize {
-                    needed.append(false);
+                    needed.push(false);
                 }
-                let _ = needed.replace(expression.id.as(Integer), true);
+                needed.set(expression.id.as(Integer), true) match {
+                    _! => {},
+                    error _ => {},
+                }
                 var next = expression.id + 1usize;
                 while next > 0usize {
                     next -= 1usize;
                     continue while not needed[next.as(Integer)];
                     forms[next.as(Integer)] match {
                         .prev(a) => {
-                            let _ = needed.replace(a.as(Integer), true);
+                            needed.set(a.as(Integer), true) match {
+                                _! => {},
+                                error _ => {},
+                            }
                         },
                         .join(a, b) => {
-                            let _ = needed.replace(a.as(Integer), true);
-                            let _ = needed.replace(b.as(Integer), true);
+                            needed.set(a.as(Integer), true) match {
+                                _! => {},
+                                error _ => {},
+                            }
+                            needed.set(b.as(Integer), true) match {
+                                _! => {},
+                                error _ => {},
+                            }
                         },
                         _ => {},
                     }
@@ -426,7 +438,7 @@ pub comptime fn ct_replay_v1(task: List<u8>, certificate: List<u8>, .limits: Lim
                 for k in 0usize..expression.id + 1usize {
                     let orig = nodes[k.as(Integer)];
                     if not needed[k.as(Integer)] or not orig.open_var {
-                        memo.append(orig);
+                        memo.push(orig);
                         continue;
                     }
                     let next_node = forms[k.as(Integer)] match {
@@ -442,8 +454,8 @@ pub comptime fn ct_replay_v1(task: List<u8>, certificate: List<u8>, .limits: Lim
                                 let nid = nodes.len().as(usize);
                                 return error ReplayErr.Budget while d > limits.depth or nid >= limits.nodes;
                                 let created = CtNode { id: nid, depth: d, open_var: ch.open_var }
-                                nodes.append(created);
-                                forms.append(f);
+                                nodes.push(created);
+                                forms.push(f);
                                 let _ = ids.insert(f, nid);
                                 created
                             }
@@ -459,14 +471,14 @@ pub comptime fn ct_replay_v1(task: List<u8>, certificate: List<u8>, .limits: Lim
                                 let nid = nodes.len().as(usize);
                                 return error ReplayErr.Budget while d > limits.depth or nid >= limits.nodes;
                                 let created = CtNode { id: nid, depth: d, open_var: l.open_var or r.open_var }
-                                nodes.append(created);
-                                forms.append(f);
+                                nodes.push(created);
+                                forms.push(f);
                                 let _ = ids.insert(f, nid);
                                 created
                             }
                         },
                     }
-                    memo.append(next_node);
+                    memo.push(next_node);
                 }
                 memo[expression.id.as(Integer)]
             }
@@ -474,24 +486,36 @@ pub comptime fn ct_replay_v1(task: List<u8>, certificate: List<u8>, .limits: Lim
 
             var live: List<bool> = [];
             for _ in 0usize..rows.len().as(usize) {
-                live.append(false);
+                live.push(false);
             }
             var used: List<bool> = [];
             for _ in 0usize..count {
-                used.append(false);
+                used.push(false);
             }
-            let _ = live.replace(x.as(Integer), true);
+            live.set(x.as(Integer), true) match {
+                _! => {},
+                error _ => {},
+            }
             var back = x + 1usize;
             while back > 0usize {
                 back -= 1usize;
                 continue while not live[back.as(Integer)];
                 rows[back.as(Integer)].source match {
                     .fact(fi) => {
-                        let _ = used.replace(fi.as(Integer), true);
+                        used.set(fi.as(Integer), true) match {
+                            _! => {},
+                            error _ => {},
+                        }
                     },
                     .merge(a, b) => {
-                        let _ = live.replace(a.as(Integer), true);
-                        let _ = live.replace(b.as(Integer), true);
+                        live.set(a.as(Integer), true) match {
+                            _! => {},
+                            error _ => {},
+                        }
+                        live.set(b.as(Integer), true) match {
+                            _! => {},
+                            error _ => {},
+                        }
                     },
                     .refl => {},
                 }
@@ -499,7 +523,7 @@ pub comptime fn ct_replay_v1(task: List<u8>, certificate: List<u8>, .limits: Lim
             var deps: List<u32> = [];
             for fi in 0usize..count {
                 if used[fi.as(Integer)] {
-                    deps.append(fi.as(u32));
+                    deps.push(fi.as(u32));
                 }
             }
             return CtV1Judgment { canonical_task: task, body: body, upper: upper, used_assumptions: deps }
@@ -528,8 +552,8 @@ pub comptime fn ct_replay_v1(task: List<u8>, certificate: List<u8>, .limits: Lim
                     let nid = nodes.len().as(usize);
                     return error ReplayErr.Budget while d > limits.depth or nid >= limits.nodes;
                     let created = CtNode { id: nid, depth: d, open_var: ra.value.lhs.open_var or rb.value.lhs.open_var }
-                    nodes.append(created);
-                    forms.append(f);
+                    nodes.push(created);
+                    forms.push(f);
                     let _ = ids.insert(f, nid);
                     created
                 }
@@ -537,7 +561,7 @@ pub comptime fn ct_replay_v1(task: List<u8>, certificate: List<u8>, .limits: Lim
             },
             _ => return error ReplayErr.InvalidEncoding,
         }
-        rows.append(added);
+        rows.push(added);
     }
     return error ReplayErr.TrailingData while c_off != cert_len;
     error ReplayErr.Unfinished
@@ -642,7 +666,7 @@ pub comptime fn ct_derive_global(
         }
         return error ReplayErr.Budget while t.depth > limits.depth;
         return error ReplayErr.InvalidEncoding while seen_terms.insert(term, i).is_some();
-        info.append(t);
+        info.push(t);
     }
 
     let goal_info = info.get(goal.as(Integer)).ok_or(ReplayErr.BadReference)!;
@@ -669,7 +693,7 @@ pub comptime fn ct_derive_global(
                 return error ReplayErr.WrongGoal while facts[i.as(Integer)] != result;
             },
             .assume => {
-                scopes.append(CtScope { start: lines.len().as(usize), hypothesis: result });
+                scopes.push(CtScope { start: lines.len().as(usize), hypothesis: result });
             },
             .discharge(i) => {
                 let d = levels.get(i.as(Integer)).ok_or(ReplayErr.BadReference)!;
@@ -758,8 +782,8 @@ pub comptime fn ct_derive_global(
                 return error ReplayErr.WrongGoal while body != result;
             },
         }
-        levels.append(scopes.len().as(usize));
-        lines.append(line);
+        levels.push(scopes.len().as(usize));
+        lines.push(line);
     }
 
     return error ReplayErr.LocalScope while not scopes.is_empty();
@@ -768,40 +792,64 @@ pub comptime fn ct_derive_global(
 
     var marks: List<bool> = [];
     for _ in 0usize..step_count {
-        marks.append(false);
+        marks.push(false);
     }
     var used: List<bool> = [];
     for _ in 0usize..fact_count {
-        used.append(false);
+        used.push(false);
     }
-    let _ = marks.replace((step_count - 1usize).as(Integer), true);
+    marks.set((step_count - 1usize).as(Integer), true) match {
+        _! => {},
+        error _ => {},
+    }
     var back = step_count;
     while back > 0usize {
         back -= 1usize;
         continue while not marks[back.as(Integer)];
         lines[back.as(Integer)].rule match {
             .fact(f) => {
-                let _ = used.replace(f.as(Integer), true);
+                used.set(f.as(Integer), true) match {
+                    _! => {},
+                    error _ => {},
+                }
             },
             .assume => {},
             .apply(a, b) => {
-                let _ = marks.replace(a.as(Integer), true);
-                let _ = marks.replace(b.as(Integer), true);
+                marks.set(a.as(Integer), true) match {
+                    _! => {},
+                    error _ => {},
+                }
+                marks.set(b.as(Integer), true) match {
+                    _! => {},
+                    error _ => {},
+                }
             },
             .cases(a, b, c) => {
-                let _ = marks.replace(a.as(Integer), true);
-                let _ = marks.replace(b.as(Integer), true);
-                let _ = marks.replace(c.as(Integer), true);
+                marks.set(a.as(Integer), true) match {
+                    _! => {},
+                    error _ => {},
+                }
+                marks.set(b.as(Integer), true) match {
+                    _! => {},
+                    error _ => {},
+                }
+                marks.set(c.as(Integer), true) match {
+                    _! => {},
+                    error _ => {},
+                }
             },
             .discharge(a) or .frame(a) or .park(a) or .generalize(a) or .specialize(a) or .substitute(a, _) => {
-                let _ = marks.replace(a.as(Integer), true);
+                marks.set(a.as(Integer), true) match {
+                    _! => {},
+                    error _ => {},
+                }
             },
         }
     }
     var deps: List<usize> = [];
     for j in 0usize..fact_count {
         if used[j.as(Integer)] {
-            deps.append(j);
+            deps.push(j);
         }
     }
     CtSequent { root: goal, used_assumptions: deps }
@@ -847,29 +895,29 @@ comptime fn ct_check_substitution(
             },
             .prev(a) => {
                 let .prev(b) = out_term else { return error ReplayErr.WrongGoal; }
-                todo.append(CtSubPair { input: a, output: b, level: p.level });
+                todo.push(CtSubPair { input: a, output: b, level: p.level });
             },
             .neg(a) => {
                 let .neg(b) = out_term else { return error ReplayErr.WrongGoal; }
-                todo.append(CtSubPair { input: a, output: b, level: p.level });
+                todo.push(CtSubPair { input: a, output: b, level: p.level });
             },
             .least(a) => {
                 let .least(b) = out_term else { return error ReplayErr.WrongGoal; }
-                todo.append(CtSubPair { input: a, output: b, level: p.level + 1u32 });
+                todo.push(CtSubPair { input: a, output: b, level: p.level + 1u32 });
             },
             .every(a) => {
                 let .every(b) = out_term else { return error ReplayErr.WrongGoal; }
-                todo.append(CtSubPair { input: a, output: b, level: p.level });
+                todo.push(CtSubPair { input: a, output: b, level: p.level });
             },
             .implies(a, b) => {
                 let .implies(c, d) = out_term else { return error ReplayErr.WrongGoal; }
-                todo.append(CtSubPair { input: a, output: c, level: p.level });
-                todo.append(CtSubPair { input: b, output: d, level: p.level });
+                todo.push(CtSubPair { input: a, output: c, level: p.level });
+                todo.push(CtSubPair { input: b, output: d, level: p.level });
             },
             .either(a, b) => {
                 let .either(c, d) = out_term else { return error ReplayErr.WrongGoal; }
-                todo.append(CtSubPair { input: a, output: c, level: p.level });
-                todo.append(CtSubPair { input: b, output: d, level: p.level });
+                todo.push(CtSubPair { input: a, output: c, level: p.level });
+                todo.push(CtSubPair { input: b, output: d, level: p.level });
             },
             _ => return error ReplayErr.WrongGoal,
         }

@@ -180,7 +180,7 @@ template test 通过唯一一个锚定子句参数绑定测试正文。唯一性
 ~~~flurry
 template test samples
 where body: <|- void>, ...values: meta.List<u8>,
-    .valid: bool = values.length() == 2 and values[0] == 7 and values[1] == 9,
+    .valid: bool = values.len() == 2 and values[0] == 7 and values[1] == 9,
     requires valid
 {
     ~<body>;

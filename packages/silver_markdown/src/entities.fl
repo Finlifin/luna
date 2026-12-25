@@ -84,7 +84,7 @@ pure comptime fn build_ascii_table() -> Array<Array<u8, 16>, 16> {
         {
             flags = flags + CHAR_INLINE_SPECIAL;
         }
-        xs.append(flags);
+        xs.push(flags);
         i = i + 1;
     }
     [

@@ -177,7 +177,7 @@ impl GeneratedRegistry {
             _? => return error BuildTaskErr.DuplicateGeneratedPath,
             null => {},
         }
-        self.entries.append(entry);
+        self.entries.push(entry);
         entry
     }
 

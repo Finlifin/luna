@@ -84,15 +84,15 @@ impl LinkConfig {
     }
 
     pub comptime fn add_search_path(self, path: str) {
-        self.search_paths.append(path);
+        self.search_paths.push(path);
     }
 
     pub comptime fn add_library(self, library: str) {
-        self.libraries.append(library);
+        self.libraries.push(library);
     }
 
     pub comptime fn export_symbol(self, sym: Symbol) {
-        self.exported_symbols.append(sym);
+        self.exported_symbols.push(sym);
     }
 }
 
@@ -178,9 +178,9 @@ impl TargetSpec {
         while i < keys.len() {
             let k = keys[i];
             if target_info.features.is_enabled(k) {
-                enabled.append(k);
+                enabled.push(k);
             } else if target_info.features.is_disabled(k) {
-                disabled.append(k);
+                disabled.push(k);
             }
             i += 1;
         }
@@ -231,7 +231,7 @@ impl TargetSpec {
 
     pub comptime fn enable_feature(self, feature: Symbol) {
         if not self.enabled_features.contains(feature) {
-            self.enabled_features.append(feature);
+            self.enabled_features.push(feature);
         }
         self.disabled_features.index_of(feature) match {
             idx? => {
@@ -243,7 +243,7 @@ impl TargetSpec {
 
     pub comptime fn disable_feature(self, feature: Symbol) {
         if not self.disabled_features.contains(feature) {
-            self.disabled_features.append(feature);
+            self.disabled_features.push(feature);
         }
         self.enabled_features.index_of(feature) match {
             idx? => {

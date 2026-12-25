@@ -84,13 +84,16 @@ impl CtNfaBuilder {
             }
             return 0usize;
         }
-        self.insts.append(inst);
+        self.insts.push(inst);
         pc
     }
 
     pure comptime fn patch(self, pc: usize, inst: CtNfaInst) {
         if self.ok and pc < self.insts.len().as(usize) {
-            let _ = self.insts.replace(pc.as(Integer), inst);
+            self.insts.set(pc.as(Integer), inst) match {
+                _! => {},
+                error _ => {},
+            }
         }
     }
 
@@ -136,7 +139,7 @@ impl CtNfaBuilder {
                     let cid = self.children[(start + i).as(Integer)];
                     self.emit_node(cid);
                     let jp = self.emit(CtNfaInst.jump(0usize));
-                    end_jumps.append(jp);
+                    end_jumps.push(jp);
                     let next_arm = self.insts.len().as(usize);
                     self.patch(sp, CtNfaInst.split(sp + 1usize, next_arm));
                     i += 1usize;
@@ -220,7 +223,7 @@ pure comptime fn insert_sorted_unique_u64(pts: List<u64>, v: u64) -> List<u64> {
         }
         i += 1;
     }
-    out.append(v);
+    out.push(v);
     out
 }
 
@@ -253,7 +256,7 @@ pure comptime fn compute_alphabet_intervals(insts: List<CtNfaInst>, classes: Lis
         let a = pts[k];
         let b = pts[k + 1];
         if a < b and b <= 256u64 {
-            intervals.append(CtByteRange { lo: a.as(u8), hi: (b - 1u64).as(u8) });
+            intervals.push(CtByteRange { lo: a.as(u8), hi: (b - 1u64).as(u8) });
         }
         k += 1;
     }
@@ -355,7 +358,7 @@ pure comptime fn explore_step_dfs(
     if usize_list_contains(out.visited, pc) {
         return out;
     }
-    out.visited.append(pc);
+    out.visited.push(pc);
 
     let inst = insts[pc.as(Integer)];
     inst match {
@@ -371,7 +374,7 @@ pure comptime fn explore_step_dfs(
                             return out;
                         }
                     }
-                    out.targets.append(next);
+                    out.targets.push(next);
                 }
             }
             out
@@ -388,7 +391,7 @@ pure comptime fn explore_step_dfs(
                             return out;
                         }
                     }
-                    out.targets.append(next);
+                    out.targets.push(next);
                 }
             }
             out
@@ -401,14 +404,14 @@ pure comptime fn explore_step_dfs(
         .save_start(g, next) => {
             var next_acts = cur_actions;
             if track_captures {
-                next_acts.append(CtCapAction { is_end: false, group: g });
+                next_acts.push(CtCapAction { is_end: false, group: g });
             }
             explore_step_dfs(insts, classes, next, b, at_start, track_captures, next_acts, out)
         },
         .save_end(g, next) => {
             var next_acts = cur_actions;
             if track_captures {
-                next_acts.append(CtCapAction { is_end: true, group: g });
+                next_acts.push(CtCapAction { is_end: true, group: g });
             }
             explore_step_dfs(insts, classes, next, b, at_start, track_captures, next_acts, out)
         },
@@ -441,7 +444,7 @@ pure comptime fn explore_eof_dfs(
     if usize_list_contains(out.visited, pc) {
         return out;
     }
-    out.visited.append(pc);
+    out.visited.push(pc);
 
     let inst = insts[pc.as(Integer)];
     inst match {
@@ -461,14 +464,14 @@ pure comptime fn explore_eof_dfs(
         .save_start(g, next) => {
             var next_acts = cur_actions;
             if track_captures {
-                next_acts.append(CtCapAction { is_end: false, group: g });
+                next_acts.push(CtCapAction { is_end: false, group: g });
             }
             explore_eof_dfs(insts, next, at_start, track_captures, next_acts, out)
         },
         .save_end(g, next) => {
             var next_acts = cur_actions;
             if track_captures {
-                next_acts.append(CtCapAction { is_end: true, group: g });
+                next_acts.push(CtCapAction { is_end: true, group: g });
             }
             explore_eof_dfs(insts, next, at_start, track_captures, next_acts, out)
         },
@@ -506,7 +509,7 @@ pure comptime fn try_build_tdfa(insts: List<CtNfaInst>, classes: List<CtClass>, 
             s_idx += 1;
         }
         if eof_res.accepted {
-            accepts.append(CtDfaAccept { state: src_id, actions: eof_res.actions });
+            accepts.push(CtDfaAccept { state: src_id, actions: eof_res.actions });
         }
 
         -- Explore transitions for each uniform disjoint byte interval.
@@ -532,7 +535,7 @@ pure comptime fn try_build_tdfa(insts: List<CtNfaInst>, classes: List<CtClass>, 
                         if new_id.as(usize) >= CT_MAX_DFA_STATES {
                             return TdfaBuildResult { ok: false, state_count: 0u32, edges: [], accepts: [] }
                         }
-                        keys.append(next_key);
+                        keys.push(next_key);
                         new_id
                     },
                 }
@@ -544,17 +547,19 @@ pure comptime fn try_build_tdfa(insts: List<CtNfaInst>, classes: List<CtClass>, 
                     let last_idx = state_edges.len() - 1;
                     let prev = state_edges[last_idx];
                     if prev.upper.as(u64) + 1u64 == iv.lo.as(u64) and prev.target == tgt_id and actions_equal(prev.actions, step_res.actions) {
-                        let _ =
-                            state_edges
-                                .replace(
-                                    last_idx,
-                                    CtDfaEdge { source: src_id, lower: prev.lower, upper: iv.hi, target: tgt_id, actions: prev.actions },
-                                );
+                        state_edges
+                            .set(
+                                last_idx,
+                                CtDfaEdge { source: src_id, lower: prev.lower, upper: iv.hi, target: tgt_id, actions: prev.actions },
+                            ) match {
+                            _! => {},
+                            error _ => {},
+                        }
                         merged = true;
                     }
                 }
                 if not merged {
-                    state_edges.append(CtDfaEdge { source: src_id, lower: iv.lo, upper: iv.hi, target: tgt_id, actions: step_res.actions });
+                    state_edges.push(CtDfaEdge { source: src_id, lower: iv.lo, upper: iv.hi, target: tgt_id, actions: step_res.actions });
                 }
             }
             iv_idx += 1;
@@ -563,7 +568,7 @@ pure comptime fn try_build_tdfa(insts: List<CtNfaInst>, classes: List<CtClass>, 
         if edges.len().as(usize) + state_edges.len().as(usize) > CT_MAX_DFA_EDGES {
             return TdfaBuildResult { ok: false, state_count: 0u32, edges: [], accepts: [] }
         }
-        edges.append_all(state_edges);
+        edges.extend_with(state_edges);
         cursor += 1usize;
     }
 

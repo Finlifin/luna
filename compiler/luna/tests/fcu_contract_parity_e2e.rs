@@ -845,7 +845,7 @@ comptime fn check_reflection() -> bool {
     let empty: meta.Object = {};
     let left: meta.Object = { a: 1, b: "old" };
     let right: meta.Object = { b: true, c: .done };
-    let merged = left.merge(right);
+    let merged = left.merged(right);
     let obj_ok = empty.is_empty()
         and left.has_key(.a)
         and not left.has_key(.missing)
@@ -3212,7 +3212,7 @@ pure comptime fn read_object_val(obj: Object, comptime T: Type) -> ?T {
 pure comptime fn check_comptime_nf_arg(comptime E: Type) -> bool {
     const fty = enums.VariantFieldType(E, 0usize, 0usize);
     var obj: Object = {};
-    obj = obj.append(7u32, .key = .a);
+    obj = obj.appended(7u32, .key = .a);
     read_object_val(obj, fty) match {
         fv? => {
             let cloned = fv.as(ComptimeClone).clone();
@@ -5545,8 +5545,8 @@ fn main() -> i32 { 0i32 }
 fn extended_properties_and_named_packages_are_distinct() {
     let defs = r#"
 pure comptime fn count(.flag: bool = false, ...props: meta.Map<Symbol, i32>) -> usize {
-    if flag { return props.length().as(usize) + 10usize; }
-    props.length().as(usize)
+    if flag { return props.len().as(usize) + 10usize; }
+    props.len().as(usize)
 }
 pure comptime fn forward(...entries: meta.Map<Symbol, i32>) -> usize {
     count(.props = entries)

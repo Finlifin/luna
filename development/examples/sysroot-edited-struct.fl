@@ -16,8 +16,8 @@ comptime fn Edited() -> Type {
     let negative = builder.remove_field(-1);
     let past_end = builder.replace_field(3, .wrong, u64);
     let too_far = builder.insert_field(4, .wrong, u64);
-    assumes replaced and removed and inserted and appended;
-    assumes not negative and not past_end and not too_far;
+    assumes (replaced matches _!) and (removed matches _!) and (inserted matches _!) and (appended matches _!);
+    assumes (negative matches error _) and (past_end matches error _) and (too_far matches error _);
     builder.Build()
 }
 
@@ -32,7 +32,7 @@ comptime fn inspect() -> bool {
     let names = Record.struct_field_names();
     let types = Record.struct_field_types();
     let original = Source.struct_field_names();
-    names.length() == 3
+    names.len() == 3
         and names[0] == .ready
         and names[1] == .value
         and names[2] == .tail
@@ -58,7 +58,7 @@ comptime fn Combined() -> Type {
     let reflected = builder.add_fields(Source.struct_field_names(), Source.struct_field_types());
     let replaced = builder.replace_fields(0, 2, [.enabled, .count], [bool, u8]);
     let rejected = builder.add_fields([.invalid], []);
-    assumes reflected and replaced and not rejected;
+    assumes (reflected matches _!) and (replaced matches _!) and (rejected matches error _);
     builder.Build()
 }
 
@@ -89,7 +89,7 @@ comptime fn Columns(subject: Type) -> Type {
     let types = (do { subject }).struct_field_types().map(|field| Column<field>);
     var builder = meta.StructBuilder.new(.name = .Columns);
     let added = builder.add_fields(names, types);
-    assumes added;
+    assumes (added matches _!);
     builder.Build()
 }
 

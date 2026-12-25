@@ -25,5 +25,5 @@
 
 ## 阶段与边界说明
 
-- `CodeInterface` 已定义并导出于 `library/meta/code/types.fl`；合并至 `library/meta/lib.fl` 顶层导出列表后可直接通过 `meta.CodeInterface` 引入，在此之前亦可通过 `meta.CodeInterfaceSummary.expression(...).to_interface()` 或 `ExprCode<T>.interface()` 获取并使用。
+- `CodeInterface` 定义于 `library/meta/code/types.fl` 并通过 `meta.CodeInterface`（以及 `meta.code.CodeInterface`）导出，同时可经 `meta.CodeInterfaceSummary.expression(...).to_interface()` 或 `ExprCode<T>.interface()` 获取并使用。
 - `TuplePatternView` 实时会话校验依赖编译器 `bindings.*` intrinsic（`code_wrap_expr_raw`、`code_bind_port_raw`、`tuple_pat_prep_*` 等），由 `Seal` / `PatternSeal` 静态阻断用户构造伪造句柄。

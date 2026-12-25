@@ -1,14 +1,14 @@
 //! End-to-end verification of `meta.patterns.TuplePatternView` (`2026-9-7-pattern-traits.fl`
 //! and `2026-9-19-regex.fl`):
 //!
-//! 1. Custom heterogeneous tuple view (`PairBox`), `MatchPreparation.{bind, try_bind, test}`,
+//! 1. Custom heterogeneous tuple view (`PairBox`), `MatchPreparation.{bind, try_bind, check}`,
 //!    and dependent slot views consuming `prefix.elements[0]` even when slot 0 is `_`.
 //! 2. `impl TuplePatternView for RegexMatcher` executing the full `proposal_trace` multi-arm
 //!    `matcher match { ("(ssh)://...", protocol, user, host, port, path, params) => ..., ... }`
 //!    at both `-O0` and `-O2`.
 //! 3. Compile-time negative rejections: arity mismatch, dynamic/or regex slot 0, invalid regex,
 //!    missing `_` wildcard arm (`E2301`), forged `CodeBinding`, non-optional `try_bind`, and
-//!    non-`bool` `test`.
+//!    non-`bool` `check`.
 
 mod common;
 
@@ -110,7 +110,7 @@ use meta.{
 use meta.compilation;
 use std.prelude.*;
 
--- 1. Custom heterogeneous tuple view with `MatchPreparation.test` & static arity checking.
+-- 1. Custom heterogeneous tuple view with `MatchPreparation.check` & static arity checking.
 struct PairBox {
     active: bool,
     code: i32,
@@ -133,7 +133,7 @@ impl TuplePatternView for PairBox {
         }
         var prep = MatchPreparation.empty();
         let active_q: < p: PairBox |- bool > = '(p.active);
-        prep.check(ExprCode.from_quoted(active_q).bind(.p, subject));
+        prep.check(ExprCode<bool>.from_quoted(active_q).bind(.p, subject));
         TuplePatternStart<PairPlan>.new(PairPlan { subject: subject }, .prepare = prep)
     }
 
@@ -145,10 +145,10 @@ impl TuplePatternView for PairBox {
         let _ = item;
         if prefix.index() == 0usize {
             let q: < p: PairBox |- i32 > = '(p.code);
-            TuplePatternSlot<PairPlan>.new(ExprCode.from_quoted(q).bind(.p, plan.subject), plan)
+            TuplePatternSlot<PairPlan>.new(ExprCode<i32>.from_quoted(q).bind(.p, plan.subject), plan)
         } else {
             let q: < p: PairBox |- str > = '(p.label);
-            TuplePatternSlot<PairPlan>.new(ExprCode.from_quoted(q).bind(.p, plan.subject), plan)
+            TuplePatternSlot<PairPlan>.new(ExprCode<str>.from_quoted(q).bind(.p, plan.subject), plan)
         }
     }
 
@@ -171,7 +171,7 @@ struct ScaledView {
 
 struct ScaledPlan {
     subject: CodeBinding<ScaledView>,
-    doubled_factor: CodeBinding<Any>,
+    doubled_factor: CodeBinding<i32>,
 }
 
 impl TuplePatternView for ScaledView {
@@ -186,7 +186,7 @@ impl TuplePatternView for ScaledView {
         }
         var prep = MatchPreparation.empty();
         let df_q: < s: ScaledView |- i32 > = '(s.factor * 2i32);
-        let df_bind = prep.bind(ExprCode.from_quoted(df_q).bind(.s, subject));
+        let df_bind = prep.bind(ExprCode<i32>.from_quoted(df_q).bind(.s, subject));
         TuplePatternStart<ScaledPlan>.new(
             ScaledPlan {
                 subject: subject,
@@ -204,13 +204,13 @@ impl TuplePatternView for ScaledView {
         let _ = item;
         if prefix.index() == 0usize {
             let q: < s: ScaledView |- i32 > = '(s.base + 1i32);
-            TuplePatternSlot<ScaledPlan>.new(ExprCode.from_quoted(q).bind(.s, plan.subject), plan)
+            TuplePatternSlot<ScaledPlan>.new(ExprCode<i32>.from_quoted(q).bind(.s, plan.subject), plan)
         } else {
             let e0? = prefix.element(0usize) else {
                 compilation.err("missing prefix element 0");
             }
             let q: < prev: i32, df: i32 |- i32 > = '(prev * df);
-            let bound_q = ExprCode.from_quoted(q)
+            let bound_q = ExprCode<i32>.from_quoted(q)
                 .bind(.prev, e0)
                 .bind(.df, plan.doubled_factor);
             TuplePatternSlot<ScaledPlan>.new(bound_q, plan)
@@ -522,7 +522,7 @@ impl TuplePatternView for Bad {
         let _ = prefix; let _ = item;
         let fake = CodeBinding<Bad>.new(.fake);
         let q: < b: Bad |- i32 > = '(b.v);
-        TuplePatternSlot<i32>.new(ExprCode.from_quoted(q).bind(.b, fake), plan)
+        TuplePatternSlot<i32>.new(ExprCode<i32>.from_quoted(q).bind(.b, fake), plan)
     }
     comptime fn tuple_pattern_view_finish(plan: i32, prefix: TuplePatternPrefix<Bad>) -> MatchPreparation {
         let _ = plan; let _ = prefix;
@@ -555,13 +555,13 @@ impl TuplePatternView for Bad {
         let _ = arity;
         var prep = MatchPreparation.empty();
         let q: < b: Bad |- i32 > = '(b.v);
-        let _ = prep.try_bind(ExprCode.from_quoted(q).bind(.b, subject));
+        let _ = prep.try_bind(ExprCode<i32>.from_quoted(q).bind(.b, subject));
         TuplePatternStart<CodeBinding<Bad>>.new(subject, .prepare = prep)
     }
     comptime fn tuple_pattern_view_next(plan: CodeBinding<Bad>, prefix: TuplePatternPrefix<Bad>, item: PatternInput) -> TuplePatternSlot<CodeBinding<Bad>> {
         let _ = prefix; let _ = item;
         let q: < b: Bad |- i32 > = '(b.v);
-        TuplePatternSlot<CodeBinding<Bad>>.new(ExprCode.from_quoted(q).bind(.b, plan), plan)
+        TuplePatternSlot<CodeBinding<Bad>>.new(ExprCode<i32>.from_quoted(q).bind(.b, plan), plan)
     }
     comptime fn tuple_pattern_view_finish(plan: CodeBinding<Bad>, prefix: TuplePatternPrefix<Bad>) -> MatchPreparation {
         let _ = plan; let _ = prefix;
@@ -594,13 +594,13 @@ impl TuplePatternView for Bad {
         let _ = arity;
         var prep = MatchPreparation.empty();
         let q: < b: Bad |- i32 > = '(b.v);
-        prep.check(ExprCode.from_quoted(q).bind(.b, subject));
+        prep.check(ExprCode<i32>.from_quoted(q).bind(.b, subject));
         TuplePatternStart<CodeBinding<Bad>>.new(subject, .prepare = prep)
     }
     comptime fn tuple_pattern_view_next(plan: CodeBinding<Bad>, prefix: TuplePatternPrefix<Bad>, item: PatternInput) -> TuplePatternSlot<CodeBinding<Bad>> {
         let _ = prefix; let _ = item;
         let q: < b: Bad |- i32 > = '(b.v);
-        TuplePatternSlot<CodeBinding<Bad>>.new(ExprCode.from_quoted(q).bind(.b, plan), plan)
+        TuplePatternSlot<CodeBinding<Bad>>.new(ExprCode<i32>.from_quoted(q).bind(.b, plan), plan)
     }
     comptime fn tuple_pattern_view_finish(plan: CodeBinding<Bad>, prefix: TuplePatternPrefix<Bad>) -> MatchPreparation {
         let _ = plan; let _ = prefix;

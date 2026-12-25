@@ -8,17 +8,17 @@ comptime fn ordered_text() -> bool {
     let signed_pointer_width: isize = -1;
     let character: char = 'é';
     let words: List<str> = ["é", "a", "", "ab", "a"];
-    let sorted = words.sort_by(|left, right| left.lt(right));
+    let sorted = words.sorted_by(|left, right| left.lt(right));
     let tags: List<Symbol> = [.beta, .alpha, .alphabet, .alpha];
-    let ordered_tags = tags.sort_by(|left, right| left.lt(right));
+    let ordered_tags = tags.sorted_by(|left, right| left.lt(right));
     let groups: List<List<u8>> = [[2], [], [1, 2], [1]];
-    let ordered_groups = groups.sort_by(|left, right| left.lt(right));
+    let ordered_groups = groups.sorted_by(|left, right| left.lt(right));
     let optional_numbers: List<?u8> = [2, null, 1, null];
-    let ordered_optional = optional_numbers.sort_by(|left, right| left.lt(right));
+    let ordered_optional = optional_numbers.sorted_by(|left, right| left.lt(right));
     let success: !u8 u8 = 7;
     let failure: !u8 u8 = error 1;
     let results: List<!u8 u8> = [failure, success];
-    let ordered_results = results.sort_by(|left, right| left.lt(right));
+    let ordered_results = results.sorted_by(|left, right| left.lt(right));
     sorted.eq(["", "a", "a", "ab", "é"])
         and ordered_tags.eq([.alpha, .alpha, .alphabet, .beta])
         and tags[0].eq(.beta)

@@ -29,7 +29,7 @@ comptime fn run() -> bool {
     var visits: Integer = 0;
     let mapper = |value: Integer| -> ?Integer {
         if value == 0 {
-            visits + original.length()
+            visits + original.len()
         } else {
             visits = visits * 10 + value;
             original = [];
@@ -62,23 +62,23 @@ comptime fn run() -> bool {
         null => false,
     })
         and visits == 0
-        and original.length() == 3
-        and saved.length() == 3
-        and selected.length() == 2
+        and original.len() == 3
+        and saved.len() == 3
+        and selected.len() == 2
         and selected[0] == 10
         and selected[1] == 30
-        and flattened.length() == 4
+        and flattened.len() == 4
         and flattened[0] == 1
         and flattened[1] == 11
         and flattened[2] == 3
         and flattened[3] == 13
-        and nested.length() == 1
+        and nested.len() == 1
         and (nested[0] match {
             null => true,
             _? => false,
         })
-        and unused.length() == 0
-        and unused_filter.length() == 0
+        and unused.len() == 0
+        and unused_filter.len() == 0
         and reducers_and_searches()
         and named_metadata()
         and stable_sorting()
@@ -103,11 +103,11 @@ comptime fn prefix_layout() -> bool {
     let offsets = sizes.scan_exclusive(0, |offset, size| offset + size);
     let ends = sizes.scan(0, |offset, size| offset + size);
     let storage = offsets.map(Bits);
-    offsets.length() == 3
+    offsets.len() == 3
         and offsets[0] == 0
         and offsets[1] == 4
         and offsets[2] == 12
-        and ends.length() == 3
+        and ends.len() == 3
         and ends[0] == 4
         and ends[1] == 12
         and ends[2] == 13
@@ -131,7 +131,7 @@ comptime fn stable_sorting() -> bool {
     let input: meta.List<Integer> = [12, 1, 11, 3, 2];
     let ordered =
         input
-            .sort_by(
+            .sorted_by(
                 |a, b| {
                     let left = meta.rem_trunc(a, 10);
                     let right = meta.rem_trunc(b, 10);
@@ -139,7 +139,7 @@ comptime fn stable_sorting() -> bool {
                 },
             );
     let types: meta.List<Type> = [bool, u32, bool];
-    let retained = types.sort_by(|a, b| false);
+    let retained = types.sorted_by(|a, b| false);
     input[0] == 12
         and input[1] == 1
         and ordered[0] == 1
@@ -174,7 +174,10 @@ comptime fn named_metadata() -> bool {
 }
 
 comptime fn update_metadata(output: meta.Object, enabled: bool) -> meta.Object {
-    output.replace(0, enabled)
+    output.replaced(0, enabled) match {
+        v! => v,
+        error _ => output,
+    }
 }
 
 comptime fn reducers_and_searches() -> bool {
@@ -183,7 +186,7 @@ comptime fn reducers_and_searches() -> bool {
     var calls: Integer = 0;
     let reducer = |left: Integer, right: Integer| {
         if right == 0 {
-            calls + original.length()
+            calls + original.len()
         } else {
             calls += 1;
             original = [];
@@ -239,8 +242,8 @@ comptime fn reducers_and_searches() -> bool {
             value? => value == 12,
             null => false,
         })
-        and original.length() == 3
-        and saved.length() == 3
+        and original.len() == 3
+        and saved.len() == 3
         and (reduced match {
             value? => value == 123,
             null => false,
@@ -310,17 +313,17 @@ struct ListHolder {
 comptime fn value_receivers() -> bool {
     var values: meta.List<bool> = [false];
     let saved = values;
-    values.append(true);
+    values.push(true);
     let holder = ListHolder { items: values, tag: false }
-    holder.items.append(false);
-    let slice = holder.items.slice(1, 3);
-    saved.length() == 1
-        and values.length() == 2
-        and holder.items.length() == 3
+    holder.items.push(false);
+    let slice = holder.items.sliced(1, 3);
+    saved.len() == 1
+        and values.len() == 2
+        and holder.items.len() == 3
         and not holder.tag
         and (slice match {
-            items? => items.length() == 2 and items[0] and not items[1],
-            null => false,
+            items! => items.len() == 2 and items[0] and not items[1],
+            error _ => false,
         })
 }
 
@@ -333,10 +336,10 @@ comptime fn indexed_pairing() -> bool {
     let found = widths.position(|width| width == 16);
     let empty: meta.List<Integer> = [];
     let missing = empty.position(|width| true);
-    indexed.length() == 3
+    indexed.len() == 3
         and indexed[0] == 8
         and indexed[2] == 232
-        and paired.length() == 2
+        and paired.len() == 2
         and paired[0] == 8
         and paired[1] == 0
         and (found match {
@@ -352,16 +355,16 @@ comptime fn indexed_pairing() -> bool {
 comptime fn bulk_extension() -> bool {
     var values: meta.List<Integer> = [1, 2];
     let saved = values;
-    values.append_all(values);
-    values.append_all([]);
+    values.extend_with(values);
+    values.extend_with([]);
     let holder = ListHolder { items: [true], tag: false }
-    holder.items.append_all([false, true]);
-    values.length() == 4
+    holder.items.extend_with([false, true]);
+    values.len() == 4
         and values[0] == 1
         and values[2] == 1
         and values[3] == 2
-        and saved.length() == 2
-        and holder.items.length() == 3
+        and saved.len() == 2
+        and holder.items.len() == 3
         and not holder.items[1]
         and holder.items[2]
 }
@@ -380,20 +383,20 @@ comptime fn adjacent_groups() -> bool {
     }
     let groups = original.dedup_by(equivalent);
     let observed = equivalent(0, 0);
-    let sorted = groups.sort_by(|a, b| a < b);
+    let sorted = groups.sorted_by(|a, b| a < b);
     let empty: meta.List<Integer> = [];
     let single: meta.List<Integer> = [1];
     observed
-        and groups.length() == 3
+        and groups.len() == 3
         and groups[0] == 1
         and groups[1] == 2
         and groups[2] == 1
-        and original.length() == 5
+        and original.len() == 5
         and trace == 0
         and not groups.is_sorted_by(|a, b| a < b)
         and sorted.is_sorted_by(|a, b| a < b)
-        and empty.dedup_by(|a, b| invalid_callback()).length() == 0
-        and single.dedup_by(|a, b| invalid_callback()).length() == 1
+        and empty.dedup_by(|a, b| invalid_callback()).len() == 0
+        and single.dedup_by(|a, b| invalid_callback()).len() == 1
         and empty.is_sorted_by(|a, b| invalid_callback())
         and single.is_sorted_by(|a, b| invalid_callback())
 }
@@ -413,7 +416,7 @@ comptime fn checked_queries() -> bool {
         value? => value,
         null => return false,
     }
-    copied.append(3);
+    copied.push(3);
     (values.get(0) matches 4?)
         and (values.last() matches 16?)
         and (values.first() matches 4?)
@@ -441,10 +444,10 @@ comptime fn checked_queries() -> bool {
             value? => value == bool,
             null => false,
         })
-        and copied.length() == 3
-        and nested[0].length() == 2
+        and copied.len() == 3
+        and nested[0].len() == 2
         and (nested.last() match {
-            value? => value.length() == 0,
+            value? => value.len() == 0,
             null => false,
         })
 }
@@ -507,17 +510,17 @@ comptime fn fallible_collectors() -> bool {
                 },
             );
     (doubled match {
-        value! => value.length() == 3 and value[0] == 2 and value[2] == 6,
+        value! => value.len() == 3 and value[0] == 2 and value[2] == 6,
         error _ => false,
     })
         and (total matches 16!)
         and (initial matches 7!)
         and (absent match {
-            value! => value.length() == 3 and (value[0] matches null),
+            value! => value.len() == 3 and (value[0] matches null),
             error _ => false,
         })
         and (unused match {
-            value! => value.length() == 0,
+            value! => value.len() == 0,
             error _ => false,
         })
         and (kept match {
@@ -634,7 +637,7 @@ const saved_staged_methods = staged_methods();
 comptime fn staged_methods_stored() -> bool {
     let methods = saved_staged_methods;
     let saved = methods;
-    saved.length() == 1 and (saved.first() matches _?)
+    saved.len() == 1 and (saved.first() matches _?)
 }
 
 comptime fn returned_staged_method() -> fn(comptime bool) -> bool where T {
@@ -703,7 +706,7 @@ comptime fn associated_flags() -> bool {
         and saved_flag_values[0]
         and not saved_flag_values[1]
         and flag_singleton(bool, true)[0]
-        and flag_empty(bool).length() == 0
+        and flag_empty(bool).len() == 0
         and flag_first(bool, saved_flag_values)
         and flag_updated(bool, saved_flag_values, true)[2]
 }
@@ -719,7 +722,7 @@ comptime fn flag_count(comptime T: Type, values: meta.List<T.as(FlagValues).Item
 where
     requires T :- FlagValues,
 {
-    values.length()
+    values.len()
 }
 
 comptime fn flag_singleton(comptime T: Type, value: T.as(FlagValues).Item) -> meta.List<T.as(FlagValues).Item>
@@ -748,7 +751,7 @@ where
     requires T :- FlagValues,
 {
     var result = values;
-    result.append(value);
+    result.push(value);
     result
 }
 
@@ -757,7 +760,7 @@ template test byte_samples
 where
     body: < |- void >,
     ...values: meta.List<u8>,
-    .valid: bool = values.length() == 3 and values[0] == 7 and values[1] == 9 and values[2] == 11,
+    .valid: bool = values.len() == 3 and values[0] == 7 and values[1] == 9 and values[2] == 11,
     requires valid,
 {
     ~<body>;

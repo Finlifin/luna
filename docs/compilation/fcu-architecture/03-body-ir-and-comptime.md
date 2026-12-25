@@ -476,7 +476,6 @@ pub struct CompactMatchPlan {
 | `0x7E TextQuery` | `TextQuery { subject, query }` | `pack_sub(query as u8, subject)` | 无 |
 | `0x7F TypeListIndex` | `TypeListIndex(list, idx)` | `pack2(list, idx)` | 无 |
 | `0x80 ListConcat` | `ListConcat(l, r)` | `pack2(l, r)` | 无 |
-| `0x81 TupleAppend` | `TupleAppend { tuple, element }` | `pack2(tuple, element)` | 无 |
 | `0x82 TypeHasField` | `TypeHasField { subject, field }` | `pack2(subject, field)` | 无 |
 | `0x83 TypeFieldType` | `TypeFieldType { subject, field }` | `pack2(subject, field)` | 无 |
 | `0x84 StructFieldType` | `StructFieldType { subject, field }` | `pack2(subject, field)` | 无 |
@@ -946,7 +945,7 @@ pub struct ComptimeArena {
 | 格式族 | 编码段 | 核心操作码 | 语义与热路径说明 |
 |---|---|---|---|
 | **R-type** | `0x00..=0x17` | `IntAdd`, `IntSub`, `IntMul`, `IntDiv`, `IntRem`, `IntNeg`, `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `Shl`, `Shr`, `UShr`, `FloatAdd`, `FloatSub`, `FloatMul`, `FloatDiv`, `FloatRem`, `FloatNeg` | `sub[6:0]` 编码目标数值域（定宽检查溢出 / 包装 / 任意精度 `Integer` / `f64` / `f32` / `f16` / `bf16` / `DecimalFloat`）；Tier-2 JIT 直接内联 57-bit 整数与 `RotatedF64` |
-| **R-type** | `0x18..=0x27` | `CmpEq`, `CmpNe`, `CmpLt`, `CmpLe`, `CmpGt`, `CmpGe`, `TemplateEq`, `BitEq`, `TypeEqual`, `Not`, `Mov`, `Swap`, `BitIndex`, `BitConcat`, `ListIndex`, `ListConcat`, `TupleAppend` | 标量/位向量/类型等价与集合基础操作，零额外查表 |
+| **R-type** | `0x18..=0x27` | `CmpEq`, `CmpNe`, `CmpLt`, `CmpLe`, `CmpGt`, `CmpGe`, `TemplateEq`, `BitEq`, `TypeEqual`, `Not`, `Mov`, `Swap`, `BitIndex`, `BitConcat`, `ListIndex`, `ListConcat` | 标量/位向量/类型等价与集合基础操作，零额外查表 |
 | **A-type** | `0x40..=0x4F` | `Load`, `LoadConstWide`, `LoadUnit`, `LoadTrue`, `LoadFalse`, `LoadNull`, `LoadSlot`, `StoreSlot`, `LoadSlotWide`, `StoreSlotWide`, `SlotRefNew`, `SlotRefProject`, `SlotRefRead`, `SlotRefWrite`, `UnaryConv` | 常量/槽位加载、严格无指针 `SlotRef` 路径投影与原地更新、全部 9 种 `UnaryConv` |
 | **A-type** | `0x50..=0x5F` | `LoadField`, `StoreField`, `LoadNamedField`, `LoadIndex`, `StoreIndex`, `BitSlice`, `BitWindow`, `BitAssign`, `BitUpdate`, `MatchSwitch`, `EnumIs`, `EnumField`, `ErrIsOk`, `ErrTagEq`, `ErrPayload`, `OptIsPresent` | **`CompactMatchPlan` 决策 DAG 直接降码**：`match`/`when`/`LetPattern` 全部编译为 `EnumIs`/`OptIsPresent`/`ErrIsOk`/`ErrTagEq`/`MatchSwitch` + `JmpIfNot` 原生分支，热循环内零递归解释！ |
 | **A-type** | `0x60..=0x7F` | `NewTuple`, `NewList`, `NewRecord`, `NewAnonRecord`, `NewObject`, `NewVariant`, `NewClosure`, `OptPresent`, `OptAbsent`, `OptUnwrap`, `ErrConvert`, `TypeCtor`, `NormalFormCtor`, `Reflect`, `BuildNominal`, `PublishLocalDef` | 所有临时聚合直接分配于 `ComptimeArena`（零 `SemanticPool` 污染）；反射与类型合成走一等 helper |

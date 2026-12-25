@@ -102,7 +102,10 @@ comptime fn failures() -> bool {
         if n == 2 {
             return error trace;
         }
-        entry.set(0, false);
+        entry.set(0, false) match {
+            _! => {},
+            error _ => {},
+        }
         entry
     }
     let mapped = input.try_flat_map(mapper);
@@ -120,7 +123,16 @@ comptime fn failures() -> bool {
 comptime fn empty_inputs() -> bool {
     let empty: Object = {}
     let walked = empty.try_foreach(forbidden);
-    let mapped = empty.try_flat_map(|entry: Object| -> !Integer Object { entry.slice(0, 1) });
+    let mapped =
+        empty
+            .try_flat_map(
+                |entry: Object| -> !Integer Object {
+                    entry.sliced(0, 1) match {
+                        v! => v,
+                        error _ => Object.empty(),
+                    }
+                },
+            );
     let seed: ?bool = null;
     let folded =
         empty

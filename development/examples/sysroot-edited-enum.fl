@@ -13,33 +13,33 @@ enum Source {
 comptime fn EditedEnum() -> Type {
     var builder = meta.EnumBuilder.from_type(Source, .name = .EditedEnum);
     let replaced_payload = builder.replace_tuple(0, .data, [u8], .group = [.net]);
-    assumes replaced_payload;
+    assumes (replaced_payload matches _!);
     let replaced_unit = builder.replace_unit(1, .ready);
-    assumes replaced_unit;
+    assumes (replaced_unit matches _!);
     let inserted_record = builder.insert_named(1, .record, [.old], [u8], .group = [.net]);
-    assumes inserted_record;
+    assumes (inserted_record matches _!);
     let inserted_idle = builder.insert_unit(0, .idle);
-    assumes inserted_idle;
+    assumes (inserted_idle matches _!);
     let removed_group = builder.remove_group(1);
-    assumes removed_group;
+    assumes (removed_group matches _!);
     let inserted_group = builder.insert_group(1, .io);
-    assumes inserted_group;
+    assumes (inserted_group matches _!);
     let renamed_group = builder.replace_group(1, .remote);
-    assumes renamed_group;
+    assumes (renamed_group matches _!);
     let inserted_packet = builder.insert_tuple(4, .packet, [bool], .group = [.remote]);
-    assumes inserted_packet;
+    assumes (inserted_packet matches _!);
     let removed_ready = builder.remove_variant(3);
-    assumes removed_ready;
+    assumes (removed_ready matches _!);
     let replaced_record = builder.replace_named(2, .record, [.flag], [bool], .group = [.net]);
-    assumes replaced_record;
+    assumes (replaced_record matches _!);
     let renamed_idle = builder.replace_unit(0, .waiting);
-    assumes renamed_idle;
+    assumes (renamed_idle matches _!);
     let negative_index = builder.insert_tuple(-1, .wrong, [bool]);
-    assumes not negative_index;
+    assumes (negative_index matches error _);
     let past_end = builder.replace_named(4, .wrong, [], []);
-    assumes not past_end;
+    assumes (past_end matches error _);
     let missing_group = builder.remove_group(2);
-    assumes not missing_group;
+    assumes (missing_group matches error _);
     builder.Build()
 }
 
@@ -80,10 +80,10 @@ comptime fn inspect_enum() -> bool {
     let names = Event.enum_variant_field_names();
     let types = Event.enum_variant_field_types();
     let original = Source.enum_variant_paths();
-    groups.length() == 2
+    groups.len() == 2
         and groups[0][0] == .net
         and groups[1][0] == .remote
-        and paths.length() == 4
+        and paths.len() == 4
         and paths[0][0] == .waiting
         and paths[1][0] == .net
         and paths[1][1] == .data
@@ -94,16 +94,16 @@ comptime fn inspect_enum() -> bool {
         and shapes[1] == .tuple
         and shapes[2] == .named
         and shapes[3] == .tuple
-        and (types[0]).length() == 0
-        and (names[1]).length() == 0
+        and (types[0]).len() == 0
+        and (names[1]).len() == 0
         and names[2][0] == .flag
         and types[1][0] == u8
         and types[2][0] == bool
         and types[3][0] == bool
-        and original.length() == 2
+        and original.len() == 2
         and original[0][1] == .old
         and original[1][1] == .dead
-        and (Source.enum_group_paths()).length() == 2
+        and (Source.enum_group_paths()).len() == 2
         and OwnReflection.enum_variant_paths()
         and type_value.enum_variant_paths()[0][0] == .item
 }
@@ -125,7 +125,7 @@ test edited_enum_reflection {
 comptime fn ComposedEnum() -> Type {
     let builder = meta.EnumBuilder.new(.name = .Composed);
     let groups_added = builder.add_groups(Source.enum_group_paths());
-    assumes groups_added;
+    assumes (groups_added matches _!);
     let variants_added =
         builder
             .add_variants(
@@ -134,37 +134,37 @@ comptime fn ComposedEnum() -> Type {
                 Source.enum_variant_field_names(),
                 Source.enum_variant_field_types(),
             );
-    assumes variants_added;
+    assumes (variants_added matches _!);
     let saved = builder;
-    let bad_shapes = not builder.add_variants([[.bad]], [], [[]], [[]]);
+    let bad_shapes = builder.add_variants([[.bad]], [], [[]], [[]]) matches error _;
     assumes bad_shapes;
-    let bad_names = not builder.add_variants([[.bad]], [.unit], [], [[]]);
+    let bad_names = builder.add_variants([[.bad]], [.unit], [], [[]]) matches error _;
     assumes bad_names;
-    let bad_types = not builder.add_variants([[.bad]], [.unit], [[]], []);
+    let bad_types = builder.add_variants([[.bad]], [.unit], [[]], []) matches error _;
     assumes bad_types;
-    let negative_range = not builder.replace_variants(-1, 0, [], [], [], []);
+    let negative_range = builder.replace_variants(-1, 0, [], [], [], []) matches error _;
     assumes negative_range;
-    let reversed_range = not builder.replace_variants(1, 0, [], [], [], []);
+    let reversed_range = builder.replace_variants(1, 0, [], [], [], []) matches error _;
     assumes reversed_range;
-    let past_variants = not builder.replace_variants(0, 3, [], [], [], []);
+    let past_variants = builder.replace_variants(0, 3, [], [], [], []) matches error _;
     assumes past_variants;
-    let past_groups = not builder.replace_groups(0, 3, []);
+    let past_groups = builder.replace_groups(0, 3, []) matches error _;
     assumes past_groups;
     let intact = builder.Build();
     let path_intact = intact.enum_variant_paths()[0][1] == .old;
     assumes path_intact;
-    let count_intact = intact.enum_variant_paths().length() == 2;
+    let count_intact = intact.enum_variant_paths().len() == 2;
     assumes count_intact;
     let groups_replaced = builder.replace_groups(1, 2, [[.io]]);
-    assumes groups_replaced;
+    assumes (groups_replaced matches _!);
     let variants_replaced = builder.replace_variants(0, 2, [[.net, .data], [.io, .record]], [.tuple, .named], [[], [.ready]], [[u8], [bool]]);
-    assumes variants_replaced;
+    assumes (variants_replaced matches _!);
     let idle_added = builder.add_variants([[.idle]], [.unit], [[]], [[]]);
-    assumes idle_added;
+    assumes (idle_added matches _!);
     let empty_variants = builder.add_variants([], [], [], []);
-    assumes empty_variants;
+    assumes (empty_variants matches _!);
     let empty_groups = builder.add_groups([]);
-    assumes empty_groups;
+    assumes (empty_groups matches _!);
     let original = saved.Build();
     let saved_path = original.enum_variant_paths()[0][1] == .old;
     assumes saved_path;
@@ -186,9 +186,9 @@ comptime fn ConcatenatedEnum() -> Type {
     let builder = meta.EnumBuilder.new(.name = .Concatenated);
     let added =
         builder.add_variants(complete, shapes.concat(shapes).concat(shapes), names.concat(names).concat(names), types.concat(types).concat(types));
-    assumes added;
+    assumes (added matches _!);
     let generated = builder.Build();
-    let lengths_preserved = prefix.length() == 1 and paths.length() == 2 and complete.length() == 3;
+    let lengths_preserved = prefix.len() == 1 and paths.len() == 2 and complete.len() == 3;
     assumes lengths_preserved;
     let paths_preserved = prefix[0][0] == .head and paths[1][0] == .middle;
     assumes paths_preserved;

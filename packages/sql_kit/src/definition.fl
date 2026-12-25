@@ -132,7 +132,7 @@ pub comptime fn table(name: str, ...indexes: meta.List<Index>, ...fields: meta.O
         if col.ty == bool or col.ty == ?bool {
             text = concat(text, " CHECK (", label, " IN (0, 1))");
         }
-        columns = columns.append(col, .key = key);
+        columns = columns.appended(col, .key = key);
     }
     var statements: meta.List<str> = [];
     for item in indexes {
@@ -148,7 +148,7 @@ pub comptime fn table(name: str, ...indexes: meta.List<Index>, ...fields: meta.O
             list = concat(list, quoted(meta.symbol_to_str(key)));
         }
         let index_name = quoted(concat("idx_", name, "_", meta.int_to_str(statements.len())));
-        statements.append(concat("CREATE INDEX ", index_name, " ON ", target, " (", list, ")"));
+        statements.push(concat("CREATE INDEX ", index_name, " ON ", target, " (", list, ")"));
     }
     Definition { name: name, ddl: concat(text, ")"), indexes: statements, columns: columns }
 }

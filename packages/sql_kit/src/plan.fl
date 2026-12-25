@@ -76,7 +76,7 @@ pub comptime fn parameters(sql: str) -> meta.List<Symbol> {
                     }
                 }
                 if not seen {
-                    slots.append(key);
+                    slots.push(key);
                 }
             },
             b == 63u8 or b == 64u8 or b == 36u8 => meta.compilation.err("use :name for SQL parameters"),

@@ -187,6 +187,6 @@ out.as(ByteWriter).write_str("ok")!;
 | 错误类型名 | `PascalCase` 且以 `Err` 结尾（`JsonErr`、`AllocErr`） | `JsonError`、`json_err` |
 | 错误枚举变体 | `PascalCase`（`UnexpectedEof`、`OutOfMemory`） | `unexpected_eof` |
 | 普通枚举变体 | `snake_case`（`lbrace`、`row_major`） | `LBrace`、`RowMajor` |
-| 返回 `Type` 的编译期函数 | `PascalCase`（`DecideAllocErr`、`TupleAppend`） | `decide_alloc_err` |
+| 返回 `Type` 的编译期函数 | `PascalCase`（`DecideAllocErr`、`FieldType`） | `decide_alloc_err` |
 | 编译器内部绑定 | 仅在六个内置包集中绑定层出现 `.symbol'builtin` | 在业务代码、生态包或第三方包中直接写 `'builtin` |
 | 可达性视图 | 返回借用切片/指针时显式标注 `&self.field.buffer()` | 省略可达性注解导致 `[E7304]` 或隐式悬垂 |

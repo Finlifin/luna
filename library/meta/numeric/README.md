@@ -19,7 +19,7 @@ ComptimeOrd 时按字典序组合；其他复合容器的全序尚未提供，
 ```flurry
 comptime fn ordered_names() -> List<str> {
     let names: List<str> = ["beta", "alpha"];
-    names.sort_by(|left, right| left.lt(right))
+    names.sorted_by(|left, right| left.lt(right))
 }
 ```
 

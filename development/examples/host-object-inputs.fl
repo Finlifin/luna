@@ -22,7 +22,10 @@ comptime fn configured() -> < |- bool > {
     let same = { flag: true, kind: bool, flag: false }
     let Original = Tagged<original>;
     let Same = Tagged<same>;
-    let changed = meta.Object.replace(original, 0, false);
+    let changed = meta.Object.replaced(original, 0, false) match {
+        value! => value,
+        error _ => return '(false),
+    }
     let result =
         Original == Same
             and (meta.Object.value<bool>(changed, 0) match {

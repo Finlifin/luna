@@ -23,8 +23,8 @@ comptime fn GeneratedRow() -> Type {
     let reflected = Row<u32>.struct_fields();
     let selected = reflected.filter(|entry| entry.key(0) matches .item?);
     let builder = meta.StructBuilder.from_object(selected.concat({ active: bool }), .name = .GeneratedRow) match {
-        value? => value,
-        null => return bool,
+        value! => value,
+        error _ => return bool,
     }
     builder.Build()
 }
@@ -42,20 +42,23 @@ comptime fn checked_reflection() -> bool {
     let variants = Event<Identity<bool>>.enum_variant_fields();
     let shape = Event<Identity<bool>>.enum_variant_shapes();
     let row_copy = fields;
-    let edited = fields.replace(1, u8);
+    let edited = fields.replaced(1, u8) match {
+        value! => value,
+        error _ => return false,
+    }
     selections == 1
         and fields.len() == 2
         and (fields.key(0) matches .item?)
         and (fields.key(1) matches .ready?)
-        and (fields.value<Type>(0) match {
+        and (fields.value(0, Type) match {
             value? => value == Identity<bool>,
             null => false,
         })
-        and (row_copy.value<Type>(1) match {
+        and (row_copy.value(1, Type) match {
             value? => value == bool,
             null => false,
         })
-        and (edited.value<Type>(1) match {
+        and (edited.value(1, Type) match {
             value? => value == u8,
             null => false,
         })
@@ -64,7 +67,7 @@ comptime fn checked_reflection() -> bool {
         and variants[0].len() == 0
         and variants[1].len() == 2
         and (variants[1].key(0) matches null)
-        and (variants[1].value<Type>(0) match {
+        and (variants[1].value(0, Type) match {
             value? => value == Identity<bool>,
             null => false,
         })

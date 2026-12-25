@@ -433,7 +433,6 @@ pub struct RuntimeEnvDisplay<'a>(pub &'a SemanticPool, pub RuntimeEnvId);
 | 26 | `Record(Vec<(String, Term)>)` | `26` `Record` | `extra_idx` | `[len: u32, (name: SymId, ty: TermId)[len]]` | 保留声明字段顺序 |
 | 4 | `FieldType { subject, field }` | `27` `FieldType` | `extra_idx` | `[subject: TermId, field: TermId]` | 闭合 `Record` + `ValSymbol` 立即归约 |
 | 5 | `VariantFieldType { subj, var, fld }` | `28` `VariantFieldType` | `extra_idx` | `[subject: TermId, variant: TermId, field: TermId]` | 符号枚举变体字段投影 |
-| 6 | `TupleAppend { tuple, element }` | `29` `TupleAppend` | `extra_idx` | `[tuple: TermId, element: TermId]` | 闭合 `Tuple` 立即归约 |
 | 8 | `AssociatedType { origin, args, subj }` | `30` `AssociatedType` | `extra_idx` | `[iface: DeclId, member: DeclId, subject: TermId, arg_len: u32, args: TermId[arg_len]]` | 记录查询，不记录选中实现 |
 | 9 | `AssociatedValue(Box<...>)` | `31` `AssociatedValue` | `extra_idx` | `[iface: DeclId, member: DeclId, subject: TermId, arg_len: u32, args: TermId[arg_len]]` | `Sort::ComptimeValue` |
 | 10 | `AssociatedTypeCall(Box<...>)` | `32` `AssociatedTypeCall` | `extra_idx` | `[iface: DeclId, member: DeclId, subject: TermId, arg_len: u32, call_arg_len: u32, args: TermId[..], call_args: TermId[..]]` | 类型返回关联可调用应用 |

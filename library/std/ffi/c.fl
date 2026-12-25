@@ -767,10 +767,10 @@ pub pure comptime fn DynamicLink(..._ignore: Tuple<>, ...symbols: meta.Map<Symbo
         let abi_ret = abi_raw_return_type(desc.pub_return_type, wrap_null);
         let fn_ptr_ty = meta.abi_fn_type(abi_ret, desc.pub_arg_types, cc_sym, true, desc.pub_variadic);
 
-        descs.append(desc);
-        sym_names.append(sym_name);
-        fn_ptr_tys.append(fn_ptr_ty);
-        wrap_flags.append(wrap_null);
+        descs.push(desc);
+        sym_names.push(sym_name);
+        fn_ptr_tys.push(fn_ptr_ty);
+        wrap_flags.push(wrap_null);
 
         if desc.pub_weak {
             draft.add_field(entry.key, ?fn_ptr_ty);

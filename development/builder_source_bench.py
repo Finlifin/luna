@@ -20,7 +20,7 @@ SOURCE = '''comptime fn run() -> bool {{
         builder.add_field(.optional, ?bool);
         let generated = builder.Build();
         let fields = meta.struct_field_types(generated);
-        valid = valid and generated != previous and fields.length() == 2
+        valid = valid and generated != previous and fields.len() == 2
             and fields[0] == bool and fields[1] == ?bool;
         previous = generated;
         count += 1;

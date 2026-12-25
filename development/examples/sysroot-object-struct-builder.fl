@@ -6,8 +6,8 @@ pure comptime fn Identity<T> -> Type {
 comptime fn Schema() -> Type {
     let fields: Object = { ready: bool, count: u32 }
     let draft = meta.StructBuilder.from_object(fields, .name = .Packet) match {
-        value? => value,
-        null => return bool,
+        value! => value,
+        error _ => return bool,
     }
     draft.Build()
 }
@@ -17,17 +17,17 @@ typealias Packet = Schema();
 comptime fn describe() -> bool {
     let fields: Object = { ready: bool, wrapped: Identity<bool> }
     let draft = meta.StructBuilder.from_object(fields) match {
-        value? => value,
-        null => return false,
+        value! => value,
+        error _ => return false,
     }
     let accepted = draft.add_fields_from_object({ count: u32 });
     let rejected = draft.add_fields_from_object({ extra: bool, invalid: true });
     let generated = draft.Build();
     let names = generated.struct_field_names();
     let types = generated.struct_field_types();
-    accepted
-        and not rejected
-        and names.length() == 3
+    (accepted matches _!)
+        and (rejected matches error _)
+        and names.len() == 3
         and names[0] == .ready
         and names[1] == .wrapped
         and names[2] == .count
@@ -37,8 +37,8 @@ comptime fn describe() -> bool {
 
 comptime fn edit_description() -> bool {
     let draft = meta.StructBuilder.from_object({ ready: bool, old: u32 }) match {
-        value? => value,
-        null => return false,
+        value! => value,
+        error _ => return false,
     }
     let saved = draft;
     let inserted = draft.insert_fields_from_object(1, { wrapped: Identity<bool> });
@@ -54,23 +54,23 @@ comptime fn edit_description() -> bool {
     let types = generated.struct_field_types();
     let original = saved.Build();
     let original_names = original.struct_field_names();
-    inserted
-        and replaced
-        and empty
-        and removed
-        and not bad_description
-        and not bad_range
-        and not negative
-        and not reversed
-        and names.length() == 3
-        and types.length() == 3
+    (inserted matches _!)
+        and (replaced matches _!)
+        and (empty matches _!)
+        and (removed matches _!)
+        and (bad_description matches error _)
+        and (bad_range matches error _)
+        and (negative matches error _)
+        and (reversed matches error _)
+        and names.len() == 3
+        and types.len() == 3
         and names[0] == .ready
         and names[1] == .wrapped
         and names[2] == .count
         and types[0] == bool
         and types[1] == Identity<bool>
         and types[2] == u32
-        and original_names.length() == 2
+        and original_names.len() == 2
         and original_names[1] == .old
 }
 

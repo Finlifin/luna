@@ -110,7 +110,7 @@ impl CacheKey {
     }
 
     pub comptime fn add_dep(self, dep: InvalidationDep) {
-        self.deps.append(dep);
+        self.deps.push(dep);
     }
 
     pub pure comptime fn dep_count(self) -> Integer {
@@ -178,11 +178,11 @@ impl TaskSpec {
     }
 
     pub comptime fn add_input(self, path: str) {
-        self.declared_inputs.append(path);
+        self.declared_inputs.push(path);
     }
 
     pub comptime fn add_expected_output(self, kind: ArtifactKind) {
-        self.expected_outputs.append(kind);
+        self.expected_outputs.push(kind);
     }
 }
 
@@ -267,7 +267,7 @@ impl BuildDag {
             }
             i += 1;
         }
-        self.tasks.append(task_spec);
+        self.tasks.push(task_spec);
     }
 
     {- Record that `downstream` requires `upstream` to complete first. -}
@@ -279,8 +279,11 @@ impl BuildDag {
         let _? = self.index_of(upstream) else { return error BuildTaskErr.UnknownTaskId; }
         var task_spec = self.tasks[down_idx];
         if not task_spec.depends_on.contains(upstream) {
-            task_spec.depends_on.append(upstream);
-            let _ = self.tasks.replace(down_idx, task_spec);
+            task_spec.depends_on.push(upstream);
+            self.tasks.set(down_idx, task_spec) match {
+                _! => {},
+                error _ => {},
+            }
         }
     }
 
@@ -302,12 +305,12 @@ impl BuildDag {
                 }
                 let _? = self.index_of(dep) else { return error BuildTaskErr.UnknownTaskId; }
                 if not unique_deps.contains(dep) {
-                    unique_deps.append(dep);
+                    unique_deps.push(dep);
                 }
                 j += 1;
             }
-            indegree.append(unique_deps.len());
-            emitted.append(false);
+            indegree.push(unique_deps.len());
+            emitted.push(false);
             i += 1;
         }
 
@@ -324,14 +327,20 @@ impl BuildDag {
                 cand += 1;
             }
             let next_idx? = picked else { return error BuildTaskErr.CyclicDependency; }
-            let _ = emitted.replace(next_idx, true);
+            emitted.set(next_idx, true) match {
+                _! => {},
+                error _ => {},
+            }
             let ready_id = self.tasks[next_idx].id;
-            order.append(ready_id);
+            order.push(ready_id);
 
             var k: Integer = 0;
             while k < n {
                 if not emitted[k] and self.tasks[k].depends_on.contains(ready_id) {
-                    let _ = indegree.replace(k, indegree[k] - 1);
+                    indegree.set(k, indegree[k] - 1) match {
+                        _! => {},
+                        error _ => {},
+                    }
                 }
                 k += 1;
             }
@@ -354,7 +363,7 @@ impl BuildDag {
         var needed: List<bool> = [];
         var i: Integer = 0;
         while i < n {
-            needed.append(false);
+            needed.push(false);
             i += 1;
         }
 
@@ -363,8 +372,11 @@ impl BuildDag {
         while s < selected.len() {
             let idx? = self.index_of(selected[s]) else { return error BuildTaskErr.UnknownTaskId; }
             if not needed[idx] {
-                let _ = needed.replace(idx, true);
-                worklist.append(idx);
+                needed.set(idx, true) match {
+                    _! => {},
+                    error _ => {},
+                }
+                worklist.push(idx);
             }
             s += 1;
         }
@@ -378,8 +390,11 @@ impl BuildDag {
             while d < deps.len() {
                 let dep_idx? = self.index_of(deps[d]) else { return error BuildTaskErr.UnknownTaskId; }
                 if not needed[dep_idx] {
-                    let _ = needed.replace(dep_idx, true);
-                    worklist.append(dep_idx);
+                    needed.set(dep_idx, true) match {
+                        _! => {},
+                        error _ => {},
+                    }
+                    worklist.push(dep_idx);
                 }
                 d += 1;
             }
@@ -391,7 +406,7 @@ impl BuildDag {
             let tid = full_order[k];
             let idx? = self.index_of(tid) else { return error BuildTaskErr.UnknownTaskId; }
             if needed[idx] {
-                filtered.append(tid);
+                filtered.push(tid);
             }
             k += 1;
         }

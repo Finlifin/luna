@@ -132,7 +132,7 @@ pure comptime fn byte_table(kind: ByteTable) -> meta.List<u8> {
             .scan_class => scan_class(i),
             .encode_escape => encode_escape(i),
         }
-        values.append(value);
+        values.push(value);
         i = i + 1;
     }
     values

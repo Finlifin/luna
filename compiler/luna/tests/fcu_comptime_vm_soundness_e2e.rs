@@ -432,7 +432,7 @@ use meta.{StructBuilder, ImplBuilder, FunctionBuilder, ParamSpec, Visibility};
 comptime fn make_gate() -> Type {
     var sb = StructBuilder.new(.name = .Gate);
     sb.add_field(.dummy, i32);
-    let GateTy = sb.Build()! { _ => i32 };
+    let GateTy = sb.TryBuild()! { _ => i32 };
 
     var ib = ImplBuilder.new_inherent(GateTy);
     var fb = FunctionBuilder.new(.forged_exit, void);
@@ -473,7 +473,7 @@ use meta.{FunctionBuilder, FunctionStage, ImplBuilder, ParamSpec, StructBuilder,
 comptime fn make_gate() -> Type {
     var sb = StructBuilder.new(.name = .PureGate);
     sb.add_field(.dummy, i32);
-    let GateTy = sb.Build()! { _ => i32 };
+    let GateTy = sb.TryBuild()! { _ => i32 };
 
     var ib = ImplBuilder.new_inherent(GateTy);
     var fb = FunctionBuilder.new(.forged_exit, void);

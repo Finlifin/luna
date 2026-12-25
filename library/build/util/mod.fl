@@ -182,18 +182,18 @@ impl ToolInvocation {
     }
 
     pub comptime fn arg(self, value: str) {
-        self.args.append(value);
+        self.args.push(value);
     }
 
     pub comptime fn read_path(self, path: BuildPath) {
-        self.declared_reads.append(path);
+        self.declared_reads.push(path);
     }
 
     pub comptime fn write_path(self, path: BuildPath) -> !BuildTaskErr void {
         if not path.is_relative_safe() {
             return error BuildTaskErr.SandboxViolation;
         }
-        self.declared_writes.append(path);
+        self.declared_writes.push(path);
     }
 
     pub pure comptime fn validate(self) -> !BuildTaskErr void {
@@ -247,15 +247,15 @@ impl TrackedContext {
 
     pub comptime fn record_file_dep(self, path: str, sha256_hex: str) -> !BuildTaskErr void {
         let checked = validate_relative_path(path)!;
-        self.deps.append(InvalidationDep.file_content_hash { path: checked, sha256_hex: sha256_hex });
+        self.deps.push(InvalidationDep.file_content_hash { path: checked, sha256_hex: sha256_hex });
     }
 
     pub comptime fn record_env_dep(self, name: str, observed: ?str) {
-        self.deps.append(InvalidationDep.env_var_value { name: name, observed: observed });
+        self.deps.push(InvalidationDep.env_var_value { name: name, observed: observed });
     }
 
     pub comptime fn record_tool_dep(self, tool_name: str, stamp: str) {
-        self.deps.append(InvalidationDep.tool_version_stamp { tool_name: tool_name, stamp: stamp });
+        self.deps.push(InvalidationDep.tool_version_stamp { tool_name: tool_name, stamp: stamp });
     }
 
     pub pure comptime fn recorded_deps(self) -> List<InvalidationDep> {

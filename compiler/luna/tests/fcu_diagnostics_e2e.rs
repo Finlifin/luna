@@ -945,7 +945,7 @@ comptime fn build_list_sum(n: u64) -> u64 {
     var xs: meta.List<u64> = meta.List<u64>.empty();
     var i: u64 = 0;
     while i < n {
-        xs.append(i);
+        xs.push(i);
         i += 1;
     }
     var sum: u64 = 0;

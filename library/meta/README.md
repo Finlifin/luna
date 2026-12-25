@@ -4,7 +4,7 @@ Object 的查询与编辑定义在固有 `impl Object` 中，可以通过接收�
 
 数据与 definition builder 模块通过 `builtin` 的公开绑定引用 `Type`、`Integer`、`Symbol` 和 `usize`，不在签名或方法体中重复访问原始类型符号。`bindings.fl` 集中定义 Object 类型与操作 intrinsic 的具名绑定；数据及 builder 模块通过调用或再导出复用它们。List、StructBuilder、EnumBuilder 与 Object 接收者均使用值引用 `self`，comptime 阶段不使用指针接收者或 `.ref`/`.*`。
 
-源码目录与待实现领域见 [六包结构](../STRUCTURE.md)。
+源码目录与待实现领域见 [六包结构](../STRUCTURE.md)。`meta` 对外提供清晰的子模块布局：`data`、`reflection`、`definitions`、`code`、`ast`、`macros`、`diagnostics`、`compilation`、`runtime`、`iterator`、`ops`、`fmt`、`hash`、`convert`、`math`、`patterns` 与 `prelude`。
 
 [`meta.math`](math.md) 提供 `builtin.math` 的编译期对应接口，由 VM 执行；
 普通 `math` 名称仍指向 runtime 数学库。
@@ -12,7 +12,7 @@ Object 的查询与编辑定义在固有 `impl Object` 中，可以通过接收�
 `ComptimeTextBytes` 为 str 提供 `byte_length()` 与 `byte(index)`，使用
 与 builtin.TextBytes 相同的方法名，索引与长度均为 u64 字节数；越界返回 null。
 该 pure comptime trait 经 meta.prelude 默认导入，在 comptime 上下文优先选择。
-实现位于 `data/text.fl`，编译器操作集中绑定在 `text_impl/bindings.fl`。
+实现位于 `data/text.fl`，编译器操作集中绑定在 `text/bindings.fl`。
 
 包入口只保留 `List` 类型工厂和公开导出；保持 `meta.List` 的 normal-form
 声明身份。列表算法位于 `data/list.fl` 的 `impl List<T> where T`，Object 操作、
@@ -20,7 +20,7 @@ Object 的查询与编辑定义在固有 `impl Object` 中，可以通过接收�
 `definitions/structs.fl`、`definitions/enums.fl`。
 
 列表操作使用接收者调用，例如 `values.len()`、`values.map(transform)`、
-`values.fold(initial, combine)`。`append` 使用值引用 `self`，通过 `values.append(value)`
+`values.fold(initial, combine)`。`push` 使用值引用 `self`，通过 `values.push(value)`
 修改原列表位置，支持结构字段及跨方法转发，不需要取址或解引用。整体更新需要可重新绑定的位置；`let` 列表的查询仍可调用。带回调的遍历显式保存输入快照。需要显式元素类型时可使用
 `meta.List<T>.concat(left, right)`。旧的 `meta.length(values)` 等自由函数不再导出。
 
@@ -51,8 +51,8 @@ comptime fn widths() -> !Integer meta.List<Integer> {
 }
 ```
 
-`values.append_all(other)` 把整个同元素域列表追加到当前接收者。`other` 保持值快照，
-`values.append_all(values)` 追加调用时取得的原内容，已有快照不变；空后缀仍遵守
+`values.extend_with(other)` 把整个同元素域列表追加到当前接收者。`other` 保持值快照，
+`values.extend_with(values)` 追加调用时取得的原内容，已有快照不变；空后缀仍遵守
 实参求值与可重新绑定位置的要求。字段接收者在实参求值之后读取当前内容，
 因此实参中已经发生的写入不会被旧快照覆盖。验证或表示预算失败不提交追加，
 但不会回滚实参求值的副作用。`flat_map` 通过此接口追加每个回调返回的列表。
@@ -180,15 +180,15 @@ comptime fn configured() -> bool {
 Object 值引用参数在入口借用检查条目、key 和域，不再仅为验证构造临时
 Object 快照；每次调用仍执行完整验证。查询本身仍需扫描，不承诺常数时间查找。
 
-`Object.set(index, value)` 通过 comptime 值引用修改接收者，保留该项的 key 和位置，
-允许替换为不同域的值。`replace` 仍返回新 Object，不修改原值。直接修改 Object
-绑定需使用 `var`；已有快照保持原值。越界索引使 invocation 失败，不插入条目。
+`Object.set(index, value) -> !DataErr void` 通过 comptime 值引用修改接收者，保留该项的 key 和位置，
+允许替换为不同域的值。`replaced` 返回 `!DataErr Object`，不修改原值。直接修改 Object
+绑定需使用 `var`；已有快照保持原值。越界索引返回 `DataErr.IndexOutOfBounds`，不插入条目。
 
 ```flurry
 comptime fn configured() -> bool {
     var draft = {enabled: false};
     let saved = draft;
-    draft.set(0, true);
+    let _ = draft.set(0, true)! { _ => {} };
     (saved.get(.enabled, bool) matches false?)
         and (draft.get(.enabled, bool) matches true?)
 }
@@ -203,7 +203,7 @@ Object 和 List 的值引用路径支持普通名义结构体、空 optional 与
 comptime 快照，不要求这些 payload 实现 runtime Copy／Clone。源码回归
 `comptime_object_storage` 与 sysroot 用例覆盖这些域；comptime 阶段全面使用值引用，不存在源码指针或兼容指针路径。
 
-`List.append` 通过内部值引用更新接收者，不要求 runtime Copy／Clone。
+`List.push` 通过内部值引用更新接收者，不要求 runtime Copy／Clone。
 读取列表值产生独立快照，字段路径在写入时重新检查；预算或路径失败不提交该次写入。
 纯 Type 描述保持 comptime 数据身份，不因这些检查展开 normal-form 头。
 值引用接收者的 `self = list_concat(self, [value])` 现可复用原列表缓冲区，
@@ -223,23 +223,31 @@ CMTT 生成器也可以保存和查询局部 Object，再据此选择 quoted cod
 | 接口 | 行为 |
 | --- | --- |
 | `Object.concat(left, right)` | 按左、右顺序拼接，保留重复键 |
-| `Object.append(object, value, .key = null)` | 追加普通项；提供 Symbol key 时追加命名项 |
-| `Object.replace(object, index, value)` | 保留原位置和 key，改用新值及其类型 |
-| `Object.remove(object, index)` | 删除指定项，后续条目向前移动 |
+| `Object.appended(object, value, .key = null)` | 追加普通项；提供 Symbol key 时追加命名项 |
+| `Object.replaced(object, index, value) -> !DataErr Object` | 保留原位置和 key，改用新值及其类型；越界返回 `DataErr.IndexOutOfBounds` |
+| `Object.removed(object, index) -> !DataErr Object` | 删除指定项，后续条目向前移动；越界返回 `DataErr.IndexOutOfBounds` |
+| `Object.merged(left, right) -> Object` | 合并两个 Object，同名键仅保留后者条目 |
+| `Object.sliced(object, start, end) -> !DataErr Object` | 返回半开区间 `[start, end)` 快照；越界返回 `DataErr.IndexOutOfBounds` |
 
 ```flurry
 comptime fn configured() -> bool {
     let source = { flag: true, 'x' };
-    let extended = meta.Object.append(source, false, .key = .flag);
-    let replaced = meta.Object.replace(extended, 1, true);
-    let result = meta.Object.remove(replaced, 2);
+    let extended = meta.Object.appended(source, false, .key = .flag);
+    let replaced = meta.Object.replaced(extended, 1, true) match {
+        v! => v,
+        error _ => return false,
+    };
+    let result = meta.Object.removed(replaced, 2) match {
+        v! => v,
+        error _ => return false,
+    };
     meta.Object.len(result) == 2
         and meta.Object.EntryType(source, 1) == char
         and meta.Object.EntryType(result, 1) == bool
 }
 ```
 
-替换和删除的负数、越界索引使 invocation 失败。替换可改变条目类型，
+替换、删除和切片的负数、越界索引返回 `DataErr.IndexOutOfBounds`。替换可改变条目类型，
 不会将新值转换到旧类型；后续 typed read 使用新类型。编辑沿用普通参数
 求值及复制规则，容器搬移、类型标签复制和动态 key 分配计入预算。
 CMTT 与原生 O0/O3 示例见
@@ -293,24 +301,23 @@ fn example() -> bool {
 
 结构反射也作为 `Type` 的固有方法提供，例如 `Source.struct_field_names()`、
 `subject.struct_field_types()` 和 `Event.enum_variant_paths()`。七项方法的返回值及
-边界见 [reflection](reflection_impl/README.md)。已有 `meta.struct_field_names(subject)`
+边界见 [reflection](reflection/README.md)。已有 `meta.struct_field_names(subject)`
 等自由函数保留相同语义；builder 的 `from_type` 统一复用这些固有方法。
 
-草稿也支持按声明顺序编辑字段，索引为 comptime `Integer`：
+草稿同时支持声明式流式构造（如 `StructBuilder.new(.Point).with_fields { x: f64, y: f64 }.TryBuild()`、`try_with_fields`、`from_object -> !BuildErr StructBuilder`）与按声明顺序的就地字段编辑（索引为 comptime `Integer`）：
 
 | 方法 | 行为 |
 | --- | --- |
-| `add_fields(names, types)` | 按列表顺序追加整批字段，名称与类型数量必须相同 |
-| `replace_fields(start, end, names, types)` | 将半开区间 `[start, end)` 替换为整批字段；允许空区间插入和空列表删除 |
-| `insert_field(index, name, field_type)` | 在 index 前插入；允许在字段数处追加 |
-| `replace_field(index, name, field_type)` | 同时替换已有字段的名称和 Type |
-| `remove_field(index)` | 删除已有字段，后面的字段保持顺序向前移动 |
+| `add_fields(names, types) -> !BuildErr void` | 按列表顺序追加整批字段，名称与类型数量必须相同 |
+| `replace_fields(start, end, names, types) -> !BuildErr void` | 将半开区间 `[start, end)` 替换为整批字段；允许空区间插入和空列表删除 |
+| `insert_field(index, name, field_type) -> !BuildErr void` | 在 index 前插入；允许在字段数处追加 |
+| `replace_field(index, name, field_type) -> !BuildErr void` | 同时替换已有字段的名称和 Type |
+| `remove_field(index) -> !BuildErr FieldSpec` | 删除已有字段并返回被删除的 `FieldSpec`，后面的字段保持顺序向前移动 |
 
-合法位置返回 true；负数或越界返回 false，草稿不变。空草稿只允许在 0 插入。
+合法位置返回成功结果；负数、越界、重名或非法名称返回 `!BuildErr`，草稿不变。空草稿只允许在 0 插入。
 字段名和 Type 的新列表都准备好后才写回；此前保存的草稿快照不受后续编辑影响。
-批量接口还检查名称与 Type 数量相等，不匹配时返回 false，草稿不变。
-这些方法检查编辑位置和列表数量，重名、不可存储 Type 等仍由 `Build` 检查，编辑成功不
-代表定义已经合法。接口不复制或编辑尚未接通的字段默认表达式和属性。
+批量接口还检查名称与 Type 数量相等，不匹配时返回 `BuildErr.MismatchedLength`，草稿不变。
+`TryBuild() -> !BuildErr Type` 在发布前原子校验草稿；`Build() -> Type` 在校验失败时经 `meta.compilation.err` 报错。接口不复制或编辑尚未接通的字段默认表达式和属性。
 
 ```flurry
 struct Source { old: bool, removed: bool }
@@ -320,7 +327,7 @@ comptime fn Edited() -> Type {
     let replaced = builder.replace_field(0, .value, u8);
     let removed = builder.remove_field(1);
     let inserted = builder.insert_field(0, .ready, bool);
-    assumes replaced and removed and inserted;
+    assumes (replaced matches _!) and (removed matches _!) and (inserted matches _!);
     builder.Build()
 }
 
@@ -375,7 +382,7 @@ comptime fn Columns(subject: Type) -> Type {
     let types = meta.struct_field_types(subject).map(|field| Column<field>);
     var builder = meta.StructBuilder.new(.name = .Columns);
     let added = builder.add_fields(names, types);
-    assumes added;
+    assumes (added matches _!);
     builder.Build()
 }
 
@@ -389,9 +396,7 @@ typealias ColumnStore = Columns(Row);
 字段默认代码、属性、泛型子句、方法和 impl
 的构造尚未接入；这里还不是完整 SoA 示例所需的全部 builder 能力。
 
-`EnumBuilder` 构造普通具体 enum，`new(.name = ...)` 指定诊断名称，
-`add_unit`、`add_tuple`、`add_named` 分别保留无 payload、位置 payload 和具名 payload
-的形状。`Build` 返回新鲜的 nominal Type；payload Type 的身份不会被展开替换。
+`EnumBuilder` 构造普通具体 enum，`new(.name = ...)` 指定诊断名称，支持强类型 `VariantSpec`（`VariantSpec.unit`、`VariantSpec.tuple`、`VariantSpec.named(.rec) { ok: bool }`、`with_variant`、`with_variants`、`add_variant`）以及便捷的 `add_unit`、`add_tuple`、`add_named` 分别保留无 payload、位置 payload 和具名 payload 的形状。`TryBuild() -> !BuildErr Type`（及 `TryBuildSymbol` / `TryBuildBits`）原子校验并返回新鲜的 nominal Type，`Build` 在失败时通过 `meta.compilation.err` 中止；payload Type 的身份不会被展开替换。
 普通 `StructBuilder`／`EnumBuilder` 的发布回调必须忠实返回请求描述：不能额外
 附加泛型输入或约束；普通 enum 也不能被改成 intrinsic、固定宽度或 Symbol 编码。
 描述符不匹配在调用发布 commit 前拒绝，并保留构造表达式的源码位置；拒绝后可以
@@ -483,14 +488,14 @@ EnumBuilder 同时支持编辑已有的变体和分组：
 | `replace_group(index, name, .parent = [])` | 替换已有分组路径 |
 | `remove_group(index)` | 删除一个分组声明 |
 
-这些方法返回 bool。插入允许 `index == length`；替换和删除要求索引指向已有
-条目。负索引、越界和超大 Integer 索引返回 false，草稿不变。变体编辑先准备
+这些方法返回 `!BuildErr void`（`remove_variant` 返回 `!BuildErr VariantSpec`，`remove_group` 返回 `!BuildErr List<Symbol>`）。插入允许 `index == len`；替换和删除要求索引指向已有
+条目。负索引、越界、超大 Integer 索引或重复变体路径返回 `!BuildErr`，草稿不变。变体编辑先准备
 全部新的平行列表，再写入各列表槽位。它使用 List 的编译期不可变数据传送，
 不为整个 builder 授予隐式 Copy。
 
 索引来自反射的逻辑声明顺序，与编码判别值无关。组与变体列表分别编辑：
 重命名或删除组不会自动移动后代，须显式更新后代的路径。允许暂时不完整的
-草稿；重复路径、缺失父组、payload 名称/类型不匹配仍由 Build 拒绝。
+草稿；重复路径、缺失父组、payload 名称/类型不匹配仍由 `TryBuild` / `Build` 拒绝。
 保存的草稿值和已经生成的 Type 不随后续编辑改变。编辑不展开 payload Type
 的 normal-form 头，也不复制源类型的 ABI、属性或 trait 实现。
 
@@ -502,7 +507,7 @@ comptime fn Revised() -> Type {
     let renamed = builder.replace_group(0, .net);
     let moved = builder.replace_tuple(0, .data, [u8], .group = [.net]);
     let inserted = builder.insert_named(1, .record, [.ready], [bool], .group = [.net]);
-    assumes renamed and moved and inserted;
+    assumes (renamed matches _!) and (moved matches _!) and (inserted matches _!);
     builder.Build()
 }
 ```
@@ -582,7 +587,7 @@ comptime fn example() -> bool {
 
 ### 稳定排序
 
-`values.sort_by(less) -> List<T>` 返回新列表，不修改输入快照。
+`values.sorted_by(less) -> List<T>` 返回新列表，不修改输入快照。
 `less` 是接收两个 T 并返回 bool 的 comptime 回调，表示严格先后关系；
 等价元素保留原来的相对顺序。空列表与单元素列表不调用比较器，但仍检查其
 参数、结果和执行阶段。Type 元素保持原有身份，不展开 normal-form 头。
@@ -590,7 +595,7 @@ comptime fn example() -> bool {
 ```flurry
 comptime fn sorted_numbers() -> meta.List<Integer> {
     let input: meta.List<Integer> = [3, 1, 2];
-    input.sort_by(|a, b| a < b)
+    input.sorted_by(|a, b| a < b)
 }
 ```
 
@@ -736,20 +741,20 @@ runtime List 或 comptime 指针。输出构造仍受不可变表示验证的现
 
 ### 枚举反射结果的批量组合
 
-`EnumBuilder.add_variants(paths, shapes, names, types)` 直接接收四个枚举反射列表；
-`replace_variants(start, end, ...)` 替换半开区间。四个外层列表长度必须相同，
-长度不齐、负数／逆序／越界区间返回 false，草稿保持原样。空批次可追加，
+`EnumBuilder.add_variants(paths, shapes, names, types) -> !BuildErr void` 直接接收四个枚举反射列表；
+`replace_variants(start, end, ...) -> !BuildErr void` 替换半开区间。四个外层列表长度必须相同，
+长度不齐、负数／逆序／越界区间或重复路径返回 `!BuildErr`，草稿保持原样。空批次可追加，
 空替换可删除区间。`add_groups(paths)` 与 `replace_groups(start, end, paths)`
 提供对应的分组操作；它们不自动重写变体路径。
 
 ```flurry
 comptime fn MirrorEnum(source: Type) -> Type {
-    let builder = meta.EnumBuilder.new(.name = .Mirror);
+    var builder = meta.EnumBuilder.new(.name = .Mirror);
     let groups = builder.add_groups(meta.enum_group_paths(source));
     let variants = builder.add_variants(meta.enum_variant_paths(source),
         meta.enum_variant_shapes(source), meta.enum_variant_field_names(source),
         meta.enum_variant_field_types(source));
-    assumes groups and variants;
+    assumes (groups matches _!) and (variants matches _!);
     builder.Build()
 }
 ```
@@ -768,6 +773,6 @@ comptime fn MirrorEnum(source: Type) -> Type {
 ### 编译期数据容器、结构化反射与事务型构造器扩展
 
 - `data/integer.fl` 新增 `DataErr` 与 `Integer.{pow, min, max, bit_length, checked_div_trunc, checked_rem_trunc, checked_div_euclid, checked_rem_euclid}`；`data/float.fl` 新增编译期 IEEE-754 `Float` 包装类型（`from_f64`、`from_integer`、`to_f64`、`is_nan`、`is_infinite`、`is_finite`、`abs`、`neg`、`floor`、`ceil`、`round`、`trunc`、`add`、`sub`、`mul`、`div`、`ComptimeEq`、`ComptimeClone`）。
-- `data/list.fl` 新增 `ListPair<A, B>`、`IndexedItem<T>` 与 `empty`、`is_empty`、`reverse`、`zip`、`enumerate`、`contains`、`index_of`、`sort`、`prepend`、`insert`、`replace`、`remove`、`pop`、`clear`、`reverse_in_place`、`sort_in_place`、`retain`、`try_flat_map`；`data/map.fl`、`data/set.fl` 与 `data/object.fl` 补齐空构造、就地值引用更新与遍历方法（全部使用 `self` 值引用，不使用 comptime 指针）。
-- `reflection_impl/structure.fl` 与 `reflection_impl/items.fl` 提供 `RecordInfo`、`StructInfo`、`EnumInfo`（含 6 种 `VariantKind` 与 symbol/bits 反射）、`NewtypeInfo`、`AttributeInfo`（`attributes_of`/`get_attribute`）、`TypeRepr`（`Type.{is_zst, has_padding, repr_of, explicit_align, stable_since}`）及 `FunctionInfo`/`UnionInfo`/`TupleInfo`/`TraitInfo`/`ImplInfo`/`ModuleInfo`/`ClauseInfo`。
-- `definitions/` 在 `StructBuilder`、`EnumBuilder`、`NewtypeBuilder` 上新增事务型 `TryBuild` / `TryBuildSymbol` / `TryBuildBits -> !BuildErr Type`（保持既有 `Build` 兼容），并在 `common.fl`、`unions.fl`、`type_aliases.fl`、`functions.fl`、`traits.fl`、`impls.fl`、`modules.fl` 中补充其余程序项草稿与校验构造器。
+- `data/list.fl` 提供纯快照操作（`empty`、`is_empty`、`appended`、`prepended`、`concat`、`sliced`、`replaced`、`replaced_range`、`removed`、`reversed`、`sorted`、`sorted_by`、`map`、`filter`、`fold`、`flat_map`、`any`、`all`、`dedup_by`、`is_sorted_by`、`partition_point`、`lower_bound`、`upper_bound`、`contains`、`index_of`）与就地值引用更新方法（`push`、`extend_with`、`prepend`、`set`、`insert`、`remove`、`pop`、`clear`、`reverse_in_place`、`sort_in_place`、`sort_in_place_by`、`retain`）；`data/map.fl`、`data/set.fl` 与 `data/object.fl` 提供纯快照（`Object.{appended, replaced, removed, merged, sliced, replaced_range}`）与就地值引用更新方法（全部使用 `self` 值引用，不使用 comptime 指针）。
+- `reflection/structure.fl` 与 `reflection/items.fl` 提供 `RecordInfo`、`StructInfo`、`EnumInfo`（含 6 种 `VariantKind` 与 symbol/bits 反射）、`NewtypeInfo`、`AttributeInfo`（`attributes_of`/`get_attribute`）、`TypeRepr`（`Type.{is_zst, has_padding, repr_of, explicit_align, stable_since}`）及 `FunctionInfo`/`UnionInfo`/`TupleInfo`/`TraitInfo`/`ImplInfo`/`ModuleInfo`/`ClauseInfo`。
+- `definitions/` 在 `StructBuilder`（含声明式 `with_fields` / `try_with_fields` / `!BuildErr` 编辑与 `from_object`）、`EnumBuilder`（含 `VariantSpec` 与 `!BuildErr` 编辑）、`NewtypeBuilder` 上提供事务型 `TryBuild` / `TryBuildSymbol` / `TryBuildBits -> !BuildErr Type`（保持既有 `Build` 兼容），并在 `common.fl`、`unions.fl`、`type_aliases.fl`、`functions.fl`、`traits.fl`、`impls.fl`、`modules.fl` 中补充其余程序项草稿与校验构造器。

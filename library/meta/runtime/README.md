@@ -1,6 +1,6 @@
 # 宿主桥接
 
-已提供基础契约与静态栈界查询 (`library/meta/runtime_impl/mod.fl`)：`HostInvokeErr`、`HostCapability`、`HostOutput` 与 `bounded_stack_bytes(entry_fn: F) -> ?usize where F: Type`。
+已提供基础契约与静态栈界查询 (`library/meta/runtime/mod.fl`)：`HostInvokeErr`、`HostCapability`、`HostOutput` 与 `bounded_stack_bytes(entry_fn: F) -> ?usize where F: Type`。
 
 其中 `bounded_stack_bytes` 基于 FCU `fcu_verify` 的直接调用图与显式/声明对齐局部存储给出静态上界，并已与 Proposal 0004 的限定边界语义及 OSDCU 对齐：
 - 未在当前函数内处理的 `Capturing` / `Async` `perform` 视为限定边界截断点（外层 handler 运行于 `S0`，仅计入 `S` 侧保存槽与实参/返回值槽开销，不再误判 `Unbounded`）；

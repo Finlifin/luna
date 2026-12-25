@@ -196,7 +196,7 @@ derive Eq, Ord, Clone, Copy, Default, Hash, Debug for Point;
 
 comptime fn check_comptime_data() -> u32 {
     var xs: meta.List<u32> = [10u32, 20u32];
-    xs.append(30u32);
+    xs.push(30u32);
     let obj: meta.Object = { a: 7u32, b: 9u32 };
     let a = obj.get(.a, u32) match {
         v? => v,

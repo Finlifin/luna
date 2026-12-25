@@ -22,7 +22,7 @@ comptime fn describe(row: Type, alias: str, source: str) -> Relation {
     while i < names.len() {
         let key = names[i];
         let sql = concat(quoted(alias), ".", column(row, key));
-        columns = columns.append(Expr { sql: sql, source: alias, ty: types[i], aggregate: false }, .key = key);
+        columns = columns.appended(Expr { sql: sql, source: alias, ty: types[i], aggregate: false }, .key = key);
         i = i + 1;
     }
     Relation { columns: columns, name: alias, source: source }
@@ -83,7 +83,7 @@ comptime fn combine(op: str, items: meta.List<Test>) -> Test {
         sql = concat(sql, item.sql);
         aggregate = aggregate or item.aggregate;
         for name in item.sources {
-            sources.append(name);
+            sources.push(name);
         }
     }
     Test { sql: concat("(", sql, ")"), sources: sources, aggregate: aggregate }
@@ -168,16 +168,16 @@ pub pure comptime fn Select(...parts: meta.List<Clause>) -> Type {
                     meta.compilation.err("duplicate FROM")
                 }
                 source = concat(" FROM ", r.source);
-                names.append(r.name);
+                names.push(r.name);
             },
             .joined { rel, on, outer } => {
                 if source.is_empty() or known(names, rel.name) or on.aggregate {
                     meta.compilation.err("invalid JOIN")
                 }
-                names.append(rel.name);
+                names.push(rel.name);
                 check_refs(names, on);
                 if outer {
-                    nullable.append(rel.name);
+                    nullable.push(rel.name);
                 }
                 let op = if outer { " LEFT JOIN " } else { " JOIN " }
                 source = concat(source, op, rel.source, " ON ", on.sql);
@@ -210,7 +210,7 @@ pub pure comptime fn Select(...parts: meta.List<Clause>) -> Type {
                         meta.compilation.err("invalid grouping key")
                     }
                     let sep = if grouping.is_empty() { " GROUP BY " } else { ", " }
-                    grouped.append(e.sql);
+                    grouped.push(e.sql);
                     grouping = concat(grouping, sep, e.sql);
                 }
             },

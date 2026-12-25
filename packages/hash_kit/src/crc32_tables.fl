@@ -21,7 +21,7 @@ pub pure comptime fn comptime_crc32_table(poly: u32) -> meta.List<u32> {
     var out: meta.List<u32> = [];
     var i: u32 = 0;
     while i < 256 {
-        out.append(comptime_crc32_entry(i, poly));
+        out.push(comptime_crc32_entry(i, poly));
         i = i + 1;
     }
     out
@@ -87,7 +87,7 @@ pure comptime fn advance(words: meta.List<u32>, base: meta.List<u32>) -> meta.Li
         let crc = words[i];
         let lo = base[(crc % 256u32).as(Integer)];
         let hi = crc / 256u32;
-        next.append(((lo'bitvec and not hi'bitvec) or (not lo'bitvec and hi'bitvec)).as(u32));
+        next.push(((lo'bitvec and not hi'bitvec) or (not lo'bitvec and hi'bitvec)).as(u32));
         i = i + 1;
     }
     next

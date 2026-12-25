@@ -94,7 +94,7 @@ pure comptime fn append_range(ranges: List<CtByteRange>, lo: u8, hi: u8) -> List
         return ranges;
     }
     var out = ranges;
-    out.append(CtByteRange { lo: lo, hi: hi });
+    out.push(CtByteRange { lo: lo, hi: hi });
     out
 }
 
@@ -118,7 +118,10 @@ pure comptime fn normalize_ranges(raw: List<CtByteRange>) -> List<CtByteRange> {
             }
             j += 1;
         }
-        sorted.insert(pos, cur);
+        sorted.insert(pos, cur) match {
+            _! => {},
+            error _ => {},
+        }
         i += 1;
     }
 
@@ -133,13 +136,13 @@ pure comptime fn normalize_ranges(raw: List<CtByteRange>) -> List<CtByteRange> {
                 cur_hi = r.hi;
             }
         } else {
-            merged.append(CtByteRange { lo: cur_lo, hi: cur_hi });
+            merged.push(CtByteRange { lo: cur_lo, hi: cur_hi });
             cur_lo = r.lo;
             cur_hi = r.hi;
         }
         k += 1;
     }
-    merged.append(CtByteRange { lo: cur_lo, hi: cur_hi });
+    merged.push(CtByteRange { lo: cur_lo, hi: cur_hi });
     merged
 }
 
@@ -153,13 +156,13 @@ pure comptime fn negate_ranges(norm: List<CtByteRange>) -> List<CtByteRange> {
         let r_lo = r.lo.as(u64);
         let r_hi = r.hi.as(u64);
         if cursor < r_lo {
-            out.append(CtByteRange { lo: cursor.as(u8), hi: (r_lo - 1u64).as(u8) });
+            out.push(CtByteRange { lo: cursor.as(u8), hi: (r_lo - 1u64).as(u8) });
         }
         cursor = r_hi + 1u64;
         i += 1;
     }
     if cursor <= 255u64 {
-        out.append(CtByteRange { lo: cursor.as(u8), hi: 255u8 });
+        out.push(CtByteRange { lo: cursor.as(u8), hi: 255u8 });
     }
     out
 }
@@ -262,14 +265,14 @@ impl CtParser {
 
     pure comptime fn push_node(self, node: CtAstNode) -> usize {
         let id = self.nodes.len().as(usize);
-        self.nodes.append(node);
+        self.nodes.push(node);
         id
     }
 
     pure comptime fn push_class(self, ranges: List<CtByteRange>) -> usize {
         let norm = normalize_ranges(ranges);
         let id = self.classes.len().as(usize);
-        self.classes.append(CtClass { ranges: norm });
+        self.classes.push(CtClass { ranges: norm });
         id
     }
 
@@ -281,12 +284,12 @@ impl CtParser {
             return self.fail("regex nesting depth exceeded");
         }
         var branches: List<usize> = [];
-        branches.append(self.parse_concat(depth));
+        branches.push(self.parse_concat(depth));
         while self.ok {
             let b? = self.peek() else { break; }
             break while b != ASCII_PIPE;
             self.pos += 1u64;
-            branches.append(self.parse_concat(depth));
+            branches.push(self.parse_concat(depth));
         }
         if not self.ok {
             return 0usize;
@@ -298,7 +301,7 @@ impl CtParser {
         let count = branches.len().as(usize);
         var i: Integer = 0;
         while i < branches.len() {
-            self.children.append(branches[i]);
+            self.children.push(branches[i]);
             i += 1;
         }
         self.push_node(CtAstNode.alt(start, count))
@@ -312,7 +315,7 @@ impl CtParser {
         while self.ok {
             let b? = self.peek() else { break; }
             break while b == ASCII_RPAREN or b == ASCII_PIPE;
-            items.append(self.parse_quantified(depth));
+            items.push(self.parse_quantified(depth));
         }
         if not self.ok {
             return 0usize;
@@ -327,7 +330,7 @@ impl CtParser {
         let count = items.len().as(usize);
         var i: Integer = 0;
         while i < items.len() {
-            self.children.append(items[i]);
+            self.children.push(items[i]);
             i += 1;
         }
         self.push_node(CtAstNode.concat(start, count))
@@ -527,7 +530,7 @@ impl CtParser {
                 self.pos += 1u64;
                 let esc? = self.bump() else { return self.fail("trailing backslash inside regex character class"); }
                 if shorthand_ranges_for_escape(esc) is rs? do {
-                    ranges.append_all(rs);
+                    ranges.extend_with(rs);
                     is_shorthand = true;
                 } else {
                     item_byte = CtParser.decode_escape_byte(esc);
@@ -609,7 +612,10 @@ pure comptime fn mark_capture_optionality(
             cap_opt match {
                 gid? => {
                     if not mandatory {
-                        let _ = flags.replace(gid.as(Integer), true);
+                        flags.set(gid.as(Integer), true) match {
+                            _! => {},
+                            error _ => {},
+                        }
                     }
                 },
                 null => {},
@@ -633,7 +639,7 @@ pure comptime fn ct_parse_pattern(pattern: str, .dot_all: bool = false) -> CtPar
     var opt_flags: List<bool> = [];
     var g: usize = 0usize;
     while g < parser.group_count {
-        opt_flags.append(false);
+        opt_flags.push(false);
         g += 1usize;
     }
     if parser.ok {
@@ -669,9 +675,9 @@ pure comptime fn CtCaptureTypes(pattern: str) -> List<Type> {
     var i: usize = 0usize;
     while i < parsed.group_count {
         if parsed.group_optional[i.as(Integer)] {
-            out.append(?str);
+            out.push(?str);
         } else {
-            out.append(str);
+            out.push(str);
         }
         i += 1usize;
     }

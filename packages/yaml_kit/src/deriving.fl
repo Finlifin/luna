@@ -325,7 +325,7 @@ pure comptime fn yaml_struct_schema_fields(T: Type) -> meta.List<SchemaField> {
             let wire = field_wire_name(fa, sym);
             let fty = field_types[idx];
             let required = not Type.predicates.is_optional(fty) and not field_skip_if_null(fa);
-            out.append(SchemaField.new(wire, required, meta.reflection.type_name(fty)));
+            out.push(SchemaField.new(wire, required, meta.reflection.type_name(fty)));
         }
     }
     out

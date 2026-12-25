@@ -80,7 +80,7 @@ comptime fn ends() -> List<Integer> {
 输出按普通值快照规则保存，替换累积值不会改写之前的结果；不额外深拷贝指针指向的存储。`Type` 元素保留其
 normal-form 身份，不展开生成函数的头。
 
-当前实现复用 `append`，每次追加仍进行完整表示检查；不承诺线性构造成本。
+当前实现复用 `push`，每次追加仍进行完整表示检查；不承诺线性构造成本。
 
 ## 相邻项去重与有序性检查
 
@@ -89,14 +89,14 @@ normal-form 身份，不展开生成函数的头。
 替换组代表。非相邻的重复项仍保留，需要全局去重时可先按相应顺序排序。
 比较器也可以表达非传递的分组条件，此时结果严格遵循上述代表选择规则。
 
-`values.is_sorted_by(less)` 使用与 `sort_by` 相同的严格比较器，依次检查
+`values.is_sorted_by(less)` 使用与 `sorted_by` 相同的严格比较器，依次检查
 `less(当前项, 前一项)`，第一次返回 true 时立即判定无序，不再调用后续比较。
 相等元素可以连续出现。空列表、单元素列表不会调用比较器，且都视为有序。
 
 ```flurry
 comptime fn distinct_sizes() -> List<Integer> {
     let sizes: List<Integer> = [8, 4, 8, 4, 1];
-    let sorted = sizes.sort_by(|left, right| left < right);
+    let sorted = sizes.sorted_by(|left, right| left < right);
     sorted.dedup_by(|left, right| left == right)
     -- [1, 4, 8]
 }
@@ -107,7 +107,7 @@ comptime fn distinct_sizes() -> List<Integer> {
 当作不等而继续去重。保留的 Type 元素不会展开 normal-form 头。
 
 `is_sorted_by` 至多比较 n−1 次；`dedup_by` 对非空输入恰好比较 n−1 次。
-去重输出仍复用现有 `append` 的完整表示检查，不承诺线性构造成本。
+去重输出仍复用现有 `push` 的完整表示检查，不承诺线性构造成本。
 真实 sysroot 用例位于 `development/examples/sysroot-meta-lists.fl`，同时覆盖
 有状态比较器、输入快照、排序组合与不调用回调的边界。
 
@@ -118,10 +118,10 @@ comptime fn distinct_sizes() -> List<Integer> {
 高阶函数，再以不同的 `T` 调用。键不存在或元素域不匹配时返回空值；
 位置越界仍使 invocation 失败。实现不为这两个操作增加 VM callable 类别。
 
-`append<T>` 与 `replace<T>` 的底层绑定同样先接收显式 `T`，载荷参数的
-类型为 `T`，结果为 Object。高阶调用、别名和容器中的函数值均使用普通
+`appended<T>` 与 `replaced<T>` 的底层绑定同样先接收显式 `T`，载荷参数的
+类型为 `T`，结果分别为 `Object` 与 `!DataErr Object`。高阶调用、别名和容器中的函数值均使用普通
 参数检查；不会将载荷擦除为 Any。公开方法由库转交类型输入，继续保留
-重复键、异构载荷和旧值快照；replace 越界仍使 invocation 失败。
+重复键、异构载荷和旧值快照；`replaced` 越界返回 `DataErr.IndexOutOfBounds`。
 
 独立 comptime 函数在 engine 中完成调用，供 runtime 使用的结果再进入
 IIR。带有尚未绑定的 comptime 输入的通用函数体不是完成实例，不能直接
@@ -130,17 +130,17 @@ IIR。带有尚未绑定的 comptime 输入的通用函数体不是完成实例�
 
 ## Object 区间编辑
 
-`object.slice(start, end)` 返回半开区间 `[start, end)` 内的条目。
-`object.replace_range(start, end, replacement)` 用 replacement 的全部条目替换该区间。
+`object.sliced(start, end) -> !DataErr Object` 返回半开区间 `[start, end)` 内的条目。
+`object.replaced_range(start, end, replacement) -> !DataErr Object` 用 replacement 的全部条目替换该区间。
 索引是精确 Integer，必须满足 `0 <= start <= end <= object.len()`；
-负数、逆序和越界都会使 invocation 失败，与现有 Object 单项编辑一致。
+负数、逆序和越界均返回 `DataErr.IndexOutOfBounds`，与现有 Object 单项纯编辑一致。
 长度位置上的空区间合法；空区间替换用于插入，空 Object 替换用于删除。
 
 ```flurry
-comptime fn edit_fields() -> Object {
+comptime fn edit_fields() -> !DataErr Object {
     let fields: Object = {name: char, enabled: bool, name: Symbol};
-    let selected = fields.slice(1, 3);
-    selected.replace_range(0, 1, {count: usize, char})
+    let selected = fields.sliced(1, 3)!;
+    selected.replaced_range(0, 1, {count: usize, char})
     -- 顺序为 count: usize、无名 char、name: Symbol。
 }
 ```
@@ -209,8 +209,8 @@ comptime fn fields_only(description: Object) -> Object {
 comptime fn Schema() -> Type {
     let fields = fields_only({ready: bool, note: "metadata", count: u32});
     let draft = meta.StructBuilder.from_object(fields, .name = .Packet) match {
-        value? => value,
-        null => return bool,
+        value! => value,
+        error _ => return bool,
     };
     draft.Build()
 }
@@ -225,7 +225,7 @@ filter 保留的是原条目，不是回调对参数局部副本的修改。flat
 不会去重键、重排字段或隐式拆开可选值。需要进一步筛选的重复键仍逐条可见；
 生成定义是否具有合法字段名和表示由 Build 检查。
 
-这些方法以 slice、concat 和普通 comptime 控制流实现，仍进行完整的表示检查，
+这些方法以 `sliced`、`concat` 和普通 comptime 控制流实现，仍进行完整的表示检查，
 不承诺线性构造成本。真实 sysroot 示例为
 `development/examples/sysroot-object-traversal.fl`，包含异构数据、回调状态、
 空输入、normal-form Type 身份，以及从筛选后的描述生成并使用 runtime struct。
