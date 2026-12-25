@@ -970,14 +970,7 @@ impl IoReactor {
     -}
     pub fn cancel_op(*self, node: *IoWaitNode)
     where
-        outcomes
-            modify(self)
-                and modify(node)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.epoll.active_interests())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and modify(node) and read(.heap) and write(.heap) and kill(self.epoll.active_interests()) and kill(.heap) and system(),
     {
         let token = node.token.*;
         return while token == 0u64 or node.completed.*;
@@ -1157,13 +1150,7 @@ impl IoReactor {
 
     pub fn poll_once(*self, max_wait_ns: u64) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.epoll.active_interests())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.epoll.active_interests()) and kill(.heap) and system(),
     {
         self.backend.* match {
             IoBackendKind.io_uring => self.poll_uring(max_wait_ns),
@@ -1191,6 +1178,10 @@ pub struct IoWaitGuard {
 }
 
 impl IoWaitGuard {
+    spec fn active_interests(*self) -> MemoryView {
+        self.reactor.*.epoll.active_interests()
+    }
+
     pub fn new(reactor: *IoReactor, node: *IoWaitNode) -> &reactor &node IoWaitGuard {
         IoWaitGuard { reactor: reactor, node: node, active: true }
     }
@@ -1203,13 +1194,7 @@ impl IoWaitGuard {
 impl Drop for IoWaitGuard {
     fn drop(*self)
     where
-        outcomes
-            modify(self, self.reactor.*, self.node.*)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.reactor.*.epoll.active_interests())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self, self.reactor.*, self.node.*) and read(.heap) and write(.heap) and kill(self.active_interests(), .heap) and system(),
     {
         if self.active.* {
             self.active.* = false;
