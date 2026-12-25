@@ -407,28 +407,37 @@ where
     {
         return null while arm_row.results.len_usize() < want_res;
 
-        -- Verify every region arg has a valid scalar GPR64 incoming value and is unbound.
-        for ai in 0usize..arm_row.args.len_usize() {
+        -- Verify every region arg has an already-materialized scalar GPR64 incoming value and is unbound.
+        var arm_args = Array<?FlowValId, 8usize>.from_repeat(null);
+        let n_args = arm_row.args.len_usize();
+        return null while n_args > 8usize;
+        for ai in 0usize..n_args {
             let in_v = graph.packet_val_in(pkt, 1usize + ai)?;
-            if self.lookup_existing_val_vreg(in_v) is existing? do {
-                return null while self.func.vreg_class(existing) != RegClass.gpr64;
-            }
+            let existing = self.lookup_existing_val_vreg(in_v)?;
+            return null while self.func.vreg_class(existing) != RegClass.gpr64;
             let raw_a = graph.extra_word(arm_row.args.start_usize() + ai)?;
             let afv = FlowValId.new(raw_a)?;
             return null while not afv.is_region_arg() or self.lookup_existing_val_vreg(afv).is_some();
+            arm_args[ai].* = afv;
         }
+        var arm_defs = Array<?FlowNodeId, 3usize>.from_repeat(null);
         var active: usize = 0usize;
         for ni in 0usize..arm_row.nodes.len_usize() {
             let raw_nid = graph.extra_word(arm_row.nodes.start_usize() + ni)?;
             let sub_nid = FlowNodeId.new(raw_nid)?;
             let hot = graph.hot_row(sub_nid)?;
             continue while hot.flags.is_dead;
-            active += 1usize;
-            return null while active > 3usize;
+            return null while active >= 3usize;
             return null while hot.flags.has_state_edge
                 or hot.flags.is_cold
                 or hot.flags.is_volatile
                 or hot.flags.has_dialect_ext;
+            let sslot = sub_nid.index();
+            return null while self.is_mask32_only_fused(sslot)
+                or self.is_scaled_only_fused(sslot)
+                or self.is_addr_only_fused(sslot)
+                or self.is_branch_only_cmp(sslot)
+                or self.is_shl32_only_fused(sslot);
             let op_ok = hot.op match {
                 .const_int or .const_unit or .opt_none => true,
                 .int_binary => {
@@ -485,24 +494,61 @@ where
             }
             return null while not op_ok;
 
-            -- Ensure no operand references an existing vector/XMM value.
+            -- Ensure every operand is already defined (arm arg, earlier arm def, or outer GPR64 VReg).
             if not (hot.op matches .const_int or .const_unit or .opt_none) {
                 let spkt = graph.decode_packet(sub_nid)?;
                 for vi in 0usize..spkt.val_in.len_usize() {
-                    if graph.packet_val_in(spkt, vi) is iv? do {
-                        if self.lookup_existing_val_vreg(iv) is existing? do {
-                            return null while self.func.vreg_class(existing) != RegClass.gpr64;
+                    let iv = graph.packet_val_in(spkt, vi)?;
+                    var defined = false;
+                    for ai in 0usize..n_args {
+                        if arm_args[ai].* == iv {
+                            defined = true;
+                            break;
+                        }
+                    }
+                    if not defined and not iv.is_region_arg() {
+                        for di in 0usize..active {
+                            if arm_defs[di].* is dn? do {
+                                if dn.index() == iv.slot_index() {
+                                    defined = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if not defined {
+                        let existing = self.lookup_existing_val_vreg(iv)?;
+                        return null while self.func.vreg_class(existing) != RegClass.gpr64;
+                    }
+                }
+            }
+            arm_defs[active].* = sub_nid;
+            active += 1usize;
+        }
+
+        -- Ensure all selected results are provably defined non-vector GPR64 FlowValIds.
+        for ri in 0usize..want_res {
+            let rw = graph.extra_word(arm_row.results.start_usize() + ri)?;
+            let rfv = FlowValId.new(rw)?;
+            var defined = false;
+            for ai in 0usize..n_args {
+                if arm_args[ai].* == rfv {
+                    defined = true;
+                    break;
+                }
+            }
+            if not defined and not rfv.is_region_arg() {
+                for di in 0usize..active {
+                    if arm_defs[di].* is dn? do {
+                        if dn.index() == rfv.slot_index() {
+                            defined = true;
+                            break;
                         }
                     }
                 }
             }
-        }
-
-        -- Ensure all selected results are valid non-vector FlowValIds.
-        for ri in 0usize..want_res {
-            let rw = graph.extra_word(arm_row.results.start_usize() + ri)?;
-            let rfv = FlowValId.new(rw)?;
-            if self.lookup_existing_val_vreg(rfv) is existing? do {
+            if not defined {
+                let existing = self.lookup_existing_val_vreg(rfv)?;
                 return null while self.func.vreg_class(existing) != RegClass.gpr64;
             }
         }
@@ -2139,10 +2185,19 @@ where
         -- Branchless `cmovcc` if-conversion for pure, non-trapping short scalar arms
         -- (0..3 active nodes per arm, <= 4 total active nodes, 1..2 GPR64 outputs).
         let is_latch_guard = if loop_latch is latch? do { latch.guard.* == nid } else { false }
+        let cond_ready = if not cond_v.is_region_arg()
+            and cond_v.slot_index() < self.node_cmp_active.len()
+            and self.node_cmp_active.get(cond_v.slot_index()).unwrap()
+        {
+            true
+        } else {
+            self.lookup_existing_val_vreg(cond_v).is_some()
+        }
         var did_cmov = false;
         if
             not is_cold
                 and not is_latch_guard
+                and cond_ready
                 and pair_out.is_none()
                 and propagate.is_none()
                 and max_extra <= 1usize
@@ -2378,52 +2433,65 @@ where
                 dest.* = (tag, payload);
             } else if graph.region_row(then_rid) is trow? do {
                 if graph.region_row(else_rid) is erow? do {
-                    let avail_res = trow.results.len_usize().min(erow.results.len_usize());
+                    let t_alive = not block_has_terminator(self.func, t_exit);
+                    let e_alive = not block_has_terminator(self.func, e_exit);
+                    let avail_res = if t_alive and e_alive {
+                        trow.results.len_usize().min(erow.results.len_usize())
+                    } else if t_alive {
+                        trow.results.len_usize()
+                    } else if e_alive {
+                        erow.results.len_usize()
+                    } else {
+                        0usize
+                    }
                     let want_res = (max_extra + 1usize).min(avail_res);
                     for ri in 0usize..want_res {
-                        if graph.extra_word(trow.results.start_usize() + ri) is tw? do {
-                            if graph.extra_word(erow.results.start_usize() + ri) is ew? do {
-                                if FlowValId.new(tw) is tfv? do {
-                                    if FlowValId.new(ew) is efv? do {
-                                        let t_is_vec =
-                                            self
-                                                .lookup_existing_val_vreg(tfv)
-                                                .map(|v| self.func.vreg_class(v) == RegClass.vec256)
-                                                .unwrap_or(false);
-                                        let e_is_vec =
-                                            self
-                                                .lookup_existing_val_vreg(efv)
-                                                .map(|v| self.func.vreg_class(v) == RegClass.vec256)
-                                                .unwrap_or(false);
-                                        let rc = if t_is_vec or e_is_vec {
-                                            RegClass.vec256
-                                        } else {
-                                            RegClass.gpr64
-                                        }
-                                        let pv = if ri == 0usize {
-                                            self.try_get_node_vreg(out_slot, rc)!
-                                        } else {
-                                            let ev = self.func.try_new_vreg(rc)! {
-                                                _ => return error X86CodegenErr.MachIrFailure,
-                                            }
-                                            self.try_record_region_extra_out(out_slot, ri, ev)!;
-                                            ev
-                                        }
-                                        join_params.try_push(pv)!;
-                                        if rc == RegClass.vec256 {
-                                            t_edge
-                                                .try_push(
-                                                    self.try_get_val_as_vec256(t_tail_insts.ref, tfv)!,
-                                                )!;
-                                            e_edge
-                                                .try_push(
-                                                    self.try_get_val_as_vec256(e_tail_insts.ref, efv)!,
-                                                )!;
-                                        } else {
-                                            t_edge.try_push(self.try_get_val_vreg(tfv, RegClass.gpr64)!)!;
-                                            e_edge.try_push(self.try_get_val_vreg(efv, RegClass.gpr64)!)!;
-                                        }
-                                    }
+                        let tfv_opt = if t_alive {
+                            graph.extra_word(trow.results.start_usize() + ri).and_then(|w| FlowValId.new(w))
+                        } else {
+                            null
+                        }
+                        let efv_opt = if e_alive {
+                            graph.extra_word(erow.results.start_usize() + ri).and_then(|w| FlowValId.new(w))
+                        } else {
+                            null
+                        }
+                        if (not t_alive or tfv_opt.is_some()) and (not e_alive or efv_opt.is_some()) {
+                            let t_is_vec = tfv_opt
+                                .and_then(|fv| self.lookup_existing_val_vreg(fv))
+                                .map(|v| self.func.vreg_class(v) == RegClass.vec256)
+                                .unwrap_or(false);
+                            let e_is_vec = efv_opt
+                                .and_then(|fv| self.lookup_existing_val_vreg(fv))
+                                .map(|v| self.func.vreg_class(v) == RegClass.vec256)
+                                .unwrap_or(false);
+                            let rc = if t_is_vec or e_is_vec {
+                                RegClass.vec256
+                            } else {
+                                RegClass.gpr64
+                            }
+                            let pv = if ri == 0usize {
+                                self.try_get_node_vreg(out_slot, rc)!
+                            } else {
+                                let ev = self.func.try_new_vreg(rc)! {
+                                    _ => return error X86CodegenErr.MachIrFailure,
+                                }
+                                self.try_record_region_extra_out(out_slot, ri, ev)!;
+                                ev
+                            }
+                            join_params.try_push(pv)!;
+                            if tfv_opt is tfv? do {
+                                if rc == RegClass.vec256 {
+                                    t_edge.try_push(self.try_get_val_as_vec256(t_tail_insts.ref, tfv)!)!;
+                                } else {
+                                    t_edge.try_push(self.try_get_val_vreg(tfv, RegClass.gpr64)!)!;
+                                }
+                            }
+                            if efv_opt is efv? do {
+                                if rc == RegClass.vec256 {
+                                    e_edge.try_push(self.try_get_val_as_vec256(e_tail_insts.ref, efv)!)!;
+                                } else {
+                                    e_edge.try_push(self.try_get_val_vreg(efv, RegClass.gpr64)!)!;
                                 }
                             }
                         }
@@ -3393,9 +3461,11 @@ where
                     )!;
             arm_entries.try_push(a_entry)!;
             arm_exits.try_push(a_exit)!;
-            let ar = graph.region_row(arm_rid).map(|r| r.results.len_usize()).unwrap_or(0usize);
-            if ar < min_res {
-                min_res = ar;
+            if not block_has_terminator(self.func, a_exit) {
+                let ar = graph.region_row(arm_rid).map(|r| r.results.len_usize()).unwrap_or(0usize);
+                if ar < min_res {
+                    min_res = ar;
+                }
             }
         }
 
@@ -3416,9 +3486,11 @@ where
             def_entry = d_entry;
             def_exit_opt = d_exit;
             def_rid_opt = drid;
-            let dr = graph.region_row(drid).map(|r| r.results.len_usize()).unwrap_or(0usize);
-            if dr < min_res {
-                min_res = dr;
+            if not block_has_terminator(self.func, d_exit) {
+                let dr = graph.region_row(drid).map(|r| r.results.len_usize()).unwrap_or(0usize);
+                if dr < min_res {
+                    min_res = dr;
+                }
             }
         } else {
             let needs_trap = plan match {

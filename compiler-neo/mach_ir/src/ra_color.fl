@@ -271,10 +271,10 @@ impl NaturalLoopMap {
     ) -> bool where A :- Allocator, quote alloc: lift *A {
         let lp = self.loops.get(loop_idx).unwrap();
         let avi = av.index();
+        return false while not live.is_live_in(lp.header, avi);
         return false while live.dist_in(lp.header, avi) < LOOP_EXIT_PENALTY;
-        if live.def_block.get(avi).unwrap() is db? do {
-            return false while self.contains(loop_idx, db);
-        }
+        let db? = live.def_block.get(avi).unwrap() else { return false; }
+        return false while self.contains(loop_idx, db);
         for k in lp.blocks_start..lp.blocks_end {
             let b = self.loop_blocks.get(k).unwrap();
             let bid = MachBlockId.from_index(b).unwrap();
@@ -301,6 +301,34 @@ impl NaturalLoopMap {
         }
         true
     }
+
+    -- Exact check whether `v` escapes `loop_idx`: live-in at any exit block outside
+    -- `loop_idx` or passed as an outgoing edge argument on any exit edge.
+    fn vreg_escapes_loop(
+        *self,
+        func: *MachFunc<.A = A, .allocator = alloc>,
+        live: *LivenessInfo,
+        loop_idx: usize,
+        v: VReg,
+    ) -> bool where A :- Allocator, quote alloc: lift *A {
+        let lp = self.loops.get(loop_idx).unwrap();
+        let vi = v.index();
+        for k in lp.blocks_start..lp.blocks_end {
+            let b = self.loop_blocks.get(k).unwrap();
+            let bid = MachBlockId.from_index(b).unwrap();
+            let succs = func.block_succ_slice(bid);
+            for si in 0usize..succs.len() {
+                let w = succs[si].*.index();
+                continue while self.contains(loop_idx, w);
+                return true while live.is_live_in(w, vi);
+                let args = func.block_edge_args_for_succ(bid, si);
+                for ai in 0usize..args.len() {
+                    return true while args[ai].* == v;
+                }
+            }
+        }
+        false
+    }
 }
 
 struct LoopSplit {
@@ -321,6 +349,47 @@ fn is_vreg_split_at(splits: *Vec<LoopSplit>, loop_map: *NaturalLoopMap, bi: usiz
         }
     }
     false
+}
+
+fn has_any_split_for_vreg(splits: *Vec<LoopSplit>, v: VReg) -> bool {
+    for i in 0usize..splits.len() {
+        return true while splits.get(i).unwrap().vreg == v;
+    }
+    false
+}
+
+fn has_split_for_preg_in_loop(splits: *Vec<LoopSplit>, loop_idx: usize, preg: PReg) -> bool {
+    for i in 0usize..splits.len() {
+        let sp = splits.get(i).unwrap();
+        if sp.loop_idx == loop_idx and sp.preg == preg {
+            return true;
+        }
+    }
+    false
+}
+
+-- Any value defined inside a split loop that escapes that loop MUST NOT be assigned
+-- a physical register restored on that loop's exit edges.
+fn loop_split_forbid_mask(
+    splits: *Vec<LoopSplit>,
+    loop_map: *NaturalLoopMap,
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    live: *LivenessInfo,
+    bi: usize,
+    v: VReg,
+    bk: usize,
+) -> u32 where A :- Allocator, quote alloc: lift *A {
+    return 0u32 while splits.is_empty();
+    var mask = 0u32;
+    for i in 0usize..splits.len() {
+        let sp = splits.get(i).unwrap();
+        continue while sp.preg.bank_bits().as(usize) != bk;
+        continue while not loop_map.contains(sp.loop_idx, bi);
+        if loop_map.vreg_escapes_loop(func, live, sp.loop_idx, v) {
+            mask = builtin.math.bit_or(mask, 1u32.wrapping_shl(sp.preg.hw_index().as(u32)));
+        }
+    }
+    mask
 }
 
 -- Allocate a fresh stack spill slot for `v` and record its assignment.
@@ -524,6 +593,7 @@ where
                 continue while builtin.math.bit_and(input_mask[bk].*, abit) != 0u32;
                 continue while builtin.math.bit_and(dv_clobber_forbid, abit) != 0u32;
                 let last = last_use.get(av.index()).unwrap();
+                continue while last <= ii;
                 let adist = effective_evict_dist(live, bi, av.index(), last, ii, n_insts, false);
                 let score = vreg_weights.get(av.index()).unwrap() * 65536u64 / adist;
                 if remat_ai.is_none() or score < best_remat_score {
@@ -556,63 +626,67 @@ where
     --    globally spilling outer-loop / post-loop values!
     if bi < loop_map.block_loop.len() {
         if loop_map.block_loop.get(bi).unwrap() is loop_idx? do {
-            var split_ai: ?usize = null;
-            var split_reg: ?PReg = null;
-            var best_split_w = u64.MAX;
-            for ai in 0usize..active_vregs.len() {
-                let av = active_vregs.get(ai).unwrap();
-                continue while constraints.get(av.index()).unwrap().spill_protected;
-                let acls = func.vreg_class(av).unwrap_or(.gpr64);
-                continue while not (acls matches .gpr32 or .gpr64 or .vec128 or .vec256);
-                if func.assigned_loc(av) is aloc? do {
-                    if aloc.as_reg() is ap? do {
-                        continue while ap.bank_bits().as(usize) != bk;
-                        let abit = 1u32.wrapping_shl(ap.hw_index().as(u32));
-                        continue while builtin.math.bit_and(input_mask[bk].*, abit) != 0u32;
-                        continue while builtin.math.bit_and(dv_clobber_forbid, abit) != 0u32;
-                        continue while not loop_map.is_vreg_passthrough(func, live, loop_idx, av);
-                        let aw = vreg_weights.get(av.index()).unwrap();
-                        if split_ai.is_none() or aw < best_split_w {
-                            best_split_w = aw;
-                            split_ai = ai;
-                            split_reg = ap;
+            if not loop_map.vreg_escapes_loop(func, live, loop_idx, dv) {
+                var split_ai: ?usize = null;
+                var split_reg: ?PReg = null;
+                var best_split_w = u64.MAX;
+                for ai in 0usize..active_vregs.len() {
+                    let av = active_vregs.get(ai).unwrap();
+                    continue while constraints.get(av.index()).unwrap().spill_protected;
+                    continue while has_any_split_for_vreg(loop_splits, av);
+                    let acls = func.vreg_class(av).unwrap_or(.gpr64);
+                    continue while not (acls matches .gpr32 or .gpr64 or .vec128 or .vec256);
+                    if func.assigned_loc(av) is aloc? do {
+                        if aloc.as_reg() is ap? do {
+                            continue while ap.bank_bits().as(usize) != bk;
+                            continue while has_split_for_preg_in_loop(loop_splits, loop_idx, ap);
+                            let abit = 1u32.wrapping_shl(ap.hw_index().as(u32));
+                            continue while builtin.math.bit_and(input_mask[bk].*, abit) != 0u32;
+                            continue while builtin.math.bit_and(dv_clobber_forbid, abit) != 0u32;
+                            continue while not loop_map.is_vreg_passthrough(func, live, loop_idx, av);
+                            let aw = vreg_weights.get(av.index()).unwrap();
+                            if split_ai.is_none() or aw < best_split_w {
+                                best_split_w = aw;
+                                split_ai = ai;
+                                split_reg = ap;
+                            }
                         }
                     }
                 }
-            }
-            if split_ai is sai? do {
-                let victim = active_vregs.get(sai).unwrap();
-                let vreg_pr = split_reg.unwrap();
-                let vcls = func.vreg_class(victim).unwrap_or(.gpr64);
-                let lp = loop_map.loops.get(loop_idx).unwrap();
-                let slot = func
-                    .try_add_spill_slot(
-                        SpillSlotDesc {
-                            size_bytes: vcls.byte_size(),
-                            align_bytes: vcls.align_bytes(),
-                            kind: .spill,
-                            live_start: lp.live_start,
-                            live_end: lp.live_end,
-                        },
-                    )! {
-                    _ => return error RegAllocErr.NoAllocatableRegister,
+                if split_ai is sai? do {
+                    let victim = active_vregs.get(sai).unwrap();
+                    let vreg_pr = split_reg.unwrap();
+                    let vcls = func.vreg_class(victim).unwrap_or(.gpr64);
+                    let lp = loop_map.loops.get(loop_idx).unwrap();
+                    let slot = func
+                        .try_add_spill_slot(
+                            SpillSlotDesc {
+                                size_bytes: vcls.byte_size(),
+                                align_bytes: vcls.align_bytes(),
+                                kind: .spill,
+                                live_start: lp.live_start,
+                                live_end: lp.live_end,
+                            },
+                        )! {
+                        _ => return error RegAllocErr.NoAllocatableRegister,
+                    }
+                    let sloc = PhysLoc.from_stack(slot.raw_u32()).unwrap();
+                    loop_splits
+                        .push(
+                            LoopSplit {
+                                loop_idx: loop_idx,
+                                vreg: victim,
+                                preg: vreg_pr,
+                                slot: sloc,
+                                reg_class: vcls,
+                            },
+                        );
+                    let vbit = 1u32.wrapping_shl(vreg_pr.hw_index().as(u32));
+                    bank_used[bk].* =
+                        builtin.math.bit_and(bank_used[bk].*, builtin.math.bit_xor(vbit, u32.MAX));
+                    let _ = active_vregs.swap_remove(sai);
+                    return EvictOutcome { reg: vreg_pr, spilled_delta: 0u32, remat_delta: 0u32 }
                 }
-                let sloc = PhysLoc.from_stack(slot.raw_u32()).unwrap();
-                loop_splits
-                    .push(
-                        LoopSplit {
-                            loop_idx: loop_idx,
-                            vreg: victim,
-                            preg: vreg_pr,
-                            slot: sloc,
-                            reg_class: vcls,
-                        },
-                    );
-                let vbit = 1u32.wrapping_shl(vreg_pr.hw_index().as(u32));
-                bank_used[bk].* =
-                    builtin.math.bit_and(bank_used[bk].*, builtin.math.bit_xor(vbit, u32.MAX));
-                let _ = active_vregs.swap_remove(sai);
-                return EvictOutcome { reg: vreg_pr, spilled_delta: 0u32, remat_delta: 0u32 }
             }
         }
     }
@@ -809,7 +883,10 @@ where
             let pv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity.ref, pv, bk);
 
             let alloc_mask = target.allocable_mask(bk);
-            let pv_clobber_forbid = vreg_forbidden.get(pv.index()).unwrap()[bk].*;
+            let pv_split_forbid =
+                loop_split_forbid_mask(loop_splits.ref, loop_map.ref, func, live, bi, pv, bk);
+            let pv_clobber_forbid =
+                builtin.math.bit_or(vreg_forbidden.get(pv.index()).unwrap()[bk].*, pv_split_forbid);
             let pv_forbid =
                 builtin
                     .math
@@ -855,7 +932,12 @@ where
                             cls,
                             target,
                             vreg_weights[pv.index()].*,
-                            builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*),
+                            builtin
+                                .math
+                                .bit_or(
+                                    builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*),
+                                    pv_split_forbid,
+                                ),
                             pref,
                             fallback_pref,
                             pv_avoid,
@@ -1118,7 +1200,10 @@ where
                 } else {
                     bank_used[bk].*
                 }
-                let dv_clobber_forbid = vreg_forbidden.get(dv.index()).unwrap()[bk].*;
+                let dv_split_forbid =
+                    loop_split_forbid_mask(loop_splits.ref, loop_map.ref, func, live, bi, dv, bk);
+                let dv_clobber_forbid =
+                    builtin.math.bit_or(vreg_forbidden.get(dv.index()).unwrap()[bk].*, dv_split_forbid);
                 let forbid = builtin.math.bit_or(live_forbid, dv_clobber_forbid);
                 let alloc_mask = target.allocable_mask(bk);
 
@@ -1214,7 +1299,7 @@ where
                                 cls,
                                 target,
                                 vreg_weights[dv.index()].*,
-                                live_forbid,
+                                builtin.math.bit_or(live_forbid, dv_split_forbid),
                                 eff_pref,
                                 fb_pref,
                                 dv_avoid,

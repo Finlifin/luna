@@ -18,6 +18,7 @@ use luna_mach_ir.{
     RegTargetConfig,
     SplDpConfig,
     VReg,
+    VerifyAllocErr,
     allocate_chordal,
     allocate_hybrid_3tier,
     apply_post_ra_schedule,
@@ -142,6 +143,33 @@ where
     }
 }
 
+fn format_verify_err(e: VerifyAllocErr) -> String {
+    e match {
+        .UseValueMismatch { block, inst, expected_vreg } => {
+            std.fmt.format("UseValueMismatch(bb={}, inst={}, v={})", block, inst, expected_vreg)
+        },
+        .FixedConstraintViolated { block, inst } => {
+            std.fmt.format("FixedConstraintViolated(bb={}, inst={})", block, inst)
+        },
+        .EarlyClobberOverlap { block, inst } => {
+            std.fmt.format("EarlyClobberOverlap(bb={}, inst={})", block, inst)
+        },
+        .TiedOperandDiverged { block, inst } => {
+            std.fmt.format("TiedOperandDiverged(bb={}, inst={})", block, inst)
+        },
+        .ClobberedLiveReg { block, inst } => {
+            std.fmt.format("ClobberedLiveReg(bb={}, inst={})", block, inst)
+        },
+        .PhiEdgeMismatch { from_block, to_block, expected_vreg } => {
+            std.fmt.format("PhiEdgeMismatch(from={}, to={}, v={})", from_block, to_block, expected_vreg)
+        },
+        .CalleeSavedNotRestored { preg_raw } => {
+            std.fmt.format("CalleeSavedNotRestored(preg={})", preg_raw)
+        },
+        .UnassignedVReg { vreg } => std.fmt.format("UnassignedVReg(v={})", vreg),
+    }
+}
+
 fn fail_mach_stage(fc_opt: ?*Fcu, decl: luna_base.DeclId, stage: str, detail: str) -> DriverErr {
     if fc_opt is fc? do {
         return codegen.failure(fc, decl, stage, detail);
@@ -230,7 +258,8 @@ fn compile_flow_to_allocated_mach(
         if verify_ra {
             verify_allocation(mfunc.ref, reg_target)! {
                 e => {
-                    let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", e'tag_name);
+                    let detail = format_verify_err(e);
+                    let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", detail.as_str());
                     return error fail_mach_stage(fc, decl, "max-opt verify_ra_pre", dmsg.as_str());
                 },
             }
@@ -243,12 +272,21 @@ fn compile_flow_to_allocated_mach(
             x86_post_ra_desc,
             .spl_cfg = SplDpConfig {},
             .auto_select = ra_mode == .auto_select,
-            .verify = verify_ra,
+            .verify = false,
         )! {
             e => {
                 let dmsg = std.fmt.format("allocate_hybrid_3tier failed: {}", e'tag_name);
                 return error fail_mach_stage(fc, decl, "max-opt hybrid_ra", dmsg.as_str());
             },
+        }
+        if verify_ra {
+            verify_allocation(mfunc.ref, reg_target)! {
+                e => {
+                    let detail = format_verify_err(e);
+                    let dmsg = std.fmt.format("verify_allocation pre-sched failed: {}", detail.as_str());
+                    return error fail_mach_stage(fc, decl, "max-opt verify_ra_pre", dmsg.as_str());
+                },
+            }
         }
     }
 
@@ -268,7 +306,8 @@ fn compile_flow_to_allocated_mach(
     if verify_ra {
         verify_allocation(mfunc.ref, reg_target)! {
             e => {
-                let dmsg = std.fmt.format("verify_allocation post-sched failed: {}", e'tag_name);
+                let detail = format_verify_err(e);
+                let dmsg = std.fmt.format("verify_allocation post-sched failed: {}", detail.as_str());
                 return error fail_mach_stage(fc, decl, "max-opt verify_ra_post", dmsg.as_str());
             },
         }

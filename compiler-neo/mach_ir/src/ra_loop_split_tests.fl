@@ -523,3 +523,123 @@ test vec256_spill_edit_forwarding_eliminates_stack_reload {
     std.panic.assert_eq(f.edits.get(0usize).unwrap().src, ymm0);
     std.panic.assert_eq(f.edits.get(0usize).unwrap().dst, ymm1);
 }
+
+test loop_split_forbids_escaping_def_from_reusing_split_preg {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block(.exec_weight = 4u32, .loop_depth = 0u16).unwrap();
+    let header = f.add_block(.exec_weight = 64u32, .loop_depth = 1u16, .is_loop_header = true).unwrap();
+    let exit_bb = f.add_block(.exec_weight = 4u32, .loop_depth = 0u16).unwrap();
+
+    let outer0 = f.new_vreg(.gpr64).unwrap();
+    let outer1 = f.new_vreg(.gpr64).unwrap();
+    let seed = f.new_vreg(.gpr64).unwrap();
+    let acc = f.new_vreg(.gpr64).unwrap();
+    let tmp0 = f.new_vreg(.gpr64).unwrap();
+    let tmp1 = f.new_vreg(.gpr64).unwrap();
+    let esc0 = f.new_vreg(.gpr64).unwrap();
+    let esc1 = f.new_vreg(.gpr64).unwrap();
+    let final_sum = f.new_vreg(.gpr64).unwrap();
+
+    let e0 = f.push_inst(1u16, [MachOperand.def_reg(outer0, .gpr64)].as_slice()).unwrap();
+    let e1 = f.push_inst(1u16, [MachOperand.def_reg(outer1, .gpr64)].as_slice()).unwrap();
+    let e2 = f.push_inst(1u16, [MachOperand.def_reg(seed, .gpr64)].as_slice()).unwrap();
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    let e_jmp = f.push_inst(99u16, [MachOperand.branch_target(header)].as_slice(), .flags = term).unwrap();
+
+    -- First force loop splits of `outer0` and `outer1` for strictly loop-internal `tmp0`/`tmp1`,
+    -- then define two escaping values (`esc0`, `esc1`) both live-in at `exit_bb` alongside `outer0`/`outer1`.
+    let h0 =
+        f
+            .push_inst(
+                10u16,
+                [MachOperand.def_reg(tmp0, .gpr64), MachOperand.use_reg(acc, .gpr64)].as_slice(),
+            )
+            .unwrap();
+    let h1 =
+        f
+            .push_inst(
+                10u16,
+                [
+                    MachOperand.def_reg(tmp1, .gpr64),
+                    MachOperand.use_reg(acc, .gpr64),
+                    MachOperand.use_reg(tmp0, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let h2 =
+        f
+            .push_inst(
+                10u16,
+                [
+                    MachOperand.def_reg(esc0, .gpr64),
+                    MachOperand.use_reg(tmp0, .gpr64),
+                    MachOperand.use_reg(tmp1, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let h3 =
+        f
+            .push_inst(
+                10u16,
+                [
+                    MachOperand.def_reg(esc1, .gpr64),
+                    MachOperand.use_reg(acc, .gpr64),
+                    MachOperand.use_reg(esc0, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let h_br = f.push_inst(98u16, [MachOperand.branch_target(header)].as_slice(), .flags = term).unwrap();
+    let h_ex = f.push_inst(99u16, [MachOperand.branch_target(exit_bb)].as_slice(), .flags = term).unwrap();
+
+    let x0 =
+        f
+            .push_inst(
+                10u16,
+                [
+                    MachOperand.def_reg(final_sum, .gpr64),
+                    MachOperand.use_reg(outer0, .gpr64),
+                    MachOperand.use_reg(outer1, .gpr64),
+                    MachOperand.use_reg(esc0, .gpr64),
+                    MachOperand.use_reg(esc1, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let x_ret =
+        f.push_inst(100u16, [MachOperand.use_reg(final_sum, .gpr64)].as_slice(), .flags = term).unwrap();
+
+    let empty_v = Slice<VReg>.empty();
+    let empty_b = Slice<MachBlockId>.empty();
+    f
+        .set_block_contents(
+            entry,
+            [e0, e1, e2, e_jmp].as_slice(),
+            empty_v,
+            [header].as_slice(),
+            empty_b,
+            [seed].as_slice(),
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            header,
+            [h0, h1, h2, h3, h_br, h_ex].as_slice(),
+            [acc].as_slice(),
+            [header, exit_bb].as_slice(),
+            [entry, header].as_slice(),
+            [esc1].as_slice(),
+        )
+        .unwrap();
+    f
+        .set_block_contents(exit_bb, [x0, x_ret].as_slice(), empty_v, empty_b, [header].as_slice(), empty_v)
+        .unwrap();
+
+    var target = RegTargetConfig.x86_64_flurry_fast();
+    target.gpr_allocable_mask = 0x7u32;
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+}
