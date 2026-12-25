@@ -7,10 +7,8 @@ use builtin.fmt.{Debug, Display}
     constructing runtime storage. `{}` selects Display with empty options,
     `{key: value, ...}` passes raw property options to `Display` (or selects
     `Debug` when `format: .debug` is present), and `{{` / `}}` escape to literal
-    braces. Other field syntax is rejected explicitly.
-
-    This scanner is the lexical input to Parse's parameter-domain computation.
-    It does not replace the Type description or admit runtime arguments.
+    braces. Other field syntax is rejected explicitly with exact byte-offset
+    compile-time diagnostics via `meta.compilation.err`.
 -}
 pub enum FormatPiece {
     text(u64, u64),
@@ -27,6 +25,39 @@ pub enum FormatErr {
     UnclosedField(u64),
     UnmatchedClose(u64),
     UnsupportedField(u64),
+}
+
+{-
+    Single-pass compiled format plan caching literal segments, per-argument
+    format specifiers, and Debug/Display flags so format consumers parse the
+    template once instead of re-parsing per projection.
+-}
+pub struct CompiledFormatPlan {
+    raw_segments: meta.List<str>,
+    raw_specs: meta.List<str>,
+    raw_debug_flags: meta.List<bool>,
+}
+
+impl CompiledFormatPlan {
+    pub pure comptime fn segments(self) -> meta.List<str> {
+        self.raw_segments
+    }
+
+    pub pure comptime fn specs(self) -> meta.List<str> {
+        self.raw_specs
+    }
+
+    pub pure comptime fn debug_flags(self) -> meta.List<bool> {
+        self.raw_debug_flags
+    }
+
+    pub pure comptime fn argument_count(self) -> Integer {
+        self.raw_specs.len()
+    }
+
+    pub pure comptime fn into_parts(self) -> Tuple<meta.List<str>, meta.List<str>, meta.List<bool>> {
+        (self.raw_segments, self.raw_specs, self.raw_debug_flags)
+    }
 }
 
 pub struct FormatPlan {
@@ -95,6 +126,90 @@ impl FormatPlan {
         Self { pieces: pieces, argument_count: arguments }
     }
 
+    {- Extracts literal segments, format specifiers, and debug flags in a single pass. -}
+    pub pure comptime fn to_compiled(self, format: str) -> CompiledFormatPlan {
+        var segments: meta.List<str> = [];
+        var specs: meta.List<str> = [];
+        var debug_flags: meta.List<bool> = [];
+        var current = "";
+        var index: Integer = 0;
+        let piece_count = self.pieces.len();
+        while index < piece_count {
+            let piece? = self.pieces.get(index) else { break; }
+            piece match {
+                FormatPiece.text(start, end) => {
+                    let chunk = format.slice(start, end) match {
+                        value? => value,
+                        null => "",
+                    }
+                    current = current.as(ComptimeTextBytes).concat(chunk);
+                },
+                FormatPiece.argument(_, spec_start, spec_end) => {
+                    segments = segments.concat([current]);
+                    current = "";
+                    let item_spec = format.slice(spec_start, spec_end) match {
+                        value? => value,
+                        null => "",
+                    }
+                    specs = specs.concat([item_spec]);
+                    debug_flags = debug_flags.concat([false]);
+                },
+                FormatPiece.debug_argument(_, spec_start, spec_end) => {
+                    segments = segments.concat([current]);
+                    current = "";
+                    let item_spec = format.slice(spec_start, spec_end) match {
+                        value? => value,
+                        null => "",
+                    }
+                    specs = specs.concat([item_spec]);
+                    debug_flags = debug_flags.concat([true]);
+                },
+            }
+            index = index + 1;
+        }
+        CompiledFormatPlan { raw_segments: segments.concat([current]), raw_specs: specs, raw_debug_flags: debug_flags }
+    }
+
+    {- Parses and compiles `format` in a single pass, emitting exact byte-offset diagnostics on error. -}
+    pub pure comptime fn compile(format: str) -> CompiledFormatPlan {
+        parse_valid_plan(format).to_compiled(format)
+    }
+
+    {-
+        Single-pass compiled plan packed into a flat `meta.List<str>` of length
+        `3 * arg_count + 1` (`[seg_0, spec_0, flag_0, ..., tail]`, where `flag_i`
+        is `"1"` for Debug and `""` for Display) so `write_fmt_tuple` parses
+        `format` once instead of re-parsing per projection.
+    -}
+    pub pure comptime fn compile_packed(format: str) -> meta.List<str> {
+        let compiled = Self.compile(format);
+        var packed: meta.List<str> = [];
+        let arg_count = compiled.raw_specs.len();
+        var i: Integer = 0;
+        while i < arg_count {
+            let seg = compiled.raw_segments.get(i) match {
+                v? => v,
+                null => "",
+            }
+            let item_spec = compiled.raw_specs.get(i) match {
+                v? => v,
+                null => "",
+            }
+            let is_dbg = compiled.raw_debug_flags.get(i) match {
+                v? => v,
+                null => false,
+            }
+            let flag = if is_dbg { "1" } else { "" }
+            packed = packed.concat([seg, item_spec, flag]);
+            i = i + 1;
+        }
+        let tail = compiled.raw_segments.get(arg_count) match {
+            v? => v,
+            null => "",
+        }
+        packed.concat([tail])
+    }
+
     {- Each field admits its own concrete runtime type and trait requirement. -}
     pub pure comptime fn argument_domains(self) -> meta.List<Type> {
         let display_field = refines { Itself :- Display } Any;
@@ -103,10 +218,7 @@ impl FormatPlan {
         var index: Integer = 0;
         let piece_count = self.pieces.len();
         while index < piece_count {
-            let piece = self.pieces.get(index) match {
-                value? => value,
-                null => break,
-            }
+            let piece? = self.pieces.get(index) else { break; }
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.argument(_, _, _) => {
@@ -129,10 +241,7 @@ impl FormatPlan {
         var index: Integer = 0;
         let piece_count = self.pieces.len();
         while index < piece_count {
-            let piece = self.pieces.get(index) match {
-                value? => value,
-                null => break,
-            }
+            let piece? = self.pieces.get(index) else { break; }
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.argument(_, _, _) => {
@@ -152,10 +261,7 @@ impl FormatPlan {
         var index: Integer = 0;
         let piece_count = self.pieces.len();
         while index < piece_count {
-            let piece = self.pieces.get(index) match {
-                value? => value,
-                null => break,
-            }
+            let piece? = self.pieces.get(index) else { break; }
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.argument(_, _, _) => {
@@ -179,10 +285,7 @@ impl FormatPlan {
         var index: Integer = 0;
         let piece_count = self.pieces.len();
         while index < piece_count {
-            let piece = self.pieces.get(index) match {
-                value? => value,
-                null => break,
-            }
+            let piece? = self.pieces.get(index) else { break; }
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.debug_argument(_, _, _) => {
@@ -206,10 +309,7 @@ impl FormatPlan {
         var index: Integer = 0;
         let piece_count = self.pieces.len();
         while index < piece_count {
-            let piece = self.pieces.get(index) match {
-                value? => value,
-                null => break,
-            }
+            let piece? = self.pieces.get(index) else { break; }
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.argument(_, spec_start, spec_end) or FormatPiece.debug_argument(_, spec_start, spec_end) => {
@@ -235,10 +335,7 @@ impl FormatPlan {
         var index: Integer = 0;
         let piece_count = self.pieces.len();
         while index < piece_count {
-            let piece = self.pieces.get(index) match {
-                value? => value,
-                null => break,
-            }
+            let piece? = self.pieces.get(index) else { break; }
             piece match {
                 FormatPiece.text(start, end) => {
                     let chunk = format.slice(start, end) match {
@@ -262,13 +359,20 @@ impl FormatPlan {
     }
 }
 
-pure comptime fn parse_valid_plan(format: str) -> FormatPlan {
-    let parsed = FormatPlan.parse(format);
-    let format_is_valid = parsed matches _!;
-    assumes format_is_valid;
-    parsed match {
+pure comptime fn format_parse_err_message(err: FormatErr) -> str {
+    err match {
+        FormatErr.UnclosedField(pos) => meta.str_concat("invalid format string: unclosed '{' at byte offset ", meta.int_to_str(pos.as(Integer))),
+        FormatErr.UnmatchedClose(pos) => meta.str_concat("invalid format string: unmatched '}' at byte offset ", meta.int_to_str(pos.as(Integer))),
+        FormatErr.UnsupportedField(
+            pos,
+        ) => meta.str_concat("invalid format string: unsupported format specifier at byte offset ", meta.int_to_str(pos.as(Integer))),
+    }
+}
+
+pub pure comptime fn parse_valid_plan(format: str) -> FormatPlan {
+    FormatPlan.parse(format) match {
         plan! => plan,
-        error _ => FormatPlan { pieces: [], argument_count: 0 },
+        error err => meta.compilation.err(format_parse_err_message(err)),
     }
 }
 

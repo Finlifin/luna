@@ -1,7 +1,14 @@
+pub mod console;
+
 pub use arguments.{
     comptime_format,
+    console_eprint,
+    console_eprintln,
+    console_print,
+    console_println,
     eprint,
     eprintln,
+    eprintln_tuple,
     format,
     format_debug,
     format_into,
@@ -9,10 +16,17 @@ pub use arguments.{
     print_value,
     println,
     println_value,
+    try_eprint,
+    try_eprintln,
     try_format,
     try_format_debug,
     try_format_into,
+    try_print,
+    try_print_value,
+    try_println,
+    try_println_value,
     write_fmt,
+    write_fmt_tuple,
 }
 pub use builtin.fmt.{
     ByteWriter,
@@ -29,5 +43,16 @@ pub use builtin.fmt.{
     options,
     write_ptr_debug,
 }
+pub use console.{
+    Console,
+    ConsoleLineWriter,
+    ConsoleSink,
+    DecideConsoleErr,
+    DefaultConsole,
+    SystemConsole,
+    deliver_console,
+    is_default_console,
+    with_system_console,
+}
 pub use meta.{ComptimeDebug, ComptimeDisplay}
-pub use parse.{ComptimeParse, FormatErr, FormatKind, FormatPiece, FormatPlan, Parse}
+pub use parse.{CompiledFormatPlan, ComptimeParse, FormatErr, FormatKind, FormatPiece, FormatPlan, Parse}

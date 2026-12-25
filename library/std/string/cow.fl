@@ -1,49 +1,34 @@
 use .string.String;
-use collections.vec.Vec;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, RawBlock, deliver_alloc}
-use mem.layout.Layout;
+use builtin.fmt.{ByteWriter, Debug, Display}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc}
+use text.utf8.validate_utf8_slice;
 
 {-
-    Compact 24-byte copy-on-write UTF-8 string (`CowStr<.A, .allocator>`).
+    Copy-on-write UTF-8 string (`CowStr<.A, .allocator>`) holding either a
+    zero-copy borrowed `str` view or an owned `String<.A, .allocator>`.
 
-    - When `raw_cap == 0`: zero-copy borrowed UTF-8 view (0 bytes allocated,
-      0 bytes copied, no-op `Drop`). The caller must ensure the backing buffer
-      outlives the `CowStr`, or call `to_owned_string()` to detach an owned copy.
-    - When `raw_cap > 0`: owns a heap allocation from `allocator`.
+    - Borrowed values allocate 0 bytes and inherit exact reachability (`&s`)
+      from their source via `CowStr.borrowed(s)` and `CowStr.from_utf8_lossy`.
+    - Owned values move in O(1) without copying in both `from_string(s)` and
+      `into_string(self)` and inherit structural affine `Drop` from `String`.
 -}
+private enum CowStrInner
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    borrowed(str),
+    owned(String<.A = A, .allocator = allocator>),
+}
+
 pub struct CowStr
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    raw_addr: usize,
-    raw_len: usize,
-    raw_cap: usize,
-}
-
-impl Drop for CowStr<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    fn drop(*self) {
-        let cap = self.raw_cap.*;
-        return while cap == 0;
-        let addr = self.raw_addr.*;
-        self.raw_cap.* = 0;
-        self.raw_len.* = 0;
-        self.raw_addr.* = 0;
-        return while addr == 0;
-        Layout.array(u8, cap.as(u64)) match {
-            layout? =>
-                unsafe {
-                    alloc.deallocate(RawBlock.from_raw_parts(addr, layout));
-                },
-            null => {},
-        }
-    }
+    inner: CowStrInner<A, allocator>,
 }
 
 impl CowStr<.A = A, .allocator = alloc>
@@ -53,99 +38,373 @@ where
     quote alloc: lift *A,
 {
     pub spec fn buffer(*self) -> MemoryView {
-        ptr_from_addr<u8>(self.raw_addr.*)'refcell
+        self.inner match {
+            .borrowed(s) => s.*,
+            .owned(s) => s.buffer(),
+        }
     }
 
-    pub fn empty() -> Self {
-        CowStr<.A = A, .allocator = alloc> { raw_addr: 0, raw_len: 0, raw_cap: 0 }
+    pub pure fn empty() -> Self {
+        CowStr<.A = A, .allocator = alloc> { inner: .borrowed("") }
     }
 
-    {- Constructs a zero-copy borrowed view over valid UTF-8 bytes at `addr[0..len]`. -}
+    {- Constructs a zero-copy borrowed `CowStr` preserving exact `&s` reachability. -}
+    pub pure fn borrowed(s: str) -> &s Self {
+        CowStr<.A = A, .allocator = alloc> { inner: .borrowed(s) }
+    }
+
+    {-
+        Constructs a zero-copy borrowed view over valid UTF-8 bytes at `addr[0..len]`.
+
+        Safety: `addr[0..len]` must be valid UTF-8 and remain live and unmodified
+        for the lifetime of the returned `CowStr`.
+    -}
     pub unsafe fn from_borrowed_raw(addr: usize, len: usize) -> Self {
-        CowStr<.A = A, .allocator = alloc> { raw_addr: if len == 0 { 0 } else { addr }, raw_len: len, raw_cap: 0 }
+        return Self.empty() while len == 0usize;
+        let view = builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, addr), addr, len);
+        CowStr<.A = A, .allocator = alloc> { inner: .borrowed(view) }
     }
 
-    {- Takes ownership of an existing `String` buffer without copying. -}
+    {- Takes ownership of an existing `String` buffer in O(1) without copying. -}
     pub fn from_string(s: String<.A = A, .allocator = alloc>) -> Self {
-        let addr = s.as_bytes_addr();
-        let len = s.len();
-        let cap = s.capacity();
-        builtin.mem.forget(s);
-        CowStr<.A = A, .allocator = alloc> { raw_addr: addr, raw_len: len, raw_cap: cap }
+        CowStr<.A = A, .allocator = alloc> { inner: .owned(s) }
+    }
+
+    {-
+        Decodes `bytes` as UTF-8 lossily with a zero-allocation borrowed fast path:
+        - If `bytes` is already valid UTF-8, returns a borrowed `CowStr` referencing
+          `bytes` directly (`is_borrowed() == true`, 0 bytes allocated).
+        - Otherwise replaces invalid sequences with U+FFFD into a newly allocated
+          owned `CowStr` (`is_owned() == true`).
+    -}
+    pub fn try_from_utf8_lossy(bytes: Slice<u8>) -> &bytes !AllocErr Self {
+        return Self.empty() while bytes.is_empty();
+        validate_utf8_slice(bytes) match {
+            _! => {
+                -- Safety: `validate_utf8_slice` just proved `bytes` is valid UTF-8.
+                let view = unsafe { builtin.text.from_utf8_unchecked(bytes.ref) }
+                Self.borrowed(view)
+            },
+            error _ => {
+                let owned = String<.A = A, .allocator = alloc>.try_from_utf8_lossy(bytes)!;
+                Self.from_string(owned)
+            },
+        }
+    }
+
+    pub fn from_utf8_lossy(bytes: Slice<u8>) -> &bytes !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_from_utf8_lossy(bytes))
     }
 
     pub fn len(*self) -> usize {
-        self.raw_len.*
+        self.inner match {
+            .borrowed(s) => s.*.len(),
+            .owned(s) => s.len(),
+        }
     }
 
-    pub fn is_empty(*self) -> bool {
-        self.raw_len.* == 0
-    }
+    pub fn is_empty(*self) -> bool = self.len() == 0usize;
 
     pub fn is_borrowed(*self) -> bool {
-        self.raw_cap.* == 0
+        self.inner match {
+            .borrowed(_) => true,
+            .owned(_) => false,
+        }
     }
 
     pub fn is_owned(*self) -> bool {
-        self.raw_cap.* != 0
+        self.inner match {
+            .borrowed(_) => false,
+            .owned(_) => true,
+        }
     }
 
     pub fn as_bytes_addr(*self) -> usize {
-        self.raw_addr.*
+        self.inner match {
+            .borrowed(s) => {
+                let view = s.*;
+                return 0usize while view.is_empty();
+                unsafe { builtin.mem.ptr_addr(view.ptr()) }
+            },
+            .owned(s) => s.as_bytes_addr(),
+        }
     }
 
     pub unsafe fn ptr(*self) -> &self.buffer() *u8 {
-        builtin.mem.raw_ptr(u8, self.raw_addr.*)
+        builtin.mem.raw_ptr(u8, self.as_bytes_addr())
     }
 
     pub fn as_bytes(*self) -> &self.buffer() Slice<u8> {
-        let len = self.raw_len.*;
-        return Slice<u8>.empty() while len == 0;
-        unsafe { Slice<u8>.from_raw_parts(self.raw_addr.*, len) }
+        let len = self.len();
+        return Slice<u8>.empty() while len == 0usize;
+        unsafe { Slice<u8>.from_raw_parts(self.as_bytes_addr(), len) }
     }
 
     pub fn as_str(*self) -> &self.buffer() str
     where
         outcomes read(self) and system(),
     {
-        let len = self.raw_len.*;
-        return "" while len == 0;
-        let addr = self.raw_addr.*;
-        unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, addr), addr, len) }
-    }
-
-    pub fn equals_str(*self, other: str) -> bool {
-        let len = self.raw_len.*;
-        return false while len != other.len();
-        return true while len == 0;
-        let other_addr = unsafe { builtin.mem.ptr_addr(other.ptr()) }
-        unsafe { builtin.mem.compare_bytes(self.raw_addr.*, other_addr, len) == 0 }
-    }
-
-    fn to_owned_string_alloc(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
-        let len = self.raw_len.*;
-        return String<.A = A, .allocator = alloc>.new() while len == 0;
-        unsafe {
-            let slice = Slice<u8>.from_raw_parts(self.raw_addr.*, len);
-            String<.A = A, .allocator = alloc>.try_from_utf8_unchecked(slice)
+        self.inner match {
+            .borrowed(s) => s.*,
+            .owned(s) => s.as_str(),
         }
     }
 
+    pub fn starts_with(*self, prefix: str) -> bool = self.as_str().starts_with(prefix);
+
+    pub fn ends_with(*self, suffix: str) -> bool = self.as_str().ends_with(suffix);
+
+    pub fn equals_str(*self, other: str) -> bool {
+        let len = self.len();
+        return false while len != other.len();
+        return true while len == 0usize;
+        let other_addr = unsafe { builtin.mem.ptr_addr(other.ptr()) }
+        unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), other_addr, len) == 0 }
+    }
+
+    pub fn equals(*self, other: *CowStr<.A = B, .allocator = b>) -> bool
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let len = self.len();
+        return false while len != other.len();
+        return true while len == 0usize;
+        unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), other.as_bytes_addr(), len) == 0 }
+    }
+
+    pub fn cmp_ref(*self, other: *CowStr<.A = B, .allocator = b>) -> Order
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        let a_len = self.len();
+        let b_len = other.len();
+        let min_len = if a_len < b_len { a_len } else { b_len }
+        if min_len > 0usize {
+            let ord = unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), other.as_bytes_addr(), min_len) }
+            return .less while ord < 0;
+            return .greater while ord > 0;
+        }
+        when {
+            a_len < b_len => .less,
+            a_len > b_len => .greater,
+            else => .equal,
+        }
+    }
+
+    pub fn try_to_owned_string(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
+        let len = self.len();
+        return String<.A = A, .allocator = alloc>.new() while len == 0usize;
+        String<.A = A, .allocator = alloc>.try_from_str(self.as_str())
+    }
+
     pub fn to_owned_string(*self) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
-        deliver_alloc<alloc>(self.to_owned_string_alloc())
+        deliver_alloc<alloc>(self.try_to_owned_string())
+    }
+
+    {-
+        Converts `self` into an owned `String` in O(1) without copying when
+        already owned, or allocates a new `String` when borrowed.
+    -}
+    pub fn try_into_string(self) -> !AllocErr String<.A = A, .allocator = alloc> {
+        self.inner match {
+            .owned(s) => s,
+            .borrowed(s) => String<.A = A, .allocator = alloc>.try_from_str(s),
+        }
+    }
+
+    pub fn into_string(self) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
+        deliver_alloc<alloc>(self.try_into_string())
+    }
+
+    {-
+        Detaches an independent clone owned by `alloc` (empty stays zero-alloc
+        borrowed `""`), ensuring cloned values never retain borrowed lifetimes.
+    -}
+    pub fn try_clone(*self) -> !AllocErr Self {
+        return Self.empty() while self.is_empty();
+        let owned = self.try_to_owned_string()!;
+        Self.from_string(owned)
+    }
+
+    pub fn clone(*self) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(self.try_clone())
     }
 }
 
-impl Eq for CowStr<.A = A, .allocator = alloc>
+impl Default for CowStr<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn eq(*self, other: *Self) -> bool {
-        let len = self.raw_len.*;
-        return false while len != other.raw_len.*;
-        return true while len == 0;
-        unsafe { builtin.mem.compare_bytes(self.raw_addr.*, other.raw_addr.*, len) == 0 }
+    fn default() -> Self = Self.empty();
+}
+
+impl Clone for CowStr {
+    spec fn clone_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn clone(*self) -> Self {
+        deliver_alloc<DefaultAllocator.default>(self.try_clone())
     }
 }
+
+impl TryCloneInAlloc for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn try_clone_alloc_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn try_clone_in_alloc(*self) -> !AllocErr Self {
+        self.try_clone()
+    }
+}
+
+impl TryClone for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Err: Type = AllocErr;
+
+    spec fn try_clone_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn try_clone(*self) -> !AllocErr Self {
+        self.try_clone()
+    }
+}
+
+impl Eq<.Rhs = CowStr<.A = B, .allocator = b>> for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    B: Type,
+    requires B :- Allocator,
+    quote b: lift *B,
+{
+    fn eq(*self, other: *CowStr<.A = B, .allocator = b>) -> bool = self.equals(other);
+}
+
+impl Eq<.Rhs = str> for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn eq(*self, other: *str) -> bool = self.equals_str(other.*);
+}
+
+impl Eq<.Rhs = String<.A = B, .allocator = b>> for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    B: Type,
+    requires B :- Allocator,
+    quote b: lift *B,
+{
+    fn eq(*self, other: *String<.A = B, .allocator = b>) -> bool = self.equals_str(other.as_str());
+}
+
+impl Ord for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn cmp(*self, other: *Self) -> Order = self.cmp_ref(other);
+}
+
+impl Hash for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        state.write(self.as_bytes());
+        state.write_u8(0xFFu8);
+    }
+}
+
+impl Display for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        self.as_str().fmt(output, .format = format)
+    }
+}
+
+impl Debug for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        self.as_str().write_debug(output)
+    }
+}
+
+impl ConcatPatternView for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Part: Type = str;
+    assoc Rest: Type = str;
+
+    spec fn rest_view(*self) -> MemoryView {
+        self.buffer()
+    }
+
+    fn concat_pattern_view_strip_prefix(*self, part: str) -> ?str {
+        let s = self.as_str();
+        return null while not s.starts_with(part);
+        let p_len = part.len();
+        let total = s.len();
+        let rem = total - p_len;
+        return "" while rem == 0usize;
+        let base_addr = self.as_bytes_addr();
+        let start_addr? = builtin.mem.checked_add_usize(base_addr, p_len) else { return null; }
+        unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, base_addr), start_addr, rem) }
+    }
+
+    fn concat_pattern_view_strip_suffix(*self, part: str) -> ?str {
+        let s = self.as_str();
+        return null while not s.ends_with(part);
+        let total = s.len();
+        let rem = total - part.len();
+        return "" while rem == 0usize;
+        let base_addr = self.as_bytes_addr();
+        unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, base_addr), base_addr, rem) }
+    }
+}
+
+unsafe impl StableConcatPatternView for CowStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{}

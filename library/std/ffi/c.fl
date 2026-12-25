@@ -28,15 +28,42 @@ use mem.allocator.{Allocator, DefaultAllocator}
 -- ============================================================================
 pub struct void {}
 
-pub typealias c_char = i8;
+pure comptime fn CCharType() -> Type {
+    if
+        not build.target.is_windows()
+            and not build.target.is_macos()
+            and not build.target.is_os(.ios)
+            and (build.target.is_arch(.aarch64)
+                or build.target.is_arch(.arm)
+                or build.target.is_arch(.riscv64)
+                or build.target.is_arch(.riscv32)
+                or build.target.is_arch(.powerpc)
+                or build.target.is_arch(.powerpc64)
+                or build.target.is_arch(.s390x))
+    {
+        u8
+    } else {
+        i8
+    }
+}
+
+pure comptime fn CLongType() -> Type {
+    if build.target.is_windows() or build.target.is_32_bit() { i32 } else { i64 }
+}
+
+pure comptime fn CUlongType() -> Type {
+    if build.target.is_windows() or build.target.is_32_bit() { u32 } else { u64 }
+}
+
+pub typealias c_char = CCharType();
 pub typealias c_schar = i8;
 pub typealias c_uchar = u8;
 pub typealias c_short = i16;
 pub typealias c_ushort = u16;
 pub typealias c_int = i32;
 pub typealias c_uint = u32;
-pub typealias c_long = isize;
-pub typealias c_ulong = usize;
+pub typealias c_long = CLongType();
+pub typealias c_ulong = CUlongType();
 pub typealias c_longlong = i64;
 pub typealias c_ulonglong = u64;
 pub typealias c_float = f32;
@@ -94,7 +121,7 @@ impl Ptr<T> where T: Type {
     }
 
     ^inline_always
-    pub unsafe fn from_raw_unchecked(addr: usize) -> Self {
+    pub pure unsafe fn from_raw_unchecked(addr: usize) -> Self {
         Ptr<T> { raw: addr }
     }
 
@@ -189,7 +216,7 @@ impl ConstPtr<T> where T: Type {
     }
 
     ^inline_always
-    pub unsafe fn from_raw_unchecked(addr: usize) -> Self {
+    pub pure unsafe fn from_raw_unchecked(addr: usize) -> Self {
         ConstPtr<T> { raw: addr }
     }
 
@@ -383,15 +410,28 @@ mod dl {
     pub unsafe fn dlclose(handle: usize) -> i32;
 }
 
-const RTLD_NOW: i32 = 2;
-const RTLD_LOCAL: i32 = 0;
+const RTLD_NOW: i32 = 2i32;
+const RTLD_LOCAL: i32 = if build.target.is_macos() { 4i32 } else { 0i32 }
 
 {-
     Owned runtime handle to a dynamically loaded shared library.
-    Automatically closes the handle on `Drop`.
+    Automatically closes the handle on `Drop`, and implements `OptionCase`
+    using the `0` null handle niche so `?DynamicLib` occupies 8 bytes.
 -}
 pub struct DynamicLib {
     handle: usize,
+}
+
+unsafe impl OptionCase for DynamicLib {
+    ^inline_always
+    pure fn option_case_is_some(*self) -> bool {
+        self.handle.* != 0usize
+    }
+
+    ^inline_always
+    unsafe fn option_case_null() -> Self {
+        DynamicLib { handle: 0usize }
+    }
 }
 
 impl Drop for DynamicLib {
@@ -416,7 +456,7 @@ impl DynamicLib {
                 inline if build.target.is_windows() {
                     unsafe { dl.open_windows(cpath.addr()) }
                 } else {
-                    unsafe { dl.dlopen(cpath.addr(), RTLD_NOW + RTLD_LOCAL) }
+                    unsafe { dl.dlopen(cpath.addr(), builtin.math.bit_or(RTLD_NOW, RTLD_LOCAL)) }
                 }
             },
         ) match {

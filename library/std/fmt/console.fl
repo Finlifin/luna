@@ -1,0 +1,320 @@
+use builtin.InfallibleErr;
+use builtin.fmt.ByteWriter;
+use io.errors.IoErr;
+use io.writer.write_all_raw_handle;
+use mem.allocator.{DefaultAllocator, Id}
+use string.string.String;
+use sys;
+
+{-
+    Zero-`IoErr` Default Console Protocol & `#Console` Algebraic Effect (`std.fmt.console`).
+
+    Isomorphic to `std.mem.DefaultAllocator` / `DecideAllocErr` / `deliver_alloc`:
+    - `ConsoleSink`: abstract console sink accepting whole buffered byte slices for
+      `stdout` and `stderr` (so formatted lines flush in a single syscall).
+    - `SystemConsole` (`DefaultConsole` / `DefaultConsole.default`): zero-sized
+      default OS stdout/stderr sink whose `IoErr` is eliminated at compile time
+      via `DecideConsoleErr(DefaultConsole.default, IoErr) == []`.
+    - Custom `ConsoleSink` instances retain `!C.Err` via `DecideConsoleErr(console, C.Err)`,
+      while `try_print*` / `try_eprint*` always expose `!C.Err` explicitly.
+    - `Console` algebraic effect: enables zero-boilerplate interception of
+      formatted stdout/stderr output in tests and pure application logic.
+-}
+pub trait ConsoleSink where .Err: Type = IoErr {
+    spec fn sink_state_view(*self) -> MemoryView {
+        self
+    }
+
+    fn write_stdout(*self, bytes: Slice<u8>) -> !Err void;
+    fn write_stderr(*self, bytes: Slice<u8>) -> !Err void;
+}
+
+const SYSTEM_CONSOLE_GLOBAL: SystemConsole = SystemConsole {}
+
+pub struct SystemConsole {}
+
+impl SystemConsole {
+    pub const default: *SystemConsole = SYSTEM_CONSOLE_GLOBAL.ref;
+}
+
+derive Clone, Copy for SystemConsole;
+
+pub typealias DefaultConsole = SystemConsole;
+
+impl ConsoleSink for SystemConsole {
+    spec fn sink_state_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn write_stdout(*self, bytes: Slice<u8>) -> !IoErr void {
+        return while bytes.is_empty();
+        unsafe { write_all_raw_handle(sys.stdout_handle(), bytes.as_addr(), bytes.len()) }
+    }
+
+    fn write_stderr(*self, bytes: Slice<u8>) -> !IoErr void {
+        return while bytes.is_empty();
+        unsafe { write_all_raw_handle(sys.stderr_handle(), bytes.as_addr(), bytes.len()) }
+    }
+}
+
+pub pure comptime fn is_default_console(quote console: lift Type.vars.Any) -> bool {
+    Id<console> == Id<DefaultConsole.default>
+}
+
+pub pure comptime fn DecideConsoleErr(quote console: lift Type.vars.Any, E: Type) -> meta.List<Type> {
+    if Id<console> == Id<DefaultConsole.default> { [] } else { [E] }
+}
+
+pub fn deliver_console(result: !E T) -> &result !DecideConsoleErr(console, E) T
+where
+    quote console: lift Type.vars.Any,
+    E: Type,
+    T: Type,
+    outcomes empty_effect(),
+{
+    inline if Id<console> == Id<DefaultConsole.default> {
+        result match {
+            value! => value,
+            error _ => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
+}
+
+{-
+    Stack-buffered 1024-byte `ByteWriter` forwarding complete lines to a
+    `ConsoleSink` in a single `write_stdout` / `write_stderr` call (one OS
+    syscall for typical lines up to 1 KiB).
+-}
+const CONSOLE_STACK_BUF_CAP: usize = 1024usize;
+
+pub struct ConsoleLineWriter
+where
+    .C: Type = DefaultConsole,
+    .E: Type = IoErr,
+    requires C :- ConsoleSink<.Err = E>,
+    quote .console: lift *C = DefaultConsole.default,
+{
+    buf: Array<u8, 1024>,
+    len: usize,
+    is_stderr: bool,
+}
+
+impl ConsoleLineWriter<.C = C, .E = E, .console = console>
+where
+    C: Type,
+    E: Type,
+    requires C :- ConsoleSink<.Err = E>,
+    quote console: lift *C,
+{
+    pub fn stdout() -> Self {
+        ConsoleLineWriter<.C = C, .E = E, .console = console> { buf: unsafe { builtin.mem.zeroed(Array<u8, 1024>) }, len: 0usize, is_stderr: false }
+    }
+
+    pub fn stderr() -> Self {
+        ConsoleLineWriter<.C = C, .E = E, .console = console> { buf: unsafe { builtin.mem.zeroed(Array<u8, 1024>) }, len: 0usize, is_stderr: true }
+    }
+
+    fn emit_slice(*self, slice: Slice<u8>) -> !E void {
+        return while slice.is_empty();
+        if self.is_stderr.* { console.write_stderr(slice) } else { console.write_stdout(slice) }
+    }
+
+    pub fn flush(*self) -> !E void {
+        let cur = self.len.*;
+        return while cur == 0usize;
+        self.len.* = 0usize;
+        let base = unsafe { builtin.mem.ptr_addr(self.buf) }
+        let slice = unsafe { Slice<u8>.from_raw_parts(base, cur) }
+        self.emit_slice(slice)
+    }
+}
+
+impl ByteWriter for ConsoleLineWriter<.C = C, .E = E, .console = console>
+where
+    C: Type,
+    E: Type,
+    requires C :- ConsoleSink<.Err = E>,
+    quote console: lift *C,
+{
+    assoc Err: Type = E;
+
+    fn write_byte(*self, byte: u8) -> !E void {
+        if self.len.* >= CONSOLE_STACK_BUF_CAP {
+            self.flush()!;
+        }
+        let cur = self.len.*;
+        let base = unsafe { builtin.mem.ptr_addr(self.buf) }
+        unsafe {
+            builtin.mem.raw_write(base +% cur, byte);
+        }
+        self.len.* = cur + 1usize;
+    }
+
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !E void {
+        return while len == 0usize;
+        let cur = self.len.*;
+        if len <= CONSOLE_STACK_BUF_CAP - cur {
+            let base = builtin.mem.ptr_addr(self.buf);
+            builtin.mem.copy_bytes_nonoverlapping(base +% cur, src, len);
+            self.len.* = cur + len;
+            return;
+        }
+        if cur > 0usize {
+            self.flush()!;
+        }
+        if len >= CONSOLE_STACK_BUF_CAP {
+            let direct = Slice<u8>.from_raw_parts(src, len);
+            return self.emit_slice(direct);
+        }
+        let base = builtin.mem.ptr_addr(self.buf);
+        builtin.mem.copy_bytes_nonoverlapping(base, src, len);
+        self.len.* = len;
+    }
+
+    fn write_str(*self, text: str) -> !E void {
+        let len = text.len();
+        return while len == 0usize;
+        let src = unsafe { builtin.mem.ptr_addr(text.ptr()) }
+        unsafe { self.write_raw_bytes(src, len) }
+    }
+}
+
+-- ============================================================================
+-- `#Console` Algebraic Effect
+-- ============================================================================
+
+{-
+    Algebraic console output effect enabling deterministic capture and
+    interception of formatted stdout/stderr output without OS I/O coupling.
+-}
+pub effect enum Console {
+    write_stdout(text: str) -> void,
+    write_stderr(text: str) -> void,
+}
+
+{-
+    Stack-first UTF-8 staging buffer (1024-byte stack fast path, spilling to
+    default-allocator `String` only for lines exceeding 1 KiB) used to deliver
+    each `#Console` operation as a single complete UTF-8 string.
+-}
+pub struct ConsoleCaptureBuf {
+    stack: Array<u8, 1024>,
+    stack_len: usize,
+    spill: String,
+    spilled: bool,
+}
+
+impl ConsoleCaptureBuf {
+    pub fn new() -> Self {
+        ConsoleCaptureBuf { stack: unsafe { builtin.mem.zeroed(Array<u8, 1024>) }, stack_len: 0usize, spill: String.new(), spilled: false }
+    }
+
+    fn ensure_spilled(*self) {
+        return while self.spilled.*;
+        let cur = self.stack_len.*;
+        if cur > 0usize {
+            let base = unsafe { builtin.mem.ptr_addr(self.stack) }
+            let slice = unsafe { Slice<u8>.from_raw_parts(base, cur) }
+            self.spill.push_str(unsafe { builtin.text.from_utf8_unchecked(slice.ref) });
+        }
+        self.stack_len.* = 0usize;
+        self.spilled.* = true;
+    }
+
+    pub fn as_str(*self) -> &self str {
+        if self.spilled.* {
+            return self.spill.as_str();
+        }
+        let cur = self.stack_len.*;
+        return "" while cur == 0usize;
+        let base = unsafe { builtin.mem.ptr_addr(self.stack) }
+        unsafe { builtin.mem.borrow_str(self.stack, base, cur) }
+    }
+}
+
+impl ByteWriter for ConsoleCaptureBuf {
+    assoc Err: Type = InfallibleErr;
+
+    fn write_byte(*self, byte: u8) -> !InfallibleErr void {
+        if byte >= 0x80u8 {
+            return self.write_str("\x{FFFD}");
+        }
+        if self.spilled.* {
+            let _ = self.spill.write_byte(byte);
+            return;
+        }
+        let cur = self.stack_len.*;
+        if cur < CONSOLE_STACK_BUF_CAP {
+            let base = unsafe { builtin.mem.ptr_addr(self.stack) }
+            unsafe {
+                builtin.mem.raw_write(base +% cur, byte);
+            }
+            self.stack_len.* = cur + 1usize;
+            return;
+        }
+        self.ensure_spilled();
+        let _ = self.spill.write_byte(byte);
+    }
+
+    fn write_char(*self, ch: char) -> !InfallibleErr void {
+        if self.spilled.* {
+            self.spill.push_char(ch);
+            return;
+        }
+        let cur = self.stack_len.*;
+        if cur + 4usize <= CONSOLE_STACK_BUF_CAP {
+            let base = unsafe { builtin.mem.ptr_addr(self.stack) }
+            let written = unsafe { text.utf8.encode_utf8_raw(builtin.mem.raw_ptr(u8, base +% cur), ch'bitvec.as(u32)) }
+            self.stack_len.* = cur + written;
+            return;
+        }
+        self.ensure_spilled();
+        self.spill.push_char(ch);
+    }
+
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !InfallibleErr void {
+        return while len == 0usize;
+        if self.spilled.* {
+            let _ = self.spill.write_raw_bytes(src, len);
+            return;
+        }
+        let cur = self.stack_len.*;
+        if len <= CONSOLE_STACK_BUF_CAP - cur {
+            let base = builtin.mem.ptr_addr(self.stack);
+            builtin.mem.copy_bytes_nonoverlapping(base +% cur, src, len);
+            self.stack_len.* = cur + len;
+            return;
+        }
+        self.ensure_spilled();
+        let _ = self.spill.write_raw_bytes(src, len);
+    }
+
+    fn write_str(*self, text: str) -> !InfallibleErr void {
+        let len = text.len();
+        return while len == 0usize;
+        let src = unsafe { builtin.mem.ptr_addr(text.ptr()) }
+        unsafe { self.write_raw_bytes(src, len) }
+    }
+}
+
+{- Handles `#Console` operations by writing to `DefaultConsole.default` (`SystemConsole`). -}
+pub fn with_system_console(lambda body: %c fn() -> #Console R) -> R where R: Type, c: Type.vars.Closure {
+    body()# {
+        Console.write_stdout(text) => {
+            let len = text.len();
+            if len > 0usize {
+                let slice = unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(text.ptr()), len) }
+                deliver_console<DefaultConsole.default>(DefaultConsole.default.write_stdout(slice));
+            }
+        },
+        Console.write_stderr(text) => {
+            let len = text.len();
+            if len > 0usize {
+                let slice = unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(text.ptr()), len) }
+                deliver_console<DefaultConsole.default>(DefaultConsole.default.write_stderr(slice));
+            }
+        },
+    }
+}

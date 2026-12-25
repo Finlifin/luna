@@ -1,3 +1,17 @@
 pub mod c;
 
-pub use c_str.{CStr, CString, FromBytesWithNulErr, NulErr, with_cstr}
+pub use c_str.{
+    CStr,
+    CString,
+    FromBytesWithNulErr,
+    NulErr,
+    escape_c_bytes,
+    escape_c_bytes_into,
+    escape_c_str,
+    try_escape_c_bytes,
+    try_escape_c_str,
+    try_with_c_ptr,
+    try_with_cstr,
+    with_c_ptr,
+    with_cstr,
+}
