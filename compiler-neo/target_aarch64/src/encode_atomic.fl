@@ -489,4 +489,65 @@ where
             self.try_mov_reg(RegWidth.w64, dst.as_zr(), target.as_zr())!;
         }
     }
+
+    -- FlowIR `cmpxchg`/`cmpxchg_weak` contract:
+    --   `exp_val = *exp_ptr; old = CAS(*ptr, exp_val, desired); *exp_ptr = old; dst = (old == exp_val)`
+    -- 100% alias-safe even when `dst` aliases `ptr`, `exp_ptr`, or `desired`.
+    pub fn try_atomic_cmpxchg_flow(
+        *self,
+        sz: AtomicSize,
+        order: AtomicOrder,
+        features: IsaFeatureMask,
+        dst: Gpr64,
+        ptr: GprOrSp,
+        exp_ptr: Gpr64,
+        desired: Gpr64,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let width_b: u32 = sz match {
+            .b8 => 1u32,
+            .h16 => 2u32,
+            .w32 => 4u32,
+            .x64 => 8u32,
+        }
+        let w = if sz == .x64 { RegWidth.w64 } else { RegWidth.w32 }
+        -- x16 = zero-extended expected value loaded from `[exp_ptr]`.
+        self.try_ldr_any_off(width_b, Gpr64.x16, exp_ptr.as_sp(), 0i32)!;
+        if features.lse {
+            self.try_mov_reg(RegWidth.w64, Gpr64.x17.as_zr(), Gpr64.x16.as_zr())!;
+            self.try_lse_cas(sz, order, Gpr64.x17.as_zr(), desired.as_zr(), ptr)!;
+            self.try_str_any_off(width_b, Gpr64.x17.as_zr(), exp_ptr.as_sp(), 0i32)!;
+            self.try_cmp_reg(w, Gpr64.x17.as_zr(), Gpr64.x16.as_zr())!;
+            self.try_cset(RegWidth.w64, dst.as_zr(), regs.CondCode.eq)!;
+            return;
+        }
+        -- Tight LL/SC CAS loop (zero intervening memory accesses in exclusive window):
+        --   0: ld(a)xr x17, [ptr]
+        --   4: cmp x17/w17, x16/w16
+        --   8: b.ne +20 (to .fail @ 28; x17 still holds old_val!)
+        --  12: st(l)xr w17, desired, [ptr]
+        --  16: cbnz w17, -16 (to 0)
+        --  20: movz dst, #1
+        --  24: b +12 (to .done @ 36; [exp_ptr] already holds exp_val == old_val)
+        --  28: str(b/h/w/x) x17, [exp_ptr]
+        --  32: movz dst, #0
+        --  36: .done
+        let fail_lbl = self.try_alloc_label()!;
+        let done_lbl = self.try_alloc_label()!;
+        let loop_lbl = self.try_alloc_label()!;
+        self.bind_label(loop_lbl)!;
+        self.try_ldxr(sz, order.has_acquire(), Gpr64.x17.as_zr(), ptr)!;
+        self.try_cmp_reg(w, Gpr64.x17.as_zr(), Gpr64.x16.as_zr())!;
+        self.try_b_cond_label(regs.CondCode.ne, fail_lbl)!;
+        self.try_stxr(sz, order.has_release(), Gpr64.x17, desired.as_zr(), ptr)!;
+        self.try_cbnz_label(RegWidth.w32, Gpr64.x17.as_zr(), loop_lbl)!;
+        self.try_movz(RegWidth.w64, dst.as_zr(), 1u16, 0u8)!;
+        self.try_b_label(done_lbl)!;
+        self.bind_label(fail_lbl)!;
+        self.try_str_any_off(width_b, Gpr64.x17.as_zr(), exp_ptr.as_sp(), 0i32)!;
+        self.try_movz(RegWidth.w64, dst.as_zr(), 0u16, 0u8)!;
+        self.bind_label(done_lbl)!;
+    }
 }

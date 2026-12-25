@@ -345,6 +345,7 @@ where
                 products,
                 entry_sym,
                 uses_capturing_continuations,
+                .opts = opts,
             ),
         _ => Vec<PulledRtSummary>.new(),
     }

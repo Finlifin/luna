@@ -75,18 +75,18 @@ pub fn aarch64_post_ra_desc(raw_op: u16) -> SchedInstDesc {
             uops: 1u8,
             port_mask: ARM64_PIPE_FP_SIMD,
         },
-        .fmov_vv128 or .neon_bin or .neon_un or .neon_splat => SchedInstDesc {
+        .fmov_vv128 or .neon_bin or .neon_un or .neon_splat or .neon_select => SchedInstDesc {
             latency: 2u8,
             uops: 1u8,
             port_mask: ARM64_PIPE_FP_SIMD,
         },
-        .neon_extract or .neon_reduce or .popcnt_r64 => SchedInstDesc {
+        .neon_extract or .neon_reduce or .byte_scan or .popcnt_r64 => SchedInstDesc {
             latency: 4u8,
             uops: 2u8,
             port_mask: ARM64_PIPE_FP_SIMD,
         },
         -- Branches & Calls
-        .b or .b_cond or .cbz or .cbnz or .b_sym or .ret => SchedInstDesc {
+        .b or .b_cond or .cbz or .cbnz or .b_sym or .br_tail or .ret => SchedInstDesc {
             latency: 1u8,
             uops: 1u8,
             port_mask: ARM64_PIPE_BRANCH,

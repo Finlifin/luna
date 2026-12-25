@@ -1,0 +1,381 @@
+{-
+    `luna_driver.native_rt_compile` — Demand-driven compilation of pure-Flurry `flurry_rt`
+    source modules (`soft_arith` / `flurry_int128` and IEEE-754 `soft_math`) directly through
+    the active AArch64 target backend (`Track-1 TPDE` or `Track-2 max-opt`) into
+    `EntryRole.rt_primitive` CGUs with zero `libm` and zero `libcompiler_rt` dependencies.
+-}
+use flurry_rt.{FLURRY_RT_SOFT_ARITH_SRC, FLURRY_RT_SOFT_MATH_SRC}
+use luna_base.{CompilerDiag, DeclId, SymId, TargetSpec}
+use luna_fcu.Fcu;
+use luna_pipeline.{AtomicCguSet, CguFactsTable, CguProduct, EntryRole}
+use native_pipeline_codegen.compile_aarch64_products;
+use native_pipeline_lower.lower_all_units;
+use native_rt.{PulledRtSummary, RtSymIndex, intern_rt_sym, rt_pull_separated, str_has_prefix}
+use requests.{BackendKind, DriverErr, SemanticRequest, SessionOptions}
+use source_map.SourceMap;
+use std.prelude.*;
+use vfs_kit.Vfs;
+
+const SOFT_ARITH_SYMS: Array<str, 9usize> =
+    [
+        "flurry_int128",
+        "__udivti3",
+        "__divti3",
+        "__umodti3",
+        "__modti3",
+        "flurry_udivti3",
+        "flurry_sdivti3",
+        "flurry_umodti3",
+        "flurry_smodti3",
+    ];
+
+const SOFT_MATH_SYMS: Array<str, 40usize> =
+    [
+        "flurry_f32_sin",
+        "flurry_f64_sin",
+        "flurry_f32_cos",
+        "flurry_f64_cos",
+        "flurry_f32_tan",
+        "flurry_f64_tan",
+        "flurry_f32_atan",
+        "flurry_f64_atan",
+        "flurry_f32_atan2",
+        "flurry_f64_atan2",
+        "flurry_f32_exp",
+        "flurry_f64_exp",
+        "flurry_f32_exp2",
+        "flurry_f64_exp2",
+        "flurry_f32_log",
+        "flurry_f64_log",
+        "flurry_f32_log2",
+        "flurry_f64_log2",
+        "flurry_f32_log10",
+        "flurry_f64_log10",
+        "flurry_f32_pow",
+        "flurry_f64_pow",
+        "flurry_f32_cbrt",
+        "flurry_f64_cbrt",
+        "flurry_f32_fma",
+        "flurry_f64_fma",
+        "flurry_f32_hypot",
+        "flurry_f64_hypot",
+        "flurry_f32_fmod",
+        "flurry_f64_fmod",
+        "flurry_f32_floor",
+        "flurry_f64_floor",
+        "flurry_f32_ceil",
+        "flurry_f64_ceil",
+        "flurry_f32_trunc",
+        "flurry_f64_trunc",
+        "flurry_f32_round",
+        "flurry_f64_round",
+        "flurry_f32_sqrt",
+        "flurry_f64_sqrt",
+    ];
+
+fn needs_any_sym_in(fc: *Fcu, rt_idx: *RtSymIndex, names: Slice<str>) -> bool {
+    for i in 0usize..names.len() {
+        if fc.strings.lookup(names[i].*) is sym? do {
+            return true while rt_idx.needs(sym);
+        }
+    }
+    false
+}
+
+fn remap_rt_sym(
+    dst_fc: *Fcu,
+    src_fc: *Fcu,
+    src_sym: SymId,
+    rodata_prefix: str,
+) -> !DriverErr SymId {
+    let raw = src_fc.strings.get(src_sym).unwrap_or("");
+    if
+        str_has_prefix(raw, "__flurry_rodata_")
+            or str_has_prefix(raw, "__flurry_static_")
+            or str_has_prefix(raw, "__flurry_const_")
+    {
+        let prefixed = std.fmt.format("{}{}", rodata_prefix, raw);
+        return intern_rt_sym(dst_fc, prefixed.as_str());
+    }
+    intern_rt_sym(dst_fc, raw)
+}
+
+fn compile_pure_flurry_rt_source_aarch64(
+    caller_fc: *Fcu,
+    vfs_path: str,
+    source_text: str,
+    opts: SessionOptions,
+) -> !DriverErr Tuple<Fcu, Vec<CguProduct>> {
+    var vfs = Vfs.new();
+    let full = project.absolute(vfs_path)!;
+    vfs.ref.set_text(full.as_str(), source_text)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
+    var rt_opts = opts;
+    rt_opts.no_cache = true;
+    rt_opts.no_sysroot = true;
+    rt_opts.jobs = 1u16;
+    rt_opts.target = TargetSpec.aarch64_linux_gnu();
+    let backend = if opts.backend == .tpde { BackendKind.tpde } else { BackendKind.max_opt }
+    rt_opts.backend = backend;
+
+    var rt_fc = Fcu.new(rt_opts.target);
+    var sources = SourceMap.new();
+    var diags = Vec<CompilerDiag>.new();
+    let req = SemanticRequest { path: full.as_str(), sysroot: "" }
+    let proj =
+        project
+            .read_project(
+                req,
+                rt_opts,
+                sources.ref,
+                rt_fc.ref.strings,
+                .vfs = vfs.ref,
+                .diagnostics = diags.ref,
+            )! {
+                e => {
+                    let first = if diags.is_empty() { "" } else { diags[0usize].message.as_str() }
+                    let detail = std.fmt.format("{} read_project err={} ({} diags): {}", vfs_path, e'tag_name, diags.len(), first);
+                    return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT read", detail.as_str());
+                },
+            };
+    if frontend.has_errors(diags.ref) {
+        let first = diags[0usize].message.as_str();
+        let detail = std.fmt.format("{} ({} diags): {}", vfs_path, diags.len(), first);
+        return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT read", detail.as_str());
+    }
+
+    var bindings = codegen.Bindings {}
+    var origins = Vec<luna_resolve.ExpansionRecord>.new();
+    let _ =
+        semantic
+            .compile(
+                rt_fc.ref,
+                proj.ref,
+                sources.ref,
+                diags.ref,
+                1u16,
+                1_000_000u64,
+                "",
+                false,
+                bindings.ref,
+                origins.ref,
+            )! {
+                e => {
+                    let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
+                    let first = if not diags.is_empty() {
+                        diags[0usize].message.as_str()
+                    } else if not rt_diags.is_empty() {
+                        rt_diags[0usize].message.as_str()
+                    } else {
+                        ""
+                    }
+                    let detail = std.fmt.format("{} semantic err={} ({}/{} diags): {}", vfs_path, e'tag_name, diags.len(), rt_diags.len(), first);
+                    return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT compile", detail.as_str());
+                },
+            };
+    if frontend.has_errors(diags.ref) {
+        let first = diags[0usize].message.as_str();
+        let detail = std.fmt.format("{} ({} diags): {}", vfs_path, diags.len(), first);
+        return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT compile", detail.as_str());
+    }
+
+    var atom_set = AtomicCguSet.new();
+    var session =
+        lower_all_units<
+            rt_fc.ref>(proj.primary, null, null, backend, rt_opts, bindings.ref, atom_set.ref)! {
+                e => {
+                    let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
+                    let first = if rt_diags.is_empty() { "" } else { rt_diags[0usize].message.as_str() }
+                    let detail = std.fmt.format("{} lower err={} ({} diags): {}", vfs_path, e'tag_name, rt_diags.len(), first);
+                    return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT lower", detail.as_str());
+                },
+            };
+    var facts = CguFactsTable.new();
+    let prods =
+        compile_aarch64_products(
+            rt_fc.ref,
+            session.ref,
+            atom_set.ref,
+            facts.ref,
+            backend,
+            rt_opts,
+            null,
+            .skip_rt_pull = true,
+        )! {
+            e => {
+                let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
+                let first = if rt_diags.is_empty() { "" } else { rt_diags[0usize].message.as_str() }
+                let detail = std.fmt.format("{} codegen err={} ({} diags): {}", vfs_path, e'tag_name, rt_diags.len(), first);
+                return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT codegen", detail.as_str());
+            },
+        };
+    (rt_fc, prods)
+}
+
+fn splice_reachable_rt_products(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    pulled: *Vec<PulledRtSummary>,
+    rt_idx: *RtSymIndex,
+    rt_fc: *Fcu,
+    rt_products: *Vec<CguProduct>,
+    rodata_prefix: str,
+    decl_base: u32,
+) -> !DriverErr void
+where
+    requires rt_pull_separated(fc, products, pulled, rt_idx),
+{
+    let n = rt_products.len();
+    return while n == 0usize;
+
+    -- Remap all symbols in the compiled RT products into `fc.strings` first so reachability
+    -- matching works directly on canonical `SymId`s.
+    for i in 0usize..n {
+        let p = rt_products[i];
+        for si in 0usize..p.header.section_names.len() {
+            let old_s = p.header.section_names.get(si).unwrap();
+            let new_s = intern_rt_sym(fc, rt_fc.strings.get(old_s).unwrap_or(".text"))!;
+            p.header.section_names.set(si, new_s);
+        }
+        for ei in 0usize..p.header.exports.len() {
+            var ex = p.header.exports.get(ei).unwrap();
+            ex.name = remap_rt_sym(fc, rt_fc, ex.name, rodata_prefix)!;
+            p.header.exports.set(ei, ex);
+        }
+        for ii in 0usize..p.header.imports.len() {
+            var imp = p.header.imports.get(ii).unwrap();
+            imp.symbol = remap_rt_sym(fc, rt_fc, imp.symbol, rodata_prefix)!;
+            p.header.imports.set(ii, imp);
+        }
+    }
+
+    -- Compute exact transitive reachability from unresolved imports in `rt_idx`.
+    var keep = Vec<bool>.with_capacity(n);
+    for i in 0usize..n {
+        let p = rt_products[i];
+        var needed = false;
+        for ei in 0usize..p.header.exports.len() {
+            if rt_idx.needs(p.header.exports.get(ei).unwrap().name) {
+                needed = true;
+                break;
+            }
+        }
+        keep.push(needed);
+    }
+
+    var changed = true;
+    while changed {
+        changed = false;
+        for i in 0usize..n {
+            continue while not keep.get(i).unwrap();
+            let p = rt_products[i];
+            for ii in 0usize..p.header.imports.len() {
+                let want = p.header.imports.get(ii).unwrap().symbol;
+                continue while rt_idx.has_exported(want);
+                for j in 0usize..n {
+                    continue while keep.get(j).unwrap();
+                    let cand = rt_products[j];
+                    var provides = false;
+                    for ei in 0usize..cand.header.exports.len() {
+                        if cand.header.exports.get(ei).unwrap().name == want {
+                            provides = true;
+                            break;
+                        }
+                    }
+                    if provides {
+                        keep.set(j, true);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    -- Splice kept products in reverse pop order (preserving original order via reverse first).
+    rt_products.reverse();
+    keep.reverse();
+    var kept_serial = 0u32;
+    while rt_products.pop() is prod? do {
+        let should_keep = keep.pop().unwrap_or(false);
+        continue while not should_keep;
+        var p = prod;
+        var already_exported = false;
+        if not p.header.exports.is_empty() {
+            already_exported = rt_idx.has_exported(p.header.exports.get(0usize).unwrap().name);
+        }
+        continue while already_exported;
+
+        var key = p.header.key;
+        key.role = EntryRole.rt_primitive;
+        key.physical.decl = DeclId.new(decl_base + kept_serial).unwrap();
+        p.header.key = key;
+        kept_serial += 1u32;
+
+        let frame_bytes = p.header.ipra.actual_frame_bytes;
+        let primary_sym = if not p.header.exports.is_empty() {
+            p.header.exports.get(0usize).unwrap().name
+        } else {
+            SymId.empty
+        }
+        rt_idx.record_product(p.ref);
+        products.push(p);
+        if primary_sym != SymId.empty {
+            pulled.push(PulledRtSummary { sym: primary_sym, frame_bytes: frame_bytes });
+        }
+    }
+}
+
+fn pull_pure_flurry_rt_cgus_aarch64(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    pulled: *Vec<PulledRtSummary>,
+    rt_idx: *RtSymIndex,
+    opts: SessionOptions,
+) -> !DriverErr void
+where
+    requires rt_pull_separated(fc, products, pulled, rt_idx),
+{
+    let arith_syms = SOFT_ARITH_SYMS;
+    if needs_any_sym_in(fc, rt_idx, arith_syms.as_slice()) {
+        var (rt_fc, rt_prods) =
+            compile_pure_flurry_rt_source_aarch64(
+                fc,
+                "/tmp/__flurry_rt_soft_arith_aarch64.fl",
+                FLURRY_RT_SOFT_ARITH_SRC,
+                opts,
+            )!;
+        splice_reachable_rt_products(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            rt_fc.ref,
+            rt_prods.ref,
+            "__flurry_rt_arith_",
+            0x7FFF_E000u32,
+        )!;
+    }
+
+    let math_syms = SOFT_MATH_SYMS;
+    if needs_any_sym_in(fc, rt_idx, math_syms.as_slice()) {
+        var (rt_fc, rt_prods) =
+            compile_pure_flurry_rt_source_aarch64(
+                fc,
+                "/tmp/__flurry_rt_soft_math_aarch64.fl",
+                FLURRY_RT_SOFT_MATH_SRC,
+                opts,
+            )!;
+        splice_reachable_rt_products(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            rt_fc.ref,
+            rt_prods.ref,
+            "__flurry_rt_math_",
+            0x7FFF_E800u32,
+        )!;
+    }
+}

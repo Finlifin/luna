@@ -4409,14 +4409,18 @@ fn optimize_flow_midend(
             bounds_hoisted: _hoist.bounds_guards_hoisted,
             invariants: _hoist.total_hoisted(),
         }
-        if active_features.avx2 {
+        if active_features.avx2 or target.arch == .aarch64 {
             let flow_feats = FlowIsaMask { bits: active_features.bits() }
             let vec_cfg = VectorizeConfig.for_target(target, flow_feats);
-            let _scan = auto_vectorize_scan_loops(graph)! {
-                e => {
-                    let dmsg = std.fmt.format("auto_vectorize_scan_loops failed: {}", e'tag_name);
-                    return error fail_midend(fc, decl, "max-opt scan_vec", dmsg.as_str());
-                },
+            var scan_lifted = 0u32;
+            if active_features.avx2 {
+                let _scan = auto_vectorize_scan_loops(graph)! {
+                    e => {
+                        let dmsg = std.fmt.format("auto_vectorize_scan_loops failed: {}", e'tag_name);
+                        return error fail_midend(fc, decl, "max-opt scan_vec", dmsg.as_str());
+                    },
+                }
+                scan_lifted = _scan.scan_loops_lifted;
             }
             let _vloop = auto_vectorize_loops(graph, .config = vec_cfg)! {
                 e => {
@@ -4424,7 +4428,11 @@ fn optimize_flow_midend(
                     return error fail_midend(fc, decl, "max-opt loop_vec", dmsg.as_str());
                 },
             }
-            let _slp = slp_vectorize_graph(graph, .config = SlpConfig.DEFAULT)! {
+            let slp_cfg = SlpConfig {
+                max_tree_depth: SlpConfig.DEFAULT.max_tree_depth,
+                prefer_width_bytes: vec_cfg.width_bytes,
+            }
+            let _slp = slp_vectorize_graph(graph, .config = slp_cfg)! {
                 e => {
                     let dmsg = std.fmt.format("slp_vectorize_graph failed: {}", e'tag_name);
                     return error fail_midend(fc, decl, "max-opt slp_vec", dmsg.as_str());
@@ -4432,7 +4440,7 @@ fn optimize_flow_midend(
             }
             counters.slp = _slp.bundles_emitted;
             counters.loops = _vloop.loops_vectorized;
-            counters.scans = _scan.scan_loops_lifted;
+            counters.scans = scan_lifted;
             counters.scanned = _vloop.loops_scanned;
             counters.not_counted = _vloop.skipped_not_counted;
             counters.unsupported = _vloop.skipped_unsupported_op;

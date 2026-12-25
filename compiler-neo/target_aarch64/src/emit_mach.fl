@@ -191,6 +191,14 @@ where
             }
         }
     }
+    if src.as_remat() is imm32? do {
+        if dst.as_reg() is dp? do {
+            if preg_to_gpr(dp) is dr? do {
+                code.try_mov_imm64(dr, imm32.as(u64))!;
+                return;
+            }
+        }
+    }
 
     let src_reg = src.as_reg();
     let dst_reg = dst.as_reg();
@@ -335,6 +343,35 @@ where
     }
 }
 
+fn try_emit_epilogue_teardown(
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    gp_list: Slice<Gpr64>,
+    vec_list: Slice<Vec128>,
+    total: u32,
+) -> ![AllocErr, Aarch64CodegenErr] void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    return while total == 0u32;
+    try_emit_mach_callee_saves(code, gp_list, vec_list, true)!;
+    if total <= 504u32 {
+        map_enc(
+            code.try_ldp_gp(
+                RegWidth.w64,
+                Gpr64.fp.as_zr(),
+                Gpr64.lr.as_zr(),
+                GprOrSp.sp,
+                total.as(i32),
+                .mode = PairAddrMode.post_index,
+            ),
+        )!;
+    } else {
+        map_enc(code.try_ldp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
+        map_enc(code.try_add_sp_imm(total))!;
+    }
+}
+
 fn try_emit_mach_inst(
     func: *MachFunc<.A = FA, .allocator = fa>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
@@ -345,6 +382,8 @@ fn try_emit_mach_inst(
     epilogue_label: LabelId,
     features: IsaFeatureMask,
     total_frame_bytes: u32,
+    saved_gprs: Slice<Gpr64>,
+    saved_vecs: Slice<Vec128>,
 ) -> ![AllocErr, Aarch64CodegenErr] void
 where
     FA :- Allocator,
@@ -429,6 +468,9 @@ where
                 map_enc(code.try_b_cond_imm(trap_cc.invert(), 8i32))!;
                 code.try_brk(1u16)!;
             }
+            if not is_64 and is_signed {
+                map_enc(code.try_sxtw(d.as_zr(), d.as_zr()))!;
+            }
         },
         .mul_rr64 => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
@@ -447,6 +489,24 @@ where
             let l = resolve_op_gpr(func, ops[1usize].*)!;
             let r = resolve_op_gpr(func, ops[2usize].*)!;
             code.try_umulh(d.as_zr(), l.as_zr(), r.as_zr())!;
+        },
+        .smulh_rr32 => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let l = resolve_op_gpr(func, ops[1usize].*)!;
+            let r = resolve_op_gpr(func, ops[2usize].*)!;
+            map_enc(code.try_sxtw(Gpr64.x16.as_zr(), l.as_zr()))!;
+            map_enc(code.try_sxtw(Gpr64.x17.as_zr(), r.as_zr()))!;
+            code.try_mul(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+            map_enc(code.try_asr_imm(RegWidth.w64, d.as_zr(), d.as_zr(), 32u8))!;
+        },
+        .umulh_rr32 => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let l = resolve_op_gpr(func, ops[1usize].*)!;
+            let r = resolve_op_gpr(func, ops[2usize].*)!;
+            code.try_mov_reg(RegWidth.w32, Gpr64.x16.as_zr(), l.as_zr())!;
+            code.try_mov_reg(RegWidth.w32, Gpr64.x17.as_zr(), r.as_zr())!;
+            code.try_mul(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+            map_enc(code.try_lsr_imm(RegWidth.w64, d.as_zr(), d.as_zr(), 32u8))!;
         },
         .sdiv_rr64 => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
@@ -576,6 +636,79 @@ where
             let lsb = ops[2usize].*.payload.as(u8);
             let w = ops[3usize].*.payload.as(u8);
             map_enc(code.try_ubfx(RegWidth.w64, d.as_zr(), s.as_zr(), lsb, w))!;
+        },
+        .bit_concat => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let hi = resolve_op_gpr(func, ops[1usize].*)!;
+            let lo = resolve_op_gpr(func, ops[2usize].*)!;
+            let lo_bits = ops[3usize].*.payload.min(63u32).as(u8);
+            if lo_bits == 0u8 {
+                if d != hi { code.try_mov_reg(RegWidth.w64, d.as_zr(), hi.as_zr())!; }
+            } else {
+                map_enc(code.try_ubfx(RegWidth.w64, Gpr64.x16.as_zr(), lo.as_zr(), 0u8, lo_bits))!;
+                code.try_orr_reg(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr(), hi.as_zr(), .shift = ShiftType.lsl, .amount = lo_bits)!;
+            }
+        },
+        .bit_update => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let old_w = resolve_op_gpr(func, ops[1usize].*)!;
+            let ins_w = resolve_op_gpr(func, ops[2usize].*)!;
+            let start_bits = ops[3usize].*.payload.min(63u32);
+            let width_bits = ops[4usize].*.payload.min(64u32 - start_bits);
+            if width_bits == 0u32 {
+                if d != old_w { code.try_mov_reg(RegWidth.w64, d.as_zr(), old_w.as_zr())!; }
+            } else if width_bits >= 64u32 {
+                if d != ins_w { code.try_mov_reg(RegWidth.w64, d.as_zr(), ins_w.as_zr())!; }
+            } else {
+                let low_mask = 1u64.wrapping_shl(width_bits) - 1u64;
+                let field_mask = low_mask.wrapping_shl(start_bits);
+                map_enc(code.try_ubfx(RegWidth.w64, Gpr64.x17.as_zr(), ins_w.as_zr(), 0u8, width_bits.as(u8)))!;
+                code.try_mov_imm64(Gpr64.x16, field_mask)!;
+                code.try_bic_reg(RegWidth.w64, d.as_zr(), old_w.as_zr(), Gpr64.x16.as_zr())!;
+                code.try_orr_reg(RegWidth.w64, d.as_zr(), d.as_zr(), Gpr64.x17.as_zr(), .shift = ShiftType.lsl, .amount = start_bits.as(u8))!;
+            }
+        },
+        .bit_window_dyn => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let s = resolve_op_gpr(func, ops[1usize].*)!;
+            let lo = resolve_op_gpr(func, ops[2usize].*)!;
+            let hi = resolve_op_gpr(func, ops[3usize].*)!;
+            code.try_sub_reg(RegWidth.w64, Gpr64.x17.as_zr(), hi.as_zr(), lo.as_zr())!;
+            code.try_lsrv(RegWidth.w64, d.as_zr(), s.as_zr(), lo.as_zr())!;
+            let full_lbl = map_enc(code.try_alloc_label())!;
+            map_enc(code.try_cmp_imm(RegWidth.w64, Gpr64.x17.as_sp(), 64u16))!;
+            map_enc(code.try_b_cond_label(CondCode.hs, full_lbl))!;
+            code.try_movz(RegWidth.w64, Gpr64.x16.as_zr(), 1u16, 0u8)!;
+            code.try_lslv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+            map_enc(code.try_sub_imm(RegWidth.w64, Gpr64.x16.as_sp(), Gpr64.x16.as_sp(), 1u16, Shift12.lsl0))!;
+            code.try_and_reg(RegWidth.w64, d.as_zr(), d.as_zr(), Gpr64.x16.as_zr())!;
+            map_enc_only(code.bind_label(full_lbl))!;
+        },
+        .bit_bextr_rr64 => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let s = resolve_op_gpr(func, ops[1usize].*)!;
+            let c = resolve_op_gpr(func, ops[2usize].*)!;
+            let zero_lbl = map_enc(code.try_alloc_label())!;
+            let done_lbl = map_enc(code.try_alloc_label())!;
+            let end_lbl = map_enc(code.try_alloc_label())!;
+            map_enc(code.try_ubfx(RegWidth.w64, Gpr64.x16.as_zr(), c.as_zr(), 0u8, 8u8))!;
+            map_enc(code.try_ubfx(RegWidth.w64, Gpr64.x17.as_zr(), c.as_zr(), 8u8, 8u8))!;
+            map_enc(code.try_cmp_imm(RegWidth.w64, Gpr64.x16.as_sp(), 64u16))!;
+            map_enc(code.try_b_cond_label(CondCode.hs, zero_lbl))!;
+            map_enc(code.try_cbz_label(RegWidth.w64, Gpr64.x17.as_zr(), zero_lbl))!;
+            code.try_lsrv(RegWidth.w64, Gpr64.x16.as_zr(), s.as_zr(), Gpr64.x16.as_zr())!;
+            map_enc(code.try_cmp_imm(RegWidth.w64, Gpr64.x17.as_sp(), 64u16))!;
+            map_enc(code.try_b_cond_label(CondCode.hs, done_lbl))!;
+            code.try_neg_reg(RegWidth.w64, Gpr64.x17.as_zr(), Gpr64.x17.as_zr())!;
+            map_enc(code.try_add_imm(RegWidth.w64, Gpr64.x17.as_sp(), Gpr64.x17.as_sp(), 64u16, Shift12.lsl0))!;
+            code.try_lslv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+            code.try_lsrv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+            map_enc_only(code.bind_label(done_lbl))!;
+            code.try_mov_reg(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr())!;
+            map_enc(code.try_b_label(end_lbl))!;
+            map_enc_only(code.bind_label(zero_lbl))!;
+            code.try_movz(RegWidth.w64, d.as_zr(), 0u16, 0u8)!;
+            map_enc_only(code.bind_label(end_lbl))!;
         },
         .cmp_rr64 => {
             let l = resolve_op_gpr(func, ops[0usize].*)!;
@@ -720,6 +853,7 @@ where
             let s = resolve_op_gpr(func, ops[1usize].*)!;
             let conv = FlowScalarConvKind.from_code(ops[2usize].*.payload).unwrap_or(FlowScalarConvKind.identity);
             conv match {
+                .sext32 => map_enc(code.try_sxtw(d.as_zr(), s.as_zr()))!,
                 .f32_to_f64 => {
                     code.try_fmov_gp_to_fp(FloatWidth.f32, Vec128.v30, s.as_zr())!;
                     code.try_fcvt_s_to_d(Vec128.v30, Vec128.v30)!;
@@ -799,12 +933,14 @@ where
         .ldr_q => {
             let d = resolve_op_vec(func, ops[0usize].*)!;
             let b = resolve_op_gpr(func, ops[1usize].*)!;
-            map_enc(code.try_ldr_q_uoff(d, b.as_sp(), 0u32))!;
+            let disp = if ops.len() >= 3usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_ldr_q_any_off(d, b.as_sp(), disp))!;
         },
         .str_q => {
             let v = resolve_op_vec(func, ops[0usize].*)!;
             let b = resolve_op_gpr(func, ops[1usize].*)!;
-            map_enc(code.try_str_q_uoff(v, b.as_sp(), 0u32))!;
+            let disp = if ops.len() >= 3usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_str_q_any_off(v, b.as_sp(), disp))!;
         },
         .neon_splat => {
             let d = resolve_op_vec(func, ops[0usize].*)!;
@@ -829,6 +965,46 @@ where
             let idx = ops[3usize].*.payload.as(u8);
             map_enc(code.try_neon_umov(sz, d.as_zr(), v, idx))!;
         },
+        .neon_un => {
+            let d = resolve_op_vec(func, ops[0usize].*)!;
+            let a = resolve_op_vec(func, ops[1usize].*)!;
+            let sub = SimdSubOp.decode(ops[2usize].*.payload).unwrap_or(SimdSubOp.bit_not);
+            let bits = ops[3usize].*.payload;
+            let imm = if ops.len() >= 5usize { ops[4usize].*.payload.as(u8) } else { 0u8 }
+            let sz = bits match {
+                8u32 => VecElemSize.b8,
+                16u32 => VecElemSize.h16,
+                32u32 => VecElemSize.s32,
+                _ => VecElemSize.d64,
+            }
+            sub match {
+                .bit_not => code.try_neon_not16b(d, a)!,
+                .srl_nibble => map_enc(code.try_neon_ushr_imm(VecElemSize.b8, d, a, 4u8))!,
+                .shl_imm => map_enc(code.try_neon_shl_imm(sz, d, a, imm))!,
+                .shr_u_imm => map_enc(code.try_neon_ushr_imm(sz, d, a, imm))!,
+                .sar_s_imm => map_enc(code.try_neon_sshr_imm(sz, d, a, imm))!,
+                _ => code.try_neon_mov16b(d, a)!,
+            }
+        },
+        .neon_select => {
+            let d = resolve_op_vec(func, ops[0usize].*)!;
+            let m = resolve_op_vec(func, ops[1usize].*)!;
+            let t = resolve_op_vec(func, ops[2usize].*)!;
+            let f = resolve_op_vec(func, ops[3usize].*)!;
+            code.try_neon_mov16b(Vec128.v30, m)!;
+            code.try_neon_bsl16b(Vec128.v30, t, f)!;
+            code.try_neon_mov16b(d, Vec128.v30)!;
+        },
+        .byte_scan => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let p = resolve_op_gpr(func, ops[1usize].*)!;
+            let n = resolve_op_gpr(func, ops[2usize].*)!;
+            map_enc(code.try_ldr_q_uoff(Vec128.v30, p.as_sp(), 0u32))!;
+            code.try_neon_dup_gp(VecElemSize.b8, Vec128.v31, n.as_zr())!;
+            code.try_neon_cmeq(VecElemSize.b8, Vec128.v30, Vec128.v30, Vec128.v31)!;
+            map_enc(code.try_neon_umaxv(VecElemSize.b8, Vec128.v30, Vec128.v30))!;
+            map_enc(code.try_neon_umov(VecElemSize.b8, d.as_zr(), Vec128.v30, 0u8))!;
+        },
         .neon_bin => {
             let d = resolve_op_vec(func, ops[0usize].*)!;
             let a = resolve_op_vec(func, ops[1usize].*)!;
@@ -845,26 +1021,84 @@ where
             sub match {
                 .add => code.try_neon_add(sz, d, a, b)!,
                 .sub => code.try_neon_sub(sz, d, a, b)!,
+                .mul => map_enc(code.try_neon_mul(sz, d, a, b))!,
                 .bit_and => code.try_neon_and16b(d, a, b)!,
                 .bit_or => code.try_neon_orr16b(d, a, b)!,
                 .bit_xor => code.try_neon_eor16b(d, a, b)!,
+                .bit_andnot => code.try_neon_bic16b(d, b, a)!,
                 .cmpeq => code.try_neon_cmeq(sz, d, a, b)!,
+                .cmpgt_s => code.try_neon_cmgt(sz, d, a, b)!,
+                .cmplt_u => code.try_neon_cmhi(sz, d, b, a)!,
+                .min_u => map_enc(code.try_neon_umin(sz, d, a, b))!,
+                .max_u => map_enc(code.try_neon_umax(sz, d, a, b))!,
+                .min_s => map_enc(code.try_neon_smin(sz, d, a, b))!,
+                .max_s => map_enc(code.try_neon_smax(sz, d, a, b))!,
                 .shuf_lut => code.try_neon_tbl16b(d, a, b)!,
+                .interleave_lo => code.try_neon_zip1(sz, d, a, b)!,
+                .interleave_hi => code.try_neon_zip2(sz, d, a, b)!,
                 .float_add => code.try_neon_fadd(fw, d, a, b)!,
+                .float_sub => code.try_neon_fsub(fw, d, a, b)!,
                 .float_mul => code.try_neon_fmul(fw, d, a, b)!,
+                .float_div => code.try_neon_fdiv(fw, d, a, b)!,
                 _ => code.try_neon_mov16b(d, a)!,
             }
         },
         .neon_reduce => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
             let v = resolve_op_vec(func, ops[1usize].*)!;
-            let sz = ops[3usize].*.payload match {
-                8u32 => VecElemSize.b8,
-                16u32 => VecElemSize.h16,
-                _ => VecElemSize.s32,
+            let sub = SimdSubOp.decode(ops[2usize].*.payload).unwrap_or(SimdSubOp.reduce_add);
+            let bits = ops[3usize].*.payload;
+            if bits == 64u32 {
+                map_enc(code.try_neon_umov(VecElemSize.d64, d.as_zr(), v, 0u8))!;
+                map_enc(code.try_neon_umov(VecElemSize.d64, Gpr64.x16.as_zr(), v, 1u8))!;
+                sub match {
+                    .reduce_add => code.try_add_reg(RegWidth.w64, d.as_zr(), d.as_zr(), Gpr64.x16.as_zr())!,
+                    .reduce_xor => code.try_eor_reg(RegWidth.w64, d.as_zr(), d.as_zr(), Gpr64.x16.as_zr())!,
+                    .reduce_max_u => {
+                        code.try_cmp_reg(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr())!;
+                        code.try_csel(RegWidth.w64, d.as_zr(), d.as_zr(), Gpr64.x16.as_zr(), CondCode.hi)!;
+                    },
+                    .reduce_min_u => {
+                        code.try_cmp_reg(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr())!;
+                        code.try_csel(RegWidth.w64, d.as_zr(), d.as_zr(), Gpr64.x16.as_zr(), CondCode.lo)!;
+                    },
+                    .reduce_max_s => {
+                        code.try_cmp_reg(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr())!;
+                        code.try_csel(RegWidth.w64, d.as_zr(), d.as_zr(), Gpr64.x16.as_zr(), CondCode.gt)!;
+                    },
+                    _ => {
+                        code.try_cmp_reg(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr())!;
+                        code.try_csel(RegWidth.w64, d.as_zr(), d.as_zr(), Gpr64.x16.as_zr(), CondCode.lt)!;
+                    },
+                }
+            } else {
+                let sz = bits match {
+                    8u32 => VecElemSize.b8,
+                    16u32 => VecElemSize.h16,
+                    _ => VecElemSize.s32,
+                }
+                if sub == .reduce_xor {
+                    let n_lanes: u8 = sz match {
+                        .b8 => 16u8,
+                        .h16 => 8u8,
+                        _ => 4u8,
+                    }
+                    map_enc(code.try_neon_umov(sz, d.as_zr(), v, 0u8))!;
+                    for li in 1u8..n_lanes {
+                        map_enc(code.try_neon_umov(sz, Gpr64.x16.as_zr(), v, li))!;
+                        code.try_eor_reg(RegWidth.w64, d.as_zr(), d.as_zr(), Gpr64.x16.as_zr())!;
+                    }
+                } else {
+                    sub match {
+                        .reduce_add => map_enc(code.try_neon_addv(sz, true, Vec128.v31, v))!,
+                        .reduce_max_u => map_enc(code.try_neon_umaxv(sz, Vec128.v31, v))!,
+                        .reduce_min_u => map_enc(code.try_neon_uminv(sz, Vec128.v31, v))!,
+                        .reduce_max_s => map_enc(code.try_neon_smaxv(sz, Vec128.v31, v))!,
+                        _ => map_enc(code.try_neon_sminv(sz, Vec128.v31, v))!,
+                    }
+                    map_enc(code.try_neon_umov(sz, d.as_zr(), Vec128.v31, 0u8))!;
+                }
             }
-            map_enc(code.try_neon_addv(sz, true, Vec128.v31, v))!;
-            map_enc(code.try_neon_umov(sz, d.as_zr(), Vec128.v31, 0u8))!;
         },
         .atomic_load => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
@@ -902,7 +1136,7 @@ where
             let des = resolve_op_gpr(func, ops[3usize].*)!;
             let sz = AtomicSize.from_bytes(ops[4usize].*.payload);
             let ord = AtomicOrder.try_from(ops[5usize].*.payload.as(u8)).unwrap_or(AtomicOrder.seq_cst);
-            map_enc(code.try_atomic_cas(sz, ord, features, d, p.as_sp(), e, des))!;
+            map_enc(code.try_atomic_cmpxchg_flow(sz, ord, features, d, p.as_sp(), e, des))!;
         },
         .dmb_ish => {
             let ord = AtomicOrder.try_from(ops[1usize].*.payload.as(u8)).unwrap_or(AtomicOrder.seq_cst);
@@ -922,6 +1156,13 @@ where
             let iop = IntrinsicOperation.from_code(ops[1usize].*.payload);
             if iop is o? do {
                 o match {
+                    .aarch64_svc0
+                    or .aarch64_svc1
+                    or .aarch64_svc2
+                    or .aarch64_svc3
+                    or .aarch64_svc4
+                    or .aarch64_svc5
+                    or .aarch64_svc6 => code.try_svc(0u16)!,
                     .aarch64_yield_hint => code.try_yield()!,
                     .aarch64_dmb_ish => code.try_dmb(BarrierDomain.ish)!,
                     .aarch64_dmb_ishld => code.try_dmb(BarrierDomain.ishld)!,
@@ -930,6 +1171,10 @@ where
                     .aarch64_isb => code.try_isb()!,
                     .aarch64_cntvct_el0 => code.try_mrs_cntvct_el0(d)!,
                     .aarch64_ctr_el0 => code.try_mrs_ctr_el0(d)!,
+                    .aarch64_prefetch => {
+                        let p = resolve_op_gpr(func, ops[2usize].*)!;
+                        map_enc(code.try_prfm_uoff(PrefetchOp.pldl1keep, p.as_sp(), 0u32))!;
+                    },
                     .aarch64_dc_cvau => {
                         let p = resolve_op_gpr(func, ops[2usize].*)!;
                         code.try_dc_cvau(p)!;
@@ -937,6 +1182,28 @@ where
                     .aarch64_ic_ivau => {
                         let p = resolve_op_gpr(func, ops[2usize].*)!;
                         code.try_ic_ivau(p)!;
+                    },
+                    .aarch64_crc32_b
+                    or .aarch64_crc32_h
+                    or .aarch64_crc32_w
+                    or .aarch64_crc32_x
+                    or .aarch64_crc32_cb
+                    or .aarch64_crc32_ch
+                    or .aarch64_crc32_cw
+                    or .aarch64_crc32_cx => {
+                        let a = resolve_op_gpr(func, ops[2usize].*)!;
+                        let b = resolve_op_gpr(func, ops[3usize].*)!;
+                        let (sz_bits, cast): Tuple<u8, bool> = o match {
+                            .aarch64_crc32_b => (8u8, false),
+                            .aarch64_crc32_h => (16u8, false),
+                            .aarch64_crc32_w => (32u8, false),
+                            .aarch64_crc32_x => (64u8, false),
+                            .aarch64_crc32_cb => (8u8, true),
+                            .aarch64_crc32_ch => (16u8, true),
+                            .aarch64_crc32_cw => (32u8, true),
+                            _ => (64u8, true),
+                        }
+                        map_enc(code.try_crc32(d.as_zr(), a.as_zr(), b.as_zr(), sz_bits, cast))!;
                     },
                     _ => code.try_nop()!,
                 }
@@ -971,11 +1238,41 @@ where
         },
         .blr => {
             let tgt = resolve_op_gpr(func, ops[1usize].*)!;
-            code.try_blr(tgt)!;
+            code.try_mov_reg(RegWidth.w64, Gpr64.x17.as_zr(), tgt.as_zr())!;
+            var n_stack_args = 0usize;
+            for oi in 2usize..ops.len() {
+                if ops[oi].*.role == .use_vreg {
+                    n_stack_args += 1usize;
+                }
+            }
+            var stack_bytes = 0u32;
+            if n_stack_args > 0usize {
+                stack_bytes = tpde_align_up_u32((n_stack_args * 8usize).as(u32), 16u32);
+                map_enc(code.try_sub_sp_imm(stack_bytes))!;
+                var sk = 0usize;
+                for oi in 2usize..ops.len() {
+                    if ops[oi].*.role == .use_vreg {
+                        let r = resolve_op_gpr(func, ops[oi].*)!;
+                        map_enc(code.try_str_any_off(8u32, r.as_zr(), GprOrSp.sp, (sk * 8usize).as(i32)))!;
+                        sk += 1usize;
+                    }
+                }
+            }
+            code.try_blr(Gpr64.x17)!;
+            if stack_bytes > 0u32 {
+                map_enc(code.try_add_sp_imm(stack_bytes))!;
+            }
         },
         .b_sym => {
             let sym = MachSymId.new(ops[0usize].*.payload).unwrap();
+            try_emit_epilogue_teardown(code, saved_gprs, saved_vecs, total_frame_bytes)!;
             map_enc(code.try_b_sym(sym))!;
+        },
+        .br_tail => {
+            let tgt = resolve_op_gpr(func, ops[0usize].*)!;
+            code.try_mov_reg(RegWidth.w64, Gpr64.x17.as_zr(), tgt.as_zr())!;
+            try_emit_epilogue_teardown(code, saved_gprs, saved_vecs, total_frame_bytes)!;
+            code.try_br(Gpr64.x17)!;
         },
         .b => {
             let tgt_b = ops[0usize].*.as_block().unwrap();
@@ -1142,6 +1439,8 @@ where
                 epilogue_label,
                 config.features,
                 total,
+                gp_arr.as_slice().slice(0usize, gp_cnt).unwrap(),
+                vec_arr.as_slice().slice(0usize, vec_cnt).unwrap(),
             )!;
             for ei in eb..ee {
                 let ed = func.edits.get(edit_idx.get(ei).unwrap()).unwrap();
@@ -1166,29 +1465,12 @@ where
 
     -- Epilogue
     map_enc_only(code.bind_label(epilogue_label))!;
-    if total > 0u32 {
-        try_emit_mach_callee_saves(
-            code.ref,
-            gp_arr.as_slice().slice(0usize, gp_cnt).unwrap(),
-            vec_arr.as_slice().slice(0usize, vec_cnt).unwrap(),
-            true,
-        )!;
-        if total <= 504u32 {
-            map_enc(
-                code.try_ldp_gp(
-                    RegWidth.w64,
-                    Gpr64.fp.as_zr(),
-                    Gpr64.lr.as_zr(),
-                    GprOrSp.sp,
-                    total.as(i32),
-                    .mode = PairAddrMode.post_index,
-                ),
-            )!;
-        } else {
-            map_enc(code.try_ldp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
-            map_enc(code.try_add_sp_imm(total))!;
-        }
-    }
+    try_emit_epilogue_teardown(
+        code.ref,
+        gp_arr.as_slice().slice(0usize, gp_cnt).unwrap(),
+        vec_arr.as_slice().slice(0usize, vec_cnt).unwrap(),
+        total,
+    )!;
     code.try_ret()!;
 
     let resolved = map_enc(code.try_finish())!;

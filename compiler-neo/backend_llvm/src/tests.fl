@@ -239,3 +239,75 @@ test checked_integers_trap_at_both_optimization_levels {
     signed_operation(luna_body_ir.RawOp.int_mul, 1073741824i64, 2i64, 132i32);
     signed_operation(luna_body_ir.RawOp.int_div_trunc, -84i64, -2i64, 42i32);
 }
+
+test logical_not_supports_wide_bitvec_widths {
+    let backend = LlvmBackend.open().unwrap();
+    let widths = [1u32, 8u32, 32u32, 64u32, 128u32];
+    for wi in 0usize..widths.len() {
+        let bits = widths[wi].*;
+        var pool = SemanticPool.new();
+        var u = emit_data.test_unit(pool.ref);
+        let bv_term = pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, bits);
+        let bv_ty = TypeId.from_term(pool.ref, bv_term).unwrap();
+        u.return_ty = bv_ty;
+        u.locals.push(luna_pool.TypeRef.pure_core(bv_term));
+        u.params.push(
+            luna_iir.IirParam {
+                local: luna_body_ir.LocalIdx.from_index(0usize),
+                ty: bv_ty,
+                env: RuntimeEnvId.empty,
+                ptr_attrs: luna_iir.PointerParamAttrs {
+                    noalias: false,
+                    readonly: false,
+                    writeonly: false,
+                    nocapture: false,
+                    nonnull: false,
+                    dereferenceable: false,
+                    _pad: 0u2,
+                },
+                by_move: false,
+            },
+        );
+        u.behavior.terminates = true;
+        let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+        let local_raw = luna_body_ir.LocalIdx.from_index(0usize).unwrap().raw_u32().as(u64);
+        let src = u.append(RawIirOp.local, local_raw, bv_ty, RuntimeEnvId.empty, span);
+        let not_args = [src];
+        let not_pkt = u.encode(not_args.as_slice(), Slice<u32>.empty());
+        let inv = u.append(RawIirOp.not_op, not_pkt, bv_ty, RuntimeEnvId.empty, span);
+        u.root = inv;
+        u.refresh_hash(pool.ref);
+        var units = Vec<IirUnit>.new();
+        units.push(u);
+        var cfg = config(0u8, .llvm_ir_text);
+        cfg.entry = null;
+        let planned = CguPlan.build(units, cfg, pool.ref);
+        let ir_bytes = backend.compile_cgu(planned.groups[0usize], pool.ref, cfg.ref)! {
+            e => {
+                std.panic.panic("compile_cgu failed for bits={}: {}", bits, e'tag_name);
+                Vec<u8>.new()
+            },
+        };
+        let ir = String.from_utf8_vec(ir_bytes).unwrap();
+        let expect_xor = std.fmt.format("xor i{}", bits);
+        if not ir.as_str().contains(expect_xor.as_str()) {
+            std.panic.panic("missing {} in IR:\n{}", expect_xor.as_str(), ir.as_str());
+        }
+    }
+
+    -- Execute `not` on a 64-bit BitVec end-to-end (~0xFFFF_FFFF_FFFF_FFD5 == 42).
+    var pool = SemanticPool.new();
+    var u = emit_data.test_unit(pool.ref);
+    let bv64 = pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 64u32);
+    let bv64_ty = TypeId.from_term(pool.ref, bv64).unwrap();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let env = RuntimeEnvId.empty;
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let raw = u.append(RawIirOp.lit_u64, 0xFFFF_FFFF_FFFF_FFD5u64, u64_ty, env, span);
+    let to_bv = u.encode([raw].as_slice(), [3u32].as_slice());
+    let bits = u.append(RawIirOp.unary_conv, to_bv, bv64_ty, env, span);
+    let inv = u.append(RawIirOp.not_op, u.encode([bits].as_slice(), Slice<u32>.empty()), bv64_ty, env, span);
+    let as_u64 = u.append(RawIirOp.unary_conv, u.encode([inv].as_slice(), [0u32].as_slice()), u64_ty, env, span);
+    u.root = u.append(RawIirOp.unary_conv, u.encode([as_u64].as_slice(), [2u32].as_slice()), u.return_ty, env, span);
+    emit_data.execute(pool.ref, u, 42i32);
+}

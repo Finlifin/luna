@@ -38,6 +38,7 @@ where
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let mode_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let mode = SimdMemMode.decode(mode_raw).unwrap_or(SimdMemMode.loadu);
+        let disp = graph.packet_aux(pkt, 2usize).unwrap_or(0u32)'bitvec.as(i32);
         let ptr_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let p_g = self.try_load_val(self.val_slot_of(ptr_v))!;
         let pr = preg_to_gpr(p_g.preg).unwrap();
@@ -55,7 +56,7 @@ where
                 },
             }
             let vr = preg_to_vec(v_g.preg).unwrap();
-            let res = map_enc(self.code.try_str_q_uoff(vr, pr.as_sp(), 0u32));
+            let res = map_enc(self.code.try_str_q_any_off(vr, pr.as_sp(), disp));
             self.release_use(v_g);
             self.release_use(p_g);
             res!;
@@ -70,7 +71,7 @@ where
             },
         }
         let d_g = self.lock_vec(dst, out_slot);
-        let res = map_enc(self.code.try_ldr_q_uoff(dst, pr.as_sp(), 0u32));
+        let res = map_enc(self.code.try_ldr_q_any_off(dst, pr.as_sp(), disp));
         self.unlock(d_g);
         self.release_use(p_g);
         res!;
@@ -85,6 +86,44 @@ where
         dst: Gpr64,
         vr: Vec128,
     ) -> ![AllocErr, Aarch64CodegenErr] void {
+        if sz == .d64 {
+            map_enc(self.code.try_neon_umov(VecElemSize.d64, dst.as_zr(), vr, 0u8))!;
+            map_enc(self.code.try_neon_umov(VecElemSize.d64, Gpr64.x16.as_zr(), vr, 1u8))!;
+            sub match {
+                .reduce_add => self.code.try_add_reg(RegWidth.w64, dst.as_zr(), dst.as_zr(), Gpr64.x16.as_zr())!,
+                .reduce_xor => self.code.try_eor_reg(RegWidth.w64, dst.as_zr(), dst.as_zr(), Gpr64.x16.as_zr())!,
+                .reduce_max_u => {
+                    self.code.try_cmp_reg(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr())!;
+                    self.code.try_csel(RegWidth.w64, dst.as_zr(), dst.as_zr(), Gpr64.x16.as_zr(), regs.CondCode.hi)!;
+                },
+                .reduce_min_u => {
+                    self.code.try_cmp_reg(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr())!;
+                    self.code.try_csel(RegWidth.w64, dst.as_zr(), dst.as_zr(), Gpr64.x16.as_zr(), regs.CondCode.lo)!;
+                },
+                .reduce_max_s => {
+                    self.code.try_cmp_reg(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr())!;
+                    self.code.try_csel(RegWidth.w64, dst.as_zr(), dst.as_zr(), Gpr64.x16.as_zr(), regs.CondCode.gt)!;
+                },
+                _ => {
+                    self.code.try_cmp_reg(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr())!;
+                    self.code.try_csel(RegWidth.w64, dst.as_zr(), dst.as_zr(), Gpr64.x16.as_zr(), regs.CondCode.lt)!;
+                },
+            }
+            return;
+        }
+        if sub == .reduce_xor {
+            let n_lanes: u8 = sz match {
+                .b8 => 16u8,
+                .h16 => 8u8,
+                _ => 4u8,
+            }
+            map_enc(self.code.try_neon_umov(sz, dst.as_zr(), vr, 0u8))!;
+            for li in 1u8..n_lanes {
+                map_enc(self.code.try_neon_umov(sz, Gpr64.x16.as_zr(), vr, li))!;
+                self.code.try_eor_reg(RegWidth.w64, dst.as_zr(), dst.as_zr(), Gpr64.x16.as_zr())!;
+            }
+            return;
+        }
         sub match {
             .reduce_add => map_enc(self.code.try_neon_addv(sz, true, Vec128.v31, vr))!,
             .reduce_max_u => map_enc(self.code.try_neon_umaxv(sz, Vec128.v31, vr))!,
@@ -195,7 +234,7 @@ where
                 self.bind_slot_gpr(out_slot, dst, true, false);
                 self.last_written_slot.* = out_slot;
             },
-            .reduce_add or .reduce_max_u or .reduce_min_u or .reduce_max_s or .reduce_min_s => {
+            .reduce_add or .reduce_xor or .reduce_max_u or .reduce_min_u or .reduce_max_s or .reduce_min_s => {
                 let v_in? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
                 let vg = self.try_load_vec_val(self.val_slot_of(v_in))!;
                 let dst = self.try_acquire_gpr() match {
@@ -214,8 +253,9 @@ where
                 self.bind_slot_gpr(out_slot, dst, true, false);
                 self.last_written_slot.* = out_slot;
             },
-            .bit_not => {
+            .bit_not or .srl_nibble or .shl_imm or .shr_u_imm or .sar_s_imm => {
                 let a_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+                let imm = graph.packet_aux(pkt, 3usize).unwrap_or(0u32).as(u8);
                 let ag = self.try_load_vec_val(self.val_slot_of(a_v))!;
                 let dst = self.try_acquire_vec() match {
                     v! => v,
@@ -226,9 +266,60 @@ where
                 }
                 let dg = self.lock_vec(dst, out_slot);
                 let ar = preg_to_vec(ag.preg).unwrap();
-                let res = self.code.try_neon_not16b(dst, ar);
+                let res: ![AllocErr, Aarch64CodegenErr] void = sub match {
+                    .bit_not => self.code.try_neon_not16b(dst, ar),
+                    .srl_nibble => map_enc(self.code.try_neon_ushr_imm(VecElemSize.b8, dst, ar, 4u8)),
+                    .shl_imm => map_enc(self.code.try_neon_shl_imm(sz, dst, ar, imm)),
+                    .shr_u_imm => map_enc(self.code.try_neon_ushr_imm(sz, dst, ar, imm)),
+                    _ => map_enc(self.code.try_neon_sshr_imm(sz, dst, ar, imm)),
+                }
                 self.unlock(dg);
                 self.release_use(ag);
+                res!;
+                self.bind_slot_vec(out_slot, dst, true, false);
+                self.last_written_slot.* = out_slot;
+            },
+            .select => {
+                let m_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+                let t_v? = graph.packet_val_in(pkt, 1usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+                let f_v? = graph.packet_val_in(pkt, 2usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+                let mg = self.try_load_vec_val(self.val_slot_of(m_v))!;
+                let tg = self.try_load_vec_val(self.val_slot_of(t_v)) match {
+                    g! => g,
+                    error e => {
+                        self.release_use(mg);
+                        return error e;
+                    },
+                }
+                let fg = self.try_load_vec_val(self.val_slot_of(f_v)) match {
+                    g! => g,
+                    error e => {
+                        self.release_use(tg);
+                        self.release_use(mg);
+                        return error e;
+                    },
+                }
+                let dst = self.try_acquire_vec() match {
+                    v! => v,
+                    error e => {
+                        self.release_use(fg);
+                        self.release_use(tg);
+                        self.release_use(mg);
+                        return error e;
+                    },
+                }
+                let dg = self.lock_vec(dst, out_slot);
+                let mr = preg_to_vec(mg.preg).unwrap();
+                let tr = preg_to_vec(tg.preg).unwrap();
+                let fr = preg_to_vec(fg.preg).unwrap();
+                var res: ![AllocErr, Aarch64CodegenErr] void = self.code.try_neon_mov16b(dst, mr);
+                if res is _! do {
+                    res = self.code.try_neon_bsl16b(dst, tr, fr);
+                }
+                self.unlock(dg);
+                self.release_use(fg);
+                self.release_use(tg);
+                self.release_use(mg);
                 res!;
                 self.bind_slot_vec(out_slot, dst, true, false);
                 self.last_written_slot.* = out_slot;

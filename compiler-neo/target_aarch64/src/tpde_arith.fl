@@ -22,7 +22,7 @@ use luna_pool.{TermId, TypeId}
 use regs.{CondCode, FloatWidth, Gpr64, RegWidth, Shift12, Vec128}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-use tpde_ctx.{TpdeCtx, map_enc, preg_to_gpr}
+use tpde_ctx.{TpdeCtx, map_enc, map_enc_only, preg_to_gpr}
 
 pure fn reg_width_of_bits(bits: u32) -> RegWidth =
     if bits <= 32u32 and bits > 0u32 { RegWidth.w32 } else { RegWidth.w64 }
@@ -108,8 +108,20 @@ where
                     self.code.try_sub_reg(rw, dst.as_zr(), lr.as_zr(), rr.as_zr())!;
                 },
             .int_mul => self.code.try_mul(rw, dst.as_zr(), lr.as_zr(), rr.as_zr())!,
-            .int_mulhi_u or .int_mulhi_u32 => self.code.try_umulh(dst.as_zr(), lr.as_zr(), rr.as_zr())!,
-            .int_mulhi_s or .int_mulhi_s32 => self.code.try_smulh(dst.as_zr(), lr.as_zr(), rr.as_zr())!,
+            .int_mulhi_u => self.code.try_umulh(dst.as_zr(), lr.as_zr(), rr.as_zr())!,
+            .int_mulhi_u32 => {
+                self.code.try_mov_reg(RegWidth.w32, Gpr64.x16.as_zr(), lr.as_zr())!;
+                self.code.try_mov_reg(RegWidth.w32, Gpr64.x17.as_zr(), rr.as_zr())!;
+                self.code.try_mul(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+                map_enc(self.code.try_lsr_imm(RegWidth.w64, dst.as_zr(), dst.as_zr(), 32u8))!;
+            },
+            .int_mulhi_s => self.code.try_smulh(dst.as_zr(), lr.as_zr(), rr.as_zr())!,
+            .int_mulhi_s32 => {
+                map_enc(self.code.try_sxtw(Gpr64.x16.as_zr(), lr.as_zr()))!;
+                map_enc(self.code.try_sxtw(Gpr64.x17.as_zr(), rr.as_zr()))!;
+                self.code.try_mul(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+                map_enc(self.code.try_asr_imm(RegWidth.w64, dst.as_zr(), dst.as_zr(), 32u8))!;
+            },
             .int_sdiv => self.code.try_sdiv(rw, dst.as_zr(), lr.as_zr(), rr.as_zr())!,
             .int_udiv => self.code.try_udiv(rw, dst.as_zr(), lr.as_zr(), rr.as_zr())!,
             .int_srem => {
@@ -131,6 +143,29 @@ where
             .bit_rotl => {
                 self.code.try_neg_reg(rw, Gpr64.x16.as_zr(), rr.as_zr())!;
                 self.code.try_rorv(rw, dst.as_zr(), lr.as_zr(), Gpr64.x16.as_zr())!;
+            },
+            .bit_bextr => {
+                let zero_lbl = map_enc(self.code.try_alloc_label())!;
+                let done_lbl = map_enc(self.code.try_alloc_label())!;
+                let end_lbl = map_enc(self.code.try_alloc_label())!;
+                map_enc(self.code.try_ubfx(RegWidth.w64, Gpr64.x16.as_zr(), rr.as_zr(), 0u8, 8u8))!;
+                map_enc(self.code.try_ubfx(RegWidth.w64, Gpr64.x17.as_zr(), rr.as_zr(), 8u8, 8u8))!;
+                map_enc(self.code.try_cmp_imm(RegWidth.w64, Gpr64.x16.as_sp(), 64u16))!;
+                map_enc(self.code.try_b_cond_label(CondCode.hs, zero_lbl))!;
+                map_enc(self.code.try_cbz_label(RegWidth.w64, Gpr64.x17.as_zr(), zero_lbl))!;
+                self.code.try_lsrv(RegWidth.w64, Gpr64.x16.as_zr(), lr.as_zr(), Gpr64.x16.as_zr())!;
+                map_enc(self.code.try_cmp_imm(RegWidth.w64, Gpr64.x17.as_sp(), 64u16))!;
+                map_enc(self.code.try_b_cond_label(CondCode.hs, done_lbl))!;
+                self.code.try_neg_reg(RegWidth.w64, Gpr64.x17.as_zr(), Gpr64.x17.as_zr())!;
+                map_enc(self.code.try_add_imm(RegWidth.w64, Gpr64.x17.as_sp(), Gpr64.x17.as_sp(), 64u16, Shift12.lsl0))!;
+                self.code.try_lslv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+                self.code.try_lsrv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+                map_enc_only(self.code.bind_label(done_lbl))!;
+                self.code.try_mov_reg(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr())!;
+                map_enc(self.code.try_b_label(end_lbl))!;
+                map_enc_only(self.code.bind_label(zero_lbl))!;
+                self.code.try_movz(RegWidth.w64, dst.as_zr(), 0u16, 0u8)!;
+                map_enc_only(self.code.bind_label(end_lbl))!;
             },
             _ => return error Aarch64CodegenErr.UnsupportedFlowOp,
         }
@@ -721,7 +756,7 @@ where
         quote fa: lift *FA,
     {
         hot.op match {
-            .bit_slice or .bit_window => {
+            .bit_slice => {
                 let lo = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(u8);
                 let hi = graph.packet_aux(pkt, 1usize).unwrap_or(64u32).as(u8);
                 let w = if hi > lo { hi - lo } else { 1u8 }
@@ -731,25 +766,90 @@ where
                     self.code.try_mov_reg(RegWidth.w64, dst.as_zr(), r0.as_zr())!;
                 }
             },
+            .bit_window => {
+                if pkt.val_in.len_usize() >= 3usize {
+                    let lo_v = graph.packet_val_in(pkt, 1usize).unwrap();
+                    let hi_v = graph.packet_val_in(pkt, 2usize).unwrap();
+                    self.try_materialize_slot_into(self.val_slot_of(lo_v), Gpr64.x16)!;
+                    self.try_materialize_slot_into(self.val_slot_of(hi_v), Gpr64.x17)!;
+                    self.code.try_sub_reg(RegWidth.w64, Gpr64.x17.as_zr(), Gpr64.x17.as_zr(), Gpr64.x16.as_zr())!;
+                    self.code.try_lsrv(RegWidth.w64, dst.as_zr(), r0.as_zr(), Gpr64.x16.as_zr())!;
+                    -- mask = (1 << w) - 1 (for w < 64; for w >= 64 leave all 64 bits)
+                    let full_lbl = map_enc(self.code.try_alloc_label())!;
+                    map_enc(self.code.try_cmp_imm(RegWidth.w64, Gpr64.x17.as_sp(), 64u16))!;
+                    map_enc(self.code.try_b_cond_label(CondCode.hs, full_lbl))!;
+                    self.code.try_movz(RegWidth.w64, Gpr64.x16.as_zr(), 1u16, 0u8)!;
+                    self.code.try_lslv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+                    map_enc(self.code.try_sub_imm(RegWidth.w64, Gpr64.x16.as_sp(), Gpr64.x16.as_sp(), 1u16, Shift12.lsl0))!;
+                    self.code.try_and_reg(RegWidth.w64, dst.as_zr(), dst.as_zr(), Gpr64.x16.as_zr())!;
+                    map_enc_only(self.code.bind_label(full_lbl))!;
+                } else {
+                    let lo = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(u8);
+                    let hi = graph.packet_aux(pkt, 1usize).unwrap_or(64u32).as(u8);
+                    let w = if hi > lo { hi - lo } else { 1u8 }
+                    if lo + w <= 64u8 {
+                        map_enc(self.code.try_ubfx(RegWidth.w64, dst.as_zr(), r0.as_zr(), lo, w))!;
+                    } else {
+                        self.code.try_mov_reg(RegWidth.w64, dst.as_zr(), r0.as_zr())!;
+                    }
+                }
+            },
             .bit_index => {
-                let bit = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(u8) % 64u8;
-                map_enc(self.code.try_ubfx(RegWidth.w64, dst.as_zr(), r0.as_zr(), bit, 1u8))!;
+                if pkt.val_in.len_usize() >= 2usize {
+                    let idx_v = graph.packet_val_in(pkt, 1usize).unwrap();
+                    self.try_materialize_slot_into(self.val_slot_of(idx_v), Gpr64.x16)!;
+                    self.code.try_lsrv(RegWidth.w64, dst.as_zr(), r0.as_zr(), Gpr64.x16.as_zr())!;
+                    map_enc(self.code.try_ubfx(RegWidth.w64, dst.as_zr(), dst.as_zr(), 0u8, 1u8))!;
+                } else {
+                    let bit = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(u8) % 64u8;
+                    map_enc(self.code.try_ubfx(RegWidth.w64, dst.as_zr(), r0.as_zr(), bit, 1u8))!;
+                }
             },
             .bit_eq => {
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error Aarch64CodegenErr.MalformedFlowGraph;
                 }
+                let cmp_raw = graph.packet_aux(pkt, 0usize).unwrap_or(FlowCmpKind.eq.code());
+                let cmp = FlowCmpKind.from_code(cmp_raw).unwrap_or(FlowCmpKind.eq);
+                let cc = CondCode.from_flow_cmp(cmp);
                 self.try_materialize_slot_into(self.val_slot_of(v1), Gpr64.x16)!;
                 self.code.try_cmp_reg(RegWidth.w64, r0.as_zr(), Gpr64.x16.as_zr())!;
-                self.code.try_cset(RegWidth.w64, dst.as_zr(), CondCode.eq)!;
+                self.code.try_cset(RegWidth.w64, dst.as_zr(), cc)!;
             },
             .bit_concat => {
-                let lo_bits = graph.packet_aux(pkt, 0usize).unwrap_or(32u32).as(u8) % 64u8;
+                -- MSB-first Flurry `hi ++ lo`: val_in[0] = hi (r0), val_in[1] = lo (x16), aux[0] = lo_bits!
+                let lo_bits = graph.packet_aux(pkt, 0usize).unwrap_or(32u32).min(63u32).as(u8);
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error Aarch64CodegenErr.MalformedFlowGraph;
                 }
                 self.try_materialize_slot_into(self.val_slot_of(v1), Gpr64.x16)!;
-                self.code.try_orr_reg(RegWidth.w64, dst.as_zr(), r0.as_zr(), Gpr64.x16.as_zr(), .shift = .lsl, .amount = lo_bits)!;
+                if lo_bits == 0u8 {
+                    self.code.try_mov_reg(RegWidth.w64, dst.as_zr(), r0.as_zr())!;
+                } else {
+                    map_enc(self.code.try_ubfx(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), 0u8, lo_bits))!;
+                    self.code.try_orr_reg(RegWidth.w64, dst.as_zr(), Gpr64.x16.as_zr(), r0.as_zr(), .shift = .lsl, .amount = lo_bits)!;
+                }
+            },
+            .bit_update => {
+                -- Update bitfield: val_in = [old_word, ins_val], aux = [start_bits, width_bits].
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
+                let start_bits = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).min(63u32);
+                let width_bits = graph.packet_aux(pkt, 1usize).unwrap_or(64u32 - start_bits).min(64u32 - start_bits);
+                if width_bits == 0u32 {
+                    self.code.try_mov_reg(RegWidth.w64, dst.as_zr(), r0.as_zr())!;
+                } else if width_bits >= 64u32 {
+                    self.try_materialize_slot_into(self.val_slot_of(v1), dst)!;
+                } else {
+                    let low_mask = 1u64.wrapping_shl(width_bits) - 1u64;
+                    let field_mask = low_mask.wrapping_shl(start_bits);
+                    self.try_materialize_slot_into(self.val_slot_of(v1), Gpr64.x17)!;
+                    self.code.try_mov_imm64(Gpr64.x16, field_mask)!;
+                    self.code.try_bic_reg(RegWidth.w64, dst.as_zr(), r0.as_zr(), Gpr64.x16.as_zr())!;
+                    map_enc(self.code.try_ubfx(RegWidth.w64, Gpr64.x17.as_zr(), Gpr64.x17.as_zr(), 0u8, width_bits.as(u8)))!;
+                    self.code.try_orr_reg(RegWidth.w64, dst.as_zr(), dst.as_zr(), Gpr64.x17.as_zr(), .shift = .lsl, .amount = start_bits.as(u8))!;
+                }
             },
             _ => self.code.try_mov_reg(RegWidth.w64, dst.as_zr(), r0.as_zr())!,
         }

@@ -151,6 +151,7 @@ pub use osdc_unwind.{
     flurry_osdc_unwind_with,
     osdc_unwind_min_frame_bytes,
 }
+pub use rt_sources.{FLURRY_RT_SOFT_ARITH_SRC, FLURRY_RT_SOFT_MATH_SRC}
 pub use soft_arith.{
     INT128_FLAG_CHECKED,
     INT128_FLAG_OVF_PRED,

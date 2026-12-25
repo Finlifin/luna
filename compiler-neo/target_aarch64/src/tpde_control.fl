@@ -292,11 +292,9 @@ where
             self.regs.gpr.unlock_mask(arg_lock_mask);
             return error Aarch64CodegenErr.MalformedFlowGraph;
         }
-        if hot.flags.is_tail_call() and stack_bytes == 0u32 and self.frame.cursor.* <= 16u32 {
-            map_enc(self.code.try_b_sym(sym))!;
-        } else {
-            map_enc(self.code.try_bl_sym(sym))!;
-        }
+        -- Track-1 TPDE emits prologue after body, so always call via `bl` to guarantee
+        -- balanced frame teardown (Track-2 `max-opt` lowers true sibling tail calls via `b`).
+        map_enc(self.code.try_bl_sym(sym))!;
         if stack_bytes > 0u32 {
             map_enc(self.code.try_add_sp_imm(stack_bytes))!;
         }
@@ -412,11 +410,32 @@ where
         self.regs.gpr.mark_used_mask(self.abi.gp_caller_saved.*);
         self.regs.vec.mark_used_mask(self.abi.vec_caller_saved.*);
 
-        if ret_abi == FLOW_RET_ABI_PAIR16 {
-            let pair_off = self.alloc_frame_slot(16u32, 8u32);
-            map_enc(self.code.try_str_any_off(8u32, Gpr64.x0.as_zr(), Gpr64.fp.as_sp(), pair_off))!;
-            map_enc(self.code.try_str_any_off(8u32, Gpr64.x1.as_zr(), Gpr64.fp.as_sp(), pair_off + 8i32))!;
-            map_enc(self.code.try_addr_plus_off(Gpr64.x0, Gpr64.fp.as_sp(), pair_off))!;
+        if ret_abi == FLOW_RET_ABI_SRET {
+            if sret_val is sv? do {
+                self.try_materialize_slot_into(self.val_slot_of(sv), Gpr64.x0)!;
+            }
+        } else if ret_abi == FLOW_RET_ABI_PAIR16 or ret_abi == FLOW_RET_ABI_GPRS {
+            let n = if ret_abi == FLOW_RET_ABI_PAIR16 {
+                2usize
+            } else {
+                self.abi.private_result_words(graph.packet_aux(pkt, 1usize).unwrap_or(0u32))
+                    .ok_or(Aarch64CodegenErr.MalformedFlowGraph)!
+            }
+            let start = self.alloc_frame_slot((n * 8usize).as(u32), 8u32);
+            for i in 0usize..n {
+                let reg = self.abi.gp_rets[i].*;
+                map_enc(self.code.try_str_any_off(8u32, reg.as_zr(), Gpr64.fp.as_sp(), start + (i * 8usize).as(i32)))!;
+            }
+            map_enc(self.code.try_addr_plus_off(Gpr64.x0, Gpr64.fp.as_sp(), start))!;
+        } else if ret_abi == FLOW_RET_ABI_HFA {
+            let n = graph.packet_aux(pkt, 1usize).unwrap_or(1u32).clamp(1u32, 4u32).as(usize);
+            let start = self.alloc_frame_slot((n * 8usize).as(u32), 8u32);
+            for i in 0usize..n {
+                let fp_r = self.abi.fp_rets[i].*;
+                self.code.try_fmov_fp_to_gp(regs.FloatWidth.f64, Gpr64.x16.as_zr(), fp_r)!;
+                map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), start + (i * 8usize).as(i32)))!;
+            }
+            map_enc(self.code.try_addr_plus_off(Gpr64.x0, Gpr64.fp.as_sp(), start))!;
         }
         self.bind_slot_gpr(out_slot, Gpr64.x0, true, false);
         self.last_written_slot.* = out_slot;
@@ -511,11 +530,19 @@ where
                 map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x0, Gpr64.x16.as_sp(), 0i32))!;
                 map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x1, Gpr64.x16.as_sp(), 8i32))!;
             } else if ret_abi == FLOW_RET_ABI_GPRS {
-                let n = self.abi.private_result_words(graph.packet_aux(pkt, 2usize).unwrap_or(24u32)).unwrap_or(3usize);
+                let n = self.abi.private_result_words(graph.packet_aux(pkt, 1usize).unwrap_or(24u32)).unwrap_or(3usize);
                 self.try_materialize_slot_into(self.val_slot_of(rv), Gpr64.x16)!;
                 for i in 0usize..n {
                     let reg = self.abi.gp_rets[i].*;
                     map_enc(self.code.try_ldr_any_off(8u32, reg, Gpr64.x16.as_sp(), (i * 8usize).as(i32)))!;
+                }
+            } else if ret_abi == FLOW_RET_ABI_HFA {
+                let n = graph.packet_aux(pkt, 1usize).unwrap_or(1u32).clamp(1u32, 4u32).as(usize);
+                self.try_materialize_slot_into(self.val_slot_of(rv), Gpr64.x16)!;
+                for i in 0usize..n {
+                    let fp_r = self.abi.fp_rets[i].*;
+                    map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x17, Gpr64.x16.as_sp(), (i * 8usize).as(i32)))!;
+                    self.code.try_fmov_gp_to_fp(regs.FloatWidth.f64, fp_r, Gpr64.x17.as_zr())!;
                 }
             } else {
                 self.try_materialize_slot_into(self.val_slot_of(rv), Gpr64.x0)!;
@@ -535,26 +562,112 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
+        -- `val_in = [err_slot_ptr, sret_ptr?]`, `aux = [propagates, catch_rid_or_0, ok_w, ret_abi, err_max, total_bytes]`.
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let src_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            let ok_lbl = map_enc(self.code.try_alloc_label())!;
+            map_enc(self.code.try_cbz_label(RegWidth.w64, Gpr64.x0.as_zr(), ok_lbl))!;
+            map_enc(self.code.try_b_label(self.epilogue_label.*))!;
+            map_enc_only(self.code.bind_label(ok_lbl))!;
+            self.bind_slot_gpr(out_slot, Gpr64.x1, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
+        let propagates = graph.packet_aux(pkt, 0usize).unwrap_or(0u32) != 0u32;
+        let catch_rid_opt = graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r));
+        let payload_w = graph.packet_aux(pkt, 2usize).unwrap_or(8u32);
+        let ret_abi = graph.packet_aux(pkt, 3usize).unwrap_or(FLOW_RET_ABI_PAIR16);
+        let merge_off = self.try_ensure_home_slot(out_slot)!;
+        let err_lbl = map_enc(self.code.try_alloc_label())!;
+        let join_lbl = map_enc(self.code.try_alloc_label())!;
+
         self.try_flush_non_fixed_regs()!;
         self.try_materialize_slot_into(self.val_slot_of(src_v), Gpr64.x16)!;
         -- `[x16 + 0]` = tag (0 = ok, non-zero = error), `[x16 + 8]` = payload
         map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x17, Gpr64.x16.as_sp(), 0i32))!;
-        let ok_lbl = map_enc(self.code.try_alloc_label())!;
-        map_enc(self.code.try_cbz_label(RegWidth.w64, Gpr64.x17.as_zr(), ok_lbl))!;
-        -- Propagate error pair in (x0 = tag, x1 = payload) to epilogue
-        self.code.try_mov_reg(RegWidth.w64, Gpr64.x0.as_zr(), Gpr64.x17.as_zr())!;
-        map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x1, Gpr64.x16.as_sp(), 8i32))!;
-        map_enc(self.code.try_b_label(self.epilogue_label.*))!;
+        map_enc(self.code.try_cbnz_label(RegWidth.w64, Gpr64.x17.as_zr(), err_lbl))!;
 
-        map_enc_only(self.code.bind_label(ok_lbl))!;
-        let dst = self.try_acquire_gpr()!;
-        let dg = self.lock_gpr(dst, out_slot);
-        let res = map_enc(self.code.try_ldr_any_off(8u32, dst, Gpr64.x16.as_sp(), 8i32));
-        self.unlock(dg);
-        res!;
-        self.bind_slot_gpr(out_slot, dst, true, false);
+        -- Happy path (`tag == 0`): extract ok payload into `merge_off`
+        when {
+            payload_w == 0u32 => self.code.try_movz(RegWidth.w64, Gpr64.x17.as_zr(), 0u16, 0u8)!,
+            payload_w > 8u32 => map_enc(self.code.try_addr_plus_off(Gpr64.x17, Gpr64.x16.as_sp(), 8i32))!,
+            else => map_enc(self.code.try_ldr_any_off(payload_w, Gpr64.x17, Gpr64.x16.as_sp(), 8i32))!,
+        }
+        map_enc(self.code.try_str_any_off(8u32, Gpr64.x17.as_zr(), Gpr64.fp.as_sp(), merge_off))!;
+        map_enc(self.code.try_b_label(join_lbl))!;
+
+        -- Error path (`tag != 0`)
+        map_enc_only(self.code.bind_label(err_lbl))!;
+        if propagates {
+            let sret_opt = if ret_abi == FLOW_RET_ABI_SRET {
+                graph.packet_val_in(pkt, 1usize)
+            } else {
+                null
+            }
+            if ret_abi == FLOW_RET_ABI_GPRS {
+                let bytes? = graph.err_elim_error_bytes(pkt) else {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
+                let total = graph.packet_aux(pkt, 5usize).unwrap_or(bytes);
+                let n = self.abi.private_result_words(total).ok_or(Aarch64CodegenErr.MalformedFlowGraph)!;
+                for wi in 0usize..n {
+                    let reg = self.abi.gp_rets[wi].*;
+                    let off = (wi * 8usize).as(i32);
+                    if (wi * 8usize).as(u32) < bytes {
+                        map_enc(self.code.try_ldr_any_off(8u32, reg, Gpr64.x16.as_sp(), off))!;
+                    } else {
+                        self.code.try_movz(RegWidth.w64, reg.as_zr(), 0u16, 0u8)!;
+                    }
+                }
+            } else if sret_opt is sret_v? do {
+                let bytes? = graph.err_elim_error_bytes(pkt) else {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
+                self.code.try_mov_reg(RegWidth.w64, Gpr64.x9.as_zr(), Gpr64.x16.as_zr())!;
+                self.try_materialize_slot_into(self.val_slot_of(sret_v), Gpr64.x10)!;
+                self.regs.gpr.mark_used_hw(9u8);
+                self.regs.gpr.mark_used_hw(10u8);
+                self.try_emit_multiword_copy(Gpr64.x10, 0i32, Gpr64.x9, 0i32, bytes)!;
+            } else if ret_abi == FLOW_RET_ABI_SCALAR {
+                self.code.try_mov_reg(RegWidth.w64, Gpr64.x0.as_zr(), Gpr64.x16.as_zr())!;
+            } else {
+                let err_w = graph.packet_aux(pkt, 4usize).unwrap_or(payload_w);
+                self.code.try_mov_reg(RegWidth.w64, Gpr64.x0.as_zr(), Gpr64.x17.as_zr())!;
+                if err_w == 0u32 {
+                    self.code.try_movz(RegWidth.w64, Gpr64.x1.as_zr(), 0u16, 0u8)!;
+                } else {
+                    map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x1, Gpr64.x16.as_sp(), 8i32))!;
+                }
+            }
+            map_enc(self.code.try_b_label(self.epilogue_label.*))!;
+        } else if catch_rid_opt is crid? do {
+            if graph.region_row(crid) is crow0? do {
+                if crow0.args.len_usize() >= 1usize {
+                    if graph.extra_word(crow0.args.start_usize()) is aw? do {
+                        if FlowValId.new(aw) is afv? do {
+                            let a_off = self.try_ensure_home_slot(self.val_slot_of(afv))!;
+                            map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), a_off))!;
+                        }
+                    }
+                }
+            }
+            self.try_emit_region_fused(graph, crid)!;
+            if graph.region_row(crid) is crow? do {
+                if crow.results.len_usize() >= 1usize {
+                    if graph.extra_word(crow.results.start_usize()) is cw? do {
+                        if FlowValId.new(cw) is cfv? do {
+                            self.try_materialize_slot_into(self.val_slot_of(cfv), Gpr64.x16)!;
+                            map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), merge_off))!;
+                        }
+                    }
+                }
+            }
+            self.try_flush_non_fixed_regs()!;
+        } else {
+            self.code.try_brk(1u16)!;
+        }
+
+        map_enc_only(self.code.bind_label(join_lbl))!;
         self.last_written_slot.* = out_slot;
     }
 

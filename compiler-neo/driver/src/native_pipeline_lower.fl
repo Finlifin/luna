@@ -5,7 +5,7 @@
     mid-end optimization, and single-leaf TPDE compilation for `< 5ms` Path-1 hot-patching.
 -}
 use codegen.Bindings;
-use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PackageId, PurityTier, SymId}
+use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PackageId, PurityTier, SymId, TargetSpec}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_flow_ir.{
     FLOW_RET_ABI_SCALAR,
@@ -1498,6 +1498,7 @@ where
             effect_synth.uses_effect_rt,
             effect_synth.uses_capturing_rt,
             effect_synth.synth_units.ref,
+            .target = opts.target,
         )!;
     }
     let synth_prof = profile_for_options(backend, opts);
@@ -2220,7 +2221,7 @@ where
     -- Demand-synthesize direct-effect OSDC runtime helpers if the dirty edit
     -- introduced the first non-capturing effect handler in this bundle.
     if effect_synth.uses_effect_rt and not bundle.uses_effect_rt.* {
-        synthesize_osdc_runtime_units(fc, true, false, effect_synth.synth_units.ref)!;
+        synthesize_osdc_runtime_units(fc, true, false, effect_synth.synth_units.ref, .target = opts.target)!;
     }
     if not effect_synth.synth_units.is_empty() {
         let synth_prof = profile_for_options(backend, opts);
@@ -2379,6 +2380,7 @@ const RT_STATE_PREPARED: u32 = 4u32;
 const RT_FRAME_RESERVE: u64 = 256u64;
 const RT_STACK_MARGIN: u64 = 512u64;
 const RT_SWITCH_FRAME_BYTES: u64 = 64u64;
+const RT_SWITCH_FRAME_BYTES_AARCH64: u64 = 176u64;
 const RT_DEFAULT_STACK_BYTES: u64 = 262144u64;
 const RT_PAGE_SIZE: u64 = 4096u64;
 const RT_ALIGN_DOWN_16: u64 = 0xFFFF_FFFF_FFFF_FFF0u64;
@@ -3346,7 +3348,15 @@ fn synth_flurry_cont_drive(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     b.finish()
 }
 
-fn synth_flurry_cap_start(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+fn synth_flurry_cap_start(
+    fc: *Fcu,
+    .target: TargetSpec = TargetSpec.host_x86_64_linux(),
+) -> !DriverErr SyntheticFlowUnit {
+    let switch_frame_bytes = if target.arch == .aarch64 {
+        RT_SWITCH_FRAME_BYTES_AARCH64
+    } else {
+        RT_SWITCH_FRAME_BYTES
+    }
     let (b0, args) = RtFlowBuilder.new(fc, "flurry_cap_start", 0x7FFF_FD0Cu32, 6usize)!;
     var b = b0;
     let r = b.root_rid;
@@ -3376,7 +3386,7 @@ fn synth_flurry_cap_start(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     b.ref.emit_gamma(r, is_null, oom_r, chk_r)!;
 
     let len = b.ref.ld64(r, cap_slot, 0i32);
-    let hdr_bytes = b.ref.c64(r, RT_FRAME_RESERVE + RT_STACK_MARGIN + RT_SWITCH_FRAME_BYTES);
+    let hdr_bytes = b.ref.c64(r, RT_FRAME_RESERVE + RT_STACK_MARGIN + switch_frame_bytes);
     let small = b.ref.cmp(r, .ult, len, need);
     let tiny = b.ref.cmp(r, .ult, len, hdr_bytes);
     let avail = b.ref.bin64(r, .int_sub, len, hdr_bytes);
@@ -3405,7 +3415,7 @@ fn synth_flurry_cap_start(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let k = b.ref.bin64(r, .int_sub, aligned, fr_res);
     let buf_raw = b.ref.bin64(r, .int_sub, k, bn);
     let b_out = b.ref.bin64(r, .bit_and, buf_raw, align16);
-    let sw_bytes = b.ref.c64(r, RT_SWITCH_FRAME_BYTES);
+    let sw_bytes = b.ref.c64(r, switch_frame_bytes);
     let sp = b.ref.bin64(r, .int_sub, b_out, sw_bytes);
 
     let _ = b.ref.call(r, "flurry_memset", [k, zero, fr_res].as_slice(), b.ty_unit)!;
@@ -3615,6 +3625,7 @@ fn synthesize_osdc_runtime_units(
     uses_effect_rt: bool,
     uses_capturing_rt: bool,
     out: *Vec<SyntheticFlowUnit>,
+    .target: TargetSpec = TargetSpec.host_x86_64_linux(),
 ) -> !DriverErr void
 where
     requires separated(fc, out),
@@ -3641,7 +3652,7 @@ where
     out.push(synth_flurry_cont_retire(fc)!);
     out.push(synth_flurry_cont_entry(fc)!);
     out.push(synth_flurry_cont_drive(fc)!);
-    out.push(synth_flurry_cap_start(fc)!);
+    out.push(synth_flurry_cap_start(fc, .target = target)!);
     out.push(synth_flurry_cont_yield(fc)!);
     out.push(synth_flurry_cont_prepare(fc)!);
     out.push(synth_flurry_cont_continue(fc)!);

@@ -15,9 +15,11 @@ use abi.{AbiRegSpec, CallingConv}
 use errors.Aarch64CodegenErr;
 use isa.IsaFeatureMask;
 use luna_base.deliver_domain_alloc;
+use luna_body_ir.IntrinsicOperation;
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
     FLOW_RET_ABI_GPRS,
+    FLOW_RET_ABI_HFA,
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
@@ -29,6 +31,7 @@ use luna_flow_ir.{
     FlowFloatUnOp,
     FlowGraph,
     FlowIntBinOp,
+    FlowNodeHotRow,
     FlowNodeId,
     FlowOpKind,
     FlowRegionId,
@@ -50,6 +53,7 @@ use luna_mach_ir.{
     MachInstFlags,
     MachInstId,
     MachOperand,
+    PhysLoc,
     MachSymId,
     PReg,
     RegClass,
@@ -109,6 +113,12 @@ pub enum Aarch64MachOp {
     popcnt_r64 = 40,
     sxtw_r64 = 41,
     ubfx_ri = 42,
+    bit_concat = 43,
+    bit_update = 44,
+    bit_window_dyn = 45,
+    bit_bextr_rr64 = 46,
+    smulh_rr32 = 47,
+    umulh_rr32 = 48,
     -- Compare & conditional select (macro-fusible!)
     cmp_rr64 = 50,
     cmp_ri12 = 51,
@@ -142,6 +152,8 @@ pub enum Aarch64MachOp {
     neon_splat = 95,
     neon_extract = 96,
     neon_reduce = 97,
+    neon_select = 98,
+    byte_scan = 99,
     -- Atomics & Barriers & System
     atomic_load = 100,
     atomic_store = 101,
@@ -162,6 +174,7 @@ pub enum Aarch64MachOp {
     b_sym = 126,
     ret = 127,
     brk = 128,
+    br_tail = 129,
     -- Incoming parameter def anchor (eliminates undef-use in entry block)
     param_def = 130,
     -- Copy fixed arg reg before call / capture return reg
@@ -225,6 +238,12 @@ impl Aarch64MachOp {
             .popcnt_r64 => "cnt+addv",
             .sxtw_r64 => "sxtw",
             .ubfx_ri => "ubfx",
+            .bit_concat => "bit.concat",
+            .bit_update => "bit.update",
+            .bit_window_dyn => "bit.win.dyn",
+            .bit_bextr_rr64 => "bextr",
+            .smulh_rr32 => "smull.hi32",
+            .umulh_rr32 => "umull.hi32",
             .cmp_rr64 => "cmp",
             .cmp_ri12 => "cmp.imm",
             .tst_rr64 => "tst",
@@ -254,6 +273,8 @@ impl Aarch64MachOp {
             .neon_splat => "dup",
             .neon_extract => "umov",
             .neon_reduce => "addv",
+            .neon_select => "bsl",
+            .byte_scan => "neon.scan",
             .atomic_load => "ldar",
             .atomic_store => "stlr",
             .atomic_rmw => "ldadd/llsc",
@@ -272,6 +293,7 @@ impl Aarch64MachOp {
             .b_sym => "b.tail",
             .ret => "ret",
             .brk => "brk",
+            .br_tail => "br.tail",
             .param_def => "param",
             .copy_to_fixed => "mov.arg",
             .copy_from_fixed => "mov.ret",
@@ -310,7 +332,7 @@ where
             if ops.len() >= 1usize {
                 if ops[0usize].*.as_vreg() is v? do {
                     if v.index() < func.vreg_remat_const.len() and func.vreg_remat_const.get(v.index()).unwrap().is_none() {
-                        func.vreg_remat_const.set(v.index(), iid.raw_u32());
+                        func.vreg_remat_const.set(v.index(), PhysLoc.recipe_token(iid));
                     }
                 }
             }
@@ -360,6 +382,15 @@ where
     }
 }
 
+struct RegionExtraVReg {
+    owner_slot: usize,
+    out_idx: usize,
+    vreg: VReg,
+    is_vec: bool,
+}
+
+derive Clone, Copy, Eq, Debug for RegionExtraVReg;
+
 struct IselState
 where
     A: Type,
@@ -374,6 +405,7 @@ where
     val_vreg: Vec<?VReg, .A = A, .allocator = alloc>,
     val_slot: Vec<?SpillSlotId, .A = A, .allocator = alloc>,
     val_is_vec: Vec<bool, .A = A, .allocator = alloc>,
+    region_extras: Vec<RegionExtraVReg, .A = A, .allocator = alloc>,
     builders: Vec<BlockBuild<A, alloc>, .A = A, .allocator = alloc>,
     cur_block: usize,
 }
@@ -513,6 +545,21 @@ where
         v
     }
 
+    fn lookup_region_extra(*self, owner_slot: usize, out_idx: usize) -> ?RegionExtraVReg {
+        var i = self.region_extras.len();
+        while i > 0usize {
+            i -= 1usize;
+            let e = self.region_extras.get(i).unwrap();
+            return e while e.owner_slot == owner_slot and e.out_idx == out_idx;
+        }
+        null
+    }
+
+    fn val_is_vec_slot(*self, fv: FlowValId) -> bool {
+        let s = self.slot_of(fv);
+        if s < self.val_is_vec.len() { self.val_is_vec.get(s).unwrap() } else { false }
+    }
+
     fn try_copy_gpr(*self, src: VReg) -> ![AllocErr, Aarch64CodegenErr] VReg {
         let tmp = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
         var fl = MachInstFlags.empty();
@@ -536,6 +583,7 @@ where
         let row? = graph.region_row(rid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let n_nodes = row.nodes.len_usize();
         for ni in 0usize..n_nodes {
+            break while self.block_ends_with_terminator(self.cur_block.*);
             let raw_nid? = graph.extra_word(row.nodes.start_usize() + ni) else { continue; }
             let nid? = FlowNodeId.new(raw_nid) else { continue; }
             let hot? = graph.hot_row(nid) else { continue; }
@@ -610,6 +658,7 @@ where
                 .field_get or .enum_tag_get => self.try_lower_field_get(graph, nid, hot.op, out_slot)!,
                 .tuple_make or .array_make or .record_make or .variant_make or .union_make =>
                     self.try_lower_aggregate_make(graph, nid, hot.op, out_slot)!,
+                .err_wrap => self.try_lower_err_wrap(graph, nid, out_slot)!,
                 .fn_addr or .static_addr or .const_addr or .const_str or .const_sym or .const_term => {
                     if hot.op == .const_str and hot.flags.is_packet {
                         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
@@ -679,9 +728,10 @@ where
                 },
                 .simd_mem => self.try_lower_simd_mem(graph, nid, out_slot)!,
                 .simd_op => self.try_lower_simd_op(graph, nid, out_slot)!,
-                .apply_direct or .intrinsic_call or .osdc_drop_call or .eff_request or .eff_resume =>
-                    self.try_lower_call_direct(graph, nid, hot.op, out_slot)!,
-                .apply_indirect or .apply_dyn => self.try_lower_call_indirect(graph, nid, out_slot)!,
+                .byte_scan_vec => self.try_lower_byte_scan_vec(graph, nid, out_slot)!,
+                .apply_direct or .intrinsic_call or .osdc_drop_call or .eff_request or .eff_resume or .eff_stack_pool =>
+                    self.try_lower_call_direct(graph, nid, hot, out_slot)!,
+                .apply_indirect or .apply_dyn => self.try_lower_call_indirect(graph, nid, hot, out_slot)!,
                 .seq_node or .handle_scope => {
                     if graph.decode_packet(nid) is pkt? do {
                         if graph.packet_aux(pkt, 0usize) is child_raw? do {
@@ -695,6 +745,24 @@ where
                 .gamma_switch => self.try_lower_gamma_switch(graph, nid, out_slot, loop_depth)!,
                 .theta_loop => self.try_lower_theta_loop(graph, nid, out_slot, loop_depth)!,
                 .early_exit => self.try_lower_early_exit(graph, nid)!,
+                .err_elim => self.try_lower_err_elim(graph, nid, out_slot, loop_depth)!,
+                .osdc_drop_node => {
+                    let sid = map_mach_err(
+                        self.func.try_add_spill_slot(
+                            SpillSlotDesc { size_bytes: 32u32, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+                        ),
+                    )!;
+                    self.val_slot.set(out_slot, sid);
+                    let v = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+                    var fl = MachInstFlags.empty();
+                    fl.is_remat = true;
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.addr_slot,
+                        [MachOperand.def_reg(v, RegClass.gpr64), MachOperand.slot_ref(sid, RegClass.gpr64)].as_slice(),
+                        .flags = fl,
+                    )!;
+                    self.val_vreg.set(out_slot, v);
+                },
                 .runtime_trap => {
                     var fl = MachInstFlags.empty();
                     fl.is_terminator = true;
@@ -704,8 +772,19 @@ where
                 .region_out => {
                     if graph.decode_packet(nid) is pkt? do {
                         if graph.packet_val_in(pkt, 0usize) is ov? do {
-                            let v = self.try_get_or_materialize_vreg(graph, ov)!;
-                            self.val_vreg.set(out_slot, v);
+                            let out_idx = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                            let owner_slot = self.slot_of(ov);
+                            if out_idx == 0usize {
+                                let v = self.try_get_or_materialize_vreg(graph, ov)!;
+                                self.val_vreg.set(out_slot, v);
+                                self.val_is_vec.set(out_slot, self.val_is_vec_slot(ov));
+                            } else if self.lookup_region_extra(owner_slot, out_idx) is extra? do {
+                                self.val_vreg.set(out_slot, extra.vreg);
+                                self.val_is_vec.set(out_slot, extra.is_vec);
+                            } else {
+                                let v = self.try_get_or_materialize_vreg(graph, ov)!;
+                                self.val_vreg.set(out_slot, v);
+                            }
                         }
                     }
                 },
@@ -769,6 +848,91 @@ where
             return;
         }
 
+        if bin_op == .bit_blsr {
+            let tmp = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+            let _ = self.try_emit_inst(
+                Aarch64MachOp.sub_ri12,
+                [MachOperand.def_reg(tmp, RegClass.gpr64), MachOperand.use_reg(lv, RegClass.gpr64), MachOperand.imm_i32(1i32)].as_slice(),
+            )!;
+            let _ = self.try_emit_inst(
+                Aarch64MachOp.and_rr64,
+                [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(lv, RegClass.gpr64), MachOperand.use_reg(tmp, RegClass.gpr64)].as_slice(),
+            )!;
+            self.val_vreg.set(out_slot, dst);
+            return;
+        }
+
+        if bin_op == .bit_blsi {
+            let tmp = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+            let _ = self.try_emit_inst(
+                Aarch64MachOp.neg_r64,
+                [MachOperand.def_reg(tmp, RegClass.gpr64), MachOperand.use_reg(lv, RegClass.gpr64)].as_slice(),
+            )!;
+            let _ = self.try_emit_inst(
+                Aarch64MachOp.and_rr64,
+                [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(lv, RegClass.gpr64), MachOperand.use_reg(tmp, RegClass.gpr64)].as_slice(),
+            )!;
+            self.val_vreg.set(out_slot, dst);
+            return;
+        }
+
+        if bin_op == .bit_bextr {
+            let rhs_v? = graph.packet_val_in(pkt, 1usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+            var const_ctrl: ?u64 = null;
+            if not rhs_v.is_region_arg() {
+                if FlowNodeId.from_index(rhs_v.slot_index()) is cnid? do {
+                    if graph.hot_row(cnid) is chot? do {
+                        if chot.op == .const_int {
+                            const_ctrl = chot.data;
+                        }
+                    }
+                }
+            }
+            if const_ctrl is ctrl? do {
+                let start = (ctrl'bitvec and 0xFFu64'bitvec).as(u64).as(u32);
+                let len = ((ctrl / 256u64)'bitvec and 0xFFu64'bitvec).as(u64).as(u32);
+                if start >= 64u32 or len == 0u32 {
+                    let pool_i = self.try_push_imm64(0u64)!;
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.mov_imm64,
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand {
+                                role: .imm64_idx,
+                                reg_class: .gpr64,
+                                aux_u8: 0u8,
+                                flags: 0u8,
+                                payload: pool_i,
+                            },
+                        ].as_slice(),
+                    )!;
+                } else {
+                    let eff_len = if start + len > 64u32 { 64u32 - start } else { len }
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.ubfx_ri,
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(lv, RegClass.gpr64),
+                            MachOperand.imm_i32(start.as(i32)),
+                            MachOperand.imm_i32(eff_len.as(i32)),
+                        ].as_slice(),
+                    )!;
+                }
+            } else {
+                let rv = self.try_get_or_materialize_vreg(graph, rhs_v)!;
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.bit_bextr_rr64,
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(lv, RegClass.gpr64),
+                        MachOperand.use_reg(rv, RegClass.gpr64),
+                    ].as_slice(),
+                )!;
+            }
+            self.val_vreg.set(out_slot, dst);
+            return;
+        }
+
         if bin_op == .cmov_select {
             let tv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
             let fv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 2usize).unwrap())!;
@@ -814,8 +978,10 @@ where
             .int_add => Aarch64MachOp.add_rr64,
             .int_sub => Aarch64MachOp.sub_rr64,
             .int_mul => Aarch64MachOp.mul_rr64,
-            .int_mulhi_u or .int_mulhi_u32 => Aarch64MachOp.umulh_rr64,
-            .int_mulhi_s or .int_mulhi_s32 => Aarch64MachOp.smulh_rr64,
+            .int_mulhi_u => Aarch64MachOp.umulh_rr64,
+            .int_mulhi_u32 => Aarch64MachOp.umulh_rr32,
+            .int_mulhi_s => Aarch64MachOp.smulh_rr64,
+            .int_mulhi_s32 => Aarch64MachOp.smulh_rr32,
             .int_sdiv => Aarch64MachOp.sdiv_rr64,
             .int_udiv => Aarch64MachOp.udiv_rr64,
             .int_srem => Aarch64MachOp.srem_rr64,
@@ -1067,22 +1233,132 @@ where
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let sv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
         let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
-        if op == .bit_slice or op == .bit_window or op == .bit_index {
-            let lo = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
-            let hi = if op == .bit_index { lo + 1u32 } else { graph.packet_aux(pkt, 1usize).unwrap_or(64u32) }
-            let w = if hi > lo { hi - lo } else { 1u32 }
-            let ops = [
-                MachOperand.def_reg(dst, RegClass.gpr64),
-                MachOperand.use_reg(sv, RegClass.gpr64),
-                MachOperand.imm_i32(lo.as(i32)),
-                MachOperand.imm_i32(w.as(i32)),
-            ];
-            let _ = self.try_emit_inst(Aarch64MachOp.ubfx_ri, ops.as_slice())!;
-        } else {
-            var fl = MachInstFlags.empty();
-            fl.is_copy = true;
-            let ops = [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(sv, RegClass.gpr64)];
-            let _ = self.try_emit_inst(Aarch64MachOp.mov_rr64, ops.as_slice(), .flags = fl)!;
+        op match {
+            .bit_slice => {
+                let lo = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                let hi = graph.packet_aux(pkt, 1usize).unwrap_or(64u32);
+                let w = if hi > lo { hi - lo } else { 1u32 }
+                let ops = [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(sv, RegClass.gpr64),
+                    MachOperand.imm_i32(lo.as(i32)),
+                    MachOperand.imm_i32(w.as(i32)),
+                ];
+                let _ = self.try_emit_inst(Aarch64MachOp.ubfx_ri, ops.as_slice())!;
+            },
+            .bit_window => {
+                if pkt.val_in.len_usize() >= 3usize {
+                    let lov = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
+                    let hiv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 2usize).unwrap())!;
+                    let ops = [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(sv, RegClass.gpr64),
+                        MachOperand.use_reg(lov, RegClass.gpr64),
+                        MachOperand.use_reg(hiv, RegClass.gpr64),
+                    ];
+                    let _ = self.try_emit_inst(Aarch64MachOp.bit_window_dyn, ops.as_slice())!;
+                } else {
+                    let lo = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                    let hi = graph.packet_aux(pkt, 1usize).unwrap_or(64u32);
+                    let w = if hi > lo { hi - lo } else { 1u32 }
+                    let ops = [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(sv, RegClass.gpr64),
+                        MachOperand.imm_i32(lo.as(i32)),
+                        MachOperand.imm_i32(w.as(i32)),
+                    ];
+                    let _ = self.try_emit_inst(Aarch64MachOp.ubfx_ri, ops.as_slice())!;
+                }
+            },
+            .bit_index => {
+                if pkt.val_in.len_usize() >= 2usize {
+                    let iv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
+                    let sh = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.lsr_rr64,
+                        [
+                            MachOperand.def_reg(sh, RegClass.gpr64),
+                            MachOperand.use_reg(sv, RegClass.gpr64),
+                            MachOperand.use_reg(iv, RegClass.gpr64),
+                        ].as_slice(),
+                    )!;
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.ubfx_ri,
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(sh, RegClass.gpr64),
+                            MachOperand.imm_i32(0i32),
+                            MachOperand.imm_i32(1i32),
+                        ].as_slice(),
+                    )!;
+                } else {
+                    let lo = graph.packet_aux(pkt, 0usize).unwrap_or(0u32) % 64u32;
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.ubfx_ri,
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(sv, RegClass.gpr64),
+                            MachOperand.imm_i32(lo.as(i32)),
+                            MachOperand.imm_i32(1i32),
+                        ].as_slice(),
+                    )!;
+                }
+            },
+            .bit_eq => {
+                let rv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
+                let cmp_raw = graph.packet_aux(pkt, 0usize).unwrap_or(FlowCmpKind.eq.code());
+                let cmp = FlowCmpKind.from_code(cmp_raw).unwrap_or(FlowCmpKind.eq);
+                let cc = CondCode.from_flow_cmp(cmp);
+                var cfl = MachInstFlags.empty();
+                cfl.defs_flags = true;
+                cfl.is_macro_fusible = true;
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.cmp_rr64,
+                    [MachOperand.use_reg(sv, RegClass.gpr64), MachOperand.use_reg(rv, RegClass.gpr64)].as_slice(),
+                    .flags = cfl,
+                )!;
+                var sfl = MachInstFlags.empty();
+                sfl.uses_flags = true;
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.cset_cc,
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(cc.raw_u8().as(i32))].as_slice(),
+                    .flags = sfl,
+                )!;
+            },
+            .bit_concat => {
+                let lv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
+                let lo_bits = graph.packet_aux(pkt, 0usize).unwrap_or(32u32).min(63u32);
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.bit_concat,
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(sv, RegClass.gpr64),
+                        MachOperand.use_reg(lv, RegClass.gpr64),
+                        MachOperand.imm_i32(lo_bits.as(i32)),
+                    ].as_slice(),
+                )!;
+            },
+            .bit_update => {
+                let iv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
+                let start_bits = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).min(63u32);
+                let width_bits = graph.packet_aux(pkt, 1usize).unwrap_or(64u32 - start_bits).min(64u32 - start_bits);
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.bit_update,
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(sv, RegClass.gpr64),
+                        MachOperand.use_reg(iv, RegClass.gpr64),
+                        MachOperand.imm_i32(start_bits.as(i32)),
+                        MachOperand.imm_i32(width_bits.as(i32)),
+                    ].as_slice(),
+                )!;
+            },
+            _ => {
+                var fl = MachInstFlags.empty();
+                fl.is_copy = true;
+                let ops = [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(sv, RegClass.gpr64)];
+                let _ = self.try_emit_inst(Aarch64MachOp.mov_rr64, ops.as_slice(), .flags = fl)!;
+            },
         }
         self.val_vreg.set(out_slot, dst);
     }
@@ -1579,21 +1855,56 @@ where
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let mode = SimdMemMode.decode(graph.packet_aux(pkt, 0usize).unwrap_or(0u32)).unwrap_or(SimdMemMode.loadu);
+        let disp = graph.packet_aux(pkt, 2usize).unwrap_or(0u32)'bitvec.as(i32);
         let pv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
         var fl = MachInstFlags.empty();
         if mode.is_store() {
             fl.has_mem_write = true;
             let vv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
-            let ops = [MachOperand.use_reg(vv, RegClass.vec128), MachOperand.use_reg(pv, RegClass.gpr64)];
+            let ops = [
+                MachOperand.use_reg(vv, RegClass.vec128),
+                MachOperand.use_reg(pv, RegClass.gpr64),
+                MachOperand.imm_i32(disp),
+            ];
             let _ = self.try_emit_inst(Aarch64MachOp.str_q, ops.as_slice(), .flags = fl)!;
         } else {
             fl.has_mem_read = true;
             let dst = map_mach_err(self.func.try_new_vreg(RegClass.vec128))!;
-            let ops = [MachOperand.def_reg(dst, RegClass.vec128), MachOperand.use_reg(pv, RegClass.gpr64)];
+            let ops = [
+                MachOperand.def_reg(dst, RegClass.vec128),
+                MachOperand.use_reg(pv, RegClass.gpr64),
+                MachOperand.imm_i32(disp),
+            ];
             let _ = self.try_emit_inst(Aarch64MachOp.ldr_q, ops.as_slice(), .flags = fl)!;
             self.val_vreg.set(out_slot, dst);
             self.val_is_vec.set(out_slot, true);
         }
+    }
+
+    fn try_lower_byte_scan_vec(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let pv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
+        let nv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
+        let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+        var fl = MachInstFlags.empty();
+        fl.has_mem_read = true;
+        let ops = [
+            MachOperand.def_reg(dst, RegClass.gpr64),
+            MachOperand.use_reg(pv, RegClass.gpr64),
+            MachOperand.use_reg(nv, RegClass.gpr64),
+        ];
+        let _ = self.try_emit_inst(Aarch64MachOp.byte_scan, ops.as_slice(), .flags = fl)!;
+        self.val_vreg.set(out_slot, dst);
     }
 
     fn try_lower_simd_op(
@@ -1638,7 +1949,7 @@ where
                 let _ = self.try_emit_inst(Aarch64MachOp.neon_extract, ops.as_slice())!;
                 self.val_vreg.set(out_slot, dst);
             },
-            .reduce_add or .reduce_max_u or .reduce_min_u or .reduce_max_s or .reduce_min_s => {
+            .reduce_add or .reduce_xor or .reduce_max_u or .reduce_min_u or .reduce_max_s or .reduce_min_s => {
                 let vv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
                 let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
                 let ops = [
@@ -1650,16 +1961,33 @@ where
                 let _ = self.try_emit_inst(Aarch64MachOp.neon_reduce, ops.as_slice())!;
                 self.val_vreg.set(out_slot, dst);
             },
-            .bit_not => {
+            .bit_not or .srl_nibble or .shl_imm or .shr_u_imm or .sar_s_imm => {
                 let av = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
+                let imm = graph.packet_aux(pkt, 3usize).unwrap_or(0u32);
                 let dst = map_mach_err(self.func.try_new_vreg(RegClass.vec128))!;
                 let ops = [
                     MachOperand.def_reg(dst, RegClass.vec128),
                     MachOperand.use_reg(av, RegClass.vec128),
                     MachOperand.imm_i32(sub_raw.as(i32)),
                     MachOperand.imm_i32(lane_bits.as(i32)),
+                    MachOperand.imm_i32(imm.as(i32)),
                 ];
                 let _ = self.try_emit_inst(Aarch64MachOp.neon_un, ops.as_slice())!;
+                self.val_vreg.set(out_slot, dst);
+                self.val_is_vec.set(out_slot, true);
+            },
+            .select => {
+                let mv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
+                let tv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
+                let fv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 2usize).unwrap())!;
+                let dst = map_mach_err(self.func.try_new_vreg(RegClass.vec128))!;
+                let ops = [
+                    MachOperand.def_reg(dst, RegClass.vec128),
+                    MachOperand.use_reg(mv, RegClass.vec128),
+                    MachOperand.use_reg(tv, RegClass.vec128),
+                    MachOperand.use_reg(fv, RegClass.vec128),
+                ];
+                let _ = self.try_emit_inst(Aarch64MachOp.neon_select, ops.as_slice())!;
                 self.val_vreg.set(out_slot, dst);
                 self.val_is_vec.set(out_slot, true);
             },
@@ -1681,11 +2009,10 @@ where
         }
     }
 
-    fn try_lower_call_direct(
+    fn try_lower_err_wrap(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         nid: FlowNodeId,
-        op: FlowOpKind,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
     where
@@ -1693,10 +2020,374 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
+        -- `aux = [tag_u32, payload_w, slot_bytes]`
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let tag = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let payload_w = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+        let req_slot = graph.packet_aux(pkt, 2usize).unwrap_or(16u32);
+        let slot_bytes = (req_slot.max(8u32 + payload_w).max(16u32) + 7u32) / 8u32 * 8u32;
+        let sid = map_mach_err(
+            self.func.try_add_spill_slot(
+                SpillSlotDesc { size_bytes: slot_bytes, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+            ),
+        )!;
+        self.val_slot.set(out_slot, sid);
+        let base_v = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+        var afl = MachInstFlags.empty();
+        afl.is_remat = true;
+        let _ = self.try_emit_inst(
+            Aarch64MachOp.addr_slot,
+            [MachOperand.def_reg(base_v, RegClass.gpr64), MachOperand.slot_ref(sid, RegClass.gpr64)].as_slice(),
+            .flags = afl,
+        )!;
+        let tag_v = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+        let tag_idx = self.try_push_imm64(tag.as(u64))!;
+        let _ = self.try_emit_inst(
+            Aarch64MachOp.mov_imm64,
+            [
+                MachOperand.def_reg(tag_v, RegClass.gpr64),
+                MachOperand { role: .imm64_idx, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: tag_idx },
+            ].as_slice(),
+        )!;
+        var sfl = MachInstFlags.empty();
+        sfl.has_mem_write = true;
+        let _ = self.try_emit_inst(
+            Aarch64MachOp.str_m64,
+            [MachOperand.use_reg(tag_v, RegClass.gpr64), MachOperand.use_reg(base_v, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+            .flags = sfl,
+        )!;
+        if graph.packet_val_in(pkt, 0usize) is pv_id? do {
+            if payload_w == 0u32 {
+                let z_v = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+                let z_idx = self.try_push_imm64(0u64)!;
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.mov_imm64,
+                    [
+                        MachOperand.def_reg(z_v, RegClass.gpr64),
+                        MachOperand { role: .imm64_idx, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: z_idx },
+                    ].as_slice(),
+                )!;
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.str_m64,
+                    [MachOperand.use_reg(z_v, RegClass.gpr64), MachOperand.use_reg(base_v, RegClass.gpr64), MachOperand.imm_i32(8i32)].as_slice(),
+                    .flags = sfl,
+                )!;
+            } else if payload_w > 8u32 {
+                let pv = self.try_get_or_materialize_vreg(graph, pv_id)!;
+                self.try_emit_multiword_copy_mach(base_v, 8i32, pv, 0i32, payload_w)!;
+            } else {
+                let pv = self.try_get_or_materialize_vreg(graph, pv_id)!;
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.str_m64,
+                    [MachOperand.use_reg(pv, RegClass.gpr64), MachOperand.use_reg(base_v, RegClass.gpr64), MachOperand.imm_i32(8i32)].as_slice(),
+                    .flags = sfl,
+                )!;
+            }
+        } else {
+            let z_v = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+            let z_idx = self.try_push_imm64(0u64)!;
+            let _ = self.try_emit_inst(
+                Aarch64MachOp.mov_imm64,
+                [
+                    MachOperand.def_reg(z_v, RegClass.gpr64),
+                    MachOperand { role: .imm64_idx, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: z_idx },
+                ].as_slice(),
+            )!;
+            let _ = self.try_emit_inst(
+                Aarch64MachOp.str_m64,
+                [MachOperand.use_reg(z_v, RegClass.gpr64), MachOperand.use_reg(base_v, RegClass.gpr64), MachOperand.imm_i32(8i32)].as_slice(),
+                .flags = sfl,
+            )!;
+        }
+        self.val_vreg.set(out_slot, base_v);
+    }
+
+    fn try_lower_err_elim(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+        loop_depth: u16,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- `val_in = [err_slot_ptr, sret_ptr?]`, `aux = [propagates, catch_rid_or_0, ok_w, ret_abi, err_max, total_bytes]`.
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let ev? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let slot_v = self.try_get_or_materialize_vreg(graph, ev)!;
+        let propagates = graph.packet_aux(pkt, 0usize).unwrap_or(0u32) != 0u32;
+        let catch_rid_opt = graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r));
+        let payload_w = graph.packet_aux(pkt, 2usize).unwrap_or(8u32);
+        let ret_abi = graph.packet_aux(pkt, 3usize).unwrap_or(FLOW_RET_ABI_PAIR16);
+
+        var lfl = MachInstFlags.empty();
+        lfl.has_mem_read = true;
+        let tag_v = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+        let _ = self.try_emit_inst(
+            Aarch64MachOp.ldr_m64,
+            [MachOperand.def_reg(tag_v, RegClass.gpr64), MachOperand.use_reg(slot_v, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+            .flags = lfl,
+        )!;
+
+        let hdr_idx = self.cur_block.*;
+        let ok_idx = self.try_new_block(.loop_depth = loop_depth)!;
+        let err_idx = self.try_new_block(.loop_depth = loop_depth, .is_cold = true)!;
+        let join_idx = self.try_new_block(.loop_depth = loop_depth)!;
+        let ok_bid = self.builders[ok_idx].id.*;
+        let err_bid = self.builders[err_idx].id.*;
+        let join_bid = self.builders[join_idx].id.*;
+
+        let join_param = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+        self.builders[join_idx].params.try_push(join_param)!;
+
+        var br_fl = MachInstFlags.empty();
+        br_fl.is_terminator = true;
+        let _ = self.try_emit_inst(
+            Aarch64MachOp.cbnz,
+            [MachOperand.use_reg(tag_v, RegClass.gpr64), MachOperand.branch_target(err_bid)].as_slice(),
+            .flags = br_fl,
+        )!;
+        let _ = self.try_emit_inst(Aarch64MachOp.b, [MachOperand.branch_target(ok_bid)].as_slice(), .flags = br_fl)!;
+        self.try_connect_edge(hdr_idx, err_idx, Slice<VReg>.empty())!;
+        self.try_connect_edge(hdr_idx, ok_idx, Slice<VReg>.empty())!;
+
+        -- Happy path (`tag == 0`): extract ok value from `[slot_v + 8]`
+        self.cur_block.* = ok_idx;
+        let ok_val = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+        when {
+            payload_w == 0u32 => {
+                let z_idx = self.try_push_imm64(0u64)!;
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.mov_imm64,
+                    [
+                        MachOperand.def_reg(ok_val, RegClass.gpr64),
+                        MachOperand { role: .imm64_idx, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: z_idx },
+                    ].as_slice(),
+                )!;
+            },
+            payload_w > 8u32 => {
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.add_ri12,
+                    [MachOperand.def_reg(ok_val, RegClass.gpr64), MachOperand.use_reg(slot_v, RegClass.gpr64), MachOperand.imm_i32(8i32)].as_slice(),
+                )!;
+            },
+            else => {
+                let lop = payload_w match {
+                    1u32 => Aarch64MachOp.ldrb_m8,
+                    2u32 => Aarch64MachOp.ldrh_m16,
+                    4u32 => Aarch64MachOp.ldr_m32,
+                    _ => Aarch64MachOp.ldr_m64,
+                }
+                let _ = self.try_emit_inst(
+                    lop,
+                    [MachOperand.def_reg(ok_val, RegClass.gpr64), MachOperand.use_reg(slot_v, RegClass.gpr64), MachOperand.imm_i32(8i32)].as_slice(),
+                    .flags = lfl,
+                )!;
+            },
+        }
+        let _ = self.try_emit_inst(Aarch64MachOp.b, [MachOperand.branch_target(join_bid)].as_slice(), .flags = br_fl)!;
+        self.try_connect_edge(ok_idx, join_idx, [ok_val].as_slice())!;
+
+        -- Error path (`tag != 0`)
+        self.cur_block.* = err_idx;
+        if propagates {
+            let sret_opt = if ret_abi == FLOW_RET_ABI_SRET {
+                graph.packet_val_in(pkt, 1usize)
+            } else {
+                null
+            }
+            if ret_abi == FLOW_RET_ABI_GPRS {
+                let bytes? = graph.err_elim_error_bytes(pkt) else {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
+                let total = graph.packet_aux(pkt, 5usize).unwrap_or(bytes);
+                let n = self.abi.private_result_words(total).ok_or(Aarch64CodegenErr.MalformedFlowGraph)!;
+                var loaded = Vec<VReg, .A = A, .allocator = alloc>.new();
+                for wi in 0usize..n {
+                    let wv = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+                    if (wi * 8usize).as(u32) < bytes {
+                        let _ = self.try_emit_inst(
+                            Aarch64MachOp.ldr_m64,
+                            [
+                                MachOperand.def_reg(wv, RegClass.gpr64),
+                                MachOperand.use_reg(slot_v, RegClass.gpr64),
+                                MachOperand.imm_i32((wi * 8usize).as(i32)),
+                            ].as_slice(),
+                            .flags = lfl,
+                        )!;
+                    } else {
+                        let z_idx = self.try_push_imm64(0u64)!;
+                        let _ = self.try_emit_inst(
+                            Aarch64MachOp.mov_imm64,
+                            [
+                                MachOperand.def_reg(wv, RegClass.gpr64),
+                                MachOperand { role: .imm64_idx, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: z_idx },
+                            ].as_slice(),
+                        )!;
+                    }
+                    loaded.try_push(wv)!;
+                }
+                var rops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
+                for wi in 0usize..loaded.len() {
+                    let c = self.try_copy_gpr(loaded.get(wi).unwrap())!;
+                    rops.try_push(MachOperand.fixed_use_reg(c, RegClass.gpr64, PReg.gp(wi.as(u8)).unwrap()))!;
+                }
+                let _ = self.try_emit_inst(Aarch64MachOp.ret, rops.as_slice(), .flags = br_fl)!;
+            } else if sret_opt is sret_v? do {
+                let bytes? = graph.err_elim_error_bytes(pkt) else {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
+                let sret_r = self.try_get_or_materialize_vreg(graph, sret_v)!;
+                self.try_emit_multiword_copy_mach(sret_r, 0i32, slot_v, 0i32, bytes)!;
+                let _ = self.try_emit_inst(Aarch64MachOp.ret, Slice<MachOperand>.empty(), .flags = br_fl)!;
+            } else if ret_abi == FLOW_RET_ABI_SCALAR {
+                let c = self.try_copy_gpr(slot_v)!;
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.ret,
+                    [MachOperand.fixed_use_reg(c, RegClass.gpr64, PReg.gp(0u8).unwrap())].as_slice(),
+                    .flags = br_fl,
+                )!;
+            } else {
+                let err_w = graph.packet_aux(pkt, 4usize).unwrap_or(payload_w);
+                let epay = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+                if err_w == 0u32 {
+                    let z_idx = self.try_push_imm64(0u64)!;
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.mov_imm64,
+                        [
+                            MachOperand.def_reg(epay, RegClass.gpr64),
+                            MachOperand { role: .imm64_idx, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: z_idx },
+                        ].as_slice(),
+                    )!;
+                } else {
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.ldr_m64,
+                        [MachOperand.def_reg(epay, RegClass.gpr64), MachOperand.use_reg(slot_v, RegClass.gpr64), MachOperand.imm_i32(8i32)].as_slice(),
+                        .flags = lfl,
+                    )!;
+                }
+                let t_copy = self.try_copy_gpr(tag_v)!;
+                let p_copy = self.try_copy_gpr(epay)!;
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.ret,
+                    [
+                        MachOperand.fixed_use_reg(t_copy, RegClass.gpr64, PReg.gp(0u8).unwrap()),
+                        MachOperand.fixed_use_reg(p_copy, RegClass.gpr64, PReg.gp(1u8).unwrap()),
+                    ].as_slice(),
+                    .flags = br_fl,
+                )!;
+            }
+        } else if catch_rid_opt is crid? do {
+            if graph.region_row(crid) is crow0? do {
+                if crow0.args.len_usize() >= 1usize {
+                    if graph.extra_word(crow0.args.start_usize()) is aw? do {
+                        if FlowValId.new(aw) is afv? do {
+                            let aslot = self.slot_of(afv);
+                            self.try_ensure_val_slot(aslot)!;
+                            self.val_vreg.set(aslot, slot_v);
+                        }
+                    }
+                }
+            }
+            let catch_res = self.try_lower_region(graph, crid, loop_depth)!;
+            let err_end = self.cur_block.*;
+            if not self.block_ends_with_terminator(err_end) {
+                let cv = if catch_res is v? do { v } else { slot_v }
+                let _ = self.try_emit_inst(Aarch64MachOp.b, [MachOperand.branch_target(join_bid)].as_slice(), .flags = br_fl)!;
+                self.try_connect_edge(err_end, join_idx, [cv].as_slice())!;
+            }
+        } else {
+            var tr_fl = MachInstFlags.empty();
+            tr_fl.is_terminator = true;
+            tr_fl.has_side_effect = true;
+            let _ = self.try_emit_inst(Aarch64MachOp.brk, Slice<MachOperand>.empty(), .flags = tr_fl)!;
+        }
+
+        self.cur_block.* = join_idx;
+        self.val_vreg.set(out_slot, join_param);
+    }
+
+    fn try_lower_call_direct(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let op = hot.op;
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let aux0 = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        if op == .eff_stack_pool and aux0 == u32.MAX {
+            let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+            let z_idx = self.try_push_imm64(0u64)!;
+            var zfl = MachInstFlags.empty();
+            zfl.is_remat = true;
+            let _ = self.try_emit_inst(
+                Aarch64MachOp.mov_imm64,
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand { role: .imm64_idx, reg_class: .gpr64, aux_u8: 0u8, flags: 0u8, payload: z_idx },
+                ].as_slice(),
+                .flags = zfl,
+            )!;
+            self.val_vreg.set(out_slot, dst);
+            return;
+        }
         if op == .intrinsic_call and aux0 == FLOW_INTRINSIC_AARCH64_MAGIC {
             let op_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            let iop = IntrinsicOperation.from_code(op_raw);
+            let is_svc = if iop is o? do {
+                o matches .aarch64_svc0
+                    or .aarch64_svc1
+                    or .aarch64_svc2
+                    or .aarch64_svc3
+                    or .aarch64_svc4
+                    or .aarch64_svc5
+                    or .aarch64_svc6
+            } else {
+                false
+            }
+            if is_svc {
+                let ret0_fixed = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+                var ops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
+                ops.try_push(MachOperand.fixed_def_reg(ret0_fixed, RegClass.gpr64, PReg.gp(0u8).unwrap()))!;
+                ops.try_push(MachOperand.imm_i32(op_raw.as(i32)))!;
+                if graph.packet_val_in(pkt, 0usize) is nr_id? do {
+                    let nr_v = self.try_get_or_materialize_vreg(graph, nr_id)!;
+                    let nr_c = self.try_copy_gpr(nr_v)!;
+                    ops.try_push(MachOperand.fixed_use_reg(nr_c, RegClass.gpr64, PReg.gp(8u8).unwrap()))!;
+                }
+                let n_args = if pkt.val_in.len_usize() > 1usize {
+                    (pkt.val_in.len_usize() - 1usize).min(6usize)
+                } else {
+                    0usize
+                }
+                for ai in 0usize..n_args {
+                    if graph.packet_val_in(pkt, 1usize + ai) is av_id? do {
+                        let av = self.try_get_or_materialize_vreg(graph, av_id)!;
+                        let ac = self.try_copy_gpr(av)!;
+                        ops.try_push(MachOperand.fixed_use_reg(ac, RegClass.gpr64, PReg.gp(ai.as(u8)).unwrap()))!;
+                    }
+                }
+                for hw in 1u8..16u8 {
+                    ops.try_push(MachOperand.clobber(PReg.gp(hw).unwrap(), RegClass.gpr64))!;
+                }
+                var fl = MachInstFlags.empty();
+                fl.is_call = true;
+                fl.has_side_effect = true;
+                let _ = self.try_emit_inst(Aarch64MachOp.aarch64_intr, ops.as_slice(), .flags = fl)!;
+                let dst = self.try_copy_gpr(ret0_fixed)!;
+                self.val_vreg.set(out_slot, dst);
+                return;
+            }
             let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
             var fl = MachInstFlags.empty();
             fl.has_side_effect = true;
@@ -1724,6 +2415,33 @@ where
         let arg_start = if abi_attr is attr? do { attr.user_arg_start } else { 0usize }
         let total_args = if abi_attr is attr? do { attr.user_arg_count } else { pkt.val_in.len_usize() }
         let sret_val: ?FlowValId = if abi_attr is attr? do { attr.sret_arg } else { null }
+
+        -- True sibling tail call (`b sym` with epilogue teardown in `emit_mach`) when safe!
+        if
+            op == .apply_direct
+                and hot.flags.is_tail_call()
+                and total_args <= 8usize
+                and not graph.has_sret()
+                and self.func.spill_slot_count() == 0usize
+                and ret_abi == FLOW_RET_ABI_SCALAR
+                and sret_val.is_none()
+        {
+            var tops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
+            tops.try_push(MachOperand.symbol_ref(sym))!;
+            for ai in 0usize..total_args {
+                if graph.packet_val_in(pkt, arg_start + ai) is av_id? do {
+                    let av = self.try_get_or_materialize_vreg(graph, av_id)!;
+                    let a_copy = self.try_copy_gpr(av)!;
+                    let preg = PReg.gp(self.abi.gp_args[ai].*.raw_u8()).unwrap();
+                    tops.try_push(MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, preg))!;
+                }
+            }
+            var tfl = MachInstFlags.empty();
+            tfl.is_terminator = true;
+            tfl.has_side_effect = true;
+            let _ = self.try_emit_inst(Aarch64MachOp.b_sym, tops.as_slice(), .flags = tfl)!;
+            return;
+        }
 
         let ret_word_count: usize = if ret_abi == FLOW_RET_ABI_PAIR16 {
             2usize
@@ -1774,10 +2492,10 @@ where
         var fl = MachInstFlags.empty();
         fl.is_call = true;
         fl.has_side_effect = true;
+        fl.is_cold = op == .osdc_drop_call;
         let _ = self.try_emit_inst(Aarch64MachOp.bl_sym, ops.as_slice(), .flags = fl)!;
         let dst = self.try_copy_gpr(ret0_fixed)!;
         if ret_abi == FLOW_RET_ABI_SRET {
-            -- AAPCS64 does NOT return `sret` in `x0`: result of the call node is the caller's `sret` slot address!
             if sret_vreg is sr? do {
                 self.val_vreg.set(out_slot, sr);
             } else {
@@ -1831,6 +2549,7 @@ where
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         nid: FlowNodeId,
+        hot: FlowNodeHotRow,
         out_slot: usize,
     ) -> ![AllocErr, Aarch64CodegenErr] void
     where
@@ -1840,22 +2559,91 @@ where
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let fn_v = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
-        let total_args = if pkt.val_in.len_usize() > 1usize { pkt.val_in.len_usize() - 1usize } else { 0usize }
+        let abi_attr = graph.call_abi_attr(nid);
+        let ret_abi = if abi_attr is attr? do {
+            attr.ret_abi
+        } else {
+            graph.packet_aux(pkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR)
+        }
+        let arg_start = if abi_attr is attr? do { attr.user_arg_start } else { 1usize }
+        let total_args = if abi_attr is attr? do {
+            attr.user_arg_count
+        } else if pkt.val_in.len_usize() > 1usize {
+            pkt.val_in.len_usize() - 1usize
+        } else {
+            0usize
+        }
+        let sret_val: ?FlowValId = if abi_attr is attr? do { attr.sret_arg } else { null }
+
+        -- Sibling indirect tail call (`br x17` with epilogue teardown in `emit_mach`) when safe!
+        if
+            hot.op == .apply_indirect
+                and hot.flags.is_tail_call()
+                and total_args <= 8usize
+                and not graph.has_sret()
+                and self.func.spill_slot_count() == 0usize
+                and ret_abi == FLOW_RET_ABI_SCALAR
+                and sret_val.is_none()
+        {
+            var tops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
+            tops.try_push(MachOperand.use_reg(fn_v, RegClass.gpr64))!;
+            for ai in 0usize..total_args {
+                if graph.packet_val_in(pkt, arg_start + ai) is av_id? do {
+                    let av = self.try_get_or_materialize_vreg(graph, av_id)!;
+                    let a_copy = self.try_copy_gpr(av)!;
+                    let preg = PReg.gp(self.abi.gp_args[ai].*.raw_u8()).unwrap();
+                    tops.try_push(MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, preg))!;
+                }
+            }
+            var tfl = MachInstFlags.empty();
+            tfl.is_terminator = true;
+            tfl.has_side_effect = true;
+            let _ = self.try_emit_inst(Aarch64MachOp.br_tail, tops.as_slice(), .flags = tfl)!;
+            return;
+        }
+
+        let ret_word_count: usize = if ret_abi == FLOW_RET_ABI_PAIR16 {
+            2usize
+        } else if ret_abi == FLOW_RET_ABI_GPRS {
+            self.abi.private_result_words(graph.packet_aux(pkt, 1usize).unwrap_or(24u32)).unwrap_or(3usize)
+        } else {
+            1usize
+        }
         let reg_args = total_args.min(8usize);
 
         let ret0_fixed = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
         var ops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
         ops.try_push(MachOperand.fixed_def_reg(ret0_fixed, RegClass.gpr64, PReg.gp(0u8).unwrap()))!;
         ops.try_push(MachOperand.use_reg(fn_v, RegClass.gpr64))!;
+        var extra_ret_vregs = Vec<VReg, .A = A, .allocator = alloc>.new();
+        for ri in 1usize..ret_word_count {
+            let rv = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+            ops.try_push(MachOperand.fixed_def_reg(rv, RegClass.gpr64, PReg.gp(ri.as(u8)).unwrap()))!;
+            extra_ret_vregs.try_push(rv)!;
+        }
+        var sret_vreg: ?VReg = null;
+        if sret_val is sv? do {
+            let sv_reg = self.try_get_or_materialize_vreg(graph, sv)!;
+            sret_vreg = sv_reg;
+            let sv_copy = self.try_copy_gpr(sv_reg)!;
+            ops.try_push(MachOperand.fixed_use_reg(sv_copy, RegClass.gpr64, PReg.gp(8u8).unwrap()))!;
+        }
         for ai in 0usize..reg_args {
-            if graph.packet_val_in(pkt, 1usize + ai) is av_id? do {
+            if graph.packet_val_in(pkt, arg_start + ai) is av_id? do {
                 let av = self.try_get_or_materialize_vreg(graph, av_id)!;
                 let a_copy = self.try_copy_gpr(av)!;
                 let preg = PReg.gp(self.abi.gp_args[ai].*.raw_u8()).unwrap();
                 ops.try_push(MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, preg))!;
             }
         }
-        for hw in 1u8..16u8 {
+        -- Outgoing stack arguments (`ai >= 8`) as `.use_vreg` after `ops[1]` (callee fn ptr)!
+        for ai in reg_args..total_args {
+            if graph.packet_val_in(pkt, arg_start + ai) is av_id? do {
+                let av = self.try_get_or_materialize_vreg(graph, av_id)!;
+                ops.try_push(MachOperand.use_reg(av, RegClass.gpr64))!;
+            }
+        }
+        for hw in ret_word_count.as(u8)..16u8 {
             ops.try_push(MachOperand.clobber(PReg.gp(hw).unwrap(), RegClass.gpr64))!;
         }
         var fl = MachInstFlags.empty();
@@ -1863,7 +2651,54 @@ where
         fl.has_side_effect = true;
         let _ = self.try_emit_inst(Aarch64MachOp.blr, ops.as_slice(), .flags = fl)!;
         let dst = self.try_copy_gpr(ret0_fixed)!;
-        self.val_vreg.set(out_slot, dst);
+        if ret_abi == FLOW_RET_ABI_SRET {
+            if sret_vreg is sr? do {
+                self.val_vreg.set(out_slot, sr);
+            } else {
+                self.val_vreg.set(out_slot, dst);
+            }
+        } else if ret_abi == FLOW_RET_ABI_PAIR16 or ret_abi == FLOW_RET_ABI_GPRS {
+            var copied_extras = Vec<VReg, .A = A, .allocator = alloc>.new();
+            for ri in 0usize..extra_ret_vregs.len() {
+                let c = self.try_copy_gpr(extra_ret_vregs.get(ri).unwrap())!;
+                copied_extras.try_push(c)!;
+            }
+            let sid = map_mach_err(
+                self.func.try_add_spill_slot(
+                    SpillSlotDesc {
+                        size_bytes: (ret_word_count * 8usize).as(u32),
+                        align_bytes: 8u32,
+                        kind: SpillSlotKind.local_var,
+                    },
+                ),
+            )!;
+            let base_v = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+            let _ = self.try_emit_inst(
+                Aarch64MachOp.addr_slot,
+                [MachOperand.def_reg(base_v, RegClass.gpr64), MachOperand.slot_ref(sid, RegClass.gpr64)].as_slice(),
+            )!;
+            var sfl = MachInstFlags.empty();
+            sfl.has_mem_write = true;
+            let _ = self.try_emit_inst(
+                Aarch64MachOp.str_m64,
+                [MachOperand.use_reg(dst, RegClass.gpr64), MachOperand.use_reg(base_v, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                .flags = sfl,
+            )!;
+            for ri in 0usize..copied_extras.len() {
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.str_m64,
+                    [
+                        MachOperand.use_reg(copied_extras.get(ri).unwrap(), RegClass.gpr64),
+                        MachOperand.use_reg(base_v, RegClass.gpr64),
+                        MachOperand.imm_i32(((ri + 1usize) * 8usize).as(i32)),
+                    ].as_slice(),
+                    .flags = sfl,
+                )!;
+            }
+            self.val_vreg.set(out_slot, base_v);
+        } else {
+            self.val_vreg.set(out_slot, dst);
+        }
     }
 
     fn try_lower_early_exit(
@@ -1985,6 +2820,10 @@ where
         let then_rid = FlowRegionId.new(graph.packet_aux(pkt, 0usize).unwrap()).unwrap();
         let else_rid = FlowRegionId.new(graph.packet_aux(pkt, 1usize).unwrap()).unwrap();
 
+        let then_nres = graph.region_row(then_rid).map(|r| r.results.len_usize()).unwrap_or(0usize);
+        let else_nres = graph.region_row(else_rid).map(|r| r.results.len_usize()).unwrap_or(0usize);
+        let n_out = then_nres.max(else_nres).max(1usize);
+
         let header_idx = self.cur_block.*;
         let then_idx = self.try_new_block(.loop_depth = loop_depth)!;
         let else_idx = self.try_new_block(.loop_depth = loop_depth)!;
@@ -1992,9 +2831,6 @@ where
         let then_bid = self.builders[then_idx].id.*;
         let else_bid = self.builders[else_idx].id.*;
         let merge_bid = self.builders[merge_idx].id.*;
-
-        let merge_param = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
-        self.builders[merge_idx].params.try_push(merge_param)!;
 
         -- Emit `cbz cond, else_bid` + fallthrough `b then_bid` in header
         var br_fl = MachInstFlags.empty();
@@ -2011,11 +2847,25 @@ where
         self.try_bind_arm_inputs_mach(graph, pkt, then_rid, 1usize)!;
         let then_res = self.try_lower_region(graph, then_rid, loop_depth)!;
         let then_end = self.cur_block.*;
-        if not self.block_ends_with_terminator(then_end) {
-            let then_val = if then_res is v? do { v } else { cond_v }
+        var then_vals = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(n_out)!;
+        var out_is_vec = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_out)!;
+        for _ in 0usize..n_out {
+            out_is_vec.try_push(false)!;
+        }
+        let then_falls = not self.block_ends_with_terminator(then_end);
+        if then_falls {
+            let row = graph.region_row(then_rid).unwrap();
+            for oi in 0usize..n_out {
+                if oi < row.results.len_usize() {
+                    let fv = FlowValId.new(graph.extra_word(row.results.start_usize() + oi).unwrap()).unwrap();
+                    then_vals.try_push(self.try_get_or_materialize_vreg(graph, fv)!)!;
+                    if self.val_is_vec_slot(fv) { out_is_vec.set(oi, true); }
+                } else {
+                    then_vals.try_push(if oi == 0usize and then_res.is_some() { then_res.unwrap() } else { cond_v })!;
+                }
+            }
             let b_m1 = [MachOperand.branch_target(merge_bid)];
             let _ = self.try_emit_inst(Aarch64MachOp.b, b_m1.as_slice(), .flags = br_fl)!;
-            self.try_connect_edge(then_end, merge_idx, [then_val].as_slice())!;
         }
 
         -- Lower else arm
@@ -2023,15 +2873,50 @@ where
         self.try_bind_arm_inputs_mach(graph, pkt, else_rid, 1usize)!;
         let else_res = self.try_lower_region(graph, else_rid, loop_depth)!;
         let else_end = self.cur_block.*;
-        if not self.block_ends_with_terminator(else_end) {
-            let else_val = if else_res is v? do { v } else { cond_v }
+        var else_vals = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(n_out)!;
+        let else_falls = not self.block_ends_with_terminator(else_end);
+        if else_falls {
+            let row = graph.region_row(else_rid).unwrap();
+            for oi in 0usize..n_out {
+                if oi < row.results.len_usize() {
+                    let fv = FlowValId.new(graph.extra_word(row.results.start_usize() + oi).unwrap()).unwrap();
+                    else_vals.try_push(self.try_get_or_materialize_vreg(graph, fv)!)!;
+                    if self.val_is_vec_slot(fv) { out_is_vec.set(oi, true); }
+                } else {
+                    else_vals.try_push(if oi == 0usize and else_res.is_some() { else_res.unwrap() } else { cond_v })!;
+                }
+            }
             let b_m2 = [MachOperand.branch_target(merge_bid)];
             let _ = self.try_emit_inst(Aarch64MachOp.b, b_m2.as_slice(), .flags = br_fl)!;
-            self.try_connect_edge(else_end, merge_idx, [else_val].as_slice())!;
+        }
+
+        var merge_params = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(n_out)!;
+        for oi in 0usize..n_out {
+            let rc = if out_is_vec.get(oi).unwrap() { RegClass.vec128 } else { RegClass.gpr64 }
+            let mp = map_mach_err(self.func.try_new_vreg(rc))!;
+            self.builders[merge_idx].params.try_push(mp)!;
+            merge_params.try_push(mp)!;
+        }
+        if then_falls {
+            self.try_connect_edge(then_end, merge_idx, then_vals.as_slice())!;
+        }
+        if else_falls {
+            self.try_connect_edge(else_end, merge_idx, else_vals.as_slice())!;
         }
 
         self.cur_block.* = merge_idx;
-        self.val_vreg.set(out_slot, merge_param);
+        self.val_vreg.set(out_slot, merge_params.get(0usize).unwrap());
+        self.val_is_vec.set(out_slot, out_is_vec.get(0usize).unwrap());
+        for oi in 1usize..n_out {
+            self.region_extras.try_push(
+                RegionExtraVReg {
+                    owner_slot: out_slot,
+                    out_idx: oi,
+                    vreg: merge_params.get(oi).unwrap(),
+                    is_vec: out_is_vec.get(oi).unwrap(),
+                },
+            )!;
+        }
     }
 
     fn try_lower_gamma_switch(
@@ -2164,19 +3049,22 @@ where
 
         let n_carried = body_row.args.len_usize().min(pkt.val_in.len_usize());
         var init_vregs = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(n_carried)!;
+        var carried_is_vec = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_carried)!;
         for ci in 0usize..n_carried {
-            let iv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, ci).unwrap())!;
+            let init_fv = graph.packet_val_in(pkt, ci).unwrap();
+            let iv = self.try_get_or_materialize_vreg(graph, init_fv)!;
+            let is_v = self.val_is_vec_slot(init_fv);
             init_vregs.try_push(iv)!;
-            let p_vreg = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+            carried_is_vec.try_push(is_v)!;
+            let rc = if is_v { RegClass.vec128 } else { RegClass.gpr64 }
+            let p_vreg = map_mach_err(self.func.try_new_vreg(rc))!;
             self.builders[header_idx].params.try_push(p_vreg)!;
             let arg_fv = FlowValId.new(graph.extra_word(body_row.args.start_usize() + ci).unwrap()).unwrap();
             let aslot = self.slot_of(arg_fv);
             self.try_ensure_val_slot(aslot)!;
             self.val_vreg.set(aslot, p_vreg);
+            self.val_is_vec.set(aslot, is_v);
         }
-
-        let exit_param = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
-        self.builders[exit_idx].params.try_push(exit_param)!;
 
         var br_fl = MachInstFlags.empty();
         br_fl.is_terminator = true;
@@ -2195,22 +3083,54 @@ where
             FlowValId.new(graph.extra_word(body_row.results.start_usize()).unwrap()).unwrap(),
         )!;
 
+        let n_out = if n_res > 1usize { n_res - 1usize } else { 0usize }
         var next_vregs = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(n_carried)!;
-        for ci in 0usize..n_carried {
-            let rv_id = FlowValId.new(graph.extra_word(body_row.results.start_usize() + 1usize + ci).unwrap()).unwrap();
-            next_vregs.try_push(self.try_get_or_materialize_vreg(graph, rv_id)!)!;
+        var exit_edge_vregs = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(n_out.max(1usize))!;
+        var exit_is_vec = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_out.max(1usize))!;
+        for oi in 0usize..n_out {
+            let rv_id = FlowValId.new(graph.extra_word(body_row.results.start_usize() + 1usize + oi).unwrap()).unwrap();
+            let rv = self.try_get_or_materialize_vreg(graph, rv_id)!;
+            let rv_is_vec = self.val_is_vec_slot(rv_id);
+            if oi < n_carried {
+                next_vregs.try_push(rv)!;
+            }
+            exit_edge_vregs.try_push(rv)!;
+            exit_is_vec.try_push(rv_is_vec)!;
         }
-        let final_out = if next_vregs.len() > 0usize { next_vregs.get(0usize).unwrap() } else { pred_v }
+        if exit_edge_vregs.is_empty() {
+            exit_edge_vregs.try_push(pred_v)!;
+            exit_is_vec.try_push(false)!;
+        }
+
+        var exit_params = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(exit_edge_vregs.len())!;
+        for oi in 0usize..exit_edge_vregs.len() {
+            let is_v = exit_is_vec.get(oi).unwrap();
+            let rc = if is_v { RegClass.vec128 } else { RegClass.gpr64 }
+            let ep = map_mach_err(self.func.try_new_vreg(rc))!;
+            self.builders[exit_idx].params.try_push(ep)!;
+            exit_params.try_push(ep)!;
+        }
 
         let cbnz_ops = [MachOperand.use_reg(pred_v, RegClass.gpr64), MachOperand.branch_target(header_bid)];
         let _ = self.try_emit_inst(Aarch64MachOp.cbnz, cbnz_ops.as_slice(), .flags = br_fl)!;
         let b_exit = [MachOperand.branch_target(exit_bid)];
         let _ = self.try_emit_inst(Aarch64MachOp.b, b_exit.as_slice(), .flags = br_fl)!;
         self.try_connect_edge(latch_idx, header_idx, next_vregs.as_slice())!;
-        self.try_connect_edge(latch_idx, exit_idx, [final_out].as_slice())!;
+        self.try_connect_edge(latch_idx, exit_idx, exit_edge_vregs.as_slice())!;
 
         self.cur_block.* = exit_idx;
-        self.val_vreg.set(out_slot, exit_param);
+        self.val_vreg.set(out_slot, exit_params.get(0usize).unwrap());
+        self.val_is_vec.set(out_slot, exit_is_vec.get(0usize).unwrap());
+        for oi in 1usize..exit_params.len() {
+            self.region_extras.try_push(
+                RegionExtraVReg {
+                    owner_slot: out_slot,
+                    out_idx: oi,
+                    vreg: exit_params.get(oi).unwrap(),
+                    is_vec: exit_is_vec.get(oi).unwrap(),
+                },
+            )!;
+        }
     }
 }
 
@@ -2250,6 +3170,7 @@ where
         val_vreg: Vec<?VReg, .A = A, .allocator = alloc>.new(),
         val_slot: Vec<?SpillSlotId, .A = A, .allocator = alloc>.new(),
         val_is_vec: Vec<bool, .A = A, .allocator = alloc>.new(),
+        region_extras: Vec<RegionExtraVReg, .A = A, .allocator = alloc>.new(),
         builders: Vec<BlockBuild<A, alloc>, .A = A, .allocator = alloc>.new(),
         cur_block: 0usize,
     }

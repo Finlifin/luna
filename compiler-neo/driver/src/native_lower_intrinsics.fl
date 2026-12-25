@@ -31,6 +31,7 @@ use luna_flow_ir.{
 }
 use luna_iir.{Call, IirInstId}
 use luna_pool.{RawTermTag, TermId, TypeId}
+use luna_target_aarch64.FLOW_INTRINSIC_AARCH64_MAGIC;
 use native_lower.{
     FlowLowerer,
     float_bit_width,
@@ -1051,7 +1052,15 @@ impl:intrinsics FlowLowerer {
                     return fast;
                 }
             }
-            let unary = op == .scalar_cbrt or op == .float_exp;
+            let unary = op == .scalar_cbrt
+                or op == .float_exp
+                or (self.fc.*.target.*.arch == .aarch64
+                    and (op == .float_exp2
+                        or op == .float_log
+                        or op == .float_log2
+                        or op == .float_log10
+                        or op == .scalar_tan
+                        or op == .scalar_atan));
             let binary = op == .scalar_atan2 or op == .float_pow;
             if (unary and args.len() == 1usize) or (binary and args.len() == 2usize) {
                 let name = when {
@@ -1061,6 +1070,18 @@ impl:intrinsics FlowLowerer {
                     op == .scalar_cbrt => "flurry_f64_cbrt",
                     op == .float_pow and fb == 32u32 => "flurry_f32_pow",
                     op == .float_pow => "flurry_f64_pow",
+                    op == .float_exp2 and fb == 32u32 => "flurry_f32_exp2",
+                    op == .float_exp2 => "flurry_f64_exp2",
+                    op == .float_log and fb == 32u32 => "flurry_f32_log",
+                    op == .float_log => "flurry_f64_log",
+                    op == .float_log2 and fb == 32u32 => "flurry_f32_log2",
+                    op == .float_log2 => "flurry_f64_log2",
+                    op == .float_log10 and fb == 32u32 => "flurry_f32_log10",
+                    op == .float_log10 => "flurry_f64_log10",
+                    op == .scalar_tan and fb == 32u32 => "flurry_f32_tan",
+                    op == .scalar_tan => "flurry_f64_tan",
+                    op == .scalar_atan and fb == 32u32 => "flurry_f32_atan",
+                    op == .scalar_atan => "flurry_f64_atan",
                     fb == 32u32 => "flurry_f32_exp",
                     else => "flurry_f64_exp",
                 }
@@ -3809,6 +3830,60 @@ impl:intrinsics FlowLowerer {
             }
             if xop == .x86_prefetch_t0 and args.len() >= 1usize {
                 return self.emit_cpu_hint_packet(rid, .prefetch_t0, args[0usize].*, 0i32, span, inst);
+            }
+            if
+                xop
+                    matches .aarch64_svc0
+                    or .aarch64_svc1
+                    or .aarch64_svc2
+                    or .aarch64_svc3
+                    or .aarch64_svc4
+                    or .aarch64_svc5
+                    or .aarch64_svc6
+                    or .aarch64_yield_hint
+                    or .aarch64_prefetch
+                    or .aarch64_cntvct_el0
+                    or .aarch64_ctr_el0
+                    or .aarch64_dmb_ish
+                    or .aarch64_dmb_ishld
+                    or .aarch64_dmb_ishst
+                    or .aarch64_dsb_ish
+                    or .aarch64_isb
+                    or .aarch64_dc_cvau
+                    or .aarch64_ic_ivau
+                    or .aarch64_crc32_b
+                    or .aarch64_crc32_h
+                    or .aarch64_crc32_w
+                    or .aarch64_crc32_x
+                    or .aarch64_crc32_cb
+                    or .aarch64_crc32_ch
+                    or .aarch64_crc32_cw
+                    or .aarch64_crc32_cx
+            {
+                let st = [self.state_plan.io_chain.*];
+                let single_ty = [ty];
+                let vout = if is_void_or_unit_term(ty.term()) {
+                    Slice<TypeId>.empty()
+                } else {
+                    single_ty.as_slice()
+                }
+                let aux = [FLOW_INTRINSIC_AARCH64_MAGIC, xop.code()];
+                let (_, fv) =
+                    self
+                        .emit_packet(
+                            rid,
+                            .intrinsic_call,
+                            FlowNodeFlags.STATEFUL_PACKET,
+                            ty,
+                            args.as_slice(),
+                            st.as_slice(),
+                            vout,
+                            st.as_slice(),
+                            aux.as_slice(),
+                            span,
+                            inst,
+                        );
+                return fv;
             }
         }
         if target_decl_name == "pause" {

@@ -123,7 +123,7 @@ use luna_pipeline.{
     verify_product_contracts,
 }
 use native_lower.LoweredCallFacts;
-use requests.DriverErr;
+use requests.{DriverErr, SessionOptions}
 use std.prelude.*;
 
 struct CompiledUserMeta {
@@ -1910,6 +1910,7 @@ fn pull_required_rt_cgus_aarch64(
     products: *Vec<CguProduct>,
     entry_sym: ?SymId,
     uses_capturing_continuations: bool,
+    .opts: SessionOptions = SessionOptions.default_options(),
 ) -> !DriverErr Vec<PulledRtSummary>
 where
     requires separated(fc, products),
@@ -1930,6 +1931,7 @@ where
             );
         }
     }
+    native_rt_compile.pull_pure_flurry_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref, opts)!;
     pull_osdc_and_core_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref, uses_capturing_continuations)!;
     pull_syscall_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref)!;
     pull_mem_ops_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref)!;

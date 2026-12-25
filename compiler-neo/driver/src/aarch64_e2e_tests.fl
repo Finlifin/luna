@@ -107,12 +107,7 @@ fn build_aarch64_binary(
         ),
     }
     if not reply.diagnostics.is_empty() or reply.exit_code != 0i32 {
-        var diag_buf = String.new();
-        for d in reply.diagnostics.as_slice() {
-            let code_s = d.code.format_code();
-            let line = std.fmt.format("[{}] {}; ", code_s.as_str(), d.message.as_str());
-            diag_buf.push_str(line.as_str());
-        }
+        let diag_buf = diagnostics.diagnostic_report(reply.ref, "build", requests.OutputFormat.json, 5usize, 0u64);
         std.panic.panic(
             "aarch64 build failed for {} ({}): exit={}, diags={}, payload={}",
             tag,
@@ -472,4 +467,363 @@ test aarch64_e2e_3way_syscalls_stdout_and_dumps {
     let flprod_dump = drv.execute_semantic(.dump_cmd(.flprod), SemanticRequest { path: dump_path.as_str() }).unwrap();
     std.panic.assert_eq(flprod_dump.exit_code, 0i32);
     std.panic.assert(flprod_dump.payload.as_str().contains("flprod-bundle"));
+}
+
+test aarch64_e2e_3way_error_propagation_catch_and_bitvec_not {
+    let source =
+        "enum MathErr { DivZero, Overflow(i64) }\n"
+        "fn checked_div(a: i64, b: i64) -> !MathErr i64 {\n"
+        "    if b == 0i64 { return error MathErr.DivZero; }\n"
+        "    if a > 1000i64 { return error MathErr.Overflow(a - 1000i64); }\n"
+        "    a / b\n"
+        "}\n"
+        "fn pipeline(x: i64, y: i64) -> !MathErr i64 {\n"
+        "    let q = checked_div(x, y)!;\n"
+        "    let r = checked_div(q + 10i64, 2i64)!;\n"
+        "    r + 3i64\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = pipeline(40i64, 4i64)! { _ => 1i64 };           -- (10+10)/2 + 3 = 13\n"
+        "    let b = pipeline(40i64, 0i64)! {\n"
+        "        MathErr.DivZero => 17i64,\n"
+        "        MathErr.Overflow(v) => v,\n"
+        "    };                                                       -- 17\n"
+        "    let c = pipeline(1025i64, 5i64)! {\n"
+        "        MathErr.DivZero => 0i64,\n"
+        "        MathErr.Overflow(v) => v,\n"
+        "    };                                                       -- 25\n"
+        "    -- Also verify BitVec<64> `not` across TPDE, max-opt, and backend_llvm!\n"
+        "    let mask: u64 = (not 0xFFFF_FFFF_FFFF_FFEAu64'bitvec).as(u64); -- 0x15 = 21\n"
+        "    -- 13 + 17 + 25 + 21 = 76\n"
+        "    (a + b + c + mask.as(i64)).as(i32)\n"
+        "}\n";
+    assert_3way_aarch64_exit("err-catch-bvnot", source, 76i32);
+}
+
+test aarch64_e2e_3way_indirect_calls_closures_and_sret {
+    let source =
+        "struct Pair16 { a: i64, b: i64 }\n"
+        "struct BigFive { a: i64, b: i64, c: i64, d: i64, e: i64 }\n"
+        "fn add_mul(x: i64, y: i64) -> i64 { x * 3i64 + y }\n"
+        "fn sub_mul(x: i64, y: i64) -> i64 { x * 2i64 - y }\n"
+        "fn make_pair(a: i64, b: i64) -> Pair16 { Pair16 { a: a + 2i64, b: b + 5i64 } }\n"
+        "fn make_big(x: i64, y: i64) -> BigFive {\n"
+        "    BigFive { a: x, b: y, c: x + y, d: x * 2i64, e: y - 1i64 }\n"
+        "}\n"
+        "fn sum10(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64) -> i64 {\n"
+        "    a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 * 2i64 + a9 * 3i64\n"
+        "}\n"
+        "pub fn call_fn2(f: fn(i64, i64) -> i64, x: i64, y: i64) -> i64 {\n"
+        "    if x < -1000i64 { return call_fn2(f, 0i64, y); }\n"
+        "    f(x, y)\n"
+        "}\n"
+        "pub fn call_pair(f: fn(i64, i64) -> Pair16, x: i64, y: i64) -> Pair16 {\n"
+        "    if x < -1000i64 { return call_pair(f, 0i64, y); }\n"
+        "    f(x, y)\n"
+        "}\n"
+        "pub fn call_big(f: fn(i64, i64) -> BigFive, x: i64, y: i64) -> BigFive {\n"
+        "    if x < -1000i64 { return call_big(f, 0i64, y); }\n"
+        "    f(x, y)\n"
+        "}\n"
+        "pub fn call_sum10(f: fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64, k: i64) -> i64 {\n"
+        "    if k < -1000i64 { return call_sum10(f, 0i64); }\n"
+        "    f(k, k + 1i64, k + 2i64, k + 3i64, k + 4i64, k + 5i64, k + 6i64, k + 7i64, k + 8i64, k + 9i64)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let r1 = call_fn2(add_mul, 4i64, 5i64);              -- 17\n"
+        "    let r2 = call_fn2(sub_mul, 7i64, 3i64);              -- 11\n"
+        "    let p = call_pair(make_pair, 3i64, 4i64);            -- 5 + 9 = 14\n"
+        "    let b = call_big(make_big, 4i64, 6i64);              -- 4+6+10+8+5 = 33\n"
+        "    let s10 = call_sum10(sum10, 1i64);                   -- (1..8=36) + 9*2 + 10*3 = 84\n"
+        "    let bias = 9i64;\n"
+        "    let cl = |v: i64| -> i64 { v * 2i64 + bias };\n"
+        "    let r3 = cl(5i64);                                   -- 19\n"
+        "    -- 17 + 11 + 14 + 33 + 84 + 19 = 178\n"
+        "    (r1 + r2 + p.a + p.b + b.a + b.b + b.c + b.d + b.e + s10 + r3).as(i32)\n"
+        "}\n";
+    assert_3way_aarch64_exit("indirect-sret", source, 178i32);
+}
+
+test aarch64_e2e_3way_tail_calls_and_deep_loops {
+    let source =
+        "pub fn tail_acc(n: i64, acc: i64) -> i64 {\n"
+        "    if n <= 0i64 { return acc; }\n"
+        "    tail_acc(n - 1i64, (acc + n) % 10007i64)\n"
+        "}\n"
+        "pub fn even_tail(n: i64, acc: i64) -> i64 {\n"
+        "    if n <= 0i64 { return acc; }\n"
+        "    odd_tail(n - 1i64, acc + 1i64)\n"
+        "}\n"
+        "pub fn odd_tail(n: i64, acc: i64) -> i64 {\n"
+        "    if n <= 0i64 { return acc + 10i64; }\n"
+        "    even_tail(n - 1i64, acc + 2i64)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    -- tail_acc(200, 0) = (200*201/2) % 10007 = 20100 % 10007 = 86\n"
+        "    -- even_tail(10, 0) = 5*(1+2) = 15\n"
+        "    -- total = 101\n"
+        "    (tail_acc(200i64, 0i64) + even_tail(10i64, 0i64)).as(i32)\n"
+        "}\n";
+    assert_3way_aarch64_exit("tail-calls", source, 101i32);
+}
+
+fn create_math_neon_mini_sysroot(scratch_dir: str) -> String {
+    let sysroot_dir = join_paths(scratch_dir, "mini_sysroot");
+    let attrs_dir = join_paths(sysroot_dir.as_str(), "attrs");
+    let builtin_dir = join_paths(sysroot_dir.as_str(), "builtin");
+    let build_dir = join_paths(sysroot_dir.as_str(), "build");
+    let meta_dir = join_paths(sysroot_dir.as_str(), "meta");
+    let std_dir = join_paths(sysroot_dir.as_str(), "std");
+    let verif_dir = join_paths(sysroot_dir.as_str(), "verification");
+    std.fs.create_dir_all(attrs_dir.as_str()).unwrap();
+    std.fs.create_dir_all(builtin_dir.as_str()).unwrap();
+    std.fs.create_dir_all(build_dir.as_str()).unwrap();
+    std.fs.create_dir_all(meta_dir.as_str()).unwrap();
+    std.fs.create_dir_all(std_dir.as_str()).unwrap();
+    std.fs.create_dir_all(verif_dir.as_str()).unwrap();
+    std.fs.write_str(
+        join_paths(attrs_dir.as_str(), "lib.fl").as_str(),
+        "pub mod prelude {}\n"
+        "pub mod compilation {\n"
+        "    pub const intrinsic_enum = { __flurry_intrinsic_enum: true }\n"
+        "    pub const inline_always = { __flurry_inline: \"always\" }\n"
+        "}\n",
+    ).unwrap();
+    std.fs.write_str(
+        join_paths(builtin_dir.as_str(), "lib.fl").as_str(),
+        "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin;\n"
+        "pub trait Linear {}\n"
+        "pub trait Once :- Linear {}\n"
+        "impl Once for T where T {}\n"
+        "pub trait Drop { fn drop(*self); }\n"
+        "pub trait Clone :- Once { fn clone(*self) -> Self; }\n"
+        "pub trait Copy :- Clone {}\n"
+        "impl Clone for bool { fn clone(*self) -> Self { self.* } } impl Copy for bool {}\n"
+        "impl Clone for u32 { fn clone(*self) -> Self { self.* } } impl Copy for u32 {}\n"
+        "impl Clone for i32 { fn clone(*self) -> Self { self.* } } impl Copy for i32 {}\n"
+        "impl Clone for u64 { fn clone(*self) -> Self { self.* } } impl Copy for u64 {}\n"
+        "impl Clone for i64 { fn clone(*self) -> Self { self.* } } impl Copy for i64 {}\n"
+        "impl Clone for usize { fn clone(*self) -> Self { self.* } } impl Copy for usize {}\n"
+        "impl Clone for u128 { fn clone(*self) -> Self { self.* } } impl Copy for u128 {}\n"
+        "impl Clone for i128 { fn clone(*self) -> Self { self.* } } impl Copy for i128 {}\n"
+        "impl Clone for f32 { fn clone(*self) -> Self { self.* } } impl Copy for f32 {}\n"
+        "impl Clone for f64 { fn clone(*self) -> Self { self.* } } impl Copy for f64 {}\n"
+        "pub mod prelude {\n"
+        "    pub spec fn read(...views: MemoryView) -> MemoryEffect;\n"
+        "    pub spec fn write(...views: MemoryView) -> MemoryEffect;\n"
+        "    pub spec fn connect(holder: MemoryView, target: MemoryView) -> MemoryEffect;\n"
+        "    pub spec fn system() -> MemoryEffect;\n"
+        "    pub spec fn separated(a: MemoryView, b: MemoryView) -> bool;\n"
+        "    pub spec fn union_view(...views: MemoryView) -> MemoryView;\n"
+        "}\n"
+        "pub mod math {\n"
+        "    pub mod target {\n"
+        "        ^attrs.compilation.intrinsic_enum\n"
+        "        pub enum Scalar {\n"
+        "            sqrt, floor, ceil, trunc, round,\n"
+        "            sin, cos, tan, atan, atan2,\n"
+        "            exp, exp2, log, log2, log10, pow, cbrt,\n"
+        "        }\n"
+        "    }\n"
+        "    pub pure fn sin(x: T) -> T where T: Type = unsafe { target.Scalar.sin'intrinsic(x).as(T) };\n"
+        "    pub pure fn cos(x: T) -> T where T: Type = unsafe { target.Scalar.cos'intrinsic(x).as(T) };\n"
+        "    pub pure fn tan(x: T) -> T where T: Type = unsafe { target.Scalar.tan'intrinsic(x).as(T) };\n"
+        "    pub pure fn atan(x: T) -> T where T: Type = unsafe { target.Scalar.atan'intrinsic(x).as(T) };\n"
+        "    pub pure fn atan2(y: T, x: T) -> T where T: Type = unsafe { target.Scalar.atan2'intrinsic(y, x).as(T) };\n"
+        "    pub pure fn exp(x: T) -> T where T: Type = unsafe { target.Scalar.exp'intrinsic(x).as(T) };\n"
+        "    pub pure fn exp2(x: T) -> T where T: Type = unsafe { target.Scalar.exp2'intrinsic(x).as(T) };\n"
+        "    pub pure fn log(x: T) -> T where T: Type = unsafe { target.Scalar.log'intrinsic(x).as(T) };\n"
+        "    pub pure fn log2(x: T) -> T where T: Type = unsafe { target.Scalar.log2'intrinsic(x).as(T) };\n"
+        "    pub pure fn log10(x: T) -> T where T: Type = unsafe { target.Scalar.log10'intrinsic(x).as(T) };\n"
+        "    pub pure fn pow(x: T, y: T) -> T where T: Type = unsafe { target.Scalar.pow'intrinsic(x, y).as(T) };\n"
+        "    pub pure fn cbrt(x: T) -> T where T: Type = unsafe { target.Scalar.cbrt'intrinsic(x).as(T) };\n"
+        "    pub pure fn sqrt(x: T) -> T where T: Type = unsafe { target.Scalar.sqrt'intrinsic(x).as(T) };\n"
+        "    pub pure fn floor(x: T) -> T where T: Type = unsafe { target.Scalar.floor'intrinsic(x).as(T) };\n"
+        "    pub pure fn ceil(x: T) -> T where T: Type = unsafe { target.Scalar.ceil'intrinsic(x).as(T) };\n"
+        "    pub pure fn trunc(x: T) -> T where T: Type = unsafe { target.Scalar.trunc'intrinsic(x).as(T) };\n"
+        "    pub pure fn round(x: T) -> T where T: Type = unsafe { target.Scalar.round'intrinsic(x).as(T) };\n"
+        "}\n"
+        "pub mod raw {\n"
+        "    pub mod target {\n"
+        "        ^attrs.compilation.intrinsic_enum\n"
+        "        pub enum Memory { ptr_addr, raw_ptr }\n"
+        "    }\n"
+        "    ^attrs.compilation.inline_always\n"
+        "    pub unsafe fn arr32_addr(arr: *Array<f32, 32>) -> usize {\n"
+        "        target.Memory.ptr_addr'intrinsic(arr).as(usize)\n"
+        "    }\n"
+        "    ^attrs.compilation.inline_always\n"
+        "    pub unsafe fn elem_f32(base: usize, idx: usize) -> *f32 {\n"
+        "        target.Memory.raw_ptr'intrinsic(base + idx * 4usize).as(*f32)\n"
+        "    }\n"
+        "}\n",
+    ).unwrap();
+    std.fs.write_str(join_paths(build_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(meta_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(std_dir.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();
+    std.fs.write_str(join_paths(verif_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    String.from_str(sysroot_dir.as_str())
+}
+
+test aarch64_e2e_3way_algebraic_effects_osdc_176b {
+    let source =
+        "effect ask(x: i32) -> i32;\n"
+        "effect step(v: i32, catch k: Continuation) -> i32;\n"
+        "effect outer_step(v: i32, catch k: Continuation) -> i32;\n"
+        "fn direct_work(x: i32) -> #ask i32 {\n"
+        "    ask(x)# + ask(x + 1i32)#\n"
+        "}\n"
+        "fn cap_multi(seed: i32) -> #step i32 {\n"
+        "    let a = step(seed)#;\n"
+        "    let b = step(a + 1i32)#;\n"
+        "    let c = step(b + 1i32)#;\n"
+        "    c\n"
+        "}\n"
+        "fn cap_abort(seed: i32) -> #step i32 {\n"
+        "    let a = step(seed)#;\n"
+        "    let b = step(a + 100i32)#;\n"
+        "    b\n"
+        "}\n"
+        "fn nested_fwd(x: i32) -> #[step, outer_step] i32 {\n"
+        "    let s = step(x)#;\n"
+        "    outer_step(s)#\n"
+        "}\n"
+        "fn run_inner(x: i32) -> #outer_step i32 {\n"
+        "    nested_fwd(x)# {\n"
+        "        step(v, k) => { resume (v + 3i32); },\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var calls: i32 = 0i32;\n"
+        "    let d = direct_work(2i32)# {\n"
+        "        ask(v) => {\n"
+        "            calls = calls + 1i32;\n"
+        "            v * 2i32\n"
+        "        },\n"
+        "    };\n"
+        "    let r_multi = cap_multi(1i32)# {\n"
+        "        step(v, k) => { resume (v + 2i32); },\n"
+        "    };\n"
+        "    let r_abort = cap_abort(1i32)# {\n"
+        "        step(v, _) => v + 10i32,\n"
+        "    };\n"
+        "    let r_fwd = run_inner(3i32)# {\n"
+        "        outer_step(v, k) => { resume (v + 4i32); },\n"
+        "    };\n"
+        "    d + calls + r_multi + r_abort + r_fwd\n"
+        "}\n";
+    -- Direct (10 + 2) + capturing multi-resume (9) + capturing abort (11) + nested forward (10) = 42
+    assert_3way_aarch64_exit("effects-osdc176", source, 42i32);
+}
+
+test aarch64_e2e_3way_soft_math_and_int128 {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let sysroot_dir = create_math_neon_mini_sysroot(scratch.path.as_str());
+    let source =
+        "use builtin.math.{atan2, cbrt, ceil, cos, exp, exp2, floor, log, log2, log10, pow, round, sin, sqrt, tan, trunc};\n"
+        "pub fn test_int128(a: u128, b: u128, sa: i128, sb: i128) -> i64 {\n"
+        "    if a == 0u128 { return 0i64; }\n"
+        "    let p = a * b;\n"
+        "    let q = p / b;\n"
+        "    let r = (p + 17u128) % b;\n"
+        "    let sq = sa / sb;\n"
+        "    let sr = sa % sb;\n"
+        "    let ok_u = if q == a and r == 17u128 { 10i64 } else { 0i64 };\n"
+        "    let ok_s = if sq * sb + sr == sa and sr == -7i128 { 15i64 } else { 0i64 };\n"
+        "    ok_u + ok_s\n"
+        "}\n"
+        "fn near(v: f64, expect: f64, tol: f64) -> i64 {\n"
+        "    let d = v - expect;\n"
+        "    if d >= -tol and d <= tol { 1i64 } else { 0i64 }\n"
+        "}\n"
+        "pub fn test_math(x: f64, y: f64) -> i64 {\n"
+        "    if x < -1000.0f64 { return 0i64; }\n"
+        "    var score = 0i64;\n"
+        "    let s = sin(x);\n"
+        "    let c = cos(x);\n"
+        "    score = score + near(s * s + c * c, 1.0f64, 1.0e-12f64);\n"
+        "    score = score + near(tan(x), s / c, 1.0e-12f64);\n"
+        "    score = score + near(atan2(1.0f64, 1.0f64), 0.7853981633974483f64, 1.0e-12f64);\n"
+        "    score = score + near(exp(log(y)), y, 1.0e-12f64);\n"
+        "    score = score + near(exp2(log2(y)), y, 1.0e-12f64);\n"
+        "    score = score + near(log10(1000.0f64), 3.0f64, 1.0e-12f64);\n"
+        "    score = score + near(pow(2.5f64, 3.0f64), 15.625f64, 1.0e-12f64);\n"
+        "    score = score + near(cbrt(27.0f64), 3.0f64, 1.0e-12f64);\n"
+        "    score = score + near(sqrt(144.0f64), 12.0f64, 1.0e-12f64);\n"
+        "    score = score + near(floor(2.7f64) + ceil(2.1f64) + trunc(-2.9f64) + round(2.6f64), 6.0f64, 1.0e-12f64);\n"
+        "    let s32 = sin(0.5f32);\n"
+        "    let c32 = cos(0.5f32);\n"
+        "    score = score + near((s32 * s32 + c32 * c32).as(f64), 1.0f64, 1.0e-5f64);\n"
+        "    score = score + near(pow(3.0f32, 4.0f32).as(f64), 81.0f64, 1.0e-4f64);\n"
+        "    score\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a: u128 = 0x1_2345_6789_ABCD_EF01u128;\n"
+        "    let b: u128 = 0x0_0000_0001_0000_003Bu128;\n"
+        "    let sa: i128 = -(1000000000000000000007i128);\n"
+        "    let sb: i128 = 100000000000i128;\n"
+        "    -- test_int128 = 25, test_math = 12 => total = 37\n"
+        "    (test_int128(a, b, sa, sb) + test_math(0.7f64, 5.5f64)).as(i32)\n"
+        "}\n";
+    assert_3way_aarch64_exit("soft-math-i128", source, 37i32, .sysroot = sysroot_dir.as_str());
+}
+
+test aarch64_e2e_3way_neon_autovec_loop {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let sysroot_dir = create_math_neon_mini_sysroot(scratch.path.as_str());
+    let source =
+        "use builtin.Array;\n"
+        "use builtin.raw.{arr32_addr, elem_f32};\n"
+        "pub fn vec_add_kernel(a: *Array<f32, 32>, b: *Array<f32, 32>, out: *Array<f32, 32>, n: usize)\n"
+        "where\n"
+        "    requires separated(out'cell, union_view(a'cell, b'cell)),\n"
+        "{\n"
+        "    let a_base = unsafe { arr32_addr(a) };\n"
+        "    let b_base = unsafe { arr32_addr(b) };\n"
+        "    let o_base = unsafe { arr32_addr(out) };\n"
+        "    var j = 0usize;\n"
+        "    while j < n {\n"
+        "        unsafe {\n"
+        "            elem_f32(o_base, j).* = elem_f32(a_base, j).* + elem_f32(b_base, j).*;\n"
+        "        }\n"
+        "        j = j + 1usize;\n"
+        "    }\n"
+        "}\n"
+        "pub fn vec_sum_kernel(xs: *Array<f32, 32>, n: usize) -> f32 {\n"
+        "    let x_base = unsafe { arr32_addr(xs) };\n"
+        "    var acc = 0.0f32;\n"
+        "    var k = 0usize;\n"
+        "    while k < n {\n"
+        "        acc = acc + unsafe { elem_f32(x_base, k).* };\n"
+        "        k = k + 1usize;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var a: Array<f32, 32> = [\n"
+        "        1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32,\n"
+        "        9.0f32, 10.0f32, 11.0f32, 12.0f32, 13.0f32, 14.0f32, 15.0f32, 16.0f32,\n"
+        "        17.0f32, 18.0f32, 19.0f32, 20.0f32, 21.0f32, 22.0f32, 23.0f32, 24.0f32,\n"
+        "        25.0f32, 26.0f32, 27.0f32, 28.0f32, 29.0f32, 30.0f32, 31.0f32, 32.0f32,\n"
+        "    ];\n"
+        "    var b: Array<f32, 32> = [\n"
+        "        3.0f32, 1.0f32, 4.0f32, 1.0f32, 5.0f32, 9.0f32, 2.0f32, 6.0f32,\n"
+        "        5.0f32, 3.0f32, 5.0f32, 8.0f32, 9.0f32, 7.0f32, 9.0f32, 3.0f32,\n"
+        "        2.0f32, 3.0f32, 8.0f32, 4.0f32, 6.0f32, 2.0f32, 6.0f32, 4.0f32,\n"
+        "        3.0f32, 3.0f32, 8.0f32, 3.0f32, 2.0f32, 7.0f32, 9.0f32, 5.0f32,\n"
+        "    ];\n"
+        "    var out: Array<f32, 32> = [\n"
+        "        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,\n"
+        "        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,\n"
+        "        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,\n"
+        "        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,\n"
+        "    ];\n"
+        "    vec_add_kernel(a.ref, b.ref, out.ref, 32usize);\n"
+        "    let total = vec_sum_kernel(out.ref, 32usize).as(i32);\n"
+        "    -- sum(1..32)=528, sum(b)=155 => 683 % 251 = 181\n"
+        "    total % 251i32\n"
+        "}\n";
+    assert_3way_aarch64_exit("neon-autovec", source, 181i32, .sysroot = sysroot_dir.as_str());
 }

@@ -1033,6 +1033,7 @@ fn compile_aarch64_products(
     opts: SessionOptions,
     entry_sym: ?SymId,
     .prof: ?*timings.PhaseTimings = null,
+    .skip_rt_pull: bool = false,
 ) -> !DriverErr Vec<CguProduct>
 where
     requires separated(fc, session),
@@ -1110,14 +1111,17 @@ where
     timings.add_codegen_user_us(prof, t_cg);
 
     let t_rt = timings.mark_opt(prof);
-    var pulled_rt =
+    var pulled_rt = if skip_rt_pull {
+        Vec<PulledRtSummary>.new()
+    } else {
         pull_rt_cgus_for_target(
             fc,
             products.ref,
             entry_sym,
             atom_set.uses_capturing_continuations() or session.uses_capturing_rt.*,
             opts,
-        )!;
+        )!
+    }
     for si in 0usize..synth_rt.len() {
         pulled_rt.push(synth_rt.get(si).unwrap());
     }

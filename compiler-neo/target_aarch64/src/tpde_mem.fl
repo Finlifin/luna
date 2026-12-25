@@ -431,13 +431,28 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
+        -- `aux = [tag_u32, payload_w, slot_bytes]`
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
         let tag = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
-        let base_off = self.alloc_frame_slot(16u32, 8u32);
+        let payload_w = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+        let req_slot = graph.packet_aux(pkt, 2usize).unwrap_or(16u32);
+        let slot_bytes = tpde_align_up_u32(req_slot.max(8u32 + payload_w).max(16u32), 8u32);
+        let base_off = self.alloc_frame_slot(slot_bytes, 8u32);
         self.code.try_mov_imm64(Gpr64.x16, tag.as(u64))!;
         map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), base_off))!;
         if graph.packet_val_in(pkt, 0usize) is payload? do {
-            self.try_materialize_slot_into(self.val_slot_of(payload), Gpr64.x16)!;
+            if payload_w == 0u32 {
+                self.code.try_movz(RegWidth.w64, Gpr64.x16.as_zr(), 0u16, 0u8)!;
+                map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), base_off + 8i32))!;
+            } else if payload_w > 8u32 {
+                self.try_materialize_slot_into(self.val_slot_of(payload), Gpr64.x17)!;
+                self.try_emit_multiword_copy(Gpr64.fp, base_off + 8i32, Gpr64.x17, 0i32, payload_w)!;
+            } else {
+                self.try_materialize_slot_into(self.val_slot_of(payload), Gpr64.x16)!;
+                map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), base_off + 8i32))!;
+            }
+        } else {
+            self.code.try_movz(RegWidth.w64, Gpr64.x16.as_zr(), 0u16, 0u8)!;
             map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), base_off + 8i32))!;
         }
         self.vals.try_record_stack_addr(out_slot, base_off)!;
@@ -619,7 +634,7 @@ where
                 let pr = preg_to_gpr(p_g.preg).unwrap();
                 let er = preg_to_gpr(e_g.preg).unwrap();
                 let dr = preg_to_gpr(des_g.preg).unwrap();
-                let res = map_enc(self.code.try_atomic_cas(sz, ord, feats, dst, pr.as_sp(), er, dr));
+                let res = map_enc(self.code.try_atomic_cmpxchg_flow(sz, ord, feats, dst, pr.as_sp(), er, dr));
                 self.unlock(d_g);
                 self.release_use(des_g);
                 self.release_use(e_g);

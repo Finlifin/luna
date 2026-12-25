@@ -526,7 +526,11 @@ impl Writer {
                     self.ir.math(if conjunction { .bit_and } else { .bit_or }, left, right)
                 }
             },
-            .logical_not(x) => self.ir.math(.bit_xor, self.visit(x)!, self.ir.number(.integer(1u32), 1u64)),
+            .logical_not(x) => {
+                let operand = self.visit(x)!;
+                return null while self.ir.terminated.* or operand.is_none();
+                self.ir.math(.bit_xor, operand, self.ir.signed_number(kind_of(operand), -1i64))
+            },
             .int_neg(x) => self.negate(x, false)!,
             .float_neg(x) => self.negate(x, true)!,
             .unary_conv(c) => self.conversion(id, c)!,
