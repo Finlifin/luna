@@ -22,6 +22,7 @@ use luna_base.deliver_domain_alloc;
 use luna_pool.TypeId;
 use ops.{
     FlowFloatBinOp,
+    FlowFloatUnOp,
     FlowIntBinOp,
     FlowOpKind,
     OverflowMode,
@@ -34,7 +35,7 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.{flow_const_int_of, try_collect_region_node_ids}
-use vectorize.{try_emit_simd_mem, try_emit_simd_op}
+use vectorize.{try_emit_simd_fp_minmax, try_emit_simd_fp_neg, try_emit_simd_mem, try_emit_simd_op}
 
 pub const DEFAULT_SLP_MAX_TREE_DEPTH: u32 = 8u32;
 pub const DEFAULT_SLP_WIDTH_BYTES: u32 = 32u32;
@@ -119,6 +120,8 @@ enum SlpNodeKind {
     load_bundle { base_val: FlowValId, byte_off: i64, elem_bytes: u32, state_chain: ?StateChainId },
     alu_bundle { simd_sub: u32, imm: u32, is_unary_imm: bool, lhs_idx: usize, rhs_idx: ?usize },
     not_bundle { src_idx: usize },
+    fneg_bundle { src_idx: usize },
+    fp_minmax_bundle { is_min: bool, lhs_idx: usize, rhs_idx: usize },
 }
 
 derive Clone, Copy, Eq, Debug for SlpNodeKind;
@@ -770,12 +773,123 @@ where
         load_metas.truncate(saved_ch);
     }
 
+    -- 3b. 同构纯 `float_unary(neg)` 打包（4x/8x `f32`, 2x/4x `f64`）
+    if FlowFloatBinOp.supports_packed_shape(lane_bits, n.as(u32)) {
+        var all_fneg = true;
+        var fneg_nids = Vec<FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        var fneg_srcs = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        var fneg_ty: ?TypeId = null;
+        for i in 0usize..n {
+            let fv = vals[i].*;
+            if fv.is_region_arg() {
+                all_fneg = false;
+                break;
+            }
+            let nid? = FlowNodeId.from_index(fv.slot_index()) else {
+                all_fneg = false;
+                break;
+            }
+            if contains_nid(fneg_nids.as_slice(), nid) or contains_nid(absorbed_alu.as_slice(), nid) {
+                all_fneg = false;
+                break;
+            }
+            if find_node_pos(reg_nodes, nid).is_none() {
+                all_fneg = false;
+                break;
+            }
+            let hot? = graph.hot_row(nid) else {
+                all_fneg = false;
+                break;
+            }
+            if
+                hot.flags.is_dead
+                    or hot.flags.has_state_edge
+                    or not hot.flags.no_trap
+                    or purity_rank(hot.flags.purity()) < 4u8
+                    or not hot.flags.is_packet
+                    or hot.op != .float_unary
+                    or hot.region != region
+            {
+                all_fneg = false;
+                break;
+            }
+            let pkt? = graph.decode_packet(nid) else {
+                all_fneg = false;
+                break;
+            }
+            if
+                pkt.val_in.len_usize() != 1usize
+                    or pkt.aux.len_usize() != 2usize
+                    or FlowFloatUnOp.from_code(graph.packet_aux(pkt, 0usize).unwrap_or(256u32))
+                        != FlowFloatUnOp.neg
+                    or graph.packet_aux(pkt, 1usize).unwrap_or(0u32) != lane_bits
+            {
+                all_fneg = false;
+                break;
+            }
+            if fneg_ty is prev? do {
+                if prev != hot.result_ty {
+                    all_fneg = false;
+                    break;
+                }
+            }
+            let sv? = graph.packet_val_in(pkt, 0usize) else {
+                all_fneg = false;
+                break;
+            }
+            fneg_nids.try_push(nid)!;
+            fneg_srcs.try_push(sv)!;
+            fneg_ty = hot.result_ty;
+        }
+        if all_fneg {
+            let saved_tree = tree.len();
+            let saved_ld = absorbed_loads.len();
+            let saved_alu = absorbed_alu.len();
+            let saved_ch = load_metas.len();
+            for i in 0usize..fneg_nids.len() {
+                absorbed_alu.try_push(fneg_nids[i].*)!;
+            }
+            if
+                try_build_slp_subtree(
+                    graph,
+                    region,
+                    reg_nodes,
+                    fneg_srcs.as_slice(),
+                    elem_bytes,
+                    seed_store_pos,
+                    depth + 1u32,
+                    max_depth,
+                    cur_min_pos,
+                    tree,
+                    absorbed_loads,
+                    absorbed_alu,
+                    load_metas,
+                )! is (child_idx, child_min)? do
+            {
+                let idx = tree.len();
+                tree
+                    .try_push(
+                        SlpTreeNode {
+                            kind: SlpNodeKind.fneg_bundle { src_idx: child_idx },
+                            ty: fneg_ty.unwrap(),
+                        },
+                    )!;
+                return (idx, child_min);
+            }
+            tree.truncate(saved_tree);
+            absorbed_loads.truncate(saved_ld);
+            absorbed_alu.truncate(saved_alu);
+            load_metas.truncate(saved_ch);
+        }
+    }
+
     -- 4. 同构纯二元操作。仅允许整数交换律操作重排操作数。
     var alu_nids = Vec<FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     var lhs_vec = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     var rhs_vec = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     var op0_opt: ?FlowIntBinOp = null;
     var fp_op: ?SimdSubOp = null;
+    var fp_minmax_is_min: ?bool = null;
     var alu_ty: ?TypeId = null;
 
     for i in 0usize..n {
@@ -803,13 +917,25 @@ where
             return null while op0_opt.is_some() or pkt.aux.len_usize() != 2usize;
             let fp? = FlowFloatBinOp.from_code(sub_raw) else { return null; }
             let bits = graph.packet_aux(pkt, 1usize).unwrap();
-            let packed? = fp.packed(bits, lane_bits, n.as(u32)) else { return null; }
-            if fp_op is prev? do {
-                return null while prev != packed;
+            if fp == .min or fp == .max {
+                return null while fp_op.is_some()
+                    or bits != lane_bits
+                    or not FlowFloatBinOp.supports_packed_shape(bits, n.as(u32));
+                let is_m = fp == .min;
+                if fp_minmax_is_min is prev_m? do {
+                    return null while prev_m != is_m;
+                }
+                fp_minmax_is_min = is_m;
+            } else {
+                return null while fp_minmax_is_min.is_some();
+                let packed? = fp.packed(bits, lane_bits, n.as(u32)) else { return null; }
+                if fp_op is prev? do {
+                    return null while prev != packed;
+                }
+                fp_op = packed;
             }
-            fp_op = packed;
         } else {
-            return null while hot.op != .int_binary or fp_op.is_some();
+            return null while hot.op != .int_binary or fp_op.is_some() or fp_minmax_is_min.is_some();
             let bop? = FlowIntBinOp.from_code(sub_raw) else { return null; }
             return null while bop.may_trap();
             if pkt.aux.len_usize() >= 2usize {
@@ -830,7 +956,9 @@ where
     }
 
     var can_swap = false;
-    let (simd_sub, imm, is_unary_imm) = if fp_op is packed? do {
+    let (simd_sub, imm, is_unary_imm) = if fp_minmax_is_min.is_some() {
+        (0u32, 0u32, false)
+    } else if fp_op is packed? do {
         (packed.code(), 0u32, false)
     } else {
         let bop? = op0_opt else { return null; }
@@ -906,19 +1034,18 @@ where
             )!;
         if rhs_idx_opt is (r_idx, r_min)? do {
             let idx = tree.len();
-            tree
-                .try_push(
-                    SlpTreeNode {
-                        kind: SlpNodeKind.alu_bundle {
-                            simd_sub: simd_sub,
-                            imm: imm,
-                            is_unary_imm: false,
-                            lhs_idx: l_idx,
-                            rhs_idx: r_idx,
-                        },
-                        ty: alu_ty.unwrap(),
-                    },
-                )!;
+            let node_kind = if fp_minmax_is_min is is_m? do {
+                SlpNodeKind.fp_minmax_bundle { is_min: is_m, lhs_idx: l_idx, rhs_idx: r_idx }
+            } else {
+                SlpNodeKind.alu_bundle {
+                    simd_sub: simd_sub,
+                    imm: imm,
+                    is_unary_imm: false,
+                    lhs_idx: l_idx,
+                    rhs_idx: r_idx,
+                }
+            }
+            tree.try_push(SlpTreeNode { kind: node_kind, ty: alu_ty.unwrap() })!;
             return (idx, r_min);
         }
     }
@@ -1012,6 +1139,8 @@ fn slp_internal_load_store_safe(
     store_chain: ?StateChainId,
     min_store_pos: usize,
     width_bytes: u32,
+    store_nids: Slice<FlowNodeId>,
+    absorbed_loads: Slice<FlowNodeId>,
     load_metas: Slice<SlpLoadBundleMeta>,
 ) -> bool
 where
@@ -1041,6 +1170,19 @@ where
                 continue;
             }
         }
+
+        -- 4. 结构化 HO-DOSL 根分离（例如非逃逸 `stack_slot` 与外部指针在共享 `root_io` 上仍严格无别名）
+        var all_sep = not store_nids.is_empty() and not absorbed_loads.is_empty();
+        for si in 0usize..store_nids.len() {
+            for al in 0usize..absorbed_loads.len() {
+                if not mem_accesses_separated(graph, store_nids[si].*, absorbed_loads[al].*) {
+                    all_sep = false;
+                    break;
+                }
+            }
+            break while not all_sep;
+        }
+        continue while all_sep;
         return false;
     }
     true
@@ -1342,6 +1484,8 @@ where
                     s0.state_chain,
                     min_pos,
                     target_w,
+                    store_nids.as_slice(),
+                    absorbed_loads.as_slice(),
                     load_metas.as_slice(),
                 )
                     or not slp_span_is_ho_dosl_safe(
@@ -1413,6 +1557,33 @@ where
                             lanes_u32,
                             0u32,
                             [sv].as_slice(),
+                            emitted_nodes.ref,
+                        )!
+                    },
+                    .fneg_bundle { src_idx } => {
+                        let sv = tree_vals[src_idx].*;
+                        try_emit_simd_fp_neg(
+                            graph,
+                            region,
+                            tn.ty,
+                            lane_bits,
+                            lanes_u32,
+                            sv,
+                            emitted_nodes.ref,
+                        )!
+                    },
+                    .fp_minmax_bundle { is_min, lhs_idx, rhs_idx } => {
+                        let lv = tree_vals[lhs_idx].*;
+                        let rv = tree_vals[rhs_idx].*;
+                        try_emit_simd_fp_minmax(
+                            graph,
+                            region,
+                            tn.ty,
+                            lane_bits,
+                            lanes_u32,
+                            is_min,
+                            lv,
+                            rv,
                             emitted_nodes.ref,
                         )!
                     },

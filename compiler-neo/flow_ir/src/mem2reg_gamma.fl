@@ -1,0 +1,1581 @@
+{-
+    `luna_flow_ir.mem2reg_gamma` — Gamma 返回聚合指针字段标量提升与局部标量 Store-to-Load 转发。
+
+    核心职责：
+    1. `try_promote_gamma_aggregates`：
+       当 `gamma_branch` / `gamma_switch` 的某输出端口在每个非早退臂中均解析到非逃逸局部
+       `stack_slot`（或嵌套同类 `gamma`），且该输出端口的所有下游消费者均为无逃逸、
+       无重叠、无中间别名字写干扰的常量偏移标量读（`mem_load` / `field_get` / `enum_tag_get`）时，
+       将每个被读取的标量字段直接提升为 `gamma` 的标量 SSA 输出（经主输出与规范 `region_out`
+       承接），解除 `stack_slot` 在 `region.results` 中的逃逸阻断，交由后续 `try_split_private_fields`
+       与 `mem2reg` 彻底消除栈槽与栈读写。
+    2. `try_forward_local_slot_stores`：
+       在单区域内对 `stack_slot` 的标量写后读（涵盖 `f32`/`f64`/整数/句柄）做精确转发，
+       即使该 `stack_slot` 随后逃逸至外部调用，也能消除紧邻的 `vmovss`/`vmovsd`/GPR 栈往返。
+-}
+use dce.{is_pure_memory_transparent, single_state_chain_exact}
+use errors.FlowErr;
+use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
+use ho_dosl.is_non_escaping_stack_slot;
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use luna_base.ItemRelSpan;
+use luna_pool.{RuntimeEnvId, TermId, TypeId}
+use mem2reg_promote.{
+    try_bind_region_output,
+    try_encode_packet_raw_tys,
+    try_pad_exiting_arm,
+    try_remap_packet_inputs,
+}
+use mem2reg_scan.{collect_gamma_switch_arms, resolve_val}
+use mem2reg_snapshot.{lane_width_matches_ty, private_access}
+use ops.{FlowNodeFlags, FlowOpKind, SimdMemMode}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+const MAX_GAMMA_PROMOTED_FIELDS: usize = 8usize;
+const MAX_FORWARD_TRACKED_STORES: usize = 32usize;
+
+pure fn is_pad_safe_scalar_ty(ty: TypeId) -> bool {
+    ty.term()
+        matches .ty_bool
+        or .ty_char
+        or .ty_i8
+        or .ty_u8
+        or .ty_i16
+        or .ty_u16
+        or .ty_i32
+        or .ty_u32
+        or .ty_i64
+        or .ty_u64
+        or .ty_isize
+        or .ty_usize
+        or .ty_f32
+        or .ty_f64
+}
+
+-- 向上追踪 0 或多跳纯 `ptr_field` 链，返回 `(根值, 累计字节偏移)`
+fn strip_ptr_field_chain(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    v: FlowValId,
+) -> ?Tuple<FlowValId, u32>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var cur = v;
+    var off: u32 = 0u32;
+    for _ in 0usize..8usize {
+        return (cur, off) while not cur.is_node_out();
+        let nid? = FlowNodeId.from_index(cur.slot_index()) else { return null; }
+        let hot? = graph.hot_row(nid) else { return null; }
+        return null while hot.flags.is_dead;
+        if
+            hot.op == .ptr_field
+                and hot.flags.is_packet
+                and not hot.flags.has_state_edge
+                and not hot.flags.is_volatile
+                and hot.flags.no_trap
+                and graph.env_of(nid).unwrap().is_empty()
+        {
+            let pkt? = graph.decode_packet(nid) else { return null; }
+            return null while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 1usize;
+            let delta = graph.packet_aux(pkt, 0usize).unwrap();
+            let next_off? = off.checked_add(delta) else { return null; }
+            off = next_off;
+            cur = graph.packet_val_in(pkt, 0usize).unwrap();
+            continue;
+        }
+        return (cur, off);
+    }
+    null
+}
+
+-- 计算所有位于 `err_elim` catch 子树内的区域掩码（与 `mem2reg_scan` 口径一致）
+fn compute_in_catch_subtree(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n_regs = graph.region_count();
+    var is_catch_root = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_regs)!;
+    for _ in 0usize..n_regs {
+        is_catch_root.try_push(false)!;
+    }
+    for i in 0usize..graph.node_count() {
+        let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.is_packet or hot.op != .err_elim;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        let raw_catch = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        continue while raw_catch == 0u32;
+        if FlowRegionId.new(raw_catch) is crid? do {
+            if crid.index() < n_regs {
+                is_catch_root.set(crid.index(), true);
+            }
+        }
+    }
+    var in_catch = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_regs)!;
+    for r in 0usize..n_regs {
+        var cur: ?FlowRegionId = FlowRegionId.from_index(r);
+        var hops: usize = 0usize;
+        var inside = false;
+        while cur is cr? do {
+            if cr.index() < n_regs and is_catch_root[cr.index()].* {
+                inside = true;
+                break;
+            }
+            hops += 1usize;
+            break while hops > n_regs;
+            cur = if graph.region_row(cr) is crow? do { crow.parent } else { null }
+        }
+        in_catch.try_push(inside)!;
+    }
+    in_catch
+}
+
+enum ArmAggKind {
+    slot,
+    nested_gamma,
+    exiting,
+}
+
+derive Clone, Copy, Eq for ArmAggKind;
+
+struct ArmAggSource {
+    kind: ArmAggKind,
+    base_val: FlowValId,
+    base_off: u32,
+    avail_size: u32,
+    state_chain: ?StateChainId,
+}
+
+derive Clone, Copy for ArmAggSource;
+
+struct GammaField {
+    offset: u32,
+    width: u32,
+    ty: TypeId,
+}
+
+derive Clone, Copy for GammaField;
+
+struct GammaFieldUse {
+    nid: FlowNodeId,
+    field_idx: usize,
+}
+
+derive Clone, Copy for GammaFieldUse;
+
+fn contains_nid_slice(list: Slice<FlowNodeId>, target: FlowNodeId) -> bool {
+    let raw = target.raw_u32();
+    for i in 0usize..list.len() {
+        return true while list[i].*.raw_u32() == raw;
+    }
+    false
+}
+
+fn contains_region_slice(list: Slice<FlowRegionId>, target: FlowRegionId) -> bool {
+    let raw = target.raw_u32();
+    for i in 0usize..list.len() {
+        return true while list[i].*.raw_u32() == raw;
+    }
+    false
+}
+
+fn region_is_ancestor_or_eq(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    anc: FlowRegionId,
+    desc: FlowRegionId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var cur: ?FlowRegionId = desc;
+    var hops: usize = 0usize;
+    while cur is r? do {
+        return true while r == anc;
+        hops += 1usize;
+        break while hops > graph.region_count();
+        cur = if graph.region_row(r) is row? do { row.parent } else { null }
+    }
+    false
+}
+
+-- 校验局部 `stack_slot` 除作为允许 `gamma` 臂结果返回外无任何地址逃逸
+fn slot_is_non_escaping_for_gamma(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    slot_nid: FlowNodeId,
+    slot_size: u32,
+    allowed_arms: Slice<FlowRegionId>,
+    allowed_res_idx: usize,
+    in_catch: Slice<bool>,
+) -> !AllocErr Tuple<bool, ?StateChainId>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = graph.node_count();
+    var derived = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        derived.try_push(false)!;
+    }
+    derived.set(slot_nid.index(), true);
+
+    var pass: usize = 0usize;
+    var changed = true;
+    while changed and pass < 4usize {
+        changed = false;
+        pass += 1usize;
+        for i in 0usize..n {
+            continue while derived[i].*;
+            let nid = FlowNodeId.from_index(i).unwrap();
+            let hot = graph.hot_row(nid).unwrap();
+            continue while hot.flags.is_dead
+                or hot.op != .ptr_field
+                or not hot.flags.is_packet
+                or hot.flags.has_state_edge
+                or hot.flags.is_volatile
+                or not hot.flags.no_trap
+                or not graph.env_of(nid).unwrap().is_empty();
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            continue while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 1usize;
+            let base? = graph.packet_val_in(pkt, 0usize) else { continue; }
+            continue while not base.is_node_out() or base.slot_index() >= n;
+            if derived[base.slot_index()].* {
+                derived.set(i, true);
+                changed = true;
+            }
+        }
+    }
+
+    -- 1. `region.results` 检查：仅允许出现在当前 `gamma` 的 `allowed_arms` 的 `allowed_res_idx` 槽位
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).unwrap();
+        let row = graph.region_row(rid).unwrap();
+        for j in 0usize..row.results.len_usize() {
+            let fv? = FlowValId.new(graph.extra_word(row.results.start_usize() + j).unwrap()) else {
+                continue;
+            }
+            continue while not fv.is_node_out() or fv.slot_index() >= n;
+            continue while not derived[fv.slot_index()].*;
+            if not contains_region_slice(allowed_arms, rid) or j != allowed_res_idx {
+                return (false, null);
+            }
+        }
+    }
+
+    -- 2. 所有节点输入使用检查：仅允许直接内存读写、`ptr_field` 与宽整块拷贝源（`width > 8`）
+    var write_chain: ?StateChainId = null;
+    for i in 0usize..n {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = graph.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        for k in 0usize..pkt.val_in.len_usize() {
+            let fv? = graph.packet_val_in(pkt, k) else { continue; }
+            continue while not fv.is_node_out() or fv.slot_index() >= n;
+            continue while not derived[fv.slot_index()].*;
+
+            if hot.flags.is_volatile or not graph.env_of(nid).unwrap().is_empty() {
+                return (false, null);
+            }
+            if hot.region.index() < in_catch.len() and in_catch[hot.region.index()].* {
+                return (false, null);
+            }
+            if k == 0usize and hot.op == .ptr_field and derived[i].* {
+                continue;
+            }
+            if
+                k == 1usize
+                    and hot.op == .mem_store
+                    and pkt.val_in.len_usize() == 2usize
+                    and pkt.aux.len_usize() == 2usize
+                    and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) > 8u32
+            {
+                continue;
+            }
+            if k != 0usize {
+                return (false, null);
+            }
+            let (disp, width)? = private_access(graph, hot.op, pkt) else { return (false, null); }
+            let _ = disp;
+            if width == 0u32 or width > slot_size {
+                return (false, null);
+            }
+            if hot.op == .mem_store {
+                let (simple, ch) = single_state_chain_exact(graph, nid);
+                if not simple {
+                    return (false, null);
+                }
+                if ch is c? do {
+                    if write_chain is prev? do {
+                        if prev != c {
+                            return (false, null);
+                        }
+                    } else {
+                        write_chain = c;
+                    }
+                }
+            }
+        }
+    }
+
+    (true, write_chain)
+}
+
+-- 检查区域子树内从 `start_pos` 起是否存在写入 `target_slots` 中任一槽位的写操作
+fn region_from_writes_any_slot(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    start_pos: usize,
+    target_slots: Slice<FlowNodeId>,
+    depth: usize,
+) -> !AllocErr bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return true while depth > graph.region_count();
+    let row? = graph.region_row(rid) else { return true; }
+    let n = row.nodes.len_usize();
+    return false while start_pos >= n;
+    for pos in start_pos..n {
+        let nw? = graph.extra_word(row.nodes.start_usize() + pos) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        hot.op match {
+            .mem_store or .bit_mem_write or .atomic_op => {
+                let pkt? = graph.decode_packet(nid) else { return true; }
+                let ptr_v? = graph.packet_val_in(pkt, 0usize) else { return true; }
+                if strip_ptr_field_chain(graph, ptr_v) is (root_v, _)? do {
+                    if root_v.is_node_out() {
+                        if FlowNodeId.from_index(root_v.slot_index()) is rnid? do {
+                            return true while contains_nid_slice(target_slots, rnid);
+                        }
+                    }
+                }
+            },
+            .simd_mem => {
+                let pkt? = graph.decode_packet(nid) else { return true; }
+                let mode_is_store =
+                    graph
+                        .packet_aux(pkt, 0usize)
+                        .and_then(|c: u32| SimdMemMode.decode(c))
+                        .map(|m| m.is_store())
+                        .unwrap_or(true);
+                if mode_is_store {
+                    let ptr_v? = graph.packet_val_in(pkt, 0usize) else { return true; }
+                    if strip_ptr_field_chain(graph, ptr_v) is (root_v, _)? do {
+                        if root_v.is_node_out() {
+                            if FlowNodeId.from_index(root_v.slot_index()) is rnid? do {
+                                return true while contains_nid_slice(target_slots, rnid);
+                            }
+                        }
+                    }
+                }
+            },
+            .gamma_branch => {
+                let pkt? = graph.decode_packet(nid) else { return true; }
+                let tr? = graph.packet_aux(pkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                    return true;
+                }
+                let er? = graph.packet_aux(pkt, 1usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                    return true;
+                }
+                if (region_from_writes_any_slot(graph, tr, 0usize, target_slots, depth + 1usize)!) {
+                    return true;
+                }
+                if (region_from_writes_any_slot(graph, er, 0usize, target_slots, depth + 1usize)!) {
+                    return true;
+                }
+            },
+            .gamma_switch => {
+                var sub_arms = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+                if (not collect_gamma_switch_arms(graph, nid, sub_arms.ref)!) {
+                    return true;
+                }
+                for ai in 0usize..sub_arms.len() {
+                    if
+                        (region_from_writes_any_slot(
+                            graph,
+                            sub_arms[ai].*,
+                            0usize,
+                            target_slots,
+                            depth + 1usize,
+                        )!)
+                    {
+                        return true;
+                    }
+                }
+            },
+            .theta_loop => {
+                let pkt? = graph.decode_packet(nid) else { return true; }
+                let br? = graph.packet_aux(pkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                    return true;
+                }
+                if (region_from_writes_any_slot(graph, br, 0usize, target_slots, depth + 1usize)!) {
+                    return true;
+                }
+            },
+            .seq_node or .handle_scope => {
+                let pkt? = graph.decode_packet(nid) else { return true; }
+                let cr? = graph.packet_aux(pkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                    return true;
+                }
+                if (region_from_writes_any_slot(graph, cr, 0usize, target_slots, depth + 1usize)!) {
+                    return true;
+                }
+            },
+            .err_elim => {
+                let pkt? = graph.decode_packet(nid) else { return true; }
+                let raw_catch = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                if raw_catch != 0u32 {
+                    if FlowRegionId.new(raw_catch) is cr? do {
+                        if (region_from_writes_any_slot(graph, cr, 0usize, target_slots, depth + 1usize)!) {
+                            return true;
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+-- 递归验证某嵌套 `gamma`（位于 `arm_rid` 内，仅作为 `arm_rid.results[res_idx]` 返回）的全部臂均解析到非逃逸 `stack_slot`
+fn verify_nested_gamma_source(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nested_nid: FlowNodeId,
+    enclosing_arm: FlowRegionId,
+    in_catch: Slice<bool>,
+    out_slots: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
+    depth: usize,
+) -> !AllocErr ?Tuple<u32, ?StateChainId>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while depth >= 3usize;
+    let hot? = graph.hot_row(nested_nid) else { return null; }
+    return null while hot.flags.is_dead
+        or hot.flags.is_volatile
+        or not hot.flags.is_packet
+        or hot.region != enclosing_arm
+        or not graph.env_of(nested_nid).unwrap().is_empty();
+
+    -- 嵌套 gamma 的主输出不得在其他位置逃逸，仅允许作为 `enclosing_arm` 的结果返回
+    let nval = FlowValId.out_at(nested_nid.raw_u32()).unwrap();
+    for i in 0usize..graph.node_count() {
+        let uid = FlowNodeId.from_index(i).unwrap();
+        let uhot = graph.hot_row(uid).unwrap();
+        continue while uhot.flags.is_dead or not uhot.flags.is_packet;
+        let upkt? = graph.decode_packet(uid) else { continue; }
+        for k in 0usize..upkt.val_in.len_usize() {
+            return null while graph.packet_val_in(upkt, k) == nval;
+        }
+    }
+
+    var sub_arms = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+    let pkt? = graph.decode_packet(nested_nid) else { return null; }
+    if hot.op == .gamma_branch {
+        let tr? = graph.packet_aux(pkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else { return null; }
+        let er? = graph.packet_aux(pkt, 1usize).and_then(|w: u32| FlowRegionId.new(w)) else { return null; }
+        return null while tr == er;
+        sub_arms.try_push(tr)!;
+        sub_arms.try_push(er)!;
+    } else if hot.op == .gamma_switch {
+        return null while not collect_gamma_switch_arms(graph, nested_nid, sub_arms.ref)!;
+        return null while sub_arms.is_empty();
+    } else {
+        return null;
+    }
+
+    var min_avail: u32 = 128u32;
+    var any_non_exit = false;
+    var chain_opt: ?StateChainId = null;
+    for ai in 0usize..sub_arms.len() {
+        let arid = sub_arms[ai].*;
+        let arow? = graph.region_row(arid) else { return null; }
+        return null while arow.parent != enclosing_arm
+            or arow.owner_node != nested_nid
+            or arow.kind != .gamma
+            or arow.results.len_usize() == 0usize;
+        continue while graph.arm_always_exits(arid);
+        let rv? = FlowValId.new(graph.extra_word(arow.results.start_usize()).unwrap()) else { return null; }
+        let (root_v, base_off)? = strip_ptr_field_chain(graph, rv) else { return null; }
+        return null while not root_v.is_node_out();
+        let rnid = FlowNodeId.from_index(root_v.slot_index()).unwrap();
+        let rhot = graph.hot_row(rnid).unwrap();
+        return null while rhot.flags.is_dead or rhot.flags.is_volatile;
+        if rhot.op == .stack_slot and not rhot.flags.is_packet and graph.env_of(rnid).unwrap().is_empty() {
+            return null while rhot.data <= 1u64 or rhot.data > 64u64;
+            let sz = rhot.data.as(u32);
+            return null while base_off >= sz;
+            return null while not region_is_ancestor_or_eq(graph, rhot.region, arid);
+            let (ok, wch) =
+                slot_is_non_escaping_for_gamma(graph, rnid, sz, sub_arms.as_slice(), 0usize, in_catch)!;
+            return null while not ok;
+            if not contains_nid_slice(out_slots.as_slice(), rnid) {
+                out_slots.try_push(rnid)!;
+            }
+            let avail = sz - base_off;
+            if avail < min_avail {
+                min_avail = avail;
+            }
+            if wch is wc? do {
+                if chain_opt is null do {
+                    chain_opt = wc;
+                }
+            }
+            any_non_exit = true;
+        } else if rhot.op == .gamma_branch or rhot.op == .gamma_switch {
+            let (
+                sub_avail,
+                sub_ch,
+            )? = verify_nested_gamma_source(graph, rnid, arid, in_catch, out_slots, depth + 1usize)! else {
+                return null;
+            }
+            return null while base_off >= sub_avail;
+            let avail = sub_avail - base_off;
+            if avail < min_avail {
+                min_avail = avail;
+            }
+            if sub_ch is sc? do {
+                if chain_opt is null do {
+                    chain_opt = sc;
+                }
+            }
+            any_non_exit = true;
+        } else {
+            return null;
+        }
+    }
+    return null while not any_non_exit;
+    (min_avail, chain_opt)
+}
+
+fn ensure_chain_in_vec(
+    vec: *Vec<StateChainId, .A = A, .allocator = alloc>,
+    ch: StateChainId,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    for i in 0usize..vec.len() {
+        return while vec[i].* == ch;
+    }
+    vec.try_push(ch)!;
+}
+
+fn ensure_chain_in_region_row(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    ch: StateChainId,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var row = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
+    let raw = ch.raw_u32();
+    var has_in = false;
+    for k in 0usize..row.state_in.len_usize() {
+        if graph.extra_word(row.state_in.start_usize() + k) == raw {
+            has_in = true;
+            break;
+        }
+    }
+    var has_out = false;
+    for k in 0usize..row.state_out.len_usize() {
+        if graph.extra_word(row.state_out.start_usize() + k) == raw {
+            has_out = true;
+            break;
+        }
+    }
+    return while has_in and has_out;
+    if not has_in {
+        var words =
+            Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(row.state_in.len_usize() + 1usize)!;
+        for k in 0usize..row.state_in.len_usize() {
+            words.try_push(graph.extra_word(row.state_in.start_usize() + k).unwrap())!;
+        }
+        words.try_push(raw)!;
+        row.state_in = graph.try_push_extra_words(words.as_slice())!;
+    }
+    if not has_out {
+        var words =
+            Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(row.state_out.len_usize() + 1usize)!;
+        for k in 0usize..row.state_out.len_usize() {
+            words.try_push(graph.extra_word(row.state_out.start_usize() + k).unwrap())!;
+        }
+        words.try_push(raw)!;
+        row.state_out = graph.try_push_extra_words(words.as_slice())!;
+    }
+    graph.try_update_region_row(rid, row)!;
+}
+
+-- 对单个 `(gamma_nid, res_idx)` 尝试执行 Gamma-Aggregate 字段标量提升
+fn try_promote_one_gamma_output(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    parent_rid: FlowRegionId,
+    gamma_pos: usize,
+    gamma_nid: FlowNodeId,
+    arms: Slice<FlowRegionId>,
+    base_res_len: usize,
+    res_idx: usize,
+    in_catch: Slice<bool>,
+    pointer_bytes: u32,
+) -> ![AllocErr, FlowErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n_arms = arms.len();
+    var arm_sources = Vec<ArmAggSource, .A = A, .allocator = alloc>.try_with_capacity(n_arms)!;
+    var watched_slots = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+    var any_exiting = false;
+    var any_non_exiting = false;
+    var min_avail_size: u32 = 128u32;
+
+    for ai in 0usize..n_arms {
+        let arid = arms[ai].*;
+        let arow = graph.region_row(arid).unwrap();
+        if graph.arm_always_exits(arid) {
+            any_exiting = true;
+            arm_sources
+                .try_push(
+                    ArmAggSource {
+                        kind: .exiting,
+                        base_val: FlowValId.out_at(gamma_nid.raw_u32()).unwrap(),
+                        base_off: 0u32,
+                        avail_size: 64u32,
+                        state_chain: null,
+                    },
+                )!;
+            continue;
+        }
+        let rv? = FlowValId.new(graph.extra_word(arow.results.start_usize() + res_idx).unwrap()) else {
+            return false;
+        }
+        let (root_v, base_off)? = strip_ptr_field_chain(graph, rv) else { return false; }
+        return false while not root_v.is_node_out();
+        let rnid = FlowNodeId.from_index(root_v.slot_index()).unwrap();
+        let rhot = graph.hot_row(rnid).unwrap();
+        return false while rhot.flags.is_dead or rhot.flags.is_volatile;
+
+        if rhot.op == .stack_slot and not rhot.flags.is_packet and graph.env_of(rnid).unwrap().is_empty() {
+            return false while rhot.data <= 1u64 or rhot.data > 64u64;
+            let sz = rhot.data.as(u32);
+            return false while base_off >= sz;
+            return false while not region_is_ancestor_or_eq(graph, rhot.region, arid);
+            return false while rhot.region.index() < in_catch.len() and in_catch[rhot.region.index()].*;
+            let (ok, wch) = slot_is_non_escaping_for_gamma(graph, rnid, sz, arms, res_idx, in_catch)!;
+            return false while not ok;
+            if not contains_nid_slice(watched_slots.as_slice(), rnid) {
+                watched_slots.try_push(rnid)!;
+            }
+            let avail = sz - base_off;
+            if avail < min_avail_size {
+                min_avail_size = avail;
+            }
+            arm_sources
+                .try_push(
+                    ArmAggSource {
+                        kind: .slot,
+                        base_val: root_v,
+                        base_off: base_off,
+                        avail_size: avail,
+                        state_chain: wch,
+                    },
+                )!;
+            any_non_exiting = true;
+        } else if rhot.op == .gamma_branch or rhot.op == .gamma_switch {
+            let (
+                sub_avail,
+                sub_ch,
+            )? = verify_nested_gamma_source(graph, rnid, arid, in_catch, watched_slots.ref, 0usize)! else {
+                return false;
+            }
+            return false while base_off >= sub_avail;
+            let avail = sub_avail - base_off;
+            if avail < min_avail_size {
+                min_avail_size = avail;
+            }
+            arm_sources
+                .try_push(
+                    ArmAggSource {
+                        kind: .nested_gamma,
+                        base_val: root_v,
+                        base_off: base_off,
+                        avail_size: avail,
+                        state_chain: sub_ch,
+                    },
+                )!;
+            any_non_exiting = true;
+        } else {
+            return false;
+        }
+    }
+    return false while not any_non_exiting;
+
+    -- 确认在 `parent_rid` 中 `gamma_nid` 之后的任何节点及其子区域均未写入任何臂来源的 `stack_slot`
+    if not watched_slots.is_empty() {
+        if
+            (region_from_writes_any_slot(
+                graph,
+                parent_rid,
+                gamma_pos + 1usize,
+                watched_slots.as_slice(),
+                0usize,
+            )!)
+        {
+            return false;
+        }
+    }
+
+    -- 收集所有对应 `(gamma_nid, res_idx)` 的根 SSA 值及其 `ptr_field` 派生链
+    let n = graph.node_count();
+    var derived = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var derived_off = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        derived.try_push(false)!;
+        derived_off.try_push(0u32)!;
+    }
+
+    var res_root_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+    let gamma_val = FlowValId.out_at(gamma_nid.raw_u32()).unwrap();
+    if res_idx == 0usize {
+        derived.set(gamma_nid.index(), true);
+        res_root_nodes.try_push(gamma_nid)!;
+    } else {
+        for i in 0usize..n {
+            let nid = FlowNodeId.from_index(i).unwrap();
+            let hot = graph.hot_row(nid).unwrap();
+            continue while hot.flags.is_dead or hot.op != .region_out or not hot.flags.is_packet;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            continue while graph.packet_val_in(pkt, 0usize) != gamma_val;
+            continue while graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize) != res_idx;
+            derived.set(i, true);
+            res_root_nodes.try_push(nid)!;
+        }
+        return false while res_root_nodes.is_empty();
+    }
+
+    var pass: usize = 0usize;
+    var changed = true;
+    while changed and pass < 4usize {
+        changed = false;
+        pass += 1usize;
+        for i in 0usize..n {
+            continue while derived[i].*;
+            let nid = FlowNodeId.from_index(i).unwrap();
+            let hot = graph.hot_row(nid).unwrap();
+            continue while hot.flags.is_dead
+                or hot.op != .ptr_field
+                or not hot.flags.is_packet
+                or hot.flags.has_state_edge
+                or hot.flags.is_volatile
+                or not hot.flags.no_trap
+                or not graph.env_of(nid).unwrap().is_empty();
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            continue while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 1usize;
+            let base? = graph.packet_val_in(pkt, 0usize) else { continue; }
+            continue while not base.is_node_out() or base.slot_index() >= n;
+            continue while not derived[base.slot_index()].*;
+            let delta = graph.packet_aux(pkt, 0usize).unwrap();
+            let total? = derived_off[base.slot_index()].*.checked_add(delta) else { return false; }
+            return false while total >= min_avail_size;
+            derived.set(i, true);
+            derived_off.set(i, total);
+            changed = true;
+        }
+    }
+
+    -- 拒绝 `gamma` 输出指针在任何 `region.results` 中逃逸
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).unwrap();
+        let row = graph.region_row(rid).unwrap();
+        for j in 0usize..row.results.len_usize() {
+            let fv? = FlowValId.new(graph.extra_word(row.results.start_usize() + j).unwrap()) else {
+                continue;
+            }
+            continue while not fv.is_node_out() or fv.slot_index() >= n;
+            return false while derived[fv.slot_index()].*;
+        }
+    }
+
+    -- 扫描全图对 `(gamma_nid, res_idx)` 及其 `ptr_field` 派生的全部消费节点
+    var fields = Vec<GammaField, .A = A, .allocator = alloc>.new();
+    var uses = Vec<GammaFieldUse, .A = A, .allocator = alloc>.new();
+    var dead_projs = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+    var consumer_chain: ?StateChainId = null;
+
+    for i in 0usize..n {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = graph.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+
+        -- `region_out(gamma_nid, other_idx)` 消费的是其他结果端口，不涉及 `res_idx == 0`
+        if res_idx == 0usize and hot.op == .region_out and graph.packet_val_in(pkt, 0usize) == gamma_val {
+            continue;
+        }
+        for k in 0usize..pkt.val_in.len_usize() {
+            let fv? = graph.packet_val_in(pkt, k) else { continue; }
+            continue while not fv.is_node_out() or fv.slot_index() >= n;
+            continue while not derived[fv.slot_index()].*;
+
+            return false while k != 0usize
+                or hot.flags.is_volatile
+                or not graph.env_of(nid).unwrap().is_empty();
+            return false while hot.region.index() < in_catch.len() and in_catch[hot.region.index()].*;
+
+            if hot.op == .ptr_field and derived[i].* {
+                dead_projs.try_push(nid)!;
+                continue;
+            }
+            return false while hot.op != .mem_load and hot.op != .field_get and hot.op != .enum_tag_get;
+            let (disp, width)? = private_access(graph, hot.op, pkt) else { return false; }
+            let (simple, ch) = single_state_chain_exact(graph, nid);
+            return false while not simple
+                or pkt.val_in.len_usize() != 1usize
+                or pkt.val_out_tys.len_usize() != 1usize
+                or (width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32)
+                or not lane_width_matches_ty(hot.result_ty, width, pointer_bytes);
+            if ch is c? do {
+                if consumer_chain is null do {
+                    consumer_chain = c;
+                }
+            }
+            let total_off? = derived_off[fv.slot_index()].*.checked_add(disp) else { return false; }
+            return false while total_off >= min_avail_size or width > min_avail_size - total_off;
+
+            var found_f: ?usize = null;
+            for fi in 0usize..fields.len() {
+                let ef = fields[fi].*;
+                continue while total_off >= ef.offset + ef.width or ef.offset >= total_off + width;
+                return false while total_off != ef.offset or width != ef.width or hot.result_ty != ef.ty;
+                found_f = fi;
+                break;
+            }
+            let fidx = if found_f is existing? do {
+                existing
+            } else {
+                return false while fields.len() >= MAX_GAMMA_PROMOTED_FIELDS;
+                let idx = fields.len();
+                fields.try_push(GammaField { offset: total_off, width: width, ty: hot.result_ty })!;
+                idx
+            }
+            uses.try_push(GammaFieldUse { nid: nid, field_idx: fidx })!;
+        }
+    }
+
+    return false while fields.is_empty();
+    if any_exiting {
+        for fi in 0usize..fields.len() {
+            return false while not is_pad_safe_scalar_ty(fields[fi].*.ty);
+        }
+    }
+
+    -- 按偏移升序排序字段（稳定且确定性）
+    let n_fields = fields.len();
+    var order = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n_fields)!;
+    for fi in 0usize..n_fields {
+        order.try_push(fi)!;
+    }
+    for a in 0usize..n_fields {
+        for b in (a + 1usize)..n_fields {
+            if fields[order[b].*].*.offset < fields[order[a].*].*.offset {
+                let tmp = order[a].*;
+                order.set(a, order[b].*);
+                order.set(b, tmp);
+            }
+        }
+    }
+    var sorted_fields = Vec<GammaField, .A = A, .allocator = alloc>.try_with_capacity(n_fields)!;
+    var old_to_new_f = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n_fields)!;
+    for _ in 0usize..n_fields {
+        old_to_new_f.try_push(0usize)!;
+    }
+    for ni in 0usize..n_fields {
+        let old_i = order[ni].*;
+        sorted_fields.try_push(fields[old_i].*)!;
+        old_to_new_f.set(old_i, ni);
+    }
+
+    -- 准备改写 `gamma_nid` 的端口与状态链
+    let gpkt = graph.decode_packet(gamma_nid).ok_or(FlowErr.MalformedPacket)!;
+    var g_vin = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(gpkt.val_in.len_usize())!;
+    for i in 0usize..gpkt.val_in.len_usize() {
+        g_vin.try_push(graph.packet_val_in(gpkt, i).unwrap())!;
+    }
+    var g_sin = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+    for i in 0usize..gpkt.state_in.len_usize() {
+        g_sin.try_push(graph.packet_state_in(gpkt, i).unwrap())!;
+    }
+    var g_sout = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+    for i in 0usize..gpkt.state_out.len_usize() {
+        g_sout.try_push(graph.packet_state_out(gpkt, i).unwrap())!;
+    }
+    var g_vout = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(base_res_len + n_fields - 1usize)!;
+    for i in 0usize..gpkt.val_out_tys.len_usize() {
+        g_vout.try_push(graph.extra_word(gpkt.val_out_tys.start_usize() + i).unwrap())!;
+    }
+    var g_aux = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(gpkt.aux.len_usize())!;
+    for i in 0usize..gpkt.aux.len_usize() {
+        g_aux.try_push(graph.packet_aux(gpkt, i).unwrap())!;
+    }
+    let fallback_chain = if consumer_chain is cc? do {
+        cc
+    } else if not g_sin.is_empty() {
+        g_sin[0usize].*
+    } else {
+        StateChainId.root_io
+    }
+    let span = if graph.cold_row(gamma_nid) is c? do { c.span } else { ItemRelSpan.SYNTHETIC }
+
+    -- 1. 在每个臂末尾发射对应字段的标量 `mem_load`（早退臂填充零常量）并更新臂 `results`
+    for ai in 0usize..n_arms {
+        let arid = arms[ai].*;
+        let src = arm_sources[ai].*;
+        var loaded_vals = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n_fields)!;
+        if src.kind == .exiting {
+            for fi in 0usize..n_fields {
+                let pad_v = try_pad_exiting_arm(graph, arid, sorted_fields[fi].*.ty)!;
+                loaded_vals.try_push(pad_v)!;
+            }
+        } else {
+            let arm_ch = if src.state_chain is sc? do { sc } else { fallback_chain }
+            ensure_chain_in_region_row(graph, arid, arm_ch)!;
+            ensure_chain_in_vec(g_sin.ref, arm_ch)!;
+            ensure_chain_in_vec(g_sout.ref, arm_ch)!;
+
+            var arow = graph.region_row(arid).unwrap();
+            var an =
+                Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(arow.nodes.len_usize() + n_fields)!;
+            for k in 0usize..arow.nodes.len_usize() {
+                an.try_push(graph.extra_word(arow.nodes.start_usize() + k).unwrap())!;
+            }
+            let st_arr = [arm_ch];
+            for fi in 0usize..n_fields {
+                let f = sorted_fields[fi].*;
+                let load_off = src.base_off + f.offset;
+                let ldata =
+                    graph
+                        .try_encode_packet(
+                            [src.base_val].as_slice(),
+                            st_arr.as_slice(),
+                            [f.ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [load_off, f.width].as_slice(),
+                        )!;
+                let lnid =
+                    graph
+                        .try_append_node(
+                            FlowNodeHotRow {
+                                op: .mem_load,
+                                flags: FlowNodeFlags.STATEFUL_PACKET,
+                                region: arid,
+                                result_ty: f.ty,
+                                data: ldata,
+                            },
+                            FlowNodeColdRow {
+                                span: span,
+                                origin_inst: null,
+                                dialect_op: null,
+                                proof_tag: 0u32,
+                            },
+                            RuntimeEnvId.empty,
+                        )!;
+                an.try_push(lnid.raw_u32())!;
+                loaded_vals.try_push(FlowValId.out_at(lnid.raw_u32()).unwrap())!;
+            }
+            arow.nodes = graph.try_push_extra_words(an.as_slice())!;
+            graph.try_update_region_row(arid, arow)!;
+        }
+
+        var arow2 = graph.region_row(arid).unwrap();
+        var ares =
+            Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(base_res_len + n_fields - 1usize)!;
+        for k in 0usize..base_res_len {
+            if k == res_idx {
+                ares.try_push(loaded_vals[0usize].*.raw_u32())!;
+            } else {
+                ares.try_push(graph.extra_word(arow2.results.start_usize() + k).unwrap())!;
+            }
+        }
+        for fi in 1usize..n_fields {
+            ares.try_push(loaded_vals[fi].*.raw_u32())!;
+        }
+        arow2.results = graph.try_push_extra_words(ares.as_slice())!;
+        graph.try_update_region_row(arid, arow2)!;
+    }
+
+    -- 2. 更新 `gamma_nid` 的输出类型表、插入新增 `region_out` 投影节点
+    g_vout.set(res_idx, sorted_fields[0usize].*.ty.term().raw_u32());
+    for fi in 1usize..n_fields {
+        g_vout.try_push(sorted_fields[fi].*.ty.term().raw_u32())!;
+    }
+    let next_gdata =
+        try_encode_packet_raw_tys(
+            graph,
+            g_vin.as_slice(),
+            g_sin.as_slice(),
+            g_vout.as_slice(),
+            g_sout.as_slice(),
+            g_aux.as_slice(),
+        )!;
+    var ghot = graph.hot_row(gamma_nid).unwrap();
+    ghot.data = next_gdata;
+    if res_idx == 0usize {
+        ghot.result_ty = sorted_fields[0usize].*.ty;
+    }
+    if not g_sin.is_empty() or not g_sout.is_empty() {
+        ghot.flags.has_state_edge = true;
+    }
+    graph.try_update_hot_row(gamma_nid, ghot)!;
+
+    -- 若 `res_idx >= 1`，更新原有 `region_out(gamma_nid, res_idx)` 的结果类型
+    var field_out_vals = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n_fields)!;
+    if res_idx == 0usize {
+        field_out_vals.try_push(gamma_val)!;
+    } else {
+        let ty0 = sorted_fields[0usize].*.ty;
+        for ri in 0usize..res_root_nodes.len() {
+            let rnid = res_root_nodes[ri].*;
+            var rhot = graph.hot_row(rnid).unwrap();
+            rhot.result_ty = ty0;
+            rhot.data =
+                graph
+                    .try_encode_packet(
+                        [gamma_val].as_slice(),
+                        Slice<StateChainId>.empty(),
+                        [ty0].as_slice(),
+                        Slice<StateChainId>.empty(),
+                        [res_idx.as(u32)].as_slice(),
+                    )!;
+            graph.try_update_hot_row(rnid, rhot)!;
+        }
+        field_out_vals.try_push(FlowValId.out_at(res_root_nodes[0usize].*.raw_u32()).unwrap())!;
+    }
+
+    var extra_proj_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+    for fi in 1usize..n_fields {
+        let out_idx = base_res_len + (fi - 1usize);
+        let pv =
+            try_bind_region_output(
+                graph,
+                parent_rid,
+                gamma_nid,
+                out_idx,
+                sorted_fields[fi].*.ty,
+                extra_proj_nodes.ref,
+            )!;
+        field_out_vals.try_push(pv)!;
+    }
+
+    -- 在 `parent_rid.nodes` 中紧接 `gamma_nid` 之后插入新增 `region_out` 节点
+    if not extra_proj_nodes.is_empty() {
+        var prow = graph.region_row(parent_rid).unwrap();
+        var next_pn =
+            Vec<u32, .A = A, .allocator = alloc>
+                .try_with_capacity(prow.nodes.len_usize() + extra_proj_nodes.len())!;
+        let graw = gamma_nid.raw_u32();
+        for k in 0usize..prow.nodes.len_usize() {
+            let w = graph.extra_word(prow.nodes.start_usize() + k).unwrap();
+            next_pn.try_push(w)!;
+            if w == graw {
+                for pi in 0usize..extra_proj_nodes.len() {
+                    next_pn.try_push(extra_proj_nodes[pi].*)!;
+                }
+            }
+        }
+        prow.nodes = graph.try_push_extra_words(next_pn.as_slice())!;
+        graph.try_update_region_row(parent_rid, prow)!;
+    }
+
+    -- 3. 标记旧标量读与 `ptr_field` 节点死亡，并全图重映射下游使用
+    var remap = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(graph.node_count())!;
+    for _ in 0usize..graph.node_count() {
+        remap.try_push(null)!;
+    }
+    for ui in 0usize..uses.len() {
+        let u = uses[ui].*;
+        let new_fidx = old_to_new_f[u.field_idx].*;
+        remap.set(u.nid.index(), field_out_vals[new_fidx].*);
+        var dead_u = graph.hot_row(u.nid).unwrap();
+        dead_u.flags.is_dead = true;
+        graph.try_update_hot_row(u.nid, dead_u)!;
+    }
+    for pi in 0usize..dead_projs.len() {
+        let pnid = dead_projs[pi].*;
+        var dead_p = graph.hot_row(pnid).unwrap();
+        dead_p.flags.is_dead = true;
+        graph.try_update_hot_row(pnid, dead_p)!;
+    }
+
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).unwrap();
+        var row = graph.region_row(rid).unwrap();
+        var r_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(row.nodes.len_usize())!;
+        var nodes_changed = false;
+        for k in 0usize..row.nodes.len_usize() {
+            let w = graph.extra_word(row.nodes.start_usize() + k).unwrap();
+            let nid = FlowNodeId.new(w).unwrap();
+            let nhot = graph.hot_row(nid).unwrap();
+            if nhot.flags.is_dead {
+                nodes_changed = true;
+                continue;
+            }
+            try_remap_packet_inputs(graph, nid, remap.as_slice())!;
+            r_nodes.try_push(w)!;
+        }
+        var res_changed = false;
+        var r_res = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(row.results.len_usize())!;
+        for k in 0usize..row.results.len_usize() {
+            let w = graph.extra_word(row.results.start_usize() + k).unwrap();
+            if FlowValId.new(w) is fv? do {
+                let rv = resolve_val(remap.as_slice(), fv);
+                if rv.raw_u32() != w {
+                    res_changed = true;
+                }
+                r_res.try_push(rv.raw_u32())!;
+            } else {
+                r_res.try_push(w)!;
+            }
+        }
+        if nodes_changed or res_changed {
+            if nodes_changed {
+                row.nodes = graph.try_push_extra_words(r_nodes.as_slice())!;
+            }
+            if res_changed {
+                row.results = graph.try_push_extra_words(r_res.as_slice())!;
+            }
+            graph.try_update_region_row(rid, row)!;
+        }
+    }
+
+    true
+}
+
+-- 遍历全图 `gamma_branch` / `gamma_switch`，将返回非逃逸局部 `stack_slot` 的聚合输出端口提升为直接标量 SSA 输出
+fn try_promote_gamma_aggregates(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    pointer_bytes: u32,
+) -> ![AllocErr, FlowErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let in_catch = compute_in_catch_subtree(graph)!;
+    var promoted: u32 = 0u32;
+
+    var round: usize = 0usize;
+    while round < 4usize {
+        round += 1usize;
+        var changed_round = false;
+        let n_regs = graph.region_count();
+        for ri in 0usize..n_regs {
+            continue while ri < in_catch.len() and in_catch[ri].*;
+            let rid = FlowRegionId.from_index(ri).unwrap();
+            let row? = graph.region_row(rid) else { continue; }
+            var orig_nodes =
+                Vec<FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(row.nodes.len_usize())!;
+            for k in 0usize..row.nodes.len_usize() {
+                if FlowNodeId.new(graph.extra_word(row.nodes.start_usize() + k).unwrap()) is nid? do {
+                    orig_nodes.try_push(nid)!;
+                }
+            }
+            for ni in 0usize..orig_nodes.len() {
+                let nid = orig_nodes[ni].*;
+                let hot? = graph.hot_row(nid) else { continue; }
+                continue while hot.flags.is_dead
+                    or hot.flags.is_volatile
+                    or not hot.flags.is_packet
+                    or not graph.env_of(nid).unwrap().is_empty();
+                continue while hot.op != .gamma_branch and hot.op != .gamma_switch;
+
+                let pkt? = graph.decode_packet(nid) else { continue; }
+                var arms = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+                if hot.op == .gamma_branch {
+                    let tr? = graph.packet_aux(pkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                        continue;
+                    }
+                    let er? = graph.packet_aux(pkt, 1usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                        continue;
+                    }
+                    continue while tr == er;
+                    arms.try_push(tr)!;
+                    arms.try_push(er)!;
+                } else {
+                    continue while not collect_gamma_switch_arms(graph, nid, arms.ref)!;
+                    continue while arms.is_empty();
+                }
+
+                let first_row? = graph.region_row(arms[0usize].*) else { continue; }
+                let base_res_len = first_row.results.len_usize();
+                continue while base_res_len == 0usize or pkt.val_out_tys.len_usize() != base_res_len;
+
+                var arms_ok = true;
+                for ai in 0usize..arms.len() {
+                    let arid = arms[ai].*;
+                    let arow? = graph.region_row(arid) else {
+                        arms_ok = false;
+                        break;
+                    }
+                    if
+                        arow.parent != rid
+                            or arow.owner_node != nid
+                            or arow.kind != .gamma
+                            or arow.results.len_usize() != base_res_len
+                            or (arid.index() < in_catch.len() and in_catch[arid.index()].*)
+                    {
+                        arms_ok = false;
+                        break;
+                    }
+                }
+                continue while not arms_ok;
+
+                -- 查找当前 `nid` 在 `rid.nodes` 中的实时位置（同区域此前改写可能已插入 `region_out`）
+                let cur_row = graph.region_row(rid).unwrap();
+                var cur_pos: ?usize = null;
+                let raw_g = nid.raw_u32();
+                for k in 0usize..cur_row.nodes.len_usize() {
+                    if graph.extra_word(cur_row.nodes.start_usize() + k) == raw_g {
+                        cur_pos = k;
+                        break;
+                    }
+                }
+                let gpos? = cur_pos else { continue; }
+
+                for res_idx in 0usize..base_res_len {
+                    let did =
+                        try_promote_one_gamma_output(
+                            graph,
+                            rid,
+                            gpos,
+                            nid,
+                            arms.as_slice(),
+                            base_res_len,
+                            res_idx,
+                            in_catch.as_slice(),
+                            pointer_bytes,
+                        )!;
+                    if did {
+                        promoted += 1u32;
+                        changed_round = true;
+                        break;
+                    }
+                }
+                break while changed_round;
+            }
+            break while changed_round;
+        }
+        break while not changed_round;
+    }
+
+    promoted
+}
+
+-- ============================================================================
+-- Local Scalar Store-to-Load Forwarding on `stack_slot`s (including `f32`/`f64`)
+-- ============================================================================
+struct TrackedSlotStore {
+    slot: FlowNodeId,
+    offset: u32,
+    width: u32,
+    val: FlowValId,
+    ty: TypeId,
+    non_escaping: bool,
+}
+
+derive Clone, Copy for TrackedSlotStore;
+
+fn try_forward_local_slot_stores(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    pointer_bytes: u32,
+) -> ![AllocErr, FlowErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = graph.node_count();
+    return 0u32 while n < 2usize;
+    let in_catch = compute_in_catch_subtree(graph)!;
+
+    var remap = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        remap.try_push(null)!;
+    }
+    var forwarded: u32 = 0u32;
+    var active = Vec<TrackedSlotStore, .A = A, .allocator = alloc>.new();
+
+    for r in 0usize..graph.region_count() {
+        continue while r < in_catch.len() and in_catch[r].*;
+        let rid = FlowRegionId.from_index(r).unwrap();
+        let row? = graph.region_row(rid) else { continue; }
+        active.clear();
+
+        for pos in 0usize..row.nodes.len_usize() {
+            let nw? = graph.extra_word(row.nodes.start_usize() + pos) else { continue; }
+            let nid? = FlowNodeId.new(nw) else { continue; }
+            var hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+
+            if hot.flags.is_volatile or hot.flags.has_dialect_ext or hot.op.is_structural() {
+                active.clear();
+                continue;
+            }
+
+            if hot.op == .mem_store and hot.flags.is_packet {
+                let pkt? = graph.decode_packet(nid) else {
+                    active.clear();
+                    continue;
+                }
+                let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
+                    active.clear();
+                    continue;
+                }
+                let val_v? = graph.packet_val_in(pkt, 1usize) else {
+                    active.clear();
+                    continue;
+                }
+                let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+
+                var resolved_slot: ?Tuple<FlowNodeId, u32, u32> = null;
+                if strip_ptr_field_chain(graph, ptr_v) is (root_v, base_off)? do {
+                    if root_v.is_node_out() {
+                        if FlowNodeId.from_index(root_v.slot_index()) is snid? do {
+                            if graph.hot_row(snid) is shot? do {
+                                if
+                                    shot.op == .stack_slot
+                                        and not shot.flags.is_dead
+                                        and not shot.flags.is_packet
+                                        and not shot.flags.is_volatile
+                                {
+                                    if base_off.checked_add(disp) is total_off? do {
+                                        if shot.data <= 0xFFFF_FFFFu64 {
+                                            resolved_slot = (snid, total_off, shot.data.as(u32));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if resolved_slot is (snid, off, slot_sz)? do {
+                    -- 清除该槽位重叠字节区间的旧记录；不同 `stack_slot` 永不别名！
+                    var write_i: usize = 0usize;
+                    for ai in 0usize..active.len() {
+                        let ent = active[ai].*;
+                        let same_slot = ent.slot == snid;
+                        let overlaps =
+                            width == 0u32
+                                or not (off >= ent.offset + ent.width or ent.offset >= off + width);
+                        if same_slot and overlaps {
+                            continue;
+                        }
+                        active.set(write_i, ent);
+                        write_i += 1usize;
+                    }
+                    active.truncate(write_i);
+
+                    if
+                        (width == 1u32 or width == 2u32 or width == 4u32 or width == 8u32)
+                            and off < slot_sz
+                            and width <= slot_sz - off
+                            and graph.env_of(nid).unwrap().is_empty()
+                    {
+                        let rval = resolve_val(remap.as_slice(), val_v);
+                        var ty_opt: ?TypeId = null;
+                        if rval.is_node_out() {
+                            if FlowNodeId.from_index(rval.slot_index()) is vnid? do {
+                                if graph.result_ty_of(vnid) is vty? do {
+                                    if lane_width_matches_ty(vty, width, pointer_bytes) {
+                                        ty_opt = vty;
+                                    }
+                                }
+                            }
+                        } else {
+                            let st_term = hot.result_ty.term();
+                            if st_term != TermId.ty_unit and st_term != TermId.ty_void {
+                                if lane_width_matches_ty(hot.result_ty, width, pointer_bytes) {
+                                    ty_opt = hot.result_ty;
+                                }
+                            }
+                        }
+                        if ty_opt is sty? do {
+                            var non_esc = is_non_escaping_stack_slot(graph, snid);
+                            if not non_esc {
+                                let (g_ok, _) =
+                                    slot_is_non_escaping_for_gamma(
+                                        graph,
+                                        snid,
+                                        slot_sz,
+                                        Slice<FlowRegionId>.empty(),
+                                        0usize,
+                                        in_catch.as_slice(),
+                                    )!;
+                                non_esc = g_ok;
+                            }
+                            if non_esc {
+                                if active.len() >= MAX_FORWARD_TRACKED_STORES {
+                                    -- Drop oldest entry when bounded table is full.
+                                    for shift in 1usize..active.len() {
+                                        active.set(shift - 1usize, active[shift].*);
+                                    }
+                                    active.truncate(active.len() - 1usize);
+                                }
+                                active
+                                    .try_push(
+                                        TrackedSlotStore {
+                                            slot: snid,
+                                            offset: off,
+                                            width: width,
+                                            val: rval,
+                                            ty: sty,
+                                            non_escaping: true,
+                                        },
+                                    )!;
+                            }
+                        }
+                    }
+                } else {
+                    -- 对未知指针的写操作仅保留已证非逃逸 `stack_slot` 记录
+                    var write_i: usize = 0usize;
+                    for ai in 0usize..active.len() {
+                        let ent = active[ai].*;
+                        if ent.non_escaping {
+                            active.set(write_i, ent);
+                            write_i += 1usize;
+                        }
+                    }
+                    active.truncate(write_i);
+                }
+                continue;
+            }
+
+            if
+                (hot.op == .mem_load or hot.op == .field_get or hot.op == .enum_tag_get)
+                    and hot.flags.is_packet
+                    and not active.is_empty()
+                    and graph.env_of(nid).unwrap().is_empty()
+            {
+                if graph.decode_packet(nid) is pkt? do {
+                    if private_access(graph, hot.op, pkt) is (disp, width)? do {
+                        if
+                            (width == 1u32 or width == 2u32 or width == 4u32 or width == 8u32)
+                                and pkt.val_in.len_usize() == 1usize
+                        {
+                            let ptr_v = graph.packet_val_in(pkt, 0usize).unwrap();
+                            if strip_ptr_field_chain(graph, ptr_v) is (root_v, base_off)? do {
+                                if root_v.is_node_out() {
+                                    if FlowNodeId.from_index(root_v.slot_index()) is snid? do {
+                                        if base_off.checked_add(disp) is total_off? do {
+                                            var hit: ?FlowValId = null;
+                                            for ai in 0usize..active.len() {
+                                                let ent = active[ai].*;
+                                                if
+                                                    ent.slot == snid
+                                                        and ent.offset == total_off
+                                                        and ent.width == width
+                                                        and ent.ty == hot.result_ty
+                                                {
+                                                    hit = ent.val;
+                                                    break;
+                                                }
+                                            }
+                                            if hit is hv? do {
+                                                let resolved = resolve_val(remap.as_slice(), hv);
+                                                remap.set(nid.index(), resolved);
+                                                hot.flags.is_dead = true;
+                                                graph.try_update_hot_row(nid, hot)!;
+                                                forwarded += 1u32;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if hot.op == .mem_load or hot.op == .field_get or hot.op == .enum_tag_get {
+                continue;
+            }
+            if is_pure_memory_transparent(graph, nid, hot) {
+                continue;
+            }
+
+            -- 其他有状态操作（调用、效应、原子、陷阱、bit_mem_write 等）保守清空追踪表
+            active.clear();
+        }
+    }
+
+    return 0u32 while forwarded == 0u32;
+
+    -- 全图重映射被转发的 load，并压缩死亡节点
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).unwrap();
+        var row = graph.region_row(rid).unwrap();
+        var r_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(row.nodes.len_usize())!;
+        var nodes_changed = false;
+        for k in 0usize..row.nodes.len_usize() {
+            let w = graph.extra_word(row.nodes.start_usize() + k).unwrap();
+            let nid = FlowNodeId.new(w).unwrap();
+            if graph.hot_row(nid).unwrap().flags.is_dead {
+                nodes_changed = true;
+                continue;
+            }
+            try_remap_packet_inputs(graph, nid, remap.as_slice())!;
+            r_nodes.try_push(w)!;
+        }
+        var res_changed = false;
+        var r_res = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(row.results.len_usize())!;
+        for k in 0usize..row.results.len_usize() {
+            let w = graph.extra_word(row.results.start_usize() + k).unwrap();
+            if FlowValId.new(w) is fv? do {
+                let rv = resolve_val(remap.as_slice(), fv);
+                if rv.raw_u32() != w {
+                    res_changed = true;
+                }
+                r_res.try_push(rv.raw_u32())!;
+            } else {
+                r_res.try_push(w)!;
+            }
+        }
+        if nodes_changed or res_changed {
+            if nodes_changed {
+                row.nodes = graph.try_push_extra_words(r_nodes.as_slice())!;
+            }
+            if res_changed {
+                row.results = graph.try_push_extra_words(r_res.as_slice())!;
+            }
+            graph.try_update_region_row(rid, row)!;
+        }
+    }
+
+    forwarded
+}

@@ -26,12 +26,14 @@ use dce.{
     flow_const_int_of,
     integer_test,
     is_pure_memory_transparent,
+    load_preserved_to,
     same_guard_value,
     same_guard_value_mem_aware,
     single_state_chain_exact,
 }
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
+use ho_dosl.resolve_mem_root_info;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use local_cse.same_expression;
 use luna_base.{ExtraSlice, ItemRelSpan, deliver_domain_alloc}
@@ -2705,6 +2707,115 @@ where
     true
 }
 
+-- Dominating scalar `mem_load` / `field_get(is_addr=1)` / `enum_tag_get(is_addr=1)` CSE:
+-- when `(root_val, byte_off, width, result_ty)` is reloaded along a dominating path
+-- (same region or across enclosing branches/loops) with zero intervening aliasing writes
+-- proven via HO-DOSL (`load_preserved_to` / `mem_accesses_separated`), reuse the earlier
+-- SSA value and eliminate the redundant load.
+fn find_dominating_equivalent_load(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    later_nid: FlowNodeId,
+    later_hot: FlowNodeHotRow,
+) -> ?FlowNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let linfo = resolve_mem_root_info(graph, later_nid)?;
+    return null while not linfo.is_load
+        or not linfo.has_const_off
+        or (linfo.width != 1u32 and linfo.width != 2u32 and linfo.width != 4u32 and linfo.width != 8u32);
+    let later_pure_ro = not later_hot.flags.has_state_edge or linfo.is_const_addr;
+
+    var cur_rid = later_hot.region;
+    var anchor = later_nid;
+    for _ in 0usize..graph.region_count() {
+        let rrow = graph.region_row(cur_rid)?;
+        return null while not (rrow.kind matches .fn_region or .gamma or .theta or .seq);
+
+        -- Find `anchor` position in `cur_rid` and scan backwards for a dominating matching load.
+        let n_nodes = rrow.nodes.len_usize();
+        if n_nodes <= 2048usize {
+            var pos = n_nodes;
+            while pos > 0usize {
+                pos -= 1usize;
+                continue while graph.extra_word(rrow.nodes.start_usize() + pos) != anchor.raw_u32();
+                var back = pos;
+                var live_seen: usize = 0usize;
+                while back > 0usize and live_seen < 256usize {
+                    back -= 1usize;
+                    let cand_w? = graph.extra_word(rrow.nodes.start_usize() + back) else { continue; }
+                    let cand_nid? = FlowNodeId.new(cand_w) else { continue; }
+                    let cand_hot? = graph.hot_row(cand_nid) else { continue; }
+                    continue while cand_hot.flags.is_dead;
+                    live_seen += 1usize;
+                    continue while cand_hot.flags.is_volatile
+                        or not cand_hot.flags.is_packet
+                        or cand_hot.result_ty != later_hot.result_ty
+                        or not (cand_hot.op matches .mem_load or .field_get or .enum_tag_get)
+                        or graph.env_of(cand_nid) != graph.env_of(later_nid);
+                    let cinfo? = resolve_mem_root_info(graph, cand_nid) else { continue; }
+                    continue while not cinfo.is_load
+                        or not cinfo.has_const_off
+                        or cinfo.root_val != linfo.root_val
+                        or cinfo.byte_off != linfo.byte_off
+                        or cinfo.width != linfo.width;
+                    let cand_pure_ro = not cand_hot.flags.has_state_edge or cinfo.is_const_addr;
+                    if (cand_pure_ro and later_pure_ro) or load_preserved_to(graph, cand_nid, later_nid) {
+                        return cand_nid;
+                    }
+                }
+                break;
+            }
+        }
+
+        let parent? = rrow.parent else { break; }
+        let owner? = rrow.owner_node else { break; }
+        let ohot? = graph.hot_row(owner) else { break; }
+        break while ohot.flags.is_dead
+            or ohot.region != parent
+            or not (ohot.op matches .gamma_branch or .gamma_switch or .theta_loop or .seq_node);
+        cur_rid = parent;
+        anchor = owner;
+    }
+    null
+}
+
+fn try_cse_dominated_loads(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region_exec: Slice<bool>,
+    report: *SccpReport,
+) -> ![AllocErr, FlowErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n_nodes = graph.node_count();
+    var load_remaps = Vec<ValRemapPair, .A = A, .allocator = alloc>.new();
+    for i in 0usize..n_nodes {
+        let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead
+            or hot.flags.is_volatile
+            or not hot.flags.is_packet
+            or not (hot.op matches .mem_load or .field_get or .enum_tag_get);
+        continue while hot.region.index() >= region_exec.len() or not region_exec[hot.region.index()].*;
+        let earlier? = find_dominating_equivalent_load(graph, nid, hot) else { continue; }
+        let old_v = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+        let new_v = FlowValId.out_at(earlier.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+        let resolved_new = lookup_remap(load_remaps.as_slice(), new_v);
+        continue while resolved_new == old_v;
+        load_remaps.try_push(ValRemapPair { old_val: old_v, new_val: resolved_new })!;
+        let _ = try_mark_node_dead(graph, nid)!;
+        report.copies_propagated.* += 1u32;
+    }
+    return false while load_remaps.is_empty();
+    try_apply_val_remaps_global(graph, load_remaps.as_slice())!;
+    true
+}
+
 fn try_sccp_single_round(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: SccpConfig,
@@ -2858,6 +2969,14 @@ where
             if elided {
                 any_rewrote = true;
             }
+        }
+    }
+
+    -- 2c. Dominating scalar `mem_load` CSE across branches and loops (HO-DOSL separated).
+    if cfg.enable_path_refinement {
+        let cse_hit = try_cse_dominated_loads(graph, region_exec.as_slice(), report)!;
+        if cse_hit {
+            return true;
         }
     }
 

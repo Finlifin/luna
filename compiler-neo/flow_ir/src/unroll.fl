@@ -286,13 +286,27 @@ where
     quote alloc: lift *A,
     outcomes modify(graph, .heap) and system(),
 {
-    recognize_counted_theta(graph, theta_nid, false)
+    recognize_counted_theta(graph, theta_nid, false, false)
+}
+
+-- 供向量化复用的计数 `theta_loop` 识别（额外允许循环体内出现纯单输出选择 `gamma_branch`）
+fn analyze_counted_theta_for_vectorize(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    theta_nid: FlowNodeId,
+) -> ?CountedThetaInfo
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    recognize_counted_theta(graph, theta_nid, false, true)
 }
 
 fn recognize_counted_theta(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     theta_nid: FlowNodeId,
     exact_candidate: bool,
+    allow_pure_select_gamma: bool,
 ) -> ?CountedThetaInfo
 where
     A: Type,
@@ -325,9 +339,16 @@ where
         continue while nhot.flags.is_dead;
         return null while nhot.flags.is_volatile or nhot.flags.has_dialect_ext;
         if not op_is_unroll_body_safe(nhot.op) {
+            if allow_pure_select_gamma and nhot.op == .gamma_branch {
+                return null while vectorize.match_pure_select_gamma(graph, nid).is_none();
+                live_cnt += 1u32;
+                continue;
+            }
+
             -- Only the exact expansion path can preserve a per-iteration
             -- conditional trap. Vectorization and strip mining stay flat.
-            return null while not exact_candidate or nhot.op != .gamma_branch
+            return null while not exact_candidate
+                or nhot.op != .gamma_branch
                 or not exact_unroll.is_guard(graph, nid, body_rid);
             has_guards = true;
             live_cnt += 1u32;
@@ -1698,7 +1719,7 @@ where
     for ci in 0usize..cands.len() {
         let tid = cands[ci].*;
         report.loops_scanned += 1u32;
-        let candidate? = recognize_counted_theta(graph, tid, true) else {
+        let candidate? = recognize_counted_theta(graph, tid, true, false) else {
             report.skipped_not_counted += 1u32;
             continue;
         }
@@ -1711,7 +1732,15 @@ where
         cur_cfg.budget = rem_budget;
         let tx = graph.begin_tx();
         let factor = exact.unwrap_or(config.factor);
-        let res = try_unroll_one_theta_inner(graph, candidate, factor, cur_cfg, report.ref, .exact = exact.is_some());
+        let res =
+            try_unroll_one_theta_inner(
+                graph,
+                candidate,
+                factor,
+                cur_cfg,
+                report.ref,
+                .exact = exact.is_some(),
+            );
         res match {
             did_unroll! => {
                 if not did_unroll {

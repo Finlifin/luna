@@ -14,7 +14,7 @@
 -}
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
-use ho_dosl.mem_accesses_separated;
+use ho_dosl.{mem_accesses_separated, resolve_mem_root_info}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, NestNodeId, StateChainId}
 use lospre.LospreConfig;
 use lower_iir.verify_flow_graph;
@@ -709,8 +709,9 @@ where
     let row = graph.region_row(rid)?;
     let parent = row.parent?;
     let arm = graph.region_row(parent)?;
-    return null while arm.kind != .fn_region
-        and (arm.kind != .gamma or graph.op_of(arm.owner_node?) != FlowOpKind.gamma_branch);
+    if arm.kind != .fn_region {
+        return null while arm.kind != .gamma or graph.op_of(arm.owner_node?) != FlowOpKind.gamma_branch;
+    }
     let theta = graph.hot_row(owner)?;
     return null while theta.op != .theta_loop
         or theta.region != parent
@@ -1890,6 +1891,102 @@ where
     true
 }
 
+-- Check whether `load_nid` is guaranteed non-trapping at `owner_theta` in `parent_rid`
+-- because it reads either (a) an in-bounds local `stack_slot`, or (b) the exact same
+-- `(root_val, byte_off, width)` already loaded in `parent_rid` prior to `owner_theta`.
+-- Also verify its state chain (if any) is `.mem_disjoint(_)` and threaded through `theta` and `parent`.
+fn load_guaranteed_safe_to_hoist(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    load_nid: FlowNodeId,
+    loop_rid: FlowRegionId,
+    owner_theta: FlowNodeId,
+    parent_rid: FlowRegionId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let hot? = graph.hot_row(load_nid) else { return false; }
+    return false while hot.flags.is_dead
+        or hot.flags.is_volatile
+        or hot.flags.is_cold
+        or hot.flags.has_dialect_ext
+        or hot.op != .mem_load
+        or hot.region != loop_rid;
+    let pkt? = graph.decode_packet(load_nid) else { return false; }
+    return false while pkt.val_in.len != 1u32 or pkt.val_out_tys.len != 1u32 or pkt.aux.len != 2u32;
+    let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+    return false while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
+
+    -- Verify state chain compatibility with `owner_theta` and `parent_rid`.
+    if hot.flags.has_state_edge {
+        let (ok, chain_opt) = dce.single_state_chain_exact(graph, load_nid);
+        let state? = chain_opt else { return false; }
+        return false while not ok or not (graph.state_chain_kind(state) matches .mem_disjoint(_)?);
+        let lrow? = graph.region_row(loop_rid) else { return false; }
+        let prow? = graph.region_row(parent_rid) else { return false; }
+        let tpkt? = graph.decode_packet(owner_theta) else { return false; }
+        for
+            edges in [
+                tpkt.state_in,
+                tpkt.state_out,
+                lrow.state_in,
+                lrow.state_out,
+                prow.state_in,
+                prow.state_out,
+            ]
+        {
+            var seen = false;
+            for k in edges.start_usize()..edges.end_usize() {
+                if graph.extra_word(k) == state.raw_u32() {
+                    seen = true;
+                    break;
+                }
+            }
+            return false while not seen;
+        }
+    }
+
+    let info? = resolve_mem_root_info(graph, load_nid) else { return false; }
+    return false while not info.is_load or not info.has_const_off or info.byte_off < 0i64;
+
+    -- Case 1: in-bounds local `stack_slot` (guaranteed valid stack frame memory).
+    if info.is_stack_slot and info.root_val.is_node_out() {
+        if FlowNodeId.from_index(info.root_val.slot_index()) is snid? do {
+            if graph.hot_row(snid) is shot? do {
+                if shot.op == .stack_slot and not shot.flags.is_dead and not shot.flags.is_packet {
+                    if info.byte_off.checked_add(info.width.as(i64)) is end_off? do {
+                        return true while end_off >= 0i64 and end_off.as(u64) <= shot.data;
+                    }
+                }
+            }
+        }
+    }
+
+    -- Case 2: exact `(root_val, byte_off, width)` already loaded in `parent_rid` before `owner_theta`.
+    let prow? = graph.region_row(parent_rid) else { return false; }
+    for pos in 0usize..prow.nodes.len_usize() {
+        let w? = graph.extra_word(prow.nodes.start_usize() + pos) else { continue; }
+        break while w == owner_theta.raw_u32();
+        let pid? = FlowNodeId.new(w) else { continue; }
+        let phot? = graph.hot_row(pid) else { continue; }
+        continue while phot.flags.is_dead or phot.flags.is_volatile;
+        continue while not (phot.op matches .mem_load or .field_get or .enum_tag_get);
+        let pinfo? = resolve_mem_root_info(graph, pid) else { continue; }
+        if
+            pinfo.is_load
+                and pinfo.has_const_off
+                and pinfo.root_val == info.root_val
+                and pinfo.byte_off == info.byte_off
+                and pinfo.width == info.width
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn try_hoist_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     cfg: LospreConfig,
@@ -1996,9 +2093,13 @@ where
 
         -- Charge a must-execute scalar load against the live-ins,
         -- carried values and prior moves. Keep explicit pressure limits.
+        -- Even when the loop has stores (`writers` non-empty), a mandatory-prefix
+        -- read (such as `Slice`/`Vec` `.ptr` or `.len`) can be hoisted whenever
+        -- `nodes_state_separated` / `mem_accesses_separated` proves it disjoint
+        -- from every writer in the loop!
         let room =
             reserve.as(usize) + lrow.args.len_usize() + hoisted_in_loop.len() < pressure_cap.as(usize);
-        var first_read = if room and writers.is_empty() {
+        var first_read = if room {
             next_mandatory_read(graph, loop_rid, owner_theta, hoisted_in_loop.as_slice())
         } else {
             null
@@ -2039,11 +2140,14 @@ where
                     and hot.flags.no_trap;
 
             -- Never speculate a potentially failing read past an
-            -- earlier operation that still executes inside the loop.
+            -- earlier operation that still executes inside the loop unless
+            -- the address is already proven dereferenceable before the loop.
             let is_load_cand =
                 hot.op.code() == FlowOpKind.mem_load.code()
                     and not hot.flags.is_volatile
-                    and (hot.flags.no_trap or first_read == nid);
+                    and (hot.flags.no_trap
+                        or first_read == nid
+                        or load_guaranteed_safe_to_hoist(graph, nid, loop_rid, owner_theta, parent_rid));
             continue while not is_pure_cand and not is_load_cand;
 
             -- 1. NestingTree 操作数不变性校验（含本轮已外提节点，支持链式不变量外提）

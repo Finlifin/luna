@@ -457,12 +457,28 @@ struct LaneUse {
 
 derive Clone, Copy for LaneUse;
 
+struct RedirectFieldStore {
+    store_nid: FlowNodeId,
+    offset: u32,
+    width: u32,
+    value: FlowValId,
+}
+
+derive Clone, Copy for RedirectFieldStore;
+
 -- A fully initialized private value can be built at its sole transfer.
--- Require consecutive scalar stores covering exactly the copied bytes.
--- The target cannot be observed, or its address computed, in between.
+-- Collect all scalar field stores to `obj` (directly or via `ptr_field` owned by `obj`)
+-- in the same region before `transfer` (even with interleaved pure ALU/`const_float`/reads
+-- or non-ascending field order), verify disjoint byte coverage of `[0..size)` and that every
+-- reference to `obj` is accounted for, then emit the scalar stores to `dst` AT `transfer`'s
+-- position so aliasing with intervening loads from `dst` remains 100% exact.
 fn try_redirect_copy(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    obj_idx: usize,
     obj: Object,
+    owners: Slice<?usize>,
+    offsets: Slice<u32>,
     transfer: FlowNodeId,
     pos: usize,
     first: usize,
@@ -473,7 +489,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    return false while obj.references < 3usize or obj.references - 1usize > pos - first;
+    return false while obj.references < 2usize or pos <= first;
     let copy = graph.decode_packet(transfer).unwrap();
     let (_, state) = single_state_chain_exact(graph, transfer);
     let chain? = state else { return false; }
@@ -481,7 +497,11 @@ where
     let src = graph.packet_val_in(copy, 1usize).unwrap();
     let base = graph.packet_aux(copy, 0usize).unwrap();
     let size = graph.packet_aux(copy, 1usize).unwrap();
-    return false while dst == src or size > obj.size or base > 0x7fffffffu32 - size;
+    return false while dst == src
+        or size == 0u32
+        or size > obj.size
+        or size > 64u32
+        or base > 0x7fffffffu32 - size;
 
     -- Keep a whole-value definition intact for the upcoming SSA scan.
     -- Splitting it into narrow writes prevents a uniform-width slot from
@@ -492,49 +512,145 @@ where
         let target = FlowNodeId.from_index(dst.slot_index()).unwrap();
         return false while graph.op_of(target) == FlowOpKind.stack_slot;
     }
-    let start = pos - (obj.references - 1usize);
-    var filled = 0u32;
-    for at in start..pos {
+
+    var field_stores = Vec<RedirectFieldStore, .A = A, .allocator = alloc>.new();
+    var dead_projs = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+    var covered: u64 = 0u64;
+    var accounted_refs: usize = 1usize; -- count `transfer` itself
+    var at = pos;
+    let window_start = if pos - first > 96usize { pos - 96usize } else { first }
+
+    while at > window_start {
+        at -= 1usize;
         let id = FlowNodeId.new(graph.extra_word(at).unwrap()).unwrap();
         let hot = graph.hot_row(id).unwrap();
-        return false while hot.flags.is_dead or hot.op != .mem_store;
+        continue while hot.flags.is_dead;
+        if id == obj.slot {
+            break;
+        }
+        return false while hot.flags.is_volatile
+            or hot.flags.has_dialect_ext
+            or hot.op.is_structural()
+            or hot.op == .early_exit
+            or hot.op == .runtime_trap
+            or hot.op == .err_elim;
+        if not hot.flags.is_packet {
+            continue;
+        }
+        if hot.op == .ptr_field and owners[id.index()].* == obj_idx {
+            dead_projs.try_push(id)!;
+            accounted_refs += 1usize;
+            continue;
+        }
+        if hot.op != .mem_store {
+            if
+                hot.op != .mem_load
+                    and hot.op != .field_get
+                    and hot.op != .enum_tag_get
+                    and (hot.flags.has_state_edge or not hot.flags.no_trap)
+            {
+                return false;
+            }
+            continue;
+        }
         let pkt = graph.decode_packet(id).unwrap();
-        return false while graph.packet_val_in(pkt, 0usize) != src
-            or graph.packet_aux(pkt, 0usize) != filled;
-        let width = graph.packet_aux(pkt, 1usize).unwrap();
-        return false while width > size - filled;
-        filled += width;
-    }
-    return false while filled != size;
+        if pkt.val_in.len_usize() != 2usize {
+            return false;
+        }
+        let ptr_v = graph.packet_val_in(pkt, 0usize).unwrap();
+        let (owner_i, base_off)? = snapshot_base(owners, offsets, ptr_v) else { return false; }
+        if owner_i != obj_idx {
+            return false;
+        }
+        return false while not graph.env_of(id).unwrap().is_empty();
+        let (disp, width)? = private_access(graph, hot.op, pkt) else { return false; }
+        let off? = base_off.checked_add(disp) else { return false; }
+        return false while off >= size or width == 0u32 or width > 8u32 or width > size - off;
+        let mask = (1u64.wrapping_shl(width) - 1u64).wrapping_shl(off);
 
-    -- Keep the transfer's memory chain on every destination store.
-    -- Each input is already an SSA value, so a destination alias cannot
-    -- change a later source field.
+        -- Reject overlapping writes (including double-writes to the same field).
+        return false while builtin.math.bit_and(covered, mask) != 0u64;
+        covered = builtin.math.bit_or(covered, mask);
+        let val_v = graph.packet_val_in(pkt, 1usize).unwrap();
+        field_stores
+            .try_push(RedirectFieldStore { store_nid: id, offset: off, width: width, value: val_v })!;
+        accounted_refs += 1usize;
+    }
+
+    let all_mask = if size == 64u32 { u64.MAX } else { (1u64.wrapping_shl(size)) - 1u64 }
+    return false while covered != all_mask or accounted_refs != obj.references or field_stores.is_empty();
+
+    -- Sort collected stores by ascending byte offset for deterministic emission.
+    for a in 0usize..field_stores.len() {
+        for b in (a + 1usize)..field_stores.len() {
+            if field_stores[b].*.offset < field_stores[a].*.offset {
+                let tmp = field_stores[a].*;
+                field_stores.set(a, field_stores[b].*);
+                field_stores.set(b, tmp);
+            }
+        }
+    }
+
+    -- Update each scalar store in place to write to `dst` on `transfer`'s chain, and relocate
+    -- those exact store node IDs to `transfer`'s position so any intervening read from `dst`
+    -- still observes the pre-transfer memory state.
     let states = [chain];
-    var moved = graph.hot_row(transfer).unwrap();
-    for at in start..pos {
-        let id = FlowNodeId.new(graph.extra_word(at).unwrap()).unwrap();
-        let pkt = graph.decode_packet(id).unwrap();
-        let value = graph.packet_val_in(pkt, 1usize).unwrap();
-        let disp = base + graph.packet_aux(pkt, 0usize).unwrap();
-        let width = graph.packet_aux(pkt, 1usize).unwrap();
-        moved.data =
+    let t_hot = graph.hot_row(transfer).unwrap();
+    var moved_ids = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(field_stores.len())!;
+    for fi in 0usize..field_stores.len() {
+        let fs = field_stores[fi].*;
+        let disp = base + fs.offset;
+        var sh = t_hot;
+        sh.data =
             graph
                 .try_encode_packet(
-                    [dst, value].as_slice(),
+                    [dst, fs.value].as_slice(),
                     states.as_slice(),
                     Slice<TypeId>.empty(),
                     states.as_slice(),
-                    [disp, width].as_slice(),
+                    [disp, fs.width].as_slice(),
                 )!;
-        graph.try_update_hot_row(id, moved)!;
+        graph.try_update_hot_row(fs.store_nid, sh)!;
+        moved_ids.try_push(fs.store_nid.raw_u32())!;
     }
-    var dead = graph.hot_row(transfer).unwrap();
+    for pi in 0usize..dead_projs.len() {
+        var dp = graph.hot_row(dead_projs[pi].*).unwrap();
+        dp.flags.is_dead = true;
+        graph.try_update_hot_row(dead_projs[pi].*, dp)!;
+    }
+    var dead = t_hot;
     dead.flags.is_dead = true;
     graph.try_update_hot_row(transfer, dead)!;
     var slot = graph.hot_row(obj.slot).unwrap();
     slot.flags.is_dead = true;
     graph.try_update_hot_row(obj.slot, slot)!;
+
+    -- Rebuild `rid.nodes`, relocating `moved_ids` to `transfer`'s position and compacting dead nodes.
+    var rrow = graph.region_row(rid).unwrap();
+    var next_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rrow.nodes.len_usize())!;
+    let t_raw = transfer.raw_u32();
+    for k in 0usize..rrow.nodes.len_usize() {
+        let w = graph.extra_word(rrow.nodes.start_usize() + k).unwrap();
+        if w == t_raw {
+            for ni in 0usize..moved_ids.len() {
+                next_nodes.try_push(moved_ids[ni].*)!;
+            }
+            continue;
+        }
+        var is_moved = false;
+        for ni in 0usize..moved_ids.len() {
+            if moved_ids[ni].* == w {
+                is_moved = true;
+                break;
+            }
+        }
+        continue while is_moved;
+        let cnid = FlowNodeId.new(w).unwrap();
+        continue while graph.hot_row(cnid).unwrap().flags.is_dead;
+        next_nodes.try_push(w)!;
+    }
+    rrow.nodes = graph.try_push_extra_words(next_nodes.as_slice())!;
+    graph.try_update_region_row(rid, rrow)!;
     true
 }
 
@@ -728,28 +844,49 @@ where
     var redirected = 0u32;
     if has_transfer {
         for ri in 0usize..graph.region_count() {
-            let row = graph.region_row(FlowRegionId.from_index(ri).unwrap()).unwrap();
-            let first = row.nodes.start_usize();
-            for pos in first..row.nodes.end_usize() {
-                let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
-                let hot = graph.hot_row(id).unwrap();
-                continue while hot.flags.is_dead or hot.op != .mem_store;
-                let packet = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
-                let src? = graph.packet_val_in(packet, 1usize) else { continue; }
-                continue while not src.is_node_out();
-                let i? = owners[src.slot_index()].* else { continue; }
-                let obj = objects[i].*;
-                continue while not obj.valid or obj.transfer != id;
-                let dst = graph.packet_val_in(packet, 0usize).unwrap();
-                var scalar_target = false;
-                if dst.is_node_out() {
-                    if owners[dst.slot_index()].* is target? do {
-                        scalar_target = objects[target].scalar_read.*;
+            let rid = FlowRegionId.from_index(ri).unwrap();
+            var keep_scanning = true;
+            while keep_scanning {
+                keep_scanning = false;
+                let row = graph.region_row(rid).unwrap();
+                let first = row.nodes.start_usize();
+                for pos in first..row.nodes.end_usize() {
+                    let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+                    let hot = graph.hot_row(id).unwrap();
+                    continue while hot.flags.is_dead or hot.op != .mem_store;
+                    let packet = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+                    let src? = graph.packet_val_in(packet, 1usize) else { continue; }
+                    continue while not src.is_node_out();
+                    continue while src.slot_index() >= owners.len();
+                    let i? = owners[src.slot_index()].* else { continue; }
+                    let obj = objects[i].*;
+                    continue while not obj.valid or obj.transfer != id;
+                    let dst = graph.packet_val_in(packet, 0usize).unwrap();
+                    var scalar_target = false;
+                    if dst.is_node_out() and dst.slot_index() < owners.len() {
+                        if owners[dst.slot_index()].* is target? do {
+                            scalar_target = objects[target].scalar_read.*;
+                        }
                     }
-                }
-                let moved = try_redirect_copy(graph, obj, id, pos, first, scalar_target)!;
-                if moved {
-                    redirected += 1u32;
+                    let moved =
+                        try_redirect_copy(
+                            graph,
+                            rid,
+                            i,
+                            obj,
+                            owners.as_slice(),
+                            offsets.as_slice(),
+                            id,
+                            pos,
+                            first,
+                            scalar_target,
+                        )!;
+                    if moved {
+                        redirected += 1u32;
+                        objects[i].valid.* = false;
+                        keep_scanning = true;
+                        break;
+                    }
                 }
             }
         }
@@ -770,6 +907,10 @@ where
         for pos in row.nodes.start_usize()..row.nodes.end_usize() {
             let raw = graph.extra_word(pos).unwrap();
             let id = FlowNodeId.new(raw).unwrap();
+            if id.index() >= owners.len() {
+                nodes.try_push(raw)!;
+                continue;
+            }
             let i? = owners[id.index()].* else {
                 nodes.try_push(raw)!;
                 continue;

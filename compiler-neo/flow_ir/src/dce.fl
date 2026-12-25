@@ -411,28 +411,43 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    return null while not v.is_node_out();
-    let id = FlowNodeId.from_index(v.slot_index())?;
-    let hot = graph.hot_row(id)?;
-    return null while hot.flags.is_dead
-        or hot.op != .scalar_cmp
-        or hot.flags.has_state_edge
-        or hot.flags.is_volatile
-        or not hot.flags.no_trap;
-    let pkt = graph.decode_packet(id)?;
+    var cur = v;
+    var invert = false;
+    for _ in 0usize..2usize {
+        return null while not cur.is_node_out();
+        let id = FlowNodeId.from_index(cur.slot_index())?;
+        let hot = graph.hot_row(id)?;
+        return null while hot.flags.is_dead
+            or hot.flags.has_state_edge
+            or hot.flags.is_volatile
+            or not hot.flags.no_trap;
+        if hot.op == .bool_logic and hot.flags.is_packet {
+            let pkt = graph.decode_packet(id)?;
+            return null while pkt.val_in.len_usize() != 1usize
+                or pkt.aux.len_usize() != 1usize
+                or graph.packet_aux(pkt, 0usize) != 0u32;
+            cur = graph.packet_val_in(pkt, 0usize)?;
+            invert = not invert;
+            continue;
+        }
+        return null while hot.op != .scalar_cmp;
+        let pkt = graph.decode_packet(id)?;
 
-    -- Float comparisons have an additional width operand.
-    return null while pkt.aux.len_usize() != 1usize or pkt.val_in.len_usize() != 2usize;
-    let kind = FlowCmpKind.from_code(graph.packet_aux(pkt, 0usize)?)?;
-    kind match {
-        .ult or .ule or .ugt or .uge or .slt or .sle or .sgt or .sge or .eq or .ne => {},
-        _ => return null,
+        -- Float comparisons have an additional width operand.
+        return null while pkt.aux.len_usize() != 1usize or pkt.val_in.len_usize() != 2usize;
+        let raw_kind = FlowCmpKind.from_code(graph.packet_aux(pkt, 0usize)?)?;
+        raw_kind match {
+            .ult or .ule or .ugt or .uge or .slt or .sle or .sgt or .sge or .eq or .ne => {},
+            _ => return null,
+        }
+        let kind = if invert { raw_kind.invert() } else { raw_kind }
+        return IntegerTest {
+            lhs: graph.packet_val_in(pkt, 0usize)?,
+            rhs: graph.packet_val_in(pkt, 1usize)?,
+            kind: kind,
+        }
     }
-    IntegerTest {
-        lhs: graph.packet_val_in(pkt, 0usize)?,
-        rhs: graph.packet_val_in(pkt, 1usize)?,
-        kind: kind,
-    }
+    null
 }
 
 -- An inlined guard can rebuild constants and packed projections using
@@ -469,7 +484,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    return true while same_guard_value(graph, limit, length);
+    return true while same_guard_value_mem_aware(graph, limit, length);
     var current = region;
     for _ in 0usize..graph.region_count() {
         let row? = graph.region_row(current) else { break; }
@@ -588,6 +603,58 @@ where
             );
             continue;
         }
+        if mhot.op == .gamma_switch {
+            let mpkt? = graph.decode_packet(mid) else { return false; }
+            return false while mpkt.aux.len_usize() < 2usize;
+            let num_cases = graph.packet_aux(mpkt, 0usize).unwrap_or(0u32).as(usize);
+            let def_raw = graph.packet_aux(mpkt, 1usize).unwrap_or(0u32);
+            return false while mpkt.aux.len_usize() != 2usize + 2usize * num_cases;
+            for ci in 0usize..num_cases {
+                let arid? = graph
+                    .packet_aux(mpkt, 3usize + 2usize * ci)
+                    .and_then(|w: u32| FlowRegionId.new(w)) else {
+                    return false;
+                }
+                let arow? = graph.region_row(arid) else { return false; }
+                return false while not region_range_no_aliasing_write(
+                    graph,
+                    load_nid,
+                    arid,
+                    0usize,
+                    arow.nodes.len_usize(),
+                    depth + 1usize,
+                );
+            }
+            if def_raw != 0u32 {
+                let drid? = FlowRegionId.new(def_raw) else { return false; }
+                let drow? = graph.region_row(drid) else { return false; }
+                return false while not region_range_no_aliasing_write(
+                    graph,
+                    load_nid,
+                    drid,
+                    0usize,
+                    drow.nodes.len_usize(),
+                    depth + 1usize,
+                );
+            }
+            continue;
+        }
+        if mhot.op == .seq_node {
+            let mpkt? = graph.decode_packet(mid) else { return false; }
+            let cr? = graph.packet_aux(mpkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                return false;
+            }
+            let crow? = graph.region_row(cr) else { return false; }
+            return false while not region_range_no_aliasing_write(
+                graph,
+                load_nid,
+                cr,
+                0usize,
+                crow.nodes.len_usize(),
+                depth + 1usize,
+            );
+            continue;
+        }
         if mhot.op.is_structural() or mhot.op == .err_elim {
             return false;
         }
@@ -601,6 +668,7 @@ where
                 or mhot.op == .field_get
                 or mhot.op == .enum_tag_get
                 or mhot.op == .runtime_trap
+                or mhot.op == .early_exit
         {
             continue;
         }
@@ -840,9 +908,10 @@ where
     null
 }
 
--- A directly executed trap rules out this arm at the continuation.
--- Never infer this from a trap in a descendant or a potentially
--- returning call. Existing guard evaluation stays in its original place.
+-- An arm that unconditionally traps (after optional pure constants) or exits
+-- (`early_exit` such as `return`/`break`/`continue`/`err_propagate`) never
+-- reaches the join after `gamma_branch`, proving the opposite predicate at
+-- every dominating point after the branch.
 fn traps_on_entry(graph: *FlowGraph<.A = A, .allocator = alloc>, id: FlowNodeId, raw: u32) -> bool
 where
     A: Type,
@@ -852,12 +921,18 @@ where
     let rid? = FlowRegionId.new(raw) else { return false; }
     let row? = graph.region_row(rid) else { return false; }
     return false while row.kind != .gamma or row.owner_node != id;
+    return true while graph.arm_always_exits(rid);
     for i in 0usize..row.nodes.len_usize() {
         let word? = graph.extra_word(row.nodes.start_usize() + i) else { return false; }
         let node? = FlowNodeId.new(word) else { return false; }
         let hot? = graph.hot_row(node) else { return false; }
         continue while hot.flags.is_dead;
-        return hot.region == rid and hot.op == .runtime_trap;
+        return false while hot.region != rid;
+        return true while hot.op == .runtime_trap or hot.op == .early_exit;
+        continue while hot.op.is_inline_const()
+            and not hot.flags.has_state_edge
+            and not hot.flags.is_volatile;
+        return false;
     }
     false
 }
@@ -876,11 +951,14 @@ where
     let row = graph.region_row(rid)?;
     return null while stop > row.nodes.len_usize();
     var pos = stop;
-    while pos > 0usize and stop - pos < 48usize {
+    var live_seen: usize = 0usize;
+    while pos > 0usize and live_seen < 256usize {
         pos -= 1usize;
         let id = FlowNodeId.new(graph.extra_word(row.nodes.start_usize() + pos)?)?;
         let hot = graph.hot_row(id)?;
-        continue while hot.flags.is_dead or hot.region != rid or hot.op != .gamma_branch;
+        continue while hot.flags.is_dead;
+        live_seen += 1usize;
+        continue while hot.region != rid or hot.op != .gamma_branch;
         let pkt = graph.decode_packet(id)?;
         let observed? = integer_test(graph, graph.packet_val_in(pkt, 0usize)?) else { continue; }
         let yes = traps_on_entry(graph, id, graph.packet_aux(pkt, 0usize)?);
@@ -910,12 +988,13 @@ where
     for _ in 0usize..graph.region_count() {
         let row? = graph.region_row(cursor) else { break; }
         if anchor is node? do {
-            var pos = if row.nodes.len_usize() <= 128usize { row.nodes.len_usize() } else { 0usize }
+            var pos = if row.nodes.len_usize() <= 2048usize { row.nodes.len_usize() } else { 0usize }
             while pos > 0usize {
                 pos -= 1usize;
                 continue while graph.extra_word(row.nodes.start_usize() + pos) != node.raw_u32();
                 var back = pos;
-                while back > 0usize and pos - back < 48usize and count < 16usize {
+                var live_seen: usize = 0usize;
+                while back > 0usize and live_seen < 256usize and count < 16usize {
                     back -= 1usize;
                     let id? = graph
                         .extra_word(row.nodes.start_usize() + back)
@@ -923,7 +1002,9 @@ where
                         continue;
                     }
                     let hot? = graph.hot_row(id) else { continue; }
-                    continue while hot.flags.is_dead or hot.region != cursor or hot.op != .gamma_branch;
+                    continue while hot.flags.is_dead;
+                    live_seen += 1usize;
+                    continue while hot.region != cursor or hot.op != .gamma_branch;
                     let pkt? = graph.decode_packet(id) else { continue; }
                     let cond_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
                     let observed? = integer_test(graph, cond_v) else { continue; }
@@ -1110,7 +1191,7 @@ where
         if anchor is node? do {
             -- Use the current region order. Earlier folds can have
             -- spliced whole arms into the original node list.
-            var pos = if row.nodes.len_usize() <= 128usize { row.nodes.len_usize() } else { 0usize }
+            var pos = if row.nodes.len_usize() <= 2048usize { row.nodes.len_usize() } else { 0usize }
             while pos > 0usize {
                 pos -= 1usize;
                 continue while graph.extra_word(row.nodes.start_usize() + pos) != node.raw_u32();
@@ -1223,7 +1304,7 @@ where
         continue while length != back;
         let start? = strict_limit(first, if left { initial.lhs } else { initial.rhs }) else { continue; }
         let end? = strict_limit(latch, if left { feedback.lhs } else { feedback.rhs }) else { continue; }
-        continue while not same_guard_value(graph, start, end);
+        continue while not same_guard_value_mem_aware(graph, start, end);
         if upper_bound_proven(graph, owner.region, start, length) {
             return if k == 0usize { 1u64 } else { 0u64 }
         }
@@ -1479,6 +1560,14 @@ where
         let sin? = graph.packet_state_in(pkt, 0usize) else { return (false, null); }
         let sout? = graph.packet_state_out(pkt, 0usize) else { return (false, null); }
         return (true, sin) while sin.raw_u32() == sout.raw_u32();
+    }
+    if
+        nin == 1usize
+            and nout == 0usize
+            and (hot.op == .mem_load or hot.op == .field_get or hot.op == .enum_tag_get)
+    {
+        let sin? = graph.packet_state_in(pkt, 0usize) else { return (false, null); }
+        return (true, sin);
     }
     (false, null)
 }

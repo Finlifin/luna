@@ -11,8 +11,9 @@ use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{ExtraSlice, ItemRelSpan}
 use luna_body_ir.pack2;
-use luna_pool.{RuntimeEnvId, TypeId}
+use luna_pool.{RuntimeEnvId, TermId, TypeId}
 use mem2reg_copies.{try_split_copy_fields, try_split_slot_copies}
+use mem2reg_gamma.{try_forward_local_slot_stores, try_promote_gamma_aggregates}
 use mem2reg_scan.{
     Mem2RegReport,
     SlotInfo,
@@ -146,11 +147,16 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    let const_op = if ty.term() == TermId.ty_f32 or ty.term() == TermId.ty_f64 {
+        FlowOpKind.const_float
+    } else {
+        FlowOpKind.const_int
+    }
     let id =
         graph
             .try_append_node(
                 FlowNodeHotRow {
-                    op: .const_int,
+                    op: const_op,
                     flags: FlowNodeFlags.PURE_INLINE,
                     region: rid,
                     result_ty: ty,
@@ -1071,6 +1077,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    let gamma_promoted = try_promote_gamma_aggregates(graph, pointer_bytes)!;
     var redirected = try_split_private_fields(graph, pointer_bytes)!;
     let split_copies = try_split_slot_copies(graph, pointer_bytes)!;
     if split_copies > 0u32 {
@@ -1080,8 +1087,16 @@ where
     report.stores_eliminated += redirected;
     report.slots_scanned += redirected;
     report.slots_promoted += redirected;
+    report.phi_merges_created += gamma_promoted;
     var slots = scan_promotable_slots(graph)!;
-    return (report, false) while slots.is_empty();
+    if slots.is_empty() {
+        let fwd = try_forward_local_slot_stores(graph, pointer_bytes)!;
+        report.loads_eliminated += fwd;
+        return (
+            report,
+            gamma_promoted != 0u32 or redirected != 0u32 or split_copies != 0u32 or fwd != 0u32,
+        );
+    }
 
     let n_slots = slots.len();
     var empty_outer = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_slots)!;
@@ -1118,7 +1133,14 @@ where
             report.slots_escaped += 1u32;
         }
     }
-    return (report, redirected != 0u32) while not any_promotable;
+    if not any_promotable {
+        let fwd = try_forward_local_slot_stores(graph, pointer_bytes)!;
+        report.loads_eliminated += fwd;
+        return (
+            report,
+            gamma_promoted != 0u32 or redirected != 0u32 or split_copies != 0u32 or fwd != 0u32,
+        );
+    }
 
     var node_remap = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(graph.node_count())!;
     for _ in 0usize..graph.node_count() {
@@ -1143,7 +1165,12 @@ where
         empty_outer.as_slice(),
         0usize,
     )!;
-    (ctx.report, ctx.exposed_address or redirected != 0u32 or split_copies != 0u32)
+    let fwd = try_forward_local_slot_stores(graph, pointer_bytes)!;
+    ctx.report.loads_eliminated += fwd;
+    (
+        ctx.report,
+        ctx.exposed_address or gamma_promoted != 0u32 or redirected != 0u32 or split_copies != 0u32,
+    )
 }
 
 -- 在 Linear FlowTx 事务内提升所有非逃逸 stack_slot 为纯 RVSDG SSA，并经 verify_flow_graph 验真

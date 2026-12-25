@@ -28,6 +28,7 @@ use luna_pool.{RuntimeEnvId, TypeId}
 use ops.{
     FlowCmpKind,
     FlowFloatBinOp,
+    FlowFloatUnOp,
     FlowIntBinOp,
     FlowNodeFlags,
     FlowOpKind,
@@ -45,6 +46,7 @@ use std.sync.{Send, Sync}
 use unroll.{
     CountedThetaInfo,
     analyze_counted_theta,
+    analyze_counted_theta_for_vectorize,
     carried_slot_ty,
     flow_const_int_of,
     is_val_loop_invariant,
@@ -152,9 +154,17 @@ enum ReductionKind {
     max_u,
     min_s,
     max_s,
+    fadd,
+    fmul,
+    fmin,
+    fmax,
 }
 
 derive Clone, Copy, Eq, Debug for ReductionKind;
+
+pure fn reduction_is_float(kind: ReductionKind) -> bool {
+    kind matches .fadd or .fmul or .fmin or .fmax
+}
 
 struct ReductionInfo {
     slot: usize,
@@ -404,7 +414,7 @@ pure fn scalar_cmp_supports_simd_mask(cc: FlowCmpKind, lane_bits: u32) -> bool {
     }
 }
 
--- 校验 `cmp_nid` 的输出在循环体和结果口中**仅**作为 `cmov_select` 的条件端 `val_in[0]` 被消费
+-- 校验 `cmp_nid` 的输出在循环体和结果口中**仅**作为 `cmov_select` 或纯单输出 `gamma_branch` 的条件端 `val_in[0]` 被消费
 -- （杜绝 `0/1` 标量 bool 与 `0x00..00`/`0xFF..FF` SIMD 掩码语义混用！）
 fn cmp_only_used_as_cmov_cond(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
@@ -422,7 +432,7 @@ where
     for ri in 0usize..body_row.results.len_usize() {
         return false while graph.extra_word(body_row.results.start_usize() + ri) == target;
     }
-    var cmov_cond_uses: u32 = 0u32;
+    var select_cond_uses: u32 = 0u32;
     for k in 0usize..body_nodes.len() {
         let nid = body_nodes[k].*;
         continue while nid.raw_u32() == cmp_nid.raw_u32();
@@ -432,19 +442,146 @@ where
         let is_cmov =
             hot.op.code() == FlowOpKind.int_binary.code()
                 and graph.packet_aux(pkt, 0usize) == FlowIntBinOp.cmov_select.code();
+        let is_pure_select_gamma =
+            hot.op == .gamma_branch and match_pure_select_gamma(graph, nid).is_some();
         for vi in 0usize..pkt.val_in.len_usize() {
             if graph.packet_val_in(pkt, vi) is fv? do {
                 if fv.raw_u32() == target {
-                    return false while not is_cmov or vi != 0usize;
-                    cmov_cond_uses += 1u32;
+                    return false while (not is_cmov and not is_pure_select_gamma) or vi != 0usize;
+                    select_cond_uses += 1u32;
                 }
             }
         }
     }
-    cmov_cond_uses > 0u32
+    select_cond_uses > 0u32
 }
 
--- 检查 `cmov_select(cmp(a, b), t, f)` 是否构成纯 `min_u`/`max_u`/`min_s`/`max_s`
+-- 识别纯无状态、空臂（0 活跃节点）、单输出的 `gamma_branch` 标量选择：`if cond { then_v } else { else_v }`
+fn match_pure_select_gamma(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+) -> ?Tuple<FlowValId, FlowValId, FlowValId>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let hot = graph.hot_row(nid)?;
+    return null while hot.flags.is_dead
+        or hot.flags.is_volatile
+        or hot.flags.has_state_edge
+        or not hot.flags.no_trap
+        or not hot.flags.is_packet
+        or hot.op != .gamma_branch;
+    let pkt = graph.decode_packet(nid)?;
+    return null while pkt.val_in.len_usize() != 1usize
+        or pkt.val_out_tys.len_usize() != 1usize
+        or not pkt.state_in.is_empty()
+        or not pkt.state_out.is_empty()
+        or pkt.aux.len_usize() != 2usize;
+    let cond_v = graph.packet_val_in(pkt, 0usize)?;
+    let tr = FlowRegionId.new(graph.packet_aux(pkt, 0usize)?)?;
+    let er = FlowRegionId.new(graph.packet_aux(pkt, 1usize)?)?;
+    return null while tr == er;
+    let trow = graph.region_row(tr)?;
+    let erow = graph.region_row(er)?;
+    return null while trow.owner_node != nid
+        or erow.owner_node != nid
+        or trow.results.len_usize() != 1usize
+        or erow.results.len_usize() != 1usize
+        or not trow.args.is_empty()
+        or not erow.args.is_empty();
+    for k in 0usize..trow.nodes.len_usize() {
+        let cn = FlowNodeId.new(graph.extra_word(trow.nodes.start_usize() + k)?)?;
+        let chot = graph.hot_row(cn)?;
+        continue while chot.flags.is_dead;
+        return null while chot.flags.is_packet
+            or chot.flags.has_state_edge
+            or not (chot.op == .const_int or chot.op == .const_float);
+    }
+    for k in 0usize..erow.nodes.len_usize() {
+        let cn = FlowNodeId.new(graph.extra_word(erow.nodes.start_usize() + k)?)?;
+        let chot = graph.hot_row(cn)?;
+        continue while chot.flags.is_dead;
+        return null while chot.flags.is_packet
+            or chot.flags.has_state_edge
+            or not (chot.op == .const_int or chot.op == .const_float);
+    }
+    let tv = FlowValId.new(graph.extra_word(trow.results.start_usize())?)?;
+    let ev = FlowValId.new(graph.extra_word(erow.results.start_usize())?)?;
+    (cond_v, tv, ev)
+}
+
+-- 检查 `scalar_cmp` 是否是合法的浮点比较（`aux = [cc, 32|64]`，返回 `(cc, float_bits, lhs, rhs)`）
+fn decode_float_cmp(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    body_rid: FlowRegionId,
+    cond_v: FlowValId,
+    expected_bits: u32,
+) -> ?Tuple<FlowCmpKind, FlowValId, FlowValId, FlowNodeId>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while cond_v.is_region_arg() or (expected_bits != 32u32 and expected_bits != 64u32);
+    let cmp_nid = FlowNodeId.from_index(cond_v.slot_index())?;
+    let cmp_hot = graph.hot_row(cmp_nid)?;
+    return null while cmp_hot.flags.is_dead
+        or cmp_hot.flags.is_volatile
+        or cmp_hot.flags.has_state_edge
+        or not cmp_hot.flags.is_packet
+        or cmp_hot.op != .scalar_cmp
+        or cmp_hot.region != body_rid;
+    let cmp_pkt = graph.decode_packet(cmp_nid)?;
+    return null while cmp_pkt.val_in.len_usize() != 2usize or cmp_pkt.aux.len_usize() != 2usize;
+    let fbits = graph.packet_aux(cmp_pkt, 1usize)?;
+    return null while fbits != expected_bits;
+    let cc = FlowCmpKind.from_code(graph.packet_aux(cmp_pkt, 0usize)?)?;
+    return null while not (cc
+        matches .slt or .ult or .sle or .ule or .sgt or .ugt or .sge or .uge or .eq or .ne);
+    let lhs = graph.packet_val_in(cmp_pkt, 0usize)?;
+    let rhs = graph.packet_val_in(cmp_pkt, 1usize)?;
+    (cc, lhs, rhs, cmp_nid)
+}
+
+-- 识别浮点 `select(fcmp(a, b), t, f)` 的 `min`/`max` 归约或通道惯用法（返回 `(fmin|fmax, cmp_nid)`）
+fn match_fp_select_minmax(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    body_rid: FlowRegionId,
+    cond_v: FlowValId,
+    true_v: FlowValId,
+    false_v: FlowValId,
+    lane_bits: u32,
+) -> ?Tuple<ReductionKind, FlowNodeId>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let (cc, lhs, rhs, cmp_nid) = decode_float_cmp(graph, body_rid, cond_v, lane_bits)?;
+    let direct = lhs == true_v and rhs == false_v;
+    let swapped = lhs == false_v and rhs == true_v;
+    return null while not direct and not swapped;
+    let kind: ?ReductionKind = if direct {
+        cc match {
+            .slt or .ult or .sle or .ule => .fmin,
+            .sgt or .ugt or .sge or .uge => .fmax,
+            _ => null,
+        }
+    } else {
+        cc match {
+            .slt or .ult or .sle or .ule => .fmax,
+            .sgt or .ugt or .sge or .uge => .fmin,
+            _ => null,
+        }
+    }
+    let rk = kind?;
+    (rk, cmp_nid)
+}
+
+-- 检查 `cmov_select(cmp(a, b), t, f)` 是否构成纯整数 `min_u`/`max_u`/`min_s`/`max_s`
+-- （严格要求 `cmp_pkt.aux.len == 1`，避免将浮点 `scalar_cmp` (`aux.len == 2`) 误判为整数 min/max！）
 fn match_cmov_minmax(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     body_rid: FlowRegionId,
@@ -465,7 +602,7 @@ where
         or cmp_hot.op.code() != FlowOpKind.scalar_cmp.code()
         or cmp_hot.region.raw_u32() != body_rid.raw_u32();
     let cmp_pkt = graph.decode_packet(cmp_nid)?;
-    return null while cmp_pkt.val_in.len_usize() != 2usize;
+    return null while cmp_pkt.val_in.len_usize() != 2usize or cmp_pkt.aux.len_usize() != 1usize;
     let lhs = graph.packet_val_in(cmp_pkt, 0usize)?;
     let rhs = graph.packet_val_in(cmp_pkt, 1usize)?;
     let cc = FlowCmpKind.from_code(graph.packet_aux(cmp_pkt, 0usize)?)?;
@@ -626,16 +763,18 @@ fn map_minmax_to_simd_code(kind: ReductionKind, lane_bits: u32) -> ?u32 {
 }
 
 fn map_reduction_finish_subop(kind: ReductionKind) -> ?u32 {
-    let code = kind match {
+    let code: ?u32 = kind match {
         .add => SimdSubOp.reduce_add.code(),
         .bit_xor => SimdSubOp.reduce_xor.code(),
         .min_s => SIMD_SUB_REDUCE_MIN_S,
         .max_s => SIMD_SUB_REDUCE_MAX_S,
         .min_u => SIMD_SUB_REDUCE_MIN_U,
         .max_u => SIMD_SUB_REDUCE_MAX_U,
+        _ => null,
     }
-    return null while SimdSubOp.decode(code).is_none();
-    code
+    let c = code?;
+    return null while SimdSubOp.decode(c).is_none();
+    c
 }
 
 fn map_reduction_accum_subop(kind: ReductionKind, lane_bits: u32) -> ?u32 {
@@ -643,6 +782,9 @@ fn map_reduction_accum_subop(kind: ReductionKind, lane_bits: u32) -> ?u32 {
         .add => SimdSubOp.add.code(),
         .bit_xor => SimdSubOp.bit_xor.code(),
         .min_u or .max_u or .min_s or .max_s => map_minmax_to_simd_code(kind, lane_bits),
+        .fadd => SimdSubOp.float_add.code(),
+        .fmul => SimdSubOp.float_mul.code(),
+        _ => null,
     }
     let c = code?;
     return null while SimdSubOp.decode(c).is_none();
@@ -912,6 +1054,707 @@ where
     FlowValId.out_at(nid.raw_u32()).ok_or(FlowErr.InvalidValId)
 }
 
+fn try_emit_scalar_float_binary(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    ty: TypeId,
+    fp_op: FlowFloatBinOp,
+    width_bits: u32,
+    lhs: FlowValId,
+    rhs: FlowValId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
+{
+    let data =
+        graph
+            .try_encode_packet(
+                [lhs, rhs].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [fp_op.code(), width_bits].as_slice(),
+            )!;
+    let nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: .float_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: region,
+                    result_ty: ty,
+                    data: data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            )!;
+    out_nodes.try_push(nid.raw_u32())!;
+    FlowValId.out_at(nid.raw_u32()).ok_or(FlowErr.InvalidValId)
+}
+
+fn try_emit_scalar_slot_load(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    ty: TypeId,
+    slot_ptr: FlowValId,
+    byte_off: u32,
+    width: u32,
+    state_in: Slice<StateChainId>,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
+{
+    let data =
+        graph
+            .try_encode_packet(
+                [slot_ptr].as_slice(),
+                state_in,
+                [ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [byte_off, width].as_slice(),
+            )!;
+    let nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: region,
+                    result_ty: ty,
+                    data: data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            )!;
+    out_nodes.try_push(nid.raw_u32())!;
+    FlowValId.out_at(nid.raw_u32()).ok_or(FlowErr.InvalidValId)
+}
+
+-- 100% IEEE-754 bit-exact SIMD `f32`/`f64` negation (`-x = x ^ sign_bit`, preserves `-0.0` & NaN).
+fn try_emit_simd_fp_neg(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    vec_ty: TypeId,
+    lane_bits: u32,
+    lanes: u32,
+    src_v: FlowValId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
+{
+    let sign_bits = if lane_bits == 32u32 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
+    let c_sign = try_emit_const_int(graph, region, vec_ty, sign_bits, out_nodes)!;
+    let v_sign =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.splat.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [c_sign].as_slice(),
+            out_nodes,
+        )!;
+    try_emit_simd_op(
+        graph,
+        region,
+        vec_ty,
+        SimdSubOp.bit_xor.code(),
+        lane_bits,
+        lanes,
+        0u32,
+        [src_v, v_sign].as_slice(),
+        out_nodes,
+    )
+}
+
+-- 100% IEEE-754 exact SIMD `f32`/`f64` ordered comparison mask (`0xFF..FF` / `0x00..00`),
+-- handling `-0.0 == +0.0`, `±inf`, subnormals, and all NaN payloads using only `SimdSubOp 0..=17`.
+fn try_emit_simd_fp_cmp_mask(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    vec_ty: TypeId,
+    lane_bits: u32,
+    lanes: u32,
+    cc: FlowCmpKind,
+    va: FlowValId,
+    vb: FlowValId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
+{
+    let abs_mask = if lane_bits == 32u32 { 0x7FFF_FFFFu64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
+    let inf_bits = if lane_bits == 32u32 { 0x7F80_0000u64 } else { 0x7FF0_0000_0000_0000u64 }
+
+    let c_zero = try_emit_const_int(graph, region, vec_ty, 0u64, out_nodes)!;
+    let c_abs = try_emit_const_int(graph, region, vec_ty, abs_mask, out_nodes)!;
+    let c_inf = try_emit_const_int(graph, region, vec_ty, inf_bits, out_nodes)!;
+    let v_zero =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.splat.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [c_zero].as_slice(),
+            out_nodes,
+        )!;
+    let v_abs =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.splat.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [c_abs].as_slice(),
+            out_nodes,
+        )!;
+    let v_inf =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.splat.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [c_inf].as_slice(),
+            out_nodes,
+        )!;
+
+    let abs_a =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_and.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [va, v_abs].as_slice(),
+            out_nodes,
+        )!;
+    let abs_b =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_and.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [vb, v_abs].as_slice(),
+            out_nodes,
+        )!;
+    let nan_a =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.cmpgt_s.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [abs_a, v_inf].as_slice(),
+            out_nodes,
+        )!;
+    let nan_b =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.cmpgt_s.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [abs_b, v_inf].as_slice(),
+            out_nodes,
+        )!;
+    let either_nan =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_or.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [nan_a, nan_b].as_slice(),
+            out_nodes,
+        )!;
+    let or_abs =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_or.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [abs_a, abs_b].as_slice(),
+            out_nodes,
+        )!;
+    let both_zero =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.cmpeq.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [or_abs, v_zero].as_slice(),
+            out_nodes,
+        )!;
+
+    if cc == .eq or cc == .ne {
+        let raw_eq =
+            try_emit_simd_op(
+                graph,
+                region,
+                vec_ty,
+                SimdSubOp.cmpeq.code(),
+                lane_bits,
+                lanes,
+                0u32,
+                [va, vb].as_slice(),
+                out_nodes,
+            )!;
+        let eq_or_zero =
+            try_emit_simd_op(
+                graph,
+                region,
+                vec_ty,
+                SimdSubOp.bit_or.code(),
+                lane_bits,
+                lanes,
+                0u32,
+                [raw_eq, both_zero].as_slice(),
+                out_nodes,
+            )!;
+        let eq_mask =
+            try_emit_simd_op(
+                graph,
+                region,
+                vec_ty,
+                SimdSubOp.bit_andnot.code(),
+                lane_bits,
+                lanes,
+                0u32,
+                [either_nan, eq_or_zero].as_slice(),
+                out_nodes,
+            )!;
+        if cc == .eq {
+            return eq_mask;
+        }
+        return try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_not.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [eq_mask].as_slice(),
+            out_nodes,
+        );
+    }
+
+    -- Sign-magnitude -> order-preserving signed integer bijection: `key(x) = x ^ ((0 >s x) & abs_mask)`.
+    let neg_a =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.cmpgt_s.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [v_zero, va].as_slice(),
+            out_nodes,
+        )!;
+    let flip_a =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_and.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [neg_a, v_abs].as_slice(),
+            out_nodes,
+        )!;
+    let ka =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_xor.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [va, flip_a].as_slice(),
+            out_nodes,
+        )!;
+    let neg_b =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.cmpgt_s.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [v_zero, vb].as_slice(),
+            out_nodes,
+        )!;
+    let flip_b =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_and.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [neg_b, v_abs].as_slice(),
+            out_nodes,
+        )!;
+    let kb =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_xor.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [vb, flip_b].as_slice(),
+            out_nodes,
+        )!;
+
+    cc match {
+        .slt or .ult => {
+            let raw =
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.cmpgt_s.code(),
+                    lane_bits,
+                    lanes,
+                    0u32,
+                    [kb, ka].as_slice(),
+                    out_nodes,
+                )!;
+            let bad =
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.bit_or.code(),
+                    lane_bits,
+                    lanes,
+                    0u32,
+                    [either_nan, both_zero].as_slice(),
+                    out_nodes,
+                )!;
+            try_emit_simd_op(
+                graph,
+                region,
+                vec_ty,
+                SimdSubOp.bit_andnot.code(),
+                lane_bits,
+                lanes,
+                0u32,
+                [bad, raw].as_slice(),
+                out_nodes,
+            )
+        },
+        .sgt or .ugt => {
+            let raw =
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.cmpgt_s.code(),
+                    lane_bits,
+                    lanes,
+                    0u32,
+                    [ka, kb].as_slice(),
+                    out_nodes,
+                )!;
+            let bad =
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.bit_or.code(),
+                    lane_bits,
+                    lanes,
+                    0u32,
+                    [either_nan, both_zero].as_slice(),
+                    out_nodes,
+                )!;
+            try_emit_simd_op(
+                graph,
+                region,
+                vec_ty,
+                SimdSubOp.bit_andnot.code(),
+                lane_bits,
+                lanes,
+                0u32,
+                [bad, raw].as_slice(),
+                out_nodes,
+            )
+        },
+        .sle or .ule => {
+            let gt =
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.cmpgt_s.code(),
+                    lane_bits,
+                    lanes,
+                    0u32,
+                    [ka, kb].as_slice(),
+                    out_nodes,
+                )!;
+            let le_k =
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.bit_not.code(),
+                    lane_bits,
+                    lanes,
+                    0u32,
+                    [gt].as_slice(),
+                    out_nodes,
+                )!;
+            let le_or_z =
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.bit_or.code(),
+                    lane_bits,
+                    lanes,
+                    0u32,
+                    [le_k, both_zero].as_slice(),
+                    out_nodes,
+                )!;
+            try_emit_simd_op(
+                graph,
+                region,
+                vec_ty,
+                SimdSubOp.bit_andnot.code(),
+                lane_bits,
+                lanes,
+                0u32,
+                [either_nan, le_or_z].as_slice(),
+                out_nodes,
+            )
+        },
+        _ => {
+            let lt =
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.cmpgt_s.code(),
+                    lane_bits,
+                    lanes,
+                    0u32,
+                    [kb, ka].as_slice(),
+                    out_nodes,
+                )!;
+            let ge_k =
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.bit_not.code(),
+                    lane_bits,
+                    lanes,
+                    0u32,
+                    [lt].as_slice(),
+                    out_nodes,
+                )!;
+            let ge_or_z =
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.bit_or.code(),
+                    lane_bits,
+                    lanes,
+                    0u32,
+                    [ge_k, both_zero].as_slice(),
+                    out_nodes,
+                )!;
+            try_emit_simd_op(
+                graph,
+                region,
+                vec_ty,
+                SimdSubOp.bit_andnot.code(),
+                lane_bits,
+                lanes,
+                0u32,
+                [either_nan, ge_or_z].as_slice(),
+                out_nodes,
+            )
+        },
+    }
+}
+
+-- 100% IEEE-754 `minnum`/`maxnum` matching `FlowFloatBinOp.min`/`FlowFloatBinOp.max` (`encode_float.fl`):
+-- returns `va` if `vb` is NaN or `va < vb` (for min) / `va > vb` (for max), else `vb`.
+fn try_emit_simd_fp_minmax(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    vec_ty: TypeId,
+    lane_bits: u32,
+    lanes: u32,
+    is_min: bool,
+    va: FlowValId,
+    vb: FlowValId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.hot_view()),
+    requires separated(out_nodes, graph.cold_view()),
+    requires separated(out_nodes, graph.extra_view()),
+    requires separated(out_nodes, graph.env_view()),
+{
+    let cc = if is_min { FlowCmpKind.slt } else { FlowCmpKind.sgt }
+    let ord_mask =
+        try_emit_simd_fp_cmp_mask(graph, region, vec_ty, lane_bits, lanes, cc, va, vb, out_nodes)!;
+    let abs_mask = if lane_bits == 32u32 { 0x7FFF_FFFFu64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
+    let inf_bits = if lane_bits == 32u32 { 0x7F80_0000u64 } else { 0x7FF0_0000_0000_0000u64 }
+    let c_abs = try_emit_const_int(graph, region, vec_ty, abs_mask, out_nodes)!;
+    let c_inf = try_emit_const_int(graph, region, vec_ty, inf_bits, out_nodes)!;
+    let v_abs =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.splat.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [c_abs].as_slice(),
+            out_nodes,
+        )!;
+    let v_inf =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.splat.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [c_inf].as_slice(),
+            out_nodes,
+        )!;
+    let abs_b =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_and.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [vb, v_abs].as_slice(),
+            out_nodes,
+        )!;
+    let nan_b =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.cmpgt_s.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [abs_b, v_inf].as_slice(),
+            out_nodes,
+        )!;
+    let sel_a =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_or.code(),
+            lane_bits,
+            lanes,
+            0u32,
+            [ord_mask, nan_b].as_slice(),
+            out_nodes,
+        )!;
+    try_emit_simd_op(
+        graph,
+        region,
+        vec_ty,
+        SimdSubOp.select.code(),
+        lane_bits,
+        lanes,
+        0u32,
+        [sel_a, va, vb].as_slice(),
+        out_nodes,
+    )
+}
+
 -- 获取或缓存在 `vec_then_rid` 预先广播的循环不变量向量 `splat(scalar_val)`
 -- 若 `scalar_val` 是定义在原循环体 `orig_body_rid` 内的局部 `const_int`/`const_float`，先在 `preheader_rid` 物化独立常量以严守支配序！
 fn try_get_or_emit_splat(
@@ -943,17 +1786,36 @@ where
     if flow_const_int_of(graph, scalar_val) is imm? do {
         if not scalar_val.is_region_arg() {
             if FlowNodeId.from_index(scalar_val.slot_index()) is cnid? do {
-                if graph.region_of(cnid) == orig_body_rid {
-                    let cty = graph.result_ty_of(cnid).unwrap_or(vec_ty);
-                    src_scalar = try_emit_const_int(graph, preheader_rid, cty, imm, preheader_nodes)!;
+                if graph.region_of(cnid) is crid? do {
+                    let in_orig =
+                        crid == orig_body_rid
+                            or (if graph.region_row(crid) is crow? do {
+                                crow.parent == orig_body_rid
+                            } else {
+                                false
+                            });
+                    if in_orig {
+                        let cty = graph.result_ty_of(cnid).unwrap_or(vec_ty);
+                        src_scalar = try_emit_const_int(graph, preheader_rid, cty, imm, preheader_nodes)!;
+                    }
                 }
             }
         }
     } else if flow_const_float_of(graph, scalar_val) is (fbits, fty)? do {
         if not scalar_val.is_region_arg() {
             if FlowNodeId.from_index(scalar_val.slot_index()) is cnid? do {
-                if graph.region_of(cnid) == orig_body_rid {
-                    src_scalar = try_emit_const_float(graph, preheader_rid, fty, fbits, preheader_nodes)!;
+                if graph.region_of(cnid) is crid? do {
+                    let in_orig =
+                        crid == orig_body_rid
+                            or (if graph.region_row(crid) is crow? do {
+                                crow.parent == orig_body_rid
+                            } else {
+                                false
+                            });
+                    if in_orig {
+                        src_scalar =
+                            try_emit_const_float(graph, preheader_rid, fty, fbits, preheader_nodes)!;
+                    }
                 }
             }
         }
@@ -1224,6 +2086,22 @@ where
     let lanes = width_bytes / elem_bytes;
     return false while lanes < 2u32;
 
+    -- If trip count is a known small constant strictly below `lanes` (e.g. 4-lane `f32` loop
+    -- under 32B AVX2 config), bail out so `try_auto_vectorize_loops` can select 16B (4x32b).
+    if width_bytes == 32u32 {
+        if flow_const_int_of(graph, info.iv_init) is c_lo? do {
+            if flow_const_int_of(graph, info.limit_val) is c_hi? do {
+                if
+                    c_hi > c_lo
+                        and (c_hi - c_lo) < lanes.as(u64)
+                        and (c_hi - c_lo) >= (16u32 / elem_bytes).as(u64)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
     -- 2. HO-DOSL `separated` 静态无别名证明（零运行时别名检查分支！）
     for wi in 0usize..accesses.len() {
         let w = accesses[wi].*;
@@ -1274,10 +2152,13 @@ where
             report.skipped_loop_carried_dep.* += 1u32;
             return false;
         }
+        let is_int_bin = upd_hot.op.code() == FlowOpKind.int_binary.code();
+        let is_fp_bin = upd_hot.op.code() == FlowOpKind.float_binary.code();
+        let is_sel_gamma = upd_hot.op.code() == FlowOpKind.gamma_branch.code();
         if
             upd_hot.flags.is_dead
                 or not upd_hot.flags.is_packet
-                or upd_hot.op.code() != FlowOpKind.int_binary.code()
+                or (not is_int_bin and not is_fp_bin and not is_sel_gamma)
                 or upd_hot.region.raw_u32() != info.body_rid.raw_u32()
         {
             report.skipped_loop_carried_dep.* += 1u32;
@@ -1287,73 +2168,144 @@ where
             report.skipped_loop_carried_dep.* += 1u32;
             return false;
         }
-        let sub_raw? = graph.packet_aux(upd_pkt, 0usize) else {
-            report.skipped_loop_carried_dep.* += 1u32;
-            return false;
-        }
-        let bin_op? = FlowIntBinOp.from_code(sub_raw) else {
-            report.skipped_loop_carried_dep.* += 1u32;
-            return false;
-        }
-        if upd_pkt.aux.len_usize() >= 2usize {
-            let ov = graph.packet_aux(upd_pkt, 1usize).unwrap_or(OverflowMode.wrapping.code());
-            if ov == OverflowMode.checked_trap.code() or ov == OverflowMode.saturating.code() {
-                report.skipped_purity_or_trap.* += 1u32;
-                return false;
-            }
-        }
 
         var matched_kind: ?ReductionKind = null;
         var matched_lane: ?FlowValId = null;
         var matched_cmp: ?FlowNodeId = null;
 
-        bin_op match {
-            .int_add or .bit_xor => {
-                if upd_pkt.val_in.len_usize() != 2usize {
-                    report.skipped_loop_carried_dep.* += 1u32;
-                    return false;
-                }
-                let lhs = graph.packet_val_in(upd_pkt, 0usize).unwrap();
-                let rhs = graph.packet_val_in(upd_pkt, 1usize).unwrap();
-                let other = if lhs.raw_u32() == acc_arg.raw_u32() {
-                    rhs
-                } else if rhs.raw_u32() == acc_arg.raw_u32() {
-                    lhs
-                } else {
-                    report.skipped_loop_carried_dep.* += 1u32;
-                    return false;
-                }
-                matched_kind = if bin_op == .int_add { ReductionKind.add } else { ReductionKind.bit_xor }
-                matched_lane = other;
-            },
-            .cmov_select => {
-                if upd_pkt.val_in.len_usize() != 3usize {
-                    report.skipped_loop_carried_dep.* += 1u32;
-                    return false;
-                }
-                let cond_v = graph.packet_val_in(upd_pkt, 0usize).unwrap();
-                let tv = graph.packet_val_in(upd_pkt, 1usize).unwrap();
-                let fv = graph.packet_val_in(upd_pkt, 2usize).unwrap();
-                let (rk, cmp_n)? = match_cmov_minmax(graph, info.body_rid, cond_v, tv, fv) else {
-                    report.skipped_loop_carried_dep.* += 1u32;
-                    return false;
-                }
-                let other = if tv.raw_u32() == acc_arg.raw_u32() {
-                    fv
-                } else if fv.raw_u32() == acc_arg.raw_u32() {
-                    tv
-                } else {
-                    report.skipped_loop_carried_dep.* += 1u32;
-                    return false;
-                }
-                matched_kind = rk;
-                matched_lane = other;
-                matched_cmp = cmp_n;
-            },
-            _ => {
+        if is_fp_bin {
+            if
+                upd_pkt.val_in.len_usize() != 2usize
+                    or upd_pkt.aux.len_usize() != 2usize
+                    or graph.packet_aux(upd_pkt, 1usize).unwrap_or(0u32) != lane_bits
+                    or not FlowFloatBinOp.supports_packed_shape(lane_bits, lanes)
+            {
                 report.skipped_loop_carried_dep.* += 1u32;
                 return false;
-            },
+            }
+            let fp_op? = graph.packet_aux(upd_pkt, 0usize).and_then(|c| FlowFloatBinOp.from_code(c)) else {
+                report.skipped_loop_carried_dep.* += 1u32;
+                return false;
+            }
+            let rk_opt: ?ReductionKind = fp_op match {
+                .add => .fadd,
+                .mul => .fmul,
+                .min => .fmin,
+                .max => .fmax,
+                _ => null,
+            }
+            let rk? = rk_opt else {
+                report.skipped_loop_carried_dep.* += 1u32;
+                return false;
+            }
+            let lhs = graph.packet_val_in(upd_pkt, 0usize).unwrap();
+            let rhs = graph.packet_val_in(upd_pkt, 1usize).unwrap();
+            let other = if lhs.raw_u32() == acc_arg.raw_u32() {
+                rhs
+            } else if rhs.raw_u32() == acc_arg.raw_u32() {
+                lhs
+            } else {
+                report.skipped_loop_carried_dep.* += 1u32;
+                return false;
+            }
+            matched_kind = rk;
+            matched_lane = other;
+        } else if is_sel_gamma {
+            let (cond_v, tv, fv)? = match_pure_select_gamma(graph, upd_nid) else {
+                report.skipped_loop_carried_dep.* += 1u32;
+                return false;
+            }
+            var mm_opt = match_cmov_minmax(graph, info.body_rid, cond_v, tv, fv);
+            if mm_opt.is_none() and FlowFloatBinOp.supports_packed_shape(lane_bits, lanes) {
+                mm_opt = match_fp_select_minmax(graph, info.body_rid, cond_v, tv, fv, lane_bits);
+            }
+            let (rk, cmp_n)? = mm_opt else {
+                report.skipped_loop_carried_dep.* += 1u32;
+                return false;
+            }
+            let other = if tv.raw_u32() == acc_arg.raw_u32() {
+                fv
+            } else if fv.raw_u32() == acc_arg.raw_u32() {
+                tv
+            } else {
+                report.skipped_loop_carried_dep.* += 1u32;
+                return false;
+            }
+            matched_kind = rk;
+            matched_lane = other;
+            matched_cmp = cmp_n;
+        } else {
+            let sub_raw? = graph.packet_aux(upd_pkt, 0usize) else {
+                report.skipped_loop_carried_dep.* += 1u32;
+                return false;
+            }
+            let bin_op? = FlowIntBinOp.from_code(sub_raw) else {
+                report.skipped_loop_carried_dep.* += 1u32;
+                return false;
+            }
+            if upd_pkt.aux.len_usize() >= 2usize {
+                let ov = graph.packet_aux(upd_pkt, 1usize).unwrap_or(OverflowMode.wrapping.code());
+                if ov == OverflowMode.checked_trap.code() or ov == OverflowMode.saturating.code() {
+                    report.skipped_purity_or_trap.* += 1u32;
+                    return false;
+                }
+            }
+            bin_op match {
+                .int_add or .bit_xor => {
+                    if upd_pkt.val_in.len_usize() != 2usize {
+                        report.skipped_loop_carried_dep.* += 1u32;
+                        return false;
+                    }
+                    let lhs = graph.packet_val_in(upd_pkt, 0usize).unwrap();
+                    let rhs = graph.packet_val_in(upd_pkt, 1usize).unwrap();
+                    let other = if lhs.raw_u32() == acc_arg.raw_u32() {
+                        rhs
+                    } else if rhs.raw_u32() == acc_arg.raw_u32() {
+                        lhs
+                    } else {
+                        report.skipped_loop_carried_dep.* += 1u32;
+                        return false;
+                    }
+                    matched_kind = if bin_op == .int_add {
+                        ReductionKind.add
+                    } else {
+                        ReductionKind.bit_xor
+                    }
+                    matched_lane = other;
+                },
+                .cmov_select => {
+                    if upd_pkt.val_in.len_usize() != 3usize {
+                        report.skipped_loop_carried_dep.* += 1u32;
+                        return false;
+                    }
+                    let cond_v = graph.packet_val_in(upd_pkt, 0usize).unwrap();
+                    let tv = graph.packet_val_in(upd_pkt, 1usize).unwrap();
+                    let fv = graph.packet_val_in(upd_pkt, 2usize).unwrap();
+                    var mm_opt = match_cmov_minmax(graph, info.body_rid, cond_v, tv, fv);
+                    if mm_opt.is_none() and FlowFloatBinOp.supports_packed_shape(lane_bits, lanes) {
+                        mm_opt = match_fp_select_minmax(graph, info.body_rid, cond_v, tv, fv, lane_bits);
+                    }
+                    let (rk, cmp_n)? = mm_opt else {
+                        report.skipped_loop_carried_dep.* += 1u32;
+                        return false;
+                    }
+                    let other = if tv.raw_u32() == acc_arg.raw_u32() {
+                        fv
+                    } else if fv.raw_u32() == acc_arg.raw_u32() {
+                        tv
+                    } else {
+                        report.skipped_loop_carried_dep.* += 1u32;
+                        return false;
+                    }
+                    matched_kind = rk;
+                    matched_lane = other;
+                    matched_cmp = cmp_n;
+                },
+                _ => {
+                    report.skipped_loop_carried_dep.* += 1u32;
+                    return false;
+                },
+            }
         }
 
         let rk = matched_kind.unwrap();
@@ -1366,13 +2318,20 @@ where
         }
 
         -- 检查对应水平规约与向量累加 `SimdSubOp` 是否合法支持
-        if map_reduction_finish_subop(rk).is_none() {
-            report.skipped_unsupported_op.* += 1u32;
-            return false;
-        }
-        if map_reduction_accum_subop(rk, lane_bits).is_none() {
-            report.skipped_unsupported_op.* += 1u32;
-            return false;
+        if reduction_is_float(rk) {
+            if not FlowFloatBinOp.supports_packed_shape(lane_bits, lanes) {
+                report.skipped_unsupported_op.* += 1u32;
+                return false;
+            }
+        } else {
+            if map_reduction_finish_subop(rk).is_none() {
+                report.skipped_unsupported_op.* += 1u32;
+                return false;
+            }
+            if map_reduction_accum_subop(rk, lane_bits).is_none() {
+                report.skipped_unsupported_op.* += 1u32;
+                return false;
+            }
         }
 
         reductions
@@ -1413,25 +2372,45 @@ where
         }
     }
 
-    -- 预扫描 `cmov_select`：按拓扑无关顺序预先收集被 min/max 吸收的 `scalar_cmp` (`vec_cmp_for_cmov`)
-    -- 并校验每个通用 `cmov_select` 的条件端必须是循环体内可向量化为 SIMD 掩码的 `scalar_cmp`！
+    -- 预扫描 `cmov_select` 与纯空臂选择 `gamma_branch`：
+    -- 按拓扑无关顺序预先收集被整数 min/max 吸收的 `scalar_cmp` (`vec_cmp_for_cmov`)，
+    -- 并校验每个通用选择（整数或浮点 `fcmp`）的条件端必须是循环体内可向量化为 SIMD 掩码的 `scalar_cmp`！
     var vec_cmp_for_cmov = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
     for k in 0usize..body_nodes.len() {
         let nid = body_nodes[k].*;
         let hot? = graph.hot_row(nid) else { continue; }
         continue while hot.flags.is_dead
             or not hot.flags.is_packet
-            or hot.op.code() != FlowOpKind.int_binary.code()
             or find_reduction_by_update(reductions.as_slice(), nid).is_some();
-        let pkt? = graph.decode_packet(nid) else { continue; }
-        continue while graph.packet_aux(pkt, 0usize) != FlowIntBinOp.cmov_select.code();
-        if pkt.val_in.len_usize() != 3usize {
-            report.skipped_unsupported_op.* += 1u32;
-            return false;
+        let sel_opt: ?Tuple<FlowValId, FlowValId, FlowValId> = if hot.op == .int_binary {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_aux(pkt, 0usize) == FlowIntBinOp.cmov_select.code() {
+                    if pkt.val_in.len_usize() != 3usize {
+                        report.skipped_unsupported_op.* += 1u32;
+                        return false;
+                    }
+                    (
+                        graph.packet_val_in(pkt, 0usize).unwrap(),
+                        graph.packet_val_in(pkt, 1usize).unwrap(),
+                        graph.packet_val_in(pkt, 2usize).unwrap(),
+                    )
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        } else if hot.op == .gamma_branch {
+            if match_pure_select_gamma(graph, nid) is gsel? do {
+                gsel
+            } else {
+                report.skipped_unsupported_op.* += 1u32;
+                return false;
+            }
+        } else {
+            null
         }
-        let cv = graph.packet_val_in(pkt, 0usize).unwrap();
-        let tv = graph.packet_val_in(pkt, 1usize).unwrap();
-        let fv = graph.packet_val_in(pkt, 2usize).unwrap();
+        let (cv, tv, fv)? = sel_opt else { continue; }
         if match_cmov_minmax(graph, info.body_rid, cv, tv, fv) is (mk, cn)? do {
             if map_minmax_to_simd_code(mk, lane_bits).is_none() {
                 report.skipped_unsupported_op.* += 1u32;
@@ -1442,6 +2421,12 @@ where
                     vec_cmp_for_cmov.try_push(cn)!;
                 }
             }
+        } else if
+            FlowFloatBinOp.supports_packed_shape(lane_bits, lanes)
+                and decode_float_cmp(graph, info.body_rid, cv, lane_bits).is_some()
+        {
+            -- 浮点 `fcmp` + `cmov_select`/`gamma_branch`（含 `min`/`max`/`clamp`）经 IEEE-754 精确 SIMD 掩码向量化！
+            continue;
         } else {
             -- 通用 `cmov_select` -> `SimdSubOp.select` (`vpblendvb`) 严格要求条件端来自循环体内向量 `scalar_cmp`
             -- （拒绝标量 `0/1` bool 广播，防止 `vpblendvb` 检查 bit 7 全 0 恒选 `false_v`！）
@@ -1467,6 +2452,10 @@ where
                 return false;
             }
             let cpkt? = graph.decode_packet(cn) else {
+                report.skipped_unsupported_op.* += 1u32;
+                return false;
+            }
+            if cpkt.aux.len_usize() != 1usize {
                 report.skipped_unsupported_op.* += 1u32;
                 return false;
             }
@@ -1514,17 +2503,36 @@ where
             .float_binary => {
                 let raw = graph.packet_aux(pkt, 0usize).unwrap_or(256u32);
                 let bits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                let fp_opt = FlowFloatBinOp.from_code(raw);
+                let supported_fp = if fp_opt is fp? do {
+                    bits == lane_bits
+                        and FlowFloatBinOp.supports_packed_shape(bits, lanes)
+                        and (fp matches .add or .sub or .mul or .div or .min or .max)
+                } else {
+                    false
+                }
+                if pkt.val_in.len_usize() != 2usize or pkt.aux.len_usize() != 2usize or not supported_fp {
+                    report.skipped_unsupported_op.* += 1u32;
+                    return false;
+                }
+            },
+            .float_unary => {
+                let raw = graph.packet_aux(pkt, 0usize).unwrap_or(256u32);
+                let bits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
                 if
-                    pkt.val_in.len_usize() != 2usize
+                    pkt.val_in.len_usize() != 1usize
                         or pkt.aux.len_usize() != 2usize
-                        or FlowFloatBinOp
-                            .from_code(raw)
-                            .and_then(|fp| fp.packed(bits, lane_bits, lanes))
-                            .is_none()
+                        or bits != lane_bits
+                        or not FlowFloatBinOp.supports_packed_shape(bits, lanes)
+                        or FlowFloatUnOp.from_code(raw) != FlowFloatUnOp.neg
                 {
                     report.skipped_unsupported_op.* += 1u32;
                     return false;
                 }
+            },
+            .gamma_branch => {
+                -- 已在上述预扫描中验证为纯空臂标量选择 `if cmp { t } else { f }`
+                continue;
             },
             .int_binary => {
                 let sub_raw? = graph.packet_aux(pkt, 0usize) else {
@@ -1572,7 +2580,7 @@ where
                 }
             },
             .scalar_cmp => {
-                -- 仅允许被 `cmov_select` 条件端独家消费的 `scalar_cmp`（防止 `0xFF` 掩码泄露为标量 `0/1` bool）
+                -- 仅允许被 `cmov_select` / 纯选择 `gamma_branch` 条件端独家消费的 `scalar_cmp`
                 if not cmp_only_used_as_cmov_cond(graph, body_nodes.as_slice(), body_row, nid) {
                     report.skipped_unsupported_op.* += 1u32;
                     return false;
@@ -1581,9 +2589,30 @@ where
                     report.skipped_unsupported_op.* += 1u32;
                     return false;
                 }
-                if
-                    not scalar_cmp_supports_simd_mask(cc, lane_bits)
-                        and not slice_contains_nid(vec_cmp_for_cmov.as_slice(), nid)
+                if pkt.aux.len_usize() == 2usize {
+                    let fbits = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                    if
+                        fbits != lane_bits
+                            or not FlowFloatBinOp.supports_packed_shape(lane_bits, lanes)
+                            or not (cc
+                                matches .slt
+                                or .ult
+                                or .sle
+                                or .ule
+                                or .sgt
+                                or .ugt
+                                or .sge
+                                or .uge
+                                or .eq
+                                or .ne)
+                    {
+                        report.skipped_unsupported_op.* += 1u32;
+                        return false;
+                    }
+                } else if
+                    pkt.aux.len_usize() != 1usize
+                        or (not scalar_cmp_supports_simd_mask(cc, lane_bits)
+                            and not slice_contains_nid(vec_cmp_for_cmov.as_slice(), nid))
                 {
                     report.skipped_unsupported_op.* += 1u32;
                     return false;
@@ -1814,10 +2843,18 @@ where
         vec_theta_st.try_push(rchain)!;
         vec_theta_st_words.try_push(rchain.raw_u32())!;
 
-        -- 初始化向量累加器槽：`add`/`xor` 播 0，`min`/`max` 播 `acc_init`
+        -- 初始化向量累加器槽：`add`/`xor` 播 0，`fadd` 播 -0.0，`fmul` 播 1.0，`min`/`max`/`fmin`/`fmax` 播 `acc_init`
         let seed_scalar = rinfo.kind match {
             .add
             or .bit_xor => try_emit_const_int(graph, vec_then_rid, rinfo.acc_ty, 0u64, vec_then_nodes.ref)!,
+            .fadd => {
+                let neg_zero = if lane_bits == 32u32 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
+                try_emit_const_float(graph, vec_then_rid, rinfo.acc_ty, neg_zero, vec_then_nodes.ref)!
+            },
+            .fmul => {
+                let one_bits = if lane_bits == 32u32 { 0x3F80_0000u64 } else { 0x3FF0_0000_0000_0000u64 }
+                try_emit_const_float(graph, vec_then_rid, rinfo.acc_ty, one_bits, vec_then_nodes.ref)!
+            },
             _ => rinfo.acc_init,
         }
         let seed_vec =
@@ -1934,8 +2971,20 @@ where
                     Slice<StateChainId>.empty(),
                     vec_body_nodes.ref,
                 )!;
-            let acc_sub = map_reduction_accum_subop(rinfo.kind, lane_bits).unwrap();
-            let next_v =
+            let next_v = if rinfo.kind == .fmin or rinfo.kind == .fmax {
+                try_emit_simd_fp_minmax(
+                    graph,
+                    vec_body_rid,
+                    vec_ty,
+                    lane_bits,
+                    lanes,
+                    rinfo.kind == .fmin,
+                    cur_v,
+                    v_lane,
+                    vec_body_nodes.ref,
+                )!
+            } else {
+                let acc_sub = map_reduction_accum_subop(rinfo.kind, lane_bits).unwrap();
                 try_emit_simd_op(
                     graph,
                     vec_body_rid,
@@ -1946,7 +2995,8 @@ where
                     0u32,
                     [cur_v, v_lane].as_slice(),
                     vec_body_nodes.ref,
-                )!;
+                )!
+            }
             let _ =
                 try_emit_simd_mem(
                     graph,
@@ -2099,9 +3149,165 @@ where
                     }
                 }
             },
+            .gamma_branch => {
+                let (cv, tv, fv) = match_pure_select_gamma(graph, nid).ok_or(FlowErr.MalformedPacket)!;
+                let v_t =
+                    try_resolve_vec_operand(
+                        graph,
+                        info.body_rid,
+                        vec_then_rid,
+                        vec_ty,
+                        lane_bits,
+                        lanes,
+                        tv,
+                        vec_keys.as_slice(),
+                        vec_vals.as_slice(),
+                        splat_keys.ref,
+                        splat_vals.ref,
+                        vec_then_nodes.ref,
+                    )!;
+                let v_f =
+                    try_resolve_vec_operand(
+                        graph,
+                        info.body_rid,
+                        vec_then_rid,
+                        vec_ty,
+                        lane_bits,
+                        lanes,
+                        fv,
+                        vec_keys.as_slice(),
+                        vec_vals.as_slice(),
+                        splat_keys.ref,
+                        splat_vals.ref,
+                        vec_then_nodes.ref,
+                    )!;
+                let v_res = if match_cmov_minmax(graph, info.body_rid, cv, tv, fv) is (mk, _)? do {
+                    let mm_code = map_minmax_to_simd_code(mk, lane_bits).unwrap();
+                    try_emit_simd_op(
+                        graph,
+                        vec_body_rid,
+                        vec_ty,
+                        mm_code,
+                        lane_bits,
+                        lanes,
+                        0u32,
+                        [v_t, v_f].as_slice(),
+                        vec_body_nodes.ref,
+                    )!
+                } else {
+                    let v_m =
+                        try_resolve_vec_operand(
+                            graph,
+                            info.body_rid,
+                            vec_then_rid,
+                            vec_ty,
+                            lane_bits,
+                            lanes,
+                            cv,
+                            vec_keys.as_slice(),
+                            vec_vals.as_slice(),
+                            splat_keys.ref,
+                            splat_vals.ref,
+                            vec_then_nodes.ref,
+                        )!;
+                    try_emit_simd_op(
+                        graph,
+                        vec_body_rid,
+                        vec_ty,
+                        SimdSubOp.select.code(),
+                        lane_bits,
+                        lanes,
+                        0u32,
+                        [v_m, v_t, v_f].as_slice(),
+                        vec_body_nodes.ref,
+                    )!
+                }
+                vec_keys.try_push(old_out.raw_u32())!;
+                vec_vals.try_push(v_res)!;
+            },
+            .float_unary => {
+                let src_v = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                let v_s =
+                    try_resolve_vec_operand(
+                        graph,
+                        info.body_rid,
+                        vec_then_rid,
+                        vec_ty,
+                        lane_bits,
+                        lanes,
+                        src_v,
+                        vec_keys.as_slice(),
+                        vec_vals.as_slice(),
+                        splat_keys.ref,
+                        splat_vals.ref,
+                        vec_then_nodes.ref,
+                    )!;
+                let v_neg =
+                    try_emit_simd_fp_neg(
+                        graph,
+                        vec_body_rid,
+                        vec_ty,
+                        lane_bits,
+                        lanes,
+                        v_s,
+                        vec_body_nodes.ref,
+                    )!;
+                vec_keys.try_push(old_out.raw_u32())!;
+                vec_vals.try_push(v_neg)!;
+            },
             .int_binary or .float_binary => {
                 let sub_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
-                if hot.op == .int_binary and sub_raw == FlowIntBinOp.cmov_select.code() {
+                if
+                    hot.op == .float_binary
+                        and (sub_raw == FlowFloatBinOp.min.code() or sub_raw == FlowFloatBinOp.max.code())
+                {
+                    let lhs_v = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                    let rhs_v = graph.packet_val_in(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
+                    let v_l =
+                        try_resolve_vec_operand(
+                            graph,
+                            info.body_rid,
+                            vec_then_rid,
+                            vec_ty,
+                            lane_bits,
+                            lanes,
+                            lhs_v,
+                            vec_keys.as_slice(),
+                            vec_vals.as_slice(),
+                            splat_keys.ref,
+                            splat_vals.ref,
+                            vec_then_nodes.ref,
+                        )!;
+                    let v_r =
+                        try_resolve_vec_operand(
+                            graph,
+                            info.body_rid,
+                            vec_then_rid,
+                            vec_ty,
+                            lane_bits,
+                            lanes,
+                            rhs_v,
+                            vec_keys.as_slice(),
+                            vec_vals.as_slice(),
+                            splat_keys.ref,
+                            splat_vals.ref,
+                            vec_then_nodes.ref,
+                        )!;
+                    let v_mm =
+                        try_emit_simd_fp_minmax(
+                            graph,
+                            vec_body_rid,
+                            vec_ty,
+                            lane_bits,
+                            lanes,
+                            sub_raw == FlowFloatBinOp.min.code(),
+                            v_l,
+                            v_r,
+                            vec_body_nodes.ref,
+                        )!;
+                    vec_keys.try_push(old_out.raw_u32())!;
+                    vec_vals.try_push(v_mm)!;
+                } else if hot.op == .int_binary and sub_raw == FlowIntBinOp.cmov_select.code() {
                     let cv = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
                     let tv = graph.packet_val_in(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
                     let fv = graph.packet_val_in(pkt, 2usize).ok_or(FlowErr.MalformedPacket)!;
@@ -2331,21 +3537,21 @@ where
                         splat_vals.ref,
                         vec_then_nodes.ref,
                     )!;
-                let v_cmp = cc match {
-                    .eq =>
-                        try_emit_simd_op(
-                            graph,
-                            vec_body_rid,
-                            vec_ty,
-                            SimdSubOp.cmpeq.code(),
-                            lane_bits,
-                            lanes,
-                            0u32,
-                            [v_l, v_r].as_slice(),
-                            vec_body_nodes.ref,
-                        )!,
-                    .ne => {
-                        let eq_v =
+                let v_cmp = if pkt.aux.len_usize() == 2usize {
+                    try_emit_simd_fp_cmp_mask(
+                        graph,
+                        vec_body_rid,
+                        vec_ty,
+                        lane_bits,
+                        lanes,
+                        cc,
+                        v_l,
+                        v_r,
+                        vec_body_nodes.ref,
+                    )!
+                } else {
+                    cc match {
+                        .eq =>
                             try_emit_simd_op(
                                 graph,
                                 vec_body_rid,
@@ -2356,68 +3562,82 @@ where
                                 0u32,
                                 [v_l, v_r].as_slice(),
                                 vec_body_nodes.ref,
-                            )!;
-                        try_emit_simd_op(
-                            graph,
-                            vec_body_rid,
-                            vec_ty,
-                            SimdSubOp.bit_not.code(),
-                            lane_bits,
-                            lanes,
-                            0u32,
-                            [eq_v].as_slice(),
-                            vec_body_nodes.ref,
-                        )!
-                    },
-                    .sgt =>
-                        try_emit_simd_op(
-                            graph,
-                            vec_body_rid,
-                            vec_ty,
-                            SimdSubOp.cmpgt_s.code(),
-                            lane_bits,
-                            lanes,
-                            0u32,
-                            [v_l, v_r].as_slice(),
-                            vec_body_nodes.ref,
-                        )!,
-                    .slt =>
-                        try_emit_simd_op(
-                            graph,
-                            vec_body_rid,
-                            vec_ty,
-                            SimdSubOp.cmpgt_s.code(),
-                            lane_bits,
-                            lanes,
-                            0u32,
-                            [v_r, v_l].as_slice(),
-                            vec_body_nodes.ref,
-                        )!,
-                    .ult =>
-                        try_emit_simd_op(
-                            graph,
-                            vec_body_rid,
-                            vec_ty,
-                            SimdSubOp.cmplt_u.code(),
-                            lane_bits,
-                            lanes,
-                            0u32,
-                            [v_l, v_r].as_slice(),
-                            vec_body_nodes.ref,
-                        )!,
-                    .ugt =>
-                        try_emit_simd_op(
-                            graph,
-                            vec_body_rid,
-                            vec_ty,
-                            SimdSubOp.cmplt_u.code(),
-                            lane_bits,
-                            lanes,
-                            0u32,
-                            [v_r, v_l].as_slice(),
-                            vec_body_nodes.ref,
-                        )!,
-                    _ => return error FlowErr.MalformedPacket,
+                            )!,
+                        .ne => {
+                            let eq_v =
+                                try_emit_simd_op(
+                                    graph,
+                                    vec_body_rid,
+                                    vec_ty,
+                                    SimdSubOp.cmpeq.code(),
+                                    lane_bits,
+                                    lanes,
+                                    0u32,
+                                    [v_l, v_r].as_slice(),
+                                    vec_body_nodes.ref,
+                                )!;
+                            try_emit_simd_op(
+                                graph,
+                                vec_body_rid,
+                                vec_ty,
+                                SimdSubOp.bit_not.code(),
+                                lane_bits,
+                                lanes,
+                                0u32,
+                                [eq_v].as_slice(),
+                                vec_body_nodes.ref,
+                            )!
+                        },
+                        .sgt =>
+                            try_emit_simd_op(
+                                graph,
+                                vec_body_rid,
+                                vec_ty,
+                                SimdSubOp.cmpgt_s.code(),
+                                lane_bits,
+                                lanes,
+                                0u32,
+                                [v_l, v_r].as_slice(),
+                                vec_body_nodes.ref,
+                            )!,
+                        .slt =>
+                            try_emit_simd_op(
+                                graph,
+                                vec_body_rid,
+                                vec_ty,
+                                SimdSubOp.cmpgt_s.code(),
+                                lane_bits,
+                                lanes,
+                                0u32,
+                                [v_r, v_l].as_slice(),
+                                vec_body_nodes.ref,
+                            )!,
+                        .ult =>
+                            try_emit_simd_op(
+                                graph,
+                                vec_body_rid,
+                                vec_ty,
+                                SimdSubOp.cmplt_u.code(),
+                                lane_bits,
+                                lanes,
+                                0u32,
+                                [v_l, v_r].as_slice(),
+                                vec_body_nodes.ref,
+                            )!,
+                        .ugt =>
+                            try_emit_simd_op(
+                                graph,
+                                vec_body_rid,
+                                vec_ty,
+                                SimdSubOp.cmplt_u.code(),
+                                lane_bits,
+                                lanes,
+                                0u32,
+                                [v_r, v_l].as_slice(),
+                                vec_body_nodes.ref,
+                            )!,
+                        _ => return error FlowErr.MalformedPacket,
+                    }
                 }
                 vec_keys.try_push(old_out.raw_u32())!;
                 vec_vals.try_push(v_cmp)!;
@@ -2514,54 +3734,89 @@ where
         let rslot = red_slots[ri].*.unwrap();
         let rchain = red_chains[ri].*.unwrap();
         let rst = [rchain];
-        let v_fin =
-            try_emit_simd_mem(
-                graph,
-                vec_then_rid,
-                vec_ty,
-                SimdMemMode.loadu,
-                width_bytes,
-                0i32,
-                [rslot].as_slice(),
-                rst.as_slice(),
-                Slice<StateChainId>.empty(),
-                vec_then_nodes.ref,
-            )!;
-        let red_sub = map_reduction_finish_subop(rinfo.kind).unwrap();
-        let h_val =
-            try_emit_simd_op(
-                graph,
-                vec_then_rid,
-                rinfo.acc_ty,
-                red_sub,
-                lane_bits,
-                lanes,
-                0u32,
-                [v_fin].as_slice(),
-                vec_then_nodes.ref,
-            )!;
-        let combined = rinfo.kind match {
-            .add =>
-                try_emit_int_binary(
+        let combined = if reduction_is_float(rinfo.kind) {
+            let fp_op = rinfo.kind match {
+                .fadd => FlowFloatBinOp.add,
+                .fmul => FlowFloatBinOp.mul,
+                .fmin => FlowFloatBinOp.min,
+                _ => FlowFloatBinOp.max,
+            }
+            var acc_v = rinfo.acc_init;
+            for l in 0u32..lanes {
+                let lane_v =
+                    try_emit_scalar_slot_load(
+                        graph,
+                        vec_then_rid,
+                        rinfo.acc_ty,
+                        rslot,
+                        l * elem_bytes,
+                        elem_bytes,
+                        rst.as_slice(),
+                        vec_then_nodes.ref,
+                    )!;
+                acc_v =
+                    try_emit_scalar_float_binary(
+                        graph,
+                        vec_then_rid,
+                        rinfo.acc_ty,
+                        fp_op,
+                        lane_bits,
+                        acc_v,
+                        lane_v,
+                        vec_then_nodes.ref,
+                    )!;
+            }
+            acc_v
+        } else {
+            let v_fin =
+                try_emit_simd_mem(
+                    graph,
+                    vec_then_rid,
+                    vec_ty,
+                    SimdMemMode.loadu,
+                    width_bytes,
+                    0i32,
+                    [rslot].as_slice(),
+                    rst.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    vec_then_nodes.ref,
+                )!;
+            let red_sub = map_reduction_finish_subop(rinfo.kind).unwrap();
+            let h_val =
+                try_emit_simd_op(
                     graph,
                     vec_then_rid,
                     rinfo.acc_ty,
-                    FlowIntBinOp.int_add,
-                    rinfo.acc_init,
-                    h_val,
+                    red_sub,
+                    lane_bits,
+                    lanes,
+                    0u32,
+                    [v_fin].as_slice(),
                     vec_then_nodes.ref,
-                )!,
-            .bit_xor =>
-                try_emit_int_binary(
-                    graph,
-                    vec_then_rid,
-                    rinfo.acc_ty,
-                    FlowIntBinOp.bit_xor,
-                    rinfo.acc_init,
-                    h_val,
-                    vec_then_nodes.ref,
-                )!,
-            _ => h_val,
+                )!;
+            rinfo.kind match {
+                .add =>
+                    try_emit_int_binary(
+                        graph,
+                        vec_then_rid,
+                        rinfo.acc_ty,
+                        FlowIntBinOp.int_add,
+                        rinfo.acc_init,
+                        h_val,
+                        vec_then_nodes.ref,
+                    )!,
+                .bit_xor =>
+                    try_emit_int_binary(
+                        graph,
+                        vec_then_rid,
+                        rinfo.acc_ty,
+                        FlowIntBinOp.bit_xor,
+                        rinfo.acc_init,
+                        h_val,
+                        vec_then_nodes.ref,
+                    )!,
+                _ => h_val,
+            }
         }
         vec_then_res.try_push(combined.raw_u32())!;
         report.reductions_vectorized.* += 1u32;
@@ -2800,7 +4055,7 @@ where
 {
     var report = VectorizeReport.EMPTY;
     report.loops_scanned = 1u32;
-    let info? = analyze_counted_theta(graph, theta_nid) else {
+    let info? = analyze_counted_theta_for_vectorize(graph, theta_nid) else {
         report.skipped_not_counted = 1u32;
         return report;
     }
@@ -2902,31 +4157,67 @@ where
     for ci in 0usize..cands.len() {
         let tid = cands[ci].*;
         report.loops_scanned += 1u32;
-        let info? = analyze_counted_theta(graph, tid) else {
+        let info? = analyze_counted_theta_for_vectorize(graph, tid) else {
             report.skipped_not_counted += 1u32;
             continue;
         }
+        let saved_report = report;
         let tx = graph.begin_tx();
         let res = try_vectorize_one_theta_inner(graph, info, config.width_bytes, config, report.ref);
+        var committed = false;
         res match {
             did_vec! => {
-                if not did_vec {
+                if did_vec {
+                    let vres = verify_flow_graph(graph);
+                    vres match {
+                        _! => {
+                            tx.commit(graph);
+                            committed = true;
+                        },
+                        error e => {
+                            tx.rollback(graph);
+                            return error e;
+                        },
+                    }
+                } else {
                     tx.rollback(graph);
-                    continue;
-                }
-                let vres = verify_flow_graph(graph);
-                vres match {
-                    _! => tx.commit(graph),
-                    error e => {
-                        tx.rollback(graph);
-                        return error e;
-                    },
                 }
             },
             error e => {
                 tx.rollback(graph);
                 return error e;
             },
+        }
+
+        -- If 32B width was skipped (e.g. small 4-element `f32` loop), try 16B (4x32b / 2x64b)
+        -- without double-counting `skipped_*` counters.
+        if not committed and config.width_bytes == 32u32 {
+            var retry_report = saved_report;
+            let tx16 = graph.begin_tx();
+            let res16 = try_vectorize_one_theta_inner(graph, info, 16u32, config, retry_report.ref);
+            res16 match {
+                did_vec! => {
+                    if not did_vec {
+                        tx16.rollback(graph);
+                        continue;
+                    }
+                    let vres = verify_flow_graph(graph);
+                    vres match {
+                        _! => {
+                            tx16.commit(graph);
+                            report = retry_report;
+                        },
+                        error e => {
+                            tx16.rollback(graph);
+                            return error e;
+                        },
+                    }
+                },
+                error e => {
+                    tx16.rollback(graph);
+                    return error e;
+                },
+            }
         }
     }
     report

@@ -59,6 +59,7 @@ impl SlotInfo {
 
 fn find_slot_index(slots: Slice<SlotInfo>, val: FlowValId) -> ?usize {
     return null while not val.is_node_out();
+
     -- scan_promotable_slots visits nodes in ascending ID order.
     var lo = 0usize;
     var hi = slots.len();
@@ -482,9 +483,23 @@ where
             if is_valid_load or is_valid_store {
                 if is_valid_load {
                     let t = hot.result_ty.term();
-                    info.integer_loads = info.integer_loads and (t matches
-                        .ty_bool or .ty_char or .ty_i8 or .ty_u8 or .ty_i16 or .ty_u16
-                        or .ty_i32 or .ty_u32 or .ty_i64 or .ty_u64 or .ty_isize or .ty_usize);
+                    info.integer_loads =
+                        info.integer_loads
+                            and (t
+                                matches .ty_bool
+                                or .ty_char
+                                or .ty_i8
+                                or .ty_u8
+                                or .ty_i16
+                                or .ty_u16
+                                or .ty_i32
+                                or .ty_u32
+                                or .ty_i64
+                                or .ty_u64
+                                or .ty_isize
+                                or .ty_usize
+                                or .ty_f32
+                                or .ty_f64);
                     info.has_any_load = true;
                 }
                 if width != 0u32 {
@@ -638,8 +653,10 @@ where
                                     let t = t_def[s].*;
                                     let e = e_def[s].*;
                                     let info = slots[s].*;
-                                    let single = t != e and info.can_pad_exit()
-                                        and graph.arm_always_exits(if t { er } else { tr });
+                                    let single =
+                                        t != e
+                                            and info.can_pad_exit()
+                                            and graph.arm_always_exits(if t { er } else { tr });
                                     defined.set(s, (t and e) or single);
                                 }
                             }
@@ -767,6 +784,7 @@ where
 
                         for s in 0usize..slots.len() {
                             continue while not slots[s].*.promotable or not written[s].*;
+
                             -- A loop-local temporary needs no incoming value
                             -- or carried port. The recursive walk starts with
                             -- defined=false and rejects any load not dominated
@@ -775,6 +793,7 @@ where
                                 body_outer_read.set(s, false);
                                 continue;
                             }
+
                             -- A whole value wider than a scalar is represented by
                             -- an address into its producer's reusable storage.
                             -- Carrying that address across a backedge lets the
