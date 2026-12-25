@@ -253,14 +253,16 @@ where
 
     pub spec fn label_view(*self, label: LabelId) -> MemoryView = self.labels.at_view(label.index());
 
+    pub spec fn mutate_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
+        modify(self, A.as(Allocator).alloc_state_view(allocator))
+            and read(.heap)
+            and write(.heap)
+            and kill(killed, .heap)
+            and system();
+
     pub fn clear(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.entries_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc, self.entries_view()),
     {
         self.labels.clear();
         self.fixups.clear();
@@ -286,12 +288,7 @@ where
 
     pub fn try_alloc_label(*self) -> ![AllocErr, X86EncodeErr] LabelId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.labels_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc, self.labels_view()),
     {
         let idx = self.labels.len();
         if idx >= 0x8000_0000usize {
@@ -304,24 +301,14 @@ where
 
     pub fn alloc_label(*self) -> !DecideAllocErr(alloc) !X86EncodeErr LabelId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.labels_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc, self.labels_view()),
     {
         deliver_domain_alloc<alloc>(X86EncodeErr, self.try_alloc_label())
     }
 
     pub fn bind_label(*self, label: LabelId, offset: CodeOffset) -> !X86EncodeErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.label_view(label), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc, self.label_view(label)),
     {
         let idx = label.index();
         if idx >= self.labels.len() {
@@ -343,12 +330,7 @@ where
         .branch: ?BranchKind = null,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.fixups_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc, self.fixups_view()),
     {
         if label.index() >= self.labels.len() {
             return error X86EncodeErr.InvalidLabel;
@@ -375,17 +357,10 @@ where
         .branch: ?BranchKind = null,
     ) -> !DecideAllocErr(alloc) !X86EncodeErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.fixups_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc, self.fixups_view()),
     {
-        deliver_domain_alloc<alloc>(
-            X86EncodeErr,
-            self.try_add_fixup(label, patch_off, next_ip_off, kind, .branch = branch),
-        )
+        deliver_domain_alloc<
+            alloc>(X86EncodeErr, self.try_add_fixup(label, patch_off, next_ip_off, kind, .branch = branch))
     }
 
     pub fn try_add_reloc(
@@ -396,12 +371,7 @@ where
         addend: i32,
     ) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.relocs_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc, self.relocs_view()),
     {
         self
             .relocs
@@ -417,19 +387,9 @@ where
             )!;
     }
 
-    pub fn try_add_section_reloc(
-        *self,
-        offset: u32,
-        kind: RelocKind,
-        addend: i32,
-    ) -> !AllocErr void
+    pub fn try_add_section_reloc(*self, offset: u32, kind: RelocKind, addend: i32) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.relocs_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc, self.relocs_view()),
     {
         self
             .relocs
@@ -453,12 +413,7 @@ where
         addend: i32,
     ) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.relocs_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc, self.relocs_view()),
     {
         deliver_alloc<alloc>(self.try_add_reloc(offset, symbol, kind, addend))
     }

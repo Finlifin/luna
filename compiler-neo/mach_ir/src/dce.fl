@@ -294,11 +294,7 @@ pub fn eliminate_dead_mach_insts(func: *MachFunc<.A = A, .allocator = alloc>) ->
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and read(alloc)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and read(alloc),
 {
     return 0u32 while not func.ssa_valid.*
         or func.edits.len() > 0usize
@@ -391,10 +387,7 @@ fn prune_noop_edits(func: *MachFunc<.A = A, .allocator = alloc>) -> u32
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     let n = func.edits.len();
     var w = 0usize;
@@ -421,10 +414,7 @@ fn prune_noop_edge_copies(func: *MachFunc<.A = A, .allocator = alloc>) -> u32
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     let n = func.edge_copies.len();
     var w = 0usize;
@@ -508,23 +498,12 @@ where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(
-            func,
-            A.as(Allocator).alloc_state_view(alloc),
-            reg_slot,
-            reg_cls,
-            reg_preg,
-            candidate_stores,
-            forwarded_slots,
-            .heap,
-        )
+        func.mutate_outcomes(alloc)
+            and modify(reg_slot, reg_cls, reg_preg, candidate_stores, forwarded_slots)
             and kill(
-                func.state_view(),
                 candidate_stores.sub_view(0usize, candidate_stores.length()),
                 forwarded_slots.sub_view(0usize, forwarded_slots.length()),
-                .heap,
-            )
-            and system(),
+            ),
 {
     var ed = func.edits.get(ei).unwrap();
     return false while ed.src == ed.dst;
@@ -631,11 +610,7 @@ fn forward_spill_edits(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        read(index)
-            and modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and read(index),
 {
     let count = func.spill_slot_count();
     let n_edits = func.edits.len();
@@ -846,11 +821,7 @@ pub fn elide_redundant_post_ra_moves(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and read(alloc)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and read(alloc),
 {
     var total_removed = prune_noop_edits(func) + prune_noop_edge_copies(func);
     let n_blocks = func.block_count();

@@ -18,276 +18,187 @@ where
     -- Bit Manipulation: POPCNT, LZCNT, TZCNT, BMI1, BMI2
     -- =========================================================================
     fn try_f3_0f_rr64(*self, opcode: u8, dst: Gpr64, src: Gpr64) -> !AllocErr void {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(opcode), src, dst, .prefix = LegacyPrefix.pf3),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(opcode), src, dst, .prefix = LegacyPrefix.pf3),
+            )
     }
 
     fn try_f3_0f_rr32(*self, opcode: u8, dst: Gpr64, src: Gpr64) -> !AllocErr void {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(opcode), src, dst, .prefix = LegacyPrefix.pf3),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(opcode), src, dst, .prefix = LegacyPrefix.pf3),
+            )
     }
 
     fn try_0f_rr64(*self, opcode: u8, dst: Gpr64, src: Gpr64) -> !AllocErr void {
-        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(opcode), src, dst))
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(opcode), src, dst),
+            )
     }
 
     fn try_0f_rr32(*self, opcode: u8, dst: Gpr64, src: Gpr64) -> !AllocErr void {
-        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(opcode), src, dst))
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(opcode), src, dst),
+            )
     }
 
     pub fn try_bsf_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_0f_rr64(0xBCu8, dst, src)
     }
 
     pub fn try_bsf_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_0f_rr32(0xBCu8, dst, src)
     }
 
     pub fn try_bsr_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_0f_rr64(0xBDu8, dst, src)
     }
 
     pub fn try_bsr_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_0f_rr32(0xBDu8, dst, src)
     }
 
     pub fn try_popcnt_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_f3_0f_rr32(0xB8u8, dst, src)
     }
 
     pub fn popcnt_rr32(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_popcnt_rr32(dst, src))
     }
 
     pub fn try_lzcnt_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_f3_0f_rr32(0xBDu8, dst, src)
     }
 
     pub fn lzcnt_rr32(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_lzcnt_rr32(dst, src))
     }
 
     pub fn try_tzcnt_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_f3_0f_rr32(0xBCu8, dst, src)
     }
 
     pub fn tzcnt_rr32(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_tzcnt_rr32(dst, src))
     }
 
     pub fn try_popcnt_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_f3_0f_rr64(0xB8u8, dst, src)
     }
 
     pub fn popcnt_rr64(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_popcnt_rr64(dst, src))
     }
 
     pub fn try_lzcnt_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_f3_0f_rr64(0xBDu8, dst, src)
     }
 
     pub fn lzcnt_rr64(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_lzcnt_rr64(dst, src))
     }
 
     pub fn try_tzcnt_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_f3_0f_rr64(0xBCu8, dst, src)
     }
 
     pub fn tzcnt_rr64(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_tzcnt_rr64(dst, src))
     }
 
     fn try_bmi1_unary64(*self, ext: BitVec<3>, dst: Gpr64, src: Gpr64) -> !AllocErr void {
-        self.try_emit_vex_unchecked(
-            VexInst {
-                map: VexMap.map_0f38,
-                pp: VexPp.none,
-                len: VexLen.l128,
-                w: 1,
-                r_ext: 0,
-                vvvv: dst'bitvec[0..4],
-                opcode: 0xF3u8,
-                payload: EncodedMem.reg_reg(ext, src.low3(), src.hi1()),
-            },
-        )
+        self
+            .try_emit_vex_unchecked(
+                VexInst {
+                    map: VexMap.map_0f38,
+                    pp: VexPp.none,
+                    len: VexLen.l128,
+                    w: 1,
+                    r_ext: 0,
+                    vvvv: dst'bitvec[0..4],
+                    opcode: 0xF3u8,
+                    payload: EncodedMem.reg_reg(ext, src.low3(), src.hi1()),
+                },
+            )
     }
 
     pub fn try_blsr_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_bmi1_unary64(1, dst, src)
     }
 
     pub fn blsr_rr64(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_blsr_rr64(dst, src))
     }
 
     pub fn try_blsi_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_bmi1_unary64(3, dst, src)
     }
 
     pub fn blsi_rr64(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_blsi_rr64(dst, src))
     }
@@ -300,41 +211,32 @@ where
         vvvv_reg: Gpr64,
         rm_reg: Gpr64,
     ) -> !AllocErr void {
-        self.try_emit_vex_unchecked(
-            VexInst {
-                map: VexMap.map_0f38,
-                pp: pp,
-                len: VexLen.l128,
-                w: 1,
-                r_ext: reg_dst.hi1(),
-                vvvv: vvvv_reg'bitvec[0..4],
-                opcode: opcode,
-                payload: EncodedMem.reg_reg(reg_dst.low3(), rm_reg.low3(), rm_reg.hi1()),
-            },
-        )
+        self
+            .try_emit_vex_unchecked(
+                VexInst {
+                    map: VexMap.map_0f38,
+                    pp: pp,
+                    len: VexLen.l128,
+                    w: 1,
+                    r_ext: reg_dst.hi1(),
+                    vvvv: vvvv_reg'bitvec[0..4],
+                    opcode: opcode,
+                    payload: EncodedMem.reg_reg(reg_dst.low3(), rm_reg.low3(), rm_reg.hi1()),
+                },
+            )
     }
 
     {- BMI1 `ANDN dst, src1, src2`: `dst = (~src1) & src2` (VEX.LZ.0F38.W1 F2 /r). -}
     pub fn try_andn_rrr64(*self, dst: Gpr64, src1: Gpr64, src2: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_bmi2_rrr64(VexPp.none, 0xF2u8, dst, src1, src2)
     }
 
     pub fn andn_rrr64(*self, dst: Gpr64, src1: Gpr64, src2: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_andn_rrr64(dst, src1, src2))
     }
@@ -342,168 +244,98 @@ where
     {- BMI1 `BEXTR dst, src, ctrl`: extract `ctrl[15:8]` bits from `src` starting at `ctrl[7:0]` (VEX.LZ.0F38.W1 F7 /r). -}
     pub fn try_bextr_rrr64(*self, dst: Gpr64, src: Gpr64, ctrl: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_bmi2_rrr64(VexPp.none, 0xF7u8, dst, ctrl, src)
     }
 
     pub fn bextr_rrr64(*self, dst: Gpr64, src: Gpr64, ctrl: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_bextr_rrr64(dst, src, ctrl))
     }
 
     pub fn try_pext_rrr64(*self, dst: Gpr64, src: Gpr64, mask: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_bmi2_rrr64(VexPp.pf3, 0xF5u8, dst, src, mask)
     }
 
     pub fn pext_rrr64(*self, dst: Gpr64, src: Gpr64, mask: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_pext_rrr64(dst, src, mask))
     }
 
     pub fn try_pdep_rrr64(*self, dst: Gpr64, src: Gpr64, mask: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_bmi2_rrr64(VexPp.pf2, 0xF5u8, dst, src, mask)
     }
 
     pub fn pdep_rrr64(*self, dst: Gpr64, src: Gpr64, mask: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_pdep_rrr64(dst, src, mask))
     }
 
     pub fn try_bzhi_rrr64(*self, dst: Gpr64, src: Gpr64, index: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_bmi2_rrr64(VexPp.none, 0xF5u8, dst, index, src)
     }
 
     pub fn bzhi_rrr64(*self, dst: Gpr64, src: Gpr64, index: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_bzhi_rrr64(dst, src, index))
     }
 
     pub fn try_shlx_rrr64(*self, dst: Gpr64, src: Gpr64, count: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_bmi2_rrr64(VexPp.p66, 0xF7u8, dst, count, src)
     }
 
     pub fn shlx_rrr64(*self, dst: Gpr64, src: Gpr64, count: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_shlx_rrr64(dst, src, count))
     }
 
     pub fn try_shrx_rrr64(*self, dst: Gpr64, src: Gpr64, count: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_bmi2_rrr64(VexPp.pf2, 0xF7u8, dst, count, src)
     }
 
     pub fn shrx_rrr64(*self, dst: Gpr64, src: Gpr64, count: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_shrx_rrr64(dst, src, count))
     }
 
     pub fn try_sarx_rrr64(*self, dst: Gpr64, src: Gpr64, count: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_bmi2_rrr64(VexPp.pf3, 0xF7u8, dst, count, src)
     }
 
     pub fn sarx_rrr64(*self, dst: Gpr64, src: Gpr64, count: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_sarx_rrr64(dst, src, count))
     }

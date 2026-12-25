@@ -19,142 +19,98 @@ where
 {
     pub fn try_mov_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_alu_rr(true, 0x89u8, dst, src)
     }
 
     pub fn mov_rr64(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_rr64(dst, src))
     }
 
     pub fn try_mov_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_alu_rr(false, 0x89u8, dst, src)
     }
 
     pub fn mov_rr32(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_rr32(dst, src))
     }
 
     pub fn try_mov_ri32(*self, dst: Gpr64, imm: u32) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_opcode_reg(
-                OpSize.b32,
-                OpcodeBytes.op1(0xB8u8 + dst.low3().as(u8)),
-                dst,
-                .imm = InstImm.imm32(imm),
-            ),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .gpr_opcode_reg(
+                        OpSize.b32,
+                        OpcodeBytes.op1(0xB8u8 + dst.low3().as(u8)),
+                        dst,
+                        .imm = InstImm.imm32(imm),
+                    ),
+            )
     }
 
     pub fn mov_ri32(*self, dst: Gpr64, imm: u32) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_ri32(dst, imm))
     }
 
     pub fn try_mov_ri64_sext32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_rm_ext(
-                OpSize.b64,
-                OpcodeBytes.op1(0xC7u8),
-                0,
-                dst,
-                .imm = InstImm.imm32(imm'bitvec.as(u32)),
-            ),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .gpr_rm_ext(
+                        OpSize.b64,
+                        OpcodeBytes.op1(0xC7u8),
+                        0,
+                        dst,
+                        .imm = InstImm.imm32(imm'bitvec.as(u32)),
+                    ),
+            )
     }
 
     pub fn mov_ri64_sext32(*self, dst: Gpr64, imm: i32) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_ri64_sext32(dst, imm))
     }
 
     pub fn try_mov_ri64(*self, dst: Gpr64, imm: u64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_opcode_reg(
-                OpSize.b64,
-                OpcodeBytes.op1(0xB8u8 + dst.low3().as(u8)),
-                dst,
-                .imm = InstImm.imm64(imm),
-            ),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .gpr_opcode_reg(
+                        OpSize.b64,
+                        OpcodeBytes.op1(0xB8u8 + dst.low3().as(u8)),
+                        dst,
+                        .imm = InstImm.imm64(imm),
+                    ),
+            )
     }
 
     pub fn mov_ri64(*self, dst: Gpr64, imm: u64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_ri64(dst, imm))
     }
@@ -166,182 +122,142 @@ where
 
     pub fn try_mov_rm64(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_rm_op(true, 0x8Bu8, dst, src)
     }
 
     pub fn mov_rm64(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_rm64(dst, src))
     }
 
     pub fn try_mov_rm32(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_rm_op(false, 0x8Bu8, dst, src)
     }
 
     pub fn mov_rm32(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_rm32(dst, src))
     }
 
     pub fn try_mov_mi(*self, dst: MemAddr, imm: MemImm) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         -- C6/C7 /0 use ModRM.reg = 0 as opcode extension; width is encoded in `MemImm`.
         imm match {
-            .i8(v) => self.try_emit_legacy_unchecked(
-                LegacyInst.gpr_mem_ext(
-                    OpSize.b8,
-                    OpcodeBytes.op1(0xC6u8),
-                    0,
-                    dst,
-                    .imm = InstImm.imm8(v'bitvec.as(u8)),
-                ),
-            ),
-            .i16(v) => self.try_emit_legacy_unchecked(
-                LegacyInst.gpr_mem_ext(
-                    OpSize.b16,
-                    OpcodeBytes.op1(0xC7u8),
-                    0,
-                    dst,
-                    .imm = InstImm.imm16(v'bitvec.as(u16)),
-                ),
-            ),
-            .i32(v) => self.try_emit_legacy_unchecked(
-                LegacyInst.gpr_mem_ext(
-                    OpSize.b32,
-                    OpcodeBytes.op1(0xC7u8),
-                    0,
-                    dst,
-                    .imm = InstImm.imm32(v'bitvec.as(u32)),
-                ),
-            ),
-            .i64_sext32(v) => self.try_emit_legacy_unchecked(
-                LegacyInst.gpr_mem_ext(
-                    OpSize.b64,
-                    OpcodeBytes.op1(0xC7u8),
-                    0,
-                    dst,
-                    .imm = InstImm.imm32(v'bitvec.as(u32)),
-                ),
-            ),
+            .i8(
+                v,
+            ) =>
+                self
+                    .try_emit_legacy_unchecked(
+                        LegacyInst
+                            .gpr_mem_ext(
+                                OpSize.b8,
+                                OpcodeBytes.op1(0xC6u8),
+                                0,
+                                dst,
+                                .imm = InstImm.imm8(v'bitvec.as(u8)),
+                            ),
+                    ),
+            .i16(
+                v,
+            ) =>
+                self
+                    .try_emit_legacy_unchecked(
+                        LegacyInst
+                            .gpr_mem_ext(
+                                OpSize.b16,
+                                OpcodeBytes.op1(0xC7u8),
+                                0,
+                                dst,
+                                .imm = InstImm.imm16(v'bitvec.as(u16)),
+                            ),
+                    ),
+            .i32(
+                v,
+            ) =>
+                self
+                    .try_emit_legacy_unchecked(
+                        LegacyInst
+                            .gpr_mem_ext(
+                                OpSize.b32,
+                                OpcodeBytes.op1(0xC7u8),
+                                0,
+                                dst,
+                                .imm = InstImm.imm32(v'bitvec.as(u32)),
+                            ),
+                    ),
+            .i64_sext32(
+                v,
+            ) =>
+                self
+                    .try_emit_legacy_unchecked(
+                        LegacyInst
+                            .gpr_mem_ext(
+                                OpSize.b64,
+                                OpcodeBytes.op1(0xC7u8),
+                                0,
+                                dst,
+                                .imm = InstImm.imm32(v'bitvec.as(u32)),
+                            ),
+                    ),
         }
     }
 
     pub fn mov_mi(*self, dst: MemAddr, imm: MemImm) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_mi(dst, imm))
     }
 
     pub fn try_mov_mr64(*self, dst: MemAddr, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_rm_op(true, 0x89u8, src, dst)
     }
 
     pub fn mov_mr64(*self, dst: MemAddr, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_mr64(dst, src))
     }
 
     pub fn try_mov_mr32(*self, dst: MemAddr, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_rm_op(false, 0x89u8, src, dst)
     }
 
     pub fn mov_mr32(*self, dst: MemAddr, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_mr32(dst, src))
     }
 
     pub fn try_mov_mr8(*self, dst: MemAddr, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(OpSize.b8, OpcodeBytes.op1(0x88u8), src, dst))
     }
 
     pub fn mov_mr8(*self, dst: MemAddr, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_mr8(dst, src))
     }
@@ -349,60 +265,35 @@ where
     -- Intel SDM: `66 [REX] 89 /r` (`MOV r/m16, r16`). `LegacyInst` enforces `66 -> REX -> Opcode`.
     pub fn try_mov_mr16(*self, dst: MemAddr, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(OpSize.b16, OpcodeBytes.op1(0x89u8), src, dst))
     }
 
     pub fn mov_mr16(*self, dst: MemAddr, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_mov_mr16(dst, src))
     }
 
     pub fn try_lea(*self, dst: Gpr64, addr: MemAddr) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_rm_op(true, 0x8Du8, dst, addr)
     }
 
     pub fn try_lea32(*self, dst: Gpr64, addr: MemAddr) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_rm_op(false, 0x8Du8, dst, addr)
     }
 
     pub fn lea(*self, dst: Gpr64, addr: MemAddr) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_lea(dst, addr))
     }
@@ -415,27 +306,15 @@ where
         addend: i32,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.fixups_labels_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_fixup_outcomes(alloc),
     {
-        let reloc_addend? = addend.checked_sub(4i32) else {
-            return error X86EncodeErr.RelocAddendOverflow;
-        }
+        let reloc_addend? = addend.checked_sub(4i32) else { return error X86EncodeErr.RelocAddendOverflow; }
         let start = self.cur_offset_u32()!;
         let patch_off = start + 3u32;
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op1(0x8Du8), dst, MemAddr.rip(0i32)),
-        )!;
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op1(0x8Du8), dst, MemAddr.rip(0i32)),
+            )!;
         self.fixups.try_add_reloc(patch_off, symbol, RelocKind.pc32, reloc_addend)!;
     }
 
@@ -446,18 +325,7 @@ where
         addend: i32,
     ) -> !DecideAllocErr(alloc) !X86EncodeErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.fixups_labels_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_fixup_outcomes(alloc),
     {
         deliver_domain_alloc<alloc>(X86EncodeErr, self.try_lea_rip_sym(dst, symbol, addend))
     }
@@ -465,114 +333,66 @@ where
     {- RIP-relative `lea dst, [rip + label]` (7 bytes, intra-function `FixupKind.rel32`, zero external relocs). -}
     pub fn try_lea_rip_label(*self, dst: Gpr64, label: LabelId) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.fixups_labels_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_fixup_outcomes(alloc),
     {
         let start = self.cur_offset_u32()!;
         let patch_off = start + 3u32;
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op1(0x8Du8), dst, MemAddr.rip(0i32)),
-        )!;
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op1(0x8Du8), dst, MemAddr.rip(0i32)),
+            )!;
         let next_ip = self.cur_offset_u32()!;
         self.fixups.try_add_fixup(label, patch_off, next_ip, FixupKind.rel32)!;
     }
 
     pub fn lea_rip_label(*self, dst: Gpr64, label: LabelId) -> !DecideAllocErr(alloc) !X86EncodeErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.fixups_labels_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_fixup_outcomes(alloc),
     {
         deliver_domain_alloc<alloc>(X86EncodeErr, self.try_lea_rip_label(dst, label))
     }
 
     pub fn try_movsxd_rr(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op1(0x63u8), src, dst))
     }
 
     pub fn movsxd_rr(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_movsxd_rr(dst, src))
     }
 
     pub fn try_movsxd_rm(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_rm_op(true, 0x63u8, dst, src)
     }
 
     pub fn movsxd_rm(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_movsxd_rm(dst, src))
     }
 
     pub fn try_movzx_r64_m8(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(OpSize.b32, OpcodeBytes.op2_0f(0xB6u8), dst, src))
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b32, OpcodeBytes.op2_0f(0xB6u8), dst, src),
+            )
     }
 
     pub fn movzx_r64_m8(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_movzx_r64_m8(dst, src))
     }
@@ -580,168 +400,111 @@ where
     -- Intel SDM: `[REX] 0F B7 /r` (`MOVZX r32, r/m16`, implicitly zero-extending bits 32..63).
     pub fn try_movzx_r64_m16(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(OpSize.b32, OpcodeBytes.op2_0f(0xB7u8), dst, src))
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b32, OpcodeBytes.op2_0f(0xB7u8), dst, src),
+            )
     }
 
     pub fn movzx_r64_m16(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_movzx_r64_m16(dst, src))
     }
 
     pub fn xchg_rr64(*self, a: Gpr64, b: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_alu_rr(true, 0x87u8, a, b))
     }
 
     fn try_stack_r(*self, base_op: u8, reg: Gpr64) -> !AllocErr void {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_opcode_reg(OpSize.b32, OpcodeBytes.op1(base_op + reg.low3().as(u8)), reg),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_opcode_reg(OpSize.b32, OpcodeBytes.op1(base_op + reg.low3().as(u8)), reg),
+            )
     }
 
     pub fn try_movzx_r32_r8(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(0xB6u8), src, dst, .rm_is_byte_reg = true),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(0xB6u8), src, dst, .rm_is_byte_reg = true),
+            )
     }
 
     pub fn movzx_r32_r8(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_movzx_r32_r8(dst, src))
     }
 
     pub fn try_push_r(*self, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_stack_r(0x50u8, reg)
     }
 
     pub fn push_r(*self, reg: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_push_r(reg))
     }
 
     pub fn try_pop_r(*self, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_stack_r(0x58u8, reg)
     }
 
     pub fn pop_r(*self, reg: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_pop_r(reg))
     }
 
     pub fn try_cmovcc_rr64(*self, cc: CondCode, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(0x40u8 + cc.raw_u8()), src, dst),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(0x40u8 + cc.raw_u8()), src, dst),
+            )
     }
 
     pub fn cmovcc_rr64(*self, cc: CondCode, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_cmovcc_rr64(cc, dst, src))
     }
 
     pub fn try_setcc_r8(*self, cc: CondCode, dst: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_rm_ext(OpSize.b8, OpcodeBytes.op2_0f(0x90u8 + cc.raw_u8()), 0, dst),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_ext(OpSize.b8, OpcodeBytes.op2_0f(0x90u8 + cc.raw_u8()), 0, dst),
+            )
     }
 
     pub fn setcc_r8(*self, cc: CondCode, dst: Gpr64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_setcc_r8(cc, dst))
     }
@@ -753,53 +516,41 @@ where
     -- Intel SDM: `[REX] 0F B6 /r` (`MOVZX r32, r8`, zero-extends to 64 bits).
     pub fn try_movzx_r64_r8(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(0xB6u8), src, dst, .rm_is_byte_reg = true),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(0xB6u8), src, dst, .rm_is_byte_reg = true),
+            )
     }
 
     -- Intel SDM: `[REX] 0F B7 /r` (`MOVZX r32, r16`, zero-extends to 64 bits).
     pub fn try_movzx_r64_r16(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(0xB7u8), src, dst))
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(0xB7u8), src, dst),
+            )
     }
 
     -- Intel SDM: `REX.W 0F BE /r` (`MOVSX r64, m8`).
     pub fn try_movsx_r64_m8(*self, dst: Gpr64, src: MemAddr) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op2_0f(0xBEu8), dst, src))
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op2_0f(0xBEu8), dst, src),
+            )
     }
 
     -- Intel SDM: `F3 90` (`PAUSE`).
     pub fn try_pause(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0x90u8), .prefix = LegacyPrefix.pf3))
     }
@@ -815,55 +566,39 @@ where
     -- Intel SDM: `0F AE F0` (`MFENCE`).
     pub fn try_mfence(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.bare(OpcodeBytes.op2_0f(0xAEu8), .imm = InstImm.imm8(0xF0u8)),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.bare(OpcodeBytes.op2_0f(0xAEu8), .imm = InstImm.imm8(0xF0u8)),
+            )
     }
 
     -- Intel SDM: `[REX] 0F 18 /ext` (`PREFETCHNTA=/0`, `PREFETCHT0=/1`, `PREFETCHT1=/2`).
     fn try_prefetch_m(*self, ext: BitVec<3>, addr: MemAddr) -> !AllocErr void {
-        self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_ext(OpSize.b32, OpcodeBytes.op2_0f(0x18u8), ext, addr))
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_ext(OpSize.b32, OpcodeBytes.op2_0f(0x18u8), ext, addr),
+            )
     }
 
     pub fn try_prefetchnta(*self, addr: MemAddr) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_prefetch_m(0, addr)
     }
 
     pub fn try_prefetcht0(*self, addr: MemAddr) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_prefetch_m(1, addr)
     }
 
     pub fn try_prefetcht1(*self, addr: MemAddr) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_prefetch_m(2, addr)
     }
@@ -871,48 +606,28 @@ where
     -- Intel SDM: `XCHG r/m{8,16,32,64}, r{8,16,32,64}` (implicitly LOCK-asserted on memory operand!).
     pub fn try_xchg_mr64(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op1(0x87u8), reg, dst))
     }
 
     pub fn try_xchg_mr32(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(OpSize.b32, OpcodeBytes.op1(0x87u8), reg, dst))
     }
 
     pub fn try_xchg_mr16(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(OpSize.b16, OpcodeBytes.op1(0x87u8), reg, dst))
     }
 
     pub fn try_xchg_mr8(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(OpSize.b8, OpcodeBytes.op1(0x86u8), reg, dst))
     }
@@ -920,114 +635,82 @@ where
     -- Intel SDM: `F0 [66] [REX] 0F {B0|B1} /r` (`LOCK CMPXCHG r/m, r`, implicit `rax/eax/ax/al`).
     pub fn try_lock_cmpxchg_mr64(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op2_0f(0xB1u8), reg, dst, .lock = true),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op2_0f(0xB1u8), reg, dst, .lock = true),
+            )
     }
 
     pub fn try_lock_cmpxchg_mr32(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_mem_r(OpSize.b32, OpcodeBytes.op2_0f(0xB1u8), reg, dst, .lock = true),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b32, OpcodeBytes.op2_0f(0xB1u8), reg, dst, .lock = true),
+            )
     }
 
     pub fn try_lock_cmpxchg_mr16(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_mem_r(OpSize.b16, OpcodeBytes.op2_0f(0xB1u8), reg, dst, .lock = true),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b16, OpcodeBytes.op2_0f(0xB1u8), reg, dst, .lock = true),
+            )
     }
 
     pub fn try_lock_cmpxchg_mr8(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_mem_r(OpSize.b8, OpcodeBytes.op2_0f(0xB0u8), reg, dst, .lock = true),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b8, OpcodeBytes.op2_0f(0xB0u8), reg, dst, .lock = true),
+            )
     }
 
     -- Intel SDM: `F0 [66] [REX] 0F {C0|C1} /r` (`LOCK XADD r/m, r`, old value returned in `reg`).
     pub fn try_lock_xadd_mr64(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op2_0f(0xC1u8), reg, dst, .lock = true),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b64, OpcodeBytes.op2_0f(0xC1u8), reg, dst, .lock = true),
+            )
     }
 
     pub fn try_lock_xadd_mr32(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_mem_r(OpSize.b32, OpcodeBytes.op2_0f(0xC1u8), reg, dst, .lock = true),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b32, OpcodeBytes.op2_0f(0xC1u8), reg, dst, .lock = true),
+            )
     }
 
     pub fn try_lock_xadd_mr16(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_mem_r(OpSize.b16, OpcodeBytes.op2_0f(0xC1u8), reg, dst, .lock = true),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b16, OpcodeBytes.op2_0f(0xC1u8), reg, dst, .lock = true),
+            )
     }
 
     pub fn try_lock_xadd_mr8(*self, dst: MemAddr, reg: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.gpr_mem_r(OpSize.b8, OpcodeBytes.op2_0f(0xC0u8), reg, dst, .lock = true),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst.gpr_mem_r(OpSize.b8, OpcodeBytes.op2_0f(0xC0u8), reg, dst, .lock = true),
+            )
     }
 }

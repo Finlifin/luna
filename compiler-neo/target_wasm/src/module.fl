@@ -285,6 +285,13 @@ where
 
     pub spec fn codes_view(*self) -> MemoryView = self.codes.buffer();
 
+    pub spec fn build_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
+        modify(self, A.as(Allocator).alloc_state_view(allocator))
+            and read(.heap)
+            and write(.heap)
+            and kill(killed, .heap)
+            and system();
+
     pub fn new() -> Self {
         Self {
             val_types: Vec<ValType, .A = A, .allocator = alloc>.new(),
@@ -426,11 +433,8 @@ where
     ) -> ![AllocErr, WasmErr] WasmTypeId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(params, results, .heap)
-                and write(.heap)
-                and kill(self.val_types_view(), self.types_view(), .heap)
-                and system(),
+            self.build_outcomes(alloc, union_view(self.val_types_view(), self.types_view()))
+                and read(params, results),
     {
         let idx = self.types.len();
         let id? = WasmTypeId.from_index(idx) else { return error WasmErr.ModuleTooLarge; }
@@ -447,11 +451,8 @@ where
     ) -> !DecideAllocErr(alloc) !WasmErr WasmTypeId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(params, results, .heap)
-                and write(.heap)
-                and kill(self.val_types_view(), self.types_view(), .heap)
-                and system(),
+            self.build_outcomes(alloc, union_view(self.val_types_view(), self.types_view()))
+                and read(params, results),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_type(params, results))
     }
@@ -470,11 +471,8 @@ where
     ) -> ![AllocErr, WasmErr] void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(module_name, field_name, .heap)
-                and write(.heap)
-                and kill(self.str_bytes_view(), self.imports_view(), .heap)
-                and system(),
+            self.build_outcomes(alloc, union_view(self.str_bytes_view(), self.imports_view()))
+                and read(module_name, field_name),
     {
         desc match {
             .func(tid) => {
@@ -522,11 +520,8 @@ where
     ) -> !DecideAllocErr(alloc) !WasmErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(module_name, field_name, .heap)
-                and write(.heap)
-                and kill(self.str_bytes_view(), self.imports_view(), .heap)
-                and system(),
+            self.build_outcomes(alloc, union_view(self.str_bytes_view(), self.imports_view()))
+                and read(module_name, field_name),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_import(module_name, field_name, desc))
     }
@@ -537,12 +532,7 @@ where
         body: WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] WasmFuncId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.func_type_indices.buffer(), self.codes_view(), .heap)
-                and system(),
+        outcomes self.build_outcomes(alloc, union_view(self.func_type_indices.buffer(), self.codes_view())),
     {
         let ft? = self.types.get(type_id.index()) else { return error WasmErr.InvalidTypeIndex; }
         return error WasmErr.SignatureMismatch while body.param_count != ft.params.len();
@@ -562,24 +552,14 @@ where
         body: WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> !DecideAllocErr(alloc) !WasmErr WasmFuncId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.func_type_indices.buffer(), self.codes_view(), .heap)
-                and system(),
+        outcomes self.build_outcomes(alloc, union_view(self.func_type_indices.buffer(), self.codes_view())),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_func(type_id, body))
     }
 
     pub fn try_add_table(*self, elem_ty: RefType, limits: Limits) -> ![AllocErr, WasmErr] WasmTableId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.tables.buffer(), .heap)
-                and system(),
+        outcomes self.build_outcomes(alloc, self.tables.buffer()),
     {
         let total_idx = self.total_table_count();
         let id? = WasmTableId.from_index(total_idx) else { return error WasmErr.ModuleTooLarge; }
@@ -589,24 +569,14 @@ where
 
     pub fn add_table(*self, elem_ty: RefType, limits: Limits) -> !DecideAllocErr(alloc) !WasmErr WasmTableId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.tables.buffer(), .heap)
-                and system(),
+        outcomes self.build_outcomes(alloc, self.tables.buffer()),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_table(elem_ty, limits))
     }
 
     pub fn try_add_memory(*self, limits: MemoryLimits) -> ![AllocErr, WasmErr] WasmMemoryId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.memories.buffer(), .heap)
-                and system(),
+        outcomes self.build_outcomes(alloc, self.memories.buffer()),
     {
         let total_idx = self.total_memory_count();
         let id? = WasmMemoryId.from_index(total_idx) else { return error WasmErr.ModuleTooLarge; }
@@ -616,24 +586,14 @@ where
 
     pub fn add_memory(*self, limits: MemoryLimits) -> !DecideAllocErr(alloc) !WasmErr WasmMemoryId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.memories.buffer(), .heap)
-                and system(),
+        outcomes self.build_outcomes(alloc, self.memories.buffer()),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_memory(limits))
     }
 
     pub fn try_add_global(*self, mutable: bool, init: WasmGlobalInit) -> ![AllocErr, WasmErr] WasmGlobalId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.globals.buffer(), .heap)
-                and system(),
+        outcomes self.build_outcomes(alloc, self.globals.buffer()),
     {
         let total_idx = self.total_global_count();
         let id? = WasmGlobalId.from_index(total_idx) else { return error WasmErr.ModuleTooLarge; }
@@ -647,12 +607,7 @@ where
         init: WasmGlobalInit,
     ) -> !DecideAllocErr(alloc) !WasmErr WasmGlobalId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.globals.buffer(), .heap)
-                and system(),
+        outcomes self.build_outcomes(alloc, self.globals.buffer()),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_global(mutable, init))
     }
@@ -660,11 +615,8 @@ where
     pub fn try_add_export(*self, name: str, target: WasmExportTarget) -> ![AllocErr, WasmErr] void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(name, .heap)
-                and write(.heap)
-                and kill(self.str_bytes_view(), self.exports_view(), .heap)
-                and system(),
+            self.build_outcomes(alloc, union_view(self.str_bytes_view(), self.exports_view()))
+                and read(name),
     {
         target match {
             .func(
@@ -693,11 +645,8 @@ where
     pub fn add_export(*self, name: str, target: WasmExportTarget) -> !DecideAllocErr(alloc) !WasmErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(name, .heap)
-                and write(.heap)
-                and kill(self.str_bytes_view(), self.exports_view(), .heap)
-                and system(),
+            self.build_outcomes(alloc, union_view(self.str_bytes_view(), self.exports_view()))
+                and read(name),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_export(name, target))
     }
@@ -715,11 +664,8 @@ where
     ) -> ![AllocErr, WasmErr] void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(funcs, .heap)
-                and write(.heap)
-                and kill(self.elem_funcs.buffer(), self.elements.buffer(), .heap)
-                and system(),
+            self.build_outcomes(alloc, union_view(self.elem_funcs.buffer(), self.elements.buffer()))
+                and read(funcs),
     {
         return error WasmErr.InvalidTableIndex while table_id.index() >= self.total_table_count();
         let total_funcs = self.total_func_count();
@@ -750,11 +696,8 @@ where
     ) -> !DecideAllocErr(alloc) !WasmErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(funcs, .heap)
-                and write(.heap)
-                and kill(self.elem_funcs.buffer(), self.elements.buffer(), .heap)
-                and system(),
+            self.build_outcomes(alloc, union_view(self.elem_funcs.buffer(), self.elements.buffer()))
+                and read(funcs),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_element(table_id, offset_i32, funcs))
     }
@@ -767,11 +710,8 @@ where
     ) -> ![AllocErr, WasmErr] void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(bytes, .heap)
-                and write(.heap)
-                and kill(self.data_bytes_view(), self.data_segments.buffer(), .heap)
-                and system(),
+            self.build_outcomes(alloc, union_view(self.data_bytes_view(), self.data_segments.buffer()))
+                and read(bytes),
     {
         return error WasmErr.InvalidMemoryIndex while mem_id.index() >= self.total_memory_count();
         let slice = self.try_intern_data(bytes)!;
@@ -788,11 +728,8 @@ where
     ) -> !DecideAllocErr(alloc) !WasmErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(bytes, .heap)
-                and write(.heap)
-                and kill(self.data_bytes_view(), self.data_segments.buffer(), .heap)
-                and system(),
+            self.build_outcomes(alloc, union_view(self.data_bytes_view(), self.data_segments.buffer()))
+                and read(bytes),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_data(mem_id, offset_i32, bytes))
     }
@@ -800,16 +737,16 @@ where
     pub fn try_add_custom_section(*self, name: str, payload: Slice<u8>) -> ![AllocErr, WasmErr] void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(name, payload, .heap)
-                and write(.heap)
-                and kill(
-                    self.str_bytes_view(),
-                    self.data_bytes_view(),
-                    self.custom_sections.buffer(),
-                    .heap,
+            self
+                .build_outcomes(
+                    alloc,
+                    union_view(
+                        self.str_bytes_view(),
+                        self.data_bytes_view(),
+                        self.custom_sections.buffer(),
+                    ),
                 )
-                and system(),
+                and read(name, payload),
     {
         let name_slice = self.try_intern_bytes(str_as_bytes(name))!;
         let payload_slice = self.try_intern_data(payload)!;
@@ -819,16 +756,16 @@ where
     pub fn add_custom_section(*self, name: str, payload: Slice<u8>) -> !DecideAllocErr(alloc) !WasmErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(name, payload, .heap)
-                and write(.heap)
-                and kill(
-                    self.str_bytes_view(),
-                    self.data_bytes_view(),
-                    self.custom_sections.buffer(),
-                    .heap,
+            self
+                .build_outcomes(
+                    alloc,
+                    union_view(
+                        self.str_bytes_view(),
+                        self.data_bytes_view(),
+                        self.custom_sections.buffer(),
+                    ),
                 )
-                and system(),
+                and read(name, payload),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_custom_section(name, payload))
     }

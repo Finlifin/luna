@@ -10,8 +10,16 @@ use isel.X86MachOp;
 use isel_state.try_add_block_pred;
 use luna_base.{ExtraSlice, SymId}
 use luna_mach_ir.{
-    allocate_chordal, compute_rflags_live_out, verify_allocation, MachBlockId,
-    MachFunc, MachInstFlags, MachInstId, MachOperand, RegTargetConfig, VReg,
+    MachBlockId,
+    MachFunc,
+    MachInstFlags,
+    MachInstId,
+    MachOperand,
+    RegTargetConfig,
+    VReg,
+    allocate_chordal,
+    compute_rflags_live_out,
+    verify_allocation,
 }
 use regs.CondCode;
 use std.mem.{AllocErr, Allocator}
@@ -29,21 +37,27 @@ derive Clone, Copy for InvertedInput;
 -- comparing x with exactly 1, including for arbitrary integer values.
 fn inverted_input(
     func: *MachFunc<.A = A, .allocator = alloc>,
-    copy: MachInstId, flip: MachInstId, dst: VReg, uses: Slice<u32>,
-) -> ?InvertedInput
-where A :- Allocator, quote alloc: lift *A
-{
+    copy: MachInstId,
+    flip: MachInstId,
+    dst: VReg,
+    uses: Slice<u32>,
+) -> ?InvertedInput where A :- Allocator, quote alloc: lift *A {
     let mov = func.inst_row(copy).unwrap();
     let xor = func.inst_row(flip).unwrap();
     return null while mov.opcode != X86MachOp.mov_rr64.code()
         or xor.opcode != X86MachOp.xor_ri32.code()
-        or mov.flags.has_side_effect or xor.flags.has_side_effect;
+        or mov.flags.has_side_effect
+        or xor.flags.has_side_effect;
     let m = func.inst_operands(copy);
     let x = func.inst_operands(flip);
-    return null while m.len() != 2usize or x.len() != 3usize
-        or m[0usize].*.role != .def_vreg or m[1usize].*.role != .use_vreg
-        or x[0usize].*.role != .def_vreg or x[1usize].*.role != .tied_use_vreg
-        or x[2usize].*.role != .imm32 or x[2usize].*.payload != 1u32
+    return null while m.len() != 2usize
+        or x.len() != 3usize
+        or m[0usize].*.role != .def_vreg
+        or m[1usize].*.role != .use_vreg
+        or x[0usize].*.role != .def_vreg
+        or x[1usize].*.role != .tied_use_vreg
+        or x[2usize].*.role != .imm32
+        or x[2usize].*.payload != 1u32
         or x[0usize].*.as_vreg() != dst;
     let tmp = m[0usize].*.as_vreg().unwrap();
     return null while x[1usize].*.as_vreg() != tmp or uses[tmp.index()].* != 1u32;
@@ -64,12 +78,12 @@ derive Copy, Clone for ArmDecision;
 -- the join, which becomes the forwarding label for the false edge.
 fn try_thread_predicate_edges(
     func: *MachFunc<.A = A, .allocator = alloc>,
-    join: MachBlockId, taken: MachBlockId, fall: MachBlockId,
+    join: MachBlockId,
+    taken: MachBlockId,
+    fall: MachBlockId,
     take_zero: bool,
     uses: Slice<u32>,
-) -> ![AllocErr, X86CodegenErr] bool
-where A :- Allocator, quote alloc: lift *A
-{
+) -> ![AllocErr, X86CodegenErr] bool where A :- Allocator, quote alloc: lift *A {
     var b = func.blocks.get(join.index()).unwrap();
     var destination = func.blocks.get(taken.index()).unwrap();
     var actions = Vec<ArmDecision, .A = A, .allocator = alloc>.new();
@@ -79,7 +93,9 @@ where A :- Allocator, quote alloc: lift *A
         let pred = func.block_preds.get(pos).unwrap();
         return false while pred == join or pred == taken or pred == fall;
         let p = func.blocks.get(pred.index()).unwrap();
-        return false while p.succs.len() != 1u32 or p.edge_args.len() != 1u32 or p.insts.is_empty()
+        return false while p.succs.len() != 1u32
+            or p.edge_args.len() != 1u32
+            or p.insts.is_empty()
             or func.block_succs.get(p.succs.start_usize()) != join;
         let last = func.block_insts.get(p.insts.end_usize() - 1usize).unwrap();
         return false while func.inst_row(last).unwrap().opcode != X86MachOp.jmp.code()
@@ -88,23 +104,34 @@ where A :- Allocator, quote alloc: lift *A
         let id? = func.vreg_def_inst.get(value.index()).unwrap() else { return false; }
         let row = func.inst_row(id).unwrap();
         let ops = func.inst_operands(id);
-        return false while ops.len() != 2usize or ops[0usize].*.as_vreg() != value
+        return false while ops.len() != 2usize
+            or ops[0usize].*.as_vreg() != value
             or ops[1usize].*.role != .imm32;
         if row.opcode == X86MachOp.mov_ri32.code() {
             return false while ops[1usize].*.payload > 1u32;
             let redirect = take_zero == (ops[1usize].*.payload == 0u32);
             actions.try_push(if redirect { ArmDecision.taken } else { ArmDecision.fallthrough })!;
-            if redirect { moved += 1usize; }
+            if redirect {
+                moved += 1usize;
+            }
             continue;
         }
+
         -- Two arms have a dedicated rewrite below that can also
         -- cancel inversions and retain either forwarding direction.
-        return false while b.preds.len() <= 2u32 or row.opcode != X86MachOp.setcc_r8.code()
-            or not row.flags.uses_flags or row.flags.defs_flags or row.flags.has_side_effect
-            or row.flags.has_mem_read or row.flags.has_mem_write or row.flags.is_call
-            or row.flags.is_terminator or row.mem_chain != 0u16
+        return false while b.preds.len() <= 2u32
+            or row.opcode != X86MachOp.setcc_r8.code()
+            or not row.flags.uses_flags
+            or row.flags.defs_flags
+            or row.flags.has_side_effect
+            or row.flags.has_mem_read
+            or row.flags.has_mem_write
+            or row.flags.is_call
+            or row.flags.is_terminator
+            or row.mem_chain != 0u16
             or ops[0usize].* != MachOperand.def_reg(value, .gpr64)
-            or uses[value.index()].* != 1u32 or p.insts.len() < 3u32;
+            or uses[value.index()].* != 1u32
+            or p.insts.len() < 3u32;
         let end = p.insts.end_usize();
         return false while func.block_insts.get(end - 2usize) != id;
         let cmp = func.inst_row(func.block_insts.get(end - 3usize).unwrap()).unwrap();
@@ -116,14 +143,18 @@ where A :- Allocator, quote alloc: lift *A
         splits += 1usize;
         moved += 1usize;
     }
+
     -- Keep both successors reachable and preserve the fall edge's
     -- predecessor identity. The emitter resolves the forwarding block.
-    return false while moved == 0usize or (moved == actions.len() and splits == 0usize)
+    return false while moved == 0usize
+        or (moved == actions.len() and splits == 0usize)
         or func.block_succs.len() + 2usize * splits > u32.MAX.as(usize);
     let old = destination.preds;
     var matches_join = 0usize;
     for i in old.start_usize()..old.end_usize() {
-        if func.block_preds.get(i) == join { matches_join += 1usize; }
+        if func.block_preds.get(i) == join {
+            matches_join += 1usize;
+        }
     }
     return false while matches_join != 1usize;
     let start = func.block_preds.len();
@@ -133,7 +164,9 @@ where A :- Allocator, quote alloc: lift *A
     func.block_preds.try_reserve(total)!;
     for i in old.start_usize()..old.end_usize() {
         let pred = func.block_preds.get(i).unwrap();
-        if pred != join { func.block_preds.try_push(pred)!; }
+        if pred != join {
+            func.block_preds.try_push(pred)!;
+        }
     }
 
     var kept = 0usize;
@@ -151,9 +184,14 @@ where A :- Allocator, quote alloc: lift *A
         action match {
             .fallthrough => {},
             .taken => {
-                let jump = func.try_push_inst(
-                    X86MachOp.jmp.code(), [MachOperand.branch_target(taken)].as_slice(), .flags = flags,
-                )! { _ => return error X86CodegenErr.MachIrFailure, }
+                let jump = func
+                    .try_push_inst(
+                        X86MachOp.jmp.code(),
+                        [MachOperand.branch_target(taken)].as_slice(),
+                        .flags = flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
                 func.block_insts.set(p.insts.end_usize() - 1usize, jump);
                 func.block_succs.set(p.succs.start_usize(), taken);
                 func.block_preds.try_push(pred)!;
@@ -161,9 +199,15 @@ where A :- Allocator, quote alloc: lift *A
             .branch(cc) => {
                 var cond = flags;
                 cond.uses_flags = true;
-                let branch = func.try_push_inst(X86MachOp.jcc_cc.code(), [
-                    MachOperand.branch_target(taken), MachOperand.imm_i32(cc.raw_u8().as(i32)),
-                ].as_slice(), .flags = cond)! { _ => return error X86CodegenErr.MachIrFailure, }
+                let branch = func
+                    .try_push_inst(
+                        X86MachOp.jcc_cc.code(),
+                        [MachOperand.branch_target(taken), MachOperand.imm_i32(cc.raw_u8().as(i32))]
+                            .as_slice(),
+                        .flags = cond,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
                 let value = func.edge_args.get(p.edge_args.start_usize()).unwrap();
                 func.vreg_def_inst.set(value.index(), null);
                 func.block_insts.set(p.insts.end_usize() - 2usize, branch);
@@ -176,6 +220,7 @@ where A :- Allocator, quote alloc: lift *A
         p.edge_args = ExtraSlice.EMPTY;
         func.blocks.set(pred.index(), p);
     }
+
     -- Retain just the existing unconditional jump. Its target is already
     -- the second successor. The caller drops unused literal definitions.
     b.preds = b.preds.shrink_len(kept.as(u32));
@@ -195,21 +240,24 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     var changed = false;
-    return false while func.block_count() < 5usize or not func.ssa_valid.*
-        or not func.edits.is_empty() or not func.edge_copies.is_empty() or not func.vreg_assigned.is_empty();
+    return false while func.block_count() < 5usize
+        or not func.ssa_valid.*
+        or not func.edits.is_empty()
+        or not func.edge_copies.is_empty()
+        or not func.vreg_assigned.is_empty();
     var flags_out = Vec<bool>.new();
     var uses = Vec<u32, .A = A, .allocator = alloc>.new();
     for bi in 0usize..func.block_count() {
         let join = MachBlockId.from_index(bi).unwrap();
         var b = func.blocks.get(bi).unwrap();
-        continue while b.is_loop_header or b.params.len() != 1u32 or b.preds.len() < 2u32
-            or b.succs.len() != 2u32 or not b.edge_args.is_empty();
+        continue while b.is_loop_header
+            or b.params.len() != 1u32
+            or b.preds.len() < 2u32
+            or b.succs.len() != 2u32
+            or not b.edge_args.is_empty();
         let inverted = b.insts.len() == 5u32;
         continue while not inverted and b.insts.len() != 3u32;
         let arg = func.block_param_slice(join)[0usize].*;
@@ -229,16 +277,21 @@ where
         continue while operands[1usize].*.as_vreg() != tested;
         let taken = func.block_succ_slice(join)[0usize].*;
         let fall = func.block_succ_slice(join)[1usize].*;
-        continue while taken == fall or taken == join or fall == join
+        continue while taken == fall
+            or taken == join
+            or fall == join
             or func.inst_operands(branch)[0usize].*.as_block() != taken
             or func.inst_operands(jump)[0usize].*.as_block() != fall
-            or not func.block_param_slice(taken).is_empty() or not func.block_param_slice(fall).is_empty();
+            or not func.block_param_slice(taken).is_empty()
+            or not func.block_param_slice(fall).is_empty();
 
         -- Count only reachable instruction and edge operands. The backing
         -- stores can also contain older versions of patched blocks.
         if uses.is_empty() {
             uses.try_reserve(func.vreg_count())!;
-            for _ in 0usize..func.vreg_count() { uses.try_push(0u32)!; }
+            for _ in 0usize..func.vreg_count() {
+                uses.try_push(0u32)!;
+            }
             for k in 0usize..func.block_count() {
                 let id = MachBlockId.from_index(k).unwrap();
                 let ids = func.block_inst_slice(id);
@@ -261,17 +314,35 @@ where
         continue while uses.get(tested.index()).unwrap() != 2u32;
         var join_tmp: ?VReg = null;
         if inverted {
-            let input? = inverted_input(func, insts[0usize].*, insts[1usize].*, tested, uses.as_slice())
-                else { continue; }
+            let input? = inverted_input(
+                func,
+                insts[0usize].*,
+                insts[1usize].*,
+                tested,
+                uses.as_slice(),
+            ) else {
+                continue;
+            }
             continue while input.src != arg or uses.get(arg.index()).unwrap() != 1u32;
             join_tmp = input.tmp;
-        } else { continue while tested != arg; }
+        } else {
+            continue while tested != arg;
+        }
+
         -- Neither bypass may change flags observed by a successor.
-        if flags_out.is_empty() { flags_out = compute_rflags_live_out(func); }
+        if flags_out.is_empty() {
+            flags_out = compute_rflags_live_out(func);
+        }
         continue while flags_out.get(bi).unwrap();
-        let threaded = try_thread_predicate_edges(
-            func, join, taken, fall, (op == X86MachOp.jcc_z.code()) != inverted, uses.as_slice(),
-        )!;
+        let threaded =
+            try_thread_predicate_edges(
+                func,
+                join,
+                taken,
+                fall,
+                op == X86MachOp.jcc_z.code() != inverted,
+                uses.as_slice(),
+            )!;
         if threaded {
             if join_tmp is tmp? do {
                 func.vreg_def_inst.set(tmp.index(), null);
@@ -284,15 +355,23 @@ where
         for direction in 0usize..2usize {
             let constant = func.block_pred_slice(join)[direction].*;
             let dynamic = func.block_pred_slice(join)[1usize - direction].*;
-            continue while constant == dynamic or constant == join or dynamic == join
-                or constant == taken or constant == fall or dynamic == taken or dynamic == fall;
+            continue while constant == dynamic
+                or constant == join
+                or dynamic == join
+                or constant == taken
+                or constant == fall
+                or dynamic == taken
+                or dynamic == fall;
             var c = func.blocks.get(constant.index()).unwrap();
             var d = func.blocks.get(dynamic.index()).unwrap();
-            continue while c.succs.len() != 1u32 or d.succs.len() != 1u32
-                or c.edge_args.len() != 1u32 or d.edge_args.len() != 1u32
+            continue while c.succs.len() != 1u32
+                or d.succs.len() != 1u32
+                or c.edge_args.len() != 1u32
+                or d.edge_args.len() != 1u32
                 or func.block_succ_slice(constant)[0usize].* != join
                 or func.block_succ_slice(dynamic)[0usize].* != join
-                or d.insts.len() < 3u32 or c.insts.is_empty();
+                or d.insts.len() < 3u32
+                or c.insts.is_empty();
             let value = func.block_edge_args_for_succ(constant, 0usize)[0usize].*;
             let id? = func.vreg_def_inst.get(value.index()).unwrap() else { continue; }
             continue while func.inst_row(id).unwrap().opcode != X86MachOp.mov_ri32.code();
@@ -314,8 +393,9 @@ where
                 continue while not func.inst_row(cmp).unwrap().flags.defs_flags
                     or func.inst_row(set).unwrap().opcode != X86MachOp.setcc_r8.code()
                     or func.inst_operands(set)[0usize].*.as_vreg() != result;
-                let condition? = CondCode.from_u8(func.inst_operands(set)[1usize].*.payload.as(u8))
-                    else { continue; }
+                let condition? = CondCode.from_u8(func.inst_operands(set)[1usize].*.payload.as(u8)) else {
+                    continue;
+                }
                 cc = if compare_zero { condition.invert() } else { condition }
             }
             let keep_taken = compare_zero == (imm == 0u32);
@@ -336,17 +416,21 @@ where
             var flags = MachInstFlags.empty();
             flags.is_terminator = true;
             flags.uses_flags = true;
-            let fused = func.try_push_inst(
-                X86MachOp.jcc_cc.code(),
-                [MachOperand.branch_target(taken), MachOperand.imm_i32(cc.raw_u8().as(i32))].as_slice(),
-                .flags = flags,
-            )! {
+            let fused = func
+                .try_push_inst(
+                    X86MachOp.jcc_cc.code(),
+                    [MachOperand.branch_target(taken), MachOperand.imm_i32(cc.raw_u8().as(i32))].as_slice(),
+                    .flags = flags,
+                )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             flags.uses_flags = false;
-            let forward = func.try_push_inst(
-                X86MachOp.jmp.code(), [MachOperand.branch_target(keep)].as_slice(), .flags = flags,
-            )! {
+            let forward = func
+                .try_push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(keep)].as_slice(),
+                    .flags = flags,
+                )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             if input is inv? do {
@@ -354,16 +438,23 @@ where
                 -- with one in the original test width.
                 let immediate = if test_op == X86MachOp.test_rr32.code() {
                     X86MachOp.cmp_ri32_w32.code()
-                } else { X86MachOp.cmp_ri32.code() }
+                } else {
+                    X86MachOp.cmp_ri32.code()
+                }
                 let src = MachOperand.use_reg(inv.src, .gpr64);
-                let check = func.try_push_inst(
-                    if inverted { test_op } else { immediate },
-                    [src, if inverted { src } else { MachOperand.imm_i32(1i32) }].as_slice(),
-                    .flags = func.inst_row(test_id).unwrap().flags,
-                )! { _ => return error X86CodegenErr.MachIrFailure, }
+                let check = func
+                    .try_push_inst(
+                        if inverted { test_op } else { immediate },
+                        [src, if inverted { src } else { MachOperand.imm_i32(1i32) }].as_slice(),
+                        .flags = func.inst_row(test_id).unwrap().flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
                 func.block_insts.set(end - 3usize, check);
                 func.vreg_def_inst.set(inv.tmp.index(), null);
-                if inverted { uses.set(inv.src.index(), uses.get(inv.src.index()).unwrap() + 1u32); }
+                if inverted {
+                    uses.set(inv.src.index(), uses.get(inv.src.index()).unwrap() + 1u32);
+                }
             }
             if join_tmp is tmp? do {
                 func.vreg_def_inst.set(tmp.index(), null);
@@ -388,6 +479,7 @@ where
             func.blocks.set(constant.index(), c);
             func.blocks.set(bi, b);
             try_add_block_pred(func, keep, dynamic)!;
+
             -- The new cross-edge leaves the original series-parallel
             -- decomposition. Use CFG-based allocation for this function.
             func.spl_root.* = null;
@@ -402,16 +494,34 @@ fn append_inversion(f: *MachFunc, ids: *Vec<MachInstId>, src: VReg, dst: VReg) {
     let tmp = f.new_vreg(.gpr64).unwrap();
     var flags = MachInstFlags.empty();
     flags.is_copy = true;
-    ids.push(f.push_inst(X86MachOp.mov_rr64.code(), [
-        MachOperand.def_reg(tmp, .gpr64), MachOperand.use_reg(src, .gpr64),
-    ].as_slice(), .flags = flags).unwrap());
+    ids
+        .push(
+            f
+                .push_inst(
+                    X86MachOp.mov_rr64.code(),
+                    [MachOperand.def_reg(tmp, .gpr64), MachOperand.use_reg(src, .gpr64)].as_slice(),
+                    .flags = flags,
+                )
+                .unwrap(),
+        );
     flags.is_copy = false;
     flags.defs_flags = true;
     flags.is_two_addr = true;
-    ids.push(f.push_inst(X86MachOp.xor_ri32.code(), [
-        MachOperand.def_reg(dst, .gpr64), MachOperand.tied_use(tmp, .gpr64, 0u8),
-        MachOperand.imm_i32(1i32),
-    ].as_slice(), .flags = flags).unwrap());
+    ids
+        .push(
+            f
+                .push_inst(
+                    X86MachOp.xor_ri32.code(),
+                    [
+                        MachOperand.def_reg(dst, .gpr64),
+                        MachOperand.tied_use(tmp, .gpr64, 0u8),
+                        MachOperand.imm_i32(1i32),
+                    ]
+                        .as_slice(),
+                    .flags = flags,
+                )
+                .unwrap(),
+        );
 }
 
 test short_circuit_joins_preserve_extra_uses_and_branch_polarity {
@@ -434,17 +544,38 @@ test short_circuit_joins_preserve_extra_uses_and_branch_polarity {
         cmp_flags.defs_flags = true;
         var read_flags = MachInstFlags.empty();
         read_flags.uses_flags = true;
-        let literal = f.push_inst(X86MachOp.mov_ri32.code(),
-            [MachOperand.def_reg(value, .gpr64), MachOperand.imm_i32(1i32)].as_slice()).unwrap();
-        let cjump = f.push_inst(X86MachOp.jmp.code(),
-            [MachOperand.branch_target(join)].as_slice(), .flags = end).unwrap();
-        let cmp = f.push_inst(X86MachOp.cmp_ri32.code(),
-            [MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(10i32)].as_slice(), .flags = cmp_flags).unwrap();
-        let set = f.push_inst(X86MachOp.setcc_r8.code(),
-            [MachOperand.def_reg(result, .gpr64), MachOperand.imm_i32(CondCode.b.raw_u8().as(i32))].as_slice(),
-            .flags = read_flags).unwrap();
-        let djump = f.push_inst(X86MachOp.jmp.code(),
-            [MachOperand.branch_target(join)].as_slice(), .flags = end).unwrap();
+        let literal =
+            f
+                .push_inst(
+                    X86MachOp.mov_ri32.code(),
+                    [MachOperand.def_reg(value, .gpr64), MachOperand.imm_i32(1i32)].as_slice(),
+                )
+                .unwrap();
+        let cjump =
+            f
+                .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(), .flags = end)
+                .unwrap();
+        let cmp =
+            f
+                .push_inst(
+                    X86MachOp.cmp_ri32.code(),
+                    [MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(10i32)].as_slice(),
+                    .flags = cmp_flags,
+                )
+                .unwrap();
+        let set =
+            f
+                .push_inst(
+                    X86MachOp.setcc_r8.code(),
+                    [MachOperand.def_reg(result, .gpr64), MachOperand.imm_i32(CondCode.b.raw_u8().as(i32))]
+                        .as_slice(),
+                    .flags = read_flags,
+                )
+                .unwrap();
+        let djump =
+            f
+                .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(), .flags = end)
+                .unwrap();
         var dyn_ids = Vec<MachInstId>.new();
         var join_ids = Vec<MachInstId>.new();
         var tested = param;
@@ -459,40 +590,93 @@ test short_circuit_joins_preserve_extra_uses_and_branch_polarity {
             tested = f.new_vreg(.gpr64).unwrap();
             append_inversion(f.ref, join_ids.ref, param, tested);
         }
-        let check = f.push_inst(X86MachOp.test_rr64.code(),
-            [MachOperand.use_reg(tested, .gpr64), MachOperand.use_reg(tested, .gpr64)].as_slice(),
-            .flags = cmp_flags).unwrap();
+        let check =
+            f
+                .push_inst(
+                    X86MachOp.test_rr64.code(),
+                    [MachOperand.use_reg(tested, .gpr64), MachOperand.use_reg(tested, .gpr64)].as_slice(),
+                    .flags = cmp_flags,
+                )
+                .unwrap();
         let opcode = if mode == 1usize { X86MachOp.jcc_z } else { X86MachOp.jcc_nz }
-        let jump = f.push_inst(X86MachOp.jmp.code(),
-            [MachOperand.branch_target(no)].as_slice(), .flags = end).unwrap();
+        let jump =
+            f
+                .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(no)].as_slice(), .flags = end)
+                .unwrap();
         end.uses_flags = true;
-        let branch = f.push_inst(opcode.code(), [MachOperand.branch_target(yes)].as_slice(), .flags = end).unwrap();
+        let branch =
+            f.push_inst(opcode.code(), [MachOperand.branch_target(yes)].as_slice(), .flags = end).unwrap();
         let regs = Slice<VReg>.empty();
         let blocks = Slice<MachBlockId>.empty();
-        f.set_block_contents(constant, [literal, cjump].as_slice(), regs,
-            [join].as_slice(), blocks, [value].as_slice()).unwrap();
+        f
+            .set_block_contents(
+                constant,
+                [literal, cjump].as_slice(),
+                regs,
+                [join].as_slice(),
+                blocks,
+                [value].as_slice(),
+            )
+            .unwrap();
         join_ids.push(check);
         join_ids.push(branch);
         join_ids.push(jump);
-        f.set_block_contents(dynamic, dyn_ids.as_slice(), [x].as_slice(),
-            [join].as_slice(), blocks, [result].as_slice()).unwrap();
-        f.set_block_contents(join, join_ids.as_slice(), [param].as_slice(),
-            [yes, no].as_slice(), [constant, dynamic].as_slice(), regs).unwrap();
+        f
+            .set_block_contents(
+                dynamic,
+                dyn_ids.as_slice(),
+                [x].as_slice(),
+                [join].as_slice(),
+                blocks,
+                [result].as_slice(),
+            )
+            .unwrap();
+        f
+            .set_block_contents(
+                join,
+                join_ids.as_slice(),
+                [param].as_slice(),
+                [yes, no].as_slice(),
+                [constant, dynamic].as_slice(),
+                regs,
+            )
+            .unwrap();
         var tail = Vec<MachInstId>.new();
         if mode == 7usize {
-            tail.push(f.push_inst(X86MachOp.setcc_r8.code(),
-                [MachOperand.def_reg(f.new_vreg(.gpr64).unwrap(), .gpr64),
-                 MachOperand.imm_i32(CondCode.e.raw_u8().as(i32))].as_slice(), .flags = read_flags).unwrap());
+            tail
+                .push(
+                    f
+                        .push_inst(
+                            X86MachOp.setcc_r8.code(),
+                            [
+                                MachOperand.def_reg(f.new_vreg(.gpr64).unwrap(), .gpr64),
+                                MachOperand.imm_i32(CondCode.e.raw_u8().as(i32)),
+                            ]
+                                .as_slice(),
+                            .flags = read_flags,
+                        )
+                        .unwrap(),
+                );
         }
         if mode == 2usize or mode == 6usize {
             let extra = tested;
-            tail.push(f.push_inst(X86MachOp.test_rr64.code(),
-                [MachOperand.use_reg(extra, .gpr64), MachOperand.use_reg(extra, .gpr64)].as_slice(),
-                .flags = cmp_flags).unwrap());
+            tail
+                .push(
+                    f
+                        .push_inst(
+                            X86MachOp.test_rr64.code(),
+                            [MachOperand.use_reg(extra, .gpr64), MachOperand.use_reg(extra, .gpr64)]
+                                .as_slice(),
+                            .flags = cmp_flags,
+                        )
+                        .unwrap(),
+                );
         }
         f.set_block_contents(yes, tail.as_slice(), regs, blocks, [join].as_slice(), regs).unwrap();
         f.set_block_contents(no, Slice<MachInstId>.empty(), regs, blocks, [join].as_slice(), regs).unwrap();
-        let changed = try_thread_boolean_joins(f.ref)! { _ => std.panic.panic("threading failed"), }
+        let changed = try_thread_boolean_joins(f.ref)! {
+            _ => std.panic.panic("threading failed"),
+        }
         std.panic.assert_eq(changed, mode != 2usize and mode < 6usize);
         if not changed {
             std.panic.assert_eq(f.block_inst_slice(dynamic)[1usize].*, dyn_ids.get(1usize).unwrap());
@@ -540,23 +724,53 @@ test multiway_literal_joins_keep_effects_polarity_and_unrelated_predecessors {
         let edges = [0i32, 1i32, 0i32];
         for i in 0usize..arms.len() {
             let v = f.new_vreg(.gpr64).unwrap();
-            let marker = f.push_inst(X86MachOp.nop.code(), Slice<MachOperand>.empty(), .flags = side).unwrap();
+            let marker =
+                f.push_inst(X86MachOp.nop.code(), Slice<MachOperand>.empty(), .flags = side).unwrap();
             let imm = if mode == 3usize and i == 2usize { 2i32 } else { edges[i].* }
-            let val = f.push_inst(X86MachOp.mov_ri32.code(),
-                [MachOperand.def_reg(v, .gpr64), MachOperand.imm_i32(imm)].as_slice()).unwrap();
-            let jmp = f.push_inst(X86MachOp.jmp.code(),
-                [MachOperand.branch_target(join)].as_slice(), .flags = end).unwrap();
+            let val =
+                f
+                    .push_inst(
+                        X86MachOp.mov_ri32.code(),
+                        [MachOperand.def_reg(v, .gpr64), MachOperand.imm_i32(imm)].as_slice(),
+                    )
+                    .unwrap();
+            let jmp =
+                f
+                    .push_inst(
+                        X86MachOp.jmp.code(),
+                        [MachOperand.branch_target(join)].as_slice(),
+                        .flags = end,
+                    )
+                    .unwrap();
             if mode == 4usize and i == 2usize {
                 let dynamic = f.new_vreg(.gpr64).unwrap();
-                f.set_block_contents(arms[i].*, [marker, jmp].as_slice(), [dynamic].as_slice(),
-                    [join].as_slice(), blocks, [dynamic].as_slice()).unwrap();
+                f
+                    .set_block_contents(
+                        arms[i].*,
+                        [marker, jmp].as_slice(),
+                        [dynamic].as_slice(),
+                        [join].as_slice(),
+                        blocks,
+                        [dynamic].as_slice(),
+                    )
+                    .unwrap();
             } else {
-                f.set_block_contents(arms[i].*, [marker, val, jmp].as_slice(), regs,
-                    [join].as_slice(), blocks, [v].as_slice()).unwrap();
+                f
+                    .set_block_contents(
+                        arms[i].*,
+                        [marker, val, jmp].as_slice(),
+                        regs,
+                        [join].as_slice(),
+                        blocks,
+                        [v].as_slice(),
+                    )
+                    .unwrap();
             }
         }
-        let outside = f.push_inst(X86MachOp.jmp.code(),
-            [MachOperand.branch_target(yes)].as_slice(), .flags = end).unwrap();
+        let outside =
+            f
+                .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(yes)].as_slice(), .flags = end)
+                .unwrap();
         f.set_block_contents(other, [outside].as_slice(), regs, [yes].as_slice(), blocks, regs).unwrap();
         let mutates = mode == 2usize;
         var ids = Vec<MachInstId>.new();
@@ -572,24 +786,72 @@ test multiway_literal_joins_keep_effects_polarity_and_unrelated_predecessors {
         var flags = end;
         flags.uses_flags = true;
         let op = if mode == 1usize { X86MachOp.jcc_z } else { X86MachOp.jcc_nz }
-        ids.push(f.push_inst(op.code(), [MachOperand.branch_target(yes)].as_slice(), .flags = flags).unwrap());
-        ids.push(f.push_inst(X86MachOp.jmp.code(),
-            [MachOperand.branch_target(no)].as_slice(), .flags = end).unwrap());
-        f.set_block_contents(join, ids.as_slice(), [param].as_slice(), [yes, no].as_slice(),
-            arms.as_slice(), regs).unwrap();
+        ids
+            .push(
+                f
+                    .push_inst(op.code(), [MachOperand.branch_target(yes)].as_slice(), .flags = flags)
+                    .unwrap(),
+            );
+        ids
+            .push(
+                f
+                    .push_inst(
+                        X86MachOp.jmp.code(),
+                        [MachOperand.branch_target(no)].as_slice(),
+                        .flags = end,
+                    )
+                    .unwrap(),
+            );
+        f
+            .set_block_contents(
+                join,
+                ids.as_slice(),
+                [param].as_slice(),
+                [yes, no].as_slice(),
+                arms.as_slice(),
+                regs,
+            )
+            .unwrap();
         var tail = Vec<MachInstId>.new();
         if mode == 5usize {
-            tail.push(f.push_inst(X86MachOp.test_rr64.code(), [input, input].as_slice(), .flags = cmp).unwrap());
+            tail
+                .push(
+                    f
+                        .push_inst(X86MachOp.test_rr64.code(), [input, input].as_slice(), .flags = cmp)
+                        .unwrap(),
+                );
         }
         if mode == 6usize {
             flags.is_terminator = false;
-            tail.push(f.push_inst(X86MachOp.setcc_r8.code(),
-                [MachOperand.def_reg(f.new_vreg(.gpr64).unwrap(), .gpr64),
-                 MachOperand.imm_i32(CondCode.e.raw_u8().as(i32))].as_slice(), .flags = flags).unwrap());
+            tail
+                .push(
+                    f
+                        .push_inst(
+                            X86MachOp.setcc_r8.code(),
+                            [
+                                MachOperand.def_reg(f.new_vreg(.gpr64).unwrap(), .gpr64),
+                                MachOperand.imm_i32(CondCode.e.raw_u8().as(i32)),
+                            ]
+                                .as_slice(),
+                            .flags = flags,
+                        )
+                        .unwrap(),
+                );
         }
-        f.set_block_contents(yes, Slice<MachInstId>.empty(), regs, blocks, [other, join].as_slice(), regs).unwrap();
+        f
+            .set_block_contents(
+                yes,
+                Slice<MachInstId>.empty(),
+                regs,
+                blocks,
+                [other, join].as_slice(),
+                regs,
+            )
+            .unwrap();
         f.set_block_contents(no, tail.as_slice(), regs, blocks, [join].as_slice(), regs).unwrap();
-        let changed = try_thread_boolean_joins(f.ref)! { _ => std.panic.panic("threading failed"), }
+        let changed = try_thread_boolean_joins(f.ref)! {
+            _ => std.panic.panic("threading failed"),
+        }
         std.panic.assert_eq(changed, mode < 3usize);
         let take_zero = mode == 1usize or mutates;
         for i in 0usize..arms.len() {
@@ -636,18 +898,52 @@ test multiway_predicates_branch_on_private_comparisons_or_retain_the_join {
         read.uses_flags = true;
         var cond = end;
         cond.uses_flags = true;
-        let dispatch = f.push_inst(X86MachOp.cmp_ri32.code(), [
-            MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(1i32),
-        ].as_slice(), .flags = cmp).unwrap();
-        let zero = f.push_inst(X86MachOp.jcc_cc.code(), [
-            MachOperand.branch_target(arms[0usize].*), MachOperand.imm_i32(CondCode.b.raw_u8().as(i32)),
-        ].as_slice(), .flags = cond).unwrap();
-        let one = f.push_inst(X86MachOp.jcc_z.code(),
-            [MachOperand.branch_target(arms[1usize].*)].as_slice(), .flags = cond).unwrap();
-        let rest = f.push_inst(X86MachOp.jmp.code(),
-            [MachOperand.branch_target(arms[2usize].*)].as_slice(), .flags = end).unwrap();
-        f.set_block_contents(root, [dispatch, zero, one, rest].as_slice(),
-            [x].as_slice(), arms.as_slice(), blocks, regs).unwrap();
+        let dispatch =
+            f
+                .push_inst(
+                    X86MachOp.cmp_ri32.code(),
+                    [MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(1i32)].as_slice(),
+                    .flags = cmp,
+                )
+                .unwrap();
+        let zero =
+            f
+                .push_inst(
+                    X86MachOp.jcc_cc.code(),
+                    [
+                        MachOperand.branch_target(arms[0usize].*),
+                        MachOperand.imm_i32(CondCode.b.raw_u8().as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = cond,
+                )
+                .unwrap();
+        let one =
+            f
+                .push_inst(
+                    X86MachOp.jcc_z.code(),
+                    [MachOperand.branch_target(arms[1usize].*)].as_slice(),
+                    .flags = cond,
+                )
+                .unwrap();
+        let rest =
+            f
+                .push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(arms[2usize].*)].as_slice(),
+                    .flags = end,
+                )
+                .unwrap();
+        f
+            .set_block_contents(
+                root,
+                [dispatch, zero, one, rest].as_slice(),
+                [x].as_slice(),
+                arms.as_slice(),
+                blocks,
+                regs,
+            )
+            .unwrap();
         var side = MachInstFlags.empty();
         side.has_side_effect = true;
         for i in 0usize..arms.len() {
@@ -655,28 +951,78 @@ test multiway_predicates_branch_on_private_comparisons_or_retain_the_join {
             var ids = Vec<MachInstId>.new();
             ids.push(f.push_inst(X86MachOp.nop.code(), Slice<MachOperand>.empty(), .flags = side).unwrap());
             if not all_dynamic and i == 0usize {
-                ids.push(f.push_inst(X86MachOp.mov_ri32.code(), [
-                    MachOperand.def_reg(result, .gpr64), MachOperand.imm_i32(1i32),
-                ].as_slice()).unwrap());
+                ids
+                    .push(
+                        f
+                            .push_inst(
+                                X86MachOp.mov_ri32.code(),
+                                [MachOperand.def_reg(result, .gpr64), MachOperand.imm_i32(1i32)].as_slice(),
+                            )
+                            .unwrap(),
+                    );
             } else {
-                ids.push(f.push_inst(X86MachOp.cmp_ri32.code(), [
-                    MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(42i32),
-                ].as_slice(), .flags = cmp).unwrap());
-                ids.push(f.push_inst(X86MachOp.setcc_r8.code(), [
-                    MachOperand.def_reg(result, .gpr64), MachOperand.imm_i32(CondCode.b.raw_u8().as(i32)),
-                ].as_slice(), .flags = read).unwrap());
+                ids
+                    .push(
+                        f
+                            .push_inst(
+                                X86MachOp.cmp_ri32.code(),
+                                [MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(42i32)].as_slice(),
+                                .flags = cmp,
+                            )
+                            .unwrap(),
+                    );
+                ids
+                    .push(
+                        f
+                            .push_inst(
+                                X86MachOp.setcc_r8.code(),
+                                [
+                                    MachOperand.def_reg(result, .gpr64),
+                                    MachOperand.imm_i32(CondCode.b.raw_u8().as(i32)),
+                                ]
+                                    .as_slice(),
+                                .flags = read,
+                            )
+                            .unwrap(),
+                    );
                 if intervening {
-                    ids.push(f.push_inst(X86MachOp.nop.code(), Slice<MachOperand>.empty(), .flags = side).unwrap());
+                    ids
+                        .push(
+                            f
+                                .push_inst(X86MachOp.nop.code(), Slice<MachOperand>.empty(), .flags = side)
+                                .unwrap(),
+                        );
                 }
                 if shared {
                     let v = MachOperand.use_reg(result, .gpr64);
-                    ids.push(f.push_inst(X86MachOp.test_rr64.code(), [v, v].as_slice(), .flags = cmp).unwrap());
+                    ids
+                        .push(
+                            f
+                                .push_inst(X86MachOp.test_rr64.code(), [v, v].as_slice(), .flags = cmp)
+                                .unwrap(),
+                        );
                 }
             }
-            ids.push(f.push_inst(X86MachOp.jmp.code(),
-                [MachOperand.branch_target(join)].as_slice(), .flags = end).unwrap());
-            f.set_block_contents(arms[i].*, ids.as_slice(), regs, [join].as_slice(),
-                [root].as_slice(), [result].as_slice()).unwrap();
+            ids
+                .push(
+                    f
+                        .push_inst(
+                            X86MachOp.jmp.code(),
+                            [MachOperand.branch_target(join)].as_slice(),
+                            .flags = end,
+                        )
+                        .unwrap(),
+                );
+            f
+                .set_block_contents(
+                    arms[i].*,
+                    ids.as_slice(),
+                    regs,
+                    [join].as_slice(),
+                    [root].as_slice(),
+                    [result].as_slice(),
+                )
+                .unwrap();
         }
         let arg = f.new_vreg(.gpr64).unwrap();
         var tested = arg;
@@ -688,16 +1034,39 @@ test multiway_predicates_branch_on_private_comparisons_or_retain_the_join {
         let v = MachOperand.use_reg(tested, .gpr64);
         body.push(f.push_inst(X86MachOp.test_rr64.code(), [v, v].as_slice(), .flags = cmp).unwrap());
         let jcc = if branch_zero { X86MachOp.jcc_z } else { X86MachOp.jcc_nz }
-        body.push(f.push_inst(jcc.code(), [MachOperand.branch_target(yes)].as_slice(), .flags = cond).unwrap());
-        body.push(f.push_inst(X86MachOp.jmp.code(),
-            [MachOperand.branch_target(no)].as_slice(), .flags = end).unwrap());
-        f.set_block_contents(join, body.as_slice(), [arg].as_slice(), [yes, no].as_slice(),
-            arms.as_slice(), regs).unwrap();
+        body
+            .push(
+                f
+                    .push_inst(jcc.code(), [MachOperand.branch_target(yes)].as_slice(), .flags = cond)
+                    .unwrap(),
+            );
+        body
+            .push(
+                f
+                    .push_inst(
+                        X86MachOp.jmp.code(),
+                        [MachOperand.branch_target(no)].as_slice(),
+                        .flags = end,
+                    )
+                    .unwrap(),
+            );
+        f
+            .set_block_contents(
+                join,
+                body.as_slice(),
+                [arg].as_slice(),
+                [yes, no].as_slice(),
+                arms.as_slice(),
+                regs,
+            )
+            .unwrap();
         for dest in [yes, no] {
             let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = end).unwrap();
             f.set_block_contents(dest, [ret].as_slice(), regs, blocks, [join].as_slice(), regs).unwrap();
         }
-        let changed = try_thread_boolean_joins(f.ref)! { _ => std.panic.panic("threading failed"), }
+        let changed = try_thread_boolean_joins(f.ref)! {
+            _ => std.panic.panic("threading failed"),
+        }
         std.panic.assert_eq(changed, not shared and not intervening);
         std.panic.assert_eq(f.block_param_slice(join).is_empty(), changed);
         let target = RegTargetConfig.x86_64_flurry_fast();
@@ -718,11 +1087,17 @@ test multiway_predicates_branch_on_private_comparisons_or_retain_the_join {
             std.panic.assert_eq(f.inst_row(ids[1usize].*).unwrap().opcode, X86MachOp.cmp_ri32.code());
             std.panic.assert_eq(f.inst_row(ids[2usize].*).unwrap().opcode, X86MachOp.jcc_cc.code());
             std.panic.assert_eq(f.inst_operands(ids[2usize].*)[1usize].payload.*, cc.raw_u8().as(u32));
-            std.panic.assert(f.block_succ_slice(arm)[0usize].* == yes and f.block_succ_slice(arm)[1usize].* == join);
+            std
+                .panic
+                .assert(
+                    f.block_succ_slice(arm)[0usize].* == yes and f.block_succ_slice(arm)[1usize].* == join,
+                );
         }
         std.panic.assert_eq(f.block_inst_slice(join).len(), 1usize);
         std.panic.assert(f.block_succ_slice(join)[0usize].* == no);
         std.panic.assert_eq(f.block_pred_slice(yes).len(), take_zero.select(2usize, 3usize));
-        std.panic.assert_eq(f.block_pred_slice(join).len(), (all_dynamic or take_zero).select(3usize, 2usize));
+        std
+            .panic
+            .assert_eq(f.block_pred_slice(join).len(), (all_dynamic or take_zero).select(3usize, 2usize));
     }
 }

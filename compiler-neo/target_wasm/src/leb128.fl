@@ -7,6 +7,17 @@ use errors.WasmErr;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
+pub spec fn byte_append_outcomes(out: *Vec<u8, .A = A, .allocator = alloc>, allocator: *A) -> MemoryEffect
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A =
+    modify(out, A.as(Allocator).alloc_state_view(allocator))
+        and read(.heap)
+        and write(.heap)
+        and kill(out.buffer(), .heap)
+        and system();
+
 pub pure fn try_checked_u32_len(n: usize) -> !WasmErr u32 {
     return error WasmErr.ModuleTooLarge while n > u32.MAX.as(usize);
     n.as(u32)
@@ -17,12 +28,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(out.buffer(), .heap)
-            and system(),
+    outcomes byte_append_outcomes(out, alloc),
 {
     var v = value;
     while true {
@@ -41,12 +47,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(out.buffer(), .heap)
-            and system(),
+    outcomes byte_append_outcomes(out, alloc),
 {
     deliver_alloc<alloc>(try_encode_uleb32<.A = A, .alloc = alloc>(out, value))
 }
@@ -56,12 +57,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(out.buffer(), .heap)
-            and system(),
+    outcomes byte_append_outcomes(out, alloc),
 {
     var v = value;
     while true {
@@ -80,12 +76,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(out.buffer(), .heap)
-            and system(),
+    outcomes byte_append_outcomes(out, alloc),
 {
     var v = value;
     while true {
@@ -106,12 +97,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(out.buffer(), .heap)
-            and system(),
+    outcomes byte_append_outcomes(out, alloc),
 {
     deliver_alloc<alloc>(try_encode_sleb32<.A = A, .alloc = alloc>(out, value))
 }
@@ -125,12 +111,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(out.buffer(), .heap)
-            and system(),
+    outcomes byte_append_outcomes(out, alloc),
 {
     var v = raw.as(u64);
     while true {
@@ -151,12 +132,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(out.buffer(), .heap)
-            and system(),
+    outcomes byte_append_outcomes(out, alloc),
 {
     deliver_alloc<alloc>(try_encode_sleb33_u32<.A = A, .alloc = alloc>(out, raw))
 }
@@ -166,12 +142,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(out.buffer(), .heap)
-            and system(),
+    outcomes byte_append_outcomes(out, alloc),
 {
     var v = value;
     while true {
@@ -192,12 +163,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(out.buffer(), .heap)
-            and system(),
+    outcomes byte_append_outcomes(out, alloc),
 {
     deliver_alloc<alloc>(try_encode_sleb64<.A = A, .alloc = alloc>(out, value))
 }

@@ -47,14 +47,17 @@ where
         let br? = fx.branch else { continue; }
         continue while not br.is_relaxable();
         let prefix = br.near_prefix_len();
-        edits.try_push(LayoutEdit {
-            start: fx.patch_off - prefix,
-            end: fx.next_ip_off,
-            saved: 0u32,
-            fixup: i,
-            align: 0u8,
-            branch: br,
-        })!;
+        edits
+            .try_push(
+                LayoutEdit {
+                    start: fx.patch_off - prefix,
+                    end: fx.next_ip_off,
+                    saved: 0u32,
+                    fixup: i,
+                    align: 0u8,
+                    branch: br,
+                },
+            )!;
     }
 }
 
@@ -92,7 +95,9 @@ fn plan_layout(edits: Slice<LayoutEdit>, sites: Slice<LabelFixup>, labels: Slice
             }
             edits[i].saved.* = saved;
         }
-        if not any_short { return false; }
+        if not any_short {
+            return false;
+        }
         var changed = false;
         for i in 0usize..edits.len() {
             let e = edits[i].*;
@@ -105,24 +110,28 @@ fn plan_layout(edits: Slice<LayoutEdit>, sites: Slice<LabelFixup>, labels: Slice
                 changed = true;
             }
         }
-        if not changed { return true; }
+        if not changed {
+            return true;
+        }
     }
     false
 }
 
 impl:relaxation CodeBuffer<.A = A, .allocator = alloc>
-where A: Type, requires A :- Allocator, quote alloc: lift *A
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     -- Only used on the instruction stream, before any base-relative table
     -- entries. Every existing PC-relative fixup ends at the next instruction.
-    pub fn try_relax_mach_branches(*self, edits: Slice<LayoutEdit>, blocks: Slice<BbLayoutEntry>) -> !AllocErr void
+    pub fn try_relax_mach_branches(
+        *self,
+        edits: Slice<LayoutEdit>,
+        blocks: Slice<BbLayoutEntry>,
+    ) -> !AllocErr void
     where
-        outcomes
-            modify(self, blocks, edits, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc) and modify(blocks, edits),
     {
         return while edits.len() == 0usize;
         return while not plan_layout(edits, self.fixups.fixups_slice(), self.fixups.labels_slice());
@@ -134,7 +143,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         for i in 0usize..edits.len() {
             let e = edits[i].*;
             continue while e.branch.is_none() and e.align == 0u8;
-            self.bytes.try_extend_from_slice(original.as_slice().slice(cursor, e.start.as(usize)).unwrap())!;
+            self
+                .bytes
+                .try_extend_from_slice(original.as_slice().slice(cursor, e.start.as(usize)).unwrap())!;
             if e.align != 0u8 {
                 self.try_align_to(e.align.as(usize))!;
             } else {

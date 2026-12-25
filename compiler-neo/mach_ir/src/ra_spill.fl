@@ -73,9 +73,7 @@ where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), restores, homes, .heap)
-            and kill(func.state_view(), homes.buffer(), restores.buffer(), .heap)
-            and system(),
+        func.mutate_outcomes(alloc) and modify(restores, homes) and kill(homes.buffer(), restores.buffer()),
 {
     let vector = preserve.bank_index() == 1usize;
     let allowed = if vector {
@@ -146,10 +144,7 @@ fn pin_temp_vreg_with_pre_edit(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     let tv = func.try_new_vreg(cls, .remat_const = remat_c)! {
         _ => return error RegAllocErr.NoAllocatableRegister,
@@ -187,11 +182,7 @@ fn merge_post_def_edits_before_existing(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and read(post_def_edits)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and read(post_def_edits),
 {
     return while post_def_edits.is_empty();
     var pre_edits = Vec<EditMove>.new();
@@ -255,10 +246,7 @@ pub fn materialize_spills_and_remats(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     -- Fast early-exit: skip all allocations and block scans when every assigned VReg is in a register.
     var has_non_reg = false;

@@ -85,10 +85,7 @@ impl MachTx {
     where
         A :- Allocator,
         quote alloc: lift *A,
-        outcomes
-            modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(func.state_view(), .heap)
-                and system(),
+        outcomes func.mutate_outcomes(alloc),
     {
         let MachTx { mark } = self;
         func.hot.truncate(mark.inst_len);

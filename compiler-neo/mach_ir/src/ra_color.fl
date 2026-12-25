@@ -434,11 +434,7 @@ fn spill_vreg_to_new_slot(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and read(live)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and read(live),
 {
     let slot = func
         .try_add_spill_slot(
@@ -472,10 +468,10 @@ where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), spilled, .heap)
+        func.mutate_outcomes(alloc)
+            and modify(spilled)
             and read(live, constraints)
-            and kill(func.state_view(), spilled.sub_view(0usize, spilled.length()), .heap)
-            and system(),
+            and kill(spilled.sub_view(0usize, spilled.length())),
 {
     if constraints.get(v.index()).unwrap().can_rematerialize() {
         if func.vreg_remat_const.get(v.index()).unwrap() is cid? do {
@@ -512,15 +508,13 @@ where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), active_vregs, bank_used, spilled, .heap)
+        func.mutate_outcomes(alloc)
+            and modify(active_vregs, bank_used, spilled)
             and read(live, constraints)
             and kill(
-                func.state_view(),
                 active_vregs.sub_view(0usize, active_vregs.length()),
                 spilled.sub_view(0usize, spilled.length()),
-                .heap,
-            )
-            and system(),
+            ),
 {
     let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
     for ai in 0usize..active_vregs.len() {
@@ -591,24 +585,14 @@ where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(
-            func,
-            A.as(Allocator).alloc_state_view(alloc),
-            loop_splits,
-            active_vregs,
-            bank_used,
-            spilled,
-            .heap,
-        )
+        func.mutate_outcomes(alloc)
+            and modify(loop_splits, active_vregs, bank_used, spilled)
             and read(live, loop_map, constraints, vreg_weights, last_use, input_mask)
             and kill(
-                func.state_view(),
                 loop_splits.storage_view(),
                 active_vregs.sub_view(0usize, active_vregs.length()),
                 spilled.sub_view(0usize, spilled.length()),
-                .heap,
-            )
-            and system(),
+            ),
 {
     -- 1. Remat-first eviction: reclaim a physical reg held by the lowest-weight rematerializable value.
     var remat_ai: ?usize = null;
@@ -823,10 +807,7 @@ pub fn allocate_chordal_with_liveness(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), live, .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and modify(live),
 {
     let vc = func.vreg_count();
     let dom = compute_dom_tree(func);
@@ -1557,10 +1538,7 @@ pub fn allocate_chordal(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     var live = compute_liveness_and_next_use(func);
     allocate_chordal_with_liveness(func, target, live.ref)

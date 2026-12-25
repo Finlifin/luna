@@ -271,6 +271,7 @@ pub struct SpillSlotDesc {
     pub size_bytes: u32,
     pub align_bytes: u32,
     pub kind: SpillSlotKind,
+
     -- Opt in only for local storage with fully symbolic machine
     -- references. Debug, ABI and externally reserved slots stay pinned.
     pub discard_if_unused: bool = false,
@@ -484,6 +485,16 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         )
     }
 
+    pub spec fn mutate_outcomes(*self, allocator: *A) -> MemoryEffect =
+        modify(self, A.as(Allocator).alloc_state_view(allocator), .heap)
+            and kill(self.state_view(), .heap)
+            and system();
+
+    pub spec fn mutate_view_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
+        modify(self, A.as(Allocator).alloc_state_view(allocator), .heap)
+            and kill(killed, .heap)
+            and system();
+
     pub fn new(name: SymId, .call_conv: MachCallConv = .flurry_fast) -> Self {
         Self {
             name: name,
@@ -601,7 +612,8 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
 
     pub fn set_vreg_orig_alias(*self, temp_v: VReg, orig_v: VReg)
     where
-        outcomes modify(self, .heap) and kill(self.vreg_orig_alias.at_view(temp_v.index()), .heap) and system(),
+        outcomes
+            modify(self, .heap) and kill(self.vreg_orig_alias.at_view(temp_v.index()), .heap) and system(),
     {
         let i = temp_v.index();
         if i < self.vreg_orig_alias.len() {
@@ -622,10 +634,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
 
     pub fn try_new_vreg(*self, cls: RegClass, .remat_const: ?u32 = null) -> ![AllocErr, MachErr] VReg
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.vreg_tables_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.vreg_tables_view()),
     {
         let id? = VReg.from_index(self.vreg_classes.len()) else { return error MachErr.VRegIndexOverflow; }
         self.vreg_classes.try_reserve(1usize)!;
@@ -641,10 +650,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
 
     pub fn new_vreg(*self, cls: RegClass, .remat_const: ?u32 = null) -> !DecideAllocErr(alloc) !MachErr VReg
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.vreg_tables_view(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.vreg_tables_view()),
     {
         deliver_domain_alloc<alloc>(MachErr, self.try_new_vreg(cls, .remat_const = remat_const))
     }
@@ -659,11 +665,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
     ) -> ![AllocErr, MachErr] MachInstId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and read(ops)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc) and read(ops),
     {
         let id? = MachInstId.from_index(self.hot.len()) else { return error MachErr.InstIndexOverflow; }
         let op_start = self.operands.len();
@@ -706,11 +708,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         .span: ItemRelSpan = ItemRelSpan.SYNTHETIC,
     ) -> !DecideAllocErr(alloc) !MachErr MachInstId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and read(ops)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc) and read(ops),
     {
         deliver_domain_alloc<alloc>(
             MachErr,
@@ -734,10 +732,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         .is_loop_header: bool = false,
     ) -> ![AllocErr, MachErr] MachBlockId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let id? = MachBlockId.from_index(self.blocks.len()) else {
             return error MachErr.BlockIndexOverflow;
@@ -764,10 +759,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         .is_loop_header: bool = false,
     ) -> !DecideAllocErr(alloc) !MachErr MachBlockId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         deliver_domain_alloc<alloc>(
             MachErr,
@@ -791,11 +783,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         edge_args: Slice<VReg>,
     ) -> ![AllocErr, MachErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and read(insts, params, succs, preds, edge_args)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc) and read(insts, params, succs, preds, edge_args),
     {
         return error MachErr.InvalidBlock while block.index() >= self.blocks.len();
         let i_start = self.block_insts.len();
@@ -860,11 +848,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         edge_args: Slice<VReg>,
     ) -> !DecideAllocErr(alloc) !MachErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and read(insts, params, succs, preds, edge_args)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc) and read(insts, params, succs, preds, edge_args),
     {
         deliver_domain_alloc<
             alloc>(MachErr, self.try_set_block_contents(block, insts, params, succs, preds, edge_args))
@@ -872,10 +856,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
 
     pub fn try_add_spl(*self, node: SplKind) -> ![AllocErr, MachErr] SplNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.spl_nodes.buffer(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.spl_nodes.buffer()),
     {
         let id? = SplNodeId.from_index(self.spl_nodes.len()) else { return error MachErr.SplIndexOverflow; }
         self.spl_nodes.try_push(node)!;
@@ -884,20 +865,14 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
 
     pub fn add_spl(*self, node: SplKind) -> !DecideAllocErr(alloc) !MachErr SplNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.spl_nodes.buffer(), .heap)
-                and system(),
+        outcomes self.mutate_view_outcomes(alloc, self.spl_nodes.buffer()),
     {
         deliver_domain_alloc<alloc>(MachErr, self.try_add_spl(node))
     }
 
     pub fn try_add_spill_slot(*self, desc: SpillSlotDesc) -> ![AllocErr, MachErr] SpillSlotId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let id? = SpillSlotId.from_index(self.spill_slots.len()) else {
             return error MachErr.SlotIndexOverflow;
@@ -908,10 +883,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
 
     pub fn add_spill_slot(*self, desc: SpillSlotDesc) -> !DecideAllocErr(alloc) !MachErr SpillSlotId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         deliver_domain_alloc<alloc>(MachErr, self.try_add_spill_slot(desc))
     }
@@ -919,10 +891,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     -- Lazy allocation of vreg_assigned: stays 0B until first assignment.
     pub fn try_assign_vreg(*self, v: VReg, loc: PhysLoc) -> ![AllocErr, MachErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         let idx = v.index();
         return error MachErr.InvalidVReg while idx >= self.vreg_classes.len();
@@ -938,50 +907,35 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
 
     pub fn assign_vreg(*self, v: VReg, loc: PhysLoc) -> !DecideAllocErr(alloc) !MachErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         deliver_domain_alloc<alloc>(MachErr, self.try_assign_vreg(v, loc))
     }
 
     pub fn try_record_edit(*self, edit: EditMove) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         self.edits.try_push(edit)
     }
 
     pub fn record_edit(*self, edit: EditMove) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_record_edit(edit))
     }
 
     pub fn try_record_edge_copy(*self, copy_op: EdgeCopy) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         self.edge_copies.try_push(copy_op)
     }
 
     pub fn record_edge_copy(*self, copy_op: EdgeCopy) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), .heap)
-                and kill(self.state_view(), .heap)
-                and system(),
+        outcomes self.mutate_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_record_edge_copy(copy_op))
     }

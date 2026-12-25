@@ -692,11 +692,7 @@ pub fn lower_all_edge_copies_with_extra(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and read(extra)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and read(extra),
 {
     var total = 0u32;
     let has_extra = not extra.is_empty();
@@ -826,10 +822,7 @@ pub fn lower_all_edge_copies(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     lower_all_edge_copies_with_extra(func, target, Slice<ExtraEdgeMove>.empty())
 }

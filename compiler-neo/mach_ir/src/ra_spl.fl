@@ -276,10 +276,7 @@ fn allocate_spl_dp_with_liveness(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), live, .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and modify(live),
 {
     let root? = func.spl_root.* else { return .fallback(.no_spl_root); }
 
@@ -620,10 +617,7 @@ pub fn allocate_spl_dp(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     return .fallback(.no_spl_root) while func.spl_root.*.is_none();
     var live = compute_liveness_and_next_use(func);
@@ -706,10 +700,7 @@ pub fn allocate_hybrid_3tier(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     var used_spl = false;
     var coalesced = 0u32;

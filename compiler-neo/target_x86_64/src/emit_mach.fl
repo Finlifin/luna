@@ -10,8 +10,8 @@
     - Canonical `.flprod` `CguProduct` sealing (`IpraFnSummary`, `SectionToc`, `CompactReloc`).
     Per-opcode encoding lives in `emit_mach_inst.fl`.
 -}
-use direct_spill.direct_spill;
 use branch_load.{MemoryCompare, plan_memory_compare, try_emit_memory_compare}
+use direct_spill.direct_spill;
 use emit_mach_inst.{
     CrossSectionFixup,
     PendingInlineTable,
@@ -80,12 +80,12 @@ use luna_pipeline.{
     SymbolVisibility,
 }
 use regs.{CondCode, Gpr64, XmmReg}
-use setcc.{EarlyClear, plan_early_clear}
 use relax.{LayoutEdit, try_record_branches}
+use setcc.{EarlyClear, plan_early_clear}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use zero_test.try_emit_zero_test;
 use tpde.compute_canonical_section_digest;
+use zero_test.try_emit_zero_test;
 
 pub struct EmitMachConfig {
     pub key: CguAtomKey,
@@ -187,11 +187,7 @@ pure fn is_explicit_nonfallthrough_term(op: X86MachOp) -> bool =
 
 -- Moving a block must preserve both the incoming and outgoing control
 -- transfers. Keep implicitly entered blocks and loop headers in place.
-fn detached_path(
-    func: *MachFunc<.A = FA, .allocator = fa>,
-    bi: usize,
-    truly_cold: Slice<bool>,
-) -> bool
+fn detached_path(func: *MachFunc<.A = FA, .allocator = fa>, bi: usize, truly_cold: Slice<bool>) -> bool
 where
     FA: Type,
     requires FA :- Allocator,
@@ -243,11 +239,7 @@ where
     true
 }
 
-fn estimate_block_bytes(
-    func: *MachFunc<.A = FA, .allocator = fa>,
-    index: Slice<usize>,
-    bi: usize,
-) -> usize
+fn estimate_block_bytes(func: *MachFunc<.A = FA, .allocator = fa>, index: Slice<usize>, bi: usize) -> usize
 where
     FA: Type,
     requires FA :- Allocator,
@@ -260,7 +252,9 @@ where
         let (start, end) = edit_range(index, bi, pos);
         for ei in start..end {
             let ed = func.edits.get(index[ei].*).unwrap();
-            if ed.src != ed.dst { total += 4usize; }
+            if ed.src != ed.dst {
+                total += 4usize;
+            }
         }
         let row? = func.inst_row(insts[pos].*) else { continue; }
         let op? = X86MachOp.from_code(row.opcode) else {
@@ -362,14 +356,17 @@ where
     return null while previous.is_empty();
     let tail = func.inst_row(previous[previous.len() - 1usize].*).unwrap();
     let op? = X86MachOp.from_code(tail.opcode) else { return null; }
-    return null while not tail.flags.is_terminator or not is_explicit_nonfallthrough_term(op)
+    return null while not tail.flags.is_terminator
+        or not is_explicit_nonfallthrough_term(op)
         or has_non_noop_edit_at(func, index, block, 0usize, true)
         or has_non_noop_edit_at(func, index, block, 0usize, false);
     return LabelTarget.epilogue while returns;
     let ops = func.inst_operands(end);
     return null while ops.len() != 1usize;
     let to? = ops[0usize].*.as_block() else { return null; }
-    return null while to.index() == bi or to.index() >= func.block_count() or has_edge_copies_for(func, block, to);
+    return null while to.index() == bi
+        or to.index() >= func.block_count()
+        or has_edge_copies_for(func, block, to);
     LabelTarget.jump(to.index())
 }
 
@@ -378,9 +375,7 @@ where
 fn label_root(
     placement: *Vec<BlockPlacement, .A = A, .allocator = alloc>,
     start: usize,
-) -> usize
-where A :- Allocator, quote alloc: lift *A
-{
+) -> usize where A :- Allocator, quote alloc: lift *A {
     var at = start;
     var row = placement.get(at).unwrap();
     while row.destination != at {
@@ -635,10 +630,7 @@ where
 
 -- SUB-style condition flags other than CF differ from ADD. Do not
 -- remove the comparison if a successor could read a different flag.
-fn kills_incoming_flags(
-    func: *MachFunc<.A = FA, .allocator = fa>,
-    block: MachBlockId,
-) -> bool
+fn kills_incoming_flags(func: *MachFunc<.A = FA, .allocator = fa>, block: MachBlockId) -> bool
 where
     FA: Type,
     requires FA :- Allocator,
@@ -652,11 +644,12 @@ where
         let ops = func.inst_operands(id);
         for j in 0usize..ops.len() {
             let operand = ops[j].*;
-            return false while operand.is_use() and (operand.reg_class == .flags
-                or operand.as_fixed_preg() == PReg.flags_reg());
+            return false while operand.is_use()
+                and (operand.reg_class == .flags or operand.as_fixed_preg() == PReg.flags_reg());
         }
         let op? = X86MachOp.from_code(row.opcode) else { return false; }
-        return true while row.flags.is_call or op.is_integer_cmp()
+        return true while row.flags.is_call
+            or op.is_integer_cmp()
             or (op matches .test_rr64 or .test_rr32 or .ret or .ud2);
         return false while row.flags.is_terminator;
     }
@@ -682,7 +675,8 @@ where
     return false while n < 4usize;
     let jcc = insts[n - 2usize].*;
     let branch = func.inst_row(jcc).unwrap();
-    return false while not branch.flags.is_terminator or not branch.flags.uses_flags
+    return false while not branch.flags.is_terminator
+        or not branch.flags.uses_flags
         or func.inst_row(insts[n - 1usize].*).unwrap().opcode != X86MachOp.jmp.code();
     let compare = insts[n - 3usize].*;
     let c? = X86MachOp.from_code(func.inst_row(compare).unwrap().opcode) else { return false; }
@@ -744,16 +738,15 @@ derive Copy, Clone for BranchPair;
 fn terminal_pair(
     func: *MachFunc<.A = FA, .allocator = fa>,
     insts: Slice<MachInstId>,
-) -> ?BranchPair
-where FA :- Allocator, quote fa: lift *FA
-{
+) -> ?BranchPair where FA :- Allocator, quote fa: lift *FA {
     let n = insts.len();
     return null while n < 2usize;
     let jump = insts[n - 1usize].*;
     let cond = insts[n - 2usize].*;
     let tail = func.inst_row(jump)?;
     let branch = func.inst_row(cond)?;
-    return null while not tail.flags.is_terminator or not branch.flags.is_terminator
+    return null while not tail.flags.is_terminator
+        or not branch.flags.is_terminator
         or tail.opcode != X86MachOp.jmp.code();
     let ops = func.inst_operands(cond);
     let dst = func.inst_operands(jump);
@@ -761,8 +754,8 @@ where FA :- Allocator, quote fa: lift *FA
     let cc = when {
         branch.opcode == X86MachOp.jcc_z.code() => CondCode.e,
         branch.opcode == X86MachOp.jcc_nz.code() => CondCode.ne,
-        branch.opcode == X86MachOp.jcc_cc.code() and ops.len() == 2usize =>
-            CondCode.from_u8(ops[1usize].*.payload.as(u8))?,
+        branch.opcode == X86MachOp.jcc_cc.code()
+            and ops.len() == 2usize => CondCode.from_u8(ops[1usize].*.payload.as(u8))?,
         else => return null,
     }
     let taken = ops[0usize].*.as_block()?;
@@ -777,9 +770,7 @@ fn can_invert_pair(
     block: MachBlockId,
     jmp_pos: usize,
     fall: MachBlockId,
-) -> bool
-where FA :- Allocator, quote fa: lift *FA
-{
+) -> bool where FA :- Allocator, quote fa: lift *FA {
     not has_non_noop_edit_at(func, index, block, jmp_pos - 1usize, false)
         and not has_non_noop_edit_at(func, index, block, jmp_pos, true)
         and not has_non_noop_edit_at(func, index, block, jmp_pos, false)
@@ -792,9 +783,7 @@ fn free_boundary(
     func: *MachFunc<.A = FA, .allocator = fa>,
     placement: Slice<BlockPlacement>,
     bi: usize,
-) -> bool
-where FA :- Allocator, quote fa: lift *FA
-{
+) -> bool where FA :- Allocator, quote fa: lift *FA {
     let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
     let n = insts.len();
     return false while n == 0usize;
@@ -822,9 +811,7 @@ fn place_branch_successors(
     index: Slice<usize>,
     placement: Slice<BlockPlacement>,
     truly_cold: Slice<bool>,
-)
-where FA :- Allocator, quote fa: lift *FA
-{
+) where FA :- Allocator, quote fa: lift *FA {
     let n = placement.len();
     for bi in 0usize..n {
         let row = placement[bi].*;
@@ -836,22 +823,30 @@ where FA :- Allocator, quote fa: lift *FA
         let pair? = terminal_pair(func, insts) else { continue; }
         let fall = placement[pair.fall.index()].destination.*;
         let taken = placement[pair.taken.index()].destination.*;
-        continue while fall == taken or row.following == fall or row.following == taken
+        continue while fall == taken
+            or row.following == fall
+            or row.following == taken
             or has_non_noop_edit_at(func, index, block, insts.len() - 1usize, false);
         for arm in 0usize..2usize {
             let dst = if arm == 0usize { fall } else { taken }
             continue while dst <= bi;
             let moved = placement[dst].*;
-            continue while moved.detached != row.detached or moved.previous == n
+            continue while moved.detached != row.detached
+                or moved.previous == n
                 or truly_cold[dst].* != truly_cold[bi].*;
             let target = func.blocks.get(dst).unwrap();
-            continue while target.align_bytes > 1u8 or target.is_loop_header or target.loop_depth != 0u16
+            continue while target.align_bytes > 1u8
+                or target.is_loop_header
+                or target.loop_depth != 0u16
                 or target.is_cold != source.is_cold;
             continue while not free_boundary(func, placement, moved.previous)
                 or not free_boundary(func, placement, dst);
-            continue while arm != 0usize and not can_invert_pair(func, index, block, insts.len() - 1usize, pair.fall);
+            continue while arm != 0usize
+                and not can_invert_pair(func, index, block, insts.len() - 1usize, pair.fall);
             placement[moved.previous].following.* = moved.following;
-            if moved.following != n { placement[moved.following].previous.* = moved.previous; }
+            if moved.following != n {
+                placement[moved.following].previous.* = moved.previous;
+            }
             placement[bi].following.* = dst;
             placement[dst].previous.* = bi;
             placement[dst].following.* = row.following;
@@ -892,10 +887,12 @@ where
     let taken_bb = pair.taken;
     let fall_bb = pair.fall;
     return BranchPlan.ordinary while taken_bb == fall_bb;
+
     -- Copies to the taken target now execute after the inverted branch.
     -- Neither terminator can have edits that would disappear or change paths.
-    if placement[taken_bb.index()].*.destination == placement[b_id.index()].*.following
-        and can_invert_pair(func, index, b_id, jmp_pos, fall_bb)
+    if
+        placement[taken_bb.index()].*.destination == placement[b_id.index()].*.following
+            and can_invert_pair(func, index, b_id, jmp_pos, fall_bb)
     {
         return BranchPlan.invert { cc: pair.cc.invert(), next: taken_bb, target: fall_bb }
     }
@@ -1024,17 +1021,23 @@ where
             let op = ops[oi].*;
             if op.role == .mem_slot {
                 let s = op.payload.as(usize);
-                if s < n_slots { counts.set(s, u32.MAX); }
+                if s < n_slots {
+                    counts.set(s, u32.MAX);
+                }
             }
         }
     }
     for ci in 0usize..func.edge_copies.len() {
         let ec = func.edge_copies.get(ci).unwrap();
         if ec.src.as_stack_slot() is s? do {
-            if s.as(usize) < n_slots { counts.set(s.as(usize), u32.MAX); }
+            if s.as(usize) < n_slots {
+                counts.set(s.as(usize), u32.MAX);
+            }
         }
         if ec.dst.as_stack_slot() is s? do {
-            if s.as(usize) < n_slots { counts.set(s.as(usize), u32.MAX); }
+            if s.as(usize) < n_slots {
+                counts.set(s.as(usize), u32.MAX);
+            }
         }
     }
     for ei in 0usize..func.edits.len() {
@@ -1126,7 +1129,9 @@ where
             } else {
                 other.dst == ed.src and other.src == ed.dst and other.reg_class == ed.reg_class
             }
-            if matches_pair { found_partner = true; }
+            if matches_pair {
+                found_partner = true;
+            }
         }
     }
     return null while not found_partner;
@@ -1138,9 +1143,7 @@ where
 fn ends_in_return(
     func: *MachFunc<.A = FA, .allocator = fa>,
     id: MachBlockId,
-) -> bool
-where FA :- Allocator, quote fa: lift *FA
-{
+) -> bool where FA :- Allocator, quote fa: lift *FA {
     let insts = func.block_inst_slice(id);
     return false while insts.is_empty();
     let row? = func.inst_row(insts[insts.len() - 1usize].*) else { return false; }
@@ -1176,6 +1179,7 @@ where
     let term_op? = X86MachOp.from_code(row.opcode) else { return false; }
     if term_op == .ret and pos + 1usize == inst_len {
         let shared? = epilogue else { return false; }
+
         -- All result moves, including edits immediately before RET,
         -- belong to the original block. Only the function-wide frame
         -- teardown and the final return are shared.
@@ -1229,7 +1233,9 @@ where
 -- write clears only overlapping frame offsets using final `rbp_offset` layout.
 struct ReloadState {
     known: u32 = 0u32,
-    values: Array<PhysLoc, 16usize> = Array<PhysLoc, 16usize>.from_repeat(PhysLoc.from_reg(PReg.gp(0u8).unwrap())),
+    values: Array<
+        PhysLoc,
+        16usize> = Array<PhysLoc, 16usize>.from_repeat(PhysLoc.from_reg(PReg.gp(0u8).unwrap())),
 }
 
 impl ReloadState {
@@ -1237,8 +1243,10 @@ impl ReloadState {
         if hw == 5u8 {
             self.known.* = 0u32;
         } else {
-            self.known.* = builtin.math.bit_and(self.known.*, builtin.math.bit_xor(
-                u32.MAX, 1u32.wrapping_shl(hw.as(u32))));
+            self.known.* =
+                builtin
+                    .math
+                    .bit_and(self.known.*, builtin.math.bit_xor(u32.MAX, 1u32.wrapping_shl(hw.as(u32))));
         }
     }
 
@@ -1253,7 +1261,12 @@ impl ReloadState {
         func: *MachFunc<.A = FA, .allocator = fa>,
         dst_slot: u32,
         write_bytes: u32,
-    ) where FA: Type, requires FA :- Allocator, quote fa: lift *FA {
+    )
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
         let dst_desc = func.spill_slots.get(dst_slot.as(usize));
         var mask = self.known.*;
         while mask != 0u32 {
@@ -1287,11 +1300,12 @@ impl ReloadState {
         }
     }
 
-    fn edit_source(
-        *self,
-        func: *MachFunc<.A = FA, .allocator = fa>,
-        edit: EditMove,
-    ) -> PhysLoc where FA: Type, requires FA :- Allocator, quote fa: lift *FA {
+    fn edit_source(*self, func: *MachFunc<.A = FA, .allocator = fa>, edit: EditMove) -> PhysLoc
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
         if edit.dst.as_stack_slot() is dst_slot? do {
             self.invalidate_overlapping_slot(func, dst_slot, edit.reg_class.byte_size());
             if edit.src.as_reg() is src? do {
@@ -1316,6 +1330,7 @@ impl ReloadState {
         self.forget(hw);
         mask = self.known.*;
         self.remember(hw, edit.src);
+
         -- Rematerialization needs no dependency on a different GPR.
         return edit.src while edit.src.is_remat();
         while mask != 0u32 {
@@ -1331,25 +1346,70 @@ impl ReloadState {
     -- Only retain facts across instructions whose GPR writes are fully
     -- described by operands. Unknown expansions can clobber scratch GPRs.
     fn after_inst(*self, func: *MachFunc<.A = FA, .allocator = fa>, id: MachInstId)
-    where FA: Type, requires FA :- Allocator, quote fa: lift *FA
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
     {
         return while self.known.* == 0u32;
         let row = func.inst_row(id).unwrap();
-        if row.flags.is_call or row.flags.is_terminator or row.flags.has_mem_write or row.flags.has_side_effect {
+        if
+            row.flags.is_call
+                or row.flags.is_terminator
+                or row.flags.has_mem_write
+                or row.flags.has_side_effect
+        {
             self.known.* = 0u32;
             return;
         }
         let op = X86MachOp.from_code(row.opcode).unwrap();
         op match {
-            .nop or .mov_rr64 or .mov_rr32 or .mov_ri32 or .mov_ri64 or .movsxd_rr
-            or .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16
-            or .mov_rm64_sib or .mov_rm32_sib or .movzx_r64_m8_sib or .movzx_r64_m16_sib
-            or .lea_disp or .lea_disp32 or .lea_sib or .lea_sib32 or .lea_rip_sym
-            or .add_rr64 or .sub_rr64 or .imul_rr64 or .and_rr64 or .or_rr64 or .xor_rr64
-            or .add_ri32 or .sub_ri32 or .and_ri32 or .or_ri32 or .xor_ri32
-            or .add_rr32 or .sub_rr32 or .imul_rr32 or .and_rr32 or .or_rr32 or .xor_rr32
-            or .cmp_rr8 or .cmp_rr16 or .cmp_ri8 or .cmp_ri16
-            or .cmp_rr64 or .cmp_rr32 or .cmp_ri32 or .cmp_ri32_w32 or .test_rr64 or .test_rr32 => {},
+            .nop
+            or .mov_rr64
+            or .mov_rr32
+            or .mov_ri32
+            or .mov_ri64
+            or .movsxd_rr
+            or .mov_rm64
+            or .mov_rm32
+            or .movzx_r64_m8
+            or .movzx_r64_m16
+            or .mov_rm64_sib
+            or .mov_rm32_sib
+            or .movzx_r64_m8_sib
+            or .movzx_r64_m16_sib
+            or .lea_disp
+            or .lea_disp32
+            or .lea_sib
+            or .lea_sib32
+            or .lea_rip_sym
+            or .add_rr64
+            or .sub_rr64
+            or .imul_rr64
+            or .and_rr64
+            or .or_rr64
+            or .xor_rr64
+            or .add_ri32
+            or .sub_ri32
+            or .and_ri32
+            or .or_ri32
+            or .xor_ri32
+            or .add_rr32
+            or .sub_rr32
+            or .imul_rr32
+            or .and_rr32
+            or .or_rr32
+            or .xor_rr32
+            or .cmp_rr8
+            or .cmp_rr16
+            or .cmp_ri8
+            or .cmp_ri16
+            or .cmp_rr64
+            or .cmp_rr32
+            or .cmp_ri32
+            or .cmp_ri32_w32
+            or .test_rr64
+            or .test_rr32 => {},
             _ => {
                 self.known.* = 0u32;
                 return;
@@ -1360,7 +1420,9 @@ impl ReloadState {
             let operand = ops[oi].*;
             continue while not operand.is_def() and operand.role != .clobber_preg;
             if operand_phys_reg(func, operand) is reg? do {
-                if reg.bank_bits() == 0u8 { self.forget(reg.hw_index()); }
+                if reg.bank_bits() == 0u8 {
+                    self.forget(reg.hw_index());
+                }
             }
         }
     }
@@ -1369,16 +1431,19 @@ impl ReloadState {
 -- VCVTUSI2SS/SD merges the previous destination above the low
 -- scalar. Only break that dependency for fresh scalar-only results.
 fn scalar_merge_destination(
-    func: *MachFunc<.A = FA, .allocator = fa>, id: MachInstId,
-) -> ?XmmReg
-where FA :- Allocator, quote fa: lift *FA
-{
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    id: MachInstId,
+) -> ?XmmReg where FA :- Allocator, quote fa: lift *FA {
     let row = func.inst_row(id)?;
     return null while row.opcode != X86MachOp.float_conv.code() or row.flags.is_cold;
     let ops = func.inst_operands(id);
-    return null while ops.len() != 4usize or ops[0usize].role.* != .def_vreg
-        or ops[0usize].reg_class.* != .vec128 or ops[1usize].reg_class.* != .gpr64
-        or ops[2usize].role.* != .imm32 or ops[3usize].role.* != .imm32 or ops[3usize].payload.* != 1u32;
+    return null while ops.len() != 4usize
+        or ops[0usize].role.* != .def_vreg
+        or ops[0usize].reg_class.* != .vec128
+        or ops[1usize].reg_class.* != .gpr64
+        or ops[2usize].role.* != .imm32
+        or ops[3usize].role.* != .imm32
+        or ops[3usize].payload.* != 1u32;
     let kind = FlowScalarConvKind.from_code(ops[2usize].payload.*)?;
     return null while not (kind matches .u64_to_f32 or .u64_to_f64);
     let dst = operand_phys_reg(func, ops[0usize].*)?;
@@ -1431,7 +1496,9 @@ where
         scan -= 1usize;
         flags_live_after.set(scan, live_flags);
         if func.inst_row(inst_slice[scan].*) is r? do {
-            if r.opcode == X86MachOp.setcc_r8.code() { has_setcc = true; }
+            if r.opcode == X86MachOp.setcc_r8.code() {
+                has_setcc = true;
+            }
             if r.flags.defs_flags {
                 live_flags = false;
             }
@@ -1442,8 +1509,9 @@ where
     }
 
     let plan = plan_branch_pair(func, index, placement, b_id, inst_slice, live_in_gpr, live_in_vec);
-    let reuse_flags = not (plan matches .hoist { pos: _, target: _ })
-        and redundant_branch_compare(func, index, b_id, placement, inst_slice);
+    let reuse_flags =
+        not (plan matches .hoist { pos: _, target: _ })
+            and redundant_branch_compare(func, index, b_id, placement, inst_slice);
     let memory_compare: ?MemoryCompare = if reuse_flags or (plan matches .hoist { pos: _, target: _ }) {
         null
     } else {
@@ -1469,7 +1537,9 @@ where
         continue while reuse_flags and pos + 3usize == n_inst;
         if memory_compare is cmp? do {
             if pos == cmp.position {
-                if cmp.load.from_edit { try_emit_memory_compare(code, cmp)!; }
+                if cmp.load.from_edit {
+                    try_emit_memory_compare(code, cmp)!;
+                }
                 scratch = ScalarScratch {}
                 reloads.known = 0u32;
                 continue;
@@ -1495,19 +1565,24 @@ where
             scratch = ScalarScratch {}
             if matched is (hw, pkind, delta)? do {
                 let lbl = map_enc(code.try_alloc_label())!;
-                code.bind_label(lbl)! { e => return error X86CodegenErr.EncodeFailure(e), }
+                code.bind_label(lbl)! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
                 let before_len = code.len();
                 try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
                 let patch_len = code.len() - before_len;
                 if patch_len > 0usize and patch_len <= u16.MAX.as(usize) {
-                    pending_call_patches.try_push(PendingCallPatch {
-                        sec: cur_sec,
-                        reg_id: hw,
-                        patch_kind: pkind,
-                        label: lbl,
-                        byte_len: patch_len.as(u16),
-                        frame_delta: delta,
-                    })!;
+                    pending_call_patches
+                        .try_push(
+                            PendingCallPatch {
+                                sec: cur_sec,
+                                reg_id: hw,
+                                patch_kind: pkind,
+                                label: lbl,
+                                byte_len: patch_len.as(u16),
+                                frame_delta: delta,
+                            },
+                        )!;
                 }
             } else {
                 try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
@@ -1576,7 +1651,16 @@ where
         if not handled {
             let preserve_flags = flags_live_after.get(pos).unwrap_or(false);
             if allow_clear and preserve_flags and clear.is_none() {
-                if plan_early_clear(func, index, b_id, inst_slice, pos, flags_live_after.as_slice()) is next? do {
+                if
+                    plan_early_clear(
+                        func,
+                        index,
+                        b_id,
+                        inst_slice,
+                        pos,
+                        flags_live_after.as_slice(),
+                    ) is next? do
+                {
                     code.try_xor_rr32(next.dst, next.dst)!;
                     reloads.forget(next.dst.raw_u8());
                     clear = next;
@@ -1623,7 +1707,9 @@ where
             }
             let src = if matched.is_some() {
                 if ed.dst.as_reg() is dp? do {
-                    if dp.bank_bits() == 0u8 { reloads.forget(dp.hw_index()); }
+                    if dp.bank_bits() == 0u8 {
+                        reloads.forget(dp.hw_index());
+                    }
                 }
                 ed.src
             } else {
@@ -1633,19 +1719,24 @@ where
             scratch = ScalarScratch {}
             if matched is (hw, pkind, delta)? do {
                 let lbl = map_enc(code.try_alloc_label())!;
-                code.bind_label(lbl)! { e => return error X86CodegenErr.EncodeFailure(e), }
+                code.bind_label(lbl)! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
                 let before_len = code.len();
                 try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
                 let patch_len = code.len() - before_len;
                 if patch_len > 0usize and patch_len <= u16.MAX.as(usize) {
-                    pending_call_patches.try_push(PendingCallPatch {
-                        sec: cur_sec,
-                        reg_id: hw,
-                        patch_kind: pkind,
-                        label: lbl,
-                        byte_len: patch_len.as(u16),
-                        frame_delta: delta,
-                    })!;
+                    pending_call_patches
+                        .try_push(
+                            PendingCallPatch {
+                                sec: cur_sec,
+                                reg_id: hw,
+                                patch_kind: pkind,
+                                label: lbl,
+                                byte_len: patch_len.as(u16),
+                                frame_delta: delta,
+                            },
+                        )!;
                 }
             } else {
                 try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
@@ -1682,9 +1773,7 @@ fn mark_own_preg(p: PReg, gpr_mask: *u16, vec_mask: *u32, kmask: *u8) {
 -- for direct `call_sym` sites, which whole-program bottom-up IPRA propagates across
 -- SCCs). Indirect calls/tail-calls set `has_indirect_call = true` so callers remain
 -- strictly conservative.
-fn compute_own_clobber_masks(
-    func: *MachFunc<.A = FA, .allocator = fa>,
-) -> Tuple<u16, u32, u8, bool>
+fn compute_own_clobber_masks(func: *MachFunc<.A = FA, .allocator = fa>) -> Tuple<u16, u32, u8, bool>
 where
     FA: Type,
     requires FA :- Allocator,
@@ -1737,8 +1826,13 @@ where
         let iid? = MachInstId.from_index(ii) else { continue; }
         let row? = func.inst_row(iid) else { continue; }
         let mop? = X86MachOp.from_code(row.opcode) else { continue; }
-        if mop matches .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback
-            or .float_binary or .float_unary
+        if
+            mop
+                matches .bit_tzcnt_fallback
+                or .bit_lzcnt_fallback
+                or .bit_popcnt_fallback
+                or .float_binary
+                or .float_unary
         {
             let ops = func.inst_operands(iid);
             if not ops.is_empty() and operand_phys_reg(func, ops[0usize].*) == PReg.gp(11u8) {
@@ -1753,10 +1847,23 @@ where
                 has_indirect = true;
                 gpr = (gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
             },
-            .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback or .bit_bextr_fallback
-            or .shl_cl64 or .shr_cl64 or .sar_cl64 or .rol_cl64 or .ror_cl64
-            or .xchg_mr64 or .xchg_mr32 or .xchg_mr16 or .xchg_mr8
-            or .lock_xadd_mr64 or .lock_xadd_mr32 or .lock_xadd_mr16 or .lock_xadd_mr8 => {
+            .bit_tzcnt_fallback
+            or .bit_lzcnt_fallback
+            or .bit_popcnt_fallback
+            or .bit_bextr_fallback
+            or .shl_cl64
+            or .shr_cl64
+            or .sar_cl64
+            or .rol_cl64
+            or .ror_cl64
+            or .xchg_mr64
+            or .xchg_mr32
+            or .xchg_mr16
+            or .xchg_mr8
+            or .lock_xadd_mr64
+            or .lock_xadd_mr32
+            or .lock_xadd_mr16
+            or .lock_xadd_mr8 => {
                 gpr = (gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
             },
             .sdiv_rr64 or .udiv_rr64 or .srem_rr64 or .urem_rr64 => {
@@ -1897,6 +2004,7 @@ where
                 unique_imps.try_push(index.as(u32))!;
             }
         }
+
         -- Sort ascending without calling Slice.sort_unstable (which currently declares `.external`).
         var gap = unique_imps.len() / 2usize;
         while gap > 0usize {
@@ -2011,14 +2119,7 @@ where
     quote alloc: lift *A,
     outcomes
         modify(func, hot_code, cold_code, A.as(Allocator).alloc_state_view(alloc))
-            and read(
-                cross_fixups,
-                truly_cold,
-                bb_layout,
-                bb_edges_base,
-                patch_points,
-                .heap,
-            )
+            and read(cross_fixups, truly_cold, bb_layout, bb_edges_base, patch_points, .heap)
             and write(.heap)
             and kill(.heap)
             and system(),
@@ -2035,7 +2136,8 @@ where
         sec1_bytes.try_extend_from_slice(cold_emitted)!;
     }
 
-    let total_raw_relocs = hot_code.relocs().len() + if emit_cold { cold_code.relocs().len() } else { 0usize }
+    let total_raw_relocs = hot_code.relocs().len()
+        + if emit_cold { cold_code.relocs().len() } else { 0usize }
     var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(total_raw_relocs)!;
     try_append_section_relocs(0u16, hot_code, hot_code, cold_code, cross_fixups, prod_relocs.ref)!;
     let sec0_reloc_count = prod_relocs.len();
@@ -2064,7 +2166,8 @@ where
         canonical_content_hash: icf_digest,
     }
 
-    var all_bb_edges = Vec<BbEdgeSummary, .A = A, .allocator = alloc>.try_with_capacity(bb_edges_base.len())!;
+    var all_bb_edges =
+        Vec<BbEdgeSummary, .A = A, .allocator = alloc>.try_with_capacity(bb_edges_base.len())!;
     for ei in 0usize..bb_edges_base.len() {
         all_bb_edges.try_push(bb_edges_base[ei].*)!;
     }
@@ -2189,6 +2292,20 @@ where
     }
 }
 
+pub spec fn emit_mach_func_outcomes(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    fa_alloc: *FA,
+    out_alloc: *A,
+) -> MemoryEffect
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator =
+    func.mutate_view_outcomes(fa_alloc, func.spill_slots.sub_view(0usize, func.spill_slots.length()))
+        and modify(A.as(Allocator).alloc_state_view(out_alloc));
+
 {-
     Track 2 post-RA emission entry point:
     computes frame layout (enforcing `CertifiedBound`), encodes every `MachBlock`
@@ -2207,12 +2324,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
-    outcomes
-        modify(func, FA.as(Allocator).alloc_state_view(fa), A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
-            and system(),
+    outcomes emit_mach_func_outcomes(func, fa, alloc),
 {
     let layout = compute_frame_layout(func, config.target)! {
         MachErr.FrameBoundExceeded {
@@ -2237,12 +2349,15 @@ where
     -- clobbers, edit destinations and edge copies. Stack adjustments
     -- for outgoing arguments have no register operand.
     var stable_frame = builtin.math.bit_and(ipra_mach.gpr_clobber_mask, 0x30u16) == 0u16;
+
     -- Record implicit scratch clobbers for baseline bit operations and scalar SSE2 floats.
     for ii in 0usize..func.inst_count() {
         let iid? = MachInstId.from_index(ii) else { continue; }
         let row? = func.inst_row(iid) else { continue; }
         let mop? = X86MachOp.from_code(row.opcode) else { continue; }
-        if mop matches .sub_rsp_imm32 or .add_rsp_imm32 { stable_frame = false; }
+        if mop matches .sub_rsp_imm32 or .add_rsp_imm32 {
+            stable_frame = false;
+        }
         if can_clear {
             let boundary = mop matches .call_sym or .call_r or .ret or .jmp_sym or .jmp_r;
             if boundary or not uses_wide {
@@ -2254,6 +2369,7 @@ where
                         can_clear = false;
                         break;
                     }
+
                     -- Zero-filled stores use a 128-bit zero idiom. Neither
                     -- that nor the following store dirties an upper lane.
                     if operand.is_def() and mop != .vpxor_zero_x {
@@ -2263,11 +2379,17 @@ where
                 }
             }
         }
+
         -- Bit counting and rounding (including truncation in a
         -- remainder) can need the other reserved spill register when
         -- the primary scratch itself is the output.
-        if mop matches .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback
-            or .float_binary or .float_unary
+        if
+            mop
+                matches .bit_tzcnt_fallback
+                or .bit_lzcnt_fallback
+                or .bit_popcnt_fallback
+                or .float_binary
+                or .float_unary
         {
             let ops = func.inst_operands(iid);
             if not ops.is_empty() and operand_phys_reg(func, ops[0usize].*) == PReg.gp(11u8) {
@@ -2290,6 +2412,7 @@ where
     }
 
     var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(128usize)!;
+
     -- Use the modern target profile for padding policy. Long prefix
     -- sequences can be expensive to decode on older baseline CPUs.
     code.long_nops = config.features.avx2;
@@ -2392,9 +2515,13 @@ where
 
     var placement = Vec<BlockPlacement, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     for i in 0usize..n_blocks {
-        placement.try_push(BlockPlacement { destination: i, following: n_blocks, previous: n_blocks, detached: false })!;
+        placement
+            .try_push(
+                BlockPlacement { destination: i, following: n_blocks, previous: n_blocks, detached: false },
+            )!;
     }
     var shared_return: ?usize = null;
+
     -- Each unprocessed block is still a root, even if earlier jumps
     -- already target it. Keep the closing jump of a cycle so an infinite
     -- loop always retains a real instruction and a bound target label.
@@ -2402,7 +2529,9 @@ where
         var entry = placement.get(bi).unwrap();
         if forwarding_target(func, index.as_slice(), bi) is target? do {
             target match {
-                .jump(to) => { entry.destination = label_root(placement.ref, to); },
+                .jump(to) => {
+                    entry.destination = label_root(placement.ref, to);
+                },
                 .epilogue => {
                     if shared_return is first? do {
                         entry.destination = first;
@@ -2417,6 +2546,7 @@ where
         }
         placement.set(bi, entry);
     }
+
     -- Build three disjoint chains: hot body (`following`), non-cold detached
     -- tail returns (`next_tail`), and truly cold blocks (`next_cold`).
     var following = n_blocks;
@@ -2451,7 +2581,12 @@ where
 
     let split_cold =
         next_cold < n_blocks
-            and should_split_cold_section(func, index.as_slice(), placement.as_slice(), truly_cold.as_slice());
+            and should_split_cold_section(
+                func,
+                index.as_slice(),
+                placement.as_slice(),
+                truly_cold.as_slice(),
+            );
 
     var block_sec = Vec<u16, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     for bi in 0usize..n_blocks {
@@ -2510,7 +2645,11 @@ where
         let b_meta = func.blocks.get(bi).unwrap();
         let entry = placement.get(bi).unwrap();
         if share_returns and entry.destination == bi and ends_in_return(func, b_id) {
-            let weight = if entry.detached or b_meta.is_cold { 0u64 } else { b_meta.exec_weight.as(u64) + 1u64 }
+            let weight = if entry.detached or b_meta.is_cold {
+                0u64
+            } else {
+                b_meta.exec_weight.as(u64) + 1u64
+            }
             if exits == 0usize or weight > best_weight {
                 best_weight = weight;
                 anchor = bi;
@@ -2531,13 +2670,16 @@ where
                     },
                 )!;
         }
-        bb_layout.try_push(BbLayoutEntry {
-            section_idx: block_sec.get(bi).unwrap().as(u32),
-            flags: 0u16,
-            rel_offset: 0u32,
-            byte_len: 0u32,
-            exec_weight: b_meta.exec_weight,
-        })!;
+        bb_layout
+            .try_push(
+                BbLayoutEntry {
+                    section_idx: block_sec.get(bi).unwrap().as(u32),
+                    flags: 0u16,
+                    rel_offset: 0u32,
+                    byte_len: 0u32,
+                    exec_weight: b_meta.exec_weight,
+                },
+            )!;
     }
 
     let epilogue: ?SharedEpilogue = if exits > 1usize {
@@ -2548,7 +2690,9 @@ where
             map_enc(code.try_alloc_label())!
         }
         SharedEpilogue { anchor: anchor, sec: a_sec, label: elbl }
-    } else { null }
+    } else {
+        null
+    }
 
     -- Emit hot chain -> non-cold tail chain -> cold chain (into `cold_code` when split,
     -- or into the tail of `code` when below the splitting cost threshold).
@@ -2572,9 +2716,13 @@ where
                 if req_align > 1usize {
                     let start = cold_code.len().as(u32);
                     cold_code.try_align_to(req_align)!;
-                    cold_edits.try_push(LayoutEdit.padding(start, cold_code.len().as(u32), req_align.as(u8)))!;
-                    if req_align >= 32usize { cold_align_log2 = 5u8; }
-                    else if cold_align_log2 < 4u8 { cold_align_log2 = 4u8; }
+                    cold_edits
+                        .try_push(LayoutEdit.padding(start, cold_code.len().as(u32), req_align.as(u8)))!;
+                    if req_align >= 32usize {
+                        cold_align_log2 = 5u8;
+                    } else if cold_align_log2 < 4u8 {
+                        cold_align_log2 = 4u8;
+                    }
                 }
                 cold_code.bind_label(bb_labels.get(bi).unwrap())! {
                     e => return error X86CodegenErr.EncodeFailure(e),
@@ -2812,12 +2960,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
-    outcomes
-        modify(func, FA.as(Allocator).alloc_state_view(fa), A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
-            and system(),
+    outcomes emit_mach_func_outcomes(func, fa, alloc),
 {
     deliver_domain_alloc<
         alloc>(

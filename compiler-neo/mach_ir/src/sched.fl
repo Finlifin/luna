@@ -645,11 +645,7 @@ pub fn apply_post_ra_schedule(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and read(res)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and read(res),
 {
     if func.blocks.get(block.index()) is blk? do {
         if not block_has_edits(func, block) {

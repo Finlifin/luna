@@ -16,17 +16,19 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     return false while func.block_count() < 2usize
-        or not func.ssa_valid.* or not func.edits.is_empty()
-        or not func.edge_copies.is_empty() or not func.vreg_assigned.is_empty();
+        or not func.ssa_valid.*
+        or not func.edits.is_empty()
+        or not func.edge_copies.is_empty()
+        or not func.vreg_assigned.is_empty();
+
     -- MAX means unseen. Zero pins the value (entry or several blocks).
     var sites = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(func.vreg_count())!;
-    for _ in 0usize..func.vreg_count() { sites.try_push(u32.MAX)!; }
+    for _ in 0usize..func.vreg_count() {
+        sites.try_push(u32.MAX)!;
+    }
     for bi in 0usize..func.block_count() {
         let b = func.blocks.get(bi).unwrap();
         let site = bi.as(u32);
@@ -47,10 +49,13 @@ where
             }
         }
     }
+
     -- Keep source positions ordered and group incoming definitions by
     -- destination. Reserve all growth before touching the original slices.
     var heads = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(func.block_count())!;
-    for _ in 0usize..func.block_count() { heads.try_push(0u32)!; }
+    for _ in 0usize..func.block_count() {
+        heads.try_push(0u32)!;
+    }
     var moves = Vec<Tuple<usize, MachInstId, u32>, .A = A, .allocator = alloc>.new();
     var growth = 0usize;
     for bi in 0usize..func.block_count() {
@@ -59,29 +64,39 @@ where
             let inst = func.block_insts.get(k).unwrap();
             let row = func.inst_row(inst).unwrap();
             continue while row.operands.len() != 2u32
-                or row.flags != MachInstFlags.empty() or row.mem_chain != 0u16;
+                or row.flags != MachInstFlags.empty()
+                or row.mem_chain != 0u16;
             let ops = func.inst_operands(inst);
             continue while ops[0usize].*.role != .def_vreg;
-            let is_frame_lea = row.opcode == X86MachOp.lea_disp.code()
-                and ops[1usize].*.role == .mem_slot
-                and ops[0usize].*.reg_class == .gpr64;
-            let is_cold_const = not is_frame_lea and not b.is_cold and (
-                (row.opcode == X86MachOp.lea_rip_sym.code() and ops[1usize].*.role == .sym_ref
-                    and ops[0usize].*.reg_class == .gpr64)
-                or (row.opcode == X86MachOp.mov_ri32.code() and ops[1usize].*.role == .imm32
-                    and (ops[0usize].*.reg_class == .gpr64 or ops[0usize].*.reg_class == .gpr32))
-                or (row.opcode == X86MachOp.mov_ri64.code() and ops[1usize].*.role == .imm64_idx
-                    and ops[0usize].*.reg_class == .gpr64)
-            );
+            let is_frame_lea =
+                row.opcode == X86MachOp.lea_disp.code()
+                    and ops[1usize].*.role == .mem_slot
+                    and ops[0usize].*.reg_class == .gpr64;
+            let is_cold_const =
+                not is_frame_lea
+                    and not b.is_cold
+                    and ((row.opcode == X86MachOp.lea_rip_sym.code()
+                        and ops[1usize].*.role == .sym_ref
+                        and ops[0usize].*.reg_class == .gpr64)
+                        or (row.opcode == X86MachOp.mov_ri32.code()
+                            and ops[1usize].*.role == .imm32
+                            and (ops[0usize].*.reg_class == .gpr64 or ops[0usize].*.reg_class == .gpr32))
+                        or (row.opcode == X86MachOp.mov_ri64.code()
+                            and ops[1usize].*.role == .imm64_idx
+                            and ops[0usize].*.reg_class == .gpr64));
             continue while not is_frame_lea and not is_cold_const;
             let site = sites.get(ops[0usize].*.as_vreg().unwrap().index()).unwrap();
             continue while site == 0u32 or site == u32.MAX or site.as(usize) == bi;
             let dst = func.blocks.get(site.as(usize)).unwrap();
             continue while is_cold_const and not dst.is_cold;
-            continue while dst.loop_depth > b.loop_depth or dst.exec_weight > b.exec_weight
-                or dst.is_loop_header or (b.is_cold and not dst.is_cold);
+            continue while dst.loop_depth > b.loop_depth
+                or dst.exec_weight > b.exec_weight
+                or dst.is_loop_header
+                or (b.is_cold and not dst.is_cold);
             let head = heads.get(site.as(usize)).unwrap();
-            if head == 0u32 { growth += dst.insts.len_usize(); }
+            if head == 0u32 {
+                growth += dst.insts.len_usize();
+            }
             moves.try_push((k, inst, head))!;
             heads.set(site.as(usize), moves.len().as(u32));
         }
@@ -134,20 +149,18 @@ pure fn is_sinkable_scalar_load(op: X86MachOp) -> bool =
 -- side effect intervenes in the defining block and every use resides under
 -- that single guarded successor. Preserves exact memory semantics and SSA
 -- dominance while eliminating live-across prologue spill pressure.
-fn try_sink_single_arm_loads(
-    func: *MachFunc<.A = A, .allocator = alloc>,
-) -> ![AllocErr, X86CodegenErr] bool
+fn try_sink_single_arm_loads(func: *MachFunc<.A = A, .allocator = alloc>) -> ![AllocErr, X86CodegenErr] bool
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
-    return false while func.block_count() < 2usize or not func.ssa_valid.*
-        or not func.edits.is_empty() or not func.edge_copies.is_empty() or not func.vreg_assigned.is_empty();
+    return false while func.block_count() < 2usize
+        or not func.ssa_valid.*
+        or not func.edits.is_empty()
+        or not func.edge_copies.is_empty()
+        or not func.vreg_assigned.is_empty();
 
     var has_candidate = false;
     for bi in 0usize..func.block_count() {
@@ -172,8 +185,12 @@ where
     var homes = Vec<?MachBlockId, .A = A, .allocator = alloc>.try_with_capacity(func.inst_count())!;
     var heads = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(func.vreg_count())!;
     var users = Vec<Tuple<MachInstId, u32>, .A = A, .allocator = alloc>.new();
-    for _ in 0usize..func.inst_count() { homes.try_push(null)!; }
-    for _ in 0usize..func.vreg_count() { heads.try_push(0u32)!; }
+    for _ in 0usize..func.inst_count() {
+        homes.try_push(null)!;
+    }
+    for _ in 0usize..func.vreg_count() {
+        heads.try_push(0u32)!;
+    }
 
     for bi in 0usize..func.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
@@ -211,7 +228,9 @@ where
         continue while n_succ == 0usize;
 
         succ_moved.clear();
-        for _ in 0usize..n_succ { succ_moved.try_push(0usize)!; }
+        for _ in 0usize..n_succ {
+            succ_moved.try_push(0usize)!;
+        }
         var total_moved = 0usize;
 
         var pos = b.insts.end_usize();
@@ -219,10 +238,13 @@ where
             pos -= 1usize;
             let inst = func.block_insts.get(pos).unwrap();
             let row = func.inst_row(inst).unwrap();
+
             -- Any store, call, or side effect after an earlier load could modify memory.
             break while row.flags.is_call or row.flags.has_side_effect or row.flags.has_mem_write;
-            continue while not row.flags.has_mem_read or row.flags.is_terminator
-                or row.flags.defs_flags or row.flags.uses_flags;
+            continue while not row.flags.has_mem_read
+                or row.flags.is_terminator
+                or row.flags.defs_flags
+                or row.flags.uses_flags;
             let op? = X86MachOp.from_code(row.opcode) else { continue; }
             continue while not is_sinkable_scalar_load(op);
             let ops = func.inst_operands(inst);
@@ -246,8 +268,10 @@ where
             continue while link != 0u32;
             let dst? = target else { continue; }
             let dst_b = func.blocks.get(dst.index()).unwrap();
-            continue while dst_b.is_loop_header or dst_b.loop_depth > b.loop_depth
-                or dst_b.exec_weight > b.exec_weight or (b.is_cold and not dst_b.is_cold);
+            continue while dst_b.is_loop_header
+                or dst_b.loop_depth > b.loop_depth
+                or dst_b.exec_weight > b.exec_weight
+                or (b.is_cold and not dst_b.is_cold);
 
             var found_si = n_succ;
             let succs = func.block_succ_slice(bid);
@@ -308,9 +332,14 @@ where
 -- A private successor dominates its own single-predecessor descendants.
 -- Give up at merges and loop boundaries instead of guessing from layout.
 fn guarded_successor(
-    func: *MachFunc<.A = A, .allocator = alloc>, source: MachBlockId, site: MachBlockId,
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    source: MachBlockId,
+    site: MachBlockId,
 ) -> ?MachBlockId
-where A: Type, requires A :- Allocator, quote alloc: lift *A
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
 {
     var cur = site;
     let depth = func.blocks.get(source.index())?.loop_depth;
@@ -335,13 +364,13 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
-    return false while func.block_count() < 3usize or not func.ssa_valid.*
-        or not func.edits.is_empty() or not func.edge_copies.is_empty() or not func.vreg_assigned.is_empty();
+    return false while func.block_count() < 3usize
+        or not func.ssa_valid.*
+        or not func.edits.is_empty()
+        or not func.edge_copies.is_empty()
+        or not func.vreg_assigned.is_empty();
     var candidate = false;
     for bi in 0usize..func.block_count() {
         let b = func.blocks.get(bi).unwrap();
@@ -359,8 +388,12 @@ where
     var homes = Vec<?MachBlockId, .A = A, .allocator = alloc>.try_with_capacity(func.inst_count())!;
     var heads = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(func.vreg_count())!;
     var users = Vec<Tuple<MachInstId, u32>, .A = A, .allocator = alloc>.new();
-    for _ in 0usize..func.inst_count() { homes.try_push(null)!; }
-    for _ in 0usize..func.vreg_count() { heads.try_push(0u32)!; }
+    for _ in 0usize..func.inst_count() {
+        homes.try_push(null)!;
+    }
+    for _ in 0usize..func.vreg_count() {
+        heads.try_push(0u32)!;
+    }
     for bi in 0usize..func.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
         let b = func.blocks.get(bi).unwrap();
@@ -400,11 +433,15 @@ where
             let row = func.inst_row(inst).unwrap();
             break while row.flags.is_call or row.flags.has_side_effect or row.flags.has_mem_write;
             continue while row.opcode != X86MachOp.float_binary.code()
-                or row.flags != MachInstFlags.empty() or row.mem_chain != 0u16;
+                or row.flags != MachInstFlags.empty()
+                or row.mem_chain != 0u16;
             let ops = func.inst_operands(inst);
-            continue while ops.len() != 5usize or ops[0usize].*.role != .def_vreg
-                or ops[0usize].*.reg_class != .vec128 or ops[1usize].*.role != .use_vreg
-                or ops[2usize].*.role != .use_vreg or ops[1usize].*.reg_class != .vec128
+            continue while ops.len() != 5usize
+                or ops[0usize].*.role != .def_vreg
+                or ops[0usize].*.reg_class != .vec128
+                or ops[1usize].*.role != .use_vreg
+                or ops[2usize].*.role != .use_vreg
+                or ops[1usize].*.reg_class != .vec128
                 or ops[2usize].*.reg_class != .vec128;
             let op? = FlowFloatBinOp.from_code(ops[3usize].*.payload) else { continue; }
             continue while not (op matches .add or .sub or .mul);
@@ -430,10 +467,15 @@ where
         let total = moved[0usize].* + moved[1usize].*;
         continue while total == 0usize;
         var growth = total;
-        if moved[0usize].* != 0usize { growth += func.blocks.get(first.index()).unwrap().insts.len_usize(); }
-        if moved[1usize].* != 0usize { growth += func.blocks.get(second.index()).unwrap().insts.len_usize(); }
+        if moved[0usize].* != 0usize {
+            growth += func.blocks.get(first.index()).unwrap().insts.len_usize();
+        }
+        if moved[1usize].* != 0usize {
+            growth += func.blocks.get(second.index()).unwrap().insts.len_usize();
+        }
         return error X86CodegenErr.MachIrFailure while func.block_insts.len() + growth > u32.MAX.as(usize);
         func.block_insts.try_reserve(growth)!;
+
         -- Prepend in original definition order. No CFG edges, operands
         -- or spill metadata are changed.
         for side in 0usize..2usize {
@@ -443,7 +485,9 @@ where
             let start = func.block_insts.len();
             for k in b.insts.start_usize()..b.insts.end_usize() {
                 let inst = func.block_insts.get(k).unwrap();
-                if homes.get(inst.index()).unwrap() == dst { func.block_insts.try_push(inst)!; }
+                if homes.get(inst.index()).unwrap() == dst {
+                    func.block_insts.try_push(inst)!;
+                }
             }
             for k in d.insts.start_usize()..d.insts.end_usize() {
                 let inst = func.block_insts.get(k).unwrap();
@@ -470,54 +514,105 @@ test frame_addresses_follow_instruction_and_outgoing_edge_uses {
     for mode in 0usize..6usize {
         var f = MachFunc.new(SymId.empty);
         let entry = f.add_block().unwrap();
-        let arm = f.add_block(.loop_depth = if mode == 2usize { 1u16 } else { 0u16 },
-            .exec_weight = if mode == 3usize { 2u32 } else { 1u32 }).unwrap();
+        let arm =
+            f
+                .add_block(
+                    .loop_depth = if mode == 2usize { 1u16 } else { 0u16 },
+                    .exec_weight = if mode == 3usize { 2u32 } else { 1u32 },
+                )
+                .unwrap();
         let join = f.add_block().unwrap();
-        let slot = f.add_spill_slot(SpillSlotDesc {
-            size_bytes: 16u32, align_bytes: 8u32, kind: .local_var,
-        }).unwrap();
+        let slot =
+            f
+                .add_spill_slot(SpillSlotDesc { size_bytes: 16u32, align_bytes: 8u32, kind: .local_var })
+                .unwrap();
         let addr = f.new_vreg(.gpr64).unwrap();
         let param = f.new_vreg(.gpr64).unwrap();
-        let home = f.push_inst(X86MachOp.lea_disp.code(), [
-            MachOperand.def_reg(addr, .gpr64), MachOperand.slot_ref(slot, .gpr64),
-        ].as_slice()).unwrap();
+        let home =
+            f
+                .push_inst(
+                    X86MachOp.lea_disp.code(),
+                    [MachOperand.def_reg(addr, .gpr64), MachOperand.slot_ref(slot, .gpr64)].as_slice(),
+                )
+                .unwrap();
         var flags = MachInstFlags.empty();
         flags.is_terminator = true;
-        let first = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(arm)].as_slice(),
-            .flags = flags).unwrap();
-        let last = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(),
-            .flags = flags).unwrap();
+        let first =
+            f
+                .push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(arm)].as_slice(),
+                    .flags = flags,
+                )
+                .unwrap();
+        let last =
+            f
+                .push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(join)].as_slice(),
+                    .flags = flags,
+                )
+                .unwrap();
         let regs = Slice<VReg>.empty();
         let blocks = Slice<MachBlockId>.empty();
         let edge = [addr];
         let args = [param];
         let on_edge = mode == 1usize or mode == 4usize;
-        f.set_block_contents(entry, [home, first].as_slice(), regs, [arm].as_slice(), blocks, regs).unwrap();
+        f
+            .set_block_contents(entry, [home, first].as_slice(), regs, [arm].as_slice(), blocks, regs)
+            .unwrap();
         var body = Vec<MachInstId>.new();
         if mode != 1usize {
             let arg = MachOperand.use_reg(addr, .gpr64);
             body.push(f.push_inst(X86MachOp.test_rr64.code(), [arg, arg].as_slice()).unwrap());
         }
         body.push(last);
-        f.set_block_contents(arm, body.as_slice(), regs, [join].as_slice(), [entry].as_slice(),
-            if on_edge { edge.as_slice() } else { regs }).unwrap();
+        f
+            .set_block_contents(
+                arm,
+                body.as_slice(),
+                regs,
+                [join].as_slice(),
+                [entry].as_slice(),
+                if on_edge { edge.as_slice() } else { regs },
+            )
+            .unwrap();
         let live = if on_edge { param } else { addr }
         let values = [MachOperand.use_reg(live, .gpr64)];
-        let ret = f.push_inst(X86MachOp.ret.code(),
-            if on_edge or mode == 5usize { values.as_slice() } else { Slice<MachOperand>.empty() },
-            .flags = flags).unwrap();
-        f.set_block_contents(join, [ret].as_slice(), if on_edge { args.as_slice() } else { regs },
-            blocks, [arm].as_slice(), regs).unwrap();
+        let ret =
+            f
+                .push_inst(
+                    X86MachOp.ret.code(),
+                    if on_edge or mode == 5usize { values.as_slice() } else { Slice<MachOperand>.empty() },
+                    .flags = flags,
+                )
+                .unwrap();
+        f
+            .set_block_contents(
+                join,
+                [ret].as_slice(),
+                if on_edge { args.as_slice() } else { regs },
+                blocks,
+                [arm].as_slice(),
+                regs,
+            )
+            .unwrap();
 
-        let moved = try_sink_frame_addresses(f.ref)! { _ => std.panic.panic("frame placement failed"), }
+        let moved = try_sink_frame_addresses(f.ref)! {
+            _ => std.panic.panic("frame placement failed"),
+        }
         std.panic.assert_eq(moved, mode == 0usize or mode == 1usize or mode == 4usize);
         let site = if moved { arm } else { entry }
         std.panic.assert_eq(f.block_inst_slice(site)[0usize].*, home);
         std.panic.assert_eq(f.block_inst_slice(entry).len(), moved.select(1usize, 2usize));
         std.panic.assert_eq(f.block_inst_slice(arm).len(), body.len() + moved.select(1usize, 0usize));
         std.panic.assert_eq(f.block_inst_slice(join)[0usize].*, ret);
-        if on_edge { std.panic.assert_eq(f.block_edge_args_for_succ(arm, 0usize)[0usize].*, addr); }
-        let again = try_sink_frame_addresses(f.ref)! { _ => std.panic.panic("frame placement failed"), }
+        if on_edge {
+            std.panic.assert_eq(f.block_edge_args_for_succ(arm, 0usize)[0usize].*, addr);
+        }
+        let again = try_sink_frame_addresses(f.ref)! {
+            _ => std.panic.panic("frame placement failed"),
+        }
         std.panic.assert(not again);
     }
 }
@@ -532,32 +627,68 @@ test guarded_arithmetic_requires_a_private_use_path {
         let y = f.new_vreg(.vec128).unwrap();
         let a = f.new_vreg(.vec128).unwrap();
         let b = f.new_vreg(.vec128).unwrap();
-        let sum = f.push_inst(X86MachOp.float_binary.code(), [
-            MachOperand.def_reg(a, .vec128), MachOperand.use_reg(x, .vec128),
-            MachOperand.use_reg(y, .vec128), MachOperand.imm_i32(FlowFloatBinOp.add.code().as(i32)),
-            MachOperand.imm_i32(32i32),
-        ].as_slice()).unwrap();
+        let sum =
+            f
+                .push_inst(
+                    X86MachOp.float_binary.code(),
+                    [
+                        MachOperand.def_reg(a, .vec128),
+                        MachOperand.use_reg(x, .vec128),
+                        MachOperand.use_reg(y, .vec128),
+                        MachOperand.imm_i32(FlowFloatBinOp.add.code().as(i32)),
+                        MachOperand.imm_i32(32i32),
+                    ]
+                        .as_slice(),
+                )
+                .unwrap();
         let kind = if mode == 3usize { FlowFloatBinOp.div } else { FlowFloatBinOp.mul }
-        let product = f.push_inst(X86MachOp.float_binary.code(), [
-            MachOperand.def_reg(b, .vec128), MachOperand.use_reg(a, .vec128),
-            MachOperand.use_reg(y, .vec128), MachOperand.imm_i32(kind.code().as(i32)),
-            MachOperand.imm_i32(32i32),
-        ].as_slice()).unwrap();
+        let product =
+            f
+                .push_inst(
+                    X86MachOp.float_binary.code(),
+                    [
+                        MachOperand.def_reg(b, .vec128),
+                        MachOperand.use_reg(a, .vec128),
+                        MachOperand.use_reg(y, .vec128),
+                        MachOperand.imm_i32(kind.code().as(i32)),
+                        MachOperand.imm_i32(32i32),
+                    ]
+                        .as_slice(),
+                )
+                .unwrap();
         var flags = MachInstFlags.empty();
         flags.defs_flags = true;
-        let guard = f.push_inst(X86MachOp.ucomiss_rr.code(), [
-            MachOperand.use_reg(x, .vec128), MachOperand.use_reg(y, .vec128),
-        ].as_slice(), .flags = flags).unwrap();
+        let guard =
+            f
+                .push_inst(
+                    X86MachOp.ucomiss_rr.code(),
+                    [MachOperand.use_reg(x, .vec128), MachOperand.use_reg(y, .vec128)].as_slice(),
+                    .flags = flags,
+                )
+                .unwrap();
         var end = MachInstFlags.empty();
         end.is_terminator = true;
-        let jump = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(miss)].as_slice(),
-            .flags = end).unwrap();
+        let jump =
+            f
+                .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(miss)].as_slice(), .flags = end)
+                .unwrap();
         end.uses_flags = true;
-        let branch = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(hit)].as_slice(),
-            .flags = end).unwrap();
-        let check = f.push_inst(X86MachOp.ucomiss_rr.code(), [
-            MachOperand.use_reg(b, .vec128), MachOperand.use_reg(x, .vec128),
-        ].as_slice(), .flags = flags).unwrap();
+        let branch =
+            f
+                .push_inst(
+                    X86MachOp.jcc_z.code(),
+                    [MachOperand.branch_target(hit)].as_slice(),
+                    .flags = end,
+                )
+                .unwrap();
+        let check =
+            f
+                .push_inst(
+                    X86MachOp.ucomiss_rr.code(),
+                    [MachOperand.use_reg(b, .vec128), MachOperand.use_reg(x, .vec128)].as_slice(),
+                    .flags = flags,
+                )
+                .unwrap();
         let regs = Slice<VReg>.empty();
         let blocks = Slice<MachBlockId>.empty();
         var header = Vec<MachInstId>.new();
@@ -566,8 +697,12 @@ test guarded_arithmetic_requires_a_private_use_path {
         if mode == 4usize {
             var fence = MachInstFlags.empty();
             fence.has_side_effect = true;
-            header.push(f.push_inst(X86MachOp.mfence.code(), Slice<MachOperand>.empty(),
-                .flags = fence).unwrap());
+            header
+                .push(
+                    f
+                        .push_inst(X86MachOp.mfence.code(), Slice<MachOperand>.empty(), .flags = fence)
+                        .unwrap(),
+                );
         }
         header.push(guard);
         header.push(branch);
@@ -575,18 +710,43 @@ test guarded_arithmetic_requires_a_private_use_path {
         let param = f.new_vreg(.vec128).unwrap();
         let edge = [b];
         let params = [param];
-        f.set_block_contents(entry, header.as_slice(), [x, y].as_slice(),
-            [hit, miss].as_slice(), blocks, if mode == 5usize { edge.as_slice() } else { regs }).unwrap();
+        f
+            .set_block_contents(
+                entry,
+                header.as_slice(),
+                [x, y].as_slice(),
+                [hit, miss].as_slice(),
+                blocks,
+                if mode == 5usize { edge.as_slice() } else { regs },
+            )
+            .unwrap();
         f.set_block_contents(hit, [check].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
         var other = Vec<MachInstId>.new();
         if mode == 1usize {
-            other.push(f.push_inst(X86MachOp.ucomiss_rr.code(), [
-                MachOperand.use_reg(b, .vec128), MachOperand.use_reg(y, .vec128),
-            ].as_slice(), .flags = flags).unwrap());
+            other
+                .push(
+                    f
+                        .push_inst(
+                            X86MachOp.ucomiss_rr.code(),
+                            [MachOperand.use_reg(b, .vec128), MachOperand.use_reg(y, .vec128)].as_slice(),
+                            .flags = flags,
+                        )
+                        .unwrap(),
+                );
         }
-        f.set_block_contents(miss, other.as_slice(), if mode == 5usize { params.as_slice() } else { regs },
-            blocks, [entry].as_slice(), regs).unwrap();
-        let moved = try_sink_guarded_arithmetic(f.ref)! { _ => std.panic.panic("sink failed"), }
+        f
+            .set_block_contents(
+                miss,
+                other.as_slice(),
+                if mode == 5usize { params.as_slice() } else { regs },
+                blocks,
+                [entry].as_slice(),
+                regs,
+            )
+            .unwrap();
+        let moved = try_sink_guarded_arithmetic(f.ref)! {
+            _ => std.panic.panic("sink failed"),
+        }
         std.panic.assert_eq(moved, mode == 0usize);
         let body = if moved { hit } else { entry }
         std.panic.assert_eq(f.block_inst_slice(body)[0usize].*, sum);
@@ -614,50 +774,120 @@ test single_arm_base_pointer_loads_sink_only_without_intervening_writes {
         rf.has_mem_read = true;
         var wf = MachInstFlags.empty();
         wf.has_mem_write = true;
-        let ld_ptr = f.push_inst(X86MachOp.mov_rm64.code(), [
-            MachOperand.def_reg(ptr, .gpr64), MachOperand.use_reg(base, .gpr64), MachOperand.imm_i32(40i32),
-        ].as_slice(), .flags = rf).unwrap();
-        let ld_val = f.push_inst(X86MachOp.mov_rm64.code(), [
-            MachOperand.def_reg(val, .gpr64), MachOperand.use_reg(ptr, .gpr64), MachOperand.imm_i32(0i32),
-        ].as_slice(), .flags = rf).unwrap();
+        let ld_ptr =
+            f
+                .push_inst(
+                    X86MachOp.mov_rm64.code(),
+                    [
+                        MachOperand.def_reg(ptr, .gpr64),
+                        MachOperand.use_reg(base, .gpr64),
+                        MachOperand.imm_i32(40i32),
+                    ]
+                        .as_slice(),
+                    .flags = rf,
+                )
+                .unwrap();
+        let ld_val =
+            f
+                .push_inst(
+                    X86MachOp.mov_rm64.code(),
+                    [
+                        MachOperand.def_reg(val, .gpr64),
+                        MachOperand.use_reg(ptr, .gpr64),
+                        MachOperand.imm_i32(0i32),
+                    ]
+                        .as_slice(),
+                    .flags = rf,
+                )
+                .unwrap();
         var cmp_f = MachInstFlags.empty();
         cmp_f.defs_flags = true;
-        let guard = f.push_inst(X86MachOp.test_rr64.code(), [
-            MachOperand.use_reg(base, .gpr64), MachOperand.use_reg(base, .gpr64),
-        ].as_slice(), .flags = cmp_f).unwrap();
+        let guard =
+            f
+                .push_inst(
+                    X86MachOp.test_rr64.code(),
+                    [MachOperand.use_reg(base, .gpr64), MachOperand.use_reg(base, .gpr64)].as_slice(),
+                    .flags = cmp_f,
+                )
+                .unwrap();
         var end = MachInstFlags.empty();
         end.is_terminator = true;
-        let jump = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(miss)].as_slice(), .flags = end).unwrap();
+        let jump =
+            f
+                .push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(miss)].as_slice(), .flags = end)
+                .unwrap();
         end.uses_flags = true;
-        let branch = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(hit)].as_slice(), .flags = end).unwrap();
-        let use_hit = f.push_inst(X86MachOp.test_rr64.code(), [
-            MachOperand.use_reg(val, .gpr64), MachOperand.use_reg(val, .gpr64),
-        ].as_slice(), .flags = cmp_f).unwrap();
+        let branch =
+            f
+                .push_inst(
+                    X86MachOp.jcc_z.code(),
+                    [MachOperand.branch_target(hit)].as_slice(),
+                    .flags = end,
+                )
+                .unwrap();
+        let use_hit =
+            f
+                .push_inst(
+                    X86MachOp.test_rr64.code(),
+                    [MachOperand.use_reg(val, .gpr64), MachOperand.use_reg(val, .gpr64)].as_slice(),
+                    .flags = cmp_f,
+                )
+                .unwrap();
 
         var head = Vec<MachInstId>.new();
         head.push(ld_ptr);
         head.push(ld_val);
         if mode == 1usize {
-            head.push(f.push_inst(X86MachOp.mov_mr64.code(), [
-                MachOperand.use_reg(base, .gpr64), MachOperand.use_reg(base, .gpr64), MachOperand.imm_i32(0i32),
-            ].as_slice(), .flags = wf).unwrap());
+            head
+                .push(
+                    f
+                        .push_inst(
+                            X86MachOp.mov_mr64.code(),
+                            [
+                                MachOperand.use_reg(base, .gpr64),
+                                MachOperand.use_reg(base, .gpr64),
+                                MachOperand.imm_i32(0i32),
+                            ]
+                                .as_slice(),
+                            .flags = wf,
+                        )
+                        .unwrap(),
+                );
         }
         head.push(guard);
         head.push(branch);
         head.push(jump);
         let regs = Slice<VReg>.empty();
         let blocks = Slice<MachBlockId>.empty();
-        f.set_block_contents(entry, head.as_slice(), [base].as_slice(), [hit, miss].as_slice(), blocks, regs).unwrap();
+        f
+            .set_block_contents(
+                entry,
+                head.as_slice(),
+                [base].as_slice(),
+                [hit, miss].as_slice(),
+                blocks,
+                regs,
+            )
+            .unwrap();
         f.set_block_contents(hit, [use_hit].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
         var miss_body = Vec<MachInstId>.new();
         if mode == 2usize {
-            miss_body.push(f.push_inst(X86MachOp.test_rr64.code(), [
-                MachOperand.use_reg(val, .gpr64), MachOperand.use_reg(val, .gpr64),
-            ].as_slice(), .flags = cmp_f).unwrap());
+            miss_body
+                .push(
+                    f
+                        .push_inst(
+                            X86MachOp.test_rr64.code(),
+                            [MachOperand.use_reg(val, .gpr64), MachOperand.use_reg(val, .gpr64)].as_slice(),
+                            .flags = cmp_f,
+                        )
+                        .unwrap(),
+                );
         }
         f.set_block_contents(miss, miss_body.as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
 
-        let moved = try_sink_frame_addresses(f.ref)! { _ => std.panic.panic("load sink failed"), }
+        let moved = try_sink_frame_addresses(f.ref)! {
+            _ => std.panic.panic("load sink failed"),
+        }
         std.panic.assert_eq(moved, mode == 0usize);
         if mode == 0usize {
             std.panic.assert_eq(f.block_inst_slice(entry).len(), 3usize);

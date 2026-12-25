@@ -410,10 +410,7 @@ pub fn solve_unison_block(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     return .fallback while not is_unison_eligible(func, block, cfg);
 
@@ -437,11 +434,7 @@ fn solve_live_block(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and modify(live, vreg_affinity)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and modify(live, vreg_affinity),
 {
     return .fallback while not is_unison_eligible(func, block, cfg);
 

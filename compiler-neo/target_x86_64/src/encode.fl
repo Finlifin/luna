@@ -61,10 +61,12 @@ where
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
     fixups: FixupTable<.A = A, .allocator = allocator>,
+
     -- Keep the tuning choice unchanged when branch relaxation rebuilds
     -- the byte stream and recomputes each alignment gap.
     long_nops: bool = false,
     avx512f: bool = false,
+
     -- Set by post-RA emission only for a body with invariant RBP - RSP.
     fixed_frame_depth: i32 = 0i32,
 
@@ -93,6 +95,31 @@ where
 
     pub spec fn fixups_relocs_view(*self) -> MemoryView = self.fixups.relocs_view();
 
+    pub spec fn fixups_all_view(*self) -> MemoryView {
+        union_view(self.fixups_labels_view(), self.fixups_fixups_view(), self.fixups_relocs_view())
+    }
+
+    pub spec fn emit_outcomes(*self, allocator: *A) -> MemoryEffect =
+        modify(self, A.as(Allocator).alloc_state_view(allocator))
+            and read(.heap)
+            and write(.heap)
+            and kill(self.buffer(), .heap)
+            and system();
+
+    pub spec fn emit_view_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
+        modify(self, A.as(Allocator).alloc_state_view(allocator))
+            and read(.heap)
+            and write(.heap)
+            and kill(killed, .heap)
+            and system();
+
+    pub spec fn emit_fixup_outcomes(*self, allocator: *A) -> MemoryEffect =
+        self.emit_outcomes(allocator) and kill(self.fixups_all_view());
+
+    pub spec fn emit_label_fixup_outcomes(*self, allocator: *A) -> MemoryEffect =
+        self.emit_outcomes(allocator)
+            and kill(self.label_storage_view(), self.fixups_fixups_view(), self.fixups_relocs_view());
+
     pub fn new() -> Self {
         Self {
             bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
@@ -112,11 +139,14 @@ where
     pub fn clear(*self)
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.bytes.sub_view(0usize, self.bytes.length()), self.fixups.entries_view(), .heap)
-                and system(),
+            self
+                .emit_view_outcomes(
+                    alloc,
+                    union_view(
+                        self.bytes.sub_view(0usize, self.bytes.length()),
+                        self.fixups.entries_view(),
+                    ),
+                ),
     {
         self.fixed_frame_depth.* = 0i32;
         self.bytes.clear();
@@ -152,12 +182,7 @@ where
     -- =========================================================================
     pub fn try_emit_encoded(*self, inst: EncodedInst) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         let n = inst.len_usize();
         self.bytes.try_reserve(n)!;
@@ -168,12 +193,7 @@ where
 
     pub fn try_emit_legacy(*self, inst: LegacyInst) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         let encoded = inst.try_encode()!;
         self.try_emit_encoded(encoded)
@@ -181,12 +201,7 @@ where
 
     pub fn try_emit_vex_inst(*self, inst: VexInst) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         let encoded = inst.try_encode()!;
         self.try_emit_encoded(encoded)
@@ -194,12 +209,7 @@ where
 
     pub fn try_emit_evex_inst(*self, inst: EvexInst) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         let encoded = inst.try_encode()!;
         self.try_emit_encoded(encoded)
@@ -208,12 +218,7 @@ where
     {- ISA-gated VEX emitter requiring an `Avx2Cap` proof token minted from `IsaFeatureMask`. -}
     pub fn try_emit_vex_gated(*self, _cap: Avx2Cap, inst: VexInst) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_vex_inst(inst)
     }
@@ -221,12 +226,7 @@ where
     {- ISA-gated EVEX emitter requiring an `Avx512BwCap` proof token minted from `IsaFeatureMask`. -}
     pub fn try_emit_evex_gated(*self, _cap: Avx512BwCap, inst: EvexInst) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_emit_evex_inst(inst)
     }
@@ -251,24 +251,14 @@ where
     -- =========================================================================
     fn try_emit_u8(*self, b: u8) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.bytes.try_push(b)!;
     }
 
     fn try_emit_i32(*self, v: i32) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         let bv = v'bitvec;
         self.bytes.try_reserve(4usize)!;
@@ -280,12 +270,7 @@ where
 
     fn try_emit_u64(*self, v: u64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         let bv = v'bitvec;
         self.bytes.try_reserve(8usize)!;
@@ -392,36 +377,21 @@ where
     -- =========================================================================
     pub fn try_alloc_label(*self) -> ![AllocErr, X86EncodeErr] LabelId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.fixups_labels_view(), .heap)
-                and system(),
+        outcomes self.emit_view_outcomes(alloc, self.fixups_labels_view()),
     {
         self.fixups.try_alloc_label()
     }
 
     pub fn alloc_label(*self) -> !DecideAllocErr(alloc) !X86EncodeErr LabelId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.fixups_labels_view(), .heap)
-                and system(),
+        outcomes self.emit_view_outcomes(alloc, self.fixups_labels_view()),
     {
         self.fixups.alloc_label()
     }
 
     pub fn bind_label(*self, label: LabelId) -> !X86EncodeErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.fixups.label_view(label), .heap)
-                and system(),
+        outcomes self.emit_view_outcomes(alloc, self.fixups.label_view(label)),
     {
         let off = self.cur_offset()!;
         self.fixups.bind_label(label, off)
@@ -452,25 +422,29 @@ where
     fn try_alu_ri32(*self, is64: bool, ext: BitVec<3>, dst: Gpr64, imm: i32) -> !AllocErr void {
         let size = if is64 { OpSize.b64 } else { OpSize.b32 }
         if fits_i8(imm) {
-            self.try_emit_legacy_unchecked(
-                LegacyInst.gpr_rm_ext(
-                    size,
-                    OpcodeBytes.op1(0x83u8),
-                    ext,
-                    dst,
-                    .imm = InstImm.imm8(imm'bitvec[0..8].as(u8)),
-                ),
-            )
+            self
+                .try_emit_legacy_unchecked(
+                    LegacyInst
+                        .gpr_rm_ext(
+                            size,
+                            OpcodeBytes.op1(0x83u8),
+                            ext,
+                            dst,
+                            .imm = InstImm.imm8(imm'bitvec[0..8].as(u8)),
+                        ),
+                )
         } else {
-            self.try_emit_legacy_unchecked(
-                LegacyInst.gpr_rm_ext(
-                    size,
-                    OpcodeBytes.op1(0x81u8),
-                    ext,
-                    dst,
-                    .imm = InstImm.imm32(imm'bitvec.as(u32)),
-                ),
-            )
+            self
+                .try_emit_legacy_unchecked(
+                    LegacyInst
+                        .gpr_rm_ext(
+                            size,
+                            OpcodeBytes.op1(0x81u8),
+                            ext,
+                            dst,
+                            .imm = InstImm.imm32(imm'bitvec.as(u32)),
+                        ),
+                )
         }
     }
 

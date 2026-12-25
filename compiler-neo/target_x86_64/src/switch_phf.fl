@@ -308,11 +308,14 @@ where
             if all_cases_pure_const {
                 return .phf_lut { params: params }
             }
+
             -- With an explicit default every hash slot needs both a
             -- relative target and a verifier tag. A direct table needs
             -- only one 32-bit target per code, including holes.
-            if not def_is_exhaustive and span_u64 <= SWITCH_DENSE_MAX_SPAN
-                and span_u64 + 1u64 <= 2u64 * params.table_size.as(u64)
+            if
+                not def_is_exhaustive
+                    and span_u64 <= SWITCH_DENSE_MAX_SPAN
+                    and span_u64 + 1u64 <= 2u64 * params.table_size.as(u64)
             {
                 return .dense_jump_table { min_tag: min_t, span: span_u64.as(u32) }
             }
@@ -329,12 +332,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc))
-            and read(vals, .heap)
-            and write(.heap)
-            and kill(func.imm64_pool.buffer(), .heap)
-            and system(),
+    outcomes func.mutate_view_outcomes(alloc, func.imm64_pool.buffer()) and read(vals),
 {
     let start = func.imm64_pool.len().as(u32);
     for i in 0usize..vals.len() {
@@ -352,12 +350,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc))
-            and read(keys, .heap)
-            and write(.heap)
-            and kill(func.imm64_pool.buffer(), .heap)
-            and system(),
+    outcomes func.mutate_view_outcomes(alloc, func.imm64_pool.buffer()) and read(keys),
 {
     let start = func.imm64_pool.len().as(u32);
     var i = 0usize;

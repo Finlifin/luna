@@ -30,356 +30,263 @@ where
     -- =========================================================================
     -- Primitive Baseline SSE2 Scalar Float Instruction Encoders
     -- =========================================================================
-    fn try_sse_scalar_xx(*self, prefix: LegacyPrefix, opcode: u8, dst: XmmReg, src: XmmReg) -> !AllocErr void {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.sse_rr(prefix, OpcodeBytes.op2_0f(opcode), dst.low3(), dst.bit3(), src.low3(), src.bit3()),
-        )
+    fn try_sse_scalar_xx(
+        *self,
+        prefix: LegacyPrefix,
+        opcode: u8,
+        dst: XmmReg,
+        src: XmmReg,
+    ) -> !AllocErr void {
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .sse_rr(
+                        prefix,
+                        OpcodeBytes.op2_0f(opcode),
+                        dst.low3(),
+                        dst.bit3(),
+                        src.low3(),
+                        src.bit3(),
+                    ),
+            )
     }
 
     pub fn try_movd_xr(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.sse_rr(
-                LegacyPrefix.p66,
-                OpcodeBytes.op2_0f(0x6Eu8),
-                dst.low3(),
-                dst.bit3(),
-                src.low3(),
-                src.hi1(),
-            ),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .sse_rr(
+                        LegacyPrefix.p66,
+                        OpcodeBytes.op2_0f(0x6Eu8),
+                        dst.low3(),
+                        dst.bit3(),
+                        src.low3(),
+                        src.hi1(),
+                    ),
+            )
     }
 
     pub fn try_movd_rx(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.sse_rr(
-                LegacyPrefix.p66,
-                OpcodeBytes.op2_0f(0x7Eu8),
-                src.low3(),
-                src.bit3(),
-                dst.low3(),
-                dst.hi1(),
-            ),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .sse_rr(
+                        LegacyPrefix.p66,
+                        OpcodeBytes.op2_0f(0x7Eu8),
+                        src.low3(),
+                        src.bit3(),
+                        dst.low3(),
+                        dst.hi1(),
+                    ),
+            )
     }
 
     pub fn try_addss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x58u8, dst, src)
     }
 
     pub fn try_addsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x58u8, dst, src)
     }
 
     pub fn try_subss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x5Cu8, dst, src)
     }
 
     pub fn try_subsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x5Cu8, dst, src)
     }
 
     pub fn try_mulss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x59u8, dst, src)
     }
 
     pub fn try_mulsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x59u8, dst, src)
     }
 
     pub fn try_divss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x5Eu8, dst, src)
     }
 
     pub fn try_divsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x5Eu8, dst, src)
     }
 
     pub fn try_minss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x5Du8, dst, src)
     }
 
     pub fn try_minsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x5Du8, dst, src)
     }
 
     pub fn try_maxss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x5Fu8, dst, src)
     }
 
     pub fn try_maxsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x5Fu8, dst, src)
     }
 
     pub fn try_sqrtss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x51u8, dst, src)
     }
 
     pub fn try_sqrtsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x51u8, dst, src)
     }
 
     pub fn try_ucomiss(*self, lhs: XmmReg, rhs: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.none, 0x2Eu8, lhs, rhs)
     }
 
     pub fn try_ucomisd(*self, lhs: XmmReg, rhs: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.p66, 0x2Eu8, lhs, rhs)
     }
 
     pub fn try_cvtss2sd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x5Au8, dst, src)
     }
 
     pub fn try_cvtsd2ss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x5Au8, dst, src)
     }
 
     pub fn try_cvtsi2ss_xr64(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.sse_rr(
-                LegacyPrefix.pf3,
-                OpcodeBytes.op2_0f(0x2Au8),
-                dst.low3(),
-                dst.bit3(),
-                src.low3(),
-                src.hi1(),
-                .size = OpSize.b64,
-            ),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .sse_rr(
+                        LegacyPrefix.pf3,
+                        OpcodeBytes.op2_0f(0x2Au8),
+                        dst.low3(),
+                        dst.bit3(),
+                        src.low3(),
+                        src.hi1(),
+                        .size = OpSize.b64,
+                    ),
+            )
     }
 
     pub fn try_cvtsi2sd_xr64(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.sse_rr(
-                LegacyPrefix.pf2,
-                OpcodeBytes.op2_0f(0x2Au8),
-                dst.low3(),
-                dst.bit3(),
-                src.low3(),
-                src.hi1(),
-                .size = OpSize.b64,
-            ),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .sse_rr(
+                        LegacyPrefix.pf2,
+                        OpcodeBytes.op2_0f(0x2Au8),
+                        dst.low3(),
+                        dst.bit3(),
+                        src.low3(),
+                        src.hi1(),
+                        .size = OpSize.b64,
+                    ),
+            )
     }
 
     pub fn try_cvttss2si_r64x(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.sse_rr(
-                LegacyPrefix.pf3,
-                OpcodeBytes.op2_0f(0x2Cu8),
-                dst.low3(),
-                dst.hi1(),
-                src.low3(),
-                src.bit3(),
-                .size = OpSize.b64,
-            ),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .sse_rr(
+                        LegacyPrefix.pf3,
+                        OpcodeBytes.op2_0f(0x2Cu8),
+                        dst.low3(),
+                        dst.hi1(),
+                        src.low3(),
+                        src.bit3(),
+                        .size = OpSize.b64,
+                    ),
+            )
     }
 
     pub fn try_cvttsd2si_r64x(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
-        self.try_emit_legacy_unchecked(
-            LegacyInst.sse_rr(
-                LegacyPrefix.pf2,
-                OpcodeBytes.op2_0f(0x2Cu8),
-                dst.low3(),
-                dst.hi1(),
-                src.low3(),
-                src.bit3(),
-                .size = OpSize.b64,
-            ),
-        )
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .sse_rr(
+                        LegacyPrefix.pf2,
+                        OpcodeBytes.op2_0f(0x2Cu8),
+                        dst.low3(),
+                        dst.hi1(),
+                        src.low3(),
+                        src.bit3(),
+                        .size = OpSize.b64,
+                    ),
+            )
     }
 
     -- =========================================================================
@@ -387,12 +294,7 @@ where
     -- =========================================================================
     pub fn try_emit_baseline_tzcnt(*self, dst: Gpr64, src: Gpr64, width_bits: u32) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         -- BSF must consume the source before either spill register can
         -- be reused. MOV preserves the zero flag for the fallback CMOV.
@@ -423,12 +325,7 @@ where
 
     pub fn try_emit_baseline_lzcnt(*self, dst: Gpr64, src: Gpr64, width_bits: u32) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.emit_outcomes(alloc),
     {
         let scratch = scalar_scratch(dst);
         when {
@@ -470,18 +367,7 @@ where
         width_bits: u32,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.label_storage_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_label_fixup_outcomes(alloc),
     {
         let bits = scalar_scratch(dst);
         when {
@@ -510,18 +396,7 @@ where
         ctrl: Gpr64,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.label_storage_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_label_fixup_outcomes(alloc),
     {
         -- Baseline x86-64 `BEXTR dst, src, ctrl` (zero BMI1, alias-safe even when `dst`/`src`/`ctrl` == `rcx`):
         -- `start = ctrl[7:0]`, `len = ctrl[15:8]`; returns `0` if `start >= 64` or `len == 0`,
@@ -735,7 +610,9 @@ where
             self.try_or_rr64(dst, Gpr64.r11)!;
         }
         self.bind_label(done_lbl)!;
-        if output != dst { self.try_mov_rr64(output, dst)!; }
+        if output != dst {
+            self.try_mov_rr64(output, dst)!;
+        }
     }
 
     pub fn try_emit_float_unary_gp(
@@ -746,18 +623,7 @@ where
         width_bits: u32,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.label_storage_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_label_fixup_outcomes(alloc),
     {
         let is_f32 = width_bits == 32u32;
         let x14 = XmmReg.from_u8(14u8).unwrap();
@@ -801,18 +667,7 @@ where
         .reuse_rhs: bool = false,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.label_storage_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_label_fixup_outcomes(alloc),
     {
         let is_f32 = width_bits == 32u32;
         let x14 = XmmReg.from_u8(if swap_scratch { 15u8 } else { 14u8 }).unwrap();
@@ -907,18 +762,7 @@ where
         width_bits: u32,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.fixups_labels_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_fixup_outcomes(alloc),
     {
         let is_f32 = width_bits == 32u32;
         let x14 = XmmReg.from_u8(14u8).unwrap();
@@ -938,24 +782,17 @@ where
         is_f32: bool,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.fixups_labels_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_fixup_outcomes(alloc),
     {
         -- Compare in the direction that makes unordered fail A and AE.
         let swap = cc matches .slt or .ult or .sle or .ule;
         let a = if swap { rhs } else { lhs }
         let b = if swap { lhs } else { rhs }
-        if is_f32 { self.try_ucomiss(a, b)!; } else { self.try_ucomisd(a, b)!; }
+        if is_f32 {
+            self.try_ucomiss(a, b)!;
+        } else {
+            self.try_ucomisd(a, b)!;
+        }
         let cond = cc match {
             .slt or .ult or .sgt or .ugt => CondCode.a,
             .sle or .ule or .sge or .uge => CondCode.ae,
@@ -999,18 +836,7 @@ where
         scratch: Gpr64,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.label_storage_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_label_fixup_outcomes(alloc),
     {
         kind match {
             .f32_to_f64 => {
@@ -1034,19 +860,20 @@ where
                     -- MXCSR rounding. Merge the unused lanes from dst so
                     -- the scalar conversion needs no extra live register.
                     let pp = if is_f32 { VexPp.pf3 } else { VexPp.pf2 }
-                    self.try_emit_evex_unchecked(
-                        EvexInst {
-                            map: VexMap.map_0f,
-                            pp: pp,
-                            len: EvexLen.l128,
-                            w: 1,
-                            r_bit3: dst.bit3(),
-                            vvvv: dst.low4(),
-                            mask: WriteMask.none,
-                            opcode: 0x7Bu8,
-                            payload: EncodedMem.reg_reg(dst.low3(), src.low3(), src.hi1()),
-                        },
-                    )!;
+                    self
+                        .try_emit_evex_unchecked(
+                            EvexInst {
+                                map: VexMap.map_0f,
+                                pp: pp,
+                                len: EvexLen.l128,
+                                w: 1,
+                                r_bit3: dst.bit3(),
+                                vvvv: dst.low4(),
+                                mask: WriteMask.none,
+                                opcode: 0x7Bu8,
+                                payload: EncodedMem.reg_reg(dst.low3(), src.low3(), src.hi1()),
+                            },
+                        )!;
                     return;
                 }
                 let hi_lbl = self.try_alloc_label()!;
@@ -1065,7 +892,9 @@ where
                 -- operand in the usual scratch register. In that case
                 -- recover the discarded bit from CF without a second GPR.
                 let half = if scratch == Gpr64.r11 or src == Gpr64.r11 {
-                    if scratch != src { self.try_mov_rr64(scratch, src)!; }
+                    if scratch != src {
+                        self.try_mov_rr64(scratch, src)!;
+                    }
                     self.try_shr_ri8(scratch, 1u6)!;
                     let even = self.try_alloc_label()!;
                     self.try_jcc_label(CondCode.ae, even)!;
@@ -1075,7 +904,9 @@ where
                 } else {
                     self.try_mov_rr64(Gpr64.r11, src)!;
                     self.try_shr_ri8(Gpr64.r11, 1u6)!;
-                    if scratch != src { self.try_mov_rr64(scratch, src)!; }
+                    if scratch != src {
+                        self.try_mov_rr64(scratch, src)!;
+                    }
                     self.try_and_ri32(scratch, 1i32)!;
                     self.try_or_rr64(Gpr64.r11, scratch)!;
                     Gpr64.r11
@@ -1100,18 +931,7 @@ where
         kind: FlowScalarConvKind,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.label_storage_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_label_fixup_outcomes(alloc),
     {
         let x14 = XmmReg.from_u8(14u8).unwrap();
         kind match {
@@ -1141,30 +961,33 @@ where
         kind: FlowScalarConvKind,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.label_storage_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
+        outcomes self.emit_label_fixup_outcomes(alloc),
     {
-        if kind == .f32_to_i64 { self.try_cvttss2si_r64x(dst, src)!; return; }
-        if kind == .f64_to_i64 { self.try_cvttsd2si_r64x(dst, src)!; return; }
+        if kind == .f32_to_i64 {
+            self.try_cvttss2si_r64x(dst, src)!;
+            return;
+        }
+        if kind == .f64_to_i64 {
+            self.try_cvttsd2si_r64x(dst, src)!;
+            return;
+        }
         let x14 = XmmReg.from_u8(14u8).unwrap();
         let x15 = XmmReg.from_u8(15u8).unwrap();
+
         -- Unsigned conversions modify the input. Preserve live SSA
         -- operands and copy spills before reusing the second scratch.
-        if src != x14 { self.try_vmovdqu_xx(x14, src)!; }
+        if src != x14 {
+            self.try_vmovdqu_xx(x14, src)!;
+        }
         kind match {
-            .f32_to_u8_sat or .f64_to_u8_sat or .f32_to_u16_sat or .f64_to_u16_sat
-            or .f32_to_u32_sat or .f64_to_u32_sat => {
+            .f32_to_u8_sat
+            or .f64_to_u8_sat
+            or .f32_to_u16_sat
+            or .f64_to_u16_sat
+            or .f32_to_u32_sat
+            or .f64_to_u32_sat => {
                 let single = kind matches .f32_to_u8_sat or .f32_to_u16_sat or .f32_to_u32_sat;
+
                 -- PXOR. MAX with zero as the second operand also selects
                 -- zero for unordered input. Both bounds then fit in i64.
                 self.try_sse_scalar_xx(LegacyPrefix.p66, 0xEFu8, x15, x15)!;
@@ -1178,7 +1001,9 @@ where
                 } else {
                     -- u32.MAX rounds up to 2^32 in f32. Widen first so
                     -- the upper endpoint is exactly representable.
-                    if single { self.try_cvtss2sd(x14, x14)!; }
+                    if single {
+                        self.try_cvtss2sd(x14, x14)!;
+                    }
                     let limit = when {
                         kind == .f64_to_u8_sat => 255.0f64,
                         kind == .f64_to_u16_sat => 65535.0f64,
@@ -1219,6 +1044,7 @@ where
                     self.try_subsd(x14, x15)!;
                     self.try_cvttsd2si_r64x(dst, x14)!;
                 }
+
                 -- Restore the high bit in place. A spill may assign dst
                 -- to r11, so loading an XOR mask there loses the result.
                 self.try_btc_ri8(dst, 63u6)!;

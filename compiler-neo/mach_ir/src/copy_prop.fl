@@ -66,6 +66,12 @@ where
     idom: Vec<?MachBlockId, .A = A, .allocator = allocator>,
 }
 
+impl DomInfo<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    spec fn all_views(*self) -> MemoryView {
+        union_view(self.rpo_num.buffer(), self.rpo_order.buffer(), self.idom.buffer())
+    }
+}
+
 fn intersect_idom(
     idom: Slice<?MachBlockId>,
     rpo_num: Slice<u32>,
@@ -101,10 +107,7 @@ fn try_compute_dom_info(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     let n = func.block_count();
     var rpo_num = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
@@ -326,11 +329,7 @@ pub fn compact_block_insts_in_place(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and read(keep)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and read(keep),
 {
     let blk? = func.blocks.get(block.index()) else { return; }
     let start = blk.insts.start_usize();
@@ -365,11 +364,7 @@ pub fn compact_ssa_params(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and read(param_keep, param_subst)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc) and read(param_keep, param_subst),
 {
     let n_blocks = func.block_count();
     var rewritten = 0u32;
@@ -457,10 +452,7 @@ fn verify_mach_ssa_invariants(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     let n_blocks = func.block_count();
     let vc = func.vreg_count();
@@ -555,6 +547,24 @@ where
     keep_insts: Vec<bool, .A = A, .allocator = allocator>,
 }
 
+impl CopyPropScratch<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    spec fn all_views(*self) -> MemoryView {
+        union_view(
+            self.def_count.buffer(),
+            self.def_block.buffer(),
+            self.def_pos.buffer(),
+            self.is_param.buffer(),
+            self.constrained.buffer(),
+            self.copy_subst.buffer(),
+            self.root_extended.buffer(),
+            self.dead_copy_blocks.buffer(),
+            self.dead_copy_slots.buffer(),
+            self.dead_copy_dsts.buffer(),
+            self.keep_insts.buffer(),
+        )
+    }
+}
+
 -- Apply a single round of SSA copy forwarding + trivial block-param elimination.
 -- Reuses `scratch` buffers across fixpoint rounds to avoid per-round allocations.
 fn try_run_copy_prop_round(
@@ -568,26 +578,9 @@ where
     quote alloc: lift *A,
     requires separated(report, func.state_view()),
     outcomes
-        modify(func, dom, scratch, report, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(
-                func.state_view(),
-                dom.rpo_num.buffer(),
-                dom.rpo_order.buffer(),
-                dom.idom.buffer(),
-                scratch.def_count.buffer(),
-                scratch.def_block.buffer(),
-                scratch.def_pos.buffer(),
-                scratch.is_param.buffer(),
-                scratch.constrained.buffer(),
-                scratch.copy_subst.buffer(),
-                scratch.root_extended.buffer(),
-                scratch.dead_copy_blocks.buffer(),
-                scratch.dead_copy_slots.buffer(),
-                scratch.dead_copy_dsts.buffer(),
-                scratch.keep_insts.buffer(),
-                .heap,
-            )
-            and system(),
+        func.mutate_outcomes(alloc)
+            and modify(dom, scratch, report)
+            and kill(dom.all_views(), scratch.all_views()),
 {
     let n_blocks = func.block_count();
     let vc = func.vreg_count();
@@ -962,10 +955,7 @@ pub fn try_propagate_ssa_mach_copies(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     return error MachErr.InvalidSsaForm while not func.ssa_valid.*;
 
@@ -1045,10 +1035,7 @@ pub fn propagate_ssa_mach_copies(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
-            and kill(func.state_view(), .heap)
-            and system(),
+    outcomes func.mutate_outcomes(alloc),
 {
     deliver_domain_alloc<alloc>(MachErr, try_propagate_ssa_mach_copies(func))
 }
