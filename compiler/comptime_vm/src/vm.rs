@@ -5607,10 +5607,35 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
             }
             "list_concat" if args.len() >= 2 => {
+                let eff_result_ty = if args.len() >= 3 {
+                    let raw_elem = self.freeze_to_term(args[0], FreezeMode::MaterializeClosed)?;
+                    let elem_ty = self.resolve_active_type_term(raw_elem);
+                    let tid = self.host.tid();
+                    match self.host.pool().view(result_ty) {
+                        TermData::NormalForm { head, sort, .. } => self.host.pool().intern_term(
+                            tid,
+                            &TermKey::NormalForm {
+                                head,
+                                args: &[elem_ty],
+                                sort,
+                            },
+                        ),
+                        TermData::Nominal { decl, .. } => self.host.pool().intern_term(
+                            tid,
+                            &TermKey::Nominal {
+                                decl,
+                                args: &[elem_ty],
+                            },
+                        ),
+                        _ => self.resolve_active_type_term(result_ty),
+                    }
+                } else {
+                    self.resolve_active_type_term(result_ty)
+                };
                 let pool = self.host.pool();
                 let lhs = args[args.len() - 2];
                 let rhs = args[args.len() - 1];
-                return eval_list_concat_val(&mut self.arena, pool, lhs, rhs, result_ty);
+                return eval_list_concat_val(&mut self.arena, pool, lhs, rhs, eff_result_ty);
             }
             "comptime_integer_div_trunc" if args.len() >= 2 => {
                 let target = self.host.target_data();
@@ -6504,13 +6529,36 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             "list_concat" => {
                 // Accepts `(a, b)` or `(T, a, b)` -> returns concatenated list.
+                let eff_result_ty = if args.len() >= 3 {
+                    let elem_ty = self.resolve_active_type_term(args[0]);
+                    match self.pool().view(_result_ty) {
+                        TermData::NormalForm { head, sort, .. } => self.pool().intern_term(
+                            tid,
+                            &TermKey::NormalForm {
+                                head,
+                                args: &[elem_ty],
+                                sort,
+                            },
+                        ),
+                        TermData::Nominal { decl, .. } => self.pool().intern_term(
+                            tid,
+                            &TermKey::Nominal {
+                                decl,
+                                args: &[elem_ty],
+                            },
+                        ),
+                        _ => self.resolve_active_type_term(_result_ty),
+                    }
+                } else {
+                    self.resolve_active_type_term(_result_ty)
+                };
                 let (a, b) = if args.len() >= 2 {
                     (args[args.len() - 2], args[args.len() - 1])
                 } else {
                     return Ok(self.pool().intern_term(
                         tid,
                         &TermKey::ValListConcat {
-                            ty: _result_ty,
+                            ty: eff_result_ty,
                             parts: &[],
                         },
                     ));
@@ -6543,7 +6591,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 Ok(self.pool().intern_term(
                     tid,
                     &TermKey::ValListConcat {
-                        ty: _result_ty,
+                        ty: eff_result_ty,
                         parts: &combined,
                     },
                 ))
@@ -7144,6 +7192,612 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     subj,
                     _result_ty,
                 )
+            }
+            "field_value" => {
+                if args.len() < 2 {
+                    return Err(VmError::InvalidOperation(
+                        "field_value expects (value, field_name)".into(),
+                    ));
+                }
+                let val_t = args[0];
+                let fname = crate::reflection::extract_sym(self.pool(), args[1])?;
+                match self.pool().view(val_t) {
+                    TermData::ValNominal {
+                        ty,
+                        variant: None,
+                        fields,
+                    } => {
+                        let decl_fields = crate::reflection::nominal_or_record_fields(
+                            self.host,
+                            self.staged_synth,
+                            ty,
+                        )?;
+                        let idx = decl_fields
+                            .iter()
+                            .position(|f| f.name == fname)
+                            .ok_or(VmError::UnknownField(fname))?;
+                        fields
+                            .into_iter()
+                            .nth(idx)
+                            .ok_or(VmError::FieldOutOfBounds {
+                                index: idx as u32,
+                                len: decl_fields.len(),
+                            })
+                    }
+                    TermData::ValRecord(entries) => entries
+                        .into_iter()
+                        .find(|(k, _)| *k == fname)
+                        .map(|(_, v)| v)
+                        .ok_or(VmError::UnknownField(fname)),
+                    other => Err(VmError::TypeMismatch {
+                        expected: "struct or record value",
+                        detail: format!("field_value on {other:?}"),
+                    }),
+                }
+            }
+            "construct_struct" => {
+                if args.len() < 2 {
+                    return Err(VmError::InvalidOperation(
+                        "construct_struct expects (Type, fields)".into(),
+                    ));
+                }
+                let target_ty = self.resolve_active_type_term(args[0]);
+                let fields_val = args[1];
+                let field_vals: SmallVec<[TermId; 8]> = match self.pool().view(fields_val) {
+                    TermData::ValUnit => SmallVec::new(),
+                    TermData::ValTuple(es) => es.into_iter().collect(),
+                    TermData::ValRecord(entries) => entries.into_iter().map(|(_, v)| v).collect(),
+                    TermData::ValNominal { fields, .. }
+                        if fields.len() == 1
+                            && matches!(self.pool().view(fields[0]), TermData::ValRecord(_)) =>
+                    {
+                        if let TermData::ValRecord(entries) = self.pool().view(fields[0]) {
+                            entries.into_iter().map(|(_, v)| v).collect()
+                        } else {
+                            SmallVec::new()
+                        }
+                    }
+                    _ => smallvec::smallvec![fields_val],
+                };
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValNominal {
+                        ty: target_ty,
+                        variant: None,
+                        fields: &field_vals,
+                    },
+                ))
+            }
+            "construct_enum" => {
+                if args.len() < 3 {
+                    return Err(VmError::InvalidOperation(
+                        "construct_enum expects (Type, variant_index, fields)".into(),
+                    ));
+                }
+                let enum_ty = self.resolve_active_type_term(args[0]);
+                let vi = term_to_usize(self.pool(), args[1])? as u32;
+                let fields_val = args[2];
+                let field_vals: SmallVec<[TermId; 8]> = match self.pool().view(fields_val) {
+                    TermData::ValUnit => SmallVec::new(),
+                    TermData::ValTuple(es) => es.into_iter().collect(),
+                    _ => smallvec::smallvec![fields_val],
+                };
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValNominal {
+                        ty: enum_ty,
+                        variant: Some(vi),
+                        fields: &field_vals,
+                    },
+                ))
+            }
+            "comptime_enum_variant_index" => {
+                let Some(&val_t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "comptime_enum_variant_index expects 1 argument".into(),
+                    ));
+                };
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::ComptimeEnumVariantIndex,
+                    val_t,
+                    _result_ty,
+                )
+            }
+            "comptime_enum_variant_field_values" => {
+                let Some(&val_t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "comptime_enum_variant_field_values expects 1 argument".into(),
+                    ));
+                };
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::ComptimeEnumVariantFieldValues,
+                    val_t,
+                    _result_ty,
+                )
+            }
+            "enum_encoding" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                let code: u64 = if let TermData::Nominal { decl, .. } = self.pool().view(subj) {
+                    if !crate::synth::is_staged_decl(decl) {
+                        let _ = self.host.ensure_nominal_header(decl);
+                    }
+                    if let Some(fcu) = self.host.fcu() {
+                        if fcu.symbol_enums.read().contains_key(&decl) {
+                            1
+                        } else if fcu.pattern_enums.read().contains_key(&decl) {
+                            2
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                Ok(crate::ops_kernel::intern_u64_term(self.pool(), tid, code))
+            }
+            "union_field_names" => {
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "union_field_names requires a union type argument".into(),
+                    ));
+                };
+                let mut names: SmallVec<[TermId; 8]> = SmallVec::new();
+                if let TermData::Nominal { decl, .. } = self.pool().view(t) {
+                    if let Some(staged) = self.staged_synth.lookup_nominal(decl) {
+                        let fsyms: SmallVec<[SymId; 8]> =
+                            staged.fields.iter().map(|f| f.name).collect();
+                        for fsym in fsyms {
+                            names.push(self.pool().intern_term(tid, &TermKey::ValSymbol(fsym)));
+                        }
+                    } else if let Ok(hdr) = self.host.ensure_nominal_header(decl)
+                        && hdr.kind == fcu::DeclKind::Union
+                    {
+                        let raw: Vec<u32> = self.pool().extra_slice(hdr.fields).to_vec();
+                        for pair in raw.chunks_exact(2) {
+                            names.push(
+                                self.pool()
+                                    .intern_term(tid, &TermKey::ValSymbol(SymId(pair[0]))),
+                            );
+                        }
+                    } else {
+                        return Err(VmError::InvalidOperation(
+                            "union_field_names requires a concrete union type".into(),
+                        ));
+                    }
+                } else {
+                    return Err(VmError::InvalidOperation(
+                        "union_field_names requires a concrete union type".into(),
+                    ));
+                }
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: _result_ty,
+                        parts: &names,
+                    },
+                ))
+            }
+            "union_field_types" => {
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "union_field_types requires a union type argument".into(),
+                    ));
+                };
+                let mut types: SmallVec<[TermId; 8]> = SmallVec::new();
+                if let TermData::Nominal { decl, args: targs } = self.pool().view(t) {
+                    let arg_vec: SmallVec<[TermId; 4]> = targs.into_iter().collect();
+                    if let Some(staged) = self.staged_synth.lookup_nominal(decl) {
+                        for f in &staged.fields {
+                            types.push(f.ty);
+                        }
+                    } else if let Ok(hdr) = self.host.ensure_nominal_header(decl)
+                        && hdr.kind == fcu::DeclKind::Union
+                    {
+                        let raw: Vec<u32> = self.pool().extra_slice(hdr.fields).to_vec();
+                        for pair in raw.chunks_exact(2) {
+                            let mut ft = TermId(pair[1]);
+                            if !arg_vec.is_empty() {
+                                ft = semantic_pool::subst_term(self.pool(), tid, ft, 0, &arg_vec);
+                            }
+                            types.push(ft);
+                        }
+                    } else {
+                        return Err(VmError::InvalidOperation(
+                            "union_field_types requires a concrete union type".into(),
+                        ));
+                    }
+                } else {
+                    return Err(VmError::InvalidOperation(
+                        "union_field_types requires a concrete union type".into(),
+                    ));
+                }
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: _result_ty,
+                        parts: &types,
+                    },
+                ))
+            }
+            "union_field_spans" => {
+                let Some(&subj) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "union_field_spans requires a union type argument".into(),
+                    ));
+                };
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::StructFieldSpans,
+                    subj,
+                    _result_ty,
+                )
+            }
+            "union_field_attributes" => {
+                let Some(&subj) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "union_field_attributes requires a union type argument".into(),
+                    ));
+                };
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::StructFieldAttributes,
+                    subj,
+                    _result_ty,
+                )
+            }
+            "union_is_c_abi" => {
+                let Some(&raw_t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "union_is_c_abi requires a union type argument".into(),
+                    ));
+                };
+                let t = self.resolve_active_type_term(raw_t);
+                let is_c = if let TermData::Nominal { decl, .. } = self.pool().view(t) {
+                    if let Some(staged) = self.staged_synth.lookup_nominal(decl) {
+                        staged.is_c_abi
+                    } else {
+                        let _ = self.host.ensure_nominal_header(decl);
+                        self.host
+                            .decl_attr_object(decl)
+                            .and_then(|obj| {
+                                if let TermData::ValRecord(entries) = self.pool().view(obj) {
+                                    for (k, v) in entries {
+                                        let ks = self.pool().sym_str(k);
+                                        if matches!(ks, "__flurry_c_abi" | "__flurry_repr_c") {
+                                            if let TermData::ValBool(b) = self.pool().view(v) {
+                                                return Some(b);
+                                            }
+                                        } else if ks == "__flurry_abi"
+                                            && let TermData::ValSymbol(s) = self.pool().view(v)
+                                            && self.pool().sym_str(s) == "c"
+                                        {
+                                            return Some(true);
+                                        }
+                                    }
+                                }
+                                None
+                            })
+                            .unwrap_or(false)
+                            || self
+                                .host
+                                .fcu()
+                                .and_then(|f| f.decls.meta(decl))
+                                .is_some_and(|m| m.flags.contains(fcu::DeclFlags::C_ABI))
+                    }
+                } else {
+                    false
+                };
+                Ok(if is_c {
+                    TermId::VAL_TRUE
+                } else {
+                    TermId::VAL_FALSE
+                })
+            }
+            "struct_field_visibilities" => {
+                let Some(&raw_t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "struct_field_visibilities requires a struct or record type".into(),
+                    ));
+                };
+                let t = self.resolve_active_type_term(raw_t);
+                let fields =
+                    crate::reflection::nominal_or_record_fields(self.host, self.staged_synth, t)?;
+                let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(fields.len());
+                let decl_opt = match self.pool().view(t) {
+                    TermData::Nominal { decl, .. } if !crate::synth::is_staged_decl(decl) => {
+                        let _ = self.host.ensure_nominal_header(decl);
+                        Some(decl)
+                    }
+                    _ => None,
+                };
+                for idx in 0..fields.len() {
+                    let vis_code: u64 = decl_opt
+                        .and_then(|d| {
+                            self.host
+                                .fcu()
+                                .and_then(|f| f.decls.field_visibility(d, idx))
+                        })
+                        .map(u64::from)
+                        .unwrap_or(1);
+                    out.push(crate::ops_kernel::intern_u64_term(
+                        self.pool(),
+                        tid,
+                        vis_code,
+                    ));
+                }
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: _result_ty,
+                        parts: &out,
+                    },
+                ))
+            }
+            "struct_field_is_visible" => {
+                if args.len() < 3 {
+                    return Err(VmError::InvalidOperation(
+                        "struct_field_is_visible expects (Type, index, Context)".into(),
+                    ));
+                }
+                let subj = self.resolve_active_type_term(args[0]);
+                let fidx = term_to_usize(self.pool(), args[1])?;
+                let ctx_term = args[2];
+                let visible = if let TermData::Nominal { decl, .. } = self.pool().view(subj)
+                    && !crate::synth::is_staged_decl(decl)
+                {
+                    let _ = self.host.ensure_nominal_header(decl);
+                    let fcu = self.host.fcu();
+                    let vis = fcu.and_then(|f| f.decls.field_visibility(decl, fidx));
+                    match vis {
+                        Some(1) | None => true,
+                        Some(code) => {
+                            let (caller_pkg, caller_mod) =
+                                if let TermData::ValNominal { fields, .. } =
+                                    self.pool().view(ctx_term)
+                                {
+                                    let p = fields
+                                        .into_iter()
+                                        .next()
+                                        .and_then(|t| match self.pool().view(t) {
+                                            TermData::ValString(s) => {
+                                                Some(self.pool().sym_str(s).to_string())
+                                            }
+                                            _ => None,
+                                        })
+                                        .unwrap_or_default();
+                                    let m = if let TermData::ValNominal { fields: fs, .. } =
+                                        self.pool().view(ctx_term)
+                                    {
+                                        fs.into_iter()
+                                            .nth(1)
+                                            .and_then(|t| match self.pool().view(t) {
+                                                TermData::ValString(s) => {
+                                                    Some(self.pool().sym_str(s).to_string())
+                                                }
+                                                _ => None,
+                                            })
+                                            .unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
+                                    (p, m)
+                                } else {
+                                    (String::new(), String::new())
+                                };
+                            if let Some(fcu) = fcu
+                                && let Some(meta) = fcu.decls.meta(decl)
+                            {
+                                let decl_pkg = fcu
+                                    .packages
+                                    .package_name(meta.pkg)
+                                    .and_then(|s| self.pool().try_sym_str(s))
+                                    .unwrap_or("");
+                                if caller_pkg != decl_pkg {
+                                    false
+                                } else if code == 0 {
+                                    true
+                                } else {
+                                    let decl_mod =
+                                        fcu.modules.module_path(meta.module, self.pool());
+                                    caller_mod == decl_mod
+                                        || caller_mod.starts_with(&format!("{decl_mod}."))
+                                }
+                            } else {
+                                true
+                            }
+                        }
+                    }
+                } else {
+                    true
+                };
+                Ok(if visible {
+                    TermId::VAL_TRUE
+                } else {
+                    TermId::VAL_FALSE
+                })
+            }
+            "struct_is_bit_packed" | "struct_is_byte_packed" => {
+                let Some(&raw_t) = args.first() else {
+                    return Ok(TermId::VAL_FALSE);
+                };
+                let t = self.resolve_active_type_term(raw_t);
+                let want = if bname == "struct_is_bit_packed" {
+                    semantic_pool::PackedMode::Bit as u8
+                } else {
+                    semantic_pool::PackedMode::Byte as u8
+                };
+                let matched = if let TermData::Nominal { decl, .. } = self.pool().view(t) {
+                    if let Some(sn) = self.staged_synth.lookup_nominal(decl) {
+                        sn.packed_mode as u8 == want
+                    } else if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
+                        hdr.packed_mode == want
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                Ok(if matched {
+                    TermId::VAL_TRUE
+                } else {
+                    TermId::VAL_FALSE
+                })
+            }
+            "struct_field_byte_offsets" => {
+                let Some(&raw_t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "struct_field_byte_offsets requires a struct or record type".into(),
+                    ));
+                };
+                let t = self.resolve_active_type_term(raw_t);
+                self.target_sensitive = true;
+                crate::reflection::eval_struct_field_byte_offsets(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    t,
+                    _result_ty,
+                )
+            }
+            "struct_field_default_entry" => {
+                if args.len() < 2 {
+                    return Err(VmError::InvalidOperation(
+                        "struct_field_default_entry expects (Type, index)".into(),
+                    ));
+                }
+                let subj = self.resolve_active_type_term(args[0]);
+                let fidx = term_to_usize(self.pool(), args[1])?;
+                let val_opt = if let TermData::Nominal { decl, .. } = self.pool().view(subj)
+                    && !crate::synth::is_staged_decl(decl)
+                {
+                    let _ = self.host.ensure_nominal_header(decl);
+                    self.host
+                        .member_default_values(decl)
+                        .and_then(|defs| defs.get(fidx).copied().flatten())
+                } else {
+                    None
+                };
+                match val_opt {
+                    Some(v) => Ok(self
+                        .pool()
+                        .intern_term(tid, &TermKey::ValRecord(&[(SymId::EMPTY, v)]))),
+                    None => Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&[]))),
+                }
+            }
+            "object_get_entry_as" => {
+                if args.len() < 3 {
+                    return Err(VmError::InvalidOperation(
+                        "object_get_entry_as expects (Type, Object, Symbol)".into(),
+                    ));
+                }
+                let wanted = self.resolve_active_type_term(args[0]);
+                let obj_t = args[1];
+                let ks = crate::reflection::extract_sym(self.pool(), args[2])?;
+                let rec_term = match self.pool().view(obj_t) {
+                    TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                    _ => obj_t,
+                };
+                let is_int_prim = |t: TermId| {
+                    matches!(
+                        self.pool().view(t),
+                        TermData::Primitive(
+                            semantic_pool::Primitive::Integer
+                                | semantic_pool::Primitive::I8
+                                | semantic_pool::Primitive::I16
+                                | semantic_pool::Primitive::I32
+                                | semantic_pool::Primitive::I64
+                                | semantic_pool::Primitive::I128
+                                | semantic_pool::Primitive::Isize
+                                | semantic_pool::Primitive::U8
+                                | semantic_pool::Primitive::U16
+                                | semantic_pool::Primitive::U32
+                                | semantic_pool::Primitive::U64
+                                | semantic_pool::Primitive::U128
+                                | semantic_pool::Primitive::Usize
+                        )
+                    )
+                };
+                let is_float_prim = |t: TermId| {
+                    matches!(
+                        self.pool().view(t),
+                        TermData::Primitive(
+                            semantic_pool::Primitive::Float
+                                | semantic_pool::Primitive::F16
+                                | semantic_pool::Primitive::Bf16
+                                | semantic_pool::Primitive::F32
+                                | semantic_pool::Primitive::F64
+                        )
+                    )
+                };
+                let val_matches = |ev: TermId, target: TermId| -> bool {
+                    if target == TermId::ANY_TYPE {
+                        return true;
+                    }
+                    let actual = crate::reflection::infer_value_type_basic(self.pool(), tid, ev);
+                    actual == target
+                        || actual == TermId::ANY_TYPE
+                        || (matches!(self.pool().view(ev), TermData::ValInt(_))
+                            && is_int_prim(target))
+                        || (matches!(
+                            self.pool().view(ev),
+                            TermData::ValDecimal(_)
+                                | TermData::ValFloat32(_)
+                                | TermData::ValFloat64(_)
+                        ) && is_float_prim(target))
+                };
+                let mut matched_val: Option<TermId> = None;
+                if let TermData::ValRecord(entries) = self.pool().view(rec_term) {
+                    for (ek, ev) in entries.into_iter().rev() {
+                        if ek == ks {
+                            if val_matches(ev, wanted) {
+                                matched_val = Some(ev);
+                            } else if let TermData::Optional(inner) = self.pool().view(wanted) {
+                                if let TermData::ValOptional { value: None, .. } =
+                                    self.pool().view(ev)
+                                {
+                                    matched_val = Some(self.pool().intern_term(
+                                        tid,
+                                        &TermKey::ValOptional {
+                                            ty: wanted,
+                                            value: None,
+                                        },
+                                    ));
+                                } else if val_matches(ev, inner) {
+                                    matched_val = Some(self.pool().intern_term(
+                                        tid,
+                                        &TermKey::ValOptional {
+                                            ty: wanted,
+                                            value: Some(ev),
+                                        },
+                                    ));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                match matched_val {
+                    Some(v) => Ok(self
+                        .pool()
+                        .intern_term(tid, &TermKey::ValRecord(&[(ks, v)]))),
+                    None => Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&[]))),
+                }
             }
             "object_length" => {
                 let obj_arg = args.last().copied().unwrap_or(TermId::VAL_UNIT);

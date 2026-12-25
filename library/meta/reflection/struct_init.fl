@@ -1,0 +1,106 @@
+use bindings;
+use builtin.math.{bit_and, bit_or, wrapping_shl}
+use builtin.mem.{MaybeUninit, drop_in_place, read, write}
+use builtin.{Array, Drop, Integer, Type, bool, u32, u64, usize, void}
+use reflection.members.FieldOf;
+
+pure comptime fn init_word_count(comptime S: Type) -> usize {
+    let n = bindings.struct_field_names(S).len();
+    if n == 0 { 1usize } else { ((n + 63) / 64).as(usize) }
+}
+
+{- Exception-safe, incremental, out-of-order struct builder with automatic reverse-order
+   `Drop` of initialized fields on early exit (`!` return or incomplete drop). -}
+pub struct StructInit where S: Type, .WORDS: usize = init_word_count(S) {
+    storage: MaybeUninit<S>,
+    init_mask: Array<u64, WORDS>,
+    finished: bool,
+}
+
+impl StructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
+    pub fn new() -> StructInit<S, .WORDS = WORDS> {
+        StructInit<S, .WORDS = WORDS> { storage: unsafe { MaybeUninit<S>.uninit() }, init_mask: Array<u64, WORDS>.from_repeat(0u64), finished: false }
+    }
+
+    {- Initialize (or overwrite, dropping any previously initialized value) field `f`. -}
+    pub fn put(*self, comptime f: FieldOf<S>, value: defer f.Type()) -> void {
+        const IDX: Integer = f.index().as(Integer);
+        const WORD: usize = (IDX / 64).as(usize);
+        const BIT: u32 = (IDX % 64).as(u32);
+        let mask: u64 = wrapping_shl(1u64, BIT);
+        if bit_and(self.init_mask[WORD].*, mask) != 0u64 {
+            inline if S.is_byte_packed() and Type.align_of(f.Type()) > 1usize {
+                let _prev = f.read_unaligned(self.storage.as_mut_ptr());
+            } else {
+                unsafe {
+                    drop_in_place(f.ptr(self.storage.as_mut_ptr()));
+                }
+            }
+        }
+        inline if S.is_byte_packed() and Type.align_of(f.Type()) > 1usize {
+            f.write_unaligned(self.storage.as_mut_ptr(), value);
+        } else {
+            unsafe {
+                write(f.ptr(self.storage.as_mut_ptr()), value);
+            }
+        }
+        self.init_mask[WORD].* = bit_or(self.init_mask[WORD].*, mask);
+    }
+
+    {- Check whether field `f` has been initialized. -}
+    pub fn has(*self, comptime f: FieldOf<S>) -> bool {
+        const IDX: Integer = f.index().as(Integer);
+        const WORD: usize = (IDX / 64).as(usize);
+        const BIT: u32 = (IDX % 64).as(u32);
+        bit_and(self.init_mask[WORD].*, wrapping_shl(1u64, BIT)) != 0u64
+    }
+
+    {- Check whether every declared field of `S` has been initialized. -}
+    pub fn is_complete(*self) -> bool {
+        const N: Integer = bindings.struct_field_names(S).len();
+        inline for i in 0..N {
+            const WORD: usize = (i / 64).as(usize);
+            const BIT: u32 = (i % 64).as(u32);
+            if bit_and(self.init_mask[WORD].*, wrapping_shl(1u64, BIT)) == 0u64 {
+                return false;
+            }
+        }
+        true
+    }
+
+    {- Consume this builder and yield the initialized `S` if every field was populated;
+       otherwise returns `null` and drops every initialized field in reverse declaration order. -}
+    pub fn finish(self) -> ?S {
+        var this = self;
+        if not this.is_complete() {
+            return null;
+        }
+        this.finished = true;
+        unsafe { read(this.storage.as_ptr()) }
+    }
+}
+
+impl Drop for StructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
+    fn drop(*self) {
+        if self.finished.* {
+            return;
+        }
+        const FIELDS = S.fields(.include_private = true);
+        const N: Integer = FIELDS.len();
+        inline for rev_i in 0..N {
+            const IDX: Integer = N - 1 - rev_i;
+            const F = FIELDS[IDX];
+            const WORD: usize = (IDX / 64).as(usize);
+            const BIT: u32 = (IDX % 64).as(u32);
+            if bit_and(self.init_mask[WORD].*, wrapping_shl(1u64, BIT)) != 0u64 {
+                inline if S.is_byte_packed() and Type.align_of(F.Type()) > 1usize {
+                    let _dropped = F.read_unaligned(self.storage.as_mut_ptr());
+                } else {
+                    unsafe {
+                        drop_in_place(F.ptr(self.storage.as_mut_ptr()));
+                    }
+                }
+            }
+        }
+    }
+}

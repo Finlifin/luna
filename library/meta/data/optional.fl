@@ -368,7 +368,7 @@ comptime impl ComptimeEq for ?T where T :- ComptimeEq {
         self match {
             left? =>
                 other match {
-                    right? => left.as(ComptimeEq).eq(right),
+                    right? => left == right,
                     null => false,
                 },
             null => other matches null,

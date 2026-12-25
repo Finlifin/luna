@@ -225,6 +225,10 @@ pub trait ComptimeHost {
         None
     }
 
+    fn member_default_values(&self, _decl: DeclId) -> Option<Vec<Option<TermId>>> {
+        None
+    }
+
     fn global_runtime_digest(&self, origin: GlobalRuntimeId) -> Option<[u8; 32]> {
         self.pool().global_runtime_digest(origin)
     }
@@ -360,6 +364,7 @@ pub struct ComptimeServices {
     nf_roles: RwLock<FxHashMap<DeclId, NormalFormRole>>,
     decl_attr_objects: RwLock<FxHashMap<DeclId, TermId>>,
     member_attr_objects: RwLock<FxHashMap<DeclId, Vec<TermId>>>,
+    member_default_values: RwLock<FxHashMap<DeclId, Vec<Option<TermId>>>>,
     member_spans: RwLock<FxHashMap<DeclId, Vec<(FileId, SourceSpan)>>>,
     enum_variant_field_spans: RwLock<FxHashMap<DeclId, Vec<Vec<(FileId, SourceSpan)>>>>,
     pipeline_snapshots: RwLock<FxHashMap<u64, IirFuncSnapshot>>,
@@ -383,6 +388,7 @@ impl ComptimeServices {
             nf_roles: RwLock::new(FxHashMap::default()),
             decl_attr_objects: RwLock::new(FxHashMap::default()),
             member_attr_objects: RwLock::new(FxHashMap::default()),
+            member_default_values: RwLock::new(FxHashMap::default()),
             member_spans: RwLock::new(FxHashMap::default()),
             enum_variant_field_spans: RwLock::new(FxHashMap::default()),
             pipeline_snapshots: RwLock::new(FxHashMap::default()),
@@ -494,6 +500,14 @@ impl ComptimeServices {
 
     pub fn member_attr_objects(&self, decl: DeclId) -> Option<Vec<TermId>> {
         self.member_attr_objects.read().get(&decl).cloned()
+    }
+
+    pub fn register_member_default_values(&self, decl: DeclId, defaults: Vec<Option<TermId>>) {
+        self.member_default_values.write().insert(decl, defaults);
+    }
+
+    pub fn member_default_values(&self, decl: DeclId) -> Option<Vec<Option<TermId>>> {
+        self.member_default_values.read().get(&decl).cloned()
     }
 
     pub fn register_member_spans(&self, decl: DeclId, spans: Vec<(FileId, SourceSpan)>) {
@@ -926,6 +940,10 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
 
     fn member_attr_objects(&self, decl: DeclId) -> Option<Vec<TermId>> {
         self.services.and_then(|s| s.member_attr_objects(decl))
+    }
+
+    fn member_default_values(&self, decl: DeclId) -> Option<Vec<Option<TermId>>> {
+        self.services.and_then(|s| s.member_default_values(decl))
     }
 }
 

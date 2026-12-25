@@ -614,7 +614,9 @@ pub type TypePropsEpoch = (
 // local. Keep only value IDs in this bounded front cache. An FCU can move, or a
 // later compilation can reuse its address, so pointer identity is insufficient.
 static NEXT_RESOLUTION_DOMAIN: AtomicU64 = AtomicU64::new(1);
+
 type TraitEpoch = (u64, u64, u64, u64);
+
 type TraitKey = (u64, TraitEpoch, DeclId, TermId);
 
 struct RecentTraits<T: Copy> {
@@ -721,6 +723,9 @@ pub struct Fcu {
     pub refinements: RefinementPool,
     pub pattern_enums:
         parking_lot::RwLock<rustc_hash::FxHashMap<semantic_pool::DeclId, PatternEnumLayout>>,
+    pub symbol_enums: parking_lot::RwLock<
+        rustc_hash::FxHashMap<semantic_pool::DeclId, Vec<semantic_pool::SymId>>,
+    >,
     pub param_refinements: parking_lot::RwLock<
         rustc_hash::FxHashMap<(semantic_pool::DeclId, usize), (semantic_pool::FileId, u32)>,
     >,
@@ -810,6 +815,7 @@ impl Fcu {
             runtime_origins: GlobalRuntimeOrigins::new(),
             refinements: RefinementPool::new(),
             pattern_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
+            symbol_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             param_refinements: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             field_call_contracts: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             link_libs: parking_lot::RwLock::new(Vec::new()),

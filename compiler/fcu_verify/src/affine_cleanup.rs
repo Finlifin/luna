@@ -7052,8 +7052,43 @@ pub fn verify_affine_and_cleanup(
     let mut local_is_copy = Vec::with_capacity(local_count);
     let mut local_is_linear = Vec::with_capacity(local_count);
     let mut local_needs_drop = Vec::with_capacity(local_count);
+    let is_comptime_erased_ty = |fcu: &fcu::Fcu, ty: TermId| -> bool {
+        match fcu.pool.view(ty) {
+            semantic_pool::TermData::Primitive(p) => p.is_comptime_only(),
+            semantic_pool::TermData::DomainMarker(d) => d != semantic_pool::DomainMarker::Any,
+            semantic_pool::TermData::ComptimeFunction(_)
+            | semantic_pool::TermData::NormalFormFunction { .. }
+            | semantic_pool::TermData::CodeExpr { .. }
+            | semantic_pool::TermData::CodePattern { .. } => true,
+            semantic_pool::TermData::Nominal { decl, .. } => {
+                fcu.decls
+                    .nominals
+                    .get(decl.0)
+                    .is_some_and(|hdr| hdr.is_comptime_only)
+                    || fcu.cold_meta.decl_path(decl).is_some_and(|p| {
+                        p.starts_with("meta.")
+                            && !p.ends_with(".SourceSpan")
+                            && !p.ends_with(".CallerLocation")
+                            && !p.ends_with(".StructInit")
+                    })
+            }
+            semantic_pool::TermData::NormalForm { head, .. } => fcu
+                .cold_meta
+                .decl_path(head)
+                .is_some_and(|p| p.starts_with("meta.")),
+            _ => false,
+        }
+    };
     for meta in body.locals {
         let ty = meta.ty.core;
+        if meta.flags.contains(body_ir::LocalFlags::COMPTIME_REF)
+            || is_comptime_erased_ty(pt.fcu, ty)
+        {
+            local_is_copy.push(true);
+            local_is_linear.push(false);
+            local_needs_drop.push(false);
+            continue;
+        }
         let is_lin = pt.fcu.requires_exact_use(ty, &proven_linear_rigids);
         let is_cp = !is_lin && is_copy_with_proven_rigids(pt, ty, provider, &proven_copy_rigids, 0);
         local_is_copy.push(is_cp);

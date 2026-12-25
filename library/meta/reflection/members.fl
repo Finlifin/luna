@@ -1,0 +1,444 @@
+use List;
+use ast.span.SourceSpan;
+use bindings;
+use bindings.Object;
+use builtin.mem.{ManuallyDrop, ptr_addr, raw_read_unaligned, raw_write_unaligned}
+use builtin.{Context, Integer, Symbol, Type, bool, u8, usize, void}
+use compilation;
+use reflection.structure.{VariantKind, Visibility, parse_variant_kind}
+
+{- Private capability witness: unnameable and unconstructible outside this module,
+   preventing user code from forging `FieldOf<S>`, `VariantOf<E>`, or `VariantFieldOf<E>`. -}
+private struct Seal {}
+
+pure comptime fn decode_visibility(code: u8) -> Visibility {
+    code match {
+        1u8 => Visibility.public,
+        2u8 => Visibility.module_private,
+        _ => Visibility.package,
+    }
+}
+
+{- Proof-carrying handle to a single declared field of struct or anonymous record `S`.
+   Metadata queries (`name`, `Type`, `vis`, `span`, `byte_offset`, `attrs`) are always safe
+   at comptime; value/pointer projection (`get`, `ptr`, `read_unaligned`, `write_unaligned`,
+   `with_ref`) is statically checked at every caller's instantiation site for visibility,
+   union safety, alignment, bit-packed restriction, and volatile rules. -}
+pub struct FieldOf where S: Type {
+    raw_owner: Type,
+    raw_name: Symbol,
+    raw_index: usize,
+    raw_field_type: Type,
+    raw_vis: Visibility,
+    raw_span: SourceSpan,
+    raw_byte_offset: ?usize,
+    raw_attrs: Object,
+    seal: Seal,
+}
+
+impl FieldOf<S> where S: builtin.Type {
+    pub pure comptime fn Owner(self) -> builtin.Type = self.raw_owner;
+
+    pub pure comptime fn Type(self) -> builtin.Type = self.raw_field_type;
+
+    pub pure comptime fn name(self) -> Symbol = self.raw_name;
+
+    pub pure comptime fn index(self) -> usize = self.raw_index;
+
+    pub pure comptime fn vis(self) -> Visibility = self.raw_vis;
+
+    pub pure comptime fn span(self) -> SourceSpan = self.raw_span;
+
+    pub pure comptime fn byte_offset(self) -> ?usize = self.raw_byte_offset;
+
+    pub pure comptime fn attrs(self) -> Object = self.raw_attrs;
+
+    pub pure comptime fn attr(self, key: Symbol, comptime T: builtin.Type) -> ?T {
+        self.raw_attrs.get(key, T)
+    }
+
+    pub pure comptime fn default_entry(self) -> Object {
+        bindings.struct_field_default_entry(self.raw_owner, self.raw_index)
+    }
+
+    pub pure comptime fn get(comptime self, value: S) -> defer self.Type() {
+        defer bindings.field_value(value, self.raw_name)
+    }
+
+    pub pure fn ptr(comptime self, base: *S) -> &base *defer self.Type()
+    where
+        outcomes empty_effect(),
+    {
+        defer bindings.field_ptr(base, self.raw_name)
+    }
+
+    pub fn read_unaligned(comptime self, base: *S) -> defer self.Type() {
+        const F = self.Type();
+        inline if S.is_bit_packed() {
+            compilation.err("cannot call `FieldOf.read_unaligned` on a bit-packed struct field");
+        } else {
+            const OFF = builtin.Type.field_offset_of(S, self.raw_name);
+            unsafe { raw_read_unaligned(F, ptr_addr(base) + OFF) }
+        }
+    }
+
+    pub fn write_unaligned(comptime self, base: *S, value: defer self.Type()) -> void {
+        inline if S.is_bit_packed() {
+            compilation.err("cannot call `FieldOf.write_unaligned` on a bit-packed struct field");
+        } else {
+            const OFF = builtin.Type.field_offset_of(S, self.raw_name);
+            unsafe { raw_write_unaligned(ptr_addr(base) + OFF, value) }
+        }
+    }
+
+    pub fn with_ref(comptime self, base: *S, lambda body: %c fn(*defer self.Type()) -> R) -> R
+    where
+        R,
+        c: builtin.Type.vars.Closure,
+        outcomes modify(base) and read(.heap, .external) and write(.heap, .external) and kill(base.*'cell, .heap, .external) and system(),
+    {
+        const F = self.Type();
+        inline if S.is_byte_packed() and builtin.Type.align_of(F) > 1usize {
+            var slot = ManuallyDrop<F>.new(self.read_unaligned(base));
+            body(unsafe { slot.get_mut() })
+        } else {
+            body(self.ptr(base))
+        }
+    }
+}
+
+{- Fixed-bit encoding metadata attached to variants of fixed-bit / pattern-encoded enums. -}
+pub struct VariantBitLayout {
+    raw_width: Integer,
+    raw_base_type: ?Type,
+    raw_mask: Integer,
+    raw_value: Integer,
+    raw_offsets: List<Integer>,
+}
+
+impl VariantBitLayout {
+    pub pure comptime fn width(self) -> Integer = self.raw_width;
+
+    pub pure comptime fn BaseType(self) -> ?Type = self.raw_base_type;
+
+    pub pure comptime fn mask(self) -> Integer = self.raw_mask;
+
+    pub pure comptime fn value(self) -> Integer = self.raw_value;
+
+    pub pure comptime fn offsets(self) -> List<Integer> = self.raw_offsets;
+}
+
+{- Proof-carrying handle to a single payload field inside a variant of enum `E`. -}
+pub struct VariantFieldOf where E: Type {
+    raw_owner: Type,
+    raw_variant_index: usize,
+    raw_field_index: usize,
+    raw_name: ?Symbol,
+    raw_field_type: Type,
+    raw_span: SourceSpan,
+    seal: Seal,
+}
+
+impl VariantFieldOf<E> where E: builtin.Type {
+    pub pure comptime fn Owner(self) -> builtin.Type = self.raw_owner;
+
+    pub pure comptime fn Type(self) -> builtin.Type = self.raw_field_type;
+
+    pub pure comptime fn variant_index(self) -> usize = self.raw_variant_index;
+
+    pub pure comptime fn index(self) -> usize = self.raw_field_index;
+
+    pub pure comptime fn name(self) -> ?Symbol = self.raw_name;
+
+    pub pure comptime fn span(self) -> SourceSpan = self.raw_span;
+
+    pub fn ptr(comptime self, base: *E) -> &base ?*defer self.Type()
+    where
+        outcomes read(base),
+    {
+        defer bindings.enum_variant_field_ptr(E, base, self.raw_variant_index, self.raw_field_index)
+    }
+
+    pub spec fn observe_ptr(comptime self, base: *E) -> &base ?*defer self.Type() {
+        defer bindings.observe_variant_field_ptr(E, base, self.raw_variant_index, self.raw_field_index)
+    }
+}
+
+{- Proof-carrying handle to a single declared variant of enum `E`. -}
+pub struct VariantOf where E: Type {
+    raw_owner: Type,
+    raw_index: usize,
+    raw_name: Symbol,
+    raw_path: List<Symbol>,
+    raw_kind: VariantKind,
+    raw_attrs: Object,
+    raw_span: SourceSpan,
+    raw_fields: List<VariantFieldOf<E>>,
+    raw_symbol_code: ?Symbol,
+    raw_bit_layout: ?VariantBitLayout,
+    seal: Seal,
+}
+
+impl VariantOf<E> where E: Type {
+    pub pure comptime fn Owner(self) -> Type = self.raw_owner;
+
+    pub pure comptime fn index(self) -> usize = self.raw_index;
+
+    pub pure comptime fn name(self) -> Symbol = self.raw_name;
+
+    pub pure comptime fn path(self) -> List<Symbol> = self.raw_path;
+
+    pub pure comptime fn kind(self) -> VariantKind = self.raw_kind;
+
+    pub pure comptime fn attrs(self) -> Object = self.raw_attrs;
+
+    pub pure comptime fn attr(self, key: Symbol, comptime T: Type) -> ?T {
+        self.raw_attrs.get(key, T)
+    }
+
+    pub pure comptime fn span(self) -> SourceSpan = self.raw_span;
+
+    pub pure comptime fn fields(self) -> List<VariantFieldOf<E>> = self.raw_fields;
+
+    pub pure comptime fn symbol_code(self) -> ?Symbol = self.raw_symbol_code;
+
+    pub pure comptime fn bit_layout(self) -> ?VariantBitLayout = self.raw_bit_layout;
+
+    pub fn is_active(comptime self, ptr: *E) -> bool
+    where
+        outcomes read(ptr),
+    {
+        bindings.enum_variant_index(ptr) == self.raw_index
+    }
+
+    pub pure comptime fn comptime_is_active(comptime self, val: E) -> bool {
+        bindings.comptime_enum_variant_index(val) == self.raw_index.as(Integer)
+    }
+
+    pub fn construct(comptime self, fields: F) -> &fields E where F: Type {
+        bindings.construct_enum(E, self.raw_index, fields)
+    }
+
+    pub pure comptime fn comptime_construct(comptime self, fields: F) -> E where F: Type {
+        bindings.comptime_construct_enum(E, self.raw_index, fields)
+    }
+}
+
+impl Type {
+    {- Enumerate proof-carrying `FieldOf<self>` handles in declaration order.
+       By default (`include_private = false`), only fields visible at the call site are
+       returned. With `.include_private = true`, all declared fields are returned for
+       metadata inspection; runtime/comptime projection still enforces caller visibility! -}
+    pub pure comptime fn fields(self, .include_private: bool = false, implicit __caller__: Context) -> List<FieldOf<self>> {
+        var out: List<FieldOf<self>> = [];
+        if Type.predicates.is_struct(self) {
+            let decl_span = bindings.declaration_span(self);
+            let names = bindings.struct_field_names(self);
+            let types = bindings.struct_field_types(self);
+            let spans = bindings.struct_field_spans(self);
+            let attrs = bindings.struct_field_attributes(self);
+            let vis_codes = bindings.struct_field_visibilities(self);
+            let offsets = bindings.struct_field_byte_offsets(self);
+            let count = names.len();
+            for i in 0..count {
+                let idx = i.as(usize);
+                if include_private or bindings.struct_field_is_visible(self, idx, __caller__) {
+                    let vis = vis_codes.get(i) match {
+                        code? => decode_visibility(code),
+                        null => Visibility.public,
+                    }
+                    let span = spans.get(i) match {
+                        s? => s,
+                        null => decl_span,
+                    }
+                    let off = offsets.get(i) match {
+                        o? => o,
+                        null => null,
+                    }
+                    let fattrs = attrs.get(i) match {
+                        a? => a,
+                        null => Object.empty(),
+                    }
+                    out
+                        .append(
+                            FieldOf<self> {
+                                raw_owner: self,
+                                raw_name: names[i],
+                                raw_index: idx,
+                                raw_field_type: types[i],
+                                raw_vis: vis,
+                                raw_span: span,
+                                raw_byte_offset: off,
+                                raw_attrs: fattrs,
+                                seal: Seal {},
+                            },
+                        );
+                }
+            }
+            return out;
+        }
+        if Type.predicates.is_anonymous_record(self) {
+            let decl_span = bindings.declaration_span(self);
+            let names = bindings.record_field_names(self);
+            let types = bindings.record_field_types(self);
+            let spans = bindings.record_field_spans(self);
+            let offsets = bindings.struct_field_byte_offsets(self);
+            let count = names.len();
+            for i in 0..count {
+                let idx = i.as(usize);
+                let span = spans.get(i) match {
+                    s? => s,
+                    null => decl_span,
+                }
+                let off = offsets.get(i) match {
+                    o? => o,
+                    null => null,
+                }
+                out
+                    .append(
+                        FieldOf<self> {
+                            raw_owner: self,
+                            raw_name: names[i],
+                            raw_index: idx,
+                            raw_field_type: types[i],
+                            raw_vis: Visibility.public,
+                            raw_span: span,
+                            raw_byte_offset: off,
+                            raw_attrs: Object.empty(),
+                            seal: Seal {},
+                        },
+                    );
+            }
+            return out;
+        }
+        out
+    }
+
+    {- Look up one proof-carrying `FieldOf<self>` handle by declared field name. -}
+    pub pure comptime fn field(self, name: Symbol, .include_private: bool = false, implicit __caller__: Context) -> ?FieldOf<self> {
+        let all = self.fields(.include_private = include_private, .__caller__ = __caller__);
+        let count = all.len();
+        for i in 0..count {
+            let f = all[i];
+            if f.raw_name == name {
+                return f;
+            }
+        }
+        null
+    }
+
+    {- Enumerate proof-carrying `VariantOf<self>` handles in declaration order. -}
+    pub pure comptime fn variants(self) -> List<VariantOf<self>> {
+        var out: List<VariantOf<self>> = [];
+        if not Type.predicates.is_enum(self) {
+            return out;
+        }
+        let decl_span = bindings.declaration_span(self);
+        let paths = bindings.enum_variant_paths(self);
+        let shapes = bindings.enum_variant_shapes(self);
+        let fnames = bindings.enum_variant_field_names(self);
+        let ftypes = bindings.enum_variant_field_types(self);
+        let vspans = bindings.enum_variant_spans(self);
+        let vfspans = bindings.enum_variant_field_spans(self);
+        let vattrs = bindings.enum_variant_attributes(self);
+        let encoding = bindings.enum_encoding(self);
+        let sym_codes: List<Symbol> = if encoding == 1u8 { bindings.enum_symbol_values(self) } else { [] }
+        let bit_width: Integer = if encoding == 2u8 { bindings.enum_bit_width(self) } else { 0 }
+        let bit_base: ?Type = if encoding == 2u8 { bindings.enum_bit_base_type(self) } else { null }
+        let bit_masks: List<Integer> = if encoding == 2u8 { bindings.enum_bit_masks(self) } else { [] }
+        let bit_values: List<Integer> = if encoding == 2u8 { bindings.enum_bit_values(self) } else { [] }
+        let bit_offsets: List<List<Integer>> = if encoding == 2u8 { bindings.enum_bit_offsets(self) } else { [] }
+        let vcount = paths.len();
+        for vi in 0..vcount {
+            let path = paths[vi];
+            let vname = path.last() match {
+                sym? => sym,
+                null => .unknown,
+            }
+            let kind = parse_variant_kind(shapes[vi]);
+            let vspan = vspans.get(vi) match {
+                s? => s,
+                null => decl_span,
+            }
+            let attr_obj = vattrs.get(vi) match {
+                a? => a,
+                null => Object.empty(),
+            }
+            let this_fnames = fnames[vi];
+            let this_ftypes = ftypes[vi];
+            let this_fspans = vfspans.get(vi) match {
+                ls? => ls,
+                null => [],
+            }
+            var vfields: List<VariantFieldOf<self>> = [];
+            let fcount = this_ftypes.len();
+            for fi in 0..fcount {
+                let fspan = this_fspans.get(fi) match {
+                    s? => s,
+                    null => vspan,
+                }
+                let opt_fname: ?Symbol = if kind == VariantKind.tuple { null } else { this_fnames.get(fi) }
+                vfields
+                    .append(
+                        VariantFieldOf<self> {
+                            raw_owner: self,
+                            raw_variant_index: vi.as(usize),
+                            raw_field_index: fi.as(usize),
+                            raw_name: opt_fname,
+                            raw_field_type: this_ftypes[fi],
+                            raw_span: fspan,
+                            seal: Seal {},
+                        },
+                    );
+            }
+            let sym_code: ?Symbol = if encoding == 1u8 { sym_codes.get(vi) } else { null }
+            let bit_layout: ?VariantBitLayout = if encoding == 2u8 {
+                let mask = bit_masks.get(vi) match {
+                    m? => m,
+                    null => 0,
+                }
+                let val = bit_values.get(vi) match {
+                    v? => v,
+                    null => 0,
+                }
+                let offs = bit_offsets.get(vi) match {
+                    os? => os,
+                    null => [],
+                }
+                VariantBitLayout { raw_width: bit_width, raw_base_type: bit_base, raw_mask: mask, raw_value: val, raw_offsets: offs }
+            } else {
+                null
+            }
+            out
+                .append(
+                    VariantOf<self> {
+                        raw_owner: self,
+                        raw_index: vi.as(usize),
+                        raw_name: vname,
+                        raw_path: path,
+                        raw_kind: kind,
+                        raw_attrs: attr_obj,
+                        raw_span: vspan,
+                        raw_fields: vfields,
+                        raw_symbol_code: sym_code,
+                        raw_bit_layout: bit_layout,
+                        seal: Seal {},
+                    },
+                );
+        }
+        out
+    }
+
+    {- Look up one proof-carrying `VariantOf<self>` handle by declared variant name. -}
+    pub pure comptime fn variant(self, name: Symbol) -> ?VariantOf<self> {
+        let all = self.variants();
+        let count = all.len();
+        for i in 0..count {
+            let v = all[i];
+            if v.raw_name == name {
+                return v;
+            }
+        }
+        null
+    }
+}

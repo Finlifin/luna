@@ -319,7 +319,10 @@ impl CalleeContractView {
 
         let (purity_tier, memory_effect) = if is_pure {
             // `pure fn` / `^attrs.purity.p4` promises P4; `^attrs.purity.p5` promises P5.
-            let mem = if has_ptr_param {
+            if sig_declares_empty {
+                footprint.clear();
+            }
+            let mem = if has_ptr_param && !sig_declares_empty {
                 MemoryEffect::ArgMemRead
             } else {
                 MemoryEffect::None

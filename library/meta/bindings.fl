@@ -8,6 +8,7 @@ use builtin.compiler.{
 use builtin.{
     Any,
     CallDescription,
+    Context,
     Integer,
     NoReturn,
     Symbol,
@@ -54,6 +55,19 @@ pub const compiler_object_slice: comptime fn(Object, Integer, Integer) -> Object
 const compiler_struct_field_types: comptime fn(Type) -> List<Type> = .struct_field_types'builtin;
 const compiler_struct_field_names: comptime fn(Type) -> List<Symbol> = .struct_field_names'builtin;
 const compiler_struct_field_attributes: comptime fn(Type) -> List<Object> = .struct_field_attributes'builtin;
+const compiler_struct_field_visibilities: comptime fn(Type) -> List<u8> = .struct_field_visibilities'builtin;
+const compiler_struct_field_is_visible: comptime fn(Type, usize, Context) -> bool = .struct_field_is_visible'builtin;
+const compiler_struct_field_byte_offsets: comptime fn(Type) -> List<?usize> = .struct_field_byte_offsets'builtin;
+const compiler_struct_is_bit_packed: comptime fn(Type) -> bool = .struct_is_bit_packed'builtin;
+const compiler_struct_is_byte_packed: comptime fn(Type) -> bool = .struct_is_byte_packed'builtin;
+const compiler_struct_field_default_entry: comptime fn(Type, usize) -> Object = .struct_field_default_entry'builtin;
+const compiler_object_get_entry_as: comptime fn(comptime T: Type, Object, Symbol) -> Object = .object_get_entry_as'builtin;
+const compiler_enum_encoding: comptime fn(Type) -> u8 = .enum_encoding'builtin;
+const compiler_union_field_names: comptime fn(Type) -> List<Symbol> = .union_field_names'builtin;
+const compiler_union_field_types: comptime fn(Type) -> List<Type> = .union_field_types'builtin;
+const compiler_union_field_spans: comptime fn(Type) -> List<SourceSpan> = .union_field_spans'builtin;
+const compiler_union_field_attributes: comptime fn(Type) -> List<Object> = .union_field_attributes'builtin;
+const compiler_union_is_c_abi: comptime fn(Type) -> bool = .union_is_c_abi'builtin;
 const compiler_record_field_types: comptime fn(Type) -> List<Type> = .record_field_types'builtin;
 const compiler_record_field_names: comptime fn(Type) -> List<Symbol> = .record_field_names'builtin;
 const compiler_reflect_callable: comptime fn(Type) -> Object = .reflect_callable'builtin;
@@ -144,6 +158,58 @@ pub pure comptime fn struct_field_names(subject: Type) -> List<Symbol> {
 
 pub pure comptime fn struct_field_attributes(subject: Type) -> List<Object> {
     compiler_struct_field_attributes(subject)
+}
+
+pub pure comptime fn struct_field_visibilities(subject: Type) -> List<u8> {
+    compiler_struct_field_visibilities(subject)
+}
+
+pub pure comptime fn struct_field_is_visible(subject: Type, index: usize, caller: Context) -> bool {
+    compiler_struct_field_is_visible(subject, index, caller)
+}
+
+pub pure comptime fn struct_field_byte_offsets(subject: Type) -> List<?usize> {
+    compiler_struct_field_byte_offsets(subject)
+}
+
+pub pure comptime fn struct_is_bit_packed(subject: Type) -> bool {
+    compiler_struct_is_bit_packed(subject)
+}
+
+pub pure comptime fn struct_is_byte_packed(subject: Type) -> bool {
+    compiler_struct_is_byte_packed(subject)
+}
+
+pub pure comptime fn struct_field_default_entry(subject: Type, index: usize) -> Object {
+    compiler_struct_field_default_entry(subject, index)
+}
+
+pub pure comptime fn object_get_entry_as(comptime T: Type, object: Object, key: Symbol) -> Object {
+    compiler_object_get_entry_as(T, object, key)
+}
+
+pub pure comptime fn enum_encoding(subject: Type) -> u8 {
+    compiler_enum_encoding(subject)
+}
+
+pub pure comptime fn union_field_names(subject: Type) -> List<Symbol> {
+    compiler_union_field_names(subject)
+}
+
+pub pure comptime fn union_field_types(subject: Type) -> List<Type> {
+    compiler_union_field_types(subject)
+}
+
+pub pure comptime fn union_field_spans(subject: Type) -> List<SourceSpan> {
+    compiler_union_field_spans(subject)
+}
+
+pub pure comptime fn union_field_attributes(subject: Type) -> List<Object> {
+    compiler_union_field_attributes(subject)
+}
+
+pub pure comptime fn union_is_c_abi(subject: Type) -> bool {
+    compiler_union_is_c_abi(subject)
 }
 
 pub pure comptime fn record_field_types(subject: Type) -> List<Type> {
@@ -365,6 +431,7 @@ pub pure fn field_ptr(ptr: *S, comptime name: Symbol) -> &ptr *FieldType(S, name
 where
     S: Type,
     requires Type.predicates.has_field(S, name),
+    outcomes empty_effect(),
 {
     .field_ptr'builtin(ptr, name)
 }

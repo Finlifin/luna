@@ -3,7 +3,7 @@ use ast.span.SourceSpan;
 use bindings;
 use builtin.compiler.{tuple_elem, tuple_len}
 use builtin.{Integer, Symbol, Type, bool, str}
-use reflection.structure.{AttributeInfo, ReflectErr, Visibility, attributes_of, reflect_callable}
+use reflection.structure.{AttributeInfo, ReflectErr, Visibility, attributes_from_object, attributes_of, reflect_callable}
 
 {- Classification of a generic `where` clause item. -}
 pub enum ClauseKind {
@@ -487,7 +487,26 @@ pub pure comptime fn reflect_union(subject: Type) -> !ReflectErr UnionInfo {
     if not Type.predicates.is_union(subject) {
         return error ReflectErr.NotUnion;
     }
-    error ReflectErr.OpaqueTypeNotInspectable
+    let decl_span = bindings.declaration_span(subject);
+    let names = bindings.union_field_names(subject);
+    let types = bindings.union_field_types(subject);
+    let spans = bindings.union_field_spans(subject);
+    let attrs = bindings.union_field_attributes(subject);
+    let is_c = bindings.union_is_c_abi(subject);
+    var fields: List<UnionFieldInfo> = [];
+    let count = names.len();
+    for i in 0..count {
+        let fspan = spans.get(i) match {
+            s? => s,
+            null => decl_span,
+        }
+        let fattrs = attrs.get(i) match {
+            obj? => attributes_from_object(obj),
+            null => [],
+        }
+        fields.append(UnionFieldInfo { raw_name: names[i], raw_index: i, raw_field_type: types[i], raw_attributes: fattrs, raw_span: fspan });
+    }
+    UnionInfo { raw_subject: subject, raw_fields: fields, raw_is_c_abi: is_c, raw_attributes: attributes_of(subject), raw_span: decl_span }
 }
 
 pub pure comptime fn reflect_tuple(subject: Type) -> !ReflectErr TupleInfo {
@@ -537,11 +556,6 @@ pub pure comptime fn reflect_function(subject: Type) -> !ReflectErr FunctionInfo
 pub pure comptime fn reflect_trait(subject: Type) -> !ReflectErr TraitInfo {
     let _ = subject;
     error ReflectErr.NotTrait
-}
-
-pub pure comptime fn reflect_impls_of(subject: Type) -> !ReflectErr List<ImplInfo> {
-    let _ = subject;
-    error ReflectErr.NotImpl
 }
 
 pub pure comptime fn reflect_module(subject: Type) -> !ReflectErr ModuleInfo {

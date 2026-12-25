@@ -1,7 +1,11 @@
 use bindings;
 use definitions.enums;
+use reflection.members.{VariantBitLayout, VariantFieldOf, VariantOf}
 
-{- Type-safe enum variant inspection, field projection, and structural construction. -}
+{- Type-safe enum variant inspection, proof-carrying handles, field projection, and structural construction. -}
+pub use VariantBitLayout;
+pub use VariantFieldOf;
+pub use VariantOf;
 pub use bindings.{
     VariantFieldType,
     comptime_construct_enum,
@@ -12,4 +16,4 @@ pub use bindings.{
     enum_variant_index,
     observe_variant_field_ptr,
 }
-pub use enums.EnumBuilder;
+pub use enums.{EnumBuilder, VariantSpec}

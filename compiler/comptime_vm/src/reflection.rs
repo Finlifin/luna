@@ -977,10 +977,31 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
         }
         ReflectUnaryOp::ComptimeEnumVariantFieldValues => match host.pool().view(operand) {
             TermData::ValNominal {
-                variant: Some(_),
+                ty,
+                variant: Some(vi),
                 fields,
-                ..
-            } => Ok(host.pool().intern_term(tid, &TermKey::ValTuple(&fields))),
+            } => {
+                let mut entries: SmallVec<[(SymId, TermId); 8]> =
+                    SmallVec::with_capacity(fields.len());
+                let field_names_opt: Option<SmallVec<[SymId; 8]>> =
+                    if let TermData::Nominal { decl, .. } = host.pool().view(ty)
+                        && let Ok(variants) = resolve_enum_variants(host, staged, decl)
+                        && let Some(v) = variants.get(vi as usize)
+                        && v.shape == VariantShape::Struct
+                    {
+                        Some(v.fields.iter().map(|f| f.name).collect())
+                    } else {
+                        None
+                    };
+                for (fi, fval) in fields.into_iter().enumerate() {
+                    let key = field_names_opt
+                        .as_ref()
+                        .and_then(|ns| ns.get(fi).copied())
+                        .unwrap_or(SymId::EMPTY);
+                    entries.push((key, fval));
+                }
+                Ok(host.pool().intern_term(tid, &TermKey::ValRecord(&entries)))
+            }
             other => Err(VmError::TypeMismatch {
                 expected: "enum variant value",
                 detail: format!("ComptimeEnumVariantFieldValues on {other:?}"),
@@ -1025,10 +1046,13 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
                     detail: format!("StructFieldSpans on {:?}", host.pool().view(operand)),
                 });
             };
-            if nominal_kind_of(host, staged, operand) != Some(NominalKind::Struct) {
+            if !matches!(
+                nominal_kind_of(host, staged, operand),
+                Some(NominalKind::Struct | NominalKind::Union)
+            ) {
                 return Err(VmError::TypeMismatch {
-                    expected: "nominal struct type",
-                    detail: format!("StructFieldSpans on non-struct decl {}", decl.0),
+                    expected: "nominal struct or union type",
+                    detail: format!("StructFieldSpans on non-struct/union decl {}", decl.0),
                 });
             }
             let fields = nominal_or_record_fields(host, staged, operand)?;
@@ -1061,10 +1085,13 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
                     detail: format!("StructFieldAttributes on {:?}", host.pool().view(operand)),
                 });
             };
-            if nominal_kind_of(host, staged, operand) != Some(NominalKind::Struct) {
+            if !matches!(
+                nominal_kind_of(host, staged, operand),
+                Some(NominalKind::Struct | NominalKind::Union)
+            ) {
                 return Err(VmError::TypeMismatch {
-                    expected: "nominal struct type",
-                    detail: format!("StructFieldAttributes on non-struct decl {}", decl.0),
+                    expected: "nominal struct or union type",
+                    detail: format!("StructFieldAttributes on non-struct/union decl {}", decl.0),
                 });
             }
             let fields = nominal_or_record_fields(host, staged, operand)?;
@@ -1560,6 +1587,7 @@ pub fn eval_enum_structure<H: ComptimeHost + ?Sized>(
 
     match query {
         EnumStructureQuery::VariantPaths | EnumStructureQuery::GroupPaths => {
+            let inner_list_ty = list_elem_type(host.pool(), result_ty);
             let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(variants.len());
             for v in &variants {
                 let sym_t = host.pool().intern_term(tid, &TermKey::ValSymbol(v.name));
@@ -1568,7 +1596,7 @@ pub fn eval_enum_structure<H: ComptimeHost + ?Sized>(
                 let path_list = host.pool().intern_term(
                     tid,
                     &TermKey::ValListConcat {
-                        ty: TermId::ANY_TYPE,
+                        ty: inner_list_ty,
                         parts: &[sym_t],
                     },
                 );
@@ -1601,6 +1629,7 @@ pub fn eval_enum_structure<H: ComptimeHost + ?Sized>(
             ))
         }
         EnumStructureQuery::FieldNames => {
+            let inner_list_ty = list_elem_type(host.pool(), result_ty);
             let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(variants.len());
             for v in &variants {
                 let mut names: SmallVec<[TermId; 4]> = SmallVec::with_capacity(v.fields.len());
@@ -1610,7 +1639,7 @@ pub fn eval_enum_structure<H: ComptimeHost + ?Sized>(
                 out.push(host.pool().intern_term(
                     tid,
                     &TermKey::ValListConcat {
-                        ty: TermId::SYMBOL,
+                        ty: inner_list_ty,
                         parts: &names,
                     },
                 ));
@@ -1624,6 +1653,7 @@ pub fn eval_enum_structure<H: ComptimeHost + ?Sized>(
             ))
         }
         EnumStructureQuery::FieldTypes => {
+            let inner_list_ty = list_elem_type(host.pool(), result_ty);
             let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(variants.len());
             for v in &variants {
                 let tys: SmallVec<[TermId; 4]> = v
@@ -1634,7 +1664,7 @@ pub fn eval_enum_structure<H: ComptimeHost + ?Sized>(
                 out.push(host.pool().intern_term(
                     tid,
                     &TermKey::ValListConcat {
-                        ty: TermId::TYPE,
+                        ty: inner_list_ty,
                         parts: &tys,
                     },
                 ));
@@ -1648,9 +1678,22 @@ pub fn eval_enum_structure<H: ComptimeHost + ?Sized>(
             ))
         }
         EnumStructureQuery::SymbolValues => {
+            let sym_codes = (!is_staged_decl(decl))
+                .then(|| {
+                    let _ = host.ensure_nominal_header(decl);
+                    host.fcu()
+                        .and_then(|f| f.symbol_enums.read().get(&decl).cloned())
+                })
+                .flatten();
             let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(variants.len());
-            for v in &variants {
-                out.push(host.pool().intern_term(tid, &TermKey::ValSymbol(v.name)));
+            if let Some(codes) = sym_codes {
+                for sym in codes {
+                    out.push(host.pool().intern_term(tid, &TermKey::ValSymbol(sym)));
+                }
+            } else {
+                for v in &variants {
+                    out.push(host.pool().intern_term(tid, &TermKey::ValSymbol(v.name)));
+                }
             }
             Ok(host.pool().intern_term(
                 tid,
@@ -1661,24 +1704,161 @@ pub fn eval_enum_structure<H: ComptimeHost + ?Sized>(
             ))
         }
         EnumStructureQuery::BitWidth => {
-            let bits = semantic_pool::unit_enum_tag_bits(variants.len())
-                .map_err(|e| VmError::LayoutError(e.to_string()))?;
+            let bits = (!is_staged_decl(decl))
+                .then(|| {
+                    let _ = host.ensure_nominal_header(decl);
+                    host.fcu()
+                        .and_then(|f| f.pattern_enums.read().get(&decl).map(|pe| pe.bit_width))
+                })
+                .flatten();
+            let bits = match bits {
+                Some(bw) => bw,
+                None => semantic_pool::unit_enum_tag_bits(variants.len())
+                    .map_err(|e| VmError::LayoutError(e.to_string()))?,
+            };
             Ok(intern_usize_term(host.pool(), tid, u64::from(bits)))
         }
         EnumStructureQuery::BitBaseType => {
-            let bits = semantic_pool::unit_enum_tag_bits(variants.len())
-                .map_err(|e| VmError::LayoutError(e.to_string()))?
-                .max(1);
-            Ok(host
-                .pool()
-                .intern_term(tid, &TermKey::Primitive(Primitive::BitVec(bits))))
+            let mut explicit_base: Option<TermId> = None;
+            if is_staged_decl(decl) {
+                if let Some(sn) = staged.lookup_nominal(decl) {
+                    explicit_base = sn.representation.get();
+                }
+            } else {
+                let _ = host.ensure_nominal_header(decl);
+                if let Some(obj) = host.decl_attr_object(decl) {
+                    if let TermData::ValRecord(entries) = host.pool().view(obj) {
+                        for (k, v) in entries {
+                            if matches!(
+                                host.pool().sym_str(k),
+                                "__flurry_enum_base_type" | "__flurry_base_type"
+                            ) && v != TermId::ANY_TYPE
+                            {
+                                explicit_base = Some(v);
+                            }
+                        }
+                    }
+                }
+            }
+            if matches!(host.pool().view(result_ty), TermData::Optional(_)) {
+                Ok(host.pool().intern_term(
+                    tid,
+                    &TermKey::ValOptional {
+                        ty: result_ty,
+                        value: explicit_base,
+                    },
+                ))
+            } else if let Some(bt) = explicit_base {
+                Ok(bt)
+            } else {
+                let bits = semantic_pool::unit_enum_tag_bits(variants.len())
+                    .map_err(|e| VmError::LayoutError(e.to_string()))?
+                    .max(1);
+                Ok(host
+                    .pool()
+                    .intern_term(tid, &TermKey::Primitive(Primitive::BitVec(bits))))
+            }
         }
-        EnumStructureQuery::BitMasks
-        | EnumStructureQuery::BitValues
-        | EnumStructureQuery::BitOffsets => {
+        EnumStructureQuery::BitMasks => {
+            let pe_opt = (!is_staged_decl(decl))
+                .then(|| {
+                    let _ = host.ensure_nominal_header(decl);
+                    host.fcu()
+                        .and_then(|f| f.pattern_enums.read().get(&decl).cloned())
+                })
+                .flatten();
             let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(variants.len());
-            for (i, _) in variants.iter().enumerate() {
-                out.push(intern_usize_term(host.pool(), tid, i as u64));
+            if let Some(pe) = pe_opt {
+                for v in &pe.variants {
+                    let big = BigIntData::from_u128(v.fixed_mask);
+                    out.push(host.pool().intern_term(
+                        tid,
+                        &TermKey::ValIntBig {
+                            negative: big.negative,
+                            limbs: &big.limbs,
+                        },
+                    ));
+                }
+            } else {
+                for (i, _) in variants.iter().enumerate() {
+                    out.push(intern_usize_term(host.pool(), tid, i as u64));
+                }
+            }
+            Ok(host.pool().intern_term(
+                tid,
+                &TermKey::ValListConcat {
+                    ty: result_ty,
+                    parts: &out,
+                },
+            ))
+        }
+        EnumStructureQuery::BitValues => {
+            let pe_opt = (!is_staged_decl(decl))
+                .then(|| {
+                    let _ = host.ensure_nominal_header(decl);
+                    host.fcu()
+                        .and_then(|f| f.pattern_enums.read().get(&decl).cloned())
+                })
+                .flatten();
+            let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(variants.len());
+            if let Some(pe) = pe_opt {
+                for v in &pe.variants {
+                    let big = BigIntData::from_u128(v.fixed_value);
+                    out.push(host.pool().intern_term(
+                        tid,
+                        &TermKey::ValIntBig {
+                            negative: big.negative,
+                            limbs: &big.limbs,
+                        },
+                    ));
+                }
+            } else {
+                for (i, _) in variants.iter().enumerate() {
+                    out.push(intern_usize_term(host.pool(), tid, i as u64));
+                }
+            }
+            Ok(host.pool().intern_term(
+                tid,
+                &TermKey::ValListConcat {
+                    ty: result_ty,
+                    parts: &out,
+                },
+            ))
+        }
+        EnumStructureQuery::BitOffsets => {
+            let inner_list_ty = list_elem_type(host.pool(), result_ty);
+            let pe_opt = (!is_staged_decl(decl))
+                .then(|| {
+                    let _ = host.ensure_nominal_header(decl);
+                    host.fcu()
+                        .and_then(|f| f.pattern_enums.read().get(&decl).cloned())
+                })
+                .flatten();
+            let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(variants.len());
+            if let Some(pe) = pe_opt {
+                for v in &pe.variants {
+                    let mut inner: SmallVec<[TermId; 4]> = SmallVec::with_capacity(v.fields.len());
+                    for f in &v.fields {
+                        inner.push(intern_usize_term(host.pool(), tid, u64::from(f.bit_start)));
+                    }
+                    out.push(host.pool().intern_term(
+                        tid,
+                        &TermKey::ValListConcat {
+                            ty: inner_list_ty,
+                            parts: &inner,
+                        },
+                    ));
+                }
+            } else {
+                for _ in &variants {
+                    out.push(host.pool().intern_term(
+                        tid,
+                        &TermKey::ValListConcat {
+                            ty: inner_list_ty,
+                            parts: &[],
+                        },
+                    ));
+                }
             }
             Ok(host.pool().intern_term(
                 tid,
@@ -1746,6 +1926,78 @@ pub fn eval_type_has_field<H: ComptimeHost + ?Sized>(
     } else {
         TermId::VAL_FALSE
     })
+}
+
+/// Compute per-field byte offsets (`List<?usize>`) for a struct or anonymous record.
+/// Returns `null` for every field of a `^attrs.packed.bit` struct; otherwise returns
+/// `Some(offset)` via `compute_field_offset`.
+pub fn eval_struct_field_byte_offsets<H: ComptimeHost + ?Sized>(
+    host: &mut H,
+    staged: &StagedSynthDefs,
+    budget: &mut VmBudget,
+    subject: TermId,
+    result_ty: TermId,
+) -> VmResult<TermId> {
+    let tid = host.tid();
+    let fields = nominal_or_record_fields(host, staged, subject)?;
+    let opt_usize_ty = {
+        let elem = list_elem_type(host.pool(), result_ty);
+        if matches!(host.pool().view(elem), TermData::Optional(_)) {
+            elem
+        } else {
+            host.pool()
+                .intern_term(tid, &TermKey::Optional(TermId::USIZE))
+        }
+    };
+    let is_bit_packed = if let TermData::Nominal { decl, .. } = host.pool().view(subject) {
+        if let Some(sn) = staged.lookup_nominal(decl) {
+            sn.packed_mode == PackedMode::Bit
+        } else if let Ok(hdr) = host.ensure_nominal_header(decl) {
+            hdr.packed_mode == PackedMode::Bit as u8
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(fields.len());
+    if is_bit_packed {
+        let none_term = host.pool().intern_term(
+            tid,
+            &TermKey::ValOptional {
+                ty: opt_usize_ty,
+                value: None,
+            },
+        );
+        for _ in &fields {
+            out.push(none_term);
+        }
+    } else {
+        let mut fuel = usize::try_from(budget.remaining_steps).unwrap_or(usize::MAX);
+        let start_fuel = fuel;
+        let mut world = HostLayoutWorld::new(host, staged);
+        for f in &fields {
+            let off_opt = compute_field_offset(&mut world, subject, f.name, &mut fuel).ok();
+            let val_opt = off_opt.map(|off| intern_usize_term(world.host.pool(), tid, off));
+            let opt_term = world.host.pool().intern_term(
+                tid,
+                &TermKey::ValOptional {
+                    ty: opt_usize_ty,
+                    value: val_opt,
+                },
+            );
+            out.push(opt_term);
+        }
+        let spent = (start_fuel - fuel) as u64;
+        budget.charge(spent)?;
+    }
+    Ok(host.pool().intern_term(
+        tid,
+        &TermKey::ValListConcat {
+            ty: result_ty,
+            parts: &out,
+        },
+    ))
 }
 
 /// Evaluate `0x83 TYPE_FIELD_TYPE` and `0x84 STRUCT_FIELD_TYPE`.

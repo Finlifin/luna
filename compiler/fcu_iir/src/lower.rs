@@ -8091,6 +8091,14 @@ impl<'a> UnitLowerer<'a> {
                 }
                 None
             }
+            ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
+                let bv = self.extract_comptime_arg_term(value)?;
+                match pool.view(bv) {
+                    TermData::ValNominal { fields, .. } => fields.into_iter().nth(index as usize),
+                    TermData::ValTuple(fields) => fields.into_iter().nth(index as usize),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }

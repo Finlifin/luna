@@ -2153,6 +2153,7 @@ pub(crate) fn eval_trait_application_for_subject(
                             &bound_so_far,
                         );
                     }
+                    def_term = normalize_deferred_error_result(exec, pt, def_term);
                     slots[i] = Some(def_term);
                     bound_so_far.push(def_term);
                 } else {
@@ -3206,16 +3207,17 @@ pub fn eval_type_expr(
                         && !term_contains_any_marker(&pt.fcu.pool, a, 0)
                         && !term_contains_symbolic(&pt.fcu.pool, a, 0)
                 });
+                let receiver_name = match &file.expr(*base_expr).kind {
+                    OwnedExprKind::SelfValue => Some("self"),
+                    OwnedExprKind::ResolvedClauseParam(name, _)
+                    | OwnedExprKind::ResolvedFnParam(name, _)
+                    | OwnedExprKind::UnresolvedIdent(name) => Some(name.as_str()),
+                    _ => sig_expr_head_name(file, *base_expr),
+                };
                 if base_concrete && args_concrete {
                     // A clause input may be a value with an inherent
                     // comptime method. Resolve the impl on its declared
                     // domain and pass the value as its receiver.
-                    let receiver_name = match &file.expr(*base_expr).kind {
-                        OwnedExprKind::ResolvedClauseParam(name, _)
-                        | OwnedExprKind::ResolvedFnParam(name, _)
-                        | OwnedExprKind::UnresolvedIdent(name) => Some(name.as_str()),
-                        _ => sig_expr_head_name(file, *base_expr),
-                    };
                     if let Some((_, _, _, domain, _)) =
                         scope.params.iter().rev().find(|(name, _, term, _, _)| {
                             Some(name.as_str()) == receiver_name && *term == base_ty
@@ -3240,6 +3242,57 @@ pub fn eval_type_expr(
                 }
                 if base_ty == TermId::ANY_TYPE {
                     return Ok(TermId::ANY_TYPE);
+                }
+                // Residual inherent `comptime fn` method call on a `Bound`/`Rigid` comptime
+                // value parameter (e.g. `comptime self` inside `impl FieldOf<S>` calling
+                // `self.Type()`, or `comptime f: FieldOf<S>` calling `f.Type()`). Resolve on
+                // its declared value `domain` BEFORE falling through to `TermKey::FieldType`.
+                if let Some((_, _, _, domain, _)) =
+                    scope.params.iter().rev().find(|(name, _, term, _, _)| {
+                        Some(name.as_str()) == receiver_name && *term == base_ty
+                    })
+                    && *domain != TermId::TYPE
+                    && *domain != TermId::ANY_TYPE
+                {
+                    let mut dom_head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, *domain);
+                    if dom_head_key.kind == fcu::TypeHeadKind::Any {
+                        if let Some(&(_, known_head)) = scope
+                            .known_type_heads
+                            .iter()
+                            .rev()
+                            .find(|(t, _)| *t == *domain)
+                        {
+                            dom_head_key = known_head;
+                        }
+                    }
+                    if dom_head_key.kind != fcu::TypeHeadKind::Any {
+                        let cands =
+                            lookup_inherent_for_head(pt.fcu, pt.tid, dom_head_key, method_sym);
+                        if let Some(m_decl) = cands.into_iter().find(|&d| {
+                            pt.fcu.decls.meta(d).is_some_and(|m| {
+                                matches!(m.kind, DeclKind::Function | DeclKind::Method)
+                                    && m.flags.contains(DeclFlags::IS_COMPTIME)
+                            })
+                        }) {
+                            let fn_ret_ty = pt
+                                .ensure_decl_sig(m_decl, exec)
+                                .ok()
+                                .map(|s| extract_fn_ret_ty(&pt.fcu.pool, s.sig))
+                                .unwrap_or(TermId::TYPE);
+                            let mut call_args = SmallVec::<[TermId; 4]>::new();
+                            call_args.push(base_ty);
+                            call_args.extend_from_slice(&pos_args);
+                            return Ok(pt.fcu.pool.intern_term(
+                                pt.tid,
+                                &TermKey::ComptimeCall {
+                                    decl: m_decl,
+                                    ty: fn_ret_ty,
+                                    type_args: &[*domain],
+                                    args: &call_args,
+                                },
+                            ));
+                        }
+                    }
                 }
                 if let TermData::Nominal {
                     decl: parent_decl, ..
@@ -4635,6 +4688,7 @@ pub(crate) fn bind_and_canonicalize_nf_args(
             final_args.push(val);
         } else if pd.default_val != TermId::ANY_TYPE {
             let def_term = semantic_pool::subst_term(pool, tid, pd.default_val, 0, &final_args);
+            let def_term = normalize_deferred_error_result(exec, pt, def_term);
             final_args.push(def_term);
         } else {
             let pname = pd
@@ -5154,13 +5208,8 @@ fn bind_type_inputs(
         if let Some(v) = slots[idx] {
             full_args.push(v);
         } else if pd.default_val != TermId::ANY_TYPE {
-            full_args.push(semantic_pool::subst_term(
-                pool,
-                tid,
-                pd.default_val,
-                0,
-                &full_args,
-            ));
+            let def_term = semantic_pool::subst_term(pool, tid, pd.default_val, 0, &full_args);
+            full_args.push(def_term);
         } else {
             return Err(reject(app_span, 2267, "missing required argument".into()));
         }
@@ -5621,6 +5670,9 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                                 break;
                             }
                         }
+                    }
+                    for arg in &mut full_args {
+                        *arg = normalize_deferred_error_result(exec, pt, *arg);
                     }
                     // A complete closed application forms a type here, even
                     // when it occurs only in a field or a function signature.
@@ -6532,6 +6584,162 @@ pub(crate) fn normalize_error_result_with_self(
             let ni = normalize_error_result_with_self(exec, pt, inner, self_ty, depth + 1);
             if ni != inner {
                 pt.fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ni))
+            } else {
+                ty
+            }
+        }
+        TermData::ComptimeFunction(inner) => {
+            let ni = normalize_error_result_with_self(exec, pt, inner, self_ty, depth + 1);
+            if ni != inner {
+                pt.fcu
+                    .pool
+                    .intern_term(pt.tid, &TermKey::ComptimeFunction(ni))
+            } else {
+                ty
+            }
+        }
+        TermData::UnsafeFunction(inner) => {
+            let ni = normalize_error_result_with_self(exec, pt, inner, self_ty, depth + 1);
+            if ni != inner {
+                pt.fcu
+                    .pool
+                    .intern_term(pt.tid, &TermKey::UnsafeFunction(ni))
+            } else {
+                ty
+            }
+        }
+        TermData::PureFunction(inner) => {
+            let ni = normalize_error_result_with_self(exec, pt, inner, self_ty, depth + 1);
+            if ni != inner {
+                pt.fcu.pool.intern_term(pt.tid, &TermKey::PureFunction(ni))
+            } else {
+                ty
+            }
+        }
+        TermData::AbiFunction {
+            abi,
+            variadic,
+            inner,
+        } => {
+            let ni = normalize_error_result_with_self(exec, pt, inner, self_ty, depth + 1);
+            if ni != inner {
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::AbiFunction {
+                        abi,
+                        variadic,
+                        inner: ni,
+                    },
+                )
+            } else {
+                ty
+            }
+        }
+        TermData::NormalFormFunction {
+            inner,
+            collector_index,
+        } => {
+            let ni = normalize_error_result_with_self(exec, pt, inner, self_ty, depth + 1);
+            if ni != inner {
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::NormalFormFunction {
+                        inner: ni,
+                        collector_index,
+                    },
+                )
+            } else {
+                ty
+            }
+        }
+        TermData::Function { params, result } => {
+            let mut new_params: SmallVec<[ParamSpec; 8]> = SmallVec::with_capacity(params.len());
+            let mut changed = false;
+            for p in params {
+                let np = normalize_error_result_with_self(exec, pt, p.ty, self_ty, depth + 1);
+                if np != p.ty {
+                    changed = true;
+                }
+                new_params.push(ParamSpec {
+                    ty: np,
+                    sort: p.sort,
+                });
+            }
+            let nr = normalize_error_result_with_self(exec, pt, result, self_ty, depth + 1);
+            if nr != result {
+                changed = true;
+            }
+            if changed {
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::Function {
+                        params: &new_params,
+                        result: nr,
+                    },
+                )
+            } else {
+                ty
+            }
+        }
+        TermData::ContextualClosure { context, signature } => {
+            let nc = normalize_error_result_with_self(exec, pt, context, self_ty, depth + 1);
+            let ns = normalize_error_result_with_self(exec, pt, signature, self_ty, depth + 1);
+            if nc != context || ns != signature {
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::ContextualClosure {
+                        context: nc,
+                        signature: ns,
+                    },
+                )
+            } else {
+                ty
+            }
+        }
+        TermData::Closure {
+            environment,
+            signature,
+        } => {
+            let mut new_env: SmallVec<[TermId; 4]> = SmallVec::with_capacity(environment.len());
+            let mut changed = false;
+            for e in environment {
+                let ne = normalize_error_result_with_self(exec, pt, e, self_ty, depth + 1);
+                if ne != e {
+                    changed = true;
+                }
+                new_env.push(ne);
+            }
+            let ns = normalize_error_result_with_self(exec, pt, signature, self_ty, depth + 1);
+            if ns != signature {
+                changed = true;
+            }
+            if changed {
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::Closure {
+                        environment: &new_env,
+                        signature: ns,
+                    },
+                )
+            } else {
+                ty
+            }
+        }
+        TermData::Record(entries) => {
+            let mut new_entries: SmallVec<[(fcu::SymId, TermId); 8]> =
+                SmallVec::with_capacity(entries.len());
+            let mut changed = false;
+            for (k, v) in entries {
+                let nv = normalize_error_result_with_self(exec, pt, v, self_ty, depth + 1);
+                if nv != v {
+                    changed = true;
+                }
+                new_entries.push((k, nv));
+            }
+            if changed {
+                pt.fcu
+                    .pool
+                    .intern_term(pt.tid, &TermKey::Record(&new_entries))
             } else {
                 ty
             }

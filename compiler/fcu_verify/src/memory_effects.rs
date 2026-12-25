@@ -17527,7 +17527,33 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let cname = callee_decl
             .and_then(|d| self.pt.fcu.decls.meta(d))
             .map(|m| self.pt.fcu.pool.sym_str(m.name));
+        let is_meta_method = callee_decl
+            .and_then(|d| self.pt.fcu.decls.meta(d))
+            .is_some_and(|m| {
+                m.parent.get().is_some()
+                    && self
+                        .pt
+                        .fcu
+                        .protocols
+                        .builtin_implementation_packages
+                        .contains(&m.pkg)
+                    && self
+                        .pt
+                        .fcu
+                        .packages
+                        .package_name(m.pkg)
+                        .and_then(|s| self.pt.fcu.pool.try_sym_str(s))
+                        == Some("meta")
+            });
         match cname {
+            Some("field_ptr") if is_meta_method => args.get(1).and_then(|&a| {
+                self.resolve_spec_view_origins(spec_body, a, local_origins, depth + 1)
+            }),
+            Some("ptr" | "observe_ptr" | "observe_field_ptr") if is_meta_method => {
+                args.get(1).and_then(|&a| {
+                    self.resolve_spec_view_origins(spec_body, a, local_origins, depth + 1)
+                })
+            }
             Some("field_ptr" | "as_ptr" | "as_mut_ptr" | "ptr_add" | "cast_ptr") => {
                 args.first().and_then(|&a| {
                     self.resolve_spec_view_origins(spec_body, a, local_origins, depth + 1)

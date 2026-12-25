@@ -31,6 +31,14 @@ impl ImplicitPassing<.__caller__> for str {
     }
 }
 
+impl ImplicitPassing<.__caller__> for Context {
+    assoc ArgType: Type = Context;
+
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- Context > {
+        '(caller)
+    }
+}
+
 impl ImplicitPassing<.__module__> for str {
     assoc ArgType: Type = str;
 

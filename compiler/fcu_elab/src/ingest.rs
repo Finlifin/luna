@@ -1447,7 +1447,7 @@ fn classify_hir_item(
         hir::ItemKind::Trait(t) => {
             flags.set(DeclFlags::IS_UNSAFE, t.is_unsafe);
             if t.comptime_only {
-                flags |= DeclFlags::IS_COMPTIME;
+                flags |= DeclFlags::IS_COMPTIME | DeclFlags::IS_PURE;
             }
             if !t.clause_params.is_empty() {
                 flags |= DeclFlags::IS_GENERIC;

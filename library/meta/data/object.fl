@@ -1,4 +1,6 @@
+use ..text.bindings.concat as str_concat;
 use List;
+use ast.span.SourceSpan;
 use bindings.{
     CompilerObjectEntryType,
     compile_error,
@@ -11,8 +13,28 @@ use bindings.{
     compiler_object_replace,
     compiler_object_slice,
     compiler_object_value,
+    object_get_entry_as,
+    str_to_symbol,
+    symbol_to_str,
+    type_name,
 }
-use builtin.{ExtendedVariadicCollector, Integer, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive, Symbol, Type, bool, void}
+use builtin.{
+    ExtendedVariadicCollector,
+    Integer,
+    Range,
+    RangeFrom,
+    RangeFull,
+    RangeInclusive,
+    RangeTo,
+    RangeToInclusive,
+    Symbol,
+    Type,
+    bool,
+    str,
+    void,
+}
+use compilation;
+use data.text.ComptimeTextBytes;
 use integer.DataErr;
 use ops.ComptimeIndex;
 use reflection.structure.reflect_record;
@@ -478,6 +500,127 @@ impl Object {
         true
     }
 
+    {- Decode typed attribute entries into a declarative `Schema` struct, applying
+       field defaults for absent entries and statically rejecting unknown/misspelled
+       keys under `domain_prefix` as well as value type mismatches with exact `SourceSpan`. -}
+    pub comptime fn decode_attrs(self, comptime Schema: Type, .domain_prefix: ?str = null, implicit __src__: SourceSpan) -> Schema {
+        if not Type.predicates.is_struct(Schema) {
+            compilation.err_at(__src__, "Object.decode_attrs schema must be a struct type");
+        }
+        let schema_fields = Schema.fields(.include_private = true);
+        let fcount = schema_fields.len();
+
+        -- 1. Reject any unknown or misspelled key under `domain_prefix`.
+        let ecount = self.len();
+        var ei: Integer = 0;
+        while ei < ecount {
+            self.key(ei) match {
+                k? => {
+                    let kstr = symbol_to_str(k);
+                    let in_domain = domain_prefix match {
+                        prefix? => kstr.as(ComptimeTextBytes).starts_with(prefix),
+                        null => true,
+                    }
+                    if in_domain {
+                        var matched = false;
+                        var fi: Integer = 0;
+                        while fi < fcount {
+                            let fname = symbol_to_str(schema_fields[fi].name());
+                            if kstr == fname {
+                                matched = true;
+                            } else {
+                                domain_prefix match {
+                                    prefix? => {
+                                        if kstr == str_concat(prefix, fname) {
+                                            matched = true;
+                                        }
+                                    },
+                                    null => {},
+                                }
+                            }
+                            fi += 1;
+                        }
+                        if not matched {
+                            compilation
+                                .err_at(
+                                    __src__,
+                                    str_concat(
+                                        str_concat("unknown attribute key `", kstr),
+                                        str_concat("` for schema `", str_concat(type_name(Schema), "`")),
+                                    ),
+                                );
+                        }
+                    }
+                },
+                null => {},
+            }
+            ei += 1;
+        }
+
+        -- 2. Decode every schema field in declaration order (with type check + default fallback).
+        var acc: Object = {}
+        var fi: Integer = 0;
+        while fi < fcount {
+            let f = schema_fields[fi];
+            let fname_sym = f.name();
+            let fname_str = symbol_to_str(fname_sym);
+            let fty = f.Type();
+            let prefixed_sym: ?Symbol = domain_prefix match {
+                prefix? => str_to_symbol(str_concat(prefix, fname_str)),
+                null => null,
+            }
+            let lookup_key: ?Symbol = prefixed_sym match {
+                ps? => {
+                    if self.has_key(ps) {
+                        ps
+                    } else if self.has_key(fname_sym) {
+                        fname_sym
+                    } else {
+                        null
+                    }
+                },
+                null => {
+                    if self.has_key(fname_sym) { fname_sym } else { null }
+                },
+            }
+            lookup_key match {
+                k? => {
+                    let entry = object_get_entry_as(fty, self, k);
+                    if entry.len() == 0 {
+                        compilation
+                            .err_at(
+                                __src__,
+                                str_concat(
+                                    str_concat("attribute `", symbol_to_str(k)),
+                                    str_concat(
+                                        "` has wrong type for field `",
+                                        str_concat(fname_str, str_concat("` (expected `", str_concat(type_name(fty), "`)"))),
+                                    ),
+                                ),
+                            );
+                    }
+                    acc = acc.concat(entry);
+                },
+                null => {
+                    let def_entry = f.default_entry();
+                    if def_entry.len() == 0 {
+                        compilation
+                            .err_at(
+                                __src__,
+                                str_concat(
+                                    str_concat("missing required attribute `", fname_str),
+                                    str_concat("` for schema `", str_concat(type_name(Schema), "`")),
+                                ),
+                            );
+                    }
+                    acc = acc.concat(def_entry);
+                },
+            }
+            fi += 1;
+        }
+        structs.comptime_construct_struct(Schema, acc)
+    }
+
     -- ── Stage 6b compatibility aliases (for callers outside Stage 3 scope) ───
     pub pure comptime fn append(self, value: T, .key: ?Symbol = null) -> Object where T {
         self.appended(value, .key = key)
@@ -507,7 +650,7 @@ comptime impl ExtendedVariadicCollector for Object {
                         let field = info.fields()[index];
                         field.name() match {
                             sym? => {
-                                out = out.concat(bindings.comptime_field_entry(properties, sym, field.field_type()));
+                                out = out.concat(bindings.comptime_field_entry(properties, sym, field.FieldType()));
                             },
                             null => {},
                         }

@@ -206,10 +206,6 @@ impl FieldInfo {
     pub pure comptime fn span(self) -> SourceSpan {
         self.raw_span
     }
-
-    pub pure comptime fn field_type(self) -> Type {
-        self.raw_field_type
-    }
 }
 
 pub struct RecordInfo {
@@ -220,10 +216,6 @@ pub struct RecordInfo {
 
 impl RecordInfo {
     pub pure comptime fn Subject(self) -> Type {
-        self.raw_subject
-    }
-
-    pub pure comptime fn subject(self) -> Type {
         self.raw_subject
     }
 
@@ -277,10 +269,6 @@ pub struct StructInfo {
 
 impl StructInfo {
     pub pure comptime fn Subject(self) -> Type {
-        self.raw_subject
-    }
-
-    pub pure comptime fn subject(self) -> Type {
         self.raw_subject
     }
 
@@ -351,6 +339,7 @@ pub struct VariantInfo {
     raw_index: Integer,
     raw_kind: VariantKind,
     raw_fields: List<FieldInfo>,
+    raw_attributes: List<AttributeInfo>,
     raw_symbol_code: ?Symbol,
     raw_bit_mask: ?Integer,
     raw_bit_value: ?Integer,
@@ -425,6 +414,10 @@ impl VariantInfo {
         self.raw_pattern_or_expr_source
     }
 
+    pub pure comptime fn attributes(self) -> List<AttributeInfo> {
+        self.raw_attributes
+    }
+
     pub pure comptime fn span(self) -> SourceSpan {
         self.raw_span
     }
@@ -443,10 +436,6 @@ pub struct EnumInfo {
 
 impl EnumInfo {
     pub pure comptime fn Subject(self) -> Type {
-        self.raw_subject
-    }
-
-    pub pure comptime fn subject(self) -> Type {
         self.raw_subject
     }
 
@@ -520,9 +509,8 @@ impl NewtypeInfo {
     }
 }
 
-{- Inspect every entry in `subject'attribute` in declaration/merge order. -}
-pub pure comptime fn attributes_of(subject: Type) -> List<AttributeInfo> {
-    let raw = subject'attribute;
+{- Convert a merged attribute `Object` into an ordered list of `AttributeInfo` descriptors. -}
+pub pure comptime fn attributes_from_object(raw: Object) -> List<AttributeInfo> {
     let count = raw.len();
     var out: List<AttributeInfo> = [];
     var index: Integer = 0;
@@ -539,6 +527,11 @@ pub pure comptime fn attributes_of(subject: Type) -> List<AttributeInfo> {
         index += 1;
     }
     out
+}
+
+{- Inspect every entry in `subject'attribute` in declaration/merge order. -}
+pub pure comptime fn attributes_of(subject: Type) -> List<AttributeInfo> {
+    attributes_from_object(subject'attribute)
 }
 
 {- Look up the last merged attribute entry matching `key` on `subject`. -}
@@ -562,7 +555,13 @@ pub pure comptime fn get_attribute(subject: Type, key: Symbol) -> ?AttributeInfo
     found
 }
 
-pure comptime fn build_field_list(names: List<Symbol>, types: List<Type>, spans: List<SourceSpan>, fallback_span: SourceSpan) -> List<FieldInfo> {
+pure comptime fn build_field_list_with_offsets(
+    names: List<Symbol>,
+    types: List<Type>,
+    spans: List<SourceSpan>,
+    offsets: List<?usize>,
+    fallback_span: SourceSpan,
+) -> List<FieldInfo> {
     var fields: List<FieldInfo> = [];
     let count = types.len();
     for index in 0..count {
@@ -570,10 +569,17 @@ pure comptime fn build_field_list(names: List<Symbol>, types: List<Type>, spans:
             s? => s,
             null => fallback_span,
         }
-        fields
-            .append(FieldInfo { raw_name: names.get(index), raw_index: index, raw_field_type: types[index], raw_byte_offset: null, raw_span: span });
+        let off: ?usize = offsets.get(index) match {
+            o? => o,
+            null => null,
+        }
+        fields.append(FieldInfo { raw_name: names.get(index), raw_index: index, raw_field_type: types[index], raw_byte_offset: off, raw_span: span });
     }
     fields
+}
+
+pure comptime fn build_field_list(names: List<Symbol>, types: List<Type>, spans: List<SourceSpan>, fallback_span: SourceSpan) -> List<FieldInfo> {
+    build_field_list_with_offsets(names, types, spans, [], fallback_span)
 }
 
 pub pure comptime fn reflect_record(subject: Type) -> !ReflectErr RecordInfo {
@@ -584,7 +590,8 @@ pub pure comptime fn reflect_record(subject: Type) -> !ReflectErr RecordInfo {
     let names = bindings.record_field_names(subject);
     let types = bindings.record_field_types(subject);
     let spans = bindings.record_field_spans(subject);
-    RecordInfo { raw_subject: subject, raw_fields: build_field_list(names, types, spans, decl_span), raw_span: decl_span }
+    let offsets = bindings.struct_field_byte_offsets(subject);
+    RecordInfo { raw_subject: subject, raw_fields: build_field_list_with_offsets(names, types, spans, offsets, decl_span), raw_span: decl_span }
 }
 
 pub pure comptime fn reflect_struct(subject: Type) -> !ReflectErr StructInfo {
@@ -595,9 +602,10 @@ pub pure comptime fn reflect_struct(subject: Type) -> !ReflectErr StructInfo {
     let names = bindings.struct_field_names(subject);
     let types = bindings.struct_field_types(subject);
     let spans = bindings.struct_field_spans(subject);
+    let offsets = bindings.struct_field_byte_offsets(subject);
     StructInfo {
         raw_subject: subject,
-        raw_fields: build_field_list(names, types, spans, decl_span),
+        raw_fields: build_field_list_with_offsets(names, types, spans, offsets, decl_span),
         raw_attributes: attributes_of(subject),
         raw_span: decl_span,
     }
@@ -634,6 +642,19 @@ pub pure comptime fn reflect_enum(subject: Type) -> !ReflectErr EnumInfo {
     let types = bindings.enum_variant_field_types(subject);
     let v_spans = bindings.enum_variant_spans(subject);
     let vf_spans = bindings.enum_variant_field_spans(subject);
+    let v_attrs = bindings.enum_variant_attributes(subject);
+    let enc_code = bindings.enum_encoding(subject);
+    let encoding = enc_code match {
+        1u8 => EnumEncoding.symbol_enum,
+        2u8 => EnumEncoding.fixed_bits,
+        _ => EnumEncoding.ordinary,
+    }
+    let sym_codes: List<Symbol> = if enc_code == 1u8 { bindings.enum_symbol_values(subject) } else { [] }
+    let bit_width: ?Integer = if enc_code == 2u8 { bindings.enum_bit_width(subject) } else { null }
+    let bit_base: ?Type = if enc_code == 2u8 { bindings.enum_bit_base_type(subject) } else { null }
+    let bit_masks: List<Integer> = if enc_code == 2u8 { bindings.enum_bit_masks(subject) } else { [] }
+    let bit_values: List<Integer> = if enc_code == 2u8 { bindings.enum_bit_values(subject) } else { [] }
+    let bit_offsets: List<List<Integer>> = if enc_code == 2u8 { bindings.enum_bit_offsets(subject) } else { [] }
     var variants: List<VariantInfo> = [];
     let vcount = paths.len();
     for v in 0..vcount {
@@ -651,6 +672,21 @@ pub pure comptime fn reflect_enum(subject: Type) -> !ReflectErr EnumInfo {
             ls? => ls,
             null => [],
         }
+        let attr_list = v_attrs.get(v) match {
+            obj? => attributes_from_object(obj),
+            null => [],
+        }
+        let sym_code: ?Symbol = if enc_code == 1u8 { sym_codes.get(v) } else { null }
+        let b_mask: ?Integer = if enc_code == 2u8 { bit_masks.get(v) } else { null }
+        let b_val: ?Integer = if enc_code == 2u8 { bit_values.get(v) } else { null }
+        let b_offs: List<Integer> = if enc_code == 2u8 {
+            bit_offsets.get(v) match {
+                ls? => ls,
+                null => [],
+            }
+        } else {
+            []
+        }
         variants
             .append(
                 VariantInfo {
@@ -659,10 +695,11 @@ pub pure comptime fn reflect_enum(subject: Type) -> !ReflectErr EnumInfo {
                     raw_index: v,
                     raw_kind: kind,
                     raw_fields: build_field_list(names[v], types[v], fspans, vspan),
-                    raw_symbol_code: null,
-                    raw_bit_mask: null,
-                    raw_bit_value: null,
-                    raw_bit_offsets: [],
+                    raw_attributes: attr_list,
+                    raw_symbol_code: sym_code,
+                    raw_bit_mask: b_mask,
+                    raw_bit_value: b_val,
+                    raw_bit_offsets: b_offs,
                     raw_sub_enum_type: null,
                     raw_pattern_or_expr_source: null,
                     raw_span: vspan,
@@ -673,9 +710,9 @@ pub pure comptime fn reflect_enum(subject: Type) -> !ReflectErr EnumInfo {
         raw_subject: subject,
         raw_groups: groups,
         raw_variants: variants,
-        raw_encoding: EnumEncoding.ordinary,
-        raw_bit_width: null,
-        raw_bit_base_type: null,
+        raw_encoding: encoding,
+        raw_bit_width: bit_width,
+        raw_bit_base_type: bit_base,
         raw_attributes: attributes_of(subject),
         raw_span: decl_span,
     }
@@ -697,6 +734,7 @@ pub pure comptime fn reflect_symbol_enum(subject: Type) -> !ReflectErr EnumInfo 
                     raw_index: item.raw_index,
                     raw_kind: item.raw_kind,
                     raw_fields: item.raw_fields,
+                    raw_attributes: item.raw_attributes,
                     raw_symbol_code: codes.get(v),
                     raw_bit_mask: null,
                     raw_bit_value: null,
@@ -743,6 +781,7 @@ pub pure comptime fn reflect_bits_enum(subject: Type) -> !ReflectErr EnumInfo {
                     raw_index: item.raw_index,
                     raw_kind: item.raw_kind,
                     raw_fields: item.raw_fields,
+                    raw_attributes: item.raw_attributes,
                     raw_symbol_code: null,
                     raw_bit_mask: masks.get(v),
                     raw_bit_value: values.get(v),
@@ -992,6 +1031,9 @@ impl Type {
     }
 
     pub pure comptime fn is_byte_packed(self) -> bool {
+        if bindings.struct_is_byte_packed(self) {
+            return true;
+        }
         self.packed_mode() match {
             mode? => mode == .byte,
             null => false,
@@ -999,6 +1041,9 @@ impl Type {
     }
 
     pub pure comptime fn is_bit_packed(self) -> bool {
+        if bindings.struct_is_bit_packed(self) {
+            return true;
+        }
         self.packed_mode() match {
             mode? => mode == .bit,
             null => false,

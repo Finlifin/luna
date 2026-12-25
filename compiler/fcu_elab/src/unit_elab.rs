@@ -1693,6 +1693,10 @@ impl ComptimeHost for UnitComptimeHost<'_, '_, '_, '_> {
         self.inner.member_attr_objects(decl)
     }
 
+    fn member_default_values(&self, decl: DeclId) -> Option<Vec<Option<TermId>>> {
+        self.inner.member_default_values(decl)
+    }
+
     fn read_build_config(&mut self, pkg: PackageId, key: SymId) -> Option<SymId> {
         self.inner.read_build_config(pkg, key)
     }

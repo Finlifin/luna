@@ -37,6 +37,8 @@ use int_ops;
 use numeric.{consts as math_consts, conversions, equality, math_ext, ordering, scalar_math}
 use range;
 use reflection.items as reflection_items;
+use reflection.members as reflection_members;
+use reflection.struct_init as reflection_struct_init;
 use reflection.structure;
 use types.equality as type_equality;
 
@@ -129,7 +131,7 @@ pub use def_modules.ModuleBuilder;
 pub use def_traits.TraitBuilder;
 pub use def_type_aliases.TypeAliasBuilder;
 pub use def_unions.UnionBuilder;
-pub use enum_builders.EnumBuilder;
+pub use enum_builders.{EnumBuilder, VariantSpec}
 pub use equality.ComptimeEq;
 pub use errors.{ComptimeErrorResultOps, ComptimeErrorResultUnwrap}
 pub use formatting.debug.ComptimeDebug;
@@ -242,12 +244,13 @@ pub use reflection_items.{
     UnionFieldInfo,
     UnionInfo,
     reflect_function,
-    reflect_impls_of,
     reflect_module,
     reflect_trait,
     reflect_tuple,
     reflect_union,
 }
+pub use reflection_members.{FieldOf, VariantBitLayout, VariantFieldOf, VariantOf}
+pub use reflection_struct_init.StructInit;
 pub use resources.ComptimeClone;
 pub use set.Set;
 pub use struct_builders.StructBuilder;

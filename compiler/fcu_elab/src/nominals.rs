@@ -412,6 +412,7 @@ pub fn elaborate_nominal_header(
                 explicit_width.or_else(|| base_int_domain.map(|d| d.bw));
 
             let mut seen_symbols: Vec<(String, String)> = Vec::new();
+            let mut symbol_variant_codes: Vec<fcu::SymId> = Vec::new();
             let mut pattern_variant_meta: Vec<(String, fcu::SourceSpan)> = Vec::new();
             let mut pattern_variant_specs: Vec<fcu::PatternEnumVariantSpec> = Vec::new();
             let mut has_pattern_variants = false;
@@ -433,7 +434,12 @@ pub fn elaborate_nominal_header(
                     return Err(ElabError::Failed(diag));
                 }
                 let (shape, fields) = match &v.kind {
-                    OwnedVariantKind::Unit => (VariantShape::Unit, Vec::new()),
+                    OwnedVariantKind::Unit => {
+                        if base_is_symbol {
+                            symbol_variant_codes.push(vname);
+                        }
+                        (VariantShape::Unit, Vec::new())
+                    }
                     OwnedVariantKind::Const(cexpr) => {
                         let eff = match &file.expr(*cexpr).kind {
                             crate::hir_repr::OwnedExprKind::LiteralConversion {
@@ -479,6 +485,8 @@ pub fn elaborate_nominal_header(
                                     );
                                     return Err(ElabError::Failed(diag));
                                 }
+                                let code_sym = pt.fcu.pool.intern_sym(pt.tid, &sym_str);
+                                symbol_variant_codes.push(code_sym);
                                 seen_symbols.push((sym_str, v.name.clone()));
                             } else {
                                 let diag = pt.fcu.diags.emit(
@@ -610,8 +618,14 @@ pub fn elaborate_nominal_header(
                                     );
                                     return Err(ElabError::Failed(diag));
                                 }
+                                let code_sym = pt.fcu.pool.intern_sym(pt.tid, &sym_str);
+                                symbol_variant_codes.push(code_sym);
                                 seen_symbols.push((sym_str, v.name.clone()));
+                            } else {
+                                symbol_variant_codes.push(vname);
                             }
+                        } else if base_is_symbol {
+                            symbol_variant_codes.push(vname);
                         }
                         let (outer_bitvec_bind, bitvec_pat_id) = match &file.pat(*pat_id).kind {
                             crate::hir_repr::OwnedPatternKind::Binding {
@@ -1133,6 +1147,12 @@ pub fn elaborate_nominal_header(
                 );
                 return Err(ElabError::Failed(diag));
             }
+            if base_is_symbol && symbol_variant_codes.len() == variants.len() {
+                pt.fcu
+                    .symbol_enums
+                    .write()
+                    .insert(decl, symbol_variant_codes);
+            }
             if (has_pattern_variants || has_discrete_tag || !pattern_variant_specs.is_empty())
                 && !pattern_variant_specs.is_empty()
                 && pattern_variant_specs.len() == variants.len()
@@ -1237,9 +1257,112 @@ pub fn elaborate_nominal_header(
         OwnedItemKind::Struct(s) | OwnedItemKind::Union(s) => {
             let mut objs = Vec::with_capacity(s.fields.len());
             let mut field_spans = Vec::with_capacity(s.fields.len());
+            let mut field_defaults: Vec<Option<TermId>> = Vec::with_capacity(s.fields.len());
+            let mut any_default = false;
+            let raw_field_words: Vec<u32> = pt.fcu.pool.extra_slice(header.fields).to_vec();
             let mut any_nonempty = false;
             for (fi, f) in s.fields.iter().enumerate() {
                 field_spans.push((file_id, f.span));
+                let fty = raw_field_words
+                    .get(fi * 2 + 1)
+                    .copied()
+                    .map(TermId)
+                    .unwrap_or(TermId::ANY_TYPE);
+                let def_val_opt = f.default.and_then(|def_expr| {
+                    let eff_def = match &file.expr(def_expr).kind {
+                        crate::hir_repr::OwnedExprKind::LiteralConversion { literal, .. } => {
+                            *literal
+                        }
+                        _ => def_expr,
+                    };
+                    match &file.expr(eff_def).kind {
+                        crate::hir_repr::OwnedExprKind::Null => {
+                            let opt_ty = match pt.fcu.pool.view(fty) {
+                                TermData::Optional(_) => fty,
+                                _ => pt.fcu.pool.intern_term(pt.tid, &TermKey::Optional(fty)),
+                            };
+                            Some(pt.fcu.pool.intern_term(
+                                pt.tid,
+                                &TermKey::ValOptional {
+                                    ty: opt_ty,
+                                    value: None,
+                                },
+                            ))
+                        }
+                        crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Symbol(
+                            sym_str,
+                        )) => {
+                            let target_ty = match pt.fcu.pool.view(fty) {
+                                TermData::Optional(inner) => inner,
+                                _ => fty,
+                            };
+                            let sym_val = {
+                                let sym = pt.fcu.pool.intern_sym(pt.tid, sym_str);
+                                if let TermData::Nominal { decl: edecl, .. } =
+                                    pt.fcu.pool.view(target_ty)
+                                    && let Ok(ehdr) = pt.ensure_nominal_header(edecl, exec).copied()
+                                    && matches!(ehdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum)
+                                {
+                                    let evs = comptime_vm::decode_nominal_variants(
+                                        &pt.fcu.pool,
+                                        ehdr.variants,
+                                    );
+                                    if let Some((vi, _)) = evs
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, ev)| ev.name == sym && ev.fields.is_empty())
+                                    {
+                                        pt.fcu.pool.intern_term(
+                                            pt.tid,
+                                            &TermKey::ValNominal {
+                                                ty: target_ty,
+                                                variant: Some(vi as u32),
+                                                fields: &[],
+                                            },
+                                        )
+                                    } else {
+                                        pt.fcu.pool.intern_term(pt.tid, &TermKey::ValSymbol(sym))
+                                    }
+                                } else {
+                                    pt.fcu.pool.intern_term(pt.tid, &TermKey::ValSymbol(sym))
+                                }
+                            };
+                            if matches!(pt.fcu.pool.view(fty), TermData::Optional(_)) {
+                                Some(pt.fcu.pool.intern_term(
+                                    pt.tid,
+                                    &TermKey::ValOptional {
+                                        ty: fty,
+                                        value: Some(sym_val),
+                                    },
+                                ))
+                            } else {
+                                Some(sym_val)
+                            }
+                        }
+                        _ => eval_type_expr(exec, pt, &file, eff_def, &scope)
+                            .ok()
+                            .filter(|&v| v != TermId::ANY_TYPE)
+                            .map(|v| {
+                                if matches!(pt.fcu.pool.view(fty), TermData::Optional(_))
+                                    && !matches!(pt.fcu.pool.view(v), TermData::ValOptional { .. })
+                                {
+                                    pt.fcu.pool.intern_term(
+                                        pt.tid,
+                                        &TermKey::ValOptional {
+                                            ty: fty,
+                                            value: Some(v),
+                                        },
+                                    )
+                                } else {
+                                    v
+                                }
+                            }),
+                    }
+                });
+                if def_val_opt.is_some() {
+                    any_default = true;
+                }
+                field_defaults.push(def_val_opt);
                 if let Some(attrs) = file.member_attrs.get(&(item.owner_raw, f.local_id)) {
                     if !attrs.is_empty() {
                         any_nonempty = true;
@@ -1279,6 +1402,10 @@ pub fn elaborate_nominal_header(
             if any_nonempty || !objs.is_empty() {
                 exec.comptime_services
                     .register_member_attr_objects(decl, objs);
+            }
+            if any_default {
+                exec.comptime_services
+                    .register_member_default_values(decl, field_defaults);
             }
         }
         OwnedItemKind::Enum(e) => {
@@ -1845,7 +1972,8 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
                     let fty = if args.is_empty() {
                         f.ty
                     } else {
-                        subst_term(pool, tid, f.ty, 0, &args)
+                        let sub = subst_term(&self.pt.fcu.pool, tid, f.ty, 0, &args);
+                        crate::sigs::normalize_deferred_error_result(self.exec, self.pt, sub)
                     };
                     field_tys.push(fty);
                 }
