@@ -21,8 +21,8 @@ use luna_flow_ir.{
     FlowAtomicOp,
     FlowAtomicOrdering,
     FlowCmpKind,
-    FlowIntBinOp,
     FlowGraph,
+    FlowIntBinOp,
     FlowNodeFlags,
     FlowNodeId,
     FlowRegionId,
@@ -158,11 +158,33 @@ fn unconditional_argument(u: *IirUnit, pat: PatId) -> bool {
     false
 }
 
+pure fn is_closed_rt_primitive_name(name: str) -> bool {
+    name == "flurry_runtime_abort"
+        or name == "flurry_memcpy"
+        or name == "flurry_memmove"
+        or name == "flurry_memset"
+        or name == "flurry_memcmp"
+        or name == "flurry_f32_pow"
+        or name == "flurry_f64_pow"
+        or name == "flurry_f32_exp"
+        or name == "flurry_f64_exp"
+        or name == "flurry_f32_sin"
+        or name == "flurry_f32_cos"
+        or name == "flurry_f64_sin"
+        or name == "flurry_f64_cos"
+        or name == "flurry_f32_cbrt"
+        or name == "flurry_f64_cbrt"
+        or name == "flurry_f32_atan2"
+        or name == "flurry_f64_atan2"
+        or name == "flurry_int128"
+}
+
 -- Check the complete thunk, including nested regions and cleanups.
 -- A leaf that cannot observe its hidden context cannot inspect outer
 -- evidence or publish a lexical return. Opaque calls remain barriers.
 fn context_free_arm(
-    graph: *FlowGraph, ctx: FlowValId,
+    graph: *FlowGraph,
+    ctx: FlowValId,
     .imports: Slice<SymId> = Slice<SymId>.empty(),
     .closed: ?*native_rt.SymSet = null,
 ) -> bool {
@@ -170,15 +192,27 @@ fn context_free_arm(
         let nid = FlowNodeId.from_index(i).unwrap();
         let hot? = graph.hot_row(nid) else { return false; }
         continue while hot.flags.is_dead;
-        if hot.op matches .apply_indirect or .apply_dyn or .intrinsic_call
-            or .handle_scope or .eff_request or .eff_resume or .eff_stack_pool
-            or .osdc_drop_node or .osdc_drop_call or .dialect_ext or .lambda_fn
+        if
+            hot.op
+                matches .apply_indirect
+                or .apply_dyn
+                or .intrinsic_call
+                or .handle_scope
+                or .eff_request
+                or .eff_resume
+                or .eff_stack_pool
+                or .osdc_drop_node
+                or .osdc_drop_call
+                or .dialect_ext
+                or .lambda_fn
         {
             return false;
         }
-        -- A pinned direct call with no hidden task argument cannot
-        -- observe this evidence chain. Still check every explicit operand.
-        if hot.op == .apply_direct {
+
+        -- A pinned direct call with no hidden task argument (or a noreturn
+        -- trap/abort guard) cannot observe this evidence chain. Still check
+        -- every explicit operand below.
+        if hot.op == .apply_direct and hot.result_ty.term() != TermId.ty_noreturn {
             let allowed? = closed else { return false; }
             let call? = graph.decode_packet(nid) else { return false; }
             let slot? = graph.packet_aux(call, 0usize) else { return false; }
@@ -218,11 +252,15 @@ impl CaptureLayout {
     fn new(count: usize, cells: Slice<FlowDropCell>) -> !DriverErr Self {
         var header = 1usize + cells.len();
         for i in 0usize..cells.len() {
-            if cells[i].temporary.* { header += 1usize; }
+            if cells[i].temporary.* {
+                header += 1usize;
+            }
         }
         return error DriverErr.CompilationFailed while header + count > i32.MAX.as(usize) / 8usize;
         var offsets = Vec<i32>.with_capacity(count);
-        for _ in 0usize..count { offsets.push(0i32); }
+        for _ in 0usize..count {
+            offsets.push(0i32);
+        }
         Self { offsets: offsets, locals: Vec<usize>.new(), header_words: header }
     }
 
@@ -315,11 +353,19 @@ impl:calls FlowLowerer {
             let serial = synth.next_serial()!;
             let name = std.fmt.format("flurry_bound_{}", serial);
             let entry = self.runtime_symbol(name.as_str())!;
-            synth.bound_calls.push(native_lower.BoundCall {
-                word_argument: binding.word_argument,
-                source: item, arm: binding.arm, symbol: entry, context_free: binding.context_free,
-                dispatch: luna_base.Digest128.hash_str(name.as_str()),
-            });
+            synth
+                .bound_calls
+                .push(
+                    native_lower.BoundCall {
+                        word_argument: binding.word_argument,
+                        source: item,
+                        arm: binding.arm,
+                        symbol: entry,
+                        context_free: binding.context_free,
+                        dispatch: luna_base.Digest128.hash_str(name.as_str()),
+                    },
+                );
+
             -- A private producer bound without an evidence head can
             -- itself occur inside another arm. Publish that fact only
             -- after proving both the callback and the producer closed.
@@ -334,7 +380,11 @@ impl:calls FlowLowerer {
     -- The specialized entry is called only under this lexical head. Its
     -- environment is dynamic per invocation, never embedded in the clone.
     fn bind_direct_head(
-        *self, rid: FlowRegionId, ctx: FlowValId, frame: FlowValId, bound: native_lower.BoundCall,
+        *self,
+        rid: FlowRegionId,
+        ctx: FlowValId,
+        frame: FlowValId,
+        bound: native_lower.BoundCall,
     ) {
         let span = ItemRelSpan.SYNTHETIC;
         let word = self.ty_u64.*;
@@ -346,10 +396,20 @@ impl:calls FlowLowerer {
             let prev = self.emit_mem_load(rid, current, OSDC_EV_PREV_OFF, word, false, span, null);
             (current, prev)
         }
-        self.bindings_in_scope.push(LocalBinding {
-            word_argument: bound.word_argument, context_free: bound.context_free,
-            ctx: ctx, key: bound.source.key, arm: bound.arm, entry: head, frame: frame, outer: outer,
-        });
+        self
+            .bindings_in_scope
+            .push(
+                LocalBinding {
+                    word_argument: bound.word_argument,
+                    context_free: bound.context_free,
+                    ctx: ctx,
+                    key: bound.source.key,
+                    arm: bound.arm,
+                    entry: head,
+                    frame: frame,
+                    outer: outer,
+                },
+            );
     }
 
     fn lower_call_direct(
@@ -569,6 +629,7 @@ impl:calls FlowLowerer {
         origin: ?IirInstId,
     ) -> FlowValId {
         let vout = [ty];
+
         -- The active payload can be smaller than another variant.
         -- Consumers copy the declared result, including across joins.
         let slot_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term());
@@ -760,9 +821,18 @@ impl:calls FlowLowerer {
             -- selected error (including its remapped tag) into the frame
             -- before publishing the transfer, without copying either slot.
             let out = self.emit_ptr_offset(rid, dest, 8i32, self.ty_u64.*, span, origin);
-            let _ = self.emit_retag_error_slot(
-                rid, err_slot, src_row, target_row, false, span, origin, .destination = out,
-            )!;
+            let _ =
+                self
+                    .emit_retag_error_slot(
+                        rid,
+                        err_slot,
+                        src_row,
+                        target_row,
+                        false,
+                        span,
+                        origin,
+                        .destination = out,
+                    )!;
             return self.finish_direct_return(rid, dest, span, origin);
         }
         let same_row = error_rows_same_tag_map(pool, src_row, target_row);
@@ -1302,18 +1372,21 @@ impl:calls FlowLowerer {
     -- the activation. This proof covers only the pointer words. Reading
     -- their targets requires a separate proof for each inherited slot.
     fn capture_word(*self, frame: FlowValId, offset: i32, span: ItemRelSpan) -> FlowValId {
-        self.emit_mem_load(
-            self.root_rid.*, frame, offset, self.ty_u64.*, false, span, null,
-            .proven_readable = true, .immutable = true,
-        )
+        self
+            .emit_mem_load(
+                self.root_rid.*,
+                frame,
+                offset,
+                self.ty_u64.*,
+                false,
+                span,
+                null,
+                .proven_readable = true,
+                .immutable = true,
+            )
     }
 
-    fn import_capture_frame(
-        *self,
-        frame: FlowValId,
-        cells: Slice<FlowDropCell>,
-        span: ItemRelSpan,
-    ) {
+    fn import_capture_frame(*self, frame: FlowValId, cells: Slice<FlowDropCell>, span: ItemRelSpan) {
         self.capture_frame.* = frame;
         var offset = 8i32;
         for i in 0usize..cells.len() {
@@ -1405,9 +1478,16 @@ impl:calls FlowLowerer {
         if known_arm is symbol? do {
             let _ = self.emit_apply_direct(rid, symbol, self.ty_unit.*, call_args.as_slice(), span, origin);
         } else {
-            let _ = self.emit_apply_indirect_raw(
-                rid, entry_ptr, call_args.as_slice(), self.ty_unit.*, span, origin,
-            );
+            let _ =
+                self
+                    .emit_apply_indirect_raw(
+                        rid,
+                        entry_ptr,
+                        call_args.as_slice(),
+                        self.ty_unit.*,
+                        span,
+                        origin,
+                    );
         }
         self
             .emit_mem_store(
@@ -1422,8 +1502,8 @@ impl:calls FlowLowerer {
             );
     }
 
-    -- Direct calls pass one word-sized scalar or one indirect value's
-    -- existing address. Published evidence still receives argument cells.
+    -- Direct calls pass one GPR scalar/pointer in a GP register or one indirect
+    -- value's existing address. Published evidence still receives argument cells.
     fn direct_argument(*self, slot: EffectSlot) -> ?TermId {
         return null while slot.abi != .direct;
         let pool = self.fc.*.pool;
@@ -1432,13 +1512,31 @@ impl:calls FlowLowerer {
         let term? = TermId.from_raw(raw) else { return null; }
         let bytes = flow_value_size_bytes(pool, self.layouts.*, term);
         return term while bytes > 8u32;
-        return null while bytes != 8u32 or (term != TermId.ty_u64 and term != TermId.ty_i64
-            and term != TermId.ty_usize and term != TermId.ty_isize);
-        term
+        return null while bytes == 0u32;
+        let is_gpr_scalar =
+            term == TermId.ty_bool
+                or term == TermId.ty_char
+                or term == TermId.ty_i8
+                or term == TermId.ty_i16
+                or term == TermId.ty_i32
+                or term == TermId.ty_i64
+                or term == TermId.ty_isize
+                or term == TermId.ty_u8
+                or term == TermId.ty_u16
+                or term == TermId.ty_u32
+                or term == TermId.ty_u64
+                or term == TermId.ty_usize
+                or pool.tag_of(term) == RawTermTag.pointer;
+        return term while is_gpr_scalar;
+        null
     }
 
     fn emit_arm_adapter(
-        *self, target: SymId, argument: TermId, span: ItemRelSpan, origin: IirInstId,
+        *self,
+        target: SymId,
+        argument: TermId,
+        span: ItemRelSpan,
+        origin: IirInstId,
     ) -> !DriverErr SymId {
         let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
         let name = std.fmt.format("flurry_evidence_{}", synth.next_serial()!);
@@ -1450,20 +1548,30 @@ impl:calls FlowLowerer {
             args.push(adapter.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!);
         }
         adapter.ref.set_region_args(root, args.as_slice())!;
-        let cell = adapter.ref.emit_mem_load(
-            root, args.get(2usize).unwrap(), 0i32, adapter.ty_u64, false, span, origin,
-        );
+        let cell =
+            adapter
+                .ref
+                .emit_mem_load(root, args.get(2usize).unwrap(), 0i32, adapter.ty_u64, false, span, origin);
         let ty = TypeId.from_term(self.fc.*.pool, argument).ok_or(DriverErr.CompilationFailed)!;
         let value = adapter.ref.emit_load_from_out_ptr(root, cell, ty, span, origin);
         args.set(2usize, value);
         let _ = adapter.ref.emit_apply_direct(root, target, adapter.ty_unit, args.as_slice(), span, origin);
         adapter.ref.emit_early_exit(root, .ret_val, null, adapter.ty_unit, span, origin);
         adapter.ref.flush_all_regions()!;
-        verify_flow_graph(adapter.graph.ref)! { _ => return error DriverErr.CompilationFailed, }
-        synth.synth_units.push(SyntheticFlowUnit {
-            sym: symbol, graph: adapter.graph, import_syms: adapter.import_syms,
-            call_facts: adapter.call_facts, is_rt_helper: false,
-        });
+        verify_flow_graph(adapter.graph.ref)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        synth
+            .synth_units
+            .push(
+                SyntheticFlowUnit {
+                    sym: symbol,
+                    graph: adapter.graph,
+                    import_syms: adapter.import_syms,
+                    call_facts: adapter.call_facts,
+                    is_rt_helper: false,
+                },
+            );
         symbol
     }
 
@@ -1486,10 +1594,16 @@ impl:calls FlowLowerer {
         let arm_ret_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, arm_ret_ty.term());
         let is_cap = slot.abi == .capturing or slot.abi == .async_request;
 
-        var child = self.new_child_thunk(
-            name_str.as_str(), thunk_sym, layout.offsets.len(), arm_ret_ty, arm_ret_bytes,
-            .direct_handler = not is_cap,
-        )!;
+        var child =
+            self
+                .new_child_thunk(
+                    name_str.as_str(),
+                    thunk_sym,
+                    layout.offsets.len(),
+                    arm_ret_ty,
+                    arm_ret_bytes,
+                    .direct_handler = not is_cap,
+                )!;
         let crid = child.root_rid;
         let frame_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
         let ctx_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
@@ -1507,10 +1621,19 @@ impl:calls FlowLowerer {
         if is_cap {
             child.active_cont_cell = cont_arg;
         } else {
-            child.direct_return = child.ref.emit_mem_load(
-                crid, frame_arg, 0i32, child.ty_u64, false, span, null,
-                .proven_readable = true,
-            );
+            child.direct_return =
+                child
+                    .ref
+                    .emit_mem_load(
+                        crid,
+                        frame_arg,
+                        0i32,
+                        child.ty_u64,
+                        false,
+                        span,
+                        null,
+                        .proven_readable = true,
+                    );
         }
 
         let word_argument = self.direct_argument(slot).is_some();
@@ -1570,9 +1693,18 @@ impl:calls FlowLowerer {
                     return error DriverErr.CompilationFailed while ordinary != 0u32;
                     args_arg
                 } else {
-                    let cell = child.ref.emit_mem_load(
-                        crid, args_arg, (ordinary * 8u32).as(i32), child.ty_u64, false, span, origin,
-                    );
+                    let cell =
+                        child
+                            .ref
+                            .emit_mem_load(
+                                crid,
+                                args_arg,
+                                (ordinary * 8u32).as(i32),
+                                child.ty_u64,
+                                false,
+                                span,
+                                origin,
+                            );
                     child.ref.emit_load_from_out_ptr(crid, cell, elem_ty, span, origin)
                 }
                 ordinary += 1u32;
@@ -1633,15 +1765,32 @@ impl:calls FlowLowerer {
             }
         }
 
-        if not exhaustive { child.ref.emit_runtime_trap(crid, span, origin); }
+        if not exhaustive {
+            child.ref.emit_runtime_trap(crid, span, origin);
+        }
         child.ref.flush_all_regions()!;
         verify_flow_graph(child.graph.ref)! {
             _ => return error DriverErr.CompilationFailed,
         }
         let synth_out? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
-        let independent = not is_cap and context_free_arm(
-            child.graph.ref, ctx_arg, .imports = child.import_syms.as_slice(), .closed = synth_out.closed,
-        );
+        if not synth_out.frozen.* {
+            for ii in 0usize..child.import_syms.len() {
+                let imp_sym = child.import_syms.get(ii).unwrap();
+                if self.fc.*.strings.get(imp_sym) is name? do {
+                    if is_closed_rt_primitive_name(name) {
+                        synth_out.closed.insert(imp_sym);
+                    }
+                }
+            }
+        }
+        let independent =
+            not is_cap
+                and context_free_arm(
+                    child.graph.ref,
+                    ctx_arg,
+                    .imports = child.import_syms.as_slice(),
+                    .closed = synth_out.closed,
+                );
         synth_out
             .synth_units
             .push(
@@ -1676,7 +1825,8 @@ impl:calls FlowLowerer {
 
         let out_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, out_ty.term());
 
-        var child = self.new_child_thunk(name_str.as_str(), thunk_sym, layout.offsets.len(), out_ty, out_bytes)!;
+        var child =
+            self.new_child_thunk(name_str.as_str(), thunk_sym, layout.offsets.len(), out_ty, out_bytes)!;
         let crid = child.root_rid;
         let frame_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
         let out_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
@@ -2025,10 +2175,45 @@ impl:calls FlowLowerer {
         let u = self.unit.*;
         let op? = u.op_of(inst) else { return false; }
         return true while not op.is_packet();
-        return false while not (op matches .tuple or .record or .anon_record or .array
-            or .field or .anon_field or .ptr_field or .ptr_anon_field or .address_of or .read_ptr
-            or .unary_conv or .int_binary or .float_binary or .int_neg or .float_neg
-            or .optional_present or .const_addr);
+        if op == .call_direct {
+            let synth? = self.effect_synth.* else { return false; }
+            let view = IirInstView<.unit = u> { id: inst }
+            let .call_direct(c) = view else { return false; }
+            let ty? = u.ty_of(inst) else { return false; }
+            return false while self.fc.*.pool.tag_of(ty.term()) == .effect_qualified
+                or self.unit_syms.*.callee_takes_ctx(u.callee_for(inst), c.target);
+            let sym = self.lookup_inst_callee_symbol(inst, c.target);
+            return false while not synth.closed.contains(sym);
+            let packet? = u.operands(inst) else { return false; }
+            for i in 0usize..packet.inputs.len() {
+                let child? = u.input(packet.inputs, i) else { return false; }
+                return false while not self.simple_request_args(child, fuel);
+            }
+            return true;
+        }
+        return false while not (op
+            matches .tuple
+            or .record
+            or .anon_record
+            or .array
+            or .field
+            or .anon_field
+            or .ptr_field
+            or .ptr_anon_field
+            or .address_of
+            or .read_ptr
+            or .unary_conv
+            or .int_binary
+            or .float_binary
+            or .scalar_cmp
+            or .bit_eq
+            or .not_op
+            or .and_op
+            or .or_op
+            or .int_neg
+            or .float_neg
+            or .optional_present
+            or .const_addr);
         let packet? = u.operands(inst) else { return false; }
         for i in 0usize..packet.inputs.len() {
             let child? = u.input(packet.inputs, i) else { return false; }
@@ -2043,9 +2228,15 @@ impl:calls FlowLowerer {
         return null while synth.frozen.*;
         let u = self.unit.*;
         var root = h.computation;
-        let outer = IirInstView<.unit = u> { id: root }
-        if outer is .effect_computation(inner) do {
-            root = inner.computation;
+        for _ in 0usize..8usize {
+            let outer = IirInstView<.unit = u> { id: root }
+            if outer is .effect_computation(inner) do {
+                root = inner.computation;
+            } else if outer is .block(seq) if seq.has_result and seq.statements.len() == 1usize do {
+                root = u.input(seq.statements, 0usize)?;
+            } else {
+                break;
+            }
         }
         let view = IirInstView<.unit = u> { id: root }
         let key = effect_op_key(arm.slot.operation.raw_u32(), arm.slot.operation_arguments);
@@ -2128,10 +2319,16 @@ impl:calls FlowLowerer {
             let (arm_sym, independent, next_layout) =
                 self.emit_arm_thunk(h, slot, arm_ret_ty, layout, span, inst)!;
             layout = next_layout;
-            prepared.push(PreparedArm {
-                word_argument: self.direct_argument(slot).is_some(),
-                slot: slot, result: arm_ret_ty, symbol: arm_sym, independent: independent,
-            });
+            prepared
+                .push(
+                    PreparedArm {
+                        word_argument: self.direct_argument(slot).is_some(),
+                        slot: slot,
+                        result: arm_ret_ty,
+                        symbol: arm_sym,
+                        independent: independent,
+                    },
+                );
         }
         if prepared.len() == 1usize {
             let arm = prepared.get(0usize).unwrap();
@@ -2144,11 +2341,20 @@ impl:calls FlowLowerer {
                 let old_root = self.local_request_root.*;
                 self.local_request_root.* = root;
                 self.active_ctx.* = zero;
-                self.bindings_in_scope.push(LocalBinding {
-                    context_free: true, word_argument: arm.word_argument,
-                    ctx: zero, key: effect_op_key(arm.slot.operation.raw_u32(), arm.slot.operation_arguments),
-                    arm: arm.symbol, entry: zero, frame: frame, outer: zero,
-                });
+                self
+                    .bindings_in_scope
+                    .push(
+                        LocalBinding {
+                            context_free: true,
+                            word_argument: arm.word_argument,
+                            ctx: zero,
+                            key: effect_op_key(arm.slot.operation.raw_u32(), arm.slot.operation_arguments),
+                            arm: arm.symbol,
+                            entry: zero,
+                            frame: frame,
+                            outer: zero,
+                        },
+                    );
                 let value = self.lower_inst(rid, h.computation);
                 let _ = self.bindings_in_scope.pop();
                 self.active_ctx.* = saved_ctx;
@@ -2245,7 +2451,9 @@ impl:calls FlowLowerer {
             let independent = arm.independent;
             let evidence = if self.direct_argument(slot) is argument? do {
                 self.emit_arm_adapter(arm_sym, argument, span, inst)!
-            } else { arm_sym }
+            } else {
+                arm_sym
+            }
             let arm_imp = self.intern_import(evidence);
             let arm_addr = self.emit_inline(rid, .fn_addr, self.ty_u64.*, arm_imp.as(u64), span, inst);
 
@@ -2255,9 +2463,8 @@ impl:calls FlowLowerer {
                 let dp_slot = self.alloc_root_stack_slot(dp_sz, span);
                 let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
                 let dp_args = [frame, ctx, zero, zero, dp_slot];
-                let _ = self.emit_apply_direct(
-                    rid, arm_sym, self.ty_unit.*, dp_args.as_slice(), span, inst,
-                );
+                let _ =
+                    self.emit_apply_direct(rid, arm_sym, self.ty_unit.*, dp_args.as_slice(), span, inst);
                 dp_slot
             } else {
                 arm_addr
@@ -2292,10 +2499,20 @@ impl:calls FlowLowerer {
             self.emit_mem_store(rid, binding, frame, self.ty_u64.*, OSDC_EV_ENV_OFF, false, span, inst);
             self.emit_mem_store(rid, binding, outer_ev, self.ty_u64.*, OSDC_EV_PREV_OFF, false, span, inst);
             self.emit_mem_store(rid, binding, ctx, self.ty_u64.*, OSDC_EV_OWNER_OFF, false, span, inst);
-            self.bindings_in_scope.push(LocalBinding {
-                context_free: independent, word_argument: arm.word_argument,
-                ctx: ctx, key: op_k, arm: arm_sym, entry: entry_ptr, frame: frame, outer: outer_ev,
-            });
+            self
+                .bindings_in_scope
+                .push(
+                    LocalBinding {
+                        context_free: independent,
+                        word_argument: arm.word_argument,
+                        ctx: ctx,
+                        key: op_k,
+                        arm: arm_sym,
+                        entry: entry_ptr,
+                        frame: frame,
+                        outer: outer_ev,
+                    },
+                );
             installed = binding;
         }
 
@@ -2343,18 +2560,38 @@ impl:calls FlowLowerer {
     -- the token in the task and the actual value in the installing frame.
     -- The marker in the frame distinguishes recursive activations.
     fn change_direct_return(
-        *self, rid: FlowRegionId, flags: FlowValId, publish: bool, span: ItemRelSpan, inst: IirInstId,
+        *self,
+        rid: FlowRegionId,
+        flags: FlowValId,
+        publish: bool,
+        span: ItemRelSpan,
+        inst: IirInstId,
     ) {
         let mask = self.emit_const_int(rid, self.ty_u32.*, flurry_rt.DIRECT_RETURN_MASK.as(u64), span);
         let op = if publish { FlowAtomicOp.fetch_add } else { FlowAtomicOp.fetch_sub }
-        let _ = self.emit_atomic_packet(
-            rid, op, 4u32, FlowAtomicOrdering.relaxed.code(), null, self.ty_u32.*,
-            [flags, mask].as_slice(), true, span, inst,
-        );
+        let _ =
+            self
+                .emit_atomic_packet(
+                    rid,
+                    op,
+                    4u32,
+                    FlowAtomicOrdering.relaxed.code(),
+                    null,
+                    self.ty_u32.*,
+                    [flags, mask].as_slice(),
+                    true,
+                    span,
+                    inst,
+                );
     }
 
     fn publish_direct_return(
-        *self, rid: FlowRegionId, dest: FlowValId, value: ?FlowValId, span: ItemRelSpan, inst: IirInstId,
+        *self,
+        rid: FlowRegionId,
+        dest: FlowValId,
+        value: ?FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
     ) -> !DriverErr void {
         let term = effective_return_term(self.fc.*.pool, self.unit.*);
         let ty = TypeId.from_term(self.fc.*.pool, term).ok_or(DriverErr.CompilationFailed)!;
@@ -2368,7 +2605,11 @@ impl:calls FlowLowerer {
     }
 
     fn finish_direct_return(
-        *self, rid: FlowRegionId, dest: FlowValId, span: ItemRelSpan, inst: IirInstId,
+        *self,
+        rid: FlowRegionId,
+        dest: FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
     ) -> !DriverErr void {
         let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
         let word = self.ty_u64.*;
@@ -2381,30 +2622,48 @@ impl:calls FlowLowerer {
     }
 
     fn check_direct_return(
-        *self, rid: FlowRegionId, ctx: FlowValId, span: ItemRelSpan, inst: IirInstId,
+        *self,
+        rid: FlowRegionId,
+        ctx: FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
     ) -> !DriverErr void {
         let word = self.ty_u64.*;
         let flags = self.emit_ptr_offset(rid, ctx, OSDC_CTX_STATE_FLAGS_OFF, word, span, inst);
-        let state = self.emit_atomic_packet(
-            rid, .load, 4u32, FlowAtomicOrdering.relaxed.code(), null, self.ty_u32.*,
-            [flags].as_slice(), true, span, inst,
-        );
+        let state =
+            self
+                .emit_atomic_packet(
+                    rid,
+                    .load,
+                    4u32,
+                    FlowAtomicOrdering.relaxed.code(),
+                    null,
+                    self.ty_u32.*,
+                    [flags].as_slice(),
+                    true,
+                    span,
+                    inst,
+                );
         let mask = self.emit_const_int(rid, word, flurry_rt.DIRECT_RETURN_MASK.as(u64), span);
         let bit = self.emit_int_binop(rid, .bit_and, .wrapping, word, state, mask, span, inst);
         let zero = self.emit_const_int(rid, word, 0u64, span);
         let pending = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, bit, zero, span, inst);
         let leave = self.alloc_child_region(rid, .gamma);
         let normal = self.alloc_child_region(rid, .gamma);
+
         -- A forwarding activation neither consumes the transfer nor
         -- invokes code that could observe it. Keep the task token set
         -- until a cleanup or the owning activation actually needs it.
-        let relay = self.unwind_sites.is_empty() and self.effect_scopes.is_empty()
-            and (self.arm_out_ptr.is_some() or self.direct_return.*.is_none());
+        let relay =
+            self.unwind_sites.is_empty()
+                and self.effect_scopes.is_empty()
+                and (self.arm_out_ptr.is_some() or self.direct_return.*.is_none());
         if relay {
             self.emit_early_exit(leave, .ret_val, null, self.ty_unit.*, span, inst);
             let _ = self.emit_gamma_branch(rid, pending, leave, normal, true, span, inst)!;
             return;
         }
+
         -- Clear while running cleanups so a nested effect does not inherit
         -- the exit. Intermediate frames republish it before returning.
         self.change_direct_return(leave, flags, false, span, inst);
@@ -2449,11 +2708,15 @@ impl:calls FlowLowerer {
     -- Across a call boundary only the runtime evidence is authoritative.
     -- Check the head in place and search the full chain on a miss.
     fn lookup_binding(
-        *self, rid: FlowRegionId, ctx: FlowValId, key: FlowValId, span: ItemRelSpan, inst: IirInstId,
+        *self,
+        rid: FlowRegionId,
+        ctx: FlowValId,
+        key: FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
     ) -> !DriverErr FlowValId {
-        let head = self.emit_mem_load(
-            rid, ctx, OSDC_CTX_EVIDENCE_HEAD_OFF, self.ty_u64.*, false, span, inst,
-        );
+        let head =
+            self.emit_mem_load(rid, ctx, OSDC_CTX_EVIDENCE_HEAD_OFF, self.ty_u64.*, false, span, inst);
         let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
         let empty = self.emit_scalar_cmp(rid, .eq, self.ty_bool.*, head, zero, span, inst);
         let trap = self.alloc_child_region(rid, .gamma);
@@ -2468,9 +2731,8 @@ impl:calls FlowLowerer {
         let find = self.runtime_symbol("flurry_find_operation")!;
         let found = self.emit_apply_direct(slow, find, self.ty_u64.*, [ctx, key].as_slice(), span, inst);
         self.set_region_results(slow, [found].as_slice())!;
-        let merged = self.emit_gamma_branch(
-            rid, hit, fast, slow, true, span, inst, .result_ty = self.ty_u64.*,
-        )!;
+        let merged =
+            self.emit_gamma_branch(rid, hit, fast, slow, true, span, inst, .result_ty = self.ty_u64.*)!;
         FlowValId.out_at(merged.raw_u32()).unwrap()
     }
 
@@ -2519,7 +2781,8 @@ impl:calls FlowLowerer {
             (local.entry, local.frame, local.outer)
         } else {
             let binding = self.lookup_binding(rid, ctx, op_k_v, span, inst)!;
-            let entry = self.emit_mem_load(rid, binding, OSDC_EV_ENTRY_OFF, self.ty_u64.*, false, span, inst);
+            let entry =
+                self.emit_mem_load(rid, binding, OSDC_EV_ENTRY_OFF, self.ty_u64.*, false, span, inst);
             if er.abi == .direct_passing {
                 return self.emit_load_from_out_ptr(rid, entry, val_ty, span, inst);
             }
@@ -2535,9 +2798,16 @@ impl:calls FlowLowerer {
         let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
         if independent {
             let args = [env_ptr, ctx, args_ptr, zero, res_slot];
-            let _ = self.emit_apply_direct(
-                rid, known_arm.unwrap(), self.ty_unit.*, args.as_slice(), span, inst,
-            );
+            let _ =
+                self
+                    .emit_apply_direct(
+                        rid,
+                        known_arm.unwrap(),
+                        self.ty_unit.*,
+                        args.as_slice(),
+                        span,
+                        inst,
+                    );
             return self.emit_load_from_out_ptr(rid, res_slot, val_ty, span, inst);
         }
         self
@@ -3068,9 +3338,13 @@ impl:calls FlowLowerer {
             _ => {},
         }
         let guarded = self.cleanup_has_unwind_drops(cl.drops);
-        if guarded { self.unwind_sites.push(cl.drops); }
+        if guarded {
+            self.unwind_sites.push(cl.drops);
+        }
         let pending = self.lower_inst(rid, cl.value);
-        if guarded { let _ = self.unwind_sites.pop(); }
+        if guarded {
+            let _ = self.unwind_sites.pop();
+        }
         let val = pending!;
         self.emit_cleanup_drops(rid, cl.drops)!;
         val
@@ -3556,4 +3830,33 @@ impl:calls FlowLowerer {
         let sym = self.runtime_symbol("flurry_runtime_abort")!;
         self.emit_apply_direct(rid, sym, ty, Slice<FlowValId>.empty(), span, inst)
     }
+}
+
+test native_nested_effect_direct_lowering_and_u32_range {
+    std.panic.assert(is_closed_rt_primitive_name("flurry_runtime_abort"));
+    std.panic.assert(is_closed_rt_primitive_name("flurry_f32_pow"));
+    std.panic.assert(not is_closed_rt_primitive_name("user_effectful_fn"));
+
+    let source =
+        "use std.prelude.*;\n"
+        "^attrs.compilation.inline_never\n"
+        "fn scan_u32_grid(w: u32, h: u32, limit: u32) -> u32 {\n"
+        "    var acc: u32 = 0u32;\n"
+        "    for y in 0u32..h {\n"
+        "        for x in 0u32..w {\n"
+        "            acc += x + y;\n"
+        "            return acc while acc >= limit;\n"
+        "        }\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = scan_u32_grid(4u32, 4u32, 1000u32);\n"
+        "    let b = scan_u32_grid(10u32, 10u32, 20u32);\n"
+        "    return 1i32 while a != 48u32;\n"
+        "    return 2i32 while b != 21u32;\n"
+        "    42i32\n"
+        "}\n";
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit("nested-u32-effects", source, 42i32, .sysroot = "library");
 }

@@ -1,5 +1,6 @@
 {-
-    Inline direct requests with one non-resuming arm.
+    Inline direct requests with one non-resuming arm and eliminate effect
+    handlers wrapping effect-free computations.
     A known function reference can be devirtualized without dropping
     callee evaluation. Arguments and environment bindings keep order.
 -}
@@ -9,6 +10,75 @@ use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 use views.IirInstView;
+
+-- Bounded check that an expression subtree contains no `effect_resume` (and no
+-- nested handler/capture op that would depend on an enclosing handler boundary).
+fn expr_has_no_resume(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    root: IirInstId,
+    fuel: *usize,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    return false while fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let op? = unit.op_of(root) else { return false; }
+    return true while not op.is_packet();
+    return false while op
+        matches .effect_resume or .effect_handle or .effect_run or .effect_computation or .effect_using;
+    let packet? = unit.operands(root) else { return false; }
+    for i in 0usize..packet.inputs.len() {
+        let child? = unit.input(packet.inputs, i) else { return false; }
+        return false while not expr_has_no_resume(unit, child, fuel);
+    }
+    true
+}
+
+-- Bounded check that a handler's computation cannot perform any effect request
+-- (no requests, no calls/indirect/dyn calls, no drops, no nested handlers).
+fn expr_is_effect_free(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    root: IirInstId,
+    fuel: *usize,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    return false while fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let op? = unit.op_of(root) else { return false; }
+    return true while not op.is_packet();
+    return false while op
+        matches .effect_request
+        or .effect_handle
+        or .effect_run
+        or .effect_resume
+        or .effect_using
+        or .call_direct
+        or .call_indirect
+        or .dyn_call
+        or .drop_call
+        or .drop_call_ptr
+        or .drop_trait_object
+        or .intrinsic_op;
+    let packet? = unit.operands(root) else { return false; }
+    for i in 0usize..packet.inputs.len() {
+        let child? = unit.input(packet.inputs, i) else { return false; }
+        return false while not expr_is_effect_free(unit, child, fuel);
+    }
+    true
+}
+
+fn unwrap_effect_computation(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    root: IirInstId,
+) -> IirInstId where A :- Allocator, quote alloc: lift *A {
+    var cur = root;
+    for _ in 0usize..16usize {
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cur }
+        if view is .effect_computation(c) do {
+            cur = c.computation;
+        } else {
+            break;
+        }
+    }
+    cur
+}
 
 pub fn inline_effects(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool) -> usize
 where
@@ -31,29 +101,41 @@ where
                     let ty = unit.ty_of(id).unwrap().term();
                     let op = if ty == TermId.ty_bool { RawIirOp.lit_bool } else { RawIirOp.lit_u64 }
                     unit.rewrite(id, op, proof.value);
-                } else {
-                    -- The proof supplies the unique remaining expression:
-                    -- either the nullary arm or its single transferred value.
-                    let target? = only_handler(unit, h) else { continue; }
-                    continue while unit.ty_of(target) != unit.ty_of(id)
-                        or unit.env_of(id) != unit.env_of(target);
-                    let arm = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: target }
-                    continue while not (arm
-                        matches .local(_)
-                        or .field(_)
-                        or .anon_field(_)
-                        or .lit_term(_)
-                        or .static_addr(_)
-                        or .fn_ref(_));
-                    let inputs = [target];
-                    let meta = [1u32];
-                    let packet = unit.try_encode(inputs.as_slice(), meta.as_slice())! {
-                        _ => continue,
-                    }
-
-                    unit.rewrite(id, RawIirOp.block, packet);
+                    changed += 1usize;
+                    continue;
                 }
-                changed += 1usize;
+                if only_handler(unit, h) is target? do {
+                    if unit.ty_of(target) == unit.ty_of(id) and unit.env_of(id) == unit.env_of(target) {
+                        var fuel = 64usize;
+                        if expr_has_no_resume(unit, target, fuel.ref) {
+                            let inputs = [target];
+                            let meta = [1u32];
+                            let packet = unit.try_encode(inputs.as_slice(), meta.as_slice())! {
+                                _ => continue,
+                            }
+                            unit.rewrite(id, RawIirOp.block, packet);
+                            changed += 1usize;
+                            continue;
+                        }
+                    }
+                }
+
+                -- A handler wrapping an effect-free computation can never be invoked.
+                if h.stack_pool.is_none() {
+                    let inner = unwrap_effect_computation(unit, h.computation);
+                    if unit.ty_of(inner) == unit.ty_of(id) and unit.env_of(id) == unit.env_of(inner) {
+                        var fuel = 64usize;
+                        if expr_is_effect_free(unit, inner, fuel.ref) {
+                            let inputs = [inner];
+                            let meta = [1u32];
+                            let packet = unit.try_encode(inputs.as_slice(), meta.as_slice())! {
+                                _ => continue,
+                            }
+                            unit.rewrite(id, RawIirOp.block, packet);
+                            changed += 1usize;
+                        }
+                    }
+                }
             },
 
             .call_indirect(call) => {
@@ -89,4 +171,95 @@ where
         }
     }
     changed
+}
+
+test inline_non_leaf_only_handler_and_effect_free_handle {
+    var pool = SemanticPool.new();
+    let ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var ir = tests.empty(ty);
+    ir.non_direct_effect_verified = true;
+    ir.locals.push(luna_pool.TypeRef.pure_core(ty.term()));
+    ir.patterns.hot.push(luna_body_ir.PatHotRow { op: luna_body_ir.RawPatOp.tuple, data: 0u64 });
+    ir.patterns.spans.push(tests.origin());
+    let function = [ty.term().raw_u32(), 0u32];
+    let sig = pool.intern(luna_pool.RawTermTag.function, 0u32, function.as_slice()).raw_u32();
+    let direct = [7u32, 1u32, 0u32, 0u32, sig, 0u32];
+    let capturing = [7u32, 2u32, 0u32, 0u32, sig, 0u32];
+    let slots = [1u32, 0u32, 7u32, 0u32, 1u32, u32.MAX, sig, 0u32, 1u32, 0u32, u32.MAX, 1u32];
+    let cap_slots = [1u32, 0u32, 7u32, 0u32, 2u32, u32.MAX, sig, 0u32, 1u32, 0u32, u32.MAX, 1u32];
+    let row = [7u32, 0u32];
+    let target = pool.effect_result(ty.term(), luna_base.DeclId.new(7u32).unwrap(), Slice<TermId>.empty());
+    let computation_ty = luna_pool.TypeId.from_term(pool.ref, target).unwrap();
+
+    let loc1 = ir.append(RawIirOp.local, 0u64, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let one1 = ir.append(RawIirOp.lit_u64, 1u64, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let add1_data =
+        ir.encode([loc1, one1].as_slice(), [luna_body_ir.RawOp.int_add.code().as(u32), 0u32].as_slice());
+    let non_leaf_arm =
+        ir.append(RawIirOp.int_binary, add1_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+
+    -- 1. Non-leaf non-resuming `only_handler` (cannot be constant-folded by `evaluate`)
+    let req_data = ir.encode(Slice<IirInstId>.empty(), direct.as_slice());
+    let req =
+        ir.append(RawIirOp.effect_request, req_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let comp1_data = ir.encode([req].as_slice(), row.as_slice());
+    let comp1 =
+        ir
+            .append(
+                RawIirOp.effect_computation,
+                comp1_data,
+                computation_ty,
+                luna_pool.RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    let h1_data = ir.encode([comp1, non_leaf_arm].as_slice(), slots.as_slice());
+    let h1 = ir.append(RawIirOp.effect_handle, h1_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+
+    -- 2. Handler wrapping an effect-free computation (`effect_computation(int_binary)`)
+    let loc2 = ir.append(RawIirOp.local, 0u64, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let one2 = ir.append(RawIirOp.lit_u64, 1u64, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let add2_data =
+        ir.encode([loc2, one2].as_slice(), [luna_body_ir.RawOp.int_add.code().as(u32), 0u32].as_slice());
+    let pure_expr =
+        ir.append(RawIirOp.int_binary, add2_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let arm2 = ir.append(RawIirOp.lit_u64, 2u64, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let comp2_data = ir.encode([pure_expr].as_slice(), row.as_slice());
+    let comp2 =
+        ir
+            .append(
+                RawIirOp.effect_computation,
+                comp2_data,
+                computation_ty,
+                luna_pool.RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    let h2_data = ir.encode([comp2, arm2].as_slice(), slots.as_slice());
+    let h2 = ir.append(RawIirOp.effect_handle, h2_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+
+    -- 3. Negative case: handler wrapping a capturing `effect_request` must NOT be eliminated
+    let cap_req_data = ir.encode(Slice<IirInstId>.empty(), capturing.as_slice());
+    let cap_req =
+        ir.append(RawIirOp.effect_request, cap_req_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let arm3 = ir.append(RawIirOp.lit_u64, 3u64, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+    let comp3_data = ir.encode([cap_req].as_slice(), row.as_slice());
+    let comp3 =
+        ir
+            .append(
+                RawIirOp.effect_computation,
+                comp3_data,
+                computation_ty,
+                luna_pool.RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    let h3_data = ir.encode([comp3, arm3].as_slice(), cap_slots.as_slice());
+    let h3 = ir.append(RawIirOp.effect_handle, h3_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+
+    let root_data = ir.encode([h1, h2, h3].as_slice(), [1u32].as_slice());
+    ir.root = ir.append(RawIirOp.block, root_data, ty, luna_pool.RuntimeEnvId.empty, tests.origin());
+
+    std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 2usize);
+    std.panic.assert_eq(ir.op_of(h1), RawIirOp.block);
+    std.panic.assert_eq(ir.op_of(h2), RawIirOp.block);
+    std.panic.assert_eq(ir.op_of(h3), RawIirOp.effect_handle);
+    verify_iir.verify_iir_unit(ir.ref, pool.ref).unwrap();
 }

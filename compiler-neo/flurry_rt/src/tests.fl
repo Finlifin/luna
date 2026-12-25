@@ -134,6 +134,7 @@ use soft_arith.{
 }
 use soft_math_x86_64.{
     flurry_f32_cos_x86_64_bytes,
+    flurry_f32_pow_x86_64_bytes,
     flurry_f32_sin_x86_64_bytes,
     flurry_f64_cos_x86_64_bytes,
     flurry_f64_sin_x86_64_bytes,
@@ -167,6 +168,7 @@ use start_linux_x86_64.{
     flurry_syscall6_x86_64_bytes,
     parse_initial_stack_words,
 }
+use std.os.linux;
 use std.prelude.*;
 
 test abi_struct_sizes_match_proposal_0004 {
@@ -946,4 +948,130 @@ test zero_libm_scalar_trig_accuracy_and_x86_64_stubs {
     std.panic.assert_eq(f64c[10usize].*, 0xFFu8); -- fcos
     std.panic.assert_eq(f32s[44usize].*, 0xC3u8); -- ret
     std.panic.assert_eq(f64c[46usize].*, 0xC3u8); -- ret
+}
+
+fn f32_ulp_diff(a_bits: u32, b_bits: u32) -> u32 {
+    let a_nan = builtin.math.bit_and(a_bits, 0x7FFF_FFFFu32) > 0x7F80_0000u32;
+    let b_nan = builtin.math.bit_and(b_bits, 0x7FFF_FFFFu32) > 0x7F80_0000u32;
+    return 0u32 while a_nan and b_nan;
+    return u32.MAX while a_nan or b_nan;
+    return 0u32 while a_bits == b_bits;
+    return u32.MAX while builtin.math.bit_and(a_bits, 0x8000_0000u32)
+        != builtin.math.bit_and(b_bits, 0x8000_0000u32);
+    if a_bits >= b_bits { a_bits - b_bits } else { b_bits - a_bits }
+}
+
+test fast_f32_pow_x86_64_accuracy_and_ieee_edges {
+    let stub = flurry_f32_pow_x86_64_bytes();
+    std.panic.assert_eq(stub.len(), 1584usize);
+
+    -- Map an executable page and live-call the emitted SSE2/f64 machine code stub.
+    let page = unsafe { flurry_rt_mmap_anon(4096usize) }
+    std.panic.assert(page > 0i64);
+    let base = page.as(usize);
+    unsafe {
+        let _ = flurry_memcpy(base, stub.as_slice().ptr().addr(), stub.len());
+        let prot_rc =
+            linux.mprotect(base, 4096usize, builtin.math.bit_or(linux.PROT_READ, linux.PROT_EXEC));
+        std.panic.assert_eq(prot_rc, 0i64);
+    }
+    var fn_addr = base;
+    let pow_fn = unsafe { builtin.mem.raw_ptr(fn(u32, u32) -> u32, builtin.mem.ptr_addr(fn_addr.ref)).* }
+
+    let call_pow = |x: f32, y: f32| -> u32 { pow_fn(x'bitvec.as(u32), y'bitvec.as(u32)) }
+    let call_bits = |xb: u32, yb: u32| -> u32 { pow_fn(xb, yb) }
+
+    -- 1. Exact power-of-two bases and common exponents
+    std.panic.assert_eq(call_pow(2.0f32, 3.0f32), 8.0f32'bitvec.as(u32));
+    std.panic.assert_eq(call_pow(2.0f32, -3.0f32), 0.125f32'bitvec.as(u32));
+    std.panic.assert_eq(call_pow(4.0f32, 0.5f32), 2.0f32'bitvec.as(u32));
+    std.panic.assert_eq(call_pow(1.0f32, 1.0e38f32), 1.0f32'bitvec.as(u32));
+    std.panic.assert_eq(call_pow(1.0f32, -1.0e38f32), 1.0f32'bitvec.as(u32));
+    std.panic.assert(f32_ulp_diff(call_pow(3.0f32, 2.0f32), 9.0f32'bitvec.as(u32)) <= 1u32);
+    std
+        .panic
+        .assert(f32_ulp_diff(call_pow(2.0f32, 0.5f32), builtin.math.sqrt(2.0f32)'bitvec.as(u32)) <= 1u32);
+
+    -- 2. Gamma curves: 2.2, 1/2.2, 2.4, 1/2.4 (round-trip & reference checks <= 1 ULP)
+    let g22 = 2.2f32;
+    let ig22 = 1.0f32 / 2.2f32;
+    let g24 = 2.4f32;
+    let ig24 = 1.0f32 / 2.4f32;
+    std.panic.assert(f32_ulp_diff(call_pow(0.5f32, g22), 0.21763764f32'bitvec.as(u32)) <= 1u32);
+    std.panic.assert(f32_ulp_diff(call_pow(0.5f32, ig22), 0.72974005f32'bitvec.as(u32)) <= 1u32);
+    std.panic.assert(f32_ulp_diff(call_pow(0.5f32, g24), 0.18946457f32'bitvec.as(u32)) <= 1u32);
+    std.panic.assert(f32_ulp_diff(call_pow(0.5f32, ig24), 0.74915354f32'bitvec.as(u32)) <= 1u32);
+    for i in 1u32..256u32 {
+        let s = i.as(f32) / 255.0f32;
+        let lin_bits = call_pow(s, g22);
+        let back_bits = call_pow(lin_bits'bitvec.as(f32), ig22);
+        let diff = back_bits'bitvec.as(f32) - s;
+        std.panic.assert(diff > -1.0e-5f32 and diff < 1.0e-5f32);
+        let lin24 = call_pow(s, g24);
+        let back24 = call_pow(lin24'bitvec.as(f32), ig24);
+        let diff24 = back24'bitvec.as(f32) - s;
+        std.panic.assert(diff24 > -1.0e-5f32 and diff24 < 1.0e-5f32);
+    }
+
+    -- 3. Negative base + odd/even integer vs non-integer exponents
+    std.panic.assert_eq(call_pow(-2.0f32, 3.0f32), (-8.0f32)'bitvec.as(u32));
+    std.panic.assert_eq(call_pow(-2.0f32, -3.0f32), (-0.125f32)'bitvec.as(u32));
+    std.panic.assert_eq(call_pow(-2.0f32, 2.0f32), 4.0f32'bitvec.as(u32));
+    std.panic.assert_eq(call_pow(-2.0f32, 4.0f32), 16.0f32'bitvec.as(u32));
+    std.panic.assert_eq(call_pow(-2.0f32, -2.0f32), 0.25f32'bitvec.as(u32));
+    std.panic.assert(builtin.math.bit_and(call_pow(-2.0f32, 0.5f32), 0x7FFF_FFFFu32) > 0x7F80_0000u32);
+    std.panic.assert(builtin.math.bit_and(call_pow(-2.0f32, 2.2f32), 0x7FFF_FFFFu32) > 0x7F80_0000u32);
+
+    -- 4. IEEE-754 special values: ±0, ±1, ±Inf, NaN
+    let pos_inf = 0x7F80_0000u32;
+    let neg_inf = 0xFF80_0000u32;
+    let qnan = 0x7FC0_0000u32;
+    let pos_zero = 0x0000_0000u32;
+    let neg_zero = 0x8000_0000u32;
+    let pos_one = 0x3F80_0000u32;
+    let neg_one = 0xBF80_0000u32;
+    std.panic.assert_eq(call_bits(qnan, pos_zero), pos_one);
+    std.panic.assert_eq(call_bits(qnan, neg_zero), pos_one);
+    std.panic.assert_eq(call_bits(pos_one, qnan), pos_one);
+    std.panic.assert_eq(call_bits(pos_one, pos_inf), pos_one);
+    std.panic.assert_eq(call_bits(neg_one, pos_inf), pos_one);
+    std.panic.assert_eq(call_bits(neg_one, neg_inf), pos_one);
+    std.panic.assert_eq(call_bits(2.0f32'bitvec.as(u32), pos_inf), pos_inf);
+    std.panic.assert_eq(call_bits(2.0f32'bitvec.as(u32), neg_inf), pos_zero);
+    std.panic.assert_eq(call_bits(0.5f32'bitvec.as(u32), pos_inf), pos_zero);
+    std.panic.assert_eq(call_bits(0.5f32'bitvec.as(u32), neg_inf), pos_inf);
+    std.panic.assert_eq(call_bits(neg_zero, (-3.0f32)'bitvec.as(u32)), neg_inf);
+    std.panic.assert_eq(call_bits(neg_zero, (-2.0f32)'bitvec.as(u32)), pos_inf);
+    std.panic.assert_eq(call_bits(neg_zero, 3.0f32'bitvec.as(u32)), neg_zero);
+    std.panic.assert_eq(call_bits(neg_zero, 2.0f32'bitvec.as(u32)), pos_zero);
+    std.panic.assert_eq(call_bits(neg_inf, 3.0f32'bitvec.as(u32)), neg_inf);
+    std.panic.assert_eq(call_bits(neg_inf, 2.0f32'bitvec.as(u32)), pos_inf);
+    std.panic.assert_eq(call_bits(neg_inf, (-3.0f32)'bitvec.as(u32)), neg_zero);
+    std.panic.assert_eq(call_bits(neg_inf, (-2.0f32)'bitvec.as(u32)), pos_zero);
+    std
+        .panic
+        .assert(
+            builtin.math.bit_and(call_bits(qnan, 2.0f32'bitvec.as(u32)), 0x7FFF_FFFFu32) > 0x7F80_0000u32,
+        );
+    std
+        .panic
+        .assert(
+            builtin.math.bit_and(call_bits(2.0f32'bitvec.as(u32), qnan), 0x7FFF_FFFFu32) > 0x7F80_0000u32,
+        );
+
+    -- 5. Subnormal base, subnormal output, overflow, and deep underflow
+    let min_sub = 0x0000_0001u32; -- 2^-149
+    std.panic.assert_eq(call_bits(min_sub, 1.0f32'bitvec.as(u32)), min_sub);
+    std
+        .panic
+        .assert_eq(
+            call_bits(0x0008_0000u32, 0.5f32'bitvec.as(u32)),
+            0x1F00_0000u32,
+        ); -- (2^-130)^0.5 = 2^-65
+    std.panic.assert_eq(call_pow(2.0f32, -140.0f32), 0x0000_0200u32); -- exact subnormal 2^-140
+    std.panic.assert_eq(call_pow(2.0f32, 200.0f32), pos_inf);
+    std.panic.assert_eq(call_pow(2.0f32, -200.0f32), pos_zero);
+
+    let unmap_rc = unsafe { flurry_rt_munmap_anon(base, 4096usize) }
+    std.panic.assert_eq(unmap_rc, 0i64);
 }

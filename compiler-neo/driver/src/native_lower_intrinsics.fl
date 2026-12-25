@@ -23,6 +23,7 @@ use luna_flow_ir.{
     FlowFloatUnOp,
     FlowIntBinOp,
     FlowNodeFlags,
+    FlowNodeId,
     FlowRegionId,
     FlowValId,
     SimdSubOp,
@@ -744,11 +745,21 @@ impl:intrinsics FlowLowerer {
                     } else {
                         FlowIntBinOp.int_sub
                     }
-                    let (_, _, flag) = self.wide_add_sub(
-                        rid, bop, args[0usize].*, args[1usize].*, term == TermId.ty_i128, true, span, inst,
-                    );
+                    let (_, _, flag) =
+                        self
+                            .wide_add_sub(
+                                rid,
+                                bop,
+                                args[0usize].*,
+                                args[1usize].*,
+                                term == TermId.ty_i128,
+                                true,
+                                span,
+                                inst,
+                            );
                     return flag.unwrap();
                 }
+
                 -- Multiplication still uses the checked leaf's predicate.
                 let mode = 2u64 + (term == TermId.ty_i128).select(8u64, 0u64) + 16u64 + 64u64;
                 let flags = self.emit_const_int(rid, self.ty_u64.*, mode, span);
@@ -761,9 +772,16 @@ impl:intrinsics FlowLowerer {
         }
         if (op == .scalar_fshl or op == .scalar_fshr) and args.len() >= 3usize {
             if wide_integer(ty.term()) {
-                return self.wide_funnel_shift(
-                    rid, op == .scalar_fshl, args[0usize].*, args[1usize].*, args[2usize].*, span, inst,
-                )!;
+                return self
+                    .wide_funnel_shift(
+                        rid,
+                        op == .scalar_fshl,
+                        args[0usize].*,
+                        args[1usize].*,
+                        args[2usize].*,
+                        span,
+                        inst,
+                    )!;
             }
             return self
                 .lower_intrinsic_funnel_shift(
@@ -779,8 +797,10 @@ impl:intrinsics FlowLowerer {
         }
         if op == .integer_representation {
             let source = self.intrinsic_arg_term(call, 0usize);
-            return error DriverErr.CompilationFailed while args.len() != 1usize or ty.term() != TermId.ty_u128
+            return error DriverErr.CompilationFailed while args.len() != 1usize
+                or ty.term() != TermId.ty_u128
                 or (source != TermId.ty_usize and source != TermId.ty_isize);
+
             -- Preserve the pointer-width bit pattern even for signed input.
             -- Native multiword values are addressed through a frame slot.
             return self.widen_word(rid, args[0usize].*, false, span, inst);
@@ -1015,6 +1035,22 @@ impl:intrinsics FlowLowerer {
             return self.emit_apply_direct(rid, sym, ty, [args[0usize].*].as_slice(), span, inst);
         }
         if fb == 32u32 or fb == 64u32 {
+            if op == .float_pow and args.len() == 2usize {
+                if
+                    self
+                        .try_lower_const_float_pow(
+                            rid,
+                            args[0usize].*,
+                            args[1usize].*,
+                            fb,
+                            ty,
+                            span,
+                            inst,
+                        )! is fast? do
+                {
+                    return fast;
+                }
+            }
             let unary = op == .scalar_cbrt or op == .float_exp;
             let binary = op == .scalar_atan2 or op == .float_pow;
             if (unary and args.len() == 1usize) or (binary and args.len() == 2usize) {
@@ -1034,6 +1070,130 @@ impl:intrinsics FlowLowerer {
         }
         if op == .scalar_powi and args.len() >= 2usize {
             return self.lower_intrinsic_powi(rid, args[0usize].*, args[1usize].*, fb, ty, span, inst)!;
+        }
+        null
+    }
+
+    -- Specialize `pow(x, C)` for common constant exponents (`0`, `1`, `-1`, `2`, `-2`,
+    -- `3`, `-3`, `4..=8`, `0.5`, `-0.5`, `0.25`, `1.5`) while preserving exact IEEE-754
+    -- edge semantics (`-0.0`, `-Inf`, `NaN`).
+    fn try_lower_const_float_pow(
+        *self,
+        rid: FlowRegionId,
+        base: FlowValId,
+        exp_v: FlowValId,
+        fb: u32,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr ?FlowValId {
+        return null while not exp_v.is_node_out();
+        let eid? = FlowNodeId.from_index(exp_v.slot_index()) else { return null; }
+        let ehot? = self.graph.hot_row(eid) else { return null; }
+        return null while ehot.op != .const_float or ehot.flags.is_packet or ehot.flags.is_dead;
+
+        let exp_f64 = if fb == 32u32 {
+            ehot.data.as(u32)'bitvec.as(f32).as(f64)
+        } else {
+            ehot.data'bitvec.as(f64)
+        }
+        let one_bits = if fb == 32u32 { 0x3F80_0000u64 } else { 0x3FF0_0000_0000_0000u64 }
+        let zero_bits = 0u64;
+        let pinf_bits = if fb == 32u32 { 0x7F80_0000u64 } else { 0x7FF0_0000_0000_0000u64 }
+        let ninf_bits = if fb == 32u32 { 0xFF80_0000u64 } else { 0xFFF0_0000_0000_0000u64 }
+
+        -- `pow(x, ±0.0) == 1.0` for all `x` (including NaN and ±Inf).
+        if exp_f64 == 0.0f64 {
+            return self.emit_inline(rid, .const_float, ty, one_bits, span, inst);
+        }
+        if exp_f64 == 1.0f64 {
+            return base;
+        }
+        if exp_f64 == -1.0f64 {
+            let one = self.emit_inline(rid, .const_float, ty, one_bits, span, null);
+            return self.emit_float_binary(rid, FlowFloatBinOp.div, fb, ty, one, base, span, inst);
+        }
+        if exp_f64 == 2.0f64 {
+            return self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, base, base, span, inst);
+        }
+        if exp_f64 == -2.0f64 {
+            let sq = self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, base, base, span, null);
+            let one = self.emit_inline(rid, .const_float, ty, one_bits, span, null);
+            return self.emit_float_binary(rid, FlowFloatBinOp.div, fb, ty, one, sq, span, inst);
+        }
+        if exp_f64 == 3.0f64 {
+            let sq = self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, base, base, span, null);
+            return self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, sq, base, span, inst);
+        }
+        if exp_f64 == -3.0f64 {
+            let sq = self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, base, base, span, null);
+            let cube = self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, sq, base, span, null);
+            let one = self.emit_inline(rid, .const_float, ty, one_bits, span, null);
+            return self.emit_float_binary(rid, FlowFloatBinOp.div, fb, ty, one, cube, span, inst);
+        }
+        if
+            exp_f64 == 4.0f64
+                or exp_f64 == 5.0f64
+                or exp_f64 == 6.0f64
+                or exp_f64 == 7.0f64
+                or exp_f64 == 8.0f64
+        {
+            let x2 = self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, base, base, span, null);
+            let x4 = self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, x2, x2, span, null);
+            return x4 while exp_f64 == 4.0f64;
+            return self
+                .emit_float_binary(
+                    rid,
+                    FlowFloatBinOp.mul,
+                    fb,
+                    ty,
+                    x4,
+                    base,
+                    span,
+                    inst,
+                ) while exp_f64 == 5.0f64;
+            return self
+                .emit_float_binary(
+                    rid,
+                    FlowFloatBinOp.mul,
+                    fb,
+                    ty,
+                    x4,
+                    x2,
+                    span,
+                    inst,
+                ) while exp_f64 == 6.0f64;
+            if exp_f64 == 7.0f64 {
+                let x3 = self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, x2, base, span, null);
+                return self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, x4, x3, span, inst);
+            }
+            return self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, x4, x4, span, inst);
+        }
+        if exp_f64 == 0.5f64 or exp_f64 == -0.5f64 or exp_f64 == 0.25f64 or exp_f64 == 1.5f64 {
+            -- Adding `+0.0` canonicalizes `-0.0 -> +0.0` (IEEE `pow(-0.0, 0.5) == +0.0`),
+            -- while an explicit `-Inf` check preserves `pow(-Inf, +p) == +Inf` and `pow(-Inf, -0.5) == +0.0`.
+            let pos_zero = self.emit_inline(rid, .const_float, ty, zero_bits, span, null);
+            let neg_inf = self.emit_inline(rid, .const_float, ty, ninf_bits, span, null);
+            let is_ninf =
+                self.emit_float_cmp(rid, FlowCmpKind.eq, fb, self.ty_bool.*, base, neg_inf, span, null);
+            let adj = self.emit_float_binary(rid, FlowFloatBinOp.add, fb, ty, base, pos_zero, span, null);
+            let root = self.emit_float_unary(rid, FlowFloatUnOp.sqrt, fb, ty, adj, span, null);
+            let computed = when {
+                exp_f64 == 0.5f64 => root,
+                exp_f64 == -0.5f64 => {
+                    let one = self.emit_inline(rid, .const_float, ty, one_bits, span, null);
+                    self.emit_float_binary(rid, FlowFloatBinOp.div, fb, ty, one, root, span, null)
+                },
+                exp_f64
+                    == 0.25f64 => self.emit_float_unary(rid, FlowFloatUnOp.sqrt, fb, ty, root, span, null),
+                else => self.emit_float_binary(rid, FlowFloatBinOp.mul, fb, ty, adj, root, span, null),
+            }
+            let ninf_res = if exp_f64 < 0.0f64 {
+                pos_zero
+            } else {
+                self.emit_inline(rid, .const_float, ty, pinf_bits, span, null)
+            }
+            return self.emit_scalar_select(rid, is_ninf, ninf_res, computed, ty, span, inst)!;
         }
         null
     }
@@ -1602,8 +1762,9 @@ impl:intrinsics FlowLowerer {
                 if not wide_integer(src_term) {
                     converted = self.widen_word(rid, v, src_signed, span, inst);
                 }
-                if (src_signed and not dst_signed)
-                    or (wide_integer(src_term) and not src_signed and dst_signed)
+                if
+                    (src_signed and not dst_signed)
+                        or (wide_integer(src_term) and not src_signed and dst_signed)
                 {
                     let high = self.emit_mem_load(rid, converted, 8i32, word, false, span, inst);
                     cond_opt = self.emit_scalar_cmp(rid, .sge, flag, high, zero, span, inst);
@@ -1673,7 +1834,8 @@ impl:intrinsics FlowLowerer {
 
         if dst_term == TermId.ty_char {
             let limit = self.emit_const_int(rid, self.ty_u64.*, 0x11_0000u64, span);
-            let in_upper = self.emit_scalar_cmp(rid, FlowCmpKind.ult, self.ty_bool.*, converted, limit, span, null);
+            let in_upper =
+                self.emit_scalar_cmp(rid, FlowCmpKind.ult, self.ty_bool.*, converted, limit, span, null);
             let surr_mask = self.emit_const_int(rid, self.ty_u64.*, 0xFFFF_FFFF_FFFF_F800u64, span);
             let surr_base = self.emit_const_int(rid, self.ty_u64.*, 0xD800u64, span);
             let masked =
@@ -1746,7 +1908,18 @@ impl:intrinsics FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) {
-        let _ = self.emit_simd_mem(rid, 2u32, SIMD_PACKET_BYTES, disp, self.ty_unit.*, [slot, v].as_slice(), span, inst);
+        let _ =
+            self
+                .emit_simd_mem(
+                    rid,
+                    2u32,
+                    SIMD_PACKET_BYTES,
+                    disp,
+                    self.ty_unit.*,
+                    [slot, v].as_slice(),
+                    span,
+                    inst,
+                );
     }
 
     fn simd_chunk_mask(
@@ -1765,14 +1938,24 @@ impl:intrinsics FlowLowerer {
     -- Vectors fitting one machine word follow the scalar ABI. A vector
     -- instruction can still operate on a zero-extended private copy.
     fn narrow_simd_packet(
-        *self, rid: FlowRegionId, value: FlowValId, width: u32, span: ItemRelSpan, inst: IirInstId,
+        *self,
+        rid: FlowRegionId,
+        value: FlowValId,
+        width: u32,
+        span: ItemRelSpan,
+        inst: IirInstId,
     ) -> FlowValId {
         let slot = self.simd_input_slot(rid, value, width, span, inst);
         self.emit_simd_mem(rid, 0u32, 16u32, 0i32, self.ty_u64.*, [slot].as_slice(), span, inst)
     }
 
     fn narrow_simd_word(
-        *self, rid: FlowRegionId, packet: FlowValId, ty: TypeId, span: ItemRelSpan, inst: IirInstId,
+        *self,
+        rid: FlowRegionId,
+        packet: FlowValId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
     ) -> FlowValId {
         let slot = self.simd_input_slot(rid, packet, 16u32, span, inst);
         self.emit_mem_load(rid, slot, 0i32, ty, false, span, inst)
@@ -1804,6 +1987,7 @@ impl:intrinsics FlowLowerer {
             }
             inputs.push(v);
         }
+
         -- Reductions must observe only the original lane count. Other
         -- operations can compute extra lanes that will be discarded.
         if op.result_is_gpr() {
@@ -1835,13 +2019,25 @@ impl:intrinsics FlowLowerer {
         }
         let masked = mode >= 4u32;
         let store = mode == 2u32 or mode == 3u32 or mode == 5u32;
-        let count = if masked { 3usize } else if store { 2usize } else { 1usize }
+        let count = if masked {
+            3usize
+        } else if store {
+            2usize
+        } else {
+            1usize
+        }
         return null while args.len() < count;
         let term = if store { self.intrinsic_arg_term(call, count - 1usize) } else { ty.term() }
         let (lb, lanes, _) = self.simd_geometry_for_term(term);
         let width = op match {
-            .x86_sse2_loadu_128 or .x86_sse2_loada_128 or .x86_sse2_storeu_128 or .x86_sse2_storea_128 => 16u32,
-            .x86_avx2_loadu_256 or .x86_avx2_loada_256 or .x86_avx2_storeu_256 or .x86_avx2_storea_256 => 32u32,
+            .x86_sse2_loadu_128
+            or .x86_sse2_loada_128
+            or .x86_sse2_storeu_128
+            or .x86_sse2_storea_128 => 16u32,
+            .x86_avx2_loadu_256
+            or .x86_avx2_loada_256
+            or .x86_avx2_storeu_256
+            or .x86_avx2_storea_256 => 32u32,
             _ => lanes * (lb / 8u32),
         }
         if width < 16u32 {
@@ -1854,14 +2050,26 @@ impl:intrinsics FlowLowerer {
                 }
                 return self.emit_mem_load(rid, ptr, 0i32, ty, false, span, inst);
             }
+
             -- Clear all physical padding lanes before touching user memory.
             let word = self.ty_u64.*;
             let limit = self.emit_const_int(rid, word, 1u64.wrapping_shl(lanes) - 1u64, span);
-            let mask = self.emit_int_binop(rid, .bit_and, .wrapping, word, args[1usize].*, limit, span, inst);
+            let mask =
+                self.emit_int_binop(rid, .bit_and, .wrapping, word, args[1usize].*, limit, span, inst);
             let vec = self.narrow_simd_packet(rid, args[2usize].*, width, span, inst);
-            let result = self.emit_simd_mem(
-                rid, mode, 16u32, 0i32, ty, [ptr, mask, vec].as_slice(), span, inst, .lane_bits = lb,
-            );
+            let result =
+                self
+                    .emit_simd_mem(
+                        rid,
+                        mode,
+                        16u32,
+                        0i32,
+                        ty,
+                        [ptr, mask, vec].as_slice(),
+                        span,
+                        inst,
+                        .lane_bits = lb,
+                    );
             return result while store;
             return self.narrow_simd_word(rid, result, ty, span, inst);
         }
@@ -1872,6 +2080,7 @@ impl:intrinsics FlowLowerer {
         let chunks = width / SIMD_PACKET_BYTES;
         let step = SIMD_PACKET_BYTES * 8u32 / lb;
         let dst = if store { ptr } else { self.alloc_root_stack_slot(width, span) }
+
         -- Snapshot a by-value store operand before writing through a
         -- possibly overlapping address. A load always targets a fresh slot.
         var parts = Vec<FlowValId>.new();
@@ -1892,12 +2101,45 @@ impl:intrinsics FlowLowerer {
                 } else {
                     self.simd_chunk_load(rid, args[2usize].*, off, span, inst)
                 }
-                self.emit_simd_mem(rid, mode, SIMD_PACKET_BYTES, off, ty, [ptr, mask, input].as_slice(), span, inst, .lane_bits = lb)
+                self
+                    .emit_simd_mem(
+                        rid,
+                        mode,
+                        SIMD_PACKET_BYTES,
+                        off,
+                        ty,
+                        [ptr, mask, input].as_slice(),
+                        span,
+                        inst,
+                        .lane_bits = lb,
+                    )
             } else if store {
                 let v = parts.get(i.as(usize)).unwrap();
-                self.emit_simd_mem(rid, mode, SIMD_PACKET_BYTES, off, ty, [ptr, v].as_slice(), span, inst, .lane_bits = lb)
+                self
+                    .emit_simd_mem(
+                        rid,
+                        mode,
+                        SIMD_PACKET_BYTES,
+                        off,
+                        ty,
+                        [ptr, v].as_slice(),
+                        span,
+                        inst,
+                        .lane_bits = lb,
+                    )
             } else {
-                self.emit_simd_mem(rid, mode, SIMD_PACKET_BYTES, off, ty, [ptr].as_slice(), span, inst, .lane_bits = lb)
+                self
+                    .emit_simd_mem(
+                        rid,
+                        mode,
+                        SIMD_PACKET_BYTES,
+                        off,
+                        ty,
+                        [ptr].as_slice(),
+                        span,
+                        inst,
+                        .lane_bits = lb,
+                    )
             }
             if not store {
                 self.simd_chunk_store(rid, dst, off, part, span, inst);
@@ -1932,7 +2174,8 @@ impl:intrinsics FlowLowerer {
             self.emit_mem_store(rid, slot, zero, word, 8i32, false, span, inst);
             return slot;
         }
-        let _ = self.emit_simd_mem(rid, 2u32, width, 0i32, self.ty_unit.*, [slot, v].as_slice(), span, inst);
+        let _ =
+            self.emit_simd_mem(rid, 2u32, width, 0i32, self.ty_unit.*, [slot, v].as_slice(), span, inst);
         slot
     }
 
@@ -1981,7 +2224,13 @@ impl:intrinsics FlowLowerer {
             .simd_gt => if signed { FlowCmpKind.sgt } else { FlowCmpKind.ugt },
             _ => if signed { FlowCmpKind.sge } else { FlowCmpKind.uge },
         }
-        let raw_elem = if not sign_bit { elem } else if lb == 8u32 { TermId.ty_u8 } else if lb == 16u32 { TermId.ty_u16 } else if lb == 32u32 {
+        let raw_elem = if not sign_bit {
+            elem
+        } else if lb == 8u32 {
+            TermId.ty_u8
+        } else if lb == 16u32 {
+            TermId.ty_u16
+        } else if lb == 32u32 {
             TermId.ty_u32
         } else {
             TermId.ty_u64
@@ -2022,7 +2271,9 @@ impl:intrinsics FlowLowerer {
         inst: IirInstId,
     ) -> FlowValId {
         let width = lanes * (lb / 8u32);
-        if width >= 16u32 and width <= SIMD_PACKET_BYTES and (sub != 16u32 or (lb == 8u32 and imm < lanes)) {
+        if
+            width >= 16u32 and width <= SIMD_PACKET_BYTES and (sub != 16u32 or (lb == 8u32 and imm < lanes))
+        {
             return self.emit_simd_op(rid, sub, lb, lanes, imm, ty, vin, span, inst);
         }
         let op = SimdSubOp.decode(sub).unwrap();
@@ -2038,6 +2289,7 @@ impl:intrinsics FlowLowerer {
         if width < 16u32 {
             return self.narrow_simd_op(rid, op, lb, lanes, imm, ty, vin, span, inst);
         }
+
         -- Fold equal lane positions together before a single horizontal
         -- reduction. All of these reductions are associative on integers.
         let fold: ?SimdSubOp = op match {
@@ -2054,10 +2306,23 @@ impl:intrinsics FlowLowerer {
             for i in 1u32..chunks {
                 let off = (i * SIMD_PACKET_BYTES).as(i32);
                 let next = self.simd_chunk_load(rid, lhs, off, span, inst);
-                accum = self.emit_simd_op(rid, combine.code(), lb, step, imm, word, [accum, next].as_slice(), span, inst);
+                accum =
+                    self
+                        .emit_simd_op(
+                            rid,
+                            combine.code(),
+                            lb,
+                            step,
+                            imm,
+                            word,
+                            [accum, next].as_slice(),
+                            span,
+                            inst,
+                        );
             }
             return self.emit_simd_op(rid, sub, lb, step, imm, ty, [accum].as_slice(), span, inst);
         }
+
         -- Comparison and sign masks number lanes from least significant
         -- to most significant. No chunk may contribute bits outside its lanes.
         if op.result_is_gpr() {
@@ -2091,7 +2356,7 @@ impl:intrinsics FlowLowerer {
             let off = (i * SIMD_PACKET_BYTES).as(i32);
             let part = if op == .interleave_lo or op == .interleave_hi {
                 let base = if op == .interleave_hi { width / 2u32 } else { 0u32 }
-                let src = (base + (i / 2u32) * SIMD_PACKET_BYTES).as(i32);
+                let src = (base + i / 2u32 * SIMD_PACKET_BYTES).as(i32);
                 let a = self.simd_chunk_load(rid, lhs, src, span, inst);
                 let b = self.simd_chunk_load(rid, vin[1usize].*, src, span, inst);
                 let zip = if i % 2u32 == 0u32 { SIMD_SUB_INTERLEAVE_LO } else { SIMD_SUB_INTERLEAVE_HI }
@@ -2150,7 +2415,18 @@ impl:intrinsics FlowLowerer {
                     .x86_avx2_splat_epi64 => (64u32, 4u32),
                     _ => (def_lb, def_ln),
                 }
-                self.emit_logical_simd_op(rid, 0u32, lb, ln, 0u32, ty, [args[0usize].*].as_slice(), span, inst)
+                self
+                    .emit_logical_simd_op(
+                        rid,
+                        0u32,
+                        lb,
+                        ln,
+                        0u32,
+                        ty,
+                        [args[0usize].*].as_slice(),
+                        span,
+                        inst,
+                    )
             },
             .x86_sse2_pcmpeqb or .x86_avx2_vpcmpeqb if args.len() >= 2usize => {
                 let ln = if op == .x86_sse2_pcmpeqb { 16u32 } else { 32u32 }
@@ -2380,7 +2656,18 @@ impl:intrinsics FlowLowerer {
             .simd_shl if args.len() >= 2usize => {
                 let mask_c = self.emit_const_int(rid, self.ty_u64.*, (def_lb - 1u32).as(u64), span);
                 let mask_v =
-                    self.emit_logical_simd_op(rid, 0u32, def_lb, def_ln, 0u32, ty, [mask_c].as_slice(), span, inst);
+                    self
+                        .emit_logical_simd_op(
+                            rid,
+                            0u32,
+                            def_lb,
+                            def_ln,
+                            0u32,
+                            ty,
+                            [mask_c].as_slice(),
+                            span,
+                            inst,
+                        );
                 let bounded =
                     self
                         .emit_logical_simd_op(
@@ -2411,7 +2698,18 @@ impl:intrinsics FlowLowerer {
                 let sub = if def_signed { SIMD_SUB_SAR_S_VEC } else { SIMD_SUB_SHR_U_VEC }
                 let mask_c = self.emit_const_int(rid, self.ty_u64.*, (def_lb - 1u32).as(u64), span);
                 let mask_v =
-                    self.emit_logical_simd_op(rid, 0u32, def_lb, def_ln, 0u32, ty, [mask_c].as_slice(), span, inst);
+                    self
+                        .emit_logical_simd_op(
+                            rid,
+                            0u32,
+                            def_lb,
+                            def_ln,
+                            0u32,
+                            ty,
+                            [mask_c].as_slice(),
+                            span,
+                            inst,
+                        );
                 let bounded =
                     self
                         .emit_logical_simd_op(
@@ -2509,11 +2807,33 @@ impl:intrinsics FlowLowerer {
                     }
                     (a_lb, a_ln)
                 }
-                self.emit_logical_simd_op(rid, 13u32, lb, ln, 0u32, ty, [args[0usize].*].as_slice(), span, inst)
+                self
+                    .emit_logical_simd_op(
+                        rid,
+                        13u32,
+                        lb,
+                        ln,
+                        0u32,
+                        ty,
+                        [args[0usize].*].as_slice(),
+                        span,
+                        inst,
+                    )
             },
             .x86_sse2_psrl_nibble or .x86_avx2_vpsrl_nibble if args.len() >= 1usize => {
                 let ln = if op == .x86_sse2_psrl_nibble { 16u32 } else { 32u32 }
-                self.emit_logical_simd_op(rid, 14u32, 8u32, ln, 4u32, ty, [args[0usize].*].as_slice(), span, inst)
+                self
+                    .emit_logical_simd_op(
+                        rid,
+                        14u32,
+                        8u32,
+                        ln,
+                        4u32,
+                        ty,
+                        [args[0usize].*].as_slice(),
+                        span,
+                        inst,
+                    )
             },
             .simd_select if args.len() >= 3usize => {
                 let mask_term = self.intrinsic_arg_term(call, 0usize);
@@ -2536,6 +2856,7 @@ impl:intrinsics FlowLowerer {
                 let bytes = def_lb / 8u32;
                 let width = def_ln * bytes;
                 let src = args[0usize].*;
+
                 -- Insertion constructs a new vector. A multi-packet operand
                 -- already has backing storage, which still belongs to the
                 -- source value and may be read again after this operation.
@@ -2591,7 +2912,18 @@ impl:intrinsics FlowLowerer {
                     .simd_reduce_min => if is_s { SIMD_SUB_REDUCE_MIN_S } else { SIMD_SUB_REDUCE_MIN_U },
                     _ => if is_s { SIMD_SUB_REDUCE_MAX_S } else { SIMD_SUB_REDUCE_MAX_U },
                 }
-                self.emit_logical_simd_op(rid, sub, lb, ln, 0u32, ty, [args[0usize].*].as_slice(), span, inst)
+                self
+                    .emit_logical_simd_op(
+                        rid,
+                        sub,
+                        lb,
+                        ln,
+                        0u32,
+                        ty,
+                        [args[0usize].*].as_slice(),
+                        span,
+                        inst,
+                    )
             },
             .simd_interleave_lo or .simd_interleave_hi if args.len() >= 2usize => {
                 let sub = if op == .simd_interleave_lo {
@@ -2632,15 +2964,17 @@ impl:intrinsics FlowLowerer {
         let inside = self.emit_scalar_cmp(rid, .ult, flag, pos, len, span, inst);
         let yes = self.alloc_child_region(rid, .gamma);
         let no = self.alloc_child_region(rid, .gamma);
-        let ptr = self.emit_pure_packet(
-            yes,
-            .ptr_elem,
-            word,
-            [data, pos].as_slice(),
-            [1u32, 0u32].as_slice(),
-            span,
-            inst,
-        );
+        let ptr =
+            self
+                .emit_pure_packet(
+                    yes,
+                    .ptr_elem,
+                    word,
+                    [data, pos].as_slice(),
+                    [1u32, 0u32].as_slice(),
+                    span,
+                    inst,
+                );
         let byte = self.emit_mem_load(yes, ptr, 0i32, self.ty_u8.*, false, span, inst);
         let mask = self.emit_const_int(yes, word, 192u64, span);
         let prefix = self.emit_int_binop(yes, .bit_and, .wrapping, word, byte, mask, span, inst);
@@ -2691,15 +3025,17 @@ impl:intrinsics FlowLowerer {
                 }
                 let yes = self.alloc_child_region(rid, .gamma);
                 let no = self.alloc_child_region(rid, .gamma);
-                let ptr = self.emit_pure_packet(
-                    yes,
-                    .ptr_elem,
-                    word,
-                    [data, start].as_slice(),
-                    [1u32, 0u32].as_slice(),
-                    span,
-                    inst,
-                );
+                let ptr =
+                    self
+                        .emit_pure_packet(
+                            yes,
+                            .ptr_elem,
+                            word,
+                            [data, start].as_slice(),
+                            [1u32, 0u32].as_slice(),
+                            span,
+                            inst,
+                        );
                 let payload = if op == .str_byte {
                     self.emit_mem_load(yes, ptr, 0i32, self.ty_u8.*, false, span, inst)
                 } else {
@@ -3381,6 +3717,7 @@ impl:intrinsics FlowLowerer {
             dmeta! => self.fc.*.strings.get(dmeta.name).unwrap_or(""),
             error _ => "",
         }
+
         -- Prefer the resolved operation. Older packets only carry the
         -- intrinsic enum's variant index. Decode that form once here.
         let op_opt: ?IntrinsicOperation = if call.bindings.len >= 3u32 {
@@ -3420,15 +3757,31 @@ impl:intrinsics FlowLowerer {
             }
             if xop == .x86_rdtsc {
                 if not args.is_empty() or ty.term() != TermId.ty_u64 {
-                    return error codegen.failure(self.fc.*, self.unit.*.key.decl.*,
-                        "native intrinsic", "rdtsc requires no arguments and returns u64", .at = span);
+                    return error codegen
+                        .failure(
+                            self.fc.*,
+                            self.unit.*.key.decl.*,
+                            "native intrinsic",
+                            "rdtsc requires no arguments and returns u64",
+                            .at = span,
+                        );
                 }
                 let st = [self.state_plan.io_chain.*];
-                let (_, result) = self.emit_packet(
-                    rid, .read_cycle_counter, FlowNodeFlags.STATEFUL_PACKET, ty,
-                    Slice<FlowValId>.empty(), st.as_slice(), [ty].as_slice(), st.as_slice(),
-                    Slice<u32>.empty(), span, inst,
-                );
+                let (_, result) =
+                    self
+                        .emit_packet(
+                            rid,
+                            .read_cycle_counter,
+                            FlowNodeFlags.STATEFUL_PACKET,
+                            ty,
+                            Slice<FlowValId>.empty(),
+                            st.as_slice(),
+                            [ty].as_slice(),
+                            st.as_slice(),
+                            Slice<u32>.empty(),
+                            span,
+                            inst,
+                        );
                 return result;
             }
             if xop == .x86_pause {
@@ -3440,8 +3793,19 @@ impl:intrinsics FlowLowerer {
                     .x86_sfence => (FlowAtomicOp.store_fence, FlowAtomicOrdering.release),
                     _ => (FlowAtomicOp.fence, FlowAtomicOrdering.seq_cst),
                 }
-                return self.emit_atomic_packet(rid, op, 0u32, order.code(), null, ty,
-                    Slice<FlowValId>.empty(), false, span, inst);
+                return self
+                    .emit_atomic_packet(
+                        rid,
+                        op,
+                        0u32,
+                        order.code(),
+                        null,
+                        ty,
+                        Slice<FlowValId>.empty(),
+                        false,
+                        span,
+                        inst,
+                    );
             }
             if xop == .x86_prefetch_t0 and args.len() >= 1usize {
                 return self.emit_cpu_hint_packet(rid, .prefetch_t0, args[0usize].*, 0i32, span, inst);
@@ -3487,14 +3851,26 @@ impl:intrinsics FlowLowerer {
 
         if target_decl_name == "X86" or (op_opt.is_some() and op_opt.unwrap().family() == "X86") {
             let detail = if op_opt is op? do { op.member() } else { "unknown X86 variant" }
-            return error codegen.failure(self.fc.*, self.unit.*.key.decl.*,
-                "native X86 intrinsic lowering", detail, .at = span);
+            return error codegen
+                .failure(
+                    self.fc.*,
+                    self.unit.*.key.decl.*,
+                    "native X86 intrinsic lowering",
+                    detail,
+                    .at = span,
+                );
         }
 
         if target_decl_name == "Scalar" or (op_opt.is_some() and op_opt.unwrap().family() == "Scalar") {
             let detail = if op_opt is op? do { op.member() } else { "unknown Scalar variant" }
-            return error codegen.failure(self.fc.*, self.unit.*.key.decl.*,
-                "native scalar intrinsic lowering", detail, .at = span);
+            return error codegen
+                .failure(
+                    self.fc.*,
+                    self.unit.*.key.decl.*,
+                    "native scalar intrinsic lowering",
+                    detail,
+                    .at = span,
+                );
         }
         let target_sym = self.lookup_decl_symbol(call.target);
         let imp_idx = self.intern_import(target_sym);
@@ -3558,7 +3934,8 @@ test native_simd_insert_preserves_all_other_lanes {
         "    return 2i32 while not change(usize.MAX);\n"
         "    42i32\n"
         "}\n";
-    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("simd-insert", source, 42i32, .sysroot = "library");
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit("simd-insert", source, 42i32, .sysroot = "library");
 }
 
 test native_select_uses_one_bit_for_each_lane {
@@ -3598,5 +3975,62 @@ test native_select_uses_one_bit_for_each_lane {
         "    return 3i32 while not agrees(0xAA553CC3u64);\n"
         "    42i32\n"
         "}\n";
-    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("simd-select", source, 42i32, .sysroot = "library");
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit("simd-select", source, 42i32, .sysroot = "library");
+}
+
+test native_const_float_pow_specialization_and_ieee_edges {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn check_f32(x: f32) -> bool {\n"
+        "    let p0 = builtin.math.pow(x, 0.0f32);\n"
+        "    let pm0 = builtin.math.pow(x, -0.0f32);\n"
+        "    let p1 = builtin.math.pow(x, 1.0f32);\n"
+        "    let pm1 = builtin.math.pow(x, -1.0f32);\n"
+        "    let p2 = builtin.math.pow(x, 2.0f32);\n"
+        "    let pm2 = builtin.math.pow(x, -2.0f32);\n"
+        "    let p3 = builtin.math.pow(x, 3.0f32);\n"
+        "    let pm3 = builtin.math.pow(x, -3.0f32);\n"
+        "    let p4 = builtin.math.pow(x, 4.0f32);\n"
+        "    let p5 = builtin.math.pow(x, 5.0f32);\n"
+        "    let p6 = builtin.math.pow(x, 6.0f32);\n"
+        "    let p7 = builtin.math.pow(x, 7.0f32);\n"
+        "    let p8 = builtin.math.pow(x, 8.0f32);\n"
+        "    let ph = builtin.math.pow(x, 0.5f32);\n"
+        "    let pmh = builtin.math.pow(x, -0.5f32);\n"
+        "    let pq = builtin.math.pow(x, 0.25f32);\n"
+        "    let p15 = builtin.math.pow(x, 1.5f32);\n"
+        "    p0 == 1.0f32 and pm0 == 1.0f32 and p1 == 4.0f32 and pm1 == 0.25f32\n"
+        "        and p2 == 16.0f32 and pm2 == 0.0625f32 and p3 == 64.0f32 and pm3 == 0.015625f32\n"
+        "        and p4 == 256.0f32 and p5 == 1024.0f32 and p6 == 4096.0f32\n"
+        "        and p7 == 16384.0f32 and p8 == 65536.0f32\n"
+        "        and ph == 2.0f32 and pmh == 0.5f32\n"
+        "        and (pq - 1.4142135f32) > -1.0e-5f32 and (pq - 1.4142135f32) < 1.0e-5f32\n"
+        "        and p15 == 8.0f32\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn check_edges(nz: f32, ninf: f32, qnan: f32) -> bool {\n"
+        "    let r_nz = builtin.math.pow(nz, 0.5f32)'bitvec.as(u32);\n"
+        "    let r_ninf_h = builtin.math.pow(ninf, 0.5f32)'bitvec.as(u32);\n"
+        "    let r_ninf_mh = builtin.math.pow(ninf, -0.5f32)'bitvec.as(u32);\n"
+        "    let r_nan_0 = builtin.math.pow(qnan, 0.0f32);\n"
+        "    let r_gamma = builtin.math.pow(0.5f32, 2.2f32);\n"
+        "    let r_back = builtin.math.pow(r_gamma, 1.0f32 / 2.2f32);\n"
+        "    let g_err = r_back - 0.5f32;\n"
+        "    let d4 = builtin.math.pow(2.0f64, 5.0f64);\n"
+        "    let dh = builtin.math.pow(9.0f64, 0.5f64);\n"
+        "    r_nz == 0x0000_0000u32 and r_ninf_h == 0x7F80_0000u32 and r_ninf_mh == 0x0000_0000u32\n"
+        "        and r_nan_0 == 1.0f32 and g_err > -1.0e-5f32 and g_err < 1.0e-5f32\n"
+        "        and d4 == 32.0f64 and dh == 3.0f64\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while not check_f32(4.0f32);\n"
+        "    let nz = 0x8000_0000u32'bitvec.as(f32);\n"
+        "    let ninf = 0xFF80_0000u32'bitvec.as(f32);\n"
+        "    let qnan = 0x7FC0_0000u32'bitvec.as(f32);\n"
+        "    return 2i32 while not check_edges(nz, ninf, qnan);\n"
+        "    42i32\n"
+        "}\n";
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit("const-float-pow", source, 42i32, .sysroot = "library");
 }
