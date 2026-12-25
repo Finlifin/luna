@@ -15,7 +15,9 @@ fn collect(root: str, dir: str, depth: usize, paths: *Vec<String>) -> !DriverErr
 
     for i in 0usize..list.len() {
         let entry = list[i];
-        let name = entry.file_name();
+        let name = entry.file_name()! {
+            _ => continue,
+        }
         continue while entry.is_symlink();
 
         if entry.is_dir() {

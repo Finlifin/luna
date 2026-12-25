@@ -278,8 +278,11 @@ fn read_upstream_text(
 }
 
 fn cached_template(
-    index: *HydrationIndex, range: ExtraSlice, file: source_map.FileId,
-    pkg: luna_base.PackageId, module: luna_base.ModuleId,
+    index: *HydrationIndex,
+    range: ExtraSlice,
+    file: source_map.FileId,
+    pkg: luna_base.PackageId,
+    module: luna_base.ModuleId,
 ) -> ?luna_hir.FileHir {
     let slice = index.templates.get(range.start_usize())?;
     let all = index.template_words.as_slice();
@@ -290,7 +293,8 @@ fn cached_template(
 }
 
 fn hydrate_single_file(
-    index: *HydrationIndex, range: ExtraSlice,
+    index: *HydrationIndex,
+    range: ExtraSlice,
     scope: *luna_resolve.ResolvedPackageSet,
     fc: *Fcu,
     file: source_map.FileId,
@@ -303,7 +307,9 @@ fn hydrate_single_file(
     -- The publisher prepares every template before sealing the complete
     -- symbol remap. A hit has already interned decoded strings and operator
     -- suffixes. Only regenerated syntax needs a second preparation pass.
-    if cached_template(index, range, file, pkg, module) is recovered? do { return recovered; }
+    if cached_template(index, range, file, pkg, module) is recovered? do {
+        return recovered;
+    }
     let pool = fc.strings;
     let text = read_upstream_text(sources, path, original_files)!;
     var scratch = source_map.SourceMap.new(.first_file = file);
@@ -370,7 +376,10 @@ fn collect_term_decls(
 -- method, operator extension, view, implicit iteration, attribute or
 -- other open dependency must retain the ordinary hydration closure.
 fn needs_upstream_syntax(
-    fc: *Fcu, files: Slice<luna_hir.FileHir>, links: Slice<?DeclId>, upstream_end: u32,
+    fc: *Fcu,
+    files: Slice<luna_hir.FileHir>,
+    links: Slice<?DeclId>,
+    upstream_end: u32,
 ) -> bool {
     for i in 0usize..files.len() {
         let file = files[i];
@@ -379,10 +388,13 @@ fn needs_upstream_syntax(
             let owner = owners[j].*;
             return true while not owner.attrs.is_empty() or not owner.configs.is_empty();
             continue while owner.item_tag matches .mod_decl or .mod_def;
-            return true while owner.item_tag != .fn_def or owner.lexical_parent.is_some()
+            return true while owner.item_tag != .fn_def
+                or owner.lexical_parent.is_some()
                 or owner.modifiers.is_comptime
-                or owner.modifiers.is_open or owner.modifiers.is_spec;
+                or owner.modifiers.is_open
+                or owner.modifiers.is_spec;
         }
+
         -- Inferred local signatures still have their full bodies here.
         -- Destructuring and views may introduce new protocol lookups.
         for j in 0usize..file.pat_count() {
@@ -399,16 +411,22 @@ fn needs_upstream_syntax(
                 if index < links.len() {
                     let id? = links[index].* else { return true; }
                     continue while id.raw_u32() >= upstream_end;
-                    let meta = fc.metadata(id)! { _ => return true, }
+                    let meta = fc.metadata(id)! {
+                        _ => return true,
+                    }
                     return true while meta.is_static or meta.builtin_callable.is_some();
-                    let constant = fc.const_value(id)! { _ => return true, }
+                    let constant = fc.const_value(id)! {
+                        _ => return true,
+                    }
                     let ty = if constant is value? do {
                         let .type_value(alias) = value else { return true; }
                         alias
                     } else {
                         -- Non-generic aliases are published directly as
                         -- signatures. Use the same precedence as type lookup.
-                        let sig = fc.signature(id)! { _ => return true, }
+                        let sig = fc.signature(id)! {
+                            _ => return true,
+                        }
                         let saved? = sig else { return true; }
                         saved
                     }
@@ -417,10 +435,27 @@ fn needs_upstream_syntax(
                 }
                 continue;
             }
-            continue while tag matches .resolved_module or .resolved_local or .resolved_param
-                or .lit or .lit_conv or .unit_val or .call or .binary or .unary or .if_expr
-                or .block_expr or .loop_expr or .return_expr or .break_expr or .continue_expr
-                or .var_stmt or .let_stmt or .semi_stmt or .assign or .assign_op;
+            continue while tag
+                matches .resolved_module
+                or .resolved_local
+                or .resolved_param
+                or .lit
+                or .lit_conv
+                or .unit_val
+                or .call
+                or .binary
+                or .unary
+                or .if_expr
+                or .block_expr
+                or .loop_expr
+                or .return_expr
+                or .break_expr
+                or .continue_expr
+                or .var_stmt
+                or .let_stmt
+                or .semi_stmt
+                or .assign
+                or .assign_op;
             return true;
         }
     }
@@ -560,7 +595,9 @@ fn register_derived_links(hir: *luna_hir.FileHir, range: ExtraSlice, links: *Vec
 struct HydrationIndex {
     template_symbols: Vec<SymId> = Vec<SymId>.new(),
     template_words: Vec<u32> = Vec<u32>.new(),
-    templates: std.collections.HashMap<usize, ExtraSlice> = std.collections.HashMap<usize, ExtraSlice>.new(),
+    templates: std
+        .collections
+        .HashMap<usize, ExtraSlice> = std.collections.HashMap<usize, ExtraSlice>.new(),
     initialized: bool = false,
     runtime: bool = false,
     derivers_loaded: bool = false,
@@ -652,7 +689,6 @@ fn hydrate_closure(
                 }
             }
         }
-
     } else if include_runtime_bodies and not index.runtime.* {
         index.runtime.* = true;
         index.seen_decls.clear();
@@ -700,7 +736,9 @@ fn hydrate_closure(
                 let entry_path = String.from_str(upstream_files[fidx].path.as_str());
                 let hir =
                     hydrate_single_file(
-                        index, entry_range, scope,
+                        index,
+                        entry_range,
+                        scope,
                         fc,
                         entry_file,
                         entry_pkg,
@@ -764,7 +802,9 @@ fn hydrate_closure(
                     let u_path = String.from_str(upstream_files[ui].path.as_str());
                     let u_hir =
                         hydrate_single_file(
-                            index, u_range, scope,
+                            index,
+                            u_range,
+                            scope,
                             fc,
                             u_file,
                             u_pkg,
@@ -798,7 +838,9 @@ fn hydrate_closure(
                 let u_path = String.from_str(upstream_files[ui].path.as_str());
                 let u_hir =
                     hydrate_single_file(
-                        index, u_range, scope,
+                        index,
+                        u_range,
+                        scope,
                         fc,
                         u_file,
                         u_pkg,
@@ -820,6 +862,7 @@ fn hydrate_closure(
                 upstream_files[ui].body_scanned.* = include_runtime_bodies;
                 added = true;
             }
+
             -- Restore all siblings together, just like a fresh expansion.
             -- Keep the source and deriver files above in the dependency closure.
             var complete = true;
@@ -828,13 +871,24 @@ fn hydrate_closure(
                 continue while upstream_derived[di].hydrated.*;
                 let range = upstream_derived[di].range.*;
                 let candidate? = cached_template(
-                    index, range, target_file, upstream_derived[di].pkg.*, upstream_derived[di].module.*,
+                    index,
+                    range,
+                    target_file,
+                    upstream_derived[di].pkg.*,
+                    upstream_derived[di].module.*,
                 ) else {
                     complete = false;
                     break;
                 }
                 register_derived_links(candidate.ref, range, links);
-                scan_hir_refs(candidate.ref, links.as_slice(), upstream_decl_end, include_runtime_bodies, queue.ref, null);
+                scan_hir_refs(
+                    candidate.ref,
+                    links.as_slice(),
+                    upstream_decl_end,
+                    include_runtime_bodies,
+                    queue.ref,
+                    null,
+                );
                 insert_sorted_hir(files, ranges, candidate, range);
                 upstream_derived[di].hydrated.* = true;
                 upstream_derived[di].body_scanned.* = include_runtime_bodies;
@@ -842,7 +896,8 @@ fn hydrate_closure(
             }
             continue while complete and upstream_derived[didx].hydrated.*;
             var problems = Vec<luna_base.CompilerDiag>.new();
-            var expanded = derivations.expand(fc, files.as_slice(), problems.ref, .only_file = target_file)!;
+            var expanded =
+                derivations.expand(fc, files.as_slice(), problems.ref, .only_file = target_file)!;
             expanded.reverse();
             var ord = 0usize;
             while expanded.pop() is candidate? do {
@@ -859,7 +914,11 @@ fn hydrate_closure(
                         queue.ref,
                         null,
                     );
-                    luna_elab.prepare_literals(fc, luna_elab.UnitInput.new(candidate.ref, derived_range).unwrap());
+                    luna_elab
+                        .prepare_literals(
+                            fc,
+                            luna_elab.UnitInput.new(candidate.ref, derived_range).unwrap(),
+                        );
                     insert_sorted_hir(files, ranges, candidate, derived_range);
                     upstream_derived[di].hydrated.* = true;
                     upstream_derived[di].body_scanned.* = include_runtime_bodies;
@@ -1438,7 +1497,7 @@ test pipeline_projection_accepts_an_evaluated_constant_and_the_registered_handle
         .unwrap();
     let result = driver.execute_semantic(.check_cmd, req).unwrap();
     for i in 0usize..result.diagnostics.len() {
-        eprintln("{}", result.diagnostics[i].message.as_str()).unwrap();
+        eprintln("{}", result.diagnostics[i].message.as_str());
     }
     std.panic.assert_eq(result.exit_code, 0i32);
 }
@@ -1465,7 +1524,7 @@ test pipeline_dispatch_publishes_only_successful_verified_instances {
     std.panic.assert(checked.artifacts.is_empty());
     let result = driver.execute_semantic(.dump_cmd(.iir), req).unwrap();
     for i in 0usize..result.diagnostics.len() {
-        eprintln("{}", result.diagnostics[i].message.as_str()).unwrap();
+        eprintln("{}", result.diagnostics[i].message.as_str());
     }
     std.panic.assert_eq(result.exit_code, 0i32);
     std.panic.assert_eq(result.artifacts.len(), 1usize);
@@ -1519,7 +1578,7 @@ test pipeline_dispatch_reaches_nested_declarations_and_concrete_call_edges {
         .unwrap();
     let result = driver.execute_semantic(.dump_cmd(.iir), req).unwrap();
     for i in 0usize..result.diagnostics.len() {
-        eprintln("{}", result.diagnostics[i].message.as_str()).unwrap();
+        eprintln("{}", result.diagnostics[i].message.as_str());
     }
     std.panic.assert_eq(result.exit_code, 0i32);
     std.panic.assert_eq(result.artifacts.len(), 2usize);

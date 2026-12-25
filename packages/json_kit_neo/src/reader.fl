@@ -69,8 +69,7 @@ unsafe fn string_run(p: *u8, remaining: usize) -> usize {
         let controls = word.wrapping_sub(0x2020202020202020u64);
         let quotes = quoted.wrapping_sub(0x0101010101010101u64);
         let slashes = slash.wrapping_sub(0x0101010101010101u64);
-        let markers = (controls'bitvec or quotes'bitvec or slashes'bitvec)
-            and not word'bitvec and 0x8080808080808080u64'bitvec;
+        let markers = (controls'bitvec or quotes'bitvec or slashes'bitvec) and not word'bitvec and 0x8080808080808080u64'bitvec;
         if markers != 0u64'bitvec {
             return i.wrapping_add(markers.as(u64).trailing_zeros().as(usize).wrapping_shr(3u32));
         }
@@ -96,7 +95,7 @@ test neo_string_run_matches_scalar_for_every_byte_and_lane {
             let expected = if stop { lane } else { 8usize }
             let actual = unsafe { string_run(bytes.as_ptr(), 9usize) }
             if actual != expected {
-                std.thread.panic("wrong first JSON string marker");
+                std.panic.panic("wrong first JSON string marker");
             }
         }
         bytes[lane].* = saved;
@@ -117,21 +116,27 @@ unsafe fn decode_escape(p: *u8, remaining: usize) -> !JsonErr Tuple<u32, usize> 
         .esc_u? => {
             return error JsonErr.InvalidUnicode while remaining < 5usize;
             let first? = parse_hex4_bytes(
-                p.read_padding(1usize, u8), p.read_padding(2usize, u8),
-                p.read_padding(3usize, u8), p.read_padding(4usize, u8),
-            ) else { return error JsonErr.InvalidUnicode; }
+                p.read_padding(1usize, u8),
+                p.read_padding(2usize, u8),
+                p.read_padding(3usize, u8),
+                p.read_padding(4usize, u8),
+            ) else {
+                return error JsonErr.InvalidUnicode;
+            }
             utf16_unit(first'bitvec[0..16].as(u16)) match {
                 .high_surrogate { payload: _ } => {
                     return error JsonErr.InvalidUnicode while remaining < 11usize
                         or p.read_padding(5usize, u8) != 0x5Cu8
                         or p.read_padding(6usize, u8) != 0x75u8;
                     let second? = parse_hex4_bytes(
-                        p.read_padding(7usize, u8), p.read_padding(8usize, u8),
-                        p.read_padding(9usize, u8), p.read_padding(10usize, u8),
-                    ) else { return error JsonErr.InvalidUnicode; }
-                    let cp? = decode_utf16_surrogate_pair(first, second) else {
+                        p.read_padding(7usize, u8),
+                        p.read_padding(8usize, u8),
+                        p.read_padding(9usize, u8),
+                        p.read_padding(10usize, u8),
+                    ) else {
                         return error JsonErr.InvalidUnicode;
                     }
+                    let cp? = decode_utf16_surrogate_pair(first, second) else { return error JsonErr.InvalidUnicode; }
                     return (cp, 11usize);
                 },
                 .low_surrogate { payload: _ } => return error JsonErr.InvalidUnicode,
@@ -145,13 +150,13 @@ unsafe fn decode_escape(p: *u8, remaining: usize) -> !JsonErr Tuple<u32, usize> 
 
 impl JsonReader {
     pub fn from_str(input: str) -> &input Self {
-        let base = unsafe { input.ptr() };
+        let base = unsafe { input.ptr() }
         let end = unsafe { base.padding_add(input.len()) }
         JsonReader { base: base, cur: base, end: end }
     }
 
     pub fn from_slice(input: Slice<u8>) -> &input !JsonErr Self {
-        let base = unsafe { input.as_ptr() };
+        let base = unsafe { input.as_ptr() }
         let len = input.len();
         unsafe { validate_utf8_raw(base, len) } match {
             _! => {},
@@ -597,12 +602,18 @@ impl JsonReader {
                 b = self.peek_ws_byte()!;
             }
             let container = json_byte(b) match {
-                .kw_n? => { self.null_at_cursor()!; false },
+                .kw_n? => {
+                    self.null_at_cursor()!;
+                    false
+                },
                 .kw_t? or .kw_f? => {
                     let _ = self.bool_at_cursor(b)!;
                     false
                 },
-                .dquote? => { self.skip_quoted_string()!; false },
+                .dquote? => {
+                    self.skip_quoted_string()!;
+                    false
+                },
                 .minus? or .zero? or .digit_nz? => {
                     let (num_end, _) = self.number_at_cursor()!;
                     self.cur.* = num_end;
@@ -628,6 +639,7 @@ impl JsonReader {
                     self.cur.* = unsafe { self.cur.*.padding_add(1usize) }
                 }
             }
+
             -- A completed value can close any number of ancestors.
             while level != depth {
                 let object = builtin.math.bit_and(containers, 1u64) != 0u64;

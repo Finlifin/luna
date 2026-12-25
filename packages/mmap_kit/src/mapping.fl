@@ -79,11 +79,11 @@ impl Mapping {
         inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
             return error MapErr.Empty while length == 0usize;
             return error MapErr.Unaligned while offset % std.mem.OS_PAGE_SIZE.as(u64) != 0u64;
-            let stat = file.stat_raw()! {
+            let meta = file.metadata()! {
                 _ => return error MapErr.Metadata,
             }
             let end? = offset.checked_add(length.as(u64)) else { return error MapErr.OutsideFile; }
-            return error MapErr.OutsideFile while stat.size() < 0i64 or end > stat.size().as(u64);
+            return error MapErr.OutsideFile while end > meta.len();
             let flags = if access matches .shared_write { linux.MAP_SHARED } else { linux.MAP_PRIVATE }
             Self.create(file.as_raw_fd(), offset.as(i64), length, access, flags)
         } else {
@@ -121,7 +121,9 @@ impl Mapping {
         return false while offset > self.count.* or dest.len() > self.count.* - offset;
         if not dest.is_empty() {
             -- A writable view into this same mapping may overlap the source.
-            unsafe { builtin.mem.copy_bytes(dest.as_addr(), self.base.*.addr() + offset, dest.len()); }
+            unsafe {
+                builtin.mem.copy_bytes(dest.as_addr(), self.base.*.addr() + offset, dest.len());
+            }
         }
         true
     }

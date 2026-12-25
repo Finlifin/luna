@@ -31,7 +31,9 @@ fn expand_glob(root: str, dir: str, pattern: str, dest: *Vec<String>) -> !Manife
     }
     for i in 0usize..entries.len() {
         let entry = entries[i];
-        let name = entry.file_name();
+        let name = entry.file_name()! {
+            _ => continue,
+        }
         continue while name == "target" or name.starts_with(".") or not glob.is_match(name);
         continue while not entry.is_dir() and not entry.is_symlink();
         let path = join_paths(dir, name);

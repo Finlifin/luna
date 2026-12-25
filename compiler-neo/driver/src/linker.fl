@@ -33,7 +33,10 @@ impl Drop for Scratch {
             _ => return,
         }
         for i in 0usize..entries.len() {
-            let input = join_paths(self.path.as_str(), entries[i].file_name());
+            let name = entries[i].file_name()! {
+                _ => continue,
+            }
+            let input = join_paths(self.path.as_str(), name);
             std.fs.remove_file(input.as_str())! {
                 _ => {},
             }

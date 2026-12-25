@@ -335,12 +335,7 @@ fn closure_capture_offset(world: *PoolLayoutWorld, fc: *Fcu, core: TermId, at: u
 
 -- Homogeneous storage has a stride, not a list of record field offsets.
 -- Use the element layout (including any tail padding) for every dimension.
-fn sequence_stride(
-    world: *PoolLayoutWorld,
-    fc: *Fcu,
-    info: *CodegenInfo,
-    term: TermId,
-) -> !DriverErr ?u32 {
+fn sequence_stride(world: *PoolLayoutWorld, fc: *Fcu, info: *CodegenInfo, term: TermId) -> !DriverErr ?u32 {
     let decl? = nominal_decl_for_term(fc, info, term) else { return null; }
     return null while decl.kind != .array and decl.kind != .vector;
     let raw = fc.pool.extra_word(term, 2usize).ok_or(DriverErr.CompilationFailed)!;
@@ -424,7 +419,9 @@ derive Clone, Copy for BoundCall;
 
 fn direct_operation(u: *IirUnit) -> ?u64 {
     return null while u.effect_row.*.term() == TermId.val_empty_effect_row
-        or u.behavior.has_capturing_effect.* or u.inst_count() > 256usize or unit_uses_ctx_intrinsics(u);
+        or u.behavior.has_capturing_effect.*
+        or u.inst_count() > 256usize
+        or unit_uses_ctx_intrinsics(u);
     var key: ?u64 = null;
     for i in 0usize..u.inst_count() {
         let id? = IirInstId.from_index(i) else { continue; }
@@ -432,7 +429,9 @@ fn direct_operation(u: *IirUnit) -> ?u64 {
         if view is .effect_request(er) do {
             return null while er.abi != .direct;
             let k = native_lower_calls.effect_op_key(er.operation.raw_u32(), er.operation_arguments);
-            if key is prior? do { return null while prior != k; }
+            if key is prior? do {
+                return null while prior != k;
+            }
             key = k;
         }
         return null while view matches .effect_handle(_) or .effect_run(_) or .effect_resume(_);
@@ -447,8 +446,14 @@ fn local_requests_only(pool: *SemanticPool, u: *IirUnit, syms: *UnitSymTable) ->
     for i in 0usize..u.inst_count() {
         let id? = IirInstId.from_index(i) else { return false; }
         let op? = u.op_of(id) else { return false; }
-        return false while op matches .call_indirect or .dyn_call or .intrinsic_op
-            or .drop_call or .drop_call_ptr or .drop_trait_object or .effect_using;
+        return false while op
+            matches .call_indirect
+            or .dyn_call
+            or .intrinsic_op
+            or .drop_call
+            or .drop_call_ptr
+            or .drop_trait_object
+            or .effect_using;
         if op == .call_direct {
             let view = IirInstView<.unit = u> { id: id }
             let .call_direct(c) = view else { return false; }
@@ -785,6 +790,7 @@ impl UnitSymTable {
             let raw_sym = u.symbol.*;
             continue while raw_sym == SymId.empty;
             let keep_raw = u.link_attrs.no_mangle.* or u.link_attrs.export_c.*;
+
             -- A leaf patch only replaces an existing body at its current
             -- address. It never contributes symbols to a link or resolves
             -- imports. Full builds must reserve external names as usual.
@@ -820,6 +826,7 @@ impl UnitSymTable {
         -- names as well so an unrelated local definition cannot capture a
         -- C relocation or acquire its import attributes.
         let reserved = native_rt.resolve_extern_c_imports(fc, candidates.ref);
+
         -- Count occurrences of each raw symbol in O(n) to detect collisions.
         var name_keys = Vec<u32>.with_capacity(cap);
         var name_counts = Vec<u32>.with_capacity(cap);
@@ -1425,6 +1432,7 @@ fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Tuple<Vec<bool>, Vec<Sl
             _ => {},
         }
     }
+
     -- Keep mutation and escape information separate from the need for
     -- storage at pattern joins or across an effect boundary.
     var states = Vec<SlotState>.new();
@@ -1462,14 +1470,21 @@ impl FlowLowerer {
     -- to outer captures. Keep a real address until promotion proves that
     -- no nested handler, join or projection observes it.
     fn localize_arm_binding(*self, i: usize, ty: TypeId, span: ItemRelSpan) {
-        return while self.arm_out_ptr.*.is_none() or self.active_cont_cell.*.is_some()
+        return while self.arm_out_ptr.*.is_none()
+            or self.active_cont_cell.*.is_some()
             or self.slot_states.get(i) != SlotState.eligible;
         let t = ty.term();
+
         -- A string binding owns its descriptor, not the text. Wide
         -- integers and descriptors still require a full-size snapshot
         -- until the same escape and loop checks as other locals pass.
-        let by_value = is_signed_int_term(t) or is_unsigned_int_term(t)
-            or t == TermId.ty_f32 or t == TermId.ty_f64 or t == TermId.ty_str;
+        let by_value =
+            is_signed_int_term(t)
+                or is_unsigned_int_term(t)
+                or t == TermId.ty_f32
+                or t == TermId.ty_f64
+                or t == TermId.ty_str;
+
         -- The pointer binding and its pointee have distinct storage.
         -- Localizing the former does not make the latter immutable.
         return while not by_value and self.fc.*.pool.tag_of(t) != RawTermTag.pointer;
@@ -1477,6 +1492,7 @@ impl FlowLowerer {
             let cell = self.drop_cells.get(j).unwrap();
             return while not cell.temporary and cell.subject == i.as(u32);
         }
+
         -- Repeated alternatives for the same local must share one slot.
         self.slot_states.set(i, SlotState.localized);
         let bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, t);
@@ -1528,11 +1544,16 @@ impl FlowLowerer {
         var slot_states = Vec<SlotState>.with_capacity(self.slot_states.len());
         for i in 0usize..self.slot_states.len() {
             let state = self.slot_states.get(i).unwrap();
-            slot_states.push(state match {
-                .localized => SlotState.shared,
-                .initialized or .inherited => if direct_handler { SlotState.inherited } else { SlotState.shared },
-                _ => state,
-            });
+            slot_states
+                .push(
+                    state match {
+                        .localized => SlotState.shared,
+                        .initialized
+                        or .inherited =>
+                            if direct_handler { SlotState.inherited } else { SlotState.shared },
+                        _ => state,
+                    },
+                );
         }
         var needs_slot = Vec<bool>.with_capacity(cap);
         var local_ssa = Vec<?FlowValId>.with_capacity(cap);
@@ -1634,6 +1655,7 @@ impl FlowLowerer {
             let ev = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
             root_args.push(ev);
         }
+
         -- Only the private lexical clone receives the capture pointer.
         -- Keep the ordinary context last so nested dynamic calls use it
         -- without reconstructing an evidence record.
@@ -1724,7 +1746,9 @@ fn lower_unit_structured(
     .bound_call: ?BoundCall = null,
 ) -> !DriverErr StructuredLowerOutput {
     var physical = unit.physical_key.*;
-    if bound_call is bound? do { physical.dispatch_hash = bound.dispatch; }
+    if bound_call is bound? do {
+        physical.dispatch_hash = bound.dispatch;
+    }
     var graph = FlowGraph.new(physical, sym);
     let state_plan = build_state_partition(graph.ref, unit, summary, summary_words);
 
@@ -2142,12 +2166,11 @@ test wave26d_native_drop_flags_cleanup_order_and_match_e2e {
         let reply = engine.execute_semantic(.run_cmd, req).unwrap();
         if not reply.diagnostics.is_empty() {
             let d = reply.diagnostics[0usize];
-            eprintln("mode={} [E{}] {}", mode, d.code.*.number, d.message.as_str()).unwrap();
+            eprintln("mode={} [E{}] {}", mode, d.code.*.number, d.message.as_str());
             std.panic.panic("wave26d diagnostics");
         }
         if reply.exit_code != 42i32 {
-            eprintln("mode={} exit_code={} payload={}", mode, reply.exit_code, reply.payload.as_str())
-                .unwrap();
+            eprintln("mode={} exit_code={} payload={}", mode, reply.exit_code, reply.payload.as_str());
             std.panic.panic("wave26d runtime mismatch");
         }
     }
@@ -2336,15 +2359,25 @@ test native_symbols_preserve_bodyless_imports_across_private_name_collisions {
     let external = fc.decls.add(.name = name, .exported = true);
     let owner = fc.decls.add(.name = name);
     let pool = fc.ref.pool;
-    let sig = pool.intern_checked(RawTermTag.function, 0u32,
-        [TermId.ty_i32.raw_u32(), 0u32, abi.raw_u32()].as_slice()).unwrap();
+    let sig =
+        pool
+            .intern_checked(
+                RawTermTag.function,
+                0u32,
+                [TermId.ty_i32.raw_u32(), 0u32, abi.raw_u32()].as_slice(),
+            )
+            .unwrap();
     std.panic.assert(fc.decls.set_signature(external, TypeId.from_term(pool, sig).unwrap()));
     std.panic.assert(fc.decls.set_call_attributes(external, abi, false));
     let key = luna_iir.MonoKey {
-        decl: owner, type_args: ExtraSlice.EMPTY, env_shape: luna_iir.RuntimeEnvShapeId.empty,
+        decl: owner,
+        type_args: ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
     }
     let phys = PhysicalCodegenKey {
-        decl: owner, erased_abi_args: Digest128.ZERO, env_abi_kind: .zero_default_alloc,
+        decl: owner,
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .zero_default_alloc,
         dispatch_hash: Digest128.ZERO,
     }
     var ir = IirUnit.new(key, phys, TypeId.from_term(pool, TermId.ty_i32).unwrap());

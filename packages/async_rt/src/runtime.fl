@@ -1608,11 +1608,21 @@ static next_custom_pool_uid: AtomicU64 = static_atomic_u64(0x4000_0000_0000_0000
     custom allocator. Keeps stack allocations and free-list storage inside the
     user's allocator without introducing runtime-dependent holes into `.use(pool)`.
 -}
+struct CachedStackSlot {
+    stack_base: usize,
+    stack_top: usize,
+    slot_bytes: usize,
+    pool_id: u64,
+    token: usize,
+}
+
+derive Clone, Copy for CachedStackSlot;
+
 struct CustomStackPool {
     pool_uid: u64,
     default_bytes: usize,
     fixed_cap: bool,
-    free_slots: ErasedVec<StackSlot>,
+    free_slots: ErasedVec<CachedStackSlot>,
     active_count: usize,
     alloc_addr: usize,
     alloc_fn: fn(usize, Layout) -> !AllocErr RawBlock,
@@ -1636,7 +1646,7 @@ impl CustomStackPool {
             pool_uid: next_custom_pool_uid.fetch_add(1u64, AtomicOrdering.relaxed),
             default_bytes: aligned,
             fixed_cap: fixed_cap,
-            free_slots: ErasedVec<StackSlot>.new(),
+            free_slots: ErasedVec<CachedStackSlot>.new(),
             active_count: 0usize,
             alloc_addr: alloc_addr,
             alloc_fn: alloc_fn,
@@ -1646,9 +1656,7 @@ impl CustomStackPool {
 
     fn active_slots(*self) -> usize = self.active_count.*;
 
-    fn free_slot_block(*self, slot: StackSlot) {
-        let base = slot.base_addr();
-        let bytes = slot.size_bytes();
+    fn free_raw_block(*self, base: usize, bytes: usize) {
         if base == 0usize or bytes == 0usize {
             return;
         }
@@ -1678,10 +1686,10 @@ unsafe impl StackPool for CustomStackPool {
         var idx = self.free_slots.len();
         while idx > 0usize {
             idx -= 1usize;
-            if self.free_slots.at(idx).size_bytes() >= bytes {
-                let slot = self.free_slots.swap_remove(idx);
+            if self.free_slots.at(idx).slot_bytes.* >= bytes {
+                let cached = self.free_slots.swap_remove(idx);
                 self.active_count.* += 1usize;
-                return slot;
+                return unsafe { StackSlot.from_raw_parts(cached.stack_base, cached.stack_top, cached.slot_bytes, cached.pool_id, cached.token) }
             }
         }
         let layout = Layout.new(bytes.as(u64), 16u64) match {
@@ -1709,26 +1717,20 @@ unsafe impl StackPool for CustomStackPool {
     }
 
     unsafe fn release_stack(*self, slot: StackSlot) {
-        if slot.owner_pool_id() != self.pool_uid.* or slot.base_addr() == 0usize {
+        let (base, top, bytes, owner, token) = slot.into_raw_parts();
+        if owner != self.pool_uid.* or base == 0usize {
             return;
         }
         if self.active_count.* > 0usize {
             self.active_count.* -= 1usize;
         }
         if self.free_slots.len() < 64usize {
-            let base = slot.base_addr();
-            let top = slot.top_addr();
-            let bytes = slot.size_bytes();
-            let owner = slot.owner_pool_id();
-            let token = slot.raw_token();
-            self.free_slots.try_push(slot, self.alloc_addr.*, self.alloc_fn.*, self.dealloc_fn.*)! {
-                _ => {
-                    let recovered = unsafe { StackSlot.from_raw_parts(base, top, bytes, owner, token) }
-                    self.free_slot_block(recovered);
-                },
+            let cached = CachedStackSlot { stack_base: base, stack_top: top, slot_bytes: bytes, pool_id: owner, token: token }
+            self.free_slots.try_push(cached, self.alloc_addr.*, self.alloc_fn.*, self.dealloc_fn.*)! {
+                _ => self.free_raw_block(base, bytes),
             }
         } else {
-            self.free_slot_block(slot);
+            self.free_raw_block(base, bytes);
         }
     }
 
@@ -1741,8 +1743,8 @@ unsafe impl StackPool for CustomStackPool {
 
 impl Drop for CustomStackPool {
     fn drop(*self) {
-        while self.free_slots.pop() is slot? do {
-            self.free_slot_block(slot);
+        while self.free_slots.pop() is cached? do {
+            self.free_raw_block(cached.stack_base, cached.slot_bytes);
         }
         self.free_slots.free_buf(self.alloc_addr.*, self.dealloc_fn.*);
     }

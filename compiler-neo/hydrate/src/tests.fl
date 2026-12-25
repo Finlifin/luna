@@ -2999,12 +2999,17 @@ test wave6_flpack_sharded_o1_vma_streaming_bit_identity_and_std_vma_bounds {
 
     -- 3. Verify `std.runtime.GuardedStackPool` caps idle cached VMAs (`with_max_cached`)
     var gpool = GuardedStackPool.with_max_cached(65536usize, 4usize).unwrap();
-    var acquired = Vec<StackSlot>.new();
+    var acquired = Vec<Tuple<usize, usize, usize, u64, usize>>.new();
     for _ in 0usize..8usize {
-        acquired.push(gpool.ref.as(StackPool).acquire_stack(65536usize).unwrap());
+        let slot = gpool.ref.as(StackPool).acquire_stack(65536usize)! {
+            _ => std.panic.panic("acquire_stack"),
+        }
+        acquired.push(unsafe { slot.into_raw_parts() });
     }
-    while acquired.pop() is slot? do {
+    while acquired.pop() is raw? do {
+        let (base, top, bytes, owner, token) = raw;
         unsafe {
+            let slot = StackSlot.from_raw_parts(base, top, bytes, owner, token);
             gpool.ref.as(StackPool).release_stack(slot);
         }
     }

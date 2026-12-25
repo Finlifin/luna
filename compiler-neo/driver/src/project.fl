@@ -356,7 +356,9 @@ fn directory(
     }
     for i in 0usize..entries.len() {
         let entry = entries.get_ref(i).unwrap();
-        let name = entry.file_name();
+        let name = entry.file_name()! {
+            _ => continue,
+        }
         continue while entry.is_symlink() or name.starts_with(".");
         let path = join_paths(root, name);
         if entry.is_dir() {
@@ -1109,7 +1111,7 @@ test project_walks_source_directories_and_links_packages_before_lowering {
     std.panic.assert_eq(missing.diagnostics[0usize].code.*.number, 4005u16);
     let entries = std.fs.read_dir(cache.as_str()).unwrap();
     for i in 0usize..entries.len() {
-        let path = join_paths(cache.as_str(), entries.get_ref(i).unwrap().file_name());
+        let path = join_paths(cache.as_str(), entries.get_ref(i).unwrap().file_name().unwrap());
         std.fs.remove_file(path.as_str()).unwrap();
     }
     std.fs.remove_dir(cache.as_str()).unwrap();

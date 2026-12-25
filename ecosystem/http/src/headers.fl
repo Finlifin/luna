@@ -97,7 +97,7 @@ where
                 and kill(.heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.entries.push(entry))
+        self.entries.push(entry)
     }
 
     pub fn append_strs(*self, name: str, value: str) -> !DecideAllocErr(alloc) void

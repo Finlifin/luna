@@ -168,13 +168,13 @@ fn show(
                 );
             json_quote(out.ref, result.payload.as_str());
             out.push_char('}');
-            println("{}", out.as_str())! {
+            try_println("{}", out.as_str())! {
                 _ => return EXIT_FAIL,
             }
 
             return result.exit_code;
         }
-        print("{}", result.payload.as_str())! {
+        try_print("{}", result.payload.as_str())! {
             _ => return EXIT_FAIL,
         }
 
@@ -184,7 +184,7 @@ fn show(
     let micros = start.elapsed().as_micros().as(u64);
     let report = diagnostic_report(result.ref, command, opts.format, opts.max_diagnostics, micros);
     if opts.format matches .json or .jsonl {
-        print("{}", report.as_str())! {
+        try_print("{}", report.as_str())! {
             _ => return EXIT_FAIL,
         }
 
@@ -207,11 +207,11 @@ fn show(
         }
     }
 
-    eprint("{}", report.as_str())! {
+    try_eprint("{}", report.as_str())! {
         _ => return EXIT_FAIL,
     }
 
-    print("{}", result.payload.as_str())! {
+    try_print("{}", result.payload.as_str())! {
         _ => return EXIT_FAIL,
     }
     result.exit_code

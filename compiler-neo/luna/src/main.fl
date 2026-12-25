@@ -14,9 +14,7 @@ fn emit_out(msg: str) -> i32 {
 }
 
 fn usage() -> i32 {
-    eprintln("luna: invalid arguments (try luna --help)")! {
-        _ => return EXIT_USAGE,
-    }
+    eprintln("luna: invalid arguments (try luna --help)");
     EXIT_USAGE
 }
 
@@ -63,9 +61,7 @@ fn dispatch(args: *Arguments) -> i32 {
     let started = std.time.Instant.now();
     let result = execute(args, plan.ref, engine.ref)! {
         err => {
-            eprintln("luna: {}: {}", plan.req.path, err'tag_name)! {
-                _ => return EXIT_FAIL,
-            }
+            eprintln("luna: {}: {}", plan.req.path, err'tag_name);
 
             return EXIT_FAIL;
         },

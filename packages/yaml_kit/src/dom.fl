@@ -243,7 +243,10 @@ where
         (key, entry.value_id())
     }
 
-    pub fn map_get(*self, id: YamlNodeId, key: str) -> ?YamlNodeId {
+    pub fn map_get(*self, id: YamlNodeId, key: str) -> ?YamlNodeId
+    where
+        outcomes modify(self) and read(key) and read(.heap) and system(),
+    {
         let n? = self.node(id) else { return null; }
         n match {
             .map_val(start, len) => {
@@ -264,7 +267,10 @@ where
         Queries a nested node using a dot-separated path (e.g. `"server.tls.port"`
         or `"users.1.name"`), resolving both mapping keys and numeric sequence indices.
     -}
-    pub fn get_path(*self, path: str, .doc_index: usize = 0usize) -> ?YamlNodeId {
+    pub fn get_path(*self, path: str, .doc_index: usize = 0usize) -> ?YamlNodeId
+    where
+        outcomes modify(self) and read(path) and read(.heap) and system(),
+    {
         var cur? = self.doc_root(doc_index) else { return null; }
         return cur while path.is_empty();
         var rem = path;

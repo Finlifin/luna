@@ -29,9 +29,7 @@ fn capture(source: str, prefix: str, width: u32, height: u32, theme: MarkdownThe
         view.set_scroll_y(y);
         view.render_frame() match {
             error err => {
-                eprintln("folio frame {} failed with {format: .debug}", frame, err)! {
-                    _ => return 5i32,
-                }
+                eprintln("folio frame {} failed with {format: .debug}", frame, err);
                 return 5i32;
             },
             _! => {},

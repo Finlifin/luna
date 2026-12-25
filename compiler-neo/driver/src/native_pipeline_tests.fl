@@ -558,11 +558,13 @@ test native_opt_inherited_immutable_float_inputs {
     let (_, rest) = dump.payload.as_str().split_once("(flow-graph (symbol \"sample\")").unwrap();
     let (host, _) = rest.split_once("(flow-graph ").unwrap();
     std.panic.assert(host.contains("(op theta_loop)"));
+
     -- Neither the producer nor its callback can inspect a task context.
     std.panic.assert(not host.contains("(op atomic_op)"));
     std.panic.assert(not host.contains("(op apply_direct)"));
     let (_, bound) = dump.payload.as_str().split_once("(flow-graph (symbol \"flurry_bound_").unwrap();
     let (before, loop_body) = bound.split_once("(op theta_loop)").unwrap();
+
     -- Only the subtraction and multiplication forming scale are invariant.
     -- State reached through the captured pointer must still change on each trip.
     std.panic.assert_eq(count_substr(before, "(op float_binary)"), 2usize);
@@ -739,6 +741,7 @@ fn assert_nested_calls(source: str, .symbol: str = "main") {
     } else {
         tail
     }
+
     -- The addition moved into the caller and both effectful calls survived.
     std.panic.assert(body.contains("(val 6)"));
     let (_, after_seed) = body.split_once("(op apply_direct)").unwrap();
@@ -982,7 +985,9 @@ test p13_exact_executable_reuse_validates_build_and_output {
         opts.opt_level = if i == 0usize { 0u8 } else { 3u8 }
         var engine = DriverEngine.new(opts);
         let req = SemanticRequest {
-            path: app.as_str(), output: bin.as_str(), cache_dir: cache.as_str(),
+            path: app.as_str(),
+            output: bin.as_str(),
+            cache_dir: cache.as_str(),
             link_args: Slice<str>.empty(),
         }
         let cold = engine.execute_semantic(cmd, req).unwrap();
@@ -997,20 +1002,30 @@ test p13_exact_executable_reuse_validates_build_and_output {
         std.panic.assert(not native_hotpatch.can_reuse_executable(proj.ref, cmd, req, opts));
         opts.no_cache = false;
         opts.opt_size = 1u8;
-        std.panic.assert(not native_hotpatch.matches_executable(proj.ref, req, opts, sources.ref, diags.ref));
+        std
+            .panic
+            .assert(not native_hotpatch.matches_executable(proj.ref, req, opts, sources.ref, diags.ref));
         opts.opt_size = 0u8;
         let warm = engine.execute_semantic(cmd, req).unwrap();
         std.panic.assert_eq(warm.exit_code, 0i32);
         std.panic.assert_eq(run_built_elf(bin.as_str()), 42i32);
         std.fs.write_str(bin.as_str(), "overwritten").unwrap();
-        std.panic.assert(not native_hotpatch.matches_executable(proj.ref, req, opts, sources.ref, diags.ref));
+        std
+            .panic
+            .assert(not native_hotpatch.matches_executable(proj.ref, req, opts, sources.ref, diags.ref));
         let restored = engine.execute_semantic(cmd, req).unwrap();
         std.panic.assert_eq(restored.exit_code, 0i32);
         std.panic.assert_eq(run_built_elf(bin.as_str()), 42i32);
-        std.fs.write_str(dep.as_str(), "pub struct Pair { pub a: u32, pub b: u32 } "
-            "impl Pair { pub fn sum(*self) -> u32 { self.a.* + self.b.* } } "
-            "pub fn add_const(comptime k: u32, x: u32) -> u32 { x + k } "
-            "pub fn helper(x: u32) -> u32 { x - 1u32 }").unwrap();
+        std
+            .fs
+            .write_str(
+                dep.as_str(),
+                "pub struct Pair { pub a: u32, pub b: u32 } "
+                "impl Pair { pub fn sum(*self) -> u32 { self.a.* + self.b.* } } "
+                "pub fn add_const(comptime k: u32, x: u32) -> u32 { x + k } "
+                "pub fn helper(x: u32) -> u32 { x - 1u32 }",
+            )
+            .unwrap();
         let edited = engine.execute_semantic(cmd, req).unwrap();
         std.panic.assert_eq(edited.exit_code, 0i32);
         std.panic.assert_eq(run_built_elf(bin.as_str()), 40i32);
@@ -1023,7 +1038,8 @@ fn matches_disk_build(req: SemanticRequest, opts: SessionOptions) -> bool {
     var sources = SourceMap.new();
     var strings = StringPool.new();
     let inputs = project.read_project(req, opts, sources.ref, strings.ref).unwrap();
-    native_hotpatch.try_fast_incremental_hotpatch(inputs.ref, sources.ref, .build_cmd(.native_object), req, opts)
+    native_hotpatch
+        .try_fast_incremental_hotpatch(inputs.ref, sources.ref, .build_cmd(.native_object), req, opts)
 }
 
 test p13_exact_executable_warning_roundtrip_rejects_partial_records {
@@ -1038,7 +1054,9 @@ test p13_exact_executable_warning_roundtrip_rejects_partial_records {
     var diags = Vec<CompilerDiag>.new();
     diags.push(warning);
     var record = Vec<u8>.new();
-    for _ in 0usize..88usize { record.push(0u8); }
+    for _ in 0usize..88usize {
+        record.push(0u8);
+    }
     std.panic.assert(native_hotpatch.append_warnings(record.ref, diags.ref, sources.len()));
     let replay = native_hotpatch.read_warnings(record.as_slice(), sources.ref).unwrap();
     std.panic.assert_eq(replay.len(), 1usize);
@@ -1251,7 +1269,9 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
     let cache_entries = std.fs.read_dir(cache_dir.as_str()).unwrap();
     var has_snap = false;
     for i in 0usize..cache_entries.len() {
-        let name = cache_entries.get_ref(i).unwrap().file_name();
+        let name = cache_entries.get_ref(i).unwrap().file_name()! {
+            _ => continue,
+        }
         if name.starts_with("flhp_") and name.ends_with(".snap") {
             has_snap = true;
         }
@@ -1369,7 +1389,9 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
 }
 
 fn assert_native_tpde_and_max_opt_exit(
-    tag: str, source: str, expected: i32,
+    tag: str,
+    source: str,
+    expected: i32,
     .sysroot: str = "",
     .max_cpu: TargetCpuProfile = TargetCpuProfile.x86_64_v3,
 ) {
@@ -1729,12 +1751,16 @@ test native_opt_private_returns_args {
         "    42i32\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("private-args", source, 42i32, .sysroot = "library");
-    assert_return_graph(source, [
-        ("first", "(return-abi gprs (bytes 24))", 1usize),
-        ("second", "(return-abi gprs (bytes 32))", 1usize),
-        ("relay", "(return-abi gprs (bytes 32))", 2usize),
-        ("main", "(return-abi gprs", 2usize),
-    ].as_slice());
+    assert_return_graph(
+        source,
+        [
+            ("first", "(return-abi gprs (bytes 24))", 1usize),
+            ("second", "(return-abi gprs (bytes 32))", 1usize),
+            ("relay", "(return-abi gprs (bytes 32))", 2usize),
+            ("main", "(return-abi gprs", 2usize),
+        ]
+            .as_slice(),
+    );
 }
 
 test native_opt_private_returns_partial_word {
@@ -1758,11 +1784,15 @@ test native_opt_private_returns_partial_word {
         "    42i32\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("private-partial_word", source, 42i32, .sysroot = "library");
-    assert_return_graph(source, [
-        ("short", "(return-abi gprs (bytes 19))", 1usize),
-        ("relay", "(return-abi gprs (bytes 19))", 1usize),
-        ("relay", "(return-abi sret)", 1usize),
-    ].as_slice());
+    assert_return_graph(
+        source,
+        [
+            ("short", "(return-abi gprs (bytes 19))", 1usize),
+            ("relay", "(return-abi gprs (bytes 19))", 1usize),
+            ("relay", "(return-abi sret)", 1usize),
+        ]
+            .as_slice(),
+    );
 }
 
 test native_opt_private_returns_propagation {
@@ -1790,9 +1820,7 @@ test native_opt_private_returns_propagation {
         "}\n"
         "pub fn main() -> i32 { (score(0u64) + score(1u64) + score(2u64)).as(i32) }\n";
     assert_native_tpde_and_max_opt_exit("private-propagation", source, 42i32, .sysroot = "library");
-    assert_return_graph(source, [
-        ("relay", "(return-abi gprs (bytes 32))", 3usize),
-    ].as_slice());
+    assert_return_graph(source, [("relay", "(return-abi gprs (bytes 32))", 3usize)].as_slice());
 }
 
 test native_opt_private_returns_error_cleanup {
@@ -1840,10 +1868,14 @@ test native_opt_private_returns_error_cleanup {
         "    42i32\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("private-error-cleanup", source, 42i32, .sysroot = "library");
-    assert_return_graph(source, [
-        ("relay", "(return-abi gprs (bytes 32))", 1usize),
-        ("recover", "(return-abi gprs (bytes 32))", 1usize),
-    ].as_slice());
+    assert_return_graph(
+        source,
+        [
+            ("relay", "(return-abi gprs (bytes 32))", 1usize),
+            ("recover", "(return-abi gprs (bytes 32))", 1usize),
+        ]
+            .as_slice(),
+    );
 }
 
 test native_opt_private_returns_escape {
@@ -1868,12 +1900,16 @@ test native_opt_private_returns_escape {
         "    (x.a + x.b + x.c + y.a + y.b + y.c + apply(escaped)).as(i32)\n"
         "}\n";
     assert_native_tpde_and_max_opt_exit("private-escape", source, 42i32, .sysroot = "library");
-    assert_return_graph(source, [
-        ("escaped", "(return-abi sret)", 1usize),
-        ("apply", "(op apply_indirect)", 1usize),
-        ("visible", "(return-abi sret)", 1usize),
-        ("main", "(return-abi gprs", 0usize),
-    ].as_slice());
+    assert_return_graph(
+        source,
+        [
+            ("escaped", "(return-abi sret)", 1usize),
+            ("apply", "(op apply_indirect)", 1usize),
+            ("visible", "(return-abi sret)", 1usize),
+            ("main", "(return-abi gprs", 0usize),
+        ]
+            .as_slice(),
+    );
 }
 
 test native_opt_error_variant_returns {
@@ -2074,17 +2110,22 @@ test native_baseline_scalar_spill_pressure {
         }
         src.push_str("    true\n}\n");
     }
-    src.push_str(
-        "pub fn main() -> i32 {\n"
-        "    return 1i32 while not floors(-0.25f32);\n"
-        "    return 2i32 while not check_count_ones(0u32);\n"
-        "    return 3i32 while not check_leading_zeros(0u32);\n"
-        "    return 4i32 while not check_trailing_zeros(0u32);\n"
-        "    42i32\n"
-        "}\n",
-    );
+    src
+        .push_str(
+            "pub fn main() -> i32 {\n"
+            "    return 1i32 while not floors(-0.25f32);\n"
+            "    return 2i32 while not check_count_ones(0u32);\n"
+            "    return 3i32 while not check_leading_zeros(0u32);\n"
+            "    return 4i32 while not check_trailing_zeros(0u32);\n"
+            "    42i32\n"
+            "}\n",
+        );
     assert_native_tpde_and_max_opt_exit(
-        "baseline-spill", src.as_str(), 42i32, .sysroot = "library", .max_cpu = TargetCpuProfile.baseline,
+        "baseline-spill",
+        src.as_str(),
+        42i32,
+        .sysroot = "library",
+        .max_cpu = TargetCpuProfile.baseline,
     );
 }
 
@@ -2781,6 +2822,7 @@ test native_opt_latch_through_nested_exit_guards {
     } else {
         tail
     }
+
     -- Bounds and stop are the only decisions. No repeated continuation check.
     std.panic.assert_eq(count_substr(body, "x86.jcc_"), 2usize);
 }
@@ -5731,7 +5773,8 @@ test p13_mounted_hotpatch_retains_only_identical_direct_calls {
     var engine = DriverEngine.new(opts);
     let req = SemanticRequest { path: app.as_str(), output: bin.as_str(), cache_dir: cache.as_str() }
     let cmd = DriverCommand.build_cmd(.native_object);
-    let pre = "use mathdep.helper; pub fn main() -> u32 { step(30u32) } fn base(x: u32) -> u32 { x + 1u32 } fn other(x: u32) -> u32 { x + 5u32 } fn step(x: u32) -> u32 ";
+    let pre =
+        "use mathdep.helper; pub fn main() -> u32 { step(30u32) } fn base(x: u32) -> u32 { x + 1u32 } fn other(x: u32) -> u32 { x + 5u32 } fn step(x: u32) -> u32 ";
     let cold = std.fmt.format("{}{{ base(x) + 1u32 }}", pre);
     std.fs.write_str(source.as_str(), cold.as_str()).unwrap();
     std.panic.assert_eq(engine.execute_semantic(cmd, req).unwrap().exit_code, 0i32);
@@ -5750,6 +5793,7 @@ test p13_mounted_hotpatch_retains_only_identical_direct_calls {
     std.panic.assert_eq(engine.execute_semantic(cmd, req).unwrap().exit_code, 0i32);
     std.panic.assert_eq(run_built_elf(bin.as_str()), 46i32);
     std.panic.assert(matches_disk_build(req, opts));
+
     -- The imported helper also supplies a string default. Linking the
     -- new rodata is required even though this remains a direct call.
     let literal = std.fmt.format("{}{{ helper(x) + 10u32 }}", pre);
