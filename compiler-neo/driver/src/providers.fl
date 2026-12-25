@@ -158,7 +158,7 @@ fn ensure_impl_bucket(
 ) -> !QueryErr UnitResult where quote fc: *Fcu {
     pt
         .ensure_unit(
-            AnalUnit.of(.impl_bucket, input.range.start),
+            AnalUnit.of(.impl_bucket, input.range.start()),
             |worker, key|
                 do {
                     var hash = luna_base.Blake3Hasher.new();

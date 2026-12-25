@@ -129,7 +129,7 @@ where
                 -- A theta may carry additional private values, but only
                 -- its declared result prefix is available for projection.
                 let owner = graph.decode_packet(own_nid).ok_or(FlowErr.MalformedPacket)!;
-                return error FlowErr.MalformedPacket while out_idx >= owner.val_out_tys.len;
+                return error FlowErr.MalformedPacket while out_idx >= owner.val_out_tys.len();
             }
 
             -- 6. Wave-8 规范 `atomic_op` (69u8) 与 `cpu_hint` (70u8) 契约校验
@@ -149,9 +149,9 @@ where
                             FlowAtomicOrdering.release
                         }
                         return error FlowErr.MalformedPacket while width_b != 0u32
-                            or _ord != expected or not hot.flags.has_state_edge or pkt.aux.len != 3u32
-                            or pkt.val_in.len != 0u32 or pkt.val_out_tys.len != 0u32
-                            or pkt.state_in.len != 1u32 or pkt.state_out.len != 1u32
+                            or _ord != expected or not hot.flags.has_state_edge or pkt.aux.len() != 3u32
+                            or pkt.val_in.len() != 0u32 or pkt.val_out_tys.len() != 0u32
+                            or pkt.state_in.len() != 1u32 or pkt.state_out.len() != 1u32
                             or graph.packet_state_in(pkt, 0usize) != graph.packet_state_out(pkt, 0usize);
                     },
                     .load => {
@@ -184,11 +184,11 @@ where
                 }
             }
             if hot.op == .read_cycle_counter {
-                return error FlowErr.MalformedPacket while pkt.aux.len != 0u32
-                    or pkt.val_in.len != 0u32 or pkt.val_out_tys.len != 1u32
+                return error FlowErr.MalformedPacket while pkt.aux.len() != 0u32
+                    or pkt.val_in.len() != 0u32 or pkt.val_out_tys.len() != 1u32
                     or hot.result_ty.term() != TermId.ty_u64 or not hot.flags.has_state_edge
                     or graph.extra_word(pkt.val_out_tys.start_usize()) != TermId.ty_u64.raw_u32()
-                    or pkt.state_in.len != 1u32 or pkt.state_out.len != 1u32
+                    or pkt.state_in.len() != 1u32 or pkt.state_out.len() != 1u32
                     or graph.packet_state_in(pkt, 0usize) != graph.packet_state_out(pkt, 0usize);
             }
             if hot.op.code() == FlowOpKind.cpu_hint.code() {

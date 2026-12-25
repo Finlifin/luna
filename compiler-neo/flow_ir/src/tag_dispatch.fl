@@ -41,8 +41,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     let hot = graph.hot_row(id)?;
     let pkt = graph.decode_packet(id)?;
     return null while hot.op != .field_get or hot.flags.is_dead or hot.flags.is_volatile
-        or hot.flags.has_dialect_ext or pkt.aux.len != 4u32 or pkt.val_in.len != 1u32
-        or pkt.val_out_tys.len != 1u32 or graph.packet_val_in(pkt, 0usize) != source;
+        or hot.flags.has_dialect_ext or pkt.aux.len() != 4u32 or pkt.val_in.len() != 1u32
+        or pkt.val_out_tys.len() != 1u32 or graph.packet_val_in(pkt, 0usize) != source;
     let (bits, signed) = scalar_int_info(hot.result_ty)?;
     let off = graph.packet_aux(pkt, 1usize)?;
     return null while signed or bits < 8u32 or graph.packet_aux(pkt, 2usize) != bits / 8u32;
@@ -71,8 +71,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         or hot.flags.is_dead or hot.flags.has_dialect_ext or hot.flags.has_state_edge
         or hot.flags.is_volatile or not hot.flags.no_trap;
     let pkt = graph.decode_packet(id)?;
-    let n = pkt.val_in.len;
-    return null while n < 2u32 or n > 8u32 or pkt.aux.len != n + 2u32
+    let n = pkt.val_in.len();
+    return null while n < 2u32 or n > 8u32 or pkt.aux.len() != n + 2u32
         or graph.packet_aux(pkt, 0usize) != FLOW_AGG_PACK_MAGIC or graph.packet_aux(pkt, 1usize) != n;
     var found: ?FlowValId = null;
     for k in 0usize..n.as(usize) {
@@ -106,12 +106,12 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     let source = FlowValId.out_at(branch.raw_u32())?;
     let cond = graph.packet_val_in(dispatch, 0usize)?;
     if switch {
-        return null while cmp.is_some() or dispatch.aux.len < 4u32
+        return null while cmp.is_some() or dispatch.aux.len() < 4u32
             or dispatch.aux.len_usize() != 2usize + 2usize * graph.packet_aux(dispatch, 0usize)?.as(usize)
             or cond != FlowValId.out_at(tag?.raw_u32())?;
         return Route { field: projection(graph, tag?, source)? }
     }
-    return null while dispatch.aux.len != 2u32;
+    return null while dispatch.aux.len() != 2u32;
     if tag.is_none() {
         return null while cmp.is_some() or cond != source or graph.result_ty_of(branch)?.term() != TermId.ty_bool;
         return Route { field: null }
@@ -170,7 +170,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         continue while hot.op != .mem_store;
         let store = graph.decode_packet(id)?;
         continue while cursor == 0u64 and graph.packet_val_in(store, 0usize)? != value;
-        return null while store.val_in.len != 2u32 or store.aux.len != 2u32
+        return null while store.val_in.len() != 2u32 or store.aux.len() != 2u32
             or graph.packet_val_in(store, 0usize) != value
             or graph.packet_aux(store, 0usize)?.as(u64) != cursor;
         let size = graph.packet_aux(store, 1usize)?;
@@ -211,7 +211,7 @@ fn selected_arm(
 where A: Type, requires A :- Allocator, quote alloc: lift *A
 {
     let row = graph.region_row(source)?;
-    return null while row.results.len != 1u32;
+    return null while row.results.len() != 1u32;
     let value = FlowValId.new(graph.extra_word(row.results.start_usize())?)?;
     let field? = route.field else {
         let bit = flow_const_int_of(graph, value)?;
@@ -249,7 +249,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     let row? = graph.region_row(arm) else { return false; }
     return false while row.owner_node != owner or row.kind != .gamma or not row.args.is_empty()
         or row.parent != graph.hot_row(owner).unwrap().region
-        or row.state_in.len != pkt.state_in.len or row.state_out.len != pkt.state_in.len;
+        or row.state_in.len() != pkt.state_in.len() or row.state_out.len() != pkt.state_in.len();
     for k in 0usize..pkt.state_in.len_usize() {
         let chain = graph.packet_state_in(pkt, k).unwrap().raw_u32();
         return false while graph.extra_word(row.state_in.start_usize() + k) != chain
@@ -286,7 +286,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
             -- the original trap and its order relative to every access.
             return false while not address or hot.op != .int_binary;
             let pkt? = graph.decode_packet(id) else { return false; }
-            return false while pkt.val_in.len != 2u32 or pkt.aux.len != 2u32
+            return false while pkt.val_in.len() != 2u32 or pkt.aux.len() != 2u32
                 or graph.packet_aux(pkt, 1usize) != OverflowMode.checked_trap.code();
             let op = graph.packet_aux(pkt, 0usize);
             return false while op != FlowIntBinOp.int_add.code() and op != FlowIntBinOp.int_sub.code()
@@ -342,10 +342,10 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         or prev.flags.no_trap != hot.flags.no_trap or prev.flags.purity_bits != hot.flags.purity_bits;
     let src? = graph.decode_packet(branch) else { return false; }
     let pkt? = graph.decode_packet(owner) else { return false; }
-    return false while src.aux.len != 2u32 or src.val_out_tys.len != 1u32 or src.val_in.len != 1u32
-        or pkt.val_in.len != 1u32
-        or src.state_out.len != src.state_in.len
-        or pkt.state_out.len != pkt.state_in.len;
+    return false while src.aux.len() != 2u32 or src.val_out_tys.len() != 1u32 or src.val_in.len() != 1u32
+        or pkt.val_in.len() != 1u32
+        or src.state_out.len() != src.state_in.len()
+        or pkt.state_out.len() != pkt.state_in.len();
     let value = FlowValId.out_at(branch.raw_u32()).unwrap();
     let switch = hot.op == .gamma_switch;
     let route? = decode_route(graph, branch, tag, cmp, pkt, switch) else { return false; }
@@ -357,7 +357,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         return false while not has_chain(graph, pkt, chain.unwrap().raw_u32());
         if uses.is_empty() { index_local_uses(graph, uses, .count_results = true)!; }
     } else {
-        return false while src.state_in.len != pkt.state_in.len;
+        return false while src.state_in.len() != pkt.state_in.len();
     }
     for k in 0usize..pkt.state_in.len_usize() {
         let chain? = graph.packet_state_in(pkt, k) else { return false; }
@@ -437,7 +437,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     words.try_push(left.raw_u32())!;
     words.try_push(right.raw_u32())!;
     let data = graph.try_push_extra_words(words.as_slice())!;
-    hot.data = pack2(data.start, data.len);
+    hot.data = pack2(data.start(), data.len());
     hot.op = .gamma_branch;
     graph.try_update_hot_row(owner, hot)!;
     try_prepend(graph, yes, left)!;

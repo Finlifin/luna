@@ -687,7 +687,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
         } else {
-            return error ElabErr.InvalidType while n.children.len != 1u32 or pattern;
+            return error ElabErr.InvalidType while n.children.len() != 1u32 or pattern;
             if self.returns.* is ret? do {
                 var cur = self.value_operand(ret).unwrap_or(ret);
                 for _ in 0usize..8usize {

@@ -91,7 +91,7 @@ fn check_image(path: str) -> !FlimgErr void {
     }
 
     std.panic.assert((first.lookup_export(2u32, "x字段2")!).is_none());
-    std.panic.assert_eq((first.impl_bucket(3u32, 11u32)!).unwrap().len, 4u32);
+    std.panic.assert_eq((first.impl_bucket(3u32, 11u32)!).unwrap().len(), 4u32);
     std.panic.assert((first.impl_bucket(3u32, 1u32)!).is_none());
 
     let section = first.section(.body_index_and_ir);

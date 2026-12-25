@@ -72,7 +72,7 @@ impl DropTracker {
             continue while item.subject != subject
                 or item.field != field
                 or item.temporary != temporary
-                or item.path.len != path.len;
+                or item.path.len() != path.len();
             var same = true;
             for j in 0usize..path.len_usize() {
                 same = same and words[path.start_usize() + j].* == words[item.path.start_usize() + j].*;
@@ -580,7 +580,7 @@ impl:drops Writer {
             if m.nominal(current) is decl? do {
                 if decl.kind == .enumeration {
                     let value = thunk.ir.load(m.kind(current)!, addr_of(target));
-                    let tag = thunk.tag_value(value, current, decl.fields.len)!;
+                    let tag = thunk.tag_value(value, current, decl.fields.len())!;
                     thunk.expect_drop_tag(tag, index.as(u64), done);
                     target = pointer(thunk.ir.at_offset(addr_of(target), m.layout(current)!.align));
                     current = thunk.frame.member(current, index.as(usize))!;

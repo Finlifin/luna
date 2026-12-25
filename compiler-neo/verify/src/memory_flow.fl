@@ -21,7 +21,7 @@ fn argument_carrier(pool: *luna_pool.SemanticPool, core: TermId) -> !VerifyErr T
     var t = core;
     for _ in 0usize..128usize {
         return t while pool.tag_of(t) != RawTermTag.refinement
-            or pool.extra_slice(t).len != 3u32
+            or pool.extra_slice(t).len() != 3u32
             or pool.extra_word(t, 1usize) != TermId.ty_reachability.raw_u32();
         t = signatures.term(pool, t, 0usize)!;
     }

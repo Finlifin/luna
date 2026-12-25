@@ -30,8 +30,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     let ty = hot.result_ty.term();
     return while ty.raw_u32() != lane_ty or (ty != TermId.ty_u64 and ty != TermId.ty_usize);
     let packet? = graph.decode_packet(id) else { return; }
-    return while packet.val_in.len != 2u32 or packet.val_out_tys.len != 1u32
-        or packet.state_in.len != 0u32 or packet.state_out.len != 0u32 or packet.aux.len != 2u32
+    return while packet.val_in.len() != 2u32 or packet.val_out_tys.len() != 1u32
+        or packet.state_in.len() != 0u32 or packet.state_out.len() != 0u32 or packet.aux.len() != 2u32
         or graph.packet_aux(packet, 0usize) != FlowIntBinOp.int_add.code()
         or graph.packet_aux(packet, 1usize) != OverflowMode.checked_trap.code();
     let x = graph.packet_val_in(packet, 0usize).unwrap();
@@ -74,8 +74,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         or cmp.flags.is_dead or branch.flags.is_dead;
     let check_pkt? = graph.decode_packet(cmp_id) else { return false; }
     let arms? = graph.decode_packet(branch_id) else { return false; }
-    return false while arms.val_in.len != 1u32 or graph.packet_val_in(arms, 0usize) != pred
-        or check_pkt.val_in.len != 2u32 or check_pkt.state_in.len != 0u32 or check_pkt.state_out.len != 0u32;
+    return false while arms.val_in.len() != 1u32 or graph.packet_val_in(arms, 0usize) != pred
+        or check_pkt.val_in.len() != 2u32 or check_pkt.state_in.len() != 0u32 or check_pkt.state_out.len() != 0u32;
     let cc? = FlowCmpKind.from_code(graph.packet_aux(check_pkt, 0usize).unwrap_or(u32.MAX)) else { return false; }
     return false while not (cc matches .ult or .slt or .ugt or .sgt);
     let lhs = graph.packet_val_in(check_pkt, 0usize).unwrap();
@@ -99,7 +99,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     var body? = graph.region_row(body_id) else { return false; }
     var skip? = graph.region_row(exit_id) else { return false; }
     return false while body.parent != head_id or skip.parent != head_id
-        or body.args.len != 0u32 or skip.args.len != 0u32
+        or body.args.len() != 0u32 or skip.args.len() != 0u32
         or body.owner_node != branch_id or skip.owner_node != branch_id
         or body.results.len_usize() != arity or skip.results.len_usize() != arity
         or arms.val_out_tys.len_usize() != arity;
@@ -181,10 +181,10 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     head.kind = .gamma;
     head.nodes = graph.try_push_extra_words(enter_nodes.as_slice())!;
     head.args = ExtraSlice.EMPTY;
-    head.results = ExtraSlice.new(head.results.start + 1u32, visible.as(u32)).unwrap();
+    head.results = ExtraSlice.new(head.results.start() + 1u32, visible.as(u32)).unwrap();
     skip.owner_node = loop_id;
     skip.parent = outer.region;
-    skip.results = ExtraSlice.new(packet.val_in.start, visible.as(u32)).unwrap();
+    skip.results = ExtraSlice.new(packet.val_in.start(), visible.as(u32)).unwrap();
     skip.state_in = head.state_in;
     skip.state_out = head.state_out;
     graph.try_update_region_row(head_id, head)!;
@@ -207,7 +207,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     outer.data = try_encode_packet_raw_tys(graph, [pred].as_slice(), inputs.as_slice(),
         types.as_slice().slice(0usize, visible).unwrap(), exits.as_slice(), [head_id.raw_u32(), exit_id.raw_u32()].as_slice())!;
     graph.try_update_hot_row(loop_id, outer)!;
-    if not cmp.flags.has_dialect_ext and check_pkt.aux.len == 1u32
+    if not cmp.flags.has_dialect_ext and check_pkt.aux.len() == 1u32
         and ((cc == .ult and lhs == iv) or (cc == .ugt and rhs == iv))
     {
         prove_unit_step(graph, body_id, iv, next, types[slot].*)!;

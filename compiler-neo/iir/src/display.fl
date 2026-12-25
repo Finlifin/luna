@@ -140,7 +140,7 @@ pub fn dump_iir(unit: *IirUnit, pool: *SemanticPool) -> String {
         }
 
         let span = unit.span_of(id).unwrap();
-        std.fmt.format_into(out.ref, " (span {} {}))", span.rel_start, span.rel_len);
+        std.fmt.format_into(out.ref, " (span {} {}))", span.rel_start(), span.rel_len());
     }
 
     out.push_str(")");

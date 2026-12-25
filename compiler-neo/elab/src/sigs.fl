@@ -77,7 +77,7 @@ impl SourceNames {
             for j in 0usize..owners.len() {
                 let ordinal = owners.len() - j - 1usize;
                 let row = owners[ordinal].*;
-                let id = DeclId.new(ranges[i].start.* + ordinal.as(u32)).unwrap();
+                let id = DeclId.new(ranges[i].*.start() + ordinal.as(u32)).unwrap();
                 if row.item_tag == .trait_def {
                     index.record_methods(files[i], row, id);
                 }
@@ -152,8 +152,8 @@ fn lookup(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
     let boundary = fc.decls.first_local().as(usize);
     let mapped = fc.mounted_names(name);
     let locals = if input.source_names.is_some() { 0usize } else { fc.decls.len() }
-    let input_base: ?u32 = if input.range.start.as(usize) < boundary {
-        if DeclId.new(input.range.start) is first_id? do {
+    let input_base: ?u32 = if input.range.start().as(usize) < boundary {
+        if DeclId.new(input.range.start()) is first_id? do {
             if fc.upstream(first_id) is img? do { img.decl_base.* } else { null }
         } else {
             null
@@ -1049,7 +1049,7 @@ fn contains_carrier_pattern(pool: *luna_pool.SemanticPool, term: TermId, depth: 
     return false while depth >= 64u32;
     let tag = pool.tag_of(term);
     return true while term == TermId.ty_any
-        or (tag == RawTermTag.refinement and pool.extra_slice(term).len == 2u32)
+        or (tag == RawTermTag.refinement and pool.extra_slice(term).len() == 2u32)
         or tag == RawTermTag.comptime_call;
     return false while (tag matches .primitive or .function) or pool.sort(term) != .ty;
     if luna_pool.data_is_term(tag) {

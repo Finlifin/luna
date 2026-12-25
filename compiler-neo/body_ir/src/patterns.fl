@@ -51,7 +51,7 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
         let words = self.body.patterns.extra;
         let pair = room(words.len(), 2usize)!;
         words.reserve(2usize)!;
-        let pat = self.push_pattern(RawPatOp.then_op, pack2(first.raw_u32(), pair.start), .span = span)!;
+        let pat = self.push_pattern(RawPatOp.then_op, pack2(first.raw_u32(), pair.start()), .span = span)!;
         words.push(value.raw_u32())!;
         words.push(next.raw_u32())!;
         pat
@@ -152,7 +152,7 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
         }
 
         words.reserve(count)!;
-        let id = self.push_pattern(op, pack2(head, range.start), .span = span)!;
+        let id = self.push_pattern(op, pack2(head, range.start()), .span = span)!;
         if tag is index? do {
             words.push(index)!;
         }

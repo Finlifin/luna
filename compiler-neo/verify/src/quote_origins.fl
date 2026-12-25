@@ -45,7 +45,7 @@ fn instantiate(
     p: Place,
     args: InstanceArgs,
 ) -> !VerifyErr Vec<Place> {
-    return error VerifyErr.CfgMalformed while args.types.len % 2u32 != 0u32;
+    return error VerifyErr.CfgMalformed while args.types.len() % 2u32 != 0u32;
     let actual = args.get(body.extra_slice(), p.ordinal.as(usize)).ok_or(VerifyErr.CfgMalformed)!;
     resolve(body, pool, graph, id, p, actual)
 }

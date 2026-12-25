@@ -378,7 +378,7 @@ fn publish(
         if not item.path.is_empty() {
             item.path =
                 ExtraSlice
-                    .new((start + 2usize + item.path.start_usize()).as(u32), item.path.len)
+                    .new((start + 2usize + item.path.start_usize()).as(u32), item.path.len())
                     .ok_or(VerifyErr.CfgMalformed)!;
         }
 

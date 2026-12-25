@@ -259,7 +259,7 @@ impl:boundary ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, qu
                 if ty == TermId.ty_any
                     and pool.extra_word(term, 0usize) == TermId.ty_any.raw_u32()
                     and pool.extra_word(term, 1usize) == 0u32 => {
-                return error ComptimeErr.InvalidValue while pool.extra_slice(term).len != 5u32
+                return error ComptimeErr.InvalidValue while pool.extra_slice(term).len() != 5u32
                     or pool.extra_word(term, 2usize) != 2u32;
                 let domain =
                     TermId

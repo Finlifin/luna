@@ -84,7 +84,7 @@ impl:invocations IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote
             ExtraSlice.EMPTY
         }
 
-        let args = ExtraSlice.new(inputs.range.start, ordinary)?;
+        let args = ExtraSlice.new(inputs.range.start(), ordinary)?;
         let env = ExtraSlice.new(args.end_usize().as(u32), environment)?;
         Invocation {
             arguments: InstList { range: args },
@@ -118,7 +118,7 @@ impl:invocations IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote
 
     pub fn capture_slot(*self, c: Closure, index: usize) -> ?ClosureSlot {
         let words = c.parameters;
-        return null while words.end_usize() > self.extra.len() or words.len < 2u32;
+        return null while words.end_usize() > self.extra.len() or words.len() < 2u32;
         let base = words.start_usize();
         let count = base + 1usize + self.extra.get(base)?.as(usize);
         return null while count >= words.end_usize();

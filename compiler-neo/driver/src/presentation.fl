@@ -131,7 +131,7 @@ fn render(fc: *Fcu, value: TermId, out: *String, depth: usize) -> !DriverErr voi
                 out.push_str(" ");
                 render(fc, TermId.from_raw(data).unwrap(), out, depth + 1usize)!;
             } else {
-                if fc.pool.extra_slice(value).len == 0u32 {
+                if fc.pool.extra_slice(value).len() == 0u32 {
                     std.fmt.format_into(out, " {}", data);
                 }
             }

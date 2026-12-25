@@ -179,7 +179,7 @@ fn pure_expression(callee: *Binder, args: Slice<TypeRef>, n: usize) -> !ElabErr 
 
     if hir.expr_tag(wrapper) == .block_expr {
         let block = hir.node(body).unwrap();
-        return error ElabErr.Unsupported while block.children.len != 1u32;
+        return error ElabErr.Unsupported while block.children.len() != 1u32;
         body = callee.child(body, 0usize)!;
 
         let .expr(tail) = hir.element(body).unwrap() else { return error ElabErr.Unsupported; }
@@ -256,7 +256,7 @@ fn lambda_result(b: *Binder, captures: Slice<TypeRef>, args: Slice<TypeRef>) -> 
     let .expr(body) = h.element(tail)? else { return null; }
     if h.expr_tag(body) == .block_expr {
         let block = h.node(tail)?;
-        return null while block.children.len != 1u32 or block.flags != 0u16;
+        return null while block.children.len() != 1u32 or block.flags != 0u16;
         tail = h.child(tail, 0usize)?;
     }
 
@@ -473,7 +473,7 @@ fn requirements(
             return predicate_call(b, id, obligations, depth, negated);
         }
 
-        return error ElabErr.InvalidCall while input.hir.node(id).unwrap().children.len != 2u32;
+        return error ElabErr.InvalidCall while input.hir.node(id).unwrap().children.len() != 2u32;
         let x = b.resolve(b.child(id, 1usize)!)!;
         return error ElabErr.InvalidType while fc.pool.sort(x) != .ty;
         obligations.push(.test_type(x, axis + negated.select(0x80000000u32, 0u32)));
@@ -648,7 +648,7 @@ fn associated_value(b: *Binder, decl: DeclId, body: HirNodeId, .publish: bool = 
                 if elem is .expr(body_expr) do {
                     if h.expr_tag(body_expr) == .block_expr {
                         let block = h.node(tail).unwrap();
-                        if block.children.len == 1u32 and block.flags == 0u16 {
+                        if block.children.len() == 1u32 and block.flags == 0u16 {
                             tail = h.child(tail, 0usize).unwrap();
                         } else {
                             ok = false;
@@ -992,7 +992,7 @@ fn entry_for(
         trait_head(b, edge, arguments.ref, .subject = subject)!
     }
 
-    if row.mount_scopes.len != 0u32 {
+    if row.mount_scopes.len() != 0u32 {
         return error ElabErr.InvalidDeclaration while not valid_mount(
             b,
             subject,
@@ -1374,7 +1374,7 @@ fn overlapping_impl(
         continue while not unified;
         return pe.impl_decl while pe.negative != e.negative;
         continue while pe.priority != e.priority;
-        continue while pe.constraints.len != 0u32 or e.constraints.len != 0u32;
+        continue while pe.constraints.len() != 0u32 or e.constraints.len() != 0u32;
 
         var cur_args = Vec<TermId>.new();
         cur_args.extend_from_slice(args);

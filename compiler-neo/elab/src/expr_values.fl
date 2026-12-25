@@ -205,14 +205,14 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         if files.len() == ranges.len() {
                             for fi in 0usize..files.len() {
                                 let range = ranges[fi].*;
-                                continue while range.start.as(usize) >= first;
+                                continue while range.start().as(usize) >= first;
                                 let hir = files[fi];
                                 let owners = hir.owners_slice();
                                 for oi in 0usize..owners.len() {
                                     let o = owners[oi].*;
                                     continue while o.module.raw_u32() != key or o.name != name;
                                     let d =
-                                        DeclId.new(range.start + oi.as(u32)).ok_or(ElabErr.UnknownName)!;
+                                        DeclId.new(range.start() + oi.as(u32)).ok_or(ElabErr.UnknownName)!;
                                     if o.lexical_parent is local? do {
                                         let origin = input.for_decl(d).ok_or(ElabErr.UnknownName)!;
                                         let parent_owner =

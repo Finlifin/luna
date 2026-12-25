@@ -293,7 +293,7 @@ impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocato
 
                 if self.show_spans.* {
                     if f.debug_spans.get(iid.index()) is sp? do {
-                        let ss = std.fmt.format(" (span {} {})", sp.rel_start, sp.rel_len);
+                        let ss = std.fmt.format(" (span {} {})", sp.rel_start(), sp.rel_len());
                         output.write_str(ss.as_str())!;
                     }
                 }

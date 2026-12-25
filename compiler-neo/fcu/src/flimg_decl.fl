@@ -141,8 +141,8 @@ fn append_layout(out: *Section, layout: ?TypeLayout) {
     out.word(l.align);
     out.wide(l.size);
     out.word(niche_code(l.niche));
-    out.word(l.fields.start);
-    out.word(l.fields.len);
+    out.word(l.fields.start());
+    out.word(l.fields.len());
     out.word(l.is_zst.select(1u32, 0u32));
 }
 
@@ -179,8 +179,8 @@ fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied:
             let row? = table.contracts.get(i).unwrap() else { continue; }
             return error FlimgErr.InvalidRecord while row.pending_spec;
             let span? = contract_span(table, i, applied, projections) else { continue; }
-            return error FlimgErr.InvalidRecord while projections and span.len % 3u32 != 0u32;
-            size = size.checked_add(span.len).ok_or(FlimgErr.ImageTooLarge)!;
+            return error FlimgErr.InvalidRecord while projections and span.len() % 3u32 != 0u32;
+            size = size.checked_add(span.len()).ok_or(FlimgErr.ImageTooLarge)!;
         }
         return error FlimgErr.ImageTooLarge while size == u32.MAX;
         out.word(size);
@@ -188,8 +188,8 @@ fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied:
         for i in 0usize..table.len() {
             if contract_span(table, i, applied, projections) is span? do {
                 out.word(base);
-                out.word(span.len);
-                base += span.len;
+                out.word(span.len());
+                base += span.len();
             } else {
                 out.word(u32.MAX);
                 out.word(0u32);
@@ -227,11 +227,11 @@ fn declarations(
             return error FlimgErr.InvalidRecord while row.kind != .enumeration;
             field_end = field_end.checked_add(REPR_WORDS).ok_or(FlimgErr.ImageTooLarge)!;
         }
-        field_end = field_end.checked_add(row.fields.len).ok_or(FlimgErr.ImageTooLarge)!;
-        assoc_len = assoc_len.checked_add(row.associated.len).ok_or(FlimgErr.ImageTooLarge)!;
+        field_end = field_end.checked_add(row.fields.len()).ok_or(FlimgErr.ImageTooLarge)!;
+        assoc_len = assoc_len.checked_add(row.associated.len()).ok_or(FlimgErr.ImageTooLarge)!;
 
         if table.layouts.get(i).unwrap() is layout? do {
-            offset_end = offset_end.checked_add(layout.fields.len).ok_or(FlimgErr.ImageTooLarge)!;
+            offset_end = offset_end.checked_add(layout.fields.len()).ok_or(FlimgErr.ImageTooLarge)!;
         }
     }
 
@@ -332,21 +332,21 @@ fn declarations(
                 or row.c_variadic
                 or row.intrinsic_enum
                 or row.encoding.is_some()
-                or row.fields.len != 0u32
+                or row.fields.len() != 0u32
                 or row.kind != .structure;
             kind += SPEC_DECL;
         }
         if row.is_struct {
             kind += STRUCT_DECL;
         }
-        check_roles(kind, flags, abi_sym, row.fields.len)!;
+        check_roles(kind, flags, abi_sym, row.fields.len())!;
         out.word(kind);
         out.word(fields);
-        fields += row.fields.len;
-        out.word(row.fields.len);
+        fields += row.fields.len();
+        out.word(row.fields.len());
         out.word(items);
-        items += row.associated.len;
-        out.word(row.associated.len);
+        items += row.associated.len();
+        out.word(row.associated.len());
         out
             .word(
                 table.values.get(i).unwrap() match {
@@ -356,8 +356,9 @@ fn declarations(
             );
         if table.layouts.get(i).unwrap() is layout? do {
             var disk = layout;
-            disk.fields.start = offsets;
-            offsets += disk.fields.len;
+            let field_len = disk.fields.len();
+            disk.fields = ExtraSlice.new(offsets, field_len).unwrap();
+            offsets += field_len;
             append_layout(out.ref, disk);
         } else {
             append_layout(out.ref, null);
@@ -408,7 +409,7 @@ fn declarations(
     for i in 0usize..table.len() {
         let r? = table.contracts.get(i).unwrap() else { continue; }
         let fwd? = r.forwarding else { continue; }
-        fwd_size = fwd_size.checked_add(fwd.len).ok_or(FlimgErr.ImageTooLarge)!;
+        fwd_size = fwd_size.checked_add(fwd.len()).ok_or(FlimgErr.ImageTooLarge)!;
     }
     return error FlimgErr.ImageTooLarge while fwd_size == u32.MAX;
 
@@ -421,8 +422,8 @@ fn declarations(
         }
         if fwd_opt is fwd? do {
             out.word(fwd_base);
-            out.word(fwd.len);
-            fwd_base = fwd_base.checked_add(fwd.len).ok_or(FlimgErr.ImageTooLarge)!;
+            out.word(fwd.len());
+            fwd_base = fwd_base.checked_add(fwd.len()).ok_or(FlimgErr.ImageTooLarge)!;
         } else {
             out.word(u32.MAX);
             out.word(0u32);
@@ -460,8 +461,8 @@ fn declarations(
     for i in 0usize..table.len() {
         let em = table.effect_members.get(i).unwrap();
         continue while em.is_empty();
-        return error FlimgErr.InvalidRecord while em.len % 2u32 != 0u32;
-        member_size = member_size.checked_add(em.len).ok_or(FlimgErr.ImageTooLarge)!;
+        return error FlimgErr.InvalidRecord while em.len() % 2u32 != 0u32;
+        member_size = member_size.checked_add(em.len()).ok_or(FlimgErr.ImageTooLarge)!;
     }
 
     out.word(member_size);
@@ -470,8 +471,8 @@ fn declarations(
         let em = table.effect_members.get(i).unwrap();
         if not em.is_empty() {
             out.word(member_base);
-            out.word(em.len);
-            member_base = member_base.checked_add(em.len).ok_or(FlimgErr.ImageTooLarge)!;
+            out.word(em.len());
+            member_base = member_base.checked_add(em.len()).ok_or(FlimgErr.ImageTooLarge)!;
         } else {
             out.word(u32.MAX);
             out.word(0u32);
@@ -841,10 +842,10 @@ impl:decl_access MappedFlimg {
         let fields = span(v, 5usize, col(v, 17usize))!;
         var encoding: ?luna_pool.EnumRepr = null;
         if code == ENCODED_ENUM {
-            return error FlimgErr.InvalidRecord while fields.start < REPR_WORDS;
+            return error FlimgErr.InvalidRecord while fields.start() < REPR_WORDS;
             let start =
                 self.section(.decl_table).entry_count.as(usize) * STRIDE
-                    + (fields.start - REPR_WORDS).as(usize) * 4usize;
+                    + (fields.start() - REPR_WORDS).as(usize) * 4usize;
             let base = decode_term_in(pool, self.image_idx.*, self.word(.decl_table, start)!)!;
             let bits = decode_term_in(pool, self.image_idx.*, self.word(.decl_table, start + 4usize)!)!;
             encoding = luna_pool.EnumRepr.checked(pool, base, bits, fields.len_usize());

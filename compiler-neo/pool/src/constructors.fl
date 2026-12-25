@@ -92,7 +92,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
     }
 
     pub fn callback_predicate(*self, t: TermId) -> ?CallbackPredicate {
-        return null while self.tag_of(t) != RawTermTag.refinement or self.extra_slice(t).len != 2u32;
+        return null while self.tag_of(t) != RawTermTag.refinement or self.extra_slice(t).len() != 2u32;
         let term = TermId.from_raw(self.extra_word(t, 1usize)?)?;
         return null while self.tag_of(term) != RawTermTag.val_int;
         let axis = self.data_of(term);

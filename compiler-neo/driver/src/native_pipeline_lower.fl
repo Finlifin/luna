@@ -116,6 +116,14 @@ struct FlowJob {
 -- during the batch. The pool publishes interned terms under its locks.
 unsafe impl Send for FlowJob {}
 
+fn is_option_case_helper(info: *luna_iir.CodegenInfo, key: luna_iir.PhysicalCodegenKey) -> bool {
+    for i in 0usize..info.option_cases.len() {
+        let row = info.option_cases.get(i).unwrap();
+        return true while row.is_some == key or row.make_null == key;
+    }
+    false
+}
+
 fn lower_ready(
     fc: *Fcu,
     u: *IirUnit,
@@ -912,6 +920,13 @@ where
         let decl = u.key.decl.*;
 
         let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
+        let effective_hint = if
+            resolved_attrs.inline_hint == .normal and is_option_case_helper(info.ref, u.physical_key.*)
+        {
+            InlineHint.always
+        } else {
+            resolved_attrs.inline_hint
+        }
         let plan = resolved_attrs.plan;
         let aug_hash = if resolved_attrs.is_default_plan {
             default_aug_hash
@@ -977,8 +992,8 @@ where
                 and not is_entry_or_test
                 and aug_hash == default_aug_hash
                 and calling_conv_for(u) == .flurry_fast
-                and resolved_attrs.inline_hint != .never
-                and resolved_attrs.inline_hint != .cold
+                and effective_hint != .never
+                and effective_hint != .cold
         {
             if native_lower.direct_operation(u) is key? do {
                 effect_synth
@@ -1027,7 +1042,7 @@ where
                     atom_id: atom_id,
                     atom_key: atom_key,
                     plan: plan,
-                    inline_hint: resolved_attrs.inline_hint,
+                    inline_hint: effective_hint,
                     entry: is_entry_or_test,
                 },
             );
@@ -1509,7 +1524,7 @@ where
         for li in 0usize..lowered.len() {
             let fg = lowered[li].flow;
             let len = if fg.root_region.* is root_rid? do {
-                if fg.region_row(root_rid) is row? do { row.args.len } else { 0u32 }
+                if fg.region_row(root_rid) is row? do { row.args.len() } else { 0u32 }
             } else {
                 0u32
             }
@@ -1527,7 +1542,7 @@ where
         for li in 0usize..lowered.len() {
             let fg = lowered[li].flow;
             let after_len = if fg.root_region.* is root_rid? do {
-                if fg.region_row(root_rid) is row? do { row.args.len } else { 0u32 }
+                if fg.region_row(root_rid) is row? do { row.args.len() } else { 0u32 }
             } else {
                 0u32
             }
@@ -2100,6 +2115,13 @@ where
         let u = dedup_units[i];
         let decl = u.key.decl.*;
         let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
+        let effective_hint = if
+            resolved_attrs.inline_hint == .normal and is_option_case_helper(info.ref, u.physical_key.*)
+        {
+            InlineHint.always
+        } else {
+            resolved_attrs.inline_hint
+        }
         var item_plan = resolved_attrs.plan;
         let aug_hash = item_plan.compute_augment_hash(fc.strings);
         let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
@@ -2219,7 +2241,14 @@ where
             if backend == .max_opt and synth_prof == .max_opt and not su.is_rt_helper.* {
                 native_finite.fold_byte_selections(fc, su.graph, su.import_syms, rodata.ref)!;
             }
-            optimize_flow_midend(su.graph, default_plan.ref, synth_prof, req_features, ptr_bytes, .fc = fc)!;
+            optimize_flow_midend(
+                su.graph,
+                default_plan.ref,
+                synth_prof,
+                req_features,
+                ptr_bytes,
+                .fc = fc,
+            )!;
         }
     }
     timings.add_flow_lower_us(prof, t_flow);

@@ -81,8 +81,8 @@ fn decision_id(id: ?DecisionIdx) -> u32 =
     }
 
 fn put_pair(out: *W, r: ExtraSlice) -> !W.as(BodyWordSink).Err void where W :- BodyWordSink {
-    out.put(r.start)!;
-    out.put(r.len)
+    out.put(r.start())!;
+    out.put(r.len())
 }
 
 fn emit_word(
@@ -545,8 +545,8 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
 
         for i in 0usize..n {
             let span = self.spans.get(i).unwrap();
-            out.put(span.rel_start)!;
-            out.put(span.rel_len)!;
+            out.put(span.rel_start())!;
+            out.put(span.rel_len())!;
         }
 
         for i in 0usize..self.extra.len() {
@@ -577,8 +577,8 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
 
         for i in 0usize..p {
             let span = self.patterns.spans.get(i).unwrap();
-            out.put(span.rel_start)!;
-            out.put(span.rel_len)!;
+            out.put(span.rel_start())!;
+            out.put(span.rel_len())!;
         }
 
         for i in 0usize..self.patterns.extra.len() {
@@ -704,8 +704,10 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         for _ in 0usize..e_cnt {
             let rel_start = src.get()!;
             let rel_len = src.get()!;
-            deliver_alloc<
-                alloc>(body.ref.spans.try_push(ItemRelSpan { rel_start: rel_start, rel_len: rel_len }))!;
+            let span? = ItemRelSpan.from_raw(rel_start, rel_len) else {
+                return error BodyErr.InvalidWireData;
+            }
+            deliver_alloc<alloc>(body.ref.spans.try_push(span))!;
         }
 
         deliver_alloc<alloc>(body.ref.extra.try_reserve(x_cnt))!;
@@ -741,10 +743,10 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         for _ in 0usize..p_cnt {
             let rel_start = src.get()!;
             let rel_len = src.get()!;
-            deliver_alloc<
-                alloc>(
-                body.ref.patterns.spans.try_push(ItemRelSpan { rel_start: rel_start, rel_len: rel_len }),
-            )!;
+            let span? = ItemRelSpan.from_raw(rel_start, rel_len) else {
+                return error BodyErr.InvalidWireData;
+            }
+            deliver_alloc<alloc>(body.ref.patterns.spans.try_push(span))!;
         }
 
         deliver_alloc<alloc>(body.ref.patterns.extra.try_reserve(q_cnt))!;
@@ -808,7 +810,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             let subj_core = src.resolve_term(src.get()!)!;
             let subj_env = src.resolve_env(src.get()!)!;
             let impl_subst = read_slice(src, x_cnt)!;
-            return error BodyErr.InvalidWireData while impl_subst.len % 2u32 != 0u32;
+            return error BodyErr.InvalidWireData while impl_subst.len() % 2u32 != 0u32;
             let env_deliveries = read_slice(src, d_cnt)!;
             let record = BodyWitnessRecord {
                 kind: kind,

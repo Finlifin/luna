@@ -254,7 +254,7 @@ impl DeclColumns {
             let declaration = hir.diag_span(owner.node);
             let span_start = declaration.unwrap().start;
             let rel = hir.node(owner.node).unwrap().span;
-            let origin = if rel.is_expansion() { span_start } else { span_start - rel.rel_start }
+            let origin = if rel.is_expansion() { span_start } else { span_start - rel.rel_start() }
             entries
                 .try_push(RegisteredOwner { owner: owner, byte_origin: origin, declaration: declaration })!;
         }

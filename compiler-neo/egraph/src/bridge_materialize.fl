@@ -917,7 +917,7 @@ where
     words.set(aux_off, new_off_u32);
     let es = graph.try_push_extra_words(words.as_slice())!;
     var next_hot = hot;
-    next_hot.data = pack_extra_u64(es.start, es.len);
+    next_hot.data = pack_extra_u64(es.start(), es.len());
     graph.try_update_hot_row(nid, next_hot)! {
         AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
         AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
@@ -1109,7 +1109,7 @@ where
 
     let es = graph.try_push_extra_words(words.as_slice())!;
     var next_hot = hot;
-    next_hot.data = pack_extra_u64(es.start, es.len);
+    next_hot.data = pack_extra_u64(es.start(), es.len());
     if clear_trap {
         next_hot.flags.no_trap = true;
     }
@@ -1169,7 +1169,7 @@ where
 
     let es = graph.try_push_extra_words(words.as_slice())!;
     var next_hot = hot;
-    next_hot.data = pack_extra_u64(es.start, es.len);
+    next_hot.data = pack_extra_u64(es.start(), es.len());
     graph.try_update_hot_row(nid, next_hot)! {
         AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
         AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
@@ -1226,7 +1226,7 @@ where
         }
         let es = graph.try_push_extra_words(words.as_slice())!;
         var next_hot = hot;
-        next_hot.data = pack_extra_u64(es.start, es.len);
+        next_hot.data = pack_extra_u64(es.start(), es.len());
         graph.try_update_hot_row(nid, next_hot)! {
             AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
             AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
@@ -1237,7 +1237,7 @@ where
     for r in 0usize..graph.region_count() {
         let rid = FlowRegionId.from_index(r).ok_or(EGraphErr.InvalidNodeId)!;
         let rrow = graph.region_row(rid).ok_or(EGraphErr.InvalidNodeId)!;
-        continue while rrow.results.len == 0u32;
+        continue while rrow.results.len() == 0u32;
 
         let rs = rrow.results.start_usize();
         let rl = rrow.results.len_usize();

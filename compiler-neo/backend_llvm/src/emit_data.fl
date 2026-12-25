@@ -57,7 +57,7 @@ impl:data Writer {
             let child = self.frame.unit.*.input(fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let val = self.visit(child)!;
             var index = i;
-            if mapping.len != 0u32 {
+            if mapping.len() != 0u32 {
                 return error LlvmBackendErr.VerificationFailed while mapping.len_usize() != fields.len();
                 index =
                     self

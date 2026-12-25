@@ -90,7 +90,7 @@ test local_chunks_and_generic_views {
     std.panic.assert_eq(p.allocated_chunk_count(), 1u32);
     let view = TermView<.A = ArenaAllocator, .allocator = arena.ref, .pool = p.ref> { id: nf }
     let .normal_form(r) = view else { std.panic.panic("nf view"); }
-    std.panic.assert_eq(r.len, 3u32);
+    std.panic.assert_eq(r.len(), 3u32);
     std.panic.assert_eq(p.extra_len(nf), 3usize);
     std.panic.assert_eq(p.extra_word(nf, 2usize).unwrap(), TermId.ty_bool.raw_u32());
 }

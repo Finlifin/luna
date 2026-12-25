@@ -294,7 +294,7 @@ impl FrozenCollector {
         for i in 0usize..self.info.*.declarations.len() {
             let decl = self.info.*.declarations.get(i).unwrap();
             let repr? = decl.encoding else { continue; }
-            continue while repr.width == 0u32 or repr.width > 8u32 or decl.fields.len < 7u32;
+            continue while repr.width == 0u32 or repr.width > 8u32 or decl.fields.len() < 7u32;
             continue while self.table.lookup_tag_table(repr).is_some();
             let count = decl.fields.len_usize();
             continue while repr.leaf_count(self.fc.*.pool) != count;

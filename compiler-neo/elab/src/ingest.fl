@@ -321,13 +321,13 @@ impl LanguageItems {
                         result.ref.symbols,
                         result.ref.symbol_keys,
                         symbol,
-                        DeclId.new(range.start + j.as(u32)).unwrap(),
+                        DeclId.new(range.start() + j.as(u32)).unwrap(),
                     );
                 }
 
                 continue while owner.lexical_parent.is_some();
                 continue while owner.visibility != .public and input.builtin_root != file.module.*;
-                let id = DeclId.new(range.start + j.as(u32)).unwrap();
+                let id = DeclId.new(range.start() + j.as(u32)).unwrap();
 
                 if primary and owner.item_tag == .struct_def {
                     record(result.ref.records, result.ref.record_keys, owner.name, id);

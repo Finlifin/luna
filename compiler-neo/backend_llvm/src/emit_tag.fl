@@ -153,13 +153,13 @@ impl:tagged Writer {
     fn variant_tag_at(*self, address: Operand, owner: TermId) -> !LlvmBackendErr Operand {
         let decl = self.frame.module.*.nominal(owner).ok_or(LlvmBackendErr.VerificationFailed)!;
         return error LlvmBackendErr.VerificationFailed while decl.kind != .enumeration
-            or decl.fields.len == 0u32
+            or decl.fields.len() == 0u32
             or kind_of(address) != .pointer;
         if decl.encoding is repr? do {
             let bits = self.ir.load(.integer(repr.width), addr_of(address));
-            return self.encoded_tag(repr, bits, decl.fields.len);
+            return self.encoded_tag(repr, bits, decl.fields.len());
         }
-        self.ir.load(.integer(discriminant_bits(decl.fields.len)), addr_of(address))
+        self.ir.load(.integer(discriminant_bits(decl.fields.len())), addr_of(address))
     }
 
     fn variant_index(*self, id: IirInstId, source: IirInstId) -> !LlvmBackendErr Operand {
@@ -224,7 +224,7 @@ impl:tagged Writer {
 
         if m.nominal(core) is decl? do {
             if decl.encoding is repr? do {
-                return self.encoded_tag(repr, input, decl.fields.len);
+                return self.encoded_tag(repr, input, decl.fields.len());
             }
         }
         if kind_of(input) matches .integer(_) {

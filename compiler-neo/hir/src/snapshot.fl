@@ -34,8 +34,8 @@ fn decl_word(id: ?DeclId) -> u32 = if id is d? do { d.raw_u32() } else { u32.MAX
 fn node_word(id: ?HirNodeId) -> u32 = if id is n? do { n.raw_u32() } else { u32.MAX }
 
 fn put_range(out: *Vec<u32>, r: ExtraSlice) {
-    out.push(r.start);
-    out.push(r.len);
+    out.push(r.start());
+    out.push(r.len());
 }
 
 fn put_digest(out: *Vec<u32>, d: Digest128) {
@@ -55,8 +55,9 @@ fn put_digest(out: *Vec<u32>, d: Digest128) {
 fn put_spans(out: *Vec<u32>, spans: Slice<ItemRelSpan>) {
     out.push(spans.len().as(u32));
     for i in 0usize..spans.len() {
-        out.push(spans[i].rel_start.*);
-        out.push(spans[i].rel_len.*);
+        let span = spans[i].*;
+        out.push(span.rel_start());
+        out.push(span.rel_len());
     }
 }
 
@@ -282,7 +283,8 @@ impl Reader {
         let base = self.pos.*;
         for i in 0usize..n {
             let at = base + i * 2usize;
-            target.push(ItemRelSpan { rel_start: words[at].*, rel_len: words[at + 1usize].* });
+            let span? = ItemRelSpan.from_raw(words[at].*, words[at + 1usize].*) else { return null; }
+            target.push(span);
         }
         self.pos.* = base + n * 2usize;
         n

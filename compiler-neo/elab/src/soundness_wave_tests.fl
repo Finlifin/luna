@@ -860,7 +860,7 @@ test p0_wave10_wave12_bodyless_trait_requires_and_verified_subtyping {
         }
             .unwrap();
     std.panic.assert(unit.body.body.root.is_none());
-    std.panic.assert(unit.body.body.contracts.requires_exprs.len > 0u32);
+    std.panic.assert(unit.body.body.contracts.requires_exprs.len() > 0u32);
 
     -- Issue 0158: impl dropping `verified` required by trait must be rejected.
     let drop_verified =

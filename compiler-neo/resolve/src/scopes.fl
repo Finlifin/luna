@@ -635,8 +635,8 @@ impl FlresWriter {
     }
 
     fn put_extra(*self, r: ExtraSlice) {
-        self.put_u32(r.start);
-        self.put_u32(r.len);
+        self.put_u32(r.start());
+        self.put_u32(r.len());
     }
 
     fn put_opt_module(*self, m: ?ModuleId) {

@@ -129,15 +129,15 @@ impl UnitInput {
 
     pub pure fn decl(self, index: usize) -> ?DeclId {
         return null while index >= self.range.len_usize();
-        DeclId.new(self.range.start + index.as(u32))
+        DeclId.new(self.range.start() + index.as(u32))
     }
 
     pub fn span(self, id: HirNodeId) -> DiagSpan = self.hir.diag_span(id).unwrap();
 
     pub fn owner(self, id: DeclId) -> ?HirOwnerRecord {
         let raw = id.raw_u32();
-        return null while raw < self.range.start or raw.as(usize) >= self.range.end_usize();
-        self.hir.owner(HirItemId.new(raw - self.range.start)?)
+        return null while raw < self.range.start() or raw.as(usize) >= self.range.end_usize();
+        self.hir.owner(HirItemId.new(raw - self.range.start())?)
     }
 
     pub fn resolved(self, node: HirNodeId) -> ?DeclId {

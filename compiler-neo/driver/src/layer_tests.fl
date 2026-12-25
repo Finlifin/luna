@@ -293,7 +293,7 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
     let member = image.lookup_export(0u32, "forward")!.unwrap();
     let caller = AnalUnit.of(.decl_sig, member.raw_u32());
     let edges = image.dependency_range(caller)!.unwrap();
-    std.panic.assert_eq(edges.len, 1u32);
+    std.panic.assert_eq(edges.len(), 1u32);
 
     let input = image.dependency(edges.start_usize())!;
     std
@@ -304,7 +304,7 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
                 .new(.src_header_hash, member.raw_u32().as(u64), Digest128.hash_str("fn(Frame) -> Frame")),
         );
     let reverse = image.dependent_range(input.dependee)!.unwrap();
-    std.panic.assert_eq(reverse.len, 1u32);
+    std.panic.assert_eq(reverse.len(), 1u32);
     std.panic.assert_eq(image.dependent(reverse.start_usize())!, caller);
 
     let frame = consumer.signature(record)!.unwrap().term();
@@ -525,8 +525,8 @@ fn check_chain(
     std.panic.assert_eq(frame_img, 1u32);
     std.panic.assert_eq(batch_img, 2u32);
     std.panic.assert_eq(fc.ref.pool.data_of(batch), owner.raw_u32());
-    std.panic.assert_eq(fc.impl_bucket_for(130u8, iface, batch)!.len, 1u32);
-    std.panic.assert_eq(fc.impl_bucket_for(130u8, iface, frame)!.len, 0u32);
+    std.panic.assert_eq(fc.impl_bucket_for(130u8, iface, batch)!.len(), 1u32);
+    std.panic.assert_eq(fc.impl_bucket_for(130u8, iface, frame)!.len(), 0u32);
 
     let payload = b.body(owner.raw_u32() - b.decl_base.*)!.unwrap();
     std.panic.assert_eq(payload.local_name(fc.ref.pool, 0usize)!, fc.ref.strings.lookup("Batch").unwrap());

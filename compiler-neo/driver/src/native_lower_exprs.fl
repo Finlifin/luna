@@ -210,7 +210,7 @@ impl:exprs FlowLowerer {
                 return self.emit_const_int(rid, ty, variant_idx.as(u64), span);
             }
             let domain = if nominal_decl_for_term(self.fc.*, self.info.*, target_core) is decl? do {
-                decl.fields.len.max(1u32)
+                decl.fields.len().max(1u32)
             } else {
                 256u32
             }

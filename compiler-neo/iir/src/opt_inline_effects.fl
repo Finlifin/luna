@@ -87,7 +87,7 @@ fn match_block_direct_request(
     h: payloads.Handler,
     prefix_out: *Vec<IirInstId, .A = A, .allocator = alloc>,
 ) -> ?IirInstId where A :- Allocator, quote alloc: lift *A {
-    return null while h.stack_pool.is_some() or h.handlers.len() != 1usize or h.slots.len != 12u32;
+    return null while h.stack_pool.is_some() or h.handlers.len() != 1usize or h.slots.len() != 12u32;
     let slot = unit.handler_slot(h, 0usize)?;
     let arm = unit.handler_arm(h, slot, 0usize)?;
     return null while slot.abi == .capturing
@@ -101,7 +101,7 @@ fn match_block_direct_request(
         view match {
             .effect_computation(c) => {
                 let start = c.slots.start_usize();
-                return null while c.slots.len != 2u32
+                return null while c.slots.len() != 2u32
                     or unit.extra.get(start) != slot.operation.raw_u32()
                     or unit.extra.get(start + 1usize) != slot.operation_arguments;
                 cur = c.computation;

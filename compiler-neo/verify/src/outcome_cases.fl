@@ -731,7 +731,7 @@ derive Clone, Copy for Split;
 
 fn split(body: *BodyIr) -> ?Split {
     let list = body.contracts.outcomes_exprs.*;
-    return null while list.len != 1u32;
+    return null while list.len() != 1u32;
     let root = contracts.extra_expr(body, list, 0usize)! {
         _ => return null,
     }

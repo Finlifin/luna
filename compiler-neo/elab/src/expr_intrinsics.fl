@@ -456,7 +456,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
         if self.kind(root) == .block_expr {
             let block = self.node(root);
-            return error ElabErr.InvalidDeclaration while block.children.len != 1u32 or block.flags != 0u16;
+            return error ElabErr.InvalidDeclaration while block.children.len() != 1u32 or block.flags != 0u16;
             root = self.child(block, 0usize)!;
         }
 
@@ -1215,7 +1215,7 @@ test intrinsic_enum_uses_owner_attribute_and_requires_unsafe_call {
     std.panic.assert_eq(family.raw_u32(), 1u32);
     std.panic.assert_eq(variant, 1u32);
     std.panic.assert_eq(checked_op, IntrinsicOperation.count_ones.code());
-    std.panic.assert_eq(inputs.len, 1u32);
+    std.panic.assert_eq(inputs.len(), 1u32);
     std
         .panic
         .assert(

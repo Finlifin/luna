@@ -46,9 +46,9 @@ where
     return prev.data == hot.data while not hot.flags.is_packet;
     let a? = graph.decode_packet(left) else { return false; }
     let b? = graph.decode_packet(right) else { return false; }
-    return false while a.val_in.len != b.val_in.len or a.state_in.len != b.state_in.len
-        or a.val_out_tys.len != b.val_out_tys.len or a.state_out.len != b.state_out.len
-        or a.aux.len != b.aux.len;
+    return false while a.val_in.len() != b.val_in.len() or a.state_in.len() != b.state_in.len()
+        or a.val_out_tys.len() != b.val_out_tys.len() or a.state_out.len() != b.state_out.len()
+        or a.aux.len() != b.aux.len();
     for k in 0usize..a.val_in.len_usize() {
         let x? = graph.packet_val_in(a, k) else { return false; }
         let y? = graph.packet_val_in(b, k) else { return false; }
@@ -195,7 +195,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
                 continue while graph.packet_val_in(use_pkt, 0usize) != FlowValId.out_at(raw);
             }
             let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
-            continue while pkt.val_in.len != (hot.op == .ptr_elem).select(2u32, 1u32);
+            continue while pkt.val_in.len() != (hot.op == .ptr_elem).select(2u32, 1u32);
             -- Never extend a snapshot lifetime into a child region.
             continue while hot.op == .mem_load and graph.packet_aux(pkt, 1usize).unwrap_or(0u32) > 8u32;
             let ptr = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
@@ -248,7 +248,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
             let eligible = not snapshot or ((hot.op matches .field_get or .enum_tag_get)
                 and not hot.flags.is_volatile and not hot.flags.has_dialect_ext
-                and pkt.val_in.len == 1u32 and scalar_projection(graph, hot.op, pkt));
+                and pkt.val_in.len() == 1u32 and scalar_projection(graph, hot.op, pkt));
             for k in 0usize..pkt.val_in.len_usize() {
                 let value = graph.packet_val_in(pkt, k).ok_or(FlowErr.MalformedPacket)!;
                 continue while not value.is_node_out();
@@ -314,8 +314,8 @@ fn try_project_immutable_read(
 where A: Type, requires A :- Allocator, quote alloc: lift *A,
 {
     let p? = graph.decode_packet(id) else { return hot; }
-    return hot while p.val_in.len != 1u32 or p.val_out_tys.len != 1u32
-        or p.aux.len != 4u32 or not scalar_projection(graph, hot.op, p);
+    return hot while p.val_in.len() != 1u32 or p.val_out_tys.len() != 1u32
+        or p.aux.len() != 4u32 or not scalar_projection(graph, hot.op, p);
     let input? = graph.packet_val_in(p, 0usize) else { return hot; }
     let v = resolve_val(values, input);
     return hot while not v.is_node_out();
@@ -325,8 +325,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
         or load.flags.has_state_edge or load.flags.has_dialect_ext
         or not load.flags.no_trap or purity_rank(load.flags.purity()) < 4u8;
     let source? = graph.decode_packet(base) else { return hot; }
-    return hot while source.val_in.len != 1u32 or source.val_out_tys.len != 1u32
-        or source.aux.len != 2u32 or not source.state_in.is_empty() or not source.state_out.is_empty()
+    return hot while source.val_in.len() != 1u32 or source.val_out_tys.len() != 1u32
+        or source.aux.len() != 2u32 or not source.state_in.is_empty() or not source.state_out.is_empty()
         or graph.packet_aux(source, 0usize) != 0u32;
     let total = graph.packet_aux(source, 1usize).unwrap();
     let offset = graph.packet_aux(p, 1usize).unwrap();

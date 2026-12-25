@@ -33,7 +33,7 @@ derive Clone, Copy, Eq, Debug for EffectArm;
 impl:slots IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn handler_slot(*self, handler: Handler, index: usize) -> ?EffectSlot {
         let words = handler.slots;
-        return null while words.len < 2u32 or words.end_usize() > self.extra.len();
+        return null while words.len() < 2u32 or words.end_usize() > self.extra.len();
         let start = words.start_usize();
         let count = self.extra.get(start)?.as(usize);
         let forwarded = self.extra.get(start + 1usize)?.as(usize);

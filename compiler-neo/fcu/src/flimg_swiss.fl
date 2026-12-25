@@ -138,8 +138,8 @@ impl Swiss {
             let slot = self.slots[i].*;
             result.word(slot.key);
             result.word(slot.secondary);
-            result.word(slot.value.start);
-            result.word(slot.value.len);
+            result.word(slot.value.start());
+            result.word(slot.value.len());
             if id == FlimgSectionId.impl_swiss_table {
                 result.word(slot.family);
             }
@@ -283,9 +283,9 @@ impl:swiss_access MappedFlimg {
             .probe(.export_swiss_table, export_hash(module, name), module, 0u32, name, 0u32)! else {
             return null;
         }
-        return error FlimgErr.InvalidHandle while found.len != 1u32
-            or found.start.as(u64) >= self.section(.decl_table).entry_count;
-        let raw = self.decl_base.*.checked_add(found.start).ok_or(FlimgErr.InvalidHandle)!;
+        return error FlimgErr.InvalidHandle while found.len() != 1u32
+            or found.start().as(u64) >= self.section(.decl_table).entry_count;
+        let raw = self.decl_base.*.checked_add(found.start()).ok_or(FlimgErr.InvalidHandle)!;
         DeclId.new(raw).ok_or(FlimgErr.InvalidHandle)!
     }
 

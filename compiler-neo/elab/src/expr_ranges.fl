@@ -16,7 +16,7 @@ fn head(
     state: *Expressions<fc, OwnerPhase>,
     n: HirNode,
 ) -> !ElabErr DeclId where quote fc: *Fcu, OwnerPhase: Type {
-    let name = n.children.len match {
+    let name = n.children.len() match {
         0u32 => "RangeFull",
         1u32 =>
             n.flags match {
@@ -56,7 +56,7 @@ fn interval(
     var domain = expected;
     var types = Vec<TypeRef>.new();
     var bounds = Vec<ExprId>.new();
-    if domain.is_none() and n.children.len == 2u32 and state.kind(state.child(n, 0usize)!) == .lit {
+    if domain.is_none() and n.children.len() == 2u32 and state.kind(state.child(n, 0usize)!) == .lit {
         domain = state.observe_type(state.child(n, 1usize)!, null)!;
     }
     for i in 0usize..n.children.len_usize() {
@@ -107,7 +107,7 @@ test range_record_preserves_refcell_selectors_and_rejects_bad_endpoints {
         let .spec_op(.cell { range: range?, ... }) = view else { continue; }
         let selector = luna_body_ir.BodyExprView<.body = body.ref> { id: range }
         let .aggregate(.record { fields, ... }) = selector else { std.panic.panic("selector"); }
-        std.panic.assert_eq(fields.len, 2u32);
+        std.panic.assert_eq(fields.len(), 2u32);
         found = true;
     }
     std.panic.assert(found);

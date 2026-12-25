@@ -304,7 +304,7 @@ where
                         and not (tp matches .bound or .bound_large)
                 {
                     return false while pool.tag_of(prev) != tp;
-                    return false while pool.extra_slice(prev).len == 0u32
+                    return false while pool.extra_slice(prev).len() == 0u32
                         and not luna_pool.data_is_term(tp)
                         and pool.data_of(prev) != pool.data_of(p);
                 }

@@ -41,11 +41,11 @@ fn direct_referent(input: UnitInput, iface: DeclId, member: DeclId) -> bool {
     let body? = owner.body else { return false; }
     let block = h.node(body).unwrap();
     let .expr(root) = block.element else { return false; }
-    return false while h.expr_tag(root) != .block_expr or block.children.len != 1u32 or block.flags != 0u16;
+    return false while h.expr_tag(root) != .block_expr or block.children.len() != 1u32 or block.flags != 0u16;
     let tail = h.child(body, 0usize).unwrap();
     let row = h.node(tail).unwrap();
     let view? = row.view else { return false; }
-    return false while view.kind != .take_ref_cell or row.children.len != 1u32;
+    return false while view.kind != .take_ref_cell or row.children.len() != 1u32;
     let .expr(receiver) = h.element(h.child(tail, 0usize).unwrap()).unwrap() else { return false; }
     h.expr_tag(receiver) == .self_value
 }
@@ -130,7 +130,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
             -- REFINED shares the physical tag. Its predicate is part of
             -- the checked type and must never be erased by this view.
-            return item while fc.pool.extra_slice(item.core).len != 3u32
+            return item while fc.pool.extra_slice(item.core).len() != 3u32
                 or fc.pool.extra_word(item.core, 1usize) != TermId.ty_reachability.raw_u32();
             let base = TermId.from_raw(fc.pool.extra_word(item.core, 0usize)?)?;
             item = self.component(item, base);
@@ -272,7 +272,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         if
             fc.pool.tag_of(target.core) == RawTermTag.refinement
-                and fc.pool.extra_slice(target.core).len == 2u32
+                and fc.pool.extra_slice(target.core).len() == 2u32
         {
             return false while fc.pool.callback_predicate(target.core).is_some();
             let base =
@@ -487,7 +487,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         let head = fc.pool.tag_of(target.core);
-        if head == RawTermTag.refinement and fc.pool.extra_slice(target.core).len == 2u32 {
+        if head == RawTermTag.refinement and fc.pool.extra_slice(target.core).len() == 2u32 {
             return self.refine_value(n, e, target);
         }
 
@@ -535,7 +535,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
             let inner = self.coerce(n, e, child)!;
 
-            if carrier_head == RawTermTag.refinement and fc.pool.extra_slice(carrier.core).len == 2u32 {
+            if carrier_head == RawTermTag.refinement and fc.pool.extra_slice(carrier.core).len() == 2u32 {
                 return self.refine_value(n, e, target);
             }
 

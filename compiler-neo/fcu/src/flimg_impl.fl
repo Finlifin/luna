@@ -68,12 +68,12 @@ fn encode_impls(index: *FrozenImplIndex, source: TermPlan) -> !FlimgErr Tuple<Te
         slab.word(e.priority);
         slab.word(e.precision);
         slab.word(e.params);
-        slab.word(e.args.start);
-        slab.word(e.args.len);
-        slab.word(e.assoc_types.start);
-        slab.word(e.assoc_types.len);
-        slab.word(e.constraints.start);
-        slab.word(e.constraints.len);
+        slab.word(e.args.start());
+        slab.word(e.args.len());
+        slab.word(e.assoc_types.start());
+        slab.word(e.assoc_types.len());
+        slab.word(e.constraints.start());
+        slab.word(e.constraints.len());
         slab
             .word(
                 e.name match {

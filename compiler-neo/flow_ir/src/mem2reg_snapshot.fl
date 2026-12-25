@@ -971,7 +971,7 @@ where
             hot.op = .mem_load;
         }
         let fresh = graph.try_push_extra_words(words.as_slice())!;
-        hot.data = pack2(fresh.start, fresh.len);
+        hot.data = pack2(fresh.start(), fresh.len());
         graph.try_update_hot_row(id, hot)!;
     }
     redirected

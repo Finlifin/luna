@@ -275,7 +275,7 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
     ^attrs.compilation.inline_always
     fn extra_slice(*self, id: TermId) -> ExtraSlice {
         let e = self.entry_at(id).unwrap();
-        if e.len == 0u32 { ExtraSlice.EMPTY } else { ExtraSlice { start: e.data, len: e.len } }
+        if e.len == 0u32 { ExtraSlice.EMPTY } else { ExtraSlice.new(e.data, e.len).unwrap() }
     }
 
     ^attrs.compilation.inline_always

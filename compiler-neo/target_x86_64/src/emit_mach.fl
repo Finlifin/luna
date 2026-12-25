@@ -352,7 +352,7 @@ where
 {
     return null while bi == 0usize;
     let row = func.blocks.get(bi).unwrap();
-    return null while row.insts.len != 1u32 or row.is_loop_header or row.align_bytes > 1u8;
+    return null while row.insts.len() != 1u32 or row.is_loop_header or row.align_bytes > 1u8;
     let block = MachBlockId.from_index(bi).unwrap();
     let end = func.block_inst_slice(block)[0usize].*;
     let term = func.inst_row(end).unwrap();

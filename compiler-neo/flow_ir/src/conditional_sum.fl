@@ -79,8 +79,8 @@ where A :- Allocator, quote alloc: lift *A
         or row.flags.is_volatile or row.flags.has_dialect_ext or out.len() == 0usize
         or out[out.len() - 1usize].* != owner.raw_u32();
     let pkt? = graph.decode_packet(owner) else { return false; }
-    return false while pkt.val_in.len != 1u32 or pkt.val_out_tys.len != 1u32
-        or pkt.aux.len != 4u32 or graph.packet_aux(pkt, 0usize) != 1u32;
+    return false while pkt.val_in.len() != 1u32 or pkt.val_out_tys.len() != 1u32
+        or pkt.aux.len() != 4u32 or graph.packet_aux(pkt, 0usize) != 1u32;
     let input = graph.packet_val_in(pkt, 0usize).unwrap();
     return false while input.is_region_arg();
     let src = graph.hot_row(FlowNodeId.from_index(input.slot_index()).unwrap()).unwrap();
@@ -98,7 +98,7 @@ where A :- Allocator, quote alloc: lift *A
         let arm = if i == 0usize { yes } else { no }
         return false while not identity_ports(graph, pkt, owner, parent, arm);
         let side = graph.region_row(arm).unwrap();
-        return false while not side.args.is_empty() or side.results.len != 1u32 or side.nodes.len != 1u32;
+        return false while not side.args.is_empty() or side.results.len() != 1u32 or side.nodes.len() != 1u32;
         let id = FlowNodeId.new(graph.extra_word(side.nodes.start_usize()).unwrap()).unwrap();
         let k = graph.hot_row(id).unwrap();
         return false while k.op != .const_int or k.flags != FlowNodeFlags.PURE_INLINE
@@ -148,10 +148,10 @@ where A :- Allocator, quote alloc: lift *A
     return false while body.kind != .theta;
     let t = graph.region_row(yes).unwrap();
     let e = graph.region_row(no).unwrap();
-    return false while not t.args.is_empty() or not e.args.is_empty() or t.results.len != 1u32 or e.results.len != 1u32;
+    return false while not t.args.is_empty() or not e.args.is_empty() or t.results.len() != 1u32 or e.results.len() != 1u32;
     let positive = e.nodes.is_empty();
     let (active, idle, owner) = if positive { (t, e, yes) } else { (e, t, no) }
-    return false while active.nodes.len != 2u32 or not idle.nodes.is_empty();
+    return false while active.nodes.len() != 2u32 or not idle.nodes.is_empty();
     let constant = FlowNodeId.new(graph.extra_word(active.nodes.start_usize()).unwrap()).unwrap();
     let update = FlowNodeId.new(graph.extra_word(active.nodes.start_usize() + 1usize).unwrap()).unwrap();
     let amount = FlowValId.out_at(constant.raw_u32()).unwrap();
@@ -173,7 +173,7 @@ where A :- Allocator, quote alloc: lift *A
         or graph.env_of(branch) != graph.env_of(update)
         or graph.extra_word(active.results.start_usize()) != output.raw_u32();
     let pkt? = graph.decode_packet(update) else { return false; }
-    return false while pkt.val_in.len != 2u32 or pkt.val_out_tys.len != 1u32 or pkt.aux.len != 2u32
+    return false while pkt.val_in.len() != 2u32 or pkt.val_out_tys.len() != 1u32 or pkt.aux.len() != 2u32
         or not pkt.state_in.is_empty() or not pkt.state_out.is_empty()
         or graph.packet_val_in(pkt, 0usize) != acc or graph.packet_val_in(pkt, 1usize) != amount
         or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.int_add.code()
@@ -236,7 +236,7 @@ where A :- Allocator, quote alloc: lift *A
             continue while row.op != .gamma_branch or row.flags.is_dead or row.flags.is_volatile
                 or row.region != parent or row.flags.has_dialect_ext;
             let pkt? = graph.decode_packet(id) else { continue; }
-            continue while pkt.val_in.len != 1u32 or pkt.val_out_tys.len != 1u32 or pkt.aux.len != 2u32;
+            continue while pkt.val_in.len() != 1u32 or pkt.val_out_tys.len() != 1u32 or pkt.aux.len() != 2u32;
             let cond = graph.packet_val_in(pkt, 0usize).unwrap();
             continue while cond.raw_u32() == latch;
             let yes? = FlowRegionId.new(graph.packet_aux(pkt, 0usize).unwrap()) else { continue; }

@@ -533,7 +533,7 @@ where
 
                         let param = params_of.get(vi).unwrap() == bi;
                         continue while not param and def_block.get(vi).unwrap() == bid;
-                        let before = out.checked_add(blk.insts.len).unwrap_or(INF_DIST);
+                        let before = out.checked_add(blk.insts.len()).unwrap_or(INF_DIST);
                         continue while before >= INF_DIST;
                         if in_ep.get(vi).unwrap() == epoch {
                             let iidx = in_idx.get(vi).unwrap().as(usize);

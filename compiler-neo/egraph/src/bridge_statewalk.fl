@@ -1424,7 +1424,7 @@ where
         let rid = region_order[ro_idx].*;
         let rrow = graph.region_row(rid).ok_or(EGraphErr.InvalidNodeId)!;
         stats.regions_visited += 1u32;
-        continue while rrow.nodes.len == 0u32;
+        continue while rrow.nodes.len() == 0u32;
 
         var eg = SlottedEGraph<.A = A, .allocator = alloc>.new();
         var db = EgglogRelDb<.A = A, .allocator = alloc>.new();

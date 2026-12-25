@@ -163,7 +163,7 @@ impl:values Lower {
             .load(key) => key.raw_u32(),
             .store { capture, value: _ } => capture.raw_u32(),
         }
-        return error IirVerifyErr.InvalidControlTarget while slot >= list.len / 4u32;
+        return error IirVerifyErr.InvalidControlTarget while slot >= list.len() / 4u32;
         let n = self.read(list.start_usize() + slot.as(usize) * 4usize)!;
         let local = LocalIdx.new(n).ok_or(IirVerifyErr.InvalidControlTarget)!;
         c match {
@@ -428,7 +428,7 @@ impl:values Lower {
                 var p = Packet.new();
                 p.word(local.raw_u32());
                 p.ty(self.specialize(storage)!);
-                p.word(fields.len / 2u32);
+                p.word(fields.len() / 2u32);
                 self.fields(p.ref, fields)!;
                 p.word(start);
                 p.word(end);
@@ -440,7 +440,7 @@ impl:values Lower {
                 var p = Packet.new();
                 p.word(local.raw_u32());
                 p.ty(self.specialize(storage)!);
-                p.word(fields.len / 2u32);
+                p.word(fields.len() / 2u32);
                 self.fields(p.ref, fields)!;
                 self.selections(p.ref, selections)!;
                 p.push(self.visit(value)!);

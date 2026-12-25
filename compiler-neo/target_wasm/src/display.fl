@@ -80,7 +80,7 @@ where
         let ft = module.type_at(i).unwrap();
         let hdr = std.fmt.format("\n  (type (id {}) (func", i);
         output.write_str(hdr.as_str())!;
-        if ft.params.len > 0u32 {
+        if ft.params.len() > 0u32 {
             output.write_str(" (param")!;
             for j in ft.params.start_usize()..ft.params.end_usize() {
                 output.write_str(" ")!;
@@ -88,7 +88,7 @@ where
             }
             output.write_str(")")!;
         }
-        if ft.results.len > 0u32 {
+        if ft.results.len() > 0u32 {
             output.write_str(" (result")!;
             for j in ft.results.start_usize()..ft.results.end_usize() {
                 output.write_str(" ")!;

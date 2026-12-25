@@ -4096,10 +4096,10 @@ where
         source: MachBlockId,
     ) -> ![AllocErr, X86CodegenErr] bool {
         let src = self.func.blocks.get(source.index()).unwrap();
-        return false while src.succs.len != 1u32 or src.insts.is_empty() or source == header;
+        return false while src.succs.len() != 1u32 or src.insts.is_empty() or source == header;
         let join = self.func.block_succ_slice(source)[0usize].*;
         var dst = self.func.blocks.get(join.index()).unwrap();
-        return false while join == header or dst.preds.len != 2u32 or dst.is_loop_header;
+        return false while join == header or dst.preds.len() != 2u32 or dst.is_loop_header;
         let pred = self.func.block_pred_slice(join);
         return false while pred[0usize].* != source or pred[1usize].* == source;
         let other = pred[1usize].*;
@@ -4127,7 +4127,7 @@ where
         self.func.block_insts.set(end, jump);
         self.func.block_succs.set(src.succs.start_usize(), header);
         self.func.block_preds.set(dst.preds.start_usize(), other);
-        dst.preds.len = 1u32;
+        dst.preds = dst.preds.shrink_len(1u32);
         self.func.blocks.set(join.index(), dst);
         true
     }

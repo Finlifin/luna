@@ -43,8 +43,7 @@ pub pure fn pack_flags24(flags: u8, code: u24, high: u32) -> u64 {
 }
 
 fn room(start: usize, count: usize) -> !BodyErr ExtraSlice {
-    return error BodyErr.IndexOverflow while start > u32.MAX.as(usize) or count > u32.MAX.as(usize) - start;
-    ExtraSlice { start: start.as(u32), len: count.as(u32) }
+    ExtraSlice.from_range(start, count).ok_or(BodyErr.IndexOverflow)
 }
 
 pub struct BodyIrBuilder
@@ -210,7 +209,7 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         return error BodyErr.InvalidDelivery while not self.valid_source(delivery);
         let range = room(self.body.deliveries.len(), 1usize)!;
         self.body.deliveries.push(delivery)!;
-        range.start
+        range.start()
     }
 
     pub fn push_witness(*self, record: BodyWitnessRecord) -> !DecideAllocErr(alloc) !BodyErr WitnessIdx
@@ -224,7 +223,7 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     {
         let args = record.impl_subst;
         return error BodyErr.InvalidWitness while args.end_usize() > self.body.extra.len()
-            or args.len % 2u32 != 0u32
+            or args.len() % 2u32 != 0u32
             or record.env_deliveries.end_usize() > self.body.deliveries.len();
         let slot = WitnessIdx.from_index(self.body.witnesses.len()).ok_or(BodyErr.IndexOverflow)!;
         self.body.witnesses.push(record)!;

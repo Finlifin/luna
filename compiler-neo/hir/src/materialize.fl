@@ -69,7 +69,7 @@ where
             .expr_ty_fn if self.normal_form(frame.node) => HirExprTag.ty_nf_fn,
             _ => expression_kind(frame.tag),
         }
-        let data = (node.children.len'bitvec ++ node.children.start'bitvec).as(u64);
+        let data = (node.children.len()'bitvec ++ node.children.start()'bitvec).as(u64);
         (tag, data)
     }
 
@@ -81,7 +81,7 @@ where
 
     fn add_pattern(*self, kind: HirPatTag, node: HirNode) -> !AllocErr HirElement {
         let pat? = HirPatId.new(self.hir.*.pats.len().as(u32)) else { return error AllocErr.OutOfMemory; }
-        let data = (node.children.len'bitvec ++ node.children.start'bitvec).as(u64);
+        let data = (node.children.len()'bitvec ++ node.children.start()'bitvec).as(u64);
         self.hir.*.pats.try_push(HirPatRow { tag: kind, data: data })!;
         self.hir.*.pat_spans.try_push(node.span)!;
         HirElement.pattern(pat)

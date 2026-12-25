@@ -247,7 +247,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    try_encode_uleb32<.A = A, .alloc = alloc>(out, slice.len)!;
+    try_encode_uleb32<.A = A, .alloc = alloc>(out, slice.len())!;
     let start = slice.start_usize();
     let end = slice.end_usize();
     out.try_reserve(end - start)!;
@@ -545,7 +545,7 @@ where
                 and system(),
     {
         let ft? = self.types.get(type_id.index()) else { return error WasmErr.InvalidTypeIndex; }
-        return error WasmErr.SignatureMismatch while body.param_count != ft.params.len;
+        return error WasmErr.SignatureMismatch while body.param_count != ft.params.len();
         return error WasmErr.InvalidControlNesting while body.control_depth() != 0u32;
         let total_idx = self.total_func_count();
         let func_id? = WasmFuncId.from_index(total_idx) else { return error WasmErr.ModuleTooLarge; }
@@ -857,11 +857,11 @@ where
         for i in 0usize..self.types.len() {
             let ft = self.types.get(i).unwrap();
             payload.try_push(0x60u8)!; -- functype tag
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload, ft.params.len)!;
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, ft.params.len())!;
             for j in ft.params.start_usize()..ft.params.end_usize() {
                 payload.try_push(self.val_types.get(j).unwrap().code())!;
             }
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload, ft.results.len)!;
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, ft.results.len())!;
             for j in ft.results.start_usize()..ft.results.end_usize() {
                 payload.try_push(self.val_types.get(j).unwrap().code())!;
             }
@@ -1043,7 +1043,7 @@ where
                     payload.try_push(OP_END)!;
                     payload.try_push(0x00u8)!; -- elemkind = funcref
                 }
-                try_encode_uleb32<.A = A, .alloc = alloc>(payload, elem.funcs.len)!;
+                try_encode_uleb32<.A = A, .alloc = alloc>(payload, elem.funcs.len())!;
                 for j in elem.funcs.start_usize()..elem.funcs.end_usize() {
                     try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.elem_funcs.get(j).unwrap())!;
                 }
@@ -1081,7 +1081,7 @@ where
                 payload.try_push(OP_I32_CONST)!;
                 try_encode_sleb32<.A = A, .alloc = alloc>(payload, seg.offset_i32)!;
                 payload.try_push(OP_END)!;
-                try_encode_uleb32<.A = A, .alloc = alloc>(payload, seg.bytes.len)!;
+                try_encode_uleb32<.A = A, .alloc = alloc>(payload, seg.bytes.len())!;
                 let s = seg.bytes.start_usize();
                 let e = seg.bytes.end_usize();
                 payload.try_reserve(e - s)!;

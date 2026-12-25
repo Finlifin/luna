@@ -53,7 +53,7 @@ fn binding(fc: *Fcu, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
     let .expr(e)? = h.element(call) else { return null; }
     if h.expr_tag(e) == .block_expr {
         let block = h.node(call)?;
-        return null while block.children.len != 1u32 or block.flags != 0u16;
+        return null while block.children.len() != 1u32 or block.flags != 0u16;
         call = h.child(call, 0usize)?;
     }
     let .expr(expr)? = h.element(call) else { return null; }

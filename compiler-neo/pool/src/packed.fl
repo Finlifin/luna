@@ -55,7 +55,8 @@ impl:packed_layout PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Alloca
         }
         return error LayoutErr.LayoutOverflow while offsets.len() > u32.MAX.as(usize) - self.offsets.len();
         var result = self.bitvec(width)!;
-        result.fields = ExtraSlice { start: self.offsets.len().as(u32), len: fields.len().as(u32) }
+        result.fields =
+            ExtraSlice.from_range(self.offsets.len(), fields.len()).ok_or(LayoutErr.LayoutOverflow)!;
         self.offsets.try_extend_from_slice(offsets.as_slice())!;
         let _ = self.widths.try_insert(id, width)!;
         result

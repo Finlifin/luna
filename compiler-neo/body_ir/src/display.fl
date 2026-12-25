@@ -101,7 +101,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn interval(*self, label: str, r: ExtraSlice) -> !DecideAllocErr(alloc) void {
-        format_into(self.line, " ({} {} {})", label, r.start, r.len)
+        format_into(self.line, " ({} {} {})", label, r.start(), r.len())
     }
 
     fn header(*self) -> !DecideAllocErr(alloc) void {
@@ -425,7 +425,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             if expr_tags.get(i).unwrap() is tag_code? do {
                 format_into(self.line, " (tag {})", tag_code)!;
             }
-            format_into(self.line, ") (span {} {}) (data {} {})", span.rel_start, span.rel_len, lo, hi)!;
+            format_into(self.line, ") (span {} {}) (data {} {})", span.rel_start(), span.rel_len(), lo, hi)!;
             self.edges(op, lo, hi)!;
             self.flush()!;
         }
@@ -439,7 +439,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let op = self.body.*.patterns.hot.col_get(.op, i).unwrap();
             let data = self.body.*.patterns.hot.col_get(.data, i).unwrap();
             let span = self.body.*.patterns.spans.get(i).unwrap();
-            format_into(self.line, "({} {} (span {} {})", op.name(), i, span.rel_start, span.rel_len)!;
+            format_into(self.line, "({} {} (span {} {})", op.name(), i, span.rel_start(), span.rel_len())!;
 
             let lo = self.number(data'bitvec[0..32].as(u32), wire.pat_direct(op))!;
             let kind: Word = if op == RawPatOp.error_result { .term } else { .raw }

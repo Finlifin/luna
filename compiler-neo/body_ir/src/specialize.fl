@@ -33,7 +33,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or a.kind != b.kind
             or a.domain != b.domain
             or a.witness != b.witness
-            or a.path.len != b.path.len;
+            or a.path.len() != b.path.len();
         if a.kind == DecisionKind.test_literal {
             let p? = a.pattern else { return false; }
             let q? = b.pattern else { return false; }
@@ -184,7 +184,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                         kind: .switch_tag,
                         path: column.path,
                         pattern: column.pattern,
-                        value: pack2(table.start, table.len),
+                        value: pack2(table.start(), table.len()),
                         no: fallback,
                         witness: column.witness,
                     },

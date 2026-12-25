@@ -25,6 +25,13 @@ test option_case_zero_overhead_niches {
     std.panic.assert_eq(Type.size_of(?OpenInstanceId), 4usize);
     std.panic.assert_eq(Type.size_of(DiagSpan), 16usize);
     std.panic.assert_eq(Type.size_of(?DiagSpan), 16usize);
+    std.panic.assert(Type.has_niche(DiagSpan));
+    std.panic.assert_eq(Type.size_of(ExtraSlice), 8usize);
+    std.panic.assert_eq(Type.size_of(?ExtraSlice), 8usize);
+    std.panic.assert(Type.has_niche(ExtraSlice));
+    std.panic.assert_eq(Type.size_of(ItemRelSpan), 8usize);
+    std.panic.assert_eq(Type.size_of(?ItemRelSpan), 8usize);
+    std.panic.assert(Type.has_niche(ItemRelSpan));
     std.panic.assert(DeclId.new(u32.MAX) matches null);
     std.panic.assert(PackageId.new(u16.MAX) matches null);
 
@@ -37,6 +44,60 @@ test option_case_zero_overhead_niches {
     std.panic.assert_eq(unwrapped.start, 12u32);
     std.panic.assert_eq(unwrapped.end(), 17u32);
     std.panic.assert(unwrapped.expansion.is_none());
+
+    -- ExtraSlice OptionCase niche roundtrips: EMPTY, boundary edges, overflow rejection, and null.
+    let none_extra: ?ExtraSlice = null;
+    std.panic.assert(none_extra.is_none());
+    let empty_extra: ?ExtraSlice = ExtraSlice.EMPTY;
+    std.panic.assert(empty_extra.is_some());
+    let empty_val = empty_extra.unwrap();
+    std.panic.assert_eq(empty_val.start(), 0u32);
+    std.panic.assert_eq(empty_val.len(), 0u32);
+    std.panic.assert(empty_val.is_empty());
+
+    let max_start_extra: ?ExtraSlice = ExtraSlice.new(u32.MAX, 0u32);
+    std.panic.assert(max_start_extra.is_some());
+    std.panic.assert_eq(max_start_extra.unwrap().start(), u32.MAX);
+    std.panic.assert_eq(max_start_extra.unwrap().len(), 0u32);
+
+    let max_len_extra: ?ExtraSlice = ExtraSlice.new(0u32, u32.MAX);
+    std.panic.assert(max_len_extra.is_some());
+    std.panic.assert_eq(max_len_extra.unwrap().start(), 0u32);
+    std.panic.assert_eq(max_len_extra.unwrap().len(), u32.MAX);
+
+    std.panic.assert(ExtraSlice.new(u32.MAX, 1u32).is_none());
+    std.panic.assert(ExtraSlice.new(u32.MAX, u32.MAX).is_none());
+    std.panic.assert(ExtraSlice.from_range(0usize, u32.MAX.as(usize) + 1usize).is_none());
+
+    let normal_extra = ExtraSlice.new(10u32, 6u32).unwrap();
+    std.panic.assert_eq(normal_extra.shrink_len(3u32).len(), 3u32);
+    std.panic.assert_eq(normal_extra.shrink_len(20u32).len(), 6u32);
+    std.panic.assert_eq(normal_extra.with_len(4u32).unwrap().len(), 4u32);
+    std.panic.assert(normal_extra.with_len(u32.MAX).is_none());
+
+    -- ItemRelSpan OptionCase niche roundtrips: synthetic, direct, expansion, invalid raw, and null.
+    let none_rel: ?ItemRelSpan = null;
+    std.panic.assert(none_rel.is_none());
+    let synth_rel: ?ItemRelSpan = ItemRelSpan.SYNTHETIC;
+    std.panic.assert(synth_rel.is_some());
+    std.panic.assert_eq(synth_rel.unwrap().rel_start(), 0u32);
+    std.panic.assert_eq(synth_rel.unwrap().rel_len(), 0u32);
+
+    let direct_rel: ?ItemRelSpan = ItemRelSpan.direct(12u32, u32.MAX);
+    std.panic.assert(direct_rel.is_some());
+    std.panic.assert_eq(direct_rel.unwrap().rel_start(), 12u32);
+    std.panic.assert_eq(direct_rel.unwrap().rel_len(), u32.MAX);
+    std.panic.assert(not direct_rel.unwrap().is_expansion());
+
+    let exp_id = ExpansionId.new(0x7FFF_FFFFu32).unwrap();
+    let exp_rel: ?ItemRelSpan = ItemRelSpan.from_expansion(exp_id);
+    std.panic.assert(exp_rel.is_some());
+    std.panic.assert(exp_rel.unwrap().is_expansion());
+    std.panic.assert_eq(exp_rel.unwrap().expansion_id(), exp_id);
+    std.panic.assert_eq(ItemRelSpan.from_raw(u32.MAX, exp_id.raw_u32()), exp_rel);
+    std.panic.assert(ItemRelSpan.direct(u32.MAX, 0u32).is_none());
+    std.panic.assert(ItemRelSpan.from_raw(u32.MAX, 0x8000_0000u32).is_none());
+    std.panic.assert(ItemRelSpan.from_raw(u32.MAX, u32.MAX).is_none());
 }
 
 test packed_layouts_and_disk_handle {

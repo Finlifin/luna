@@ -40,7 +40,7 @@ fn from_fact(b: *Binder, fact: HirNodeId, ty: TermId, symbol: ?SymId) -> !ElabEr
         return Evidence.known(known);
     }
 
-    return null while tag != .call or node.children.len != 2u32;
+    return null while tag != .call or node.children.len() != 2u32;
     let op = b.child(fact, 0usize)!;
     let .test_type(axis)? = type_members.resolve(b, op)! else { return null; }
     return null while axis != type_members.PRODUCT;
@@ -80,7 +80,7 @@ fn result_category(b: *Binder, ty: TermId) -> !ElabErr ?Evidence {
             let fact = producer.ref.child(edge, j)!;
             let node = h.node(fact).unwrap();
             let .expr(k) = node.element else { continue; }
-            continue while h.expr_tag(k) != .call or node.children.len != 2u32;
+            continue while h.expr_tag(k) != .call or node.children.len() != 2u32;
             let operand = h.node(producer.ref.child(fact, 1usize)!).unwrap();
             let .expr(arg) = operand.element else { continue; }
             continue while h.expr_tag(arg) != .path or operand.name != name;
@@ -134,7 +134,7 @@ fn applicable(b: *Binder, proven: Evidence, candidate: TermId) -> bool {
 
     -- A constructor-only fact cannot justify an argument specialization.
     let words = fc.pool.extra_slice(candidate);
-    return false while words.len < 2u32;
+    return false while words.len() < 2u32;
 
     var bound = Vec<TermId>.new();
     for i in 2usize..words.len_usize() {
@@ -184,7 +184,7 @@ fn lookup(b: *Binder, receiver: TermId, key: SymId, view: bool, .symbol: ?SymId 
             continue while not (row.item_tag matches .fn_def or .fn_decl);
             continue while not (if view { row.modifiers.is_spec } else { row.modifiers.is_comptime });
             let local? = row.lexical_parent else { continue; }
-            let id = DeclId.new(range.start + j.as(u32)).unwrap();
+            let id = DeclId.new(range.start() + j.as(u32)).unwrap();
             let source? = input.for_decl(id) else { continue; }
             let parent? = source.relocate(local) else { continue; }
             let item? = source.owner(parent) else { continue; }

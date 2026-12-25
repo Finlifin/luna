@@ -210,8 +210,8 @@ where
         DiagSpan
             .new(
                 file,
-                self.origin.*.saturating_add(span.rel_start),
-                span.rel_len,
+                self.origin.*.saturating_add(span.rel_start()),
+                span.rel_len(),
                 .expansion = span.expansion_id(),
             )
     }

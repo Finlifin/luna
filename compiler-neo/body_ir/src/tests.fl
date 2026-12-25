@@ -191,8 +191,8 @@ test transactions_restore_all_rows {
     let plans = [RuntimeDelivery { target_hole: 0u16, source: .from_env_param(0u16) }];
     let slot = b.install_witness(implementation(), subst.as_slice(), plans.as_slice()).unwrap();
     let record = b.body.witness_of(slot).unwrap();
-    std.panic.assert_eq(record.impl_subst.len, 4u32);
-    std.panic.assert_eq(record.env_deliveries.len, 1u32);
+    std.panic.assert_eq(record.impl_subst.len(), 4u32);
+    std.panic.assert_eq(record.env_deliveries.len(), 1u32);
     let args = [reads, value];
     let call = b.call_witness(slot, args.as_slice(), num()).unwrap();
     let ptr = b.body.ref;
@@ -201,7 +201,7 @@ test transactions_restore_all_rows {
         .panic
         .assert(
             witness_view match {
-                .call_witness(call) => call.witness == slot and call.arguments.len == 2u32,
+                .call_witness(call) => call.witness == slot and call.arguments.len() == 2u32,
                 _ => false,
             },
         );
@@ -228,7 +228,7 @@ test transactions_restore_all_rows {
     let plan_id = b.compile_match(num(), arms.as_slice()).unwrap();
     let plan = b.body.plan_of(plan_id).unwrap();
     std.panic.assert(plan.is_exhaustive);
-    std.panic.assert_eq(b.body.decisions.get(plan.root_decision.as(usize)).unwrap().path.len, 1u32);
+    std.panic.assert_eq(b.body.decisions.get(plan.root_decision.as(usize)).unwrap().path.len(), 1u32);
     var invalid = plan;
     invalid.root_decision = u32.MAX;
     std.panic.assert(not b.body.validate_plan(invalid));
@@ -513,8 +513,8 @@ test typed_packets_validate_ids_and_relocate_cold_references {
                                 and operation == owner()
                                 and operation_arguments == 0u32
                                 and signature == open_ty()
-                                and arguments.start == 5u32
-                                and arguments.len == 1u32,
+                                and arguments.start() == 5u32
+                                and arguments.len() == 1u32,
                         _ => false,
                     },
                 _ => false,
@@ -814,7 +814,7 @@ test hot_and_frozen_views_decode_typed_packets {
                             arguments,
                         } =>
                             callee == closure
-                                and arguments.len == 1u32
+                                and arguments.len() == 1u32
                                 and body.extra_slice()[arguments.start_usize()].* == x.raw_u32(),
                         _ => false,
                     },
@@ -826,7 +826,7 @@ test hot_and_frozen_views_decode_typed_packets {
         .panic
         .assert(
             fnval match {
-                .closure(v) => v.body == branch and v.parameters.len == 1u32 and v.captures.is_empty(),
+                .closure(v) => v.body == branch and v.parameters.len() == 1u32 and v.captures.is_empty(),
                 _ => false,
             },
         );
@@ -839,7 +839,7 @@ test hot_and_frozen_views_decode_typed_packets {
                     v,
                 ) =>
                     v match {
-                        .sequence { op, items } => op == RawOp.array and items.len == 2u32,
+                        .sequence { op, items } => op == RawOp.array and items.len() == 2u32,
                         _ => false,
                     },
                 _ => false,
@@ -866,7 +866,7 @@ test hot_and_frozen_views_decode_typed_packets {
                                 and allowed_index == 1u32
                                 and operation == owner()
                                 and signature == open_ty()
-                                and arguments.len == 1u32,
+                                and arguments.len() == 1u32,
                         _ => false,
                     },
                 _ => false,
@@ -1055,7 +1055,7 @@ test trait_test_relocates_interface_subject_and_arguments {
     }
     std.panic.assert_eq(found, iface);
     std.panic.assert_eq(subject, open_ty());
-    std.panic.assert_eq(arguments.len, 1u32);
+    std.panic.assert_eq(arguments.len(), 1u32);
     var sink = Words { words: Vec<u32>.new() }
     body.write_words(sink.ref).unwrap();
     let words = sink.words.as_slice();
@@ -1195,7 +1195,7 @@ test postcondition_slots_are_checked_rolled_back_and_persisted {
     var out = Words { words: Vec<u32>.new() }
     b.body.write_words(out.ref).unwrap();
     std.panic.assert_eq(out.words.get(25usize).unwrap(), slot.raw_u32() + 1u32);
-    std.panic.assert_eq(out.words.get(26usize).unwrap(), c.entry_snapshots.start);
+    std.panic.assert_eq(out.words.get(26usize).unwrap(), c.entry_snapshots.start());
     std.panic.assert_eq(out.words.get(27usize).unwrap(), 1u32);
     b.rollback(mark);
     std.panic.assert_eq(b.body.contracts, BodyContracts.EMPTY);

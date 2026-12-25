@@ -85,8 +85,8 @@ fn same_head(a: *FileHir, x: HirNodeId, b: *FileHir, y: HirNodeId, depth: u32) -
                 let my? = b.expr_raw_data(ey) else { return false; }
                 return mx == my;
             }
-            return false while u.name != v.name or u.token != v.token or u.children.len != v.children.len;
-            if u.children.len == 0u32 {
+            return false while u.name != v.name or u.token != v.token or u.children.len() != v.children.len();
+            if u.children.len() == 0u32 {
                 let leaf = kx match {
                     .lit or .symbol or .null_val or .unit_val or .ty_self or .wildcard => true,
                     .path => u.name.is_some(),
@@ -99,8 +99,8 @@ fn same_head(a: *FileHir, x: HirNodeId, b: *FileHir, y: HirNodeId, depth: u32) -
             return false while cx != cy
                 or u.name != v.name
                 or u.token != v.token
-                or u.children.len != v.children.len
-                or u.children.len == 0u32;
+                or u.children.len() != v.children.len()
+                or u.children.len() == 0u32;
         },
         _ => return false,
     }

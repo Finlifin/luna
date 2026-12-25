@@ -50,7 +50,7 @@ struct StrSwitchEntry {
 derive Clone, Copy for StrSwitchEntry;
 
 fn decision_paths_equal(u: *IirUnit, a: ExtraSlice, b: ExtraSlice) -> bool {
-    return false while a.len != b.len;
+    return false while a.len() != b.len();
     let extra = u.extra_slice();
     for i in 0usize..a.len_usize() {
         return false while extra.get(a.start_usize() + i) != extra.get(b.start_usize() + i);
@@ -567,9 +567,9 @@ impl:loops FlowLowerer {
         let count = targets.len_usize() / 2usize;
         return null while count < 4usize or count > 8usize;
         let decl? = nominal_decl_for_term(self.fc.*, self.info.*, term) else { return null; }
-        return null while decl.kind != .enumeration or decl.fields.len.as(usize) != count;
+        return null while decl.kind != .enumeration or decl.fields.len().as(usize) != count;
         let repr? = decl.encoding else { return null; }
-        let code? = self.prefix_chain(repr, decl.fields.len) else { return null; }
+        let code? = self.prefix_chain(repr, decl.fields.len()) else { return null; }
         for i in 0usize..count {
             let edge? = self.unit.*.tag_target(targets, i) else { return null; }
             return null while edge.tag != i.as(u32);

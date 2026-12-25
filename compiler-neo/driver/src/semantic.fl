@@ -246,8 +246,8 @@ fn publish_upstream_cache(
         luna_elab.prepare_literals(up_fc.ref, input);
         ranges.push(range);
 
-        if range.len > 0u32 {
-            let start_decl = DeclId.new(range.start).unwrap();
+        if range.len() > 0u32 {
+            let start_decl = DeclId.new(range.start()).unwrap();
             let f = up_files[i];
             deferred_sources
                 .push(
@@ -265,7 +265,7 @@ fn publish_upstream_cache(
                             kind: UP_PROTO_FILE_RANGE,
                             key: SymId.empty,
                             decl: start_decl,
-                            aux: range.len,
+                            aux: range.len(),
                         },
                     );
                 if file_has_deriver(up_fc.ref, f) {
@@ -286,7 +286,7 @@ fn publish_upstream_cache(
                             kind: UP_PROTO_DERIVED_RANGE,
                             key: SymId.empty,
                             decl: start_decl,
-                            aux: range.len,
+                            aux: range.len(),
                         },
                     );
             }
@@ -386,7 +386,7 @@ fn publish_upstream_cache(
     var template_words = Vec<u32>.new();
     for i in 0usize..up_files.len() {
         let range = ranges.get(i).unwrap();
-        continue while range.len == 0u32;
+        continue while range.len() == 0u32;
         let at = template_words.len();
         template_words.push(0u32);
         luna_hir.append_hir_words(up_files[i], template_words.ref);
@@ -1260,7 +1260,7 @@ fn compile_resolved(
             ingest_file(fc, files[i])
         }
 
-        cursor += range.len;
+        cursor += range.len();
         let input = UnitInput.new(files[i], range).unwrap();
         link_owners(input, links.ref)!;
         luna_elab.prepare_literals(fc, input);

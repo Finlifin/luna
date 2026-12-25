@@ -597,7 +597,7 @@ where
     let body? = owner.body else { return; }
     var obj = body;
     if expr_tag_of(h, body) == .block_expr {
-        return while h.node(body).unwrap().children.len != 1u32;
+        return while h.node(body).unwrap().children.len() != 1u32;
         obj = h.child(body, 0usize).unwrap();
     }
     return while expr_tag_of(h, obj) != .object_expr;

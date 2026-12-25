@@ -987,7 +987,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A,
             or purity_rank(hot.flags.purity()) < 4u8;
         let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
         continue while not pkt.state_in.is_empty() or not pkt.state_out.is_empty()
-            or pkt.val_in.len != 1u32 or not graph.packet_val_in(pkt, 0usize).unwrap().is_region_arg();
+            or pkt.val_in.len() != 1u32 or not graph.packet_val_in(pkt, 0usize).unwrap().is_region_arg();
         loads.try_push(id)!;
     }
     return while loads.is_empty();

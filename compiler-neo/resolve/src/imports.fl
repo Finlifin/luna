@@ -79,7 +79,7 @@ fn collect_import(
     let path? = ast.child(item, count - 1usize) else { return error ResolveErr.InvalidPath; }
     let anchor = path_anchor(ast, path)!;
     let item_span? = ast.rel_span(item) else { return error ResolveErr.InvalidPath; }
-    let origin = span.start.checked_sub(item_span.rel_start);
+    let origin = span.start.checked_sub(item_span.rel_start());
     var pending = Vec<PathPart>.new();
     pending.push(PathPart { node: path, prefix: Vec<SymId>.new(), sites: Vec<DiagSpan>.new() });
 

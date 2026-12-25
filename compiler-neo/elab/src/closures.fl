@@ -160,7 +160,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 kind = domains[i].*;
             }
 
-            if param.children.len != 0u32 {
+            if param.children.len() != 0u32 {
                 let given = self.local_type(self.child(param, 0usize)!)!;
                 return error ElabErr.TypeMismatch while kind.is_some() and kind != given;
                 kind = given;

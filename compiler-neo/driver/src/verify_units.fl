@@ -151,7 +151,7 @@ fn register(
             let body = unit.ref.body.body;
             var abstract_unit = UnitElab.new(id);
             var symbolic: ?*BodyIr = null;
-            if not methods.is_empty() and body.contracts.outcomes_exprs.len.* == 1u32 {
+            if not methods.is_empty() and body.contracts.outcomes_exprs.*.len() == 1u32 {
                 let replay = luna_elab
                     .elaborate_contract(pt, input, abstract_unit.ref, .abstract_scalars = true)# {
                     emit_diag(_) => {},
@@ -283,13 +283,13 @@ fn is_unranged_refcell(input: UnitInput, decl: DeclId) -> bool {
         let .expr(e) = row.element else { return false; }
         let tag? = h.expr_tag(e) else { return false; }
         if tag matches .block_expr or .return_expr {
-            return false while row.children.len != 1u32;
+            return false while row.children.len() != 1u32;
             let next? = h.child(id, 0usize) else { return false; }
             id = next;
             continue;
         }
         let view? = row.view else { return false; }
-        return tag == .take_view and view.kind == .take_ref_cell and row.children.len == 1u32;
+        return tag == .take_view and view.kind == .take_ref_cell and row.children.len() == 1u32;
     }
     false
 }

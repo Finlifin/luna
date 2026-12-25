@@ -173,7 +173,7 @@ where
         for idx in start..self.pending.len() {
             self.tree.extra.try_push(self.pending.get(idx).unwrap().raw_u32())!;
         }
-        (range.len'bitvec ++ range.start'bitvec).as(u64)
+        (range.len()'bitvec ++ range.start()'bitvec).as(u64)
     }
 
     fn finish(

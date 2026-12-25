@@ -270,8 +270,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 )
                 and system(),
     {
-        return error AllocErr.OutOfMemory while fields.len() > u32.MAX.as(usize) - self.members.len();
-        let range = ExtraSlice { start: self.members.len().as(u32), len: fields.len().as(u32) }
+        let range = ExtraSlice.from_range(self.members.len(), fields.len()).ok_or(AllocErr.OutOfMemory)!;
         self.members.try_reserve(fields.len())!;
         let def = Definition {
             kind: kind,
@@ -439,7 +438,8 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         }
 
         var result = scalar(pad(size, align)!, align, .niche = final_niche);
-        result.fields = ExtraSlice { start: self.offsets.len().as(u32), len: offsets.len().as(u32) }
+        result.fields =
+            ExtraSlice.from_range(self.offsets.len(), offsets.len()).ok_or(LayoutErr.LayoutOverflow)!;
         self.offsets.try_extend_from_slice(offsets.as_slice())!;
         result
     }
@@ -449,7 +449,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     fn vector_layout(*self, id: TermId) -> !LayoutErr TypeLayout {
         let p = self.pool.*;
         return error LayoutErr.UnsupportedIncompleteType while p.tag_of(id) != RawTermTag.normal_form_type
-            or p.extra_slice(id).len != 4u32
+            or p.extra_slice(id).len() != 4u32
             or p.extra_word(id, 1usize) != 2u32;
         let element = self.extra(id, 2usize)!;
         let count = self.extra(id, 3usize)!;

@@ -82,7 +82,7 @@ fn is_structural_product(unit: *Fcu, subject: TypeRef) -> bool {
 
 fn has_reach_bound(pool: *SemanticPool, t: TermId) -> bool =
     pool.tag_of(t) == RawTermTag.refinement
-        and pool.extra_slice(t).len == 3u32
+        and pool.extra_slice(t).len() == 3u32
         and pool.extra_word(t, 1usize) == TermId.ty_reachability.raw_u32();
 
 -- Scalar representation evidence is independent of whether the library

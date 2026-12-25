@@ -624,7 +624,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             return true while tag == .null_val;
             return false while tag != .block_expr;
             let node = self.node(cur);
-            return false while node.children.len != 1u32 or node.flags != 0u16;
+            return false while node.children.len() != 1u32 or node.flags != 0u16;
             let next? = self.input.hir.*.child(cur, 0usize) else { return false; }
             cur = next;
         }
@@ -923,7 +923,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         while i > 0usize {
             i -= 1usize;
             let arm = self.node(self.child(n, i)!);
-            if arm.children.len == 1u32 {
+            if arm.children.len() == 1u32 {
                 return error self
                     .reject(
                         .InvalidControlFlow,

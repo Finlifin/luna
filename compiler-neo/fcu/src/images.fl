@@ -124,7 +124,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
                 return error FlimgErr.InvalidRecord while fresh.summary_hash != cert.summary_hash;
                 for j in 0usize..7usize {
-                    cursor = cursor.checked_add(cert.range(j).unwrap().len).ok_or(FlimgErr.ImageTooLarge)!;
+                    cursor = cursor.checked_add(cert.range(j).unwrap().len()).ok_or(FlimgErr.ImageTooLarge)!;
                 }
             }
 

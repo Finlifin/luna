@@ -618,7 +618,7 @@ test nested_enum_array_payloads_drop_in_reverse_order {
         let site = plan.sites.get(i).unwrap();
         std.panic.assert_eq(site.kind, CleanupKind.drop_field { local: slot, field_idx: 0u16 });
         std.panic.assert_eq(site.witness, wi);
-        std.panic.assert_eq(site.path.len, 3u32);
+        std.panic.assert_eq(site.path.len(), 3u32);
         let pos = site.path.start_usize();
         std.panic.assert_eq(plan.paths.get(pos), 0u32);
         std.panic.assert_eq(plan.paths.get(pos + 1usize), 1u32);
@@ -725,7 +725,7 @@ test ignored_match_and_destructured_temporaries_require_consumption {
         let site = plan.sites.get(0usize).unwrap();
         std.panic.assert_eq(site.witness, wi);
         std.panic.assert(site.kind matches .drop_temporary(_));
-        std.panic.assert_eq(site.path.len, destructure.select(1u32, 0u32));
+        std.panic.assert_eq(site.path.len(), destructure.select(1u32, 0u32));
         if destructure {
             std.panic.assert_eq(plan.paths.get(site.path.start_usize()), 1u32);
         }
@@ -757,7 +757,7 @@ test payload_destructors_follow_optional_presence_and_error_identity {
     std.panic.assert_eq(failure.kind, CleanupKind.drop_field { local: slot, field_idx: 1u16 });
     std.panic.assert_eq(failure.witness, wi);
     std.panic.assert_eq(success.kind, CleanupKind.drop_field { local: slot, field_idx: 0u16 });
-    std.panic.assert_eq(success.path.len, 2u32);
+    std.panic.assert_eq(success.path.len(), 2u32);
     std.panic.assert_eq(plan.paths.get(success.path.start_usize() + 1usize), 0u32);
     std.panic.assert_eq(success.witness, wi);
 }
@@ -812,7 +812,7 @@ test optional_projection_drops_the_selected_associated_type {
     let step = concrete.steps.get(0usize).unwrap();
     std.panic.assert(step.custom);
     std.panic.assert_eq(step.ty, token);
-    std.panic.assert_eq(step.path.len, 1u32);
+    std.panic.assert_eq(step.path.len(), 1u32);
     std.panic.assert_eq(concrete.paths.get(step.path.start_usize()), 0u32);
 }
 

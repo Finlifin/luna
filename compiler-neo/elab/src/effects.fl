@@ -72,7 +72,7 @@ fn lookup_effect_decl(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
                         continue while not (o.item_tag matches .effect_def or .effect_group)
                             or o.name != name
                             or o.lexical_parent.is_some();
-                        let d = DeclId.new(range.start + oi.as(u32))?;
+                        let d = DeclId.new(range.start() + oi.as(u32))?;
                         let same_pkg = file.pkg.* == input.hir.pkg.*;
                         return d while same_pkg and o.module == input.hir.module.*;
                         continue while not same_pkg and o.visibility != .public;
@@ -86,8 +86,8 @@ fn lookup_effect_decl(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
     }
 
     let boundary = fc.decls.first_local().as(usize);
-    let input_base: ?u32 = if input.range.start.as(usize) < boundary {
-        if DeclId.new(input.range.start) is first_id? do {
+    let input_base: ?u32 = if input.range.start().as(usize) < boundary {
+        if DeclId.new(input.range.start()) is first_id? do {
             if fc.upstream(first_id) is img? do { img.decl_base.* } else { null }
         } else {
             null
@@ -747,7 +747,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     or entry.visibility != .public
                     or fc.strings.get(entry.name) != name;
                 return error ElabErr.Ambiguous while found.is_some();
-                found = DeclId.new(range.start + j.as(u32));
+                found = DeclId.new(range.start() + j.as(u32));
             }
         }
         found.ok_or(ElabErr.InvalidCall)
@@ -881,7 +881,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     continue while entry.trait_decl != iface
                         or entry.inherent
                         or entry.negative
-                        or entry.args.len != 2u32;
+                        or entry.args.len() != 2u32;
                     let raw_r = fc.impl_term(entry.lane, entry.args.start_usize() + 1usize)! {
                         _ => continue,
                     }
@@ -1327,7 +1327,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var ret_term = self.signature_term(raw_sig, 0usize)!;
         for _ in 0usize..128usize {
             break while fc.pool.tag_of(ret_term) != RawTermTag.refinement
-                or fc.pool.extra_slice(ret_term).len != 3u32
+                or fc.pool.extra_slice(ret_term).len() != 3u32
                 or fc.pool.extra_word(ret_term, 1usize) != TermId.ty_reachability.raw_u32();
             ret_term = TermId.from_raw(fc.pool.extra_word(ret_term, 0usize).unwrap()).unwrap();
         }

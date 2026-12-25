@@ -505,7 +505,7 @@ where
         }
         var mapped_data = fnode.data;
         var mapped_is_packet = false;
-        if fnode.flags.is_packet and fnode.packet_extra.len > 0u32 {
+        if fnode.flags.is_packet and fnode.packet_extra.len() > 0u32 {
             let p_start = fnode.packet_extra.start_usize();
             let p_end = fnode.packet_extra.end_usize();
             var pkt_words = Vec<u32, .A = A, .allocator = alloc>.new();
@@ -528,7 +528,7 @@ where
                 }
             }
             let es = caller.try_push_extra_words(pkt_words.as_slice())!;
-            mapped_data = pack2(es.start, es.len);
+            mapped_data = pack2(es.start(), es.len());
             mapped_is_packet = true;
         }
         let cloned_flags = FlowNodeFlags {
@@ -641,13 +641,13 @@ where
                         }
                         let es = caller.try_push_extra_words(pwords.as_slice())!;
                         var next_chot = chot;
-                        next_chot.data = pack2(es.start, es.len);
+                        next_chot.data = pack2(es.start(), es.len());
                         caller.try_update_hot_row(cnid, next_chot)!;
                     }
                     for ri in 0usize..caller.region_count() {
                         let crid = FlowRegionId.from_index(ri).ok_or(AllocErr.InvalidLayout)!;
                         let crrow? = caller.region_row(crid) else { continue; }
-                        continue while crrow.results.len == 0u32;
+                        continue while crrow.results.len() == 0u32;
                         let rs = crrow.results.start_usize();
                         let rl = crrow.results.len_usize();
                         var hit_res = false;

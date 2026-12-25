@@ -614,7 +614,7 @@ where
             -- The high word of an unsigned product by one is zero,
             -- even if the other operand is only known at runtime.
             -- A negative signed multiplicand instead produces all ones.
-            if pkt.val_in.len == 2u32 and pkt.val_out_tys.len == 1u32 {
+            if pkt.val_in.len() == 2u32 and pkt.val_out_tys.len() == 1u32 {
                 let unsigned_high = bin_op == .int_mulhi_u or bin_op == .int_mulhi_u32;
                 let high = unsigned_high or bin_op == .int_mulhi_s or bin_op == .int_mulhi_s32;
                 if high or bin_op == .int_mul or bin_op == .bit_and {
@@ -2006,7 +2006,7 @@ where
                 try_clear_dead_region_subtree(graph, child)!;
             }
         }
-        row.nodes.len = (k + 1usize).as(u32);
+        row.nodes = row.nodes.shrink_len((k + 1usize).as(u32));
         row.results = graph.try_push_extra_words([val.raw_u32()].as_slice())!;
         graph.try_update_region_row(root, row)!;
         return;
@@ -2323,8 +2323,8 @@ where
         or hot.flags.has_state_edge
         or hot.flags.has_dialect_ext;
     let p = graph.decode_packet(id)?;
-    return v while p.val_in.len != 2u32
-        or p.aux.len != 2u32
+    return v while p.val_in.len() != 2u32
+        or p.aux.len() != 2u32
         or graph.packet_aux(p, 0usize) != FlowIntBinOp.bit_and.code()
         or graph.packet_aux(p, 1usize) != OverflowMode.wrapping.code();
     for i in 0usize..2usize {
@@ -2371,7 +2371,7 @@ where
 {
     return null while hot.result_ty.term() != TermId.ty_bool or hot.flags.has_dialect_ext;
     let pkt = graph.decode_packet(id)?;
-    return null while pkt.val_in.len != 2u32 or pkt.aux.len != 1u32;
+    return null while pkt.val_in.len() != 2u32 or pkt.aux.len() != 1u32;
     let op = graph.packet_aux(pkt, 0usize)?;
     return null while op != 1u32 and op != 2u32;
     for k in 0usize..2usize {
@@ -2426,8 +2426,8 @@ where
         or hot.flags.has_dialect_ext
         or hot.flags.has_state_edge;
     let pkt = graph.decode_packet(id)?;
-    return null while pkt.val_in.len != 2u32
-        or pkt.aux.len != 2u32
+    return null while pkt.val_in.len() != 2u32
+        or pkt.aux.len() != 2u32
         or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.int_sub.code()
         or graph.packet_val_in(pkt, 0usize) != base;
     let one = graph.packet_val_in(pkt, 1usize)?;

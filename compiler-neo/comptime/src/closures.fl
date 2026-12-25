@@ -23,8 +23,8 @@ impl:closures Walk<A, a> where A :- Allocator, quote a: lift *A {
         caps: luna_base.ExtraSlice,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         let start = parameters.start_usize();
-        let params = parameters.len;
-        let captures = caps.len / 4u32;
+        let params = parameters.len();
+        let captures = caps.len() / 4u32;
         let mutables = caps.start_usize();
         var tail = Vec<u32>.new();
         tail.push(self.body.*.owner.*.raw_u32());

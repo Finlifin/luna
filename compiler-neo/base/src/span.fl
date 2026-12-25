@@ -19,8 +19,8 @@ use std.sync.{Send, Sync}
 
 ^attrs.packed.byte
 pub struct ItemRelSpan {
-    pub rel_start: u32,
-    pub rel_len: u32,
+    private rel_start: u32,
+    private rel_len: u32,
 }
 
 derive Clone, Copy, Eq, Hash, Debug for ItemRelSpan;
@@ -32,17 +32,36 @@ unsafe impl Sync for ItemRelSpan {}
 impl ItemRelSpan {
     pub const SYNTHETIC: Self = Self { rel_start: 0u32, rel_len: 0u32 }
 
+    ^attrs.compilation.inline_always
     pub pure fn direct(rel_start: u32, rel_len: u32) -> ?Self {
         return null while rel_start == u32.MAX;
         Self { rel_start: rel_start, rel_len: rel_len }
     }
 
+    ^attrs.compilation.inline_always
     pub pure fn from_expansion(exp: ExpansionId) -> Self {
         Self { rel_start: u32.MAX, rel_len: exp.raw_u32() }
     }
 
+    ^attrs.compilation.inline_always
+    pub pure fn from_raw(rel_start: u32, rel_len: u32) -> ?Self {
+        if rel_start == u32.MAX {
+            let exp? = ExpansionId.new(rel_len) else { return null; }
+            return Self.from_expansion(exp);
+        }
+        Self { rel_start: rel_start, rel_len: rel_len }
+    }
+
+    ^attrs.compilation.inline_always
+    pub pure fn rel_start(self) -> u32 = self.rel_start;
+
+    ^attrs.compilation.inline_always
+    pub pure fn rel_len(self) -> u32 = self.rel_len;
+
+    ^attrs.compilation.inline_always
     pub pure fn is_expansion(self) -> bool = self.rel_start == u32.MAX;
 
+    ^attrs.compilation.inline_always
     pub pure fn expansion_id(self) -> ?ExpansionId {
         return null while self.rel_start != u32.MAX;
         ExpansionId.new(self.rel_len)
@@ -56,10 +75,23 @@ impl ItemRelSpan {
     }
 }
 
+-- `direct` forbids `rel_start == u32.MAX`, and `from_expansion`/`from_raw` require a valid
+-- `ExpansionId` (`rel_len < 0x8000_0000`), so `(u32.MAX, u32.MAX)` is strictly unreachable.
+unsafe impl OptionCase for ItemRelSpan {
+    ^attrs.compilation.inline_always
+    pure fn option_case_is_some(*self) -> bool {
+        let s = self.*;
+        s.rel_start != u32.MAX or s.rel_len != u32.MAX
+    }
+
+    ^attrs.compilation.inline_always
+    unsafe fn option_case_null() -> Self = Self { rel_start: u32.MAX, rel_len: u32.MAX }
+}
+
 ^attrs.packed.byte
 pub struct ExtraSlice {
-    pub start: u32,
-    pub len: u32,
+    private start: u32,
+    private len: u32,
 }
 
 derive Clone, Copy, Eq, Hash, Debug for ExtraSlice;
@@ -71,18 +103,57 @@ unsafe impl Sync for ExtraSlice {}
 impl ExtraSlice {
     pub const EMPTY: Self = Self { start: 0u32, len: 0u32 }
 
+    ^attrs.compilation.inline_always
     pub pure fn new(start: u32, len: u32) -> ?Self {
         let _end? = start.checked_add(len) else { return null; }
         Self { start: start, len: len }
     }
 
+    ^attrs.compilation.inline_always
+    pub pure fn from_range(start: usize, len: usize) -> ?Self {
+        return null while start > u32.MAX.as(usize) or len > u32.MAX.as(usize);
+        Self.new(start.as(u32), len.as(u32))
+    }
+
+    ^attrs.compilation.inline_always
+    pub pure fn start(self) -> u32 = self.start;
+
+    ^attrs.compilation.inline_always
+    pub pure fn len(self) -> u32 = self.len;
+
+    ^attrs.compilation.inline_always
     pub pure fn is_empty(self) -> bool = self.len == 0u32;
 
+    ^attrs.compilation.inline_always
     pub pure fn start_usize(self) -> usize = self.start.as(usize);
 
+    ^attrs.compilation.inline_always
     pub pure fn len_usize(self) -> usize = self.len.as(usize);
 
+    ^attrs.compilation.inline_always
     pub pure fn end_usize(self) -> usize = self.start.as(usize) + self.len.as(usize);
+
+    ^attrs.compilation.inline_always
+    pub pure fn with_len(self, new_len: u32) -> ?Self = Self.new(self.start, new_len);
+
+    ^attrs.compilation.inline_always
+    pub pure fn shrink_len(self, new_len: u32) -> Self {
+        let clamped = if new_len < self.len { new_len } else { self.len }
+        Self { start: self.start, len: clamped }
+    }
+}
+
+-- `new` and `from_range` enforce `start + len <= u32.MAX`, so `(u32.MAX, u32.MAX)` is
+-- strictly unreachable while `EMPTY = (0, 0)`, `(u32.MAX, 0)`, and `(0, u32.MAX)` stay valid.
+unsafe impl OptionCase for ExtraSlice {
+    ^attrs.compilation.inline_always
+    pure fn option_case_is_some(*self) -> bool {
+        let s = self.*;
+        s.start != u32.MAX or s.len != u32.MAX
+    }
+
+    ^attrs.compilation.inline_always
+    unsafe fn option_case_null() -> Self = Self { start: u32.MAX, len: u32.MAX }
 }
 
 pub struct DiagSpan {

@@ -3720,9 +3720,9 @@ impl:intrinsics FlowLowerer {
 
         -- Prefer the resolved operation. Older packets only carry the
         -- intrinsic enum's variant index. Decode that form once here.
-        let op_opt: ?IntrinsicOperation = if call.bindings.len >= 3u32 {
+        let op_opt: ?IntrinsicOperation = if call.bindings.len() >= 3u32 {
             IntrinsicOperation.from_code(extra[bstart + 2usize].*)
-        } else if target_decl_name == "X86" and call.bindings.len == 2u32 {
+        } else if target_decl_name == "X86" and call.bindings.len() == 2u32 {
             let index = extra[bstart + 1usize].*;
             if syscall_stub_name_for_arity(index) is stub_name? do {
                 let sym = self.runtime_symbol(stub_name)!;

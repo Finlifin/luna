@@ -528,7 +528,7 @@ test storage_builtins_register_shared_storage_with_element_field_and_layout {
     for decl in [mu_decl, md_decl] {
         let meta = fc.ref.metadata(decl).unwrap();
         std.panic.assert_eq(meta.kind, NominalKind.shared_storage);
-        std.panic.assert_eq(meta.fields.len, 1u32);
+        std.panic.assert_eq(meta.fields.len(), 1u32);
         std.panic.assert_eq(fc.ref.field_type(decl, 0usize), bound_t);
     }
 

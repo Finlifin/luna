@@ -528,8 +528,8 @@ test trait_call_specializes_blanket_receiver_and_selects_concrete_impl {
     std.panic.assert_eq(chosen.len(), 2usize);
     std.panic.assert_eq(chosen[0usize].subject.core.*, TermId.ty_u64);
     std.panic.assert_eq(chosen[1usize].subject.core.*, TermId.ty_i32);
-    std.panic.assert_eq(chosen[0usize].impl_subst.len.*, 2u32);
-    std.panic.assert_eq(chosen[1usize].impl_subst.len.*, 0u32);
+    std.panic.assert_eq(chosen[0usize].*.impl_subst.len(), 2u32);
+    std.panic.assert_eq(chosen[1usize].*.impl_subst.len(), 0u32);
     std.panic.assert(chosen[0usize].kind.* != chosen[1usize].kind.*);
 }
 

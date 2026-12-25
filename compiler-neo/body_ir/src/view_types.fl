@@ -67,7 +67,7 @@ pub struct WitnessCall {
 impl WitnessCall {
     pub fn actuals(self) -> ?ExtraSlice {
         return null while self.arguments.is_empty();
-        ExtraSlice.new(self.arguments.start + 1u32, self.arguments.len - 1u32)
+        ExtraSlice.new(self.arguments.start() + 1u32, self.arguments.len() - 1u32)
     }
 }
 

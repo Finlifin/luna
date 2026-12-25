@@ -224,7 +224,7 @@ impl TermPlan {
             push_child(stack, pool.data_of(id))!;
         }
 
-        for i in 0usize..pool.extra_slice(id).len.as(usize) {
+        for i in 0usize..pool.extra_slice(id).len().as(usize) {
             if pool.extra_is_term(id, i) {
                 push_child(stack, pool.extra_word(id, i).unwrap())!;
             }
@@ -327,7 +327,7 @@ impl TermPlan {
             let id = plan.order[i].*;
             let tag = pool.tag_of(id);
             let raw = pool.data_of(id);
-            let len = pool.extra_slice(id).len;
+            let len = pool.extra_slice(id).len();
             let data = when {
                 len != 0u32 => offset,
                 data_is_term(tag) => plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!,
@@ -347,7 +347,7 @@ impl TermPlan {
         }
 
         for i in 0usize..n {
-            result.word(pool.extra_slice(plan.order[i].*).len);
+            result.word(pool.extra_slice(plan.order[i].*).len());
         }
 
         for i in 0usize..n {
@@ -356,7 +356,7 @@ impl TermPlan {
 
         for i in 0usize..n {
             let id = plan.order[i].*;
-            let size = pool.extra_slice(id).len;
+            let size = pool.extra_slice(id).len();
             continue while size == 0u32;
 
             var key = TermProbe.new(pool.tag_of(id), size, plan.structural_end);

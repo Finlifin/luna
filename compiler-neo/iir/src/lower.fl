@@ -386,7 +386,7 @@ impl Lower {
             if not site.path.is_empty() {
                 site.path =
                     ExtraSlice
-                        .new(summary.cleanup_sites.start + site.path.start, site.path.len)
+                        .new(summary.cleanup_sites.start() + site.path.start(), site.path.len())
                         .ok_or(IirVerifyErr.InvalidControlTarget)!;
             }
 

@@ -51,8 +51,8 @@ test registered_owners_publish_structural_signatures_and_nominal_impl_heads {
     std.panic.assert_eq(fc.ref.pool.data_of(t), point.raw_u32());
     std.panic.assert_eq(fc.field_count(point), 2usize);
     std.panic.assert_eq(fc.field_type(point, 1usize), TermId.ty_u32);
-    std.panic.assert_eq(fc.impl_bucket_for(0u8, iface, t).unwrap().len, 1u32);
-    std.panic.assert_eq(fc.impl_bucket(0u8, iface, BLANKET).unwrap().len, 1u32);
+    std.panic.assert_eq(fc.impl_bucket_for(0u8, iface, t).unwrap().len(), 1u32);
+    std.panic.assert_eq(fc.impl_bucket(0u8, iface, BLANKET).unwrap().len(), 1u32);
     let id = find(fc.ref, input, "id");
     let sig = fc.ref.decls.signature(id).unwrap().term();
     let output = fc.ref.pool.extra_word(sig, 0usize).unwrap();
@@ -165,16 +165,16 @@ test requirements_enter_only_their_own_semantic_domain {
         emit_diag(_) => std.panic.panic("unexpected predicate diagnostic"),
     }
     let body = checked.unwrap();
-    std.panic.assert_eq(body.contracts.requires_exprs.len, 1u32);
-    std.panic.assert_eq(body.contracts.ensures_exprs.len, 1u32);
-    std.panic.assert_eq(body.contracts.outcomes_exprs.len, 0u32);
+    std.panic.assert_eq(body.contracts.requires_exprs.len(), 1u32);
+    std.panic.assert_eq(body.contracts.ensures_exprs.len(), 1u32);
+    std.panic.assert_eq(body.contracts.outcomes_exprs.len(), 0u32);
     let borrow = find(fc.ref, input, "borrow");
     let access = freeze.elaborate_fn_body(pt.ref, input, borrow)# {
         emit_diag(_) => std.panic.panic("unexpected memory effect diagnostic"),
     }
     let effects = access.unwrap();
-    std.panic.assert_eq(effects.contracts.outcomes_exprs.len, 1u32);
-    std.panic.assert_eq(effects.contracts.requires_exprs.len, 0u32);
+    std.panic.assert_eq(effects.contracts.outcomes_exprs.len(), 1u32);
+    std.panic.assert_eq(effects.contracts.requires_exprs.len(), 0u32);
 }
 
 test primitive_constructor_is_bound_at_its_declaration_and_aliases_reduce_after_substitution {
@@ -816,7 +816,7 @@ test effect_and_quote_lookup_switch_to_the_defining_file {
     input.files = files.as_slice();
     input.ranges = ranges.as_slice();
     var pt = PerThread<fc.ref>.new(0u16);
-    register(input.for_decl(DeclId.new(ranges.get(1usize).unwrap().start).unwrap()).unwrap(), pt.ref);
+    register(input.for_decl(DeclId.new(ranges.get(1usize).unwrap().start()).unwrap()).unwrap(), pt.ref);
     register(input, pt.ref);
     let body = freeze.elaborate_fn_body(pt.ref, input, input.decl(0usize).unwrap())# {
         emit_diag(_) => std.panic.panic("cross-file elaboration"),

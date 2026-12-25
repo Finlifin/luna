@@ -137,7 +137,7 @@ fn cell_view_roots(
     let view? = op.view else { return false; }
     return false while file.hir.expr_tag(e) != .take_view
         or view.kind != .take_ref_cell
-        or op.children.len != 2u32;
+        or op.children.len() != 2u32;
     let call =
         [member.raw_u32(), TermId.ty_memory_view.raw_u32(), 1u32, 1u32, ty.raw_u32(), actual.raw_u32()];
     out.push(fc.pool.intern(RawTermTag.comptime_call, 0u32, call.as_slice()));
@@ -206,7 +206,7 @@ fn optional_view(b: *sigs.Binder, id: HirNodeId) -> ?TermId {
     let h = input.hir;
     let fc = b.fc.*;
     let pool = fc.pool;
-    return null while h.node(id)?.children.len != 3u32;
+    return null while h.node(id)?.children.len() != 3u32;
     let (root, ty) = b.reach_path(h.child(id, 0usize)?, 0u32)! {
         _ => return null,
     }
@@ -225,7 +225,7 @@ fn optional_view(b: *sigs.Binder, id: HirNodeId) -> ?TermId {
     var result: ?TermId = null;
     for i in 1usize..3usize {
         let arm = h.child(id, i)?;
-        return null while h.node(arm)?.children.len != 2u32;
+        return null while h.node(arm)?.children.len() != 2u32;
         let pat = h.child(arm, 0usize)?;
         let .pattern(p)? = h.element(pat) else { return null; }
         let value = single_expression(input, h.child(arm, 1usize)?)?;
@@ -234,14 +234,14 @@ fn optional_view(b: *sigs.Binder, id: HirNodeId) -> ?TermId {
             seen_null = true;
             continue;
         }
-        return null while h.pat_tag(p) != .opt_some or h.node(pat)?.children.len != 1u32;
+        return null while h.pat_tag(p) != .opt_some or h.node(pat)?.children.len() != 1u32;
         let local = h.node(h.child(pat, 0usize)?)?;
         let .pattern(q) = local.element else { return null; }
         return null while h.pat_tag(q) != .binding or not local.children.is_empty();
         let call = h.node(value)?;
         let .expr(e) = call.element else { return null; }
         return null while h.expr_tag(e) != .call or call.flags != 0u16;
-        let actual = call.children.len match {
+        let actual = call.children.len() match {
             1u32 => {
                 let head = h.child(value, 0usize)?;
                 let .expr(t)? = h.element(head) else { return null; }
@@ -352,7 +352,7 @@ fn mounted_empty_view(fc: *Fcu, start: DeclId) -> ?DeclId {
             let view = BodyExprView<.body = body> { id: root }
             view match {
                 .spec_op(.root { empty: true, kind: 0u32 }) => return cur,
-                .call(.simple { callee, arguments }) if arguments.len == 0u32 => {
+                .call(.simple { callee, arguments }) if arguments.len() == 0u32 => {
                     let target = BodyExprView<.body = body> { id: callee }
                     let .constant(.function(d)) = target else { return null; }
                     d
@@ -384,7 +384,7 @@ fn mounted_empty_effect(fc: *Fcu, start: DeclId) -> bool {
             let view = BodyExprView<.body = body> { id: root }
             view match {
                 .spec_op(.atomic_effect { kind: 6u8, view: null, target: null }) => return true,
-                .call(.simple { callee, arguments }) if arguments.len == 0u32 => {
+                .call(.simple { callee, arguments }) if arguments.len() == 0u32 => {
                     let target = BodyExprView<.body = body> { id: callee }
                     let .constant(.function(d)) = target else { return false; }
                     d
@@ -415,7 +415,7 @@ fn mounted_identity_pack(fc: *Fcu, decl: DeclId) -> bool {
     let view = BodyExprView<.body = body> { id: root }
     view match {
         .local_read(slot) => slot.index() == 0usize,
-        .spec_op(.union_views(items)) if items.len == 1u32 => {
+        .spec_op(.union_views(items)) if items.len() == 1u32 => {
             let raw = body.extra_slice()[items.start_usize()].*;
             let child? = ExprId.new(raw) else { return false; }
             let inner = BodyExprView<.body = body> { id: child }
@@ -436,7 +436,7 @@ fn empty_projection(fc: *Fcu, input: UnitInput, expression: HirNodeId) -> ?TermI
         let h = file.hir;
         let node = h.node(id)?;
         let .expr(e) = node.element else { return null; }
-        return null while h.expr_tag(e) != .call or node.flags != 0u16 or node.children.len != 1u32;
+        return null while h.expr_tag(e) != .call or node.flags != 0u16 or node.children.len() != 1u32;
         let target = file.resolved(h.child(id, 0usize)?)?;
         if ingest.compiler_symbol(file, target) is symbol? do {
             let op = spec_bindings.Operation.lookup(fc.strings.get(symbol)?)?;
@@ -480,10 +480,10 @@ fn forwarded_view(
             _ => return null,
         }
     }
-    if not cell and call.children.len == 1u32 and h.expr_tag(e) == .resolved_def {
+    if not cell and call.children.len() == 1u32 and h.expr_tag(e) == .resolved_def {
         return empty_projection(fc, input, id);
     }
-    if not cell and call.children.len == 1u32 and h.expr_tag(e) == .projection {
+    if not cell and call.children.len() == 1u32 and h.expr_tag(e) == .projection {
         let member = h.node(head)?;
         let name = member.name?;
         let (receiver, ty) = binder.reach_path(h.child(head, 0usize)?, 0u32)! {
@@ -517,7 +517,7 @@ fn forwarded_view(
     -- Only an authenticated address reinterpretation or text conversion
     -- preserves its argument's place. Ordinary wrappers are traced through
     -- their bodies even when their names coincide with compiler symbols.
-    return null while call.children.len != 2u32;
+    return null while call.children.len() != 2u32;
     let actual = h.child(id, 1usize)?;
     let (path, ty) = binder.reach_path(actual, 0u32)! {
         _ => return null,
@@ -559,7 +559,7 @@ fn single_expression(input: UnitInput, body: HirNodeId) -> ?HirNodeId {
         let row = h.node(id)?;
         let .expr(e) = row.element else { return null; }
         return id while not (h.expr_tag(e)? matches .block_expr or .return_expr);
-        return null while row.children.len != 1u32;
+        return null while row.children.len() != 1u32;
         id = h.child(id, 0usize)?;
     }
     null
@@ -579,7 +579,7 @@ fn identity_pack(fc: *Fcu, file: UnitInput, decl: DeclId) -> ?SymId {
     var id = single_expression(file, owner.body?)?;
     let .expr(e)? = h.element(id) else { return null; }
     if h.expr_tag(e) == .call {
-        return null while h.node(id)?.children.len != 2u32;
+        return null while h.node(id)?.children.len() != 2u32;
         let target = file.resolved(h.child(id, 0usize)?)?;
         let symbol = ingest.compiler_symbol(file, target)?;
         return null while fc.strings.get(symbol) != "mem_union_view";
@@ -875,7 +875,7 @@ fn index_view_path(
     let input = binder.input.*;
     let h = input.hir;
     let row = h.node(id)?;
-    return null while row.children.len != 2u32;
+    return null while row.children.len() != 2u32;
     let (base_path, base_ty) = reach_view_path(pt, binder, h.child(id, 0usize)?, fuel, depth + 1u32)?;
     let subject = if fc.pool.tag_of(base_ty) == RawTermTag.pointer {
         TermId.from_raw(fc.pool.data_of(base_ty))?
@@ -1194,7 +1194,7 @@ fn transparent_view_roots_with_fuel(
                 if h.expr_tag(e) == .if_expr {
                     -- Unfold an `if` when one branch is `empty_view()`. Non-union
                     -- self-recursion still fails closed in `forwarded_method_views`.
-                    return Vec<TermId>.new() while row.children.len != 3u32;
+                    return Vec<TermId>.new() while row.children.len() != 3u32;
                     let then_raw = h.child(id, 1usize).unwrap();
                     let else_raw = h.child(id, 2usize).unwrap();
                     let then_id = single_expression(input, then_raw).unwrap_or(then_raw);
@@ -1295,7 +1295,7 @@ fn transparent_paths(
             _ => return false,
         }
 
-        return false while row.children.len != 1u32;
+        return false while row.children.len() != 1u32;
         let next? = h.child(id, 0usize) else { return false; }
         id = next;
     }
@@ -1429,9 +1429,9 @@ where requires separated(source, path.steps.buffer())
 
             -- Resolve the member after projecting the actual receiver.
             -- Only a nullary method has no additional arguments to bind.
-            if h.expr_tag(f) == .projection and n.children.len == 1u32 and n.flags == 0u16 {
+            if h.expr_tag(f) == .projection and n.children.len() == 1u32 and n.flags == 0u16 {
                 let member = h.node(head)?;
-                return null while member.children.len != 1u32;
+                return null while member.children.len() != 1u32;
                 path.steps.push(.forward(member.name?));
                 return trace(fc, source, owner, source.*.hir.child(head, 0usize)?, path);
             }
@@ -1443,7 +1443,7 @@ where requires separated(source, path.steps.buffer())
             let d = file.resolved(head)?;
             var slot = 0usize;
             if ingest.compiler_symbol(file, d) is symbol? do {
-                return null while n.children.len != 2u32;
+                return null while n.children.len() != 2u32;
                 fc.strings.get(symbol)? match {
                     "mem_addr_ptr" => path.steps.push(.address),
                     "mem_str_view" => path.steps.push(.text),
@@ -1461,7 +1461,7 @@ where requires separated(source, path.steps.buffer())
         _ => return null,
     }
 
-    return null while n.children.len != 1u32;
+    return null while n.children.len() != 1u32;
     trace(fc, source, owner, source.*.hir.child(id, 0usize)?, path)
 }
 
@@ -1754,7 +1754,7 @@ fn receiver_spec(fc: *Fcu, file: UnitInput, owner: HirOwnerRecord) -> bool {
 fn order_choice(fc: *Fcu, file: UnitInput, branch: HirNodeId) -> bool {
     let h = file.hir;
     let node? = h.node(branch) else { return false; }
-    return false while node.children.len != 3u32;
+    return false while node.children.len() != 3u32;
     var id = h.child(branch, 0usize).unwrap();
     let test_node = h.node(id).unwrap();
     if test_node.token is key? do {
@@ -1799,7 +1799,7 @@ fn observation(
     let call? = invocation(body, value) else { return value; }
     let node = BodyExprView<.body = body> { id: value }
     return value while node matches .call_witness(_);
-    return value while call.args.len != call.indexed.select(2u32, 1u32);
+    return value while call.args.len() != call.indexed.select(2u32, 1u32);
     let file? = state.input.*.for_decl(call.func) else { return value; }
     let owner? = file.owner(call.func) else { return value; }
     return value while not receiver_spec(fc, file, owner);
@@ -1813,7 +1813,7 @@ fn observation(
     return value while context.hir.pkg.* != file.hir.pkg.* or caller.module != owner.module;
     let root? = owner.body else { return value; }
     if
-        context.range.start == file.range.start
+        context.range.start() == file.range.start()
             and caller.lexical_parent == owner.lexical_parent
             and state.spec_depth.* == 0u32
             and state.value_type(value).core == TermId.ty_usize
@@ -1908,7 +1908,7 @@ fn expand_body(
         let row = h.node(id).unwrap();
         let .expr(e) = row.element else { return original; }
         let tag = h.expr_tag(e).unwrap();
-        if (tag matches .block_expr or .return_expr) and row.children.len == 1u32 {
+        if (tag matches .block_expr or .return_expr) and row.children.len() == 1u32 {
             id = h.child(id, 0usize).unwrap();
             continue;
         }
@@ -1926,13 +1926,13 @@ fn expand_body(
         -- A receiver-only method can still denote a compound view.
         -- Replay it in its own scope so selectors and union arms survive
         -- a forwarding chain even when no single projection exists.
-        if kind == TermId.ty_memory_view and tag == .call and row.children.len == 1u32 {
+        if kind == TermId.ty_memory_view and tag == .call and row.children.len() == 1u32 {
             let head? = h.child(id, 0usize) else { return original; }
             let .expr(member)? = h.element(head) else { return original; }
             break while h.expr_tag(member) == .projection;
         }
-        return original while not ((tag == .take_view and row.children.len == 2u32)
-            or (tag == .call and row.children.len > 1u32)
+        return original while not ((tag == .take_view and row.children.len() == 2u32)
+            or (tag == .call and row.children.len() > 1u32)
             or tag == .match_expr);
         break;
     }

@@ -17,7 +17,7 @@ fn is_guard(
 where A: Type, requires A :- Allocator, quote alloc: lift *A
 {
     let pkt? = graph.decode_packet(id) else { return false; }
-    return false while pkt.aux.len != 2u32 or pkt.val_in.len != 1u32 or not pkt.val_out_tys.is_empty();
+    return false while pkt.aux.len() != 2u32 or pkt.val_in.len() != 1u32 or not pkt.val_out_tys.is_empty();
     var traps = 0usize;
     for i in 0usize..2usize {
         let rid? = FlowRegionId.new(graph.packet_aux(pkt, i).unwrap()) else { return false; }

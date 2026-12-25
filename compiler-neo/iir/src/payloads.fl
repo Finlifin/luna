@@ -53,7 +53,7 @@ impl InstList {
 
     ^attrs.compilation.inline_always
     fn tail(self) -> Self {
-        Self { range: ExtraSlice.new(self.range.start + 1u32, self.range.len - 1u32).unwrap() }
+        Self { range: ExtraSlice.new(self.range.start() + 1u32, self.range.len() - 1u32).unwrap() }
     }
 }
 

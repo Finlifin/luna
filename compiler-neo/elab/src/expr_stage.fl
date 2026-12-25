@@ -79,7 +79,7 @@ fn query_root(body: *BodyIr, .start: ?ExprId = null) -> ?ExprId {
     while true {
         let view = BodyExprView<.body = body> { id: current }
         let .control_flow(.block { statements, result, ... }) = view else { return current; }
-        return null while statements.len != 0u32;
+        return null while statements.len() != 0u32;
         let tail = result?;
         return null while tail.index() >= current.index();
         current = tail;
@@ -310,12 +310,12 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let (operation, sel, argument) = view match {
             .reflection(.query { op, selector, operand }) => (op, selector, operand),
             .call(.simple { callee, arguments }) => {
-                return null while arguments.len == 0u32 or arguments.len > 2u32;
+                return null while arguments.len() == 0u32 or arguments.len() > 2u32;
                 let target = BodyExprView<.body = body> { id: callee }
                 let .constant(.function(d)) = target else { return null; }
                 let first = arguments.start_usize();
                 let arg = ExprId.new(body.extra_slice()[first].*)?;
-                if arguments.len == 2u32 {
+                if arguments.len() == 2u32 {
                     let key = ExprId.new(body.extra_slice()[first + 1usize].*)?;
                     let (subject, sym) = self.field_operands(arg, key, mark)?;
                     return null while not sigs.is_pure_comptime_decl(fc, d);
@@ -1365,7 +1365,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .union_views(items) => {
                         var words = Vec<BodyOperand>.new();
                         self.append_children(items, words.ref)!;
-                        return self.packet(op, .word(items.len), words.as_slice(), t);
+                        return self.packet(op, .word(items.len()), words.as_slice(), t);
                     },
                     _ => return error ElabErr.Unsupported,
                 }
@@ -1392,7 +1392,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             LocalIdx.new(self.local(local.raw_u32())!).ok_or(ElabErr.InvalidExpression)!;
                         var items = Vec<BodyOperand>.new();
                         items.push(.local(root));
-                        items.push(.word(fields.len / 2u32));
+                        items.push(.word(fields.len() / 2u32));
 
                         -- Every pair is a declaration and a field ordinal.
                         for i in fields.start_usize()..fields.end_usize() {
@@ -1409,7 +1409,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 flow match {
                     .block { op: _, statements, result } => {
                         var fields = Vec<BodyOperand>.new();
-                        fields.push(.word(statements.len));
+                        fields.push(.word(statements.len()));
                         self.append_children(statements, fields.ref)!;
 
                         let tail = self.maybe(result)!;
@@ -1471,11 +1471,11 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         var words = Vec<BodyOperand>.new();
                         self.append_children(items, words.ref)!;
 
-                        return self.packet(op, .word(items.len), words.as_slice(), t);
+                        return self.packet(op, .word(items.len()), words.as_slice(), t);
                     },
                     .record { decl, fields } => {
                         var words = Vec<BodyOperand>.new();
-                        words.push(.word(fields.len));
+                        words.push(.word(fields.len()));
                         self.append_children(fields, words.ref)!;
 
                         return self.packet(op, .decl(decl), words.as_slice(), t);
@@ -1490,7 +1490,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
                         var words = Vec<BodyOperand>.new();
                         words.push(.word(index));
-                        words.push(.word(fields.len));
+                        words.push(.word(fields.len()));
                         self.append_children(fields, words.ref)!;
 
                         return self.packet(op, .decl(decl), words.as_slice(), t);
@@ -1519,7 +1519,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 words.push(.decl(iface));
                 words.push(.word(args.len().as(u32)));
                 if method_arguments is extra? do {
-                    words.push(.word(extra.len / 2u32));
+                    words.push(.word(extra.len() / 2u32));
                 }
                 words.push(.ty(subject));
                 for i in 0usize..args.len() {
@@ -1537,7 +1537,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .call(.simple { callee, arguments }) => {
                 let target = self.copy_node(callee.raw_u32())!;
                 var words = Vec<BodyOperand>.new();
-                words.push(.word(arguments.len));
+                words.push(.word(arguments.len()));
                 self.append_children(arguments, words.ref)!;
 
                 return self.packet(op, .expr(target), words.as_slice(), t);
@@ -1545,9 +1545,9 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .call(.general { callee, arguments, environments, bindings }) => {
                 let target = self.copy_node(callee.raw_u32())!;
                 var words = Vec<BodyOperand>.new();
-                words.push(.word(arguments.len / 2u32));
-                words.push(.word(environments.len));
-                words.push(.word(bindings.len));
+                words.push(.word(arguments.len() / 2u32));
+                words.push(.word(environments.len()));
+                words.push(.word(bindings.len()));
                 self.append_indexed(arguments, words.ref)!;
                 self.append_children(environments, words.ref)!;
                 for i in bindings.start_usize()..bindings.end_usize() {
@@ -1559,7 +1559,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 var words = Vec<BodyOperand>.new();
                 words.push(.decl(family));
                 words.push(.word(variant));
-                words.push(.word(inputs.len));
+                words.push(.word(inputs.len()));
                 self.append_children(inputs, words.ref)!;
                 return self.packet(op, .word(checked_op.unwrap_or(u32.MAX)), words.as_slice(), t);
             },
@@ -1753,15 +1753,15 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let args = call.arguments;
         if call.indexed {
             words.push(.absent);
-            words.push(.word((args.len - 1u32) / 2u32));
-            words.push(.word(call.environments.len));
+            words.push(.word((args.len() - 1u32) / 2u32));
+            words.push(.word(call.environments.len()));
             words.push(.env(call.runtime));
             let start = args.start_usize();
             words.push(.expr(self.copy_node(self.extra(start)!)!));
             self.append_indexed(call.actuals().ok_or(ElabErr.InvalidCall)!, words.ref)!;
             self.append_children(call.environments, words.ref)!;
         } else {
-            words.push(.word(args.len));
+            words.push(.word(args.len()));
             self.append_children(args, words.ref)!;
         }
         self.packet(RawOp.call_trait_witness, .witness(slot), words.as_slice(), t)
@@ -1770,7 +1770,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- Only expression IDs are body-local. Keep argument destinations and
     -- the order in which the source evaluates its arguments unchanged.
     fn append_indexed(*self, items: ExtraSlice, words: *Vec<BodyOperand>) -> !ElabErr void {
-        return error ElabErr.InvalidCall while items.len % 2u32 != 0u32;
+        return error ElabErr.InvalidCall while items.len() % 2u32 != 0u32;
         for i in 0usize..items.len_usize() / 2usize {
             let at = items.start_usize() + 2usize * i;
             words.push(.word(self.extra(at)!));

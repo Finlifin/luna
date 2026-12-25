@@ -216,7 +216,7 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
         x: ExtraSlice,
         y: ExtraSlice,
     ) -> bool {
-        return false while x.len != y.len;
+        return false while x.len() != y.len();
         for i in 0usize..x.len_usize() {
             let a = args[x.start_usize() + i].*;
             let b = args[y.start_usize() + i].*;

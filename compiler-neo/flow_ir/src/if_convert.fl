@@ -158,8 +158,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 {
     let row? = graph.region_row(arm) else { return false; }
     return false while row.kind != .gamma or row.parent != parent or row.owner_node != owner
-        or pkt.state_in.len != pkt.state_out.len or row.state_in.len != pkt.state_in.len
-        or row.state_out.len != pkt.state_in.len;
+        or pkt.state_in.len() != pkt.state_out.len() or row.state_in.len() != pkt.state_in.len()
+        or row.state_out.len() != pkt.state_in.len();
     for k in 0usize..pkt.state_in.len_usize() {
         let id? = graph.packet_state_in(pkt, k) else { return false; }
         return false while graph.packet_state_out(pkt, k) != id
@@ -274,7 +274,7 @@ where
             -- next induction value with the same predicate would put the
             -- condition on the next iteration's address dependency chain
             -- and hide the guarded update from loop rotation.
-            if rrow.kind == .theta and rrow.results.len > 1u32
+            if rrow.kind == .theta and rrow.results.len() > 1u32
                 and graph.extra_word(rrow.results.start_usize()) == cond_v.raw_u32()
             {
                 let output = FlowValId.out_at(nid.raw_u32()).unwrap();

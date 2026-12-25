@@ -976,7 +976,7 @@ fn explicit_cell(
         ) while state.pointee(operand).is_none();
     var at = u32.MAX;
 
-    if row.children.len == 2u32 {
+    if row.children.len() == 2u32 {
         let selector = state.child(row, 1usize)!;
         let index = ty(TermId.ty_usize);
         let selected = if state.kind(selector) == .range_expr {
@@ -1057,7 +1057,7 @@ fn predicate_view(
     let head = state.child(n, 0usize)!;
     let protocol = contract_protocol(state, head);
     if protocol == "repeatable" or protocol == "nonescaping_args" or protocol == "returns_only" {
-        return error ElabErr.InvalidCall while n.children.len != 2u32;
+        return error ElabErr.InvalidCall while n.children.len() != 2u32;
         let operand = state.synth(state.child(n, 1usize)!, null)!;
         let body = state.unit.*.body.body;
         let read = luna_body_ir.BodyExprView<.body = body> { id: operand }
@@ -1078,7 +1078,7 @@ fn predicate_view(
         return state.emit(n, operation, operand.raw_u32().as(u64), expected);
     }
     return state.check(id, expected) while protocol != "separated" and protocol != "sub_view";
-    return error ElabErr.InvalidCall while n.children.len != 3u32;
+    return error ElabErr.InvalidCall while n.children.len() != 3u32;
     let left = view(state, state.child(n, 1usize)!)!;
     let right = view(state, state.child(n, 2usize)!)!;
     let relation = if protocol == "sub_view" { RawOp.mem_sub_view } else { RawOp.mem_separated }
@@ -1093,7 +1093,7 @@ fn view(
     let m = ty(TermId.ty_memory_view);
     return explicit_cell(state, id) while state.kind(id) == .take_view;
     if state.kind(id) == .call and contract_protocol(state, state.child(row, 0usize)!) == "carried_view" {
-        return error ElabErr.InvalidCall while row.children.len != 2u32 or row.flags != 0u16;
+        return error ElabErr.InvalidCall while row.children.len() != 2u32 or row.flags != 0u16;
 
         -- Observe the value itself. AsCell adaptation would select a
         -- different region and taking its address would expose the slot.
@@ -1250,7 +1250,7 @@ fn lower(
         let .clause(role) = n.element else { continue; }
         continue while not (role matches .requires_clause or .ensures_clause or .outcomes_clause);
 
-        if role == .outcomes_clause and n.children.len != 0u32 {
+        if role == .outcomes_clause and n.children.len() != 0u32 {
             let first = h.child(child, 0usize).unwrap();
             if h.element(first) matches .clause(.outcome_case)? {
                 effects.push(outcome_cases.lower(state, child)!);
@@ -1310,7 +1310,7 @@ test projected_calls_observe_affine_arguments_without_moving_them {
     let observed =
         "fn watch(p:*T, f:fn(T)) where T, outcomes f(p.*)'call_outcomes, {}";
     let body = expr_tests.program(observed, code.ref).unwrap();
-    std.panic.assert_eq(body.contracts.outcomes_exprs.len, 1u32);
+    std.panic.assert_eq(body.contracts.outcomes_exprs.len(), 1u32);
     let wrong =
         "struct Record {} fn watch(p:*Record, f:fn(u32)) where outcomes f(p.*)'call_outcomes {}";
     std.panic.assert(expr_tests.program(wrong, code.ref) matches error _);
@@ -1342,8 +1342,8 @@ test memory_contracts_preserve_explicit_cells_and_separation {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert_eq(body.contracts.requires_exprs.len, 1u32);
-    std.panic.assert_eq(body.contracts.outcomes_exprs.len, 1u32);
+    std.panic.assert_eq(body.contracts.requires_exprs.len(), 1u32);
+    std.panic.assert_eq(body.contracts.outcomes_exprs.len(), 1u32);
     std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_spec_unary));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_ref_cell_view));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_separated));
@@ -1395,7 +1395,7 @@ test associated_equalities_are_not_runtime_field_predicates {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert_eq(algebra.contracts.requires_exprs.len, 0u32);
+    std.panic.assert_eq(algebra.contracts.requires_exprs.len(), 0u32);
     let reversed =
         expr_tests
             .program(
@@ -1404,7 +1404,7 @@ test associated_equalities_are_not_runtime_field_predicates {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert_eq(reversed.contracts.requires_exprs.len, 0u32);
+    std.panic.assert_eq(reversed.contracts.requires_exprs.len(), 0u32);
     let primitive =
         expr_tests
             .program(
@@ -1413,13 +1413,13 @@ test associated_equalities_are_not_runtime_field_predicates {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert_eq(primitive.contracts.requires_exprs.len, 0u32);
+    std.panic.assert_eq(primitive.contracts.requires_exprs.len(), 0u32);
 
     let runtime =
         expr_tests
             .program("struct Point { x:u32, } fn bounded(p:Point) where requires p.x == 4u32 {}", code.ref)
             .unwrap();
-    std.panic.assert_eq(runtime.contracts.requires_exprs.len, 1u32);
+    std.panic.assert_eq(runtime.contracts.requires_exprs.len(), 1u32);
 }
 
 test qualified_associated_names_remain_type_operands {
@@ -2434,7 +2434,7 @@ test positional_type_formals_forward_guards_without_erasing_value_preconditions 
     let body = expr_tests.program(std.fmt.format("{}{}", defs, ok).as_str(), code.ref)! {
         err => std.panic.panic("positional type guard {} {}", code, err'tag_name),
     }
-    std.panic.assert_eq(body.contracts.requires_exprs.len, 1u32);
+    std.panic.assert_eq(body.contracts.requires_exprs.len(), 1u32);
     let bad =
         "fn relay(comptime T:Type, out:*T) -> bool "
         "where requires T == u8 or T == u32 { inner(T, out) }";

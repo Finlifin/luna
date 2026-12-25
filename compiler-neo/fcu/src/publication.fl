@@ -35,13 +35,13 @@ fn packed_range(cursor: *u32, len: u32) -> ?ExtraSlice {
 
 fn relocate(s: FnVerificationSummary, cursor: *u32) -> ?FnVerificationSummary {
     var out = s;
-    out.footprint = packed_range(cursor, s.footprint.len)?;
-    out.reachability = packed_range(cursor, s.reachability.len)?;
-    out.param_contracts = packed_range(cursor, s.param_contracts.len)?;
-    out.cleanup_sites = packed_range(cursor, s.cleanup_sites.len)?;
-    out.flow_elisions = packed_range(cursor, s.flow_elisions.len)?;
-    out.text_regions = packed_range(cursor, s.text_regions.len)?;
-    out.callsite_behaviors = packed_range(cursor, s.callsite_behaviors.len)?;
+    out.footprint = packed_range(cursor, s.footprint.len())?;
+    out.reachability = packed_range(cursor, s.reachability.len())?;
+    out.param_contracts = packed_range(cursor, s.param_contracts.len())?;
+    out.cleanup_sites = packed_range(cursor, s.cleanup_sites.len())?;
+    out.flow_elisions = packed_range(cursor, s.flow_elisions.len())?;
+    out.text_regions = packed_range(cursor, s.text_regions.len())?;
+    out.callsite_behaviors = packed_range(cursor, s.callsite_behaviors.len())?;
     out
 }
 
@@ -591,9 +591,9 @@ test private_batch_is_atomic_and_bodies_leave_no_holes {
             VerificationRecord { decl: b, summary: sealed, words: words.as_slice() },
         ];
     std.panic.assert(table.publish_verified(fc.ref.pool, both.as_slice()));
-    std.panic.assert_eq(table.summary(b).unwrap().cleanup_sites.start, 2u32);
+    std.panic.assert_eq(table.summary(b).unwrap().cleanup_sites.start(), 2u32);
     let saved = fc.certificate(b).unwrap().unwrap();
-    std.panic.assert_eq(saved.summary.cleanup_sites.start, 0u32);
+    std.panic.assert_eq(saved.summary.cleanup_sites.start(), 0u32);
     std.panic.assert_eq(saved.words.get(1usize), 9u32);
     std.panic.assert_eq(saved.summary.summary_hash, sealed.summary_hash);
 }

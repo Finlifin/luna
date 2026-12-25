@@ -708,7 +708,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let sig = sig_opt?;
         let core = sigs.function_core(fc, sig.term())?;
-        return null while fc.pool.extra_word(core, 1usize) != arguments.len;
+        return null while fc.pool.extra_word(core, 1usize) != arguments.len();
         let loaded = fc.body_or_load(decl)! {
             _ => return null,
         }

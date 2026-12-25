@@ -472,8 +472,8 @@ fn capture_primary_hir_snapshot(
         let owners = file.owners_slice();
         h.write_u32(file.pkg.*.raw_u16().as(u32));
         h.write_u32(file.module.*.raw_u32());
-        h.write_u32(range.start);
-        h.write_u32(range.len);
+        h.write_u32(range.start());
+        h.write_u32(range.len());
         h.write_u64(owners.len().as(u64));
 
         -- Track top-level plain `impl_def` containers in this file so inherent
@@ -497,7 +497,7 @@ fn capture_primary_hir_snapshot(
 
         for oi in 0usize..owners.len() {
             let o = owners[oi].*;
-            let decl_id = DeclId.new(range.start + oi.as(u32)).unwrap();
+            let decl_id = DeclId.new(range.start() + oi.as(u32)).unwrap();
             let name_str = fc.strings.get(o.name).unwrap_or("");
             h.write_u32(decl_id.raw_u32());
             h.write_str(o.item_tag'tag_name);
@@ -512,8 +512,8 @@ fn capture_primary_hir_snapshot(
             h.write_u32(o.is_transparent_body.select(1u32, 0u32));
             h.write_u32(o.named_impl_or_derive.is_some().select(1u32, 0u32));
             h.write_u32(o.mount_parent.is_some().select(1u32, 0u32));
-            h.write_u32(o.attrs.len);
-            h.write_u32(o.configs.len);
+            h.write_u32(o.attrs.len());
+            h.write_u32(o.configs.len());
             let hh = o.header_hash.bytes;
             h.write_bytes(hh.as_slice());
 
@@ -1024,7 +1024,7 @@ fn extract_sig_rows(fc: *Fcu, id: DeclId) -> ?Tuple<ErrorRowId, EffectRowId> {
                 }
             },
             tag == RawTermTag.refinement
-                and pool.extra_slice(cur).len == 3u32
+                and pool.extra_slice(cur).len() == 3u32
                 and pool.extra_word(cur, 1usize) == TermId.ty_reachability.raw_u32() => {},
             else => {
                 finished = true;
@@ -1098,7 +1098,7 @@ fn capture_verified_entry(fc: *Fcu, id: DeclId) -> ?IncVerifiedEntry {
     let s = cert.summary;
     var lens = Array<u32, 7usize>.from_repeat(0u32);
     for ri in 0usize..7usize {
-        lens[ri].* = s.range(ri).unwrap().len;
+        lens[ri].* = s.range(ri).unwrap().len();
     }
     IncVerifiedEntry {
         decl_id: id,

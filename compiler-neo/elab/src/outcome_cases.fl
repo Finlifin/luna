@@ -25,13 +25,13 @@ fn lower(
         return error ElabErr.InvalidExpression while not (row.element matches .clause(.outcome_case));
         state.site.* = id;
 
-        if row.children.len == 1u32 {
+        if row.children.len() == 1u32 {
             return error ElabErr.InvalidExpression while i + 1usize != count;
             fallback = infra_contracts.effect_word(state, state.child(row, 0usize)!, 0u32)!;
             continue;
         }
 
-        return error ElabErr.InvalidExpression while row.children.len != 2u32;
+        return error ElabErr.InvalidExpression while row.children.len() != 2u32;
         let guard = infra_contracts.predicate_view(state, state.child(row, 0usize)!, 0u32)!;
         let action = infra_contracts.effect_word(state, state.child(row, 1usize)!, 0u32)!;
         cases.push((id, guard, action));
@@ -60,7 +60,7 @@ test outcome_case_conditions_stay_in_the_contract_region {
         err => std.panic.panic("case list {} {}", code, err'tag_name),
     }
     let range = body.contracts.outcomes_exprs;
-    std.panic.assert_eq(range.len, 1u32);
+    std.panic.assert_eq(range.len(), 1u32);
     let root = ExprId.new(body.extra_slice()[range.start_usize()].*).unwrap();
     std.panic.assert(body.root != root);
     let view = BodyExprView<.body = body.ref> { id: root }

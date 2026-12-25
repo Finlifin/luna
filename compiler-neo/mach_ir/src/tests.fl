@@ -3277,7 +3277,7 @@ test pre_ra_dce_keeps_parallel_edges_distinct_and_rejects_wrong_arity {
     ).unwrap();
     var block = f.blocks.get(entry.index()).unwrap();
     let args = block.edge_args;
-    block.edge_args.len = 3u32;
+    block.edge_args = block.edge_args.shrink_len(3u32);
     f.blocks.set(entry.index(), block);
     std.panic.assert_eq(eliminate_dead_mach_insts(f.ref), 0u32);
     std.panic.assert_eq(f.block_param_slice(exit).len(), 2usize);

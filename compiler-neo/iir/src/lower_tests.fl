@@ -751,7 +751,7 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
     let extra = ir.instance_drops.get(0usize).unwrap();
     std.panic.assert_eq(extra.method, destructor);
     std.panic.assert_eq(extra.subject.core, subject);
-    std.panic.assert_eq(extra.type_args.len, 1u32);
+    std.panic.assert_eq(extra.type_args.len(), 1u32);
     std.panic.assert_eq(ir.drop_types.get(extra.type_args.start_usize()).unwrap().core, TermId.ty_u32);
     let out = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
     let .cleanup_scope(scope) = out else {
@@ -802,7 +802,7 @@ test instantiated_drop_uses_overlay_and_records_concrete_method {
             return;
         }
         std.panic.assert_eq(site.witness, destructor);
-        std.panic.assert_eq(site.path.len, 2u32);
+        std.panic.assert_eq(site.path.len(), 2u32);
         let start = site.path.start_usize();
         std.panic.assert_eq(concrete.extra_slice().get(start), 1u32);
         std.panic.assert_eq(concrete.extra_slice().get(start + 1usize), 1u32 - i.as(u32));
@@ -1106,7 +1106,7 @@ test projected_drop_paths_survive_nonzero_certificate_offsets {
         std.panic.assert(false);
         return;
     }
-    std.panic.assert_eq(site.path.len, 2u32);
+    std.panic.assert_eq(site.path.len(), 2u32);
     std.panic.assert_eq(ir.extra_slice().get(site.path.start_usize()), 0u32);
     std.panic.assert_eq(ir.extra_slice().get(site.path.start_usize() + 1usize), 1u32);
     words[4usize].* = 2u32;

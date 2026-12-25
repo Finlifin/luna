@@ -433,7 +433,9 @@ impl:reflection Vm {
         let operand = self.get(f, i.x)!;
         let n = self.index_of(operand)!;
         let msg? = SymId.new(n) else { return error ComptimeErr.InvalidValue; }
-        let span = ItemRelSpan { rel_start: tail[0usize].*, rel_len: tail[1usize].* }
+        let span? = ItemRelSpan.from_raw(tail[0usize].*, tail[1usize].*) else {
+            return error ComptimeErr.InvalidBody;
+        }
         let event: ComptimeSideEffect = if i.op == 140u8 {
             .emit_compile_err { owner: owner, span: span, msg: msg }
         } else {

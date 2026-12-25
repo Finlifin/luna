@@ -243,14 +243,14 @@ fn insert_sorted_hir(
     var end = ranges.len();
     while pos < end {
         let mid = pos + (end - pos) / 2usize;
-        if ranges[mid].start.* < range.start {
+        if ranges[mid].*.start() < range.start() {
             pos = mid + 1usize;
         } else {
             end = mid;
         }
     }
-    while pos < ranges.len() and ranges[pos].start.* == range.start {
-        return while ranges[pos].len.* == range.len;
+    while pos < ranges.len() and ranges[pos].*.start() == range.start() {
+        return while ranges[pos].*.len() == range.len();
         pos += 1usize;
     }
     let _ = files.insert(pos, hir);
@@ -542,7 +542,7 @@ fn is_blanket_or_structural_subject(pool: *luna_pool.SemanticPool, subject: Term
 fn register_derived_links(hir: *luna_hir.FileHir, range: ExtraSlice, links: *Vec<?DeclId>) {
     let owners = hir.owners_slice();
     for k in 0usize..owners.len() {
-        if DeclId.new(range.start + k.as(u32)) is mapped_decl? do {
+        if DeclId.new(range.start() + k.as(u32)) is mapped_decl? do {
             let src_idx = owners[k].decl_id.*.index();
             while links.len() <= src_idx {
                 links.push(null);

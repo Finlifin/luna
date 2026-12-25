@@ -1745,10 +1745,10 @@ where
         or not graph.env_of(write).unwrap().is_empty();
     let load? = graph.decode_packet(read) else { return false; }
     let store? = graph.decode_packet(write) else { return false; }
-    return false while load.val_in.len != 1u32
-        or store.val_in.len != 2u32
-        or load.aux.len != 2u32
-        or store.aux.len != 2u32;
+    return false while load.val_in.len() != 1u32
+        or store.val_in.len() != 2u32
+        or load.aux.len() != 2u32
+        or store.aux.len() != 2u32;
     let (simple_r, _) = single_state_chain_exact(graph, read);
     let (simple_w, _) = single_state_chain_exact(graph, write);
     return false while not simple_r or not simple_w;

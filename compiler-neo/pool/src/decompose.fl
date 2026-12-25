@@ -312,7 +312,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
             {
                 let forward = tag == .contextual_closure;
                 let wrapped = if forward { a } else { b }
-                return false while pool.extra_slice(wrapped).len != 2u32;
+                return false while pool.extra_slice(wrapped).len() != 2u32;
                 for i in 0usize..2usize {
                     let raw = pool.extra_word(wrapped, i).ok_or(FreezeErr.InvalidReference)!;
                     let part = TermId.from_raw(raw).ok_or(FreezeErr.InvalidReference)!;

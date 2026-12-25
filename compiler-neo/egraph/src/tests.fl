@@ -1338,7 +1338,7 @@ test flow_bridge_inplace_aegraph_and_statewalk_writeback {
 
     -- 验证真 1 输入一元包重写：n_blsr 必为 n_vin == 1 且 aux[0] == 17 (bit_blsr)！
     let blsr_pkt = g1.decode_packet(n_blsr).unwrap();
-    std.panic.assert_eq(blsr_pkt.val_in.len, 1u32);
+    std.panic.assert_eq(blsr_pkt.val_in.len(), 1u32);
     std.panic.assert_eq(g1.packet_aux(blsr_pkt, 0usize).unwrap(), 17u32);
 
     -- 验证 checked_trap 节点保持原样未被折叠抹除！

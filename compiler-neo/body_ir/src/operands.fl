@@ -109,7 +109,7 @@ impl:operands BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, qu
     {
         let range = self.packet_range(head, self.body.extra.len(), items)!;
         self.body.extra.reserve(range.len_usize())!;
-        let id = self.body.push_expr(op, pack2(head.low(), range.start), ty, span)!;
+        let id = self.body.push_expr(op, pack2(head.low(), range.start()), ty, span)!;
         self.append_packet(self.body.extra, items)!;
         id
     }
@@ -131,7 +131,7 @@ impl:operands BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, qu
     {
         let range = self.packet_range(head, self.body.patterns.extra.len(), items)!;
         self.body.patterns.extra.reserve(range.len_usize())!;
-        let id = self.push_pattern(op, pack2(head.low(), range.start), .span = span)!;
+        let id = self.push_pattern(op, pack2(head.low(), range.start()), .span = span)!;
         self.append_packet(self.body.patterns.extra, items)!;
         id
     }

@@ -159,7 +159,7 @@ where
         words.try_push(aux[i].*)!;
     }
     let es = graph.try_push_extra_words(words.as_slice())!;
-    pack2(es.start, es.len)
+    pack2(es.start(), es.len())
 }
 
 -- 读取单节点的 `const_int` 立即数值（内联标量常量）

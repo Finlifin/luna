@@ -402,7 +402,7 @@ fn apply(
 
     if tag(source, body) == .block_expr {
         return while not declaration.modifiers.is_pure or not declaration.modifiers.is_comptime;
-        return while h.node(body).unwrap().children.len != 1u32;
+        return while h.node(body).unwrap().children.len() != 1u32;
         value = h.child(body, 0usize).unwrap();
     }
 
@@ -427,7 +427,7 @@ fn apply(
             "__flurry_enum_base_type" or "__flurry_enum_width" => {
                 return error ElabErr.InvalidDeclaration while fn_type or owner.item_tag != .enum_def;
                 return error ElabErr.InvalidCall while not called
-                    or input.hir.node(node).unwrap().children.len != 2u32
+                    or input.hir.node(node).unwrap().children.len() != 2u32
                     or tag(source, rhs) != .resolved_param;
                 let actual = b.child(node, 1usize)!;
                 if fc.strings.get(key) == "__flurry_enum_width" {
@@ -471,7 +471,7 @@ fn apply(
                 return error ElabErr.InvalidDeclaration while not called
                     or attributes.abi.*.is_some()
                     or not (layout or fn_type or (function and not owner.modifiers.is_comptime));
-                return error ElabErr.InvalidCall while input.hir.node(node).unwrap().children.len != 2u32
+                return error ElabErr.InvalidCall while input.hir.node(node).unwrap().children.len() != 2u32
                     or tag(source, rhs) != .resolved_param;
                 let actual = b.child(node, 1usize)!;
                 return error ElabErr.InvalidType while tag(input, actual) != .symbol;

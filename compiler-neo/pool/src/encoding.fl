@@ -32,7 +32,7 @@ derive Clone, Copy for Info;
 impl Info {
     ^attrs.compilation.inline_always
     fn range(self) -> ExtraSlice {
-        if self.len == 0u32 { ExtraSlice.EMPTY } else { ExtraSlice { start: self.data, len: self.len } }
+        if self.len == 0u32 { ExtraSlice.EMPTY } else { ExtraSlice.new(self.data, self.len).unwrap() }
     }
 }
 

@@ -342,7 +342,7 @@ impl:calls Lower {
                 if self.bound_operation(value)! is (decl, operation)? do {
                     let step = named.select(2usize, 1usize);
                     return error IirVerifyErr.MalformedTypeRef while args.len_usize() != step * operation.arity()
-                        or env.len != 0u32 or bindings.len != 0u32;
+                        or env.len() != 0u32 or bindings.len() != 0u32;
                     p.word(decl.raw_u32());
                     p.word(0u32);
                     p.word(operation.code());
@@ -359,7 +359,7 @@ impl:calls Lower {
             },
         }
 
-        let n = if named { args.len / 2u32 } else { args.len }
+        let n = if named { args.len() / 2u32 } else { args.len() }
         var runtime = RuntimeEnvId.empty;
         var delivered = Vec<ExprId>.new();
         var carried = Vec<luna_pool.RuntimeAtom>.new();
@@ -389,7 +389,7 @@ impl:calls Lower {
         return error IirVerifyErr.MalformedTypeRef while omit.len() > n.as(usize);
         p.word(n - omit.len().as(u32));
         p.word((delivered.len() + carried.len()).as(u32));
-        p.word(bindings.len);
+        p.word(bindings.len());
         self.runtime_inputs(p.ref, args, named, omit.as_slice())!;
 
         for i in 0usize..carried.len() {
@@ -478,7 +478,7 @@ impl:calls Lower {
                 let w = self.body.*.witness_of(witness).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
                 return error IirVerifyErr.UnresolvedMetaOrEvidence while w.trait_decl != iface
                     or w.subject != subject
-                    or w.impl_subst.len % 2u32 != 0u32
+                    or w.impl_subst.len() % 2u32 != 0u32
                     or w.phase != .runtime_phase;
                 var selected_decl = DeclId.new(0u32).unwrap();
                 var dyn_subst = Vec<TypeRef>.new();
@@ -555,7 +555,7 @@ impl:calls Lower {
             or subject != w.subject;
         var p = Packet.new();
         let args = call.actuals().ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
-        let count = args.len / call.indexed.select(2u32, 1u32);
+        let count = args.len() / call.indexed.select(2u32, 1u32);
         var delivered = Vec<ExprId>.new();
         let own = method_arguments.ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
 
@@ -630,8 +630,8 @@ impl:calls Lower {
             }
 
             p.word(runtime.raw_u32());
-            p.word(selected.deliveries.start);
-            p.word(selected.deliveries.len);
+            p.word(selected.deliveries.start());
+            p.word(selected.deliveries.len());
             return error IirVerifyErr.DanglingRuntimeEnv while selected.deliveries.end_usize()
                 > self.out.*.deliveries.len();
             let site = self.emit(f, RawIirOp.call_direct, p.ref);
@@ -697,7 +697,7 @@ impl:calls Lower {
             p.push(self.visit(delivered.get(i).unwrap())!);
         }
 
-        p.word((types.len + own.len) / 2u32);
+        p.word((types.len() + own.len()) / 2u32);
         for group in [types, own] {
             for i in 0usize..group.len_usize() / 2usize {
                 p.ty(self.type_at(group.start_usize() + i * 2usize)!);
@@ -705,8 +705,8 @@ impl:calls Lower {
         }
 
         p.word(runtime.raw_u32());
-        p.word(w.env_deliveries.start);
-        p.word(w.env_deliveries.len);
+        p.word(w.env_deliveries.start());
+        p.word(w.env_deliveries.len());
         return error IirVerifyErr.DanglingRuntimeEnv while w.env_deliveries.end_usize()
             > self.out.*.deliveries.len();
         self.emit(f, RawIirOp.call_direct, p.ref)
@@ -718,9 +718,9 @@ impl:calls Lower {
         let _ = self.captures.pop();
         var p = Packet.new();
         p.push(body);
-        p.word(c.parameters.len);
+        p.word(c.parameters.len());
         self.fields(p.ref, c.parameters)!;
-        p.word(c.captures.len / 4u32);
+        p.word(c.captures.len() / 4u32);
         for i in 0usize..c.captures.len_usize() / 4usize {
             let at = c.captures.start_usize() + 4usize * i;
             p.word(self.read(at)!);
@@ -883,7 +883,7 @@ impl:calls Lower {
     }
 
     fn effect_keys(*self, p: *Packet, keys: ExtraSlice) -> !IirVerifyErr void {
-        return error IirVerifyErr.MalformedTypeRef while keys.len % 2u32 != 0u32;
+        return error IirVerifyErr.MalformedTypeRef while keys.len() % 2u32 != 0u32;
         for i in 0usize..keys.len_usize() / 2usize {
             let at = keys.start_usize() + i * 2usize;
             let op = self.read(at)!;
@@ -943,7 +943,7 @@ impl:calls Lower {
                 p.push(self.visit(computation)!);
                 let index = p.aux.len();
                 p.word(0u32);
-                p.word(outer.len / 2u32);
+                p.word(outer.len() / 2u32);
 
                 var at = handlers.start_usize();
                 var count = 0u32;

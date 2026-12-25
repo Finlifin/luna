@@ -164,7 +164,7 @@ impl Revision {
             let owner = file.owners_slice()[j].*;
             let start = file.diag_span(owner.node).unwrap().start;
             let rel = file.node(owner.node).unwrap().span;
-            let origin = if rel.is_expansion() { start } else { start - rel.rel_start }
+            let origin = if rel.is_expansion() { start } else { start - rel.rel_start() }
             let source = DeclSource {
                 declaration: file.diag_span(owner.node),
                 pkg: file.pkg.*,
@@ -177,7 +177,7 @@ impl Revision {
         }
         for j in 0usize..sources.len() {
             return false while j > u32.MAX.as(usize);
-            let raw? = range.start.checked_add(j.as(u32)) else { return false; }
+            let raw? = range.start().checked_add(j.as(u32)) else { return false; }
             let id? = DeclId.new(raw) else { return false; }
             return false while not fc.refresh_source(id, sources.get(j).unwrap(), .reuse_body_slot = true);
         }

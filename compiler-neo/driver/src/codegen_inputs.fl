@@ -358,7 +358,7 @@ fn collect_intrinsics(unit: *IirUnit, out: *Vec<CodegenIntrinsic>) -> !DriverErr
 
         let view = IirInstView<.unit = unit> { id: id }
         let .intrinsic(call) = view else { return error DriverErr.CompilationFailed; }
-        return error DriverErr.CompilationFailed while call.bindings.len != 4u32;
+        return error DriverErr.CompilationFailed while call.bindings.len() != 4u32;
 
         let start = call.bindings.start_usize();
         let variant = unit.extra_slice()[start + 1usize].*;

@@ -11152,7 +11152,7 @@ test propagate_constructed_error_branches_only_once {
         var mf = lower_flow_to_mach_x86(g.ref, IselConfig { features: IsaFeatureMask.x86_64_v3() }).unwrap();
         var branches = 0usize;
         for bi in 0usize..mf.block_count() {
-            if mf.blocks.get(bi).unwrap().succs.len == 2u32 { branches += 1usize; }
+            if mf.blocks.get(bi).unwrap().succs.len() == 2u32 { branches += 1usize; }
         }
         std.panic.assert_eq(branches, if mode == 3usize { 2usize } else { 1usize });
         let target = RegTargetConfig.x86_64_flurry_fast();

@@ -304,7 +304,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             let task = drops[i].*;
             h.write_u32(task.method.raw_u32());
             ty(h.ref, pool, task.subject.core, task.subject.env);
-            h.write_u32(task.type_args.len);
+            h.write_u32(task.type_args.len());
 
             for j in task.type_args.start_usize()..task.type_args.end_usize() {
                 let arg = drop_types[j].*;
@@ -355,8 +355,8 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             ty(h.ref, pool, inst_ty.term(), inst_env);
 
             let span = spans[i].*;
-            h.write_u32(span.rel_start);
-            h.write_u32(span.rel_len);
+            h.write_u32(span.rel_start());
+            h.write_u32(span.rel_len());
 
             var hashed_packet = false;
             if op.is_packet() {

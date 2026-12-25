@@ -65,7 +65,7 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn indexing_protocol(*self, n: HirNode, base: ExprId, write: bool) -> !ElabErr ExprId {
-        return error ElabErr.InvalidCall while n.children.len != 2u32;
+        return error ElabErr.InvalidCall while n.children.len() != 2u32;
         let position = self.child(n, 1usize)!;
         let hint: ?TypeRef = if self.kind(position) == .lit { ty(TermId.ty_usize) } else { null }
         let index = self.check(position, hint)!;

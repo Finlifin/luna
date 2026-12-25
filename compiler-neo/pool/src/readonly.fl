@@ -378,7 +378,7 @@ impl ReadonlyLane {
     fn ready_range(*self, i: usize) -> ExtraSlice {
         let n = self.ready_word(self.len.* + i * 4usize);
         return ExtraSlice.EMPTY while n == 0u32;
-        ExtraSlice { start: self.ready_word(self.data.* + i * 4usize), len: n }
+        ExtraSlice.new(self.ready_word(self.data.* + i * 4usize), n).unwrap()
     }
 
     fn ready_len(*self, i: usize) -> usize = self.ready_word(self.len.* + i * 4usize).as(usize);

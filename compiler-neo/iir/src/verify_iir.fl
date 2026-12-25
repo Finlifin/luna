@@ -181,7 +181,7 @@ fn check_origin(op: RawIirOp, span: ItemRelSpan) -> !IirVerifyErr void {
     let valid = if span.is_expansion() {
         span.expansion_id().is_some()
     } else {
-        span.rel_len > 0u32 and span.to_file_range(0u32).is_some()
+        span.rel_len() > 0u32 and span.to_file_range(0u32).is_some()
     }
     return error IirVerifyErr.MissingDiagnosticSpan while not valid;
 }
@@ -510,7 +510,7 @@ fn check_instructions(
                 ) => return error IirVerifyErr.InvalidTableIndex while unit.pattern_op(bind.pat).is_none(),
                 .intrinsic(call) => {
                     let first = call.bindings.start_usize();
-                    return error IirVerifyErr.UnverifiedSafety while call.bindings.len != 4u32
+                    return error IirVerifyErr.UnverifiedSafety while call.bindings.len() != 4u32
                         or extra[first + 1usize].* == u32.MAX
                         or extra[first + 3usize].* > 1u32;
                     let code = extra[first + 2usize].*;
@@ -657,7 +657,7 @@ where
     requires separated(unit, types),
 {
     let words = closure.parameters;
-    return error IirVerifyErr.InvalidTableIndex while words.len < 2u32;
+    return error IirVerifyErr.InvalidTableIndex while words.len() < 2u32;
     let base = words.start_usize();
     let n = unit.extra.get(base).unwrap().as(usize);
     let count = base + 1usize + n;

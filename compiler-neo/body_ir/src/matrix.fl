@@ -474,7 +474,7 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
 
             let head =
                 matrix.lower(arm.pattern.raw_u32(), self.body.pat_count(), ExtraSlice.EMPTY, tail, 0usize)!;
-            rows.try_push(Row { arm: range.start + i.as(u32), head: head })!;
+            rows.try_push(Row { arm: range.start() + i.as(u32), head: head })!;
             self.body.arms.try_push(arm)!;
         }
 

@@ -81,7 +81,7 @@ impl:projections Lower {
             _ => return error IirVerifyErr.MalformedTypeRef,
         }
         return error IirVerifyErr.MalformedTypeRef while meta.kind != .enumeration
-            or meta.fields.len == 0u32;
+            or meta.fields.len() == 0u32;
         self.out.*.nominals.push(owner);
         var p = Packet.new();
         p.push(base);

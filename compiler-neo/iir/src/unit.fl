@@ -886,9 +886,9 @@ where
     pub fn operands(*self, id: IirInstId) -> ?Operands {
         let slice = self.packet(id)?;
         let n = self.extra.get(slice.start_usize())?;
-        return null while n >= slice.len;
-        let ids = ExtraSlice.new(slice.start + 1u32, n)?;
-        let aux = ExtraSlice.new(slice.start + 1u32 + n, slice.len - n - 1u32)?;
+        return null while n >= slice.len();
+        let ids = ExtraSlice.new(slice.start() + 1u32, n)?;
+        let aux = ExtraSlice.new(slice.start() + 1u32 + n, slice.len() - n - 1u32)?;
         Operands { inputs: InstList { range: ids }, aux: aux }
     }
 

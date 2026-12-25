@@ -3,7 +3,7 @@
     byte, including previously invalid enum representations. An unsupported
     operation, mutable memory, a trap or a missing value cancels the rewrite.
 -}
-use luna_base.SymId;
+use luna_base.{ExtraSlice, SymId}
 use luna_fcu.Fcu;
 use requests.DriverErr;
 use luna_flow_ir.{
@@ -148,7 +148,7 @@ impl Evaluation {
                 let result = self.walk(g, child, imports, data, depth + 1usize, 0usize, null, whole)?;
                 result match {
                     .returned { value: v } => return Outcome.returned { value: v },
-                    .yielded { value: v } if p.val_out_tys.len == 1u32 => self.save(id, v),
+                    .yielded { value: v } if p.val_out_tys.len() == 1u32 => self.save(id, v),
                     .fallthrough if p.val_out_tys.is_empty() => {},
                     _ => return null,
                 }
@@ -218,10 +218,10 @@ impl Evaluation {
                 .bool_logic => {
                     return null while hot.result_ty.term() != TermId.ty_bool or x > 1u64;
                     let sub = g.packet_aux(p, 0usize)?;
-                    if sub == 0u32 and p.val_in.len == 1u32 {
+                    if sub == 0u32 and p.val_in.len() == 1u32 {
                         1u64 - x
                     } else {
-                        return null while p.val_in.len != 2u32;
+                        return null while p.val_in.len() != 2u32;
                         let y = self.scalar(g.packet_val_in(p, 1usize)?)?;
                         return null while y > 1u64;
                         sub match {
@@ -273,7 +273,7 @@ impl Evaluation {
         }
         return null while depth == 0usize;
         return Outcome.fallthrough while row.results.is_empty();
-        return null while row.results.len != 1u32;
+        return null while row.results.len() != 1u32;
         let output = FlowValId.new(g.extra_word(row.results.start_usize())?)?;
         Outcome.yielded { value: self.read(output)? }
     }
@@ -595,8 +595,8 @@ fn emit_dispatch(
         hot.flags.is_dead = true;
         g.try_update_hot_row(old, hot)! { _ => return error DriverErr.CompilationFailed, }
     }
-    mid.results.len = 0u32;
-    mid.nodes.len = 0u32;
+    mid.results = ExtraSlice.EMPTY;
+    mid.nodes = ExtraSlice.EMPTY;
     mid.owner_node = null;
     g.try_update_region_row(plan.middle, mid)! { _ => return error DriverErr.CompilationFailed, }
 }

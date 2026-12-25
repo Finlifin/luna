@@ -137,7 +137,7 @@ where
             .runtime_global => .runtime_global,
             .runtime_field => .runtime_field,
             .type_core => .type_core,
-            .refinement => if pool.extra_slice(self.id.*).len == 2u32 { .refined } else { .reachability },
+            .refinement => if pool.extra_slice(self.id.*).len() == 2u32 { .refined } else { .reachability },
             .val_nominal => .nominal_value,
             _ => .constant,
         }

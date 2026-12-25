@@ -979,7 +979,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         }
 
                         let words = fc.pool.extra_slice(entry.subject);
-                        continue while words.len < 3u32
+                        continue while words.len() < 3u32
                             or fc.pool.extra_word(entry.subject, 0usize) != tuple_decl.raw_u32();
                         var bound = Vec<TermId>.new();
                         var parametric = true;
@@ -1578,7 +1578,7 @@ test default_trait_methods_use_interface_binders_and_the_selected_witness {
     let .call(.method { member, iface, ... }) = view else { std.panic.panic("missing default method"); }
     std.panic.assert_eq(iface, record.trait_decl);
     std.panic.assert(member != iface);
-    std.panic.assert_eq(call.actuals().unwrap().len, 2u32);
+    std.panic.assert_eq(call.actuals().unwrap().len(), 2u32);
 }
 
 test a_type_parameter_dispatches_on_its_value_domain {

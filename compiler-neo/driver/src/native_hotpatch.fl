@@ -1364,7 +1364,7 @@ fn build_snap_owner(
                 -- A mounted method can only be rebuilt as an independent
                 -- root when its instance needs no type or environment inputs.
                 let independent = owner.lexical_parent.is_none()
-                    or (u.key.type_args.len.* == 0u32 and u.key.receiver.*.is_none()
+                    or (u.key.type_args.*.len() == 0u32 and u.key.receiver.*.is_none()
                         and u.key.env_shape.* matches .empty);
                 if independent and product_is_single_leaf_text(prod) {
                     flags = bit_or(flags, OWNER_FLAG_PATCHABLE_LEAF);

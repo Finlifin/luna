@@ -333,7 +333,7 @@ fn is_spliceable_leaf_summary(callee: *InlineSummary) -> bool {
         if fn_row.op.is_structural() or fn_row.op == .err_elim or is_unspliceable_op(fn_row.op) {
             return false;
         }
-        if fn_row.op == .early_exit and fn_row.flags.is_packet and fn_row.packet_extra.len >= 4u32 {
+        if fn_row.op == .early_exit and fn_row.flags.is_packet and fn_row.packet_extra.len() >= 4u32 {
             let ps = fn_row.packet_extra.start_usize();
             let n_vin = slice_ref.extra.get(ps).unwrap_or(0u32).as(usize);
             let n_sin = slice_ref.extra.get(ps + 1usize).unwrap_or(0u32).as(usize);
@@ -1683,7 +1683,7 @@ fn fold_theta_void_exit(
                         thot.result_ty != exit.result_ty
                             or thot.flags.is_volatile
                             or not ep.val_in.is_empty()
-                            or ep.aux.len != 1u32
+                            or ep.aux.len() != 1u32
                             or graph.packet_aux(ep, 0usize) != FLOW_RET_ABI_SCALAR
                             or not ep.state_in.is_empty()
                             or not ep.state_out.is_empty()
@@ -1782,9 +1782,9 @@ fn fold_theta_void_exit(
                 graph.try_update_hot_row(stop, early)! {
                     _ => return error DriverErr.CompilationFailed,
                 }
-                while arm.nodes.len > 0u32 {
+                while arm.nodes.len() > 0u32 {
                     let raw = graph.extra_word(arm.nodes.end_usize() - 1usize).unwrap();
-                    arm.nodes.len -= 1u32;
+                    arm.nodes = arm.nodes.shrink_len(arm.nodes.len() - 1u32);
                     break while raw == stop.raw_u32();
                 }
                 let false_nid =
@@ -2459,7 +2459,7 @@ fn fold_switch_guard(
 ) -> !DriverErr bool {
     var branch = graph.hot_row(guard).unwrap();
     let packet? = graph.decode_packet(guard) else { return false; }
-    return false while packet.val_in.len != 1u32
+    return false while packet.val_in.len() != 1u32
         or packet.val_out_tys.len_usize() > 1usize
         or not branch.flags.has_state_edge
         or branch.flags.has_dialect_ext;
@@ -2615,9 +2615,9 @@ fn fold_switch_guard(
             graph.try_update_hot_row(stop, early)! {
                 _ => return error DriverErr.CompilationFailed,
             }
-            while arm.nodes.len > 0u32 {
+            while arm.nodes.len() > 0u32 {
                 let raw = graph.extra_word(arm.nodes.end_usize() - 1usize).unwrap();
-                arm.nodes.len -= 1u32;
+                arm.nodes = arm.nodes.shrink_len(arm.nodes.len() - 1u32);
                 break while raw == stop.raw_u32();
             }
             if not no_result {
@@ -2849,14 +2849,14 @@ fn fold_region_guard(
             graph.try_update_hot_row(guard, branch)! {
                 _ => return error DriverErr.CompilationFailed,
             }
-            while lrow_m.nodes.len > 0u32 {
+            while lrow_m.nodes.len() > 0u32 {
                 let id = graph.extra_word(lrow_m.nodes.end_usize() - 1usize).unwrap();
-                lrow_m.nodes.len -= 1u32;
+                lrow_m.nodes = lrow_m.nodes.shrink_len(lrow_m.nodes.len() - 1u32);
                 break while id == lstop.raw_u32();
             }
-            while rrow_m.nodes.len > 0u32 {
+            while rrow_m.nodes.len() > 0u32 {
                 let id = graph.extra_word(rrow_m.nodes.end_usize() - 1usize).unwrap();
-                rrow_m.nodes.len -= 1u32;
+                rrow_m.nodes = rrow_m.nodes.shrink_len(rrow_m.nodes.len() - 1u32);
                 break while id == rstop.raw_u32();
             }
             lrow_m.state_in = cur_row.state_in;
@@ -2973,9 +2973,9 @@ fn fold_region_guard(
         graph.try_update_hot_row(guard, branch)! {
             _ => return error DriverErr.CompilationFailed,
         }
-        while done.nodes.len > 0u32 {
+        while done.nodes.len() > 0u32 {
             let id = graph.extra_word(done.nodes.end_usize() - 1usize).unwrap();
-            done.nodes.len -= 1u32;
+            done.nodes = done.nodes.shrink_len(done.nodes.len() - 1u32);
             break while id == stop.raw_u32();
         }
         rest.state_in = cur_row.state_in;
@@ -3602,7 +3602,7 @@ fn splice_body_inside_tx(
         continue while fnode.is_drop_node and caller_has_drop;
 
         if fnode.op == .early_exit {
-            if fnode.flags.is_packet and fnode.packet_extra.len >= 4u32 {
+            if fnode.flags.is_packet and fnode.packet_extra.len() >= 4u32 {
                 let ps = fnode.packet_extra.start_usize();
                 let n_vin = slice_ref.extra.get(ps).unwrap_or(0u32).as(usize);
                 if n_vin >= 1usize {
@@ -3618,7 +3618,7 @@ fn splice_body_inside_tx(
 
         var mapped_data = fnode.data;
         if fnode.flags.is_packet {
-            return false while fnode.packet_extra.len < 4u32;
+            return false while fnode.packet_extra.len() < 4u32;
             let ps = fnode.packet_extra.start_usize();
             let n_vin = slice_ref.extra.get(ps).unwrap_or(0u32).as(usize);
             let n_sin = slice_ref.extra.get(ps + 1usize).unwrap_or(0u32).as(usize);
@@ -4154,6 +4154,7 @@ where
             if callee_graphs.pop() is cg_slot? do {
                 if cg_slot is cg_val? do {
                     var callee_flow = cg_val;
+                    let is_always = callee_sum.hint.* == .always;
                     var splice_res =
                         try_splice_callee_graph(
                             pool,
@@ -4166,8 +4167,14 @@ where
                             metas[si].import_syms.as_slice(),
                             caller_imports,
                             pending,
-                            .allow_wrapper = allow_wrapper,
-                            .call_limit = if in_loop { 3usize } else { 1usize },
+                            .allow_wrapper = allow_wrapper or is_always,
+                            .call_limit = if is_always {
+                                4usize
+                            } else if in_loop {
+                                3usize
+                            } else {
+                                1usize
+                            },
                         );
                     if allow_wrapper and profile == .max_opt {
                         splice_res match {
@@ -4591,7 +4598,12 @@ test native_slot_accessor_and_loop_early_exit_arm_inlining {
         "    42i32\n"
         "}\n";
     native_pipeline_tests
-        .assert_native_tpde_and_max_opt_exit("slot-accessor-and-loop-arm", source, 42i32, .sysroot = "library");
+        .assert_native_tpde_and_max_opt_exit(
+            "slot-accessor-and-loop-arm",
+            source,
+            42i32,
+            .sysroot = "library",
+        );
     var opts = requests.SessionOptions.default_options();
     opts.no_cache = true;
     opts.backend = requests.BackendKind.max_opt;
@@ -4603,9 +4615,114 @@ test native_slot_accessor_and_loop_early_exit_arm_inlining {
     let req = requests.SemanticRequest { path: src_path.as_str(), sysroot: "library" }
     let dump = drv.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
     std.panic.assert_eq(dump.exit_code, 0i32);
+
     -- Verify `checked_slot` was inlined into the loop handler and does not remain
     -- as an outline `apply_direct` call inside `sum_with_inner_while_early_exit`.
     let text = dump.payload.as_str();
     std.panic.assert(text.contains("sum_with_inner_while_early_exit"));
     std.panic.assert(not text.contains("call checked_slot"));
+}
+
+test native_option_case_inline_always_elides_call_and_slot {
+    let source =
+        "use std.prelude.*;\n"
+        "use builtin.OptionCase;\n"
+        "^attrs.packed.byte\n"
+        "struct PairSpan {\n"
+        "    private start: u32,\n"
+        "    private len: u32,\n"
+        "}\n"
+        "derive Clone, Copy, Eq for PairSpan;\n"
+        "impl PairSpan {\n"
+        "    pure fn new(start: u32, len: u32) -> ?Self {\n"
+        "        let _? = start.checked_add(len) else { return null; }\n"
+        "        Self { start: start, len: len }\n"
+        "    }\n"
+        "    pure fn start(self) -> u32 = self.start;\n"
+        "    pure fn len(self) -> u32 = self.len;\n"
+        "}\n"
+        "unsafe impl OptionCase for PairSpan {\n"
+        "    ^attrs.compilation.inline_always\n"
+        "    pure fn option_case_is_some(*self) -> bool {\n"
+        "        let s = self.*;\n"
+        "        s.start != u32.MAX or s.len != u32.MAX\n"
+        "    }\n"
+        "    ^attrs.compilation.inline_always\n"
+        "    unsafe fn option_case_null() -> Self = Self { start: u32.MAX, len: u32.MAX };\n"
+        "}\n"
+        "struct PlainHandle { raw: u32 }\n"
+        "derive Clone, Copy, Eq for PlainHandle;\n"
+        "unsafe impl OptionCase for PlainHandle {\n"
+        "    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;\n"
+        "    unsafe fn option_case_null() -> Self = Self { raw: u32.MAX };\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn inspect_pair(x: ?PairSpan) -> u32 {\n"
+        "    let p? = x else { return 7u32; }\n"
+        "    p.start() + p.len()\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn inspect_handle(h: ?PlainHandle) -> u32 {\n"
+        "    let v? = h else { return 0u32; }\n"
+        "    v.raw\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn make_null_pair() -> ?PairSpan { null }\n"
+        "pub fn main() -> i32 {\n"
+        "    return 1i32 while Type.size_of(?PairSpan) != 8usize or Type.size_of(?PlainHandle) != 4usize;\n"
+        "    let a = PairSpan.new(10u32, 20u32);\n"
+        "    let b = make_null_pair();\n"
+        "    let c: ?PairSpan = PairSpan.new(0u32, 0u32);\n"
+        "    return 2i32 while c.is_none();\n"
+        "    let h1: ?PlainHandle = PlainHandle { raw: 5u32 };\n"
+        "    let h0: ?PlainHandle = null;\n"
+        "    (inspect_pair(a) + inspect_pair(b) + inspect_handle(h1) + inspect_handle(h0)).as(i32)\n"
+        "}\n";
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit(
+            "option-case-inline-always",
+            source,
+            42i32,
+            .sysroot = "library",
+        );
+    var opts = requests.SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = requests.BackendKind.max_opt;
+    opts.opt_level = 3u8;
+    opts.target_cpu = requests.TargetCpuProfile.x86_64_v3;
+    let src_path = std.fmt.format("/tmp/luna-opt-case-inline-{}.fl", std.process.id());
+    var drv = engine.DriverEngine.new(opts);
+    drv.set_overlay(src_path.as_str(), source).unwrap();
+    let req = requests.SemanticRequest { path: src_path.as_str(), sysroot: "library" }
+    let dump = drv.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let text = dump.payload.as_str();
+    let (_, after_inspect) = text.split_once("inspect_pair").unwrap();
+    let inspect_body = if after_inspect.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        after_inspect
+    }
+
+    -- Verify `option_case_is_some` was force-inlined and mem2reg removed the temporary stack slot.
+    std.panic.assert(not inspect_body.contains("(op apply_direct)"));
+    std.panic.assert(not inspect_body.contains("(op stack_slot)"));
+    let (_, after_handle) = text.split_once("inspect_handle").unwrap();
+    let handle_body = if after_handle.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        after_handle
+    }
+    std.panic.assert(not handle_body.contains("(op apply_direct)"));
+    std.panic.assert(not handle_body.contains("(op stack_slot)"));
+    let (_, after_null) = text.split_once("make_null_pair").unwrap();
+    let null_body = if after_null.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        after_null
+    }
+    std.panic.assert(not null_body.contains("(op apply_direct)"));
 }

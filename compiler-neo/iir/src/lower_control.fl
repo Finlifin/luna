@@ -613,8 +613,8 @@ impl:control Lower {
         return error IirVerifyErr.InvalidControlTarget while not source.validate_plan(plan);
 
         let first = plan.nodes.start_usize();
-        p.word(plan.root_decision - plan.nodes.start);
-        p.word(plan.nodes.len);
+        p.word(plan.root_decision - plan.nodes.start());
+        p.word(plan.nodes.len());
         p.word(plan.is_exhaustive.select(1u32, 0u32));
 
         let offsets = p.aux.len();
@@ -639,7 +639,7 @@ impl:control Lower {
             p.word(target(n.yes, first));
             p.word(target(n.no, first));
             p.word(if n.pattern is pat? do { pat.raw_u32() } else { u32.MAX });
-            p.word(n.path.len);
+            p.word(n.path.len());
 
             var at = 0usize;
             while at < n.path.len_usize() {
@@ -862,7 +862,7 @@ impl:control Lower {
                         let label = self.read(start + 2usize * j)!;
                         let key = if errors { self.error_label(label)! } else { label }
                         p.word(if row is r? do { self.row_tag(r, key)! } else { key });
-                        p.word(self.read(start + 2usize * j + 1usize)! - plan.nodes.start);
+                        p.word(self.read(start + 2usize * j + 1usize)! - plan.nodes.start());
                     }
                 },
 
@@ -947,8 +947,8 @@ impl:control Lower {
         d.word(site.runs_on_unwind.select(1u32, 0u32));
         d.word(if plan.method is target? do { target.raw_u32() } else { u32.MAX });
         d.word(site.conditional.select(1u32, 0u32));
-        d.word(plan.deliveries.start);
-        d.word(plan.deliveries.len);
+        d.word(plan.deliveries.start());
+        d.word(plan.deliveries.len());
 
         -- A one-component local projection is stored inline in the
         -- summary. Preserve it when extending the path at specialization.

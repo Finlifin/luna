@@ -105,8 +105,8 @@ where
         let other = pool.tag_of(b);
         if congruence.constructor(tag) and congruence.constructor(other) {
             return error TrialErr.Rejected while tag != other;
-            let n = pool.extra_slice(a).len;
-            return error TrialErr.Rejected while n != pool.extra_slice(b).len;
+            let n = pool.extra_slice(a).len();
+            return error TrialErr.Rejected while n != pool.extra_slice(b).len();
             return error TrialErr.Rejected while n == 0u32
                 and not data_is_term(tag)
                 and pool.data_of(a) != pool.data_of(b);

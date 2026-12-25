@@ -343,8 +343,7 @@ where
                 and kill(self.state_view(), .heap, .external)
                 and system(),
     {
-        return error AllocErr.OutOfMemory while args.len() > u32.MAX.as(usize) - self.args.len();
-        let r = ExtraSlice { start: self.args.len().as(u32), len: args.len().as(u32) }
+        let r = ExtraSlice.from_range(self.args.len(), args.len()).ok_or(AllocErr.OutOfMemory)!;
         self.terms.try_reserve(1usize)!;
         self.args.try_extend_from_slice(args)!;
         self.try_intern_term(.instantiate { core_template: core_template, env: env, args: r })

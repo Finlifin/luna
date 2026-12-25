@@ -393,7 +393,7 @@ where
             return failed() while args.end_usize() > cold.len();
 
             var types = Vec<TypeRef>.new();
-            for j in args.start.as(usize)..args.end_usize() {
+            for j in args.start_usize()..args.end_usize() {
                 let t? = TermId.from_raw(cold[j].*) else { return failed(); }
                 return failed() while not fc.pool.contains(t);
                 types.push(TypeRef.pure_core(t));

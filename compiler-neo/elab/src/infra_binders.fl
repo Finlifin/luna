@@ -403,7 +403,7 @@ impl:binders Binder {
                         args[at - 1usize].*
                     },
 
-                    has(parameter.flags, 128u16) and parameter.children.len >= 2u32 => {
+                    has(parameter.flags, 128u16) and parameter.children.len() >= 2u32 => {
                         let default_node = scope.hir.child(edge, 1usize).unwrap();
                         let value = binder.resolve(default_node)!;
                         address = binder.address_carrier(default_node, value)!;
@@ -456,7 +456,7 @@ impl:binders Binder {
                         var peeled = raw_carrier;
                         for _ in 0usize..128usize {
                             break while fc.pool.tag_of(peeled.core) != RawTermTag.refinement
-                                or fc.pool.extra_slice(peeled.core).len != 3u32
+                                or fc.pool.extra_slice(peeled.core).len() != 3u32
                                 or fc.pool.extra_word(peeled.core, 1usize)
                                     != TermId.ty_reachability.raw_u32();
                             let base =

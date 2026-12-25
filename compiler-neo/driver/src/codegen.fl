@@ -219,7 +219,7 @@ fn expand(
     let id = item.key.decl;
     let reusable =
         allow_reuse
-            and (item.key.type_args.len != 0u32
+            and (item.key.type_args.len() != 0u32
                 or item.key.receiver.is_some()
                 or not (item.key.env_shape matches .empty));
     if reusable {

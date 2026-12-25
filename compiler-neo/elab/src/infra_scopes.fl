@@ -419,7 +419,7 @@ impl:scopes Binder {
             function = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
         }
         let core = pool.function_core(function).ok_or(ElabErr.InvalidCall)!;
-        let count = row.children.len - 1u32;
+        let count = row.children.len() - 1u32;
         return error ElabErr.InvalidCall while pool.extra_word(core, 1usize) != count;
         var words = Vec<u32>.new();
         words.push(callee.raw_u32());
@@ -550,7 +550,7 @@ impl:scopes Binder {
         while i > 1usize {
             i -= 1usize;
             let arm = self.child(id, i)!;
-            return error ElabErr.InvalidPattern while h.node(arm).unwrap().children.len != 2u32;
+            return error ElabErr.InvalidPattern while h.node(arm).unwrap().children.len() != 2u32;
             let pat = self.child(arm, 0usize)!;
             let .pattern(p)? = h.element(pat) else { return error ElabErr.InvalidPattern; }
             let which = h.pat_tag(p).unwrap() match {
@@ -579,7 +579,7 @@ impl:scopes Binder {
                             self.fc.*.pool.data_of(ty)
                         } else {
                             return error ElabErr.InvalidType while which == 1usize
-                                and self.fc.*.pool.extra_slice(ty).len != 3u32;
+                                and self.fc.*.pool.extra_slice(ty).len() != 3u32;
                             self.fc.*.pool.extra_word(ty, 2usize * which).ok_or(ElabErr.InvalidType)!
                         }
                         payload = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
@@ -639,7 +639,7 @@ impl:scopes Binder {
         let file = self.input.*;
         let h = file.hir;
         let row = h.node(id)?;
-        return null while row.children.len != 2u32 or row.flags != 0u16;
+        return null while row.children.len() != 2u32 or row.flags != 0u16;
         let head = h.child(id, 0usize)?;
         let .expr(e)? = h.element(head) else { return null; }
         let kind = h.expr_tag(e)?;

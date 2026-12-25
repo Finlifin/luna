@@ -373,7 +373,7 @@ fn lower_error_op(inst: Inst, err: luna_body_ir.ErrorExpr) -> Step {
         .propagate(value) => i.x = value.raw_u32(),
         .handle { value, pre: _, before: _, post: _, after: _, handlers } => {
             i.x = value.raw_u32();
-            i.y = handlers.start - 5u32;
+            i.y = handlers.start() - 5u32;
             args = handlers;
         },
     }
@@ -391,12 +391,12 @@ fn lower_aggregate(inst: Inst, v: luna_body_ir.AggregateExpr) -> Step {
         },
 
         .sequence { op: _, items } => {
-            i.x = items.len;
+            i.x = items.len();
             args = items;
         },
 
         .object { fields } => {
-            i.x = fields.len / 2u32;
+            i.x = fields.len() / 2u32;
             args = fields;
         },
 
@@ -488,9 +488,9 @@ fn lower_type_op(inst: Inst, op: RawOp, t: luna_body_ir.TypeExpr) -> !ComptimeEr
             return error ComptimeErr.UnsupportedOp while op != RawOp.nominal_type
                 or flags > 1u32
                 or body.is_some()
-                or preparations.len != 0u32
-                or bindings.len != 0u32
-                or order.len != 0u32;
+                or preparations.len() != 0u32
+                or bindings.len() != 0u32
+                or order.len() != 0u32;
             i.x = decl.raw_u32();
             i.y = flags;
             args = arguments;
@@ -503,7 +503,7 @@ fn lower_type_op(inst: Inst, op: RawOp, t: luna_body_ir.TypeExpr) -> !ComptimeEr
         },
 
         .apply { callee, has_plan, inputs, arguments } => {
-            return error ComptimeErr.UnsupportedOp while has_plan or inputs.len != 0u32;
+            return error ComptimeErr.UnsupportedOp while has_plan or inputs.len() != 0u32;
             i.x = callee.raw_u32();
             args = arguments;
         },

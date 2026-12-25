@@ -282,7 +282,7 @@ impl Display for HydrationGraphDisplay {
                     output.write_str(") (separate-debug ")!;
                     output.write_str(if separate_debug { "true" } else { "false" })!;
                     output.write_str(") (inputs ")!;
-                    write_u64_dec(output, inputs.len.as(u64))!;
+                    write_u64_dec(output, inputs.len().as(u64))!;
                     output.write_str("))")!;
                 },
                 .embed { source, target_section, symbol_prefix } => {
@@ -316,7 +316,7 @@ impl Display for HydrationGraphDisplay {
                     output.write_str(") (interface-hash ")!;
                     write_digest128_quoted(output, interface_hash)!;
                     output.write_str(") (inputs ")!;
-                    write_u64_dec(output, meta_inputs.len.as(u64))!;
+                    write_u64_dec(output, meta_inputs.len().as(u64))!;
                     output.write_str("))")!;
                 },
             }

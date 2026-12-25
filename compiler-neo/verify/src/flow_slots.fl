@@ -791,7 +791,7 @@ impl Program {
 
                 let path =
                     ExtraSlice
-                        .new(self.paths.len().as(u32), fields.len / 2u32)
+                        .new(self.paths.len().as(u32), fields.len() / 2u32)
                         .ok_or(VerifyErr.CfgMalformed)!;
                 for j in 0usize..path.len_usize() {
                     self.paths.push(body.extra_slice()[fields.start_usize() + j * 2usize + 1usize].*);

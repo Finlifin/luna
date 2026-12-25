@@ -322,7 +322,7 @@ where
         or hot.flags.is_volatile
         or purity_rank(hot.flags.purity()) < 4u8;
     let packet? = graph.decode_packet(nid) else { return false; }
-    return false while packet.val_in.len != 1u32
+    return false while packet.val_in.len() != 1u32
         or not packet.state_in.is_empty()
         or not packet.state_out.is_empty()
         or graph.packet_aux(packet, 1usize) != 8u32;
@@ -515,11 +515,11 @@ where
         let pkt? = graph.decode_packet(id) else { continue; }
         continue while not pkt.state_in.is_empty() or not pkt.state_out.is_empty();
         if hot.op == .mem_load {
-            continue while pkt.val_in.len != 1u32;
+            continue while pkt.val_in.len() != 1u32;
             let bytes = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
             continue while bytes == 0u32 or bytes > 8u32;
         } else {
-            continue while pkt.val_in.len != 2u32;
+            continue while pkt.val_in.len() != 2u32;
             let sub? = graph.packet_aux(pkt, 0usize) else { continue; }
             let op? = FlowFloatBinOp.from_code(sub) else { continue; }
             continue while not (op matches .add or .sub or .mul);
@@ -651,7 +651,7 @@ where
         continue while hot.op.is_inline_const() and not hot.flags.has_state_edge;
         return null while hot.op != .gamma_branch;
         let pkt = graph.decode_packet(id)?;
-        return null while pkt.val_in.len != 1u32 or pkt.aux.len != 2u32 or not pkt.val_out_tys.is_empty();
+        return null while pkt.val_in.len() != 1u32 or pkt.aux.len() != 2u32 or not pkt.val_out_tys.is_empty();
         let cond = graph.packet_val_in(pkt, 0usize)?;
         let comparison = dce.integer_test(graph, cond)?;
         return null while not (comparison.kind matches .ult or .ugt or .ule or .uge);
@@ -722,7 +722,7 @@ where
     let ports = graph.decode_packet(owner)?;
     return null while graph.packet_aux(ports, 0usize) != rid.raw_u32()
         or row.results.len_usize() != 1usize + row.args.len_usize()
-        or ports.val_in.len != row.args.len;
+        or ports.val_in.len() != row.args.len();
     for pos in row.nodes.start_usize()..row.nodes.end_usize() {
         let id = FlowNodeId.new(graph.extra_word(pos)?)?;
         let hot = graph.hot_row(id)?;
@@ -748,9 +748,9 @@ where
         return null while not hot.flags.has_state_edge
             or hot.flags.is_cold
             or hot.flags.no_trap
-            or pkt.val_in.len != 1u32
-            or pkt.val_out_tys.len != 1u32
-            or pkt.aux.len != 2u32;
+            or pkt.val_in.len() != 1u32
+            or pkt.val_out_tys.len() != 1u32
+            or pkt.aux.len() != 2u32;
         let width = graph.packet_aux(pkt, 1usize)?;
         return null while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
         let (ok, chain) = dce.single_state_chain_exact(graph, id);
@@ -1915,7 +1915,7 @@ where
         or hot.op != .mem_load
         or hot.region != loop_rid;
     let pkt? = graph.decode_packet(load_nid) else { return false; }
-    return false while pkt.val_in.len != 1u32 or pkt.val_out_tys.len != 1u32 or pkt.aux.len != 2u32;
+    return false while pkt.val_in.len() != 1u32 or pkt.val_out_tys.len() != 1u32 or pkt.aux.len() != 2u32;
     let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
     return false while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
 

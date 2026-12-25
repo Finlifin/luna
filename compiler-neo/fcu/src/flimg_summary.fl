@@ -40,8 +40,8 @@ fn append_summary(
     for i in 0usize..7usize {
         let span = s.range(i).unwrap();
         out.word(cursor);
-        cursor = cursor.checked_add(span.len).ok_or(FlimgErr.ImageTooLarge)!;
-        out.word(span.len);
+        cursor = cursor.checked_add(span.len()).ok_or(FlimgErr.ImageTooLarge)!;
+        out.word(span.len());
     }
     out
 }

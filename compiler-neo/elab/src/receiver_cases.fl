@@ -40,7 +40,7 @@ fn remember(
     let n = state.node(id);
     let input = state.input.*;
     let call? = input.hir.child(id, n.children.len_usize() - 1usize) else { return; }
-    return while state.kind(call) != .call or state.node(call).children.len != 2u32;
+    return while state.kind(call) != .call or state.node(call).children.len() != 2u32;
     let subject = input.hir.child(call, 1usize).unwrap();
     return while state.kind(subject) != .ty_self;
     let head = input.hir.child(call, 0usize).unwrap();
@@ -153,14 +153,14 @@ fn routes(
     let count = n.children.len_usize();
     return null while count < 2usize;
     let last = h.edge(n.children, count - 1usize)?;
-    return null while h.node(last)?.children.len != 1u32;
+    return null while h.node(last)?.children.len() != 1u32;
 
     var excluded = Vec<TermId>.new();
     var keys = Vec<i128>.new();
     var slot: ?LocalIdx = null;
     for i in 0usize..(count - 1usize) {
         let arm = h.edge(n.children, i)?;
-        return null while h.node(arm)?.children.len != 2u32;
+        return null while h.node(arm)?.children.len() != 2u32;
         let guard = h.child(arm, 0usize)?;
         return null while state.kind(guard) != .binary or fc.strings.get(h.node(guard)?.token?) != "==";
         let lhs = h.child(guard, 0usize)?;

@@ -258,7 +258,7 @@ fn row_contains(fc: *Fcu, declared: TermId, given: TermId, is_effect: bool) -> b
 -- A refinement shares this physical tag but has no reachability sort.
 fn reachability(fc: *Fcu, term: TermId) -> bool {
     fc.pool.tag_of(term) == RawTermTag.refinement
-        and fc.pool.extra_slice(term).len == 3u32
+        and fc.pool.extra_slice(term).len() == 3u32
         and fc.pool.extra_word(term, 1usize) == TermId.ty_reachability.raw_u32()
 }
 

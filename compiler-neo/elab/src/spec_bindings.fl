@@ -115,7 +115,7 @@ fn lower(
     let sig = op.signature(fc);
     return error ElabErr.InvalidDeclaration while state.signature(decl)! != sig;
     let arity = fc.pool.extra_word(sig, 1usize).ok_or(ElabErr.InvalidDeclaration)!;
-    return error ElabErr.InvalidCall while n.children.len != arity + 1u32;
+    return error ElabErr.InvalidCall while n.children.len() != arity + 1u32;
     let result = ty(state.signature_term(sig, 0usize)!);
 
     -- Anonymous compiler binders are local to this schema. In particular

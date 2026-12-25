@@ -35,7 +35,7 @@ impl Shape {
             }
         }
 
-        let refine = tag == RawTermTag.refinement and pool.extra_slice(id).len == 2u32;
+        let refine = tag == RawTermTag.refinement and pool.extra_slice(id).len() == 2u32;
         let next = level + refine.select(0u32, 1u32);
         self.concrete.* = self.concrete.*.max(next);
 

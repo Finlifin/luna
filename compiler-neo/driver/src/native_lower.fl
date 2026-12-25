@@ -730,7 +730,7 @@ fn unit_uses_ctx_intrinsics(u: *IirUnit) -> bool {
         let id? = IirInstId.from_index(i) else { continue; }
         let view = IirInstView<.unit = u> { id: id }
         if view is .intrinsic(c) do {
-            continue while c.bindings.len < 3u32;
+            continue while c.bindings.len() < 3u32;
             let code = extra[c.bindings.start_usize() + 2usize].*;
             let op? = IntrinsicOperation.from_code(code) else { continue; }
             return true while op
@@ -1186,7 +1186,7 @@ impl FlowLowerer {
                         }
                     }
                 }
-                if d.fields.len == 1u32 {
+                if d.fields.len() == 1u32 {
                     let inner = layout_member_term(self.fc.*, self.info.*, cur, 0usize);
                     break while inner == cur;
                     cur = inner;

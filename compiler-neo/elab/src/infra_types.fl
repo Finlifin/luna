@@ -64,7 +64,7 @@ impl:types Binder {
         }
 
         let bound = tag == .binary and op == ":-";
-        return error ElabErr.Unsupported while (not bound and tag != .call) or current.children.len != 2u32;
+        return error ElabErr.Unsupported while (not bound and tag != .call) or current.children.len() != 2u32;
         let subject = self.child(proposition, bound.select(0usize, 1usize))!;
         let checked = input.hir.node(subject).unwrap();
         let .expr(obj) = checked.element else { return error ElabErr.InvalidType; }
@@ -611,7 +611,7 @@ impl:types Binder {
         for i in 0usize..root.children.len_usize() {
             let child = scope.hir.node(scope.hir.child(entry.node, i).unwrap()).unwrap();
             continue while not (child.element matches .clause(.clause_parameter));
-            return false while not infra_binders.has(child.flags, 128u16) or child.children.len < 2u32;
+            return false while not infra_binders.has(child.flags, 128u16) or child.children.len() < 2u32;
             found = true;
         }
         found
@@ -734,7 +734,7 @@ impl:types Binder {
                 let applied = input.hir.expr_tag(value).unwrap() == .nf_call;
                 let head = if applied { self.child(current, 0usize)! } else { current }
                 let decl = effect_ops.operation_ref(fc, input, head).ok_or(ElabErr.UnknownName)!;
-                let n = if applied { entry.children.len - 1u32 } else { 0u32 }
+                let n = if applied { entry.children.len() - 1u32 } else { 0u32 }
                 var args = Vec<u32>.new();
                 for j in 0usize..n.as(usize) {
                     args.push(self.resolve(self.child(current, j + 1usize)!)!.raw_u32());

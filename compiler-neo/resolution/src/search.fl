@@ -253,7 +253,7 @@ where
     }
 
     fn precision(*self, entry: ImplEntry) -> !TrialErr Shape {
-        var shape = Shape { slots: entry.params, constraints: entry.constraints.len }
+        var shape = Shape { slots: entry.params, constraints: entry.constraints.len() }
         return error TrialErr.Budget while not shape
             .count(self.unit.*.pool, entry.subject, 0u32, 0u32, self.fuel);
         for i in entry.args.start_usize()..entry.args.end_usize() {

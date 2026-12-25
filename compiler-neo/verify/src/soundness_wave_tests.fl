@@ -79,17 +79,17 @@ fn publish_cert(fc: *Fcu, decl: DeclId, out: *VerifyOutput) {
     let s = out.summary.*;
     let base = fc.decls.append_extra(out.extra_words.as_slice());
     var shifted = s;
-    shifted.footprint = ExtraSlice.new(base.start + s.footprint.start, s.footprint.len).unwrap();
-    shifted.reachability = ExtraSlice.new(base.start + s.reachability.start, s.reachability.len).unwrap();
+    shifted.footprint = ExtraSlice.new(base.start() + s.footprint.start(), s.footprint.len()).unwrap();
+    shifted.reachability = ExtraSlice.new(base.start() + s.reachability.start(), s.reachability.len()).unwrap();
     shifted.param_contracts =
-        ExtraSlice.new(base.start + s.param_contracts.start, s.param_contracts.len).unwrap();
+        ExtraSlice.new(base.start() + s.param_contracts.start(), s.param_contracts.len()).unwrap();
     shifted.cleanup_sites =
-        ExtraSlice.new(base.start + s.cleanup_sites.start, s.cleanup_sites.len).unwrap();
+        ExtraSlice.new(base.start() + s.cleanup_sites.start(), s.cleanup_sites.len()).unwrap();
     shifted.flow_elisions =
-        ExtraSlice.new(base.start + s.flow_elisions.start, s.flow_elisions.len).unwrap();
-    shifted.text_regions = ExtraSlice.new(base.start + s.text_regions.start, s.text_regions.len).unwrap();
+        ExtraSlice.new(base.start() + s.flow_elisions.start(), s.flow_elisions.len()).unwrap();
+    shifted.text_regions = ExtraSlice.new(base.start() + s.text_regions.start(), s.text_regions.len()).unwrap();
     shifted.callsite_behaviors =
-        ExtraSlice.new(base.start + s.callsite_behaviors.start, s.callsite_behaviors.len).unwrap();
+        ExtraSlice.new(base.start() + s.callsite_behaviors.start(), s.callsite_behaviors.len()).unwrap();
     let sealed = fc.decls.seal_summary(fc.pool, shifted).unwrap();
     std.panic.assert(fc.decls.set_summary(decl, sealed));
 }

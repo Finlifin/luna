@@ -907,7 +907,7 @@ impl:calls FlowLowerer {
         let produces_val = not is_void_or_unit_term(ty.term());
 
         -- Simple fallback for synthetic tests without full `ec.patterns` header.
-        if ec.patterns.len < 4u32 {
+        if ec.patterns.len() < 4u32 {
             let catch_target = if not ec.handlers.is_empty() {
                 u.input(ec.handlers, 0usize).unwrap_or(ec.checked)
             } else {
@@ -2889,7 +2889,7 @@ impl:calls FlowLowerer {
             continue while item.subject != subject
                 or item.field != field
                 or item.temporary != temporary
-                or item.path.len != path.len;
+                or item.path.len() != path.len();
             var same = true;
             for j in 0usize..path.len_usize() {
                 same = same and words[path.start_usize() + j].* == words[item.path.start_usize() + j].*;
@@ -3571,11 +3571,11 @@ impl:calls FlowLowerer {
         if nominal_decl_for_term(self.fc.*, self.info.*, cur_term) is decl? do {
             if decl.kind == .enumeration {
                 let tag_v = if flow_value_size_bytes(pool, self.layouts.*, cur_term) > 8u32 {
-                    self.emit_tag_value(rid, cur_ptr, cur_term, decl.fields.len, span, inst)!
+                    self.emit_tag_value(rid, cur_ptr, cur_term, decl.fields.len(), span, inst)!
                 } else {
                     let enum_ty = TypeId.from_term(pool, cur_term).unwrap_or(self.ty_u64.*);
                     let loaded = self.emit_mem_load(rid, cur_ptr, 0i32, enum_ty, false, span, inst);
-                    self.emit_tag_value(rid, loaded, cur_term, decl.fields.len, span, inst)!
+                    self.emit_tag_value(rid, loaded, cur_term, decl.fields.len(), span, inst)!
                 }
                 let exp_v = self.emit_const_int(rid, self.ty_u64.*, idx.as(u64), span);
                 let matched =

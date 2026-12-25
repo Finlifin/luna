@@ -840,7 +840,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                     return self.check(yes, want);
                 }
 
-                if control.children.len == 3u32 {
+                if control.children.len() == 3u32 {
                     return self.check(self.child(control, 2usize)!, want);
                 }
             },
@@ -849,7 +849,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 for i in 0usize..control.children.len_usize() {
                     let arm = self.node(self.child(control, i)!);
 
-                    if arm.children.len == 1u32 {
+                    if arm.children.len() == 1u32 {
                         return error ElabErr.InvalidControlFlow while i + 1usize
                             != control.children.len_usize();
                         return self.check(self.child(arm, 0usize)!, want);

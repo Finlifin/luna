@@ -423,7 +423,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         if a.kind == .rigid_param {
             return error MonoErr.DanglingEnvironment while a.payload_a != body.owner.*.raw_u32();
             if parent is caller? do {
-                if a.payload_b < caller.carried.len {
+                if a.payload_b < caller.carried.len() {
                     return self
                         .slots
                         .get(caller.carried.start_usize() + a.payload_b.as(usize))

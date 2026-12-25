@@ -190,7 +190,7 @@ impl Expansion {
         node.children = range;
         node.span = self.span.*;
 
-        let encoded = (range.len'bitvec ++ range.start'bitvec).as(u64);
+        let encoded = (range.len()'bitvec ++ range.start()'bitvec).as(u64);
         node.element match {
             .expr(e) => {
                 var tag = src.expr_tag(e).unwrap();
@@ -517,13 +517,13 @@ impl Derivation {
 
         return error DeriveErr.InvalidTemplate while not found_interface;
         let scopes = owner.mount_scopes;
-        if scopes.len != 0u32 {
+        if scopes.len() != 0u32 {
             let pos = instance.out.extra.len();
             return error DeriveErr.LimitExceeded while scopes.len_usize() > u32.MAX.as(usize) - pos;
             for i in scopes.start_usize()..scopes.end_usize() {
                 instance.out.extra.push(site.extra[i].*);
             }
-            owner.mount_scopes = ExtraSlice.new(pos.as(u32), scopes.len).unwrap();
+            owner.mount_scopes = ExtraSlice.new(pos.as(u32), scopes.len()).unwrap();
         }
         owner.item_tag = .impl_trait_def;
         let root = instance.ref.member(owner, key, owner.lexical_parent, null, children.as_slice())!;
@@ -598,13 +598,13 @@ impl Derivation {
         children.push(guard);
 
         let scopes = owner.mount_scopes;
-        if scopes.len != 0u32 {
+        if scopes.len() != 0u32 {
             let pos = instance.out.extra.len();
             return error DeriveErr.LimitExceeded while scopes.len_usize() > u32.MAX.as(usize) - pos;
             for i in scopes.start_usize()..scopes.end_usize() {
                 instance.out.extra.push(site.extra[i].*);
             }
-            owner.mount_scopes = ExtraSlice.new(pos.as(u32), scopes.len).unwrap();
+            owner.mount_scopes = ExtraSlice.new(pos.as(u32), scopes.len()).unwrap();
         }
         owner.item_tag = .impl_trait_def;
         let root = instance.ref.member(owner, key, owner.lexical_parent, null, children.as_slice())!;

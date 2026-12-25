@@ -142,7 +142,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let source = self.child(n, 1usize)!;
         let range = self.node(source);
         return error ElabErr.InvalidControlFlow while self.kind(source) != .range_expr
-            or range.children.len != 2u32;
+            or range.children.len() != 2u32;
         let low = self.child(range, 0usize)!;
         let high = self.child(range, 1usize)!;
         let typed = if self.kind(low) == .lit { high } else { low }
@@ -405,7 +405,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let .pattern(id) = pair.element else { return error ElabErr.InvalidPattern; }
             if self.input.hir.*.pat_tag(id) != .wild {
                 return error ElabErr.InvalidPattern while self.input.hir.*.pat_tag(id) != .tuple_pat
-                    or pair.children.len != 2u32;
+                    or pair.children.len() != 2u32;
                 index = self.child(pair, 0usize)!;
                 element = self.child(pair, 1usize)!;
             }

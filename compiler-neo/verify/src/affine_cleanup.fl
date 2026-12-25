@@ -163,13 +163,13 @@ impl CleanupPlan {
         for i in 0usize..self.sites.len() {
             let path = self.sites[i].path.*;
             continue while path.is_empty();
-            if offsets.get(path.start) is index? do {
-                self.sites[i].path.start.* = index;
+            if offsets.get(path.start()) is index? do {
+                self.sites[i].path.* = ExtraSlice.new(index, path.len()).unwrap();
                 continue;
             }
             let first = paths.len().as(u32);
-            let _ = offsets.insert(path.start, first);
-            self.sites[i].path.start.* = first;
+            let _ = offsets.insert(path.start(), first);
+            self.sites[i].path.* = ExtraSlice.new(first, path.len()).unwrap();
             for j in path.start_usize()..path.end_usize() {
                 paths.push(self.paths[j].*);
             }
@@ -235,7 +235,7 @@ impl CleanupPlan {
         let site = CleanupSite {
             site_expr: id,
             kind: kind,
-            path: if slot.path.len > 1u32 { slot.path } else { ExtraSlice.EMPTY },
+            path: if slot.path.len() > 1u32 { slot.path } else { ExtraSlice.EMPTY },
             runs_on_unwind: unwind,
             conditional: state == State.conditional,
             witness: slot.witness,
@@ -401,7 +401,7 @@ impl Machine {
 
         -- Writing s.a.b needs a live s.a. Only a write to s.a itself
         -- or a prefix of s.a may reinstall the whole subtree.
-        if event.path.len > slot.path.len {
+        if event.path.len() > slot.path.len() {
             event.action = .borrow;
         }
         event
@@ -435,7 +435,7 @@ impl Machine {
             let cell = self.cells[i].*;
             let edges = graph.outgoing(id);
             let event = self.event(program, i, slot);
-            if slot.deferred and event.local == slot.local and event.path.len > slot.path.len {
+            if slot.deferred and event.local == slot.local and event.path.len() > slot.path.len() {
                 let projected = program.for_local(i, slot.local);
                 return error VerifyErr
                     .MissingCleanup(
@@ -472,7 +472,7 @@ impl Machine {
                 let edge_moving = edge_consumed.is_some();
                 let eff_moved: ?ExprId = if edge_consumed is ec? do { ec.at } else { moved }
                 let eff_missing: ?ExprId = if edge_consumed is ec? do {
-                    if ec.partial and slot.path.len == 1u32 { ec.at } else { null }
+                    if ec.partial and slot.path.len() == 1u32 { ec.at } else { null }
                 } else {
                     missing
                 }
@@ -1163,7 +1163,7 @@ fn check_locals(
             if contextual {
                 for k in 1usize..shape.nodes.len() {
                     let cap = shape.nodes.get(k).unwrap();
-                    continue while cap.path.len != 1u32;
+                    continue while cap.path.len() != 1u32;
                     reusable =
                         reusable
                             and ownership.after(life, cap.field.as(usize), cap.info.traits.is_copy)

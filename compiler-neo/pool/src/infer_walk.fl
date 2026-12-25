@@ -257,7 +257,7 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
 
             let .instantiate { core_template: head, env: ae, args: lhs } = x else { return false; }
             let .instantiate { core_template: other, env: be, args: rhs } = y else { return false; }
-            return false while head != other or ae != be or lhs.len != rhs.len;
+            return false while head != other or ae != be or lhs.len() != rhs.len();
 
             for i in 0usize..lhs.len_usize() {
                 let first? = self.arg(lhs, i) else { return error FreezeErr.InvalidReference; }

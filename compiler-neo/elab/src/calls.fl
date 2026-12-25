@@ -943,7 +943,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue;
             }
 
-            return error ElabErr.InvalidCall while param.children.len < 2u32;
+            return error ElabErr.InvalidCall while param.children.len() < 2u32;
             args
                 .push(
                     Argument {
@@ -1840,7 +1840,7 @@ test witness_arguments_keep_interface_names_defaults_and_source_order {
     let call = witness_call(body.ref);
     std.panic.assert(call.indexed);
     let args = call.actuals().unwrap();
-    std.panic.assert_eq(args.len, 8u32);
+    std.panic.assert_eq(args.len(), 8u32);
     let expected = [0u32, 768u32, 256u32, 516u32];
     for i in 0usize..4usize {
         std.panic.assert_eq(body.extra_slice()[args.start_usize() + i * 2usize].*, expected[i].*);
@@ -1860,7 +1860,7 @@ test witness_arguments_retain_quote_delivery_and_reference_flags {
             .unwrap();
     let call = witness_call(body.ref);
     std.panic.assert(call.indexed and not call.runtime.is_empty());
-    std.panic.assert_eq(call.environments.len, 1u32);
+    std.panic.assert_eq(call.environments.len(), 1u32);
     let value = ExprId.new(body.extra_slice()[call.environments.start_usize()].*).unwrap();
     std.panic.assert_eq(body.op_of(value), RawOp.address_of);
     let ref_body =
@@ -2173,7 +2173,7 @@ impl:closed_guards Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase:
                     let id = leaf.*;
                     let .expr(e) = h.element(id).unwrap() else { continue; }
                     let tag = h.expr_tag(e).unwrap();
-                    if tag == .call and h.node(id).unwrap().children.len == 2u32 {
+                    if tag == .call and h.node(id).unwrap().children.len() == 2u32 {
                         let name = h.child(id, 0usize).unwrap();
                         let .test_type(axis)? = type_members.resolve(binder.ref, name)! else { continue; }
                         let arg = h.child(id, 1usize).unwrap();

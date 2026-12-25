@@ -124,12 +124,12 @@ fn partition(b: *Binder, control: HirNode, subject: TermId, alias: ?luna_base.Sy
     var remaining = Interval {}
     for i in 0usize..control.children.len_usize() {
         let arm = h.node(h.edge(control.children, i)?)?;
-        if arm.children.len == 1u32 {
+        if arm.children.len() == 1u32 {
             return null while i + 1usize != control.children.len_usize();
             result.push(remaining);
             return result;
         }
-        return null while arm.children.len != 2u32;
+        return null while arm.children.len() != 2u32;
         let guard = h.edge(arm.children, 0usize)?;
         let (yes, no) = split(b, guard, subject, remaining, alias)?;
         result.push(yes);
@@ -256,7 +256,7 @@ fn test_condition(b: *Binder, id: HirNodeId, arg: luna_base.SymId, depth: u32) -
             let op? = n.token else { return false; }
             let word? = b.fc.*.strings.get(op) else { return false; }
             return false while not (word matches "or" or "and" or "<" or ">" or "<=" or ">=");
-            return false while n.children.len != 2u32;
+            return false while n.children.len() != 2u32;
             test_condition(b, h.child(id, 0usize).unwrap(), arg, depth + 1u32)
                 and test_condition(b, h.child(id, 1usize).unwrap(), arg, depth + 1u32)
         },
@@ -270,11 +270,11 @@ fn terminal_guard(b: *Binder, root: HirNodeId, arg: luna_base.SymId) -> bool {
     if kind(b, id) == .semi_stmt {
         id = h.child(id, 0usize).unwrap();
     }
-    return false while kind(b, id) != .if_expr or h.node(id).unwrap().children.len != 2u32;
+    return false while kind(b, id) != .if_expr or h.node(id).unwrap().children.len() != 2u32;
     return false while not test_condition(b, h.child(id, 0usize).unwrap(), arg, 0u32);
     var body = h.child(id, 1usize).unwrap();
     if kind(b, body) == .block_expr {
-        return false while h.node(body).unwrap().children.len != 1u32;
+        return false while h.node(body).unwrap().children.len() != 1u32;
         body = h.child(body, 0usize).unwrap();
     }
     if kind(b, body) == .semi_stmt {
@@ -328,7 +328,7 @@ fn indirect(
     return null while n == 0usize or n > 2usize;
     return null while n == 2usize and not terminal_guard(wrapper.ref, h.child(block, 0usize)?, arg);
     let call = h.child(block, n - 1usize)?;
-    return null while kind(wrapper.ref, call) != .call or h.node(call)?.children.len != 2u32;
+    return null while kind(wrapper.ref, call) != .call or h.node(call)?.children.len() != 2u32;
     let head = h.child(call, 0usize)?;
     let callee = wrapper.input.resolved(head)?;
     let actual = h.child(call, 1usize)?;
@@ -395,7 +395,7 @@ fn collect_guard_symbols(
     return false while depth >= 32u32;
     let h = b.input.hir.*;
     let node? = h.node(id) else { return false; }
-    return false while kind(b, id) != .binary or node.children.len != 2u32;
+    return false while kind(b, id) != .binary or node.children.len() != 2u32;
     let token? = node.token else { return false; }
     let op? = fc.strings.get(token) else { return false; }
     let lhs? = h.child(id, 0usize) else { return false; }
@@ -481,7 +481,7 @@ fn parse_symbol_match_fn(caller: *Binder, decl: DeclId) -> !ElabErr ?Vec<SymbolA
     for _ in 0usize..16usize {
         let row? = h.node(body) else { return null; }
         let tag? = kind(callee.ref, body) else { return null; }
-        if (tag matches .block_expr or .return_expr) and row.children.len == 1u32 {
+        if (tag matches .block_expr or .return_expr) and row.children.len() == 1u32 {
             body = h.child(body, 0usize).unwrap();
             continue;
         }
@@ -489,7 +489,7 @@ fn parse_symbol_match_fn(caller: *Binder, decl: DeclId) -> !ElabErr ?Vec<SymbolA
     }
     return null while kind(callee.ref, body) != .match_expr;
     let match_node = h.node(body).unwrap();
-    return null while match_node.children.len < 2u32;
+    return null while match_node.children.len() < 2u32;
     let scrutinee = h.child(body, 0usize).unwrap();
     return null while kind(callee.ref, scrutinee) != .resolved_param
         or h.node(scrutinee).unwrap().name != formal_name;
@@ -498,7 +498,7 @@ fn parse_symbol_match_fn(caller: *Binder, decl: DeclId) -> !ElabErr ?Vec<SymbolA
         let arm_id = h.child(body, i).unwrap();
         let arm_node = h.node(arm_id).unwrap();
         return null while not (arm_node.element matches .clause(.match_arm))
-            or arm_node.children.len != 2u32;
+            or arm_node.children.len() != 2u32;
         let pat_id = h.child(arm_id, 0usize).unwrap();
         let expr_id = h.child(arm_id, 1usize).unwrap();
         var syms = Vec<SymId>.new();
@@ -556,7 +556,7 @@ fn symbol_equations(
     for i in 0usize..control.children.len_usize() {
         let arm_id = h.edge(control.children, i).unwrap();
         let arm = h.node(arm_id).unwrap();
-        if arm.children.len == 1u32 {
+        if arm.children.len() == 1u32 {
             return null while i + 1usize != control.children.len_usize();
             var else_ty: ?TermId = null;
             var mixed = false;
@@ -597,7 +597,7 @@ fn symbol_equations(
             result.push(actual);
             continue;
         }
-        return null while arm.children.len != 2u32;
+        return null while arm.children.len() != 2u32;
         let guard = h.child(arm_id, 0usize).unwrap();
         var guard_syms = Vec<SymId>.new();
         return null while not collect_guard_symbols(

@@ -201,7 +201,7 @@ impl ImplIndexBuilder {
                 or prior.trait_decl != e.trait_decl
                 or prior.subject != e.subject
                 or prior.params != e.params
-                or prior.args.len != e.args.len;
+                or prior.args.len() != e.args.len();
             continue while prior.phase != e.phase and prior.phase != .two_phase and e.phase != .two_phase;
 
             var equal = true;
@@ -217,7 +217,7 @@ impl ImplIndexBuilder {
             -- trait and subject conflict regardless of priority or constraints.
             return prior.impl_decl while prior.negative != e.negative;
 
-            continue while prior.priority != e.priority or prior.constraints.len != e.constraints.len;
+            continue while prior.priority != e.priority or prior.constraints.len() != e.constraints.len();
             for j in 0usize..e.constraints.len_usize() {
                 equal =
                     equal

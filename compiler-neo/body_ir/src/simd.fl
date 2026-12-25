@@ -56,7 +56,7 @@ fn vector(pool: *SemanticPool, storage: DeclId, ty: TypeRef, symbolic: bool) -> 
     return null while ty.has_runtime_env()
         or not pool.contains(core)
         or pool.tag_of(core) != RawTermTag.normal_form_type
-        or pool.extra_slice(core).len != 4u32
+        or pool.extra_slice(core).len() != 4u32
         or pool.extra_word(core, 0usize) != storage.raw_u32()
         or pool.extra_word(core, 1usize) != 2u32;
 

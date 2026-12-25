@@ -38,7 +38,7 @@ fn register(fc: *Fcu, source: str) -> DeclId {
     let prior = fc.decls.add();
     let range = fc.decls.register_hir(hir.ref);
     let input = UnitInput.new(hir.ref, range).unwrap();
-    std.panic.assert_eq(input.range.len, 1u32);
+    std.panic.assert_eq(input.range.len(), 1u32);
 
     let id = input.decl(0usize).unwrap();
     std.panic.assert(input.decl(1usize).is_none());

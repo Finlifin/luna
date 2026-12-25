@@ -52,7 +52,7 @@ fn paired_requirement(
                     .new(pool.extra_word(right, 0usize).ok_or(FlimgErr.InvalidRecord)!)
                     .ok_or(FlimgErr.InvalidRecord)!;
             return false while world.lookup(.comptime_trait(a)) != b
-                or pool.extra_slice(left).len != pool.extra_slice(right).len;
+                or pool.extra_slice(left).len() != pool.extra_slice(right).len();
             for i in 1usize..pool.extra_slice(left).len_usize() {
                 return false while pool.extra_word(left, i) != pool.extra_word(right, i);
             }
@@ -76,7 +76,7 @@ fn complementary(
         or a.subject != b.subject
         or x.track.unwrap_or(a.trait_decl) != y.track.unwrap_or(b.trait_decl)
         or a.params != b.params;
-    return false while a.args.len != b.args.len or a.constraints.len != b.constraints.len;
+    return false while a.args.len() != b.args.len() or a.constraints.len() != b.constraints.len();
 
     for i in 0usize..a.args.len_usize() {
         let l = unit.impl_term(a.lane, a.args.start_usize() + i)!;

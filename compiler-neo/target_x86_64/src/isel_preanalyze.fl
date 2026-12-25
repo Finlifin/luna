@@ -699,7 +699,7 @@ where
                 continue while hot.op != .int_binary or hot.flags.is_dead;
                 let bits? = scalar_float_bit_width(hot.result_ty) else { continue; }
                 let pkt? = graph.decode_packet(id) else { continue; }
-                continue while pkt.val_in.len != 3u32 or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.cmov_select.code();
+                continue while pkt.val_in.len() != 3u32 or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.cmov_select.code();
                 let cond = graph.packet_val_in(pkt, 0usize).unwrap();
                 continue while not cond.is_node_out() or self.node_use_count.get(cond.slot_index()) != 1u32;
                 let origin = FlowNodeId.from_index(cond.slot_index()).unwrap();
@@ -863,7 +863,7 @@ where
             let hot? = graph.hot_row(nid) else { continue; }
             continue while hot.flags.is_dead;
             let pkt? = graph.decode_packet(nid) else { continue; }
-            if hot.op == .bool_logic and (pkt.val_in.len == 1u32 or graph.packet_aux(pkt, 0usize) == 0u32) {
+            if hot.op == .bool_logic and (pkt.val_in.len() == 1u32 or graph.packet_aux(pkt, 0usize) == 0u32) {
                 if graph.packet_val_in(pkt, 0usize) is cv? do {
                     if cv.is_node_out() and cv.slot_index() < n_nodes {
                         let cs = cv.slot_index();

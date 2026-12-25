@@ -1913,7 +1913,7 @@ where
             or hot.flags.has_state_edge or hot.flags.has_dialect_ext or not hot.flags.no_trap;
         let pkt = graph.decode_packet(id)?;
         -- Floating-point comparisons carry a second width word.
-        return null while pkt.aux.len != 1u32 or pkt.val_in.len != 2u32;
+        return null while pkt.aux.len() != 1u32 or pkt.val_in.len() != 2u32;
         var cc = FlowCmpKind.from_code(graph.packet_aux(pkt, 0usize)?)?;
         let lhs = graph.packet_val_in(pkt, 0usize)?;
         let rhs = graph.packet_val_in(pkt, 1usize)?;
@@ -2340,7 +2340,7 @@ where
             let hot? = graph.hot_row(node) else { break; }
             break while hot.flags.is_dead or hot.flags.is_volatile;
             let pkt? = graph.decode_packet(node) else { break; }
-            if hot.op == .int_binary and hot.flags.no_trap and pkt.val_in.len == 2u32
+            if hot.op == .int_binary and hot.flags.no_trap and pkt.val_in.len() == 2u32
                 and graph.packet_aux(pkt, 0usize) == FlowIntBinOp.bit_and.code()
             {
                 let a = graph.packet_val_in(pkt, 0usize).unwrap();

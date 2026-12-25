@@ -86,7 +86,7 @@ where
         words.try_push(aux[i].*)!;
     }
     let es = graph.try_push_extra_words(words.as_slice())!;
-    pack2(es.start, es.len)
+    pack2(es.start(), es.len())
 }
 
 -- 发射规范 #300 `FlowOpKind.region_out` (43u8) 多输出投影节点（`out_idx == 0` 直用 owner 输出口）

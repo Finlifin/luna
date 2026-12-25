@@ -434,7 +434,7 @@ impl Analysis {
             .control_flow(
                 .block { op: _, statements: _, result: value? },
             ) => result = self.facts[value.index()].*,
-            .aggregate(.sequence { op: _, items }) => result.length = items.len,
+            .aggregate(.sequence { op: _, items }) => result.length = items.len(),
             .aggregate(.variant { decl: _, index, fields: _ }) => result.tag = index,
             .arithmetic(
                 op,

@@ -653,7 +653,7 @@ derive Clone, Copy, Eq, Debug for HybridAllocResult;
 -- A one-instruction loop has no alternative order. Leave it and cold
 -- paths with their initial allocation, even inside a hot loop.
 pure fn hot_candidate(blk: MachBlock) -> bool {
-    blk.loop_depth > 0u16 and not blk.is_cold and blk.insts.len > 1u32
+    blk.loop_depth > 0u16 and not blk.is_cold and blk.insts.len() > 1u32
 }
 
 -- Check whether a function has no hot loops or fits comfortably within

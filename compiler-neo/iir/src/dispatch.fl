@@ -51,7 +51,7 @@ impl:dispatch IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote al
     pub fn decision(*self, dispatch: Switch, at: DecisionIdx) -> ?BranchDecision {
         let block = dispatch.decisions;
         let start = block.start_usize();
-        return null while block.end_usize() > self.extra.len() or block.len < 4u32;
+        return null while block.end_usize() > self.extra.len() or block.len() < 4u32;
 
         let count = self.extra.get(start + 1usize)?.as(usize);
         let index = at.index();
@@ -139,7 +139,7 @@ impl:dispatch IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
     fn valid_switch(*self, dispatch: Switch) -> bool {
         let start = dispatch.decisions.start_usize();
-        return false while dispatch.decisions.len < 4u32;
+        return false while dispatch.decisions.len() < 4u32;
         let count = self.extra.get(start + 1usize).unwrap().as(usize);
         let exhaustive = self.extra.get(start + 2usize).unwrap();
         return false while count != dispatch.root.as(usize) + 1usize or exhaustive > 1u32;

@@ -253,9 +253,9 @@ where
         let slice = ExtraSlice.new(data'bitvec[0..32].as(u32), data'bitvec[32..64].as(u32))?;
         return null while slice.is_empty() or slice.end_usize() > words.len();
         let n = words[slice.start_usize()].*;
-        return null while n >= slice.len;
-        let ids = ExtraSlice.new(slice.start + 1u32, n)?;
-        let aux = ExtraSlice.new(slice.start + 1u32 + n, slice.len - n - 1u32)?;
+        return null while n >= slice.len();
+        let ids = ExtraSlice.new(slice.start() + 1u32, n)?;
+        let aux = ExtraSlice.new(slice.start() + 1u32 + n, slice.len() - n - 1u32)?;
         Reader {
             op: op,
             data: data,
@@ -421,22 +421,22 @@ impl Reader {
 
     fn packed(*self) -> ?PackedBits {
         let fields = self.parts.*.aux;
-        return null while fields.len < 2u32;
+        return null while fields.len() < 2u32;
         let width = self.aux(1usize);
         let count = (width.as(usize) + 31usize) / 32usize;
         return null while fields.len_usize() != 2usize + count;
         let tail = width % 32u32;
         return null while tail != 0u32 and self.aux(count + 1usize).wrapping_shr(tail) != 0u32;
-        PackedBits { width: width, limbs: ExtraSlice.new(fields.start + 2u32, count.as(u32))? }
+        PackedBits { width: width, limbs: ExtraSlice.new(fields.start() + 2u32, count.as(u32))? }
     }
 
     fn dynamic_cast(*self) -> ?DynamicCast {
         let n = self.parts.*.inputs.len();
         let m = self.parts.*.aux;
-        return null while m.len < 6u32 or n == 0usize or self.aux(3usize) > 1u32;
+        return null while m.len() < 6u32 or n == 0usize or self.aux(3usize) > 1u32;
         let count = self.aux(5usize).as(usize);
         return null while m.len_usize() != 6usize + 2usize * count + n - 1usize;
-        let types = ExtraSlice.new(m.start + 6u32, (count * 2usize).as(u32))?;
+        let types = ExtraSlice.new(m.start() + 6u32, (count * 2usize).as(u32))?;
         let subject =
             TypeRef.with_env(TermId.from_raw(self.aux(1usize))?, RuntimeEnvId.new(self.aux(2usize))?);
         let args = luna_body_ir.InstanceArgs { types: types, runtime: subject.env }
@@ -461,7 +461,7 @@ impl Reader {
             or m.len_usize() < 3usize + n
             or self.aux(2usize) > 1u32
             or self.aux(3usize) == 0u32;
-        let flags = ExtraSlice.new(m.start + 4u32, (n - 1usize).as(u32))?;
+        let flags = ExtraSlice.new(m.start() + 4u32, (n - 1usize).as(u32))?;
         DynamicCall {
             member: DeclId.new(self.aux(0usize))?,
             iface: DeclId.new(self.aux(1usize))?,
@@ -469,7 +469,7 @@ impl Reader {
             by_value: self.aux(2usize) == 1u32,
             arguments: self.parts.*.inputs,
             flags: flags,
-            bindings: ExtraSlice.new(flags.end_usize().as(u32), m.len - 4u32 - flags.len)?,
+            bindings: ExtraSlice.new(flags.end_usize().as(u32), m.len() - 4u32 - flags.len())?,
         }
     }
 
@@ -804,7 +804,7 @@ fn payload(r: *Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
             Project {
                 base: r.first(),
                 index: r.aux(0usize),
-                variant: if r.op.* == RawIirOp.ptr_field and r.parts.*.aux.len == 2u32 {
+                variant: if r.op.* == RawIirOp.ptr_field and r.parts.*.aux.len() == 2u32 {
                     r.aux(1usize)
                 } else {
                     null
@@ -884,31 +884,31 @@ fn payload(r: *Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
             or tag
                 == .drop_trait_object =>
             DropSite {
-                path: if r.parts.*.aux.len == 7u32 {
+                path: if r.parts.*.aux.len() == 7u32 {
                     ExtraSlice.EMPTY
                 } else {
-                    ExtraSlice.new(r.parts.*.aux.start + 7u32, r.parts.*.aux.len - 7u32).unwrap()
+                    ExtraSlice.new(r.parts.*.aux.start() + 7u32, r.parts.*.aux.len() - 7u32).unwrap()
                 },
                 local: r.local(),
                 field: r.aux(1usize),
                 unwind: r.aux(2usize) != 0u32,
                 witness: DeclId.new(r.aux(3usize)),
                 conditional: r.aux(4usize) != 0u32,
-                deliveries: ExtraSlice { start: r.aux(5usize), len: r.aux(6usize) },
+                deliveries: ExtraSlice.new(r.aux(5usize), r.aux(6usize)).unwrap(),
             },
         tag
             == .drop_call_ptr =>
             TemporaryDrop {
-                path: if r.parts.*.aux.len == 7u32 {
+                path: if r.parts.*.aux.len() == 7u32 {
                     ExtraSlice.EMPTY
                 } else {
-                    ExtraSlice.new(r.parts.*.aux.start + 7u32, r.parts.*.aux.len - 7u32).unwrap()
+                    ExtraSlice.new(r.parts.*.aux.start() + 7u32, r.parts.*.aux.len() - 7u32).unwrap()
                 },
                 value: IirInstId.new(r.aux(0usize)).unwrap(),
                 unwind: r.aux(2usize) != 0u32,
                 witness: DeclId.new(r.aux(3usize)),
                 conditional: r.aux(4usize) != 0u32,
-                deliveries: ExtraSlice { start: r.aux(5usize), len: r.aux(6usize) },
+                deliveries: ExtraSlice.new(r.aux(5usize), r.aux(6usize)).unwrap(),
             },
 
         tag == .runtime_check => Check { condition: r.first(), role: r.aux(0usize) },

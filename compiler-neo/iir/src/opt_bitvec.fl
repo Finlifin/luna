@@ -17,7 +17,7 @@ fn fused_store(
     store: BitStore,
 ) -> ?u64 where A :- Allocator, quote alloc: lift *A {
     let range = store.selections;
-    return null while range.len < 8u32;
+    return null while range.len() < 8u32;
     let start = range.start_usize();
     let storage = TermId.from_raw(unit.extra.get(start + 1usize)?)?;
     return null while not pool.contains(storage);

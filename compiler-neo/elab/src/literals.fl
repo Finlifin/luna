@@ -84,7 +84,7 @@ fn joined_key(fc: *Fcu, input: UnitInput, root: HirNode) -> !ElabErr luna_base.S
         let .expr(e) = current.element else { return error ElabErr.InvalidExpression; }
         hir.expr_tag(e).unwrap() match {
             .str_concat => {
-                return error ElabErr.InvalidExpression while current.children.len != 2u32;
+                return error ElabErr.InvalidExpression while current.children.len() != 2u32;
                 pending.push(hir.edge(current.children, 1usize).unwrap());
                 current = hir.node(hir.edge(current.children, 0usize).unwrap()).unwrap();
                 continue;

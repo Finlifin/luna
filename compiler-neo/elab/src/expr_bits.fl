@@ -334,7 +334,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- A writable selection is rooted at its original place. In contrast,
     -- assigning through a saved BitVec can only change the saved local.
     fn bit_store(*self, n: HirNode, access: HirNode, root: HirNodeId) -> !ElabErr ExprId {
-        return error ElabErr.InvalidExpression while access.children.len != 2u32;
+        return error ElabErr.InvalidExpression while access.children.len() != 2u32;
         let index = self.child(access, 1usize)!;
         var fields = Vec<expr_values.Field>.new();
         var local: ?luna_body_ir.LocalIdx = null;

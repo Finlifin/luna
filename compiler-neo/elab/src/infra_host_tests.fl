@@ -336,7 +336,7 @@ test contract_folding_distinguishes_open_parameters_from_closed_calls {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert_eq(open.contracts.requires_exprs.len, 2u32);
+    std.panic.assert_eq(open.contracts.requires_exprs.len(), 2u32);
     std.panic.assert(expr_tests.contains(open.ref, luna_body_ir.RawOp.local));
     std.panic.assert(expr_tests.contains(open.ref, luna_body_ir.RawOp.comptime_value));
     std.panic.assert_eq(code, 0u16);
@@ -359,7 +359,7 @@ test contract_folding_preserves_type_predicates_until_instantiation {
                 code.ref,
             )
             .unwrap();
-    std.panic.assert_eq(open.contracts.requires_exprs.len, 2u32);
+    std.panic.assert_eq(open.contracts.requires_exprs.len(), 2u32);
     std.panic.assert_eq(code, 0u16);
 }
 

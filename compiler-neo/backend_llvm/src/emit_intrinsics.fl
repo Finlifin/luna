@@ -13,7 +13,7 @@ impl:intrinsics Writer {
     fn intrinsic_kind(*self, c: Call) -> !LlvmBackendErr IntrinsicOperation {
         let m = self.frame.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.UnsupportedIirOp)!;
-        return error LlvmBackendErr.VerificationFailed while c.bindings.len != 4u32;
+        return error LlvmBackendErr.VerificationFailed while c.bindings.len() != 4u32;
         let variant = self.frame.unit.*.extra_slice()[c.bindings.start_usize() + 1usize].*;
         for i in 0usize..info.intrinsics.len() {
             let row = info.intrinsics.get(i).unwrap();

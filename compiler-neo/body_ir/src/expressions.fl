@@ -113,7 +113,7 @@ impl:expr_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator
             return error BodyErr.InvalidExpression while args[i].*.index() >= self.body.expr_count();
         }
         self.body.extra.reserve(range.len_usize())!;
-        let id = self.body.push_expr(op, pack2(key, range.start), ty, span)!;
+        let id = self.body.push_expr(op, pack2(key, range.start()), ty, span)!;
         self.body.extra.push(args.len().as(u32))!;
         for i in 0usize..args.len() {
             self.body.extra.push(args[i].*.raw_u32())!;
@@ -201,9 +201,9 @@ impl:expr_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator
         return error BodyErr.InvalidExpression while self.body.ty_of(value) != record.scrutinee_ty;
         let range = room(self.body.extra.len(), 2usize + 3usize * record.arms.len_usize())!;
         self.body.extra.reserve(range.len_usize())!;
-        let id = self.body.push_expr(RawOp.match_op, pack2(value.raw_u32(), range.start), ty, span)!;
+        let id = self.body.push_expr(RawOp.match_op, pack2(value.raw_u32(), range.start()), ty, span)!;
         self.body.extra.push(plan.raw_u32())!;
-        self.body.extra.push(record.arms.len)!;
+        self.body.extra.push(record.arms.len())!;
         for i in record.arms.start_usize()..record.arms.end_usize() {
             let arm = self.body.arms.get(i).unwrap();
             self.body.extra.push(arm.pattern.raw_u32())!;

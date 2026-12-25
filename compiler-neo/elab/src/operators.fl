@@ -241,7 +241,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
             return null while self.trial_method(t, iface, [t].as_slice(), false)!.is_some();
         }
-        let domain = VariantDomain { decl: d, tag_count: meta.fields.len, stable: true, witness: null }
+        let domain = VariantDomain { decl: d, tag_count: meta.fields.len(), stable: true, witness: null }
         let lhs = self.enum_ordinal(n, a, domain)!;
         let rhs = self.enum_ordinal(n, b, domain)!;
         let op = if equal { RawOp.int_eq } else { RawOp.int_ne }
@@ -458,13 +458,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
             return self.kind(child) == .lit;
         }
-        if k == .block_expr and n.flags == 0u16 and n.children.len == 1u32 {
+        if k == .block_expr and n.flags == 0u16 and n.children.len() == 1u32 {
             let child = self.child(n, 0usize)! {
                 _ => return false,
             }
             return self.contextual_literal_depth(child, depth + 1u32);
         }
-        if k == .if_expr and n.children.len == 3u32 {
+        if k == .if_expr and n.children.len() == 3u32 {
             let yes = self.child(n, 1usize)! {
                 _ => return false,
             }
@@ -729,7 +729,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
     fn assign_index(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         let place = self.node(self.child(n, 0usize)!);
-        return error ElabErr.InvalidCall while place.children.len != 2u32;
+        return error ElabErr.InvalidCall while place.children.len() != 2u32;
         let (slot, t) = self.writable_local(self.child(place, 0usize)!)!;
         let shape = self.shape(t)!;
         let item = shape.element.ok_or(ElabErr.InvalidType)!;

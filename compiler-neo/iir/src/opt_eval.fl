@@ -33,7 +33,7 @@ fn only_handler(
     h: Handler,
 ) -> ?IirInstId where A :- Allocator, quote alloc: lift *A {
     -- One unguarded arm, no forwarded slots, no continuation.
-    return null while h.handlers.len() != 1usize or h.slots.len != 12u32;
+    return null while h.handlers.len() != 1usize or h.slots.len() != 12u32;
     let slot = unit.handler_slot(h, 0usize)?;
     let arm = unit.handler_arm(h, slot, 0usize)?;
     return null while slot.abi == .capturing
@@ -47,7 +47,7 @@ fn only_handler(
         head match {
             .effect_computation(c) => {
                 let start = c.slots.start_usize();
-                return null while c.slots.len != 2u32
+                return null while c.slots.len() != 2u32
                     or unit.extra.get(start) != slot.operation.raw_u32()
                     or unit.extra.get(start + 1usize) != slot.operation_arguments;
                 operand = c.computation;

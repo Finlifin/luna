@@ -282,7 +282,7 @@ impl:rows Binder {
 
                         args.push(path);
                     }
-                } else if recv_tag != .resolved_module and not applied and call.children.len == 2u32 {
+                } else if recv_tag != .resolved_module and not applied and call.children.len() == 2u32 {
                     if type_members.resolve(self, head)! is .layout(op)? do {
                         let requested = self.resolve(self.child(id, 1usize)!)!;
                         let result =

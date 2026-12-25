@@ -93,7 +93,7 @@ fn is_vector_or_wrapper_term(fc: *luna_fcu.Fcu, info: *luna_iir.CodegenInfo, ter
     for _ in 0usize..4usize {
         let d? = nominal_decl_for_term(fc, info, cur) else { return false; }
         return true while d.kind == .vector;
-        return false while d.kind != .structure or d.fields.len != 1u32;
+        return false while d.kind != .structure or d.fields.len() != 1u32;
         let inner = layout_member_term(fc, info, cur, 0usize);
         return false while inner == cur;
         cur = inner;
@@ -983,7 +983,7 @@ impl:aggregates FlowLowerer {
                 return self.emit_tag_value(rid, loaded, pointee, domain, span, origin);
             }
             if nominal_decl_for_term(self.fc.*, self.info.*, pointee) is decl? do {
-                if decl.kind == .enumeration and decl.fields.len > 0u32 {
+                if decl.kind == .enumeration and decl.fields.len() > 0u32 {
                     if decl.encoding is repr? do {
                         let bits_ty = when {
                             repr.width <= 8u32 => self.ty_u8.*,
@@ -993,9 +993,9 @@ impl:aggregates FlowLowerer {
                             else => self.ty_u64.*,
                         }
                         let bits = self.emit_mem_load(rid, input, 0i32, bits_ty, false, span, origin);
-                        return self.emit_encoded_tag(rid, repr, bits, decl.fields.len, span, origin);
+                        return self.emit_encoded_tag(rid, repr, bits, decl.fields.len(), span, origin);
                     }
-                    let tag_b = discriminant_bytes(decl.fields.len);
+                    let tag_b = discriminant_bytes(decl.fields.len());
                     let tag_ty = tag_b match {
                         1u32 => self.ty_u8.*,
                         2u32 => TypeId.from_term(pool, TermId.ty_u16).unwrap_or(self.ty_u32.*),
@@ -1051,7 +1051,7 @@ impl:aggregates FlowLowerer {
 
         if nominal_decl_for_term(self.fc.*, self.info.*, core) is decl? do {
             if decl.encoding is repr? do {
-                return self.emit_encoded_tag(rid, repr, input, decl.fields.len, span, origin);
+                return self.emit_encoded_tag(rid, repr, input, decl.fields.len(), span, origin);
             }
         }
         if int_bit_width(core).is_some() or tag == RawTermTag.primitive_bitvec {
@@ -1060,7 +1060,7 @@ impl:aggregates FlowLowerer {
         let eff_dom = if domain > 0u32 {
             domain
         } else if nominal_decl_for_term(self.fc.*, self.info.*, core) is decl? do {
-            decl.fields.len.max(1u32)
+            decl.fields.len().max(1u32)
         } else {
             256u32
         }
@@ -1625,7 +1625,7 @@ impl:aggregates FlowLowerer {
             op == RawPatOp.variant_unit or op == RawPatOp.variant_op => {
                 let decl =
                     nominal_decl_for_term(self.fc.*, self.info.*, t).ok_or(DriverErr.CompilationFailed)!;
-                let tag_v = self.emit_tag_value(rid, v, t, decl.fields.len, span, origin)!;
+                let tag_v = self.emit_tag_value(rid, v, t, decl.fields.len(), span, origin)!;
                 let target = if op == RawPatOp.variant_unit {
                     hi
                 } else {
@@ -2189,7 +2189,7 @@ impl:aggregates FlowLowerer {
             return error DriverErr.CompilationFailed while pool.tag_of(base_term) != RawTermTag.pointer;
             let owner = TermId.from_raw(pool.data_of(base_term)).ok_or(DriverErr.CompilationFailed)!;
             let decl = nominal_decl_for_term(self.fc.*, self.info.*, owner).ok_or(DriverErr.CompilationFailed)!;
-            return error DriverErr.CompilationFailed while decl.kind != .enumeration or variant >= decl.fields.len;
+            return error DriverErr.CompilationFailed while decl.kind != .enumeration or variant >= decl.fields.len();
             let layout = self.layouts.*.layout_of(owner)! { _ => return error DriverErr.CompilationFailed, }
             let payload = layout_member_term(self.fc.*, self.info.*, owner, variant.as(usize));
             var offset = layout.align.as(u64);
@@ -2199,7 +2199,7 @@ impl:aggregates FlowLowerer {
                 let leaf = repr.leaf(pool, variant.as(usize)).ok_or(DriverErr.CompilationFailed)!;
                 let field = if pool.tag_of(payload) == RawTermTag.record {
                     let record = self.layouts.*.layout_of(payload)! { _ => return error DriverErr.CompilationFailed, }
-                    return error DriverErr.CompilationFailed while record.fields.len != 1u32;
+                    return error DriverErr.CompilationFailed while record.fields.len() != 1u32;
                     layout_member_term(self.fc.*, self.info.*, payload, 0usize)
                 } else {
                     payload
@@ -2219,7 +2219,7 @@ impl:aggregates FlowLowerer {
                 return error DriverErr.CompilationFailed while proj.index != 0u32;
             }
             return error DriverErr.CompilationFailed while offset > layout.size or offset > i32.MAX.as(u64);
-            let tag = self.emit_tag_value(rid, base_v, base_term, decl.fields.len, span, inst)!;
+            let tag = self.emit_tag_value(rid, base_v, base_term, decl.fields.len(), span, inst)!;
             let wanted = self.emit_const_int(rid, self.ty_u64.*, variant.as(u64), span);
             let active = self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, tag, wanted, span, inst);
             let address = self.emit_pure_packet(
@@ -2562,7 +2562,7 @@ impl:aggregates FlowLowerer {
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
         let pool = self.fc.*.pool;
-        let variant_idx = if c.shape.len >= 2u32 {
+        let variant_idx = if c.shape.len() >= 2u32 {
             self.unit.*.extra_slice()[c.shape.start_usize() + 1usize].*
         } else {
             0u32
@@ -2597,7 +2597,7 @@ impl:aggregates FlowLowerer {
 
         -- Small `<= 8B` tagged enum with payload: pack `[tag @ 0, ...fields @ (align + foff) * 8]`.
         let domain = if nominal_decl_for_term(self.fc.*, self.info.*, ty.term()) is decl? do {
-            decl.fields.len.max(1u32)
+            decl.fields.len().max(1u32)
         } else {
             256u32
         }
@@ -2653,7 +2653,7 @@ impl:aggregates FlowLowerer {
         let pool = self.fc.*.pool;
         let words = cl.parameters;
         return error DriverErr.CompilationFailed while words.end_usize() > u.extra_slice().len()
-            or words.len < 2u32;
+            or words.len() < 2u32;
         let base = words.start_usize();
         let n_params = u.extra_slice()[base].*.as(usize);
         let cap_count_pos = base + 1usize + n_params;

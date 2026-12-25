@@ -73,12 +73,12 @@ where
                     .col_set(
                         .trailing,
                         cur_len - 1usize,
-                        ExtraSlice { start: gap_start, len: leading - gap_start },
+                        ExtraSlice.new(gap_start, leading - gap_start).unwrap(),
                     );
             }
         }
         let head = if end > leading {
-            ExtraSlice { start: leading, len: end - leading }
+            ExtraSlice.new(leading, end - leading).unwrap()
         } else {
             ExtraSlice.EMPTY
         }

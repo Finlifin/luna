@@ -160,7 +160,7 @@ fn rewrite_packet(
 ) -> !DriverErr void {
     let base = p.val_in.start_usize() - 4usize;
     var words = Vec<u32>.with_capacity(p.aux.end_usize() - base);
-    words.push(p.val_in.len - 1u32);
+    words.push(p.val_in.len() - 1u32);
     for i in base + 1usize..p.aux.end_usize() {
         continue while i == p.val_in.start_usize() + skip;
         words.push(if i == p.aux.start_usize() + abi { FLOW_RET_ABI_GPRS } else { g.extra_word(i).unwrap() });
@@ -168,7 +168,7 @@ fn rewrite_packet(
     words.push(bytes);
     let span = g.push_extra_words(words.as_slice());
     var hot = g.hot_row(id).unwrap();
-    hot.data = pack2(span.start, span.len);
+    hot.data = pack2(span.start(), span.len());
     g.try_update_hot_row(id, hot)! { _ => return error DriverErr.CompilationFailed, }
 }
 
@@ -180,7 +180,7 @@ fn rewrite(
         if c.called {
             let rid = g.root_region.*.unwrap();
             var row = g.region_row(rid).unwrap();
-            row.args = ExtraSlice.new(row.args.start + 1u32, row.args.len - 1u32).unwrap();
+            row.args = ExtraSlice.new(row.args.start() + 1u32, row.args.len() - 1u32).unwrap();
             g.try_update_region_row(rid, row)! { _ => return error DriverErr.CompilationFailed, }
             changed = true;
         }

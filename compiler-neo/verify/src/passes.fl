@@ -137,10 +137,10 @@ impl CleanupSite {
         words.push(self.site_expr.raw_u32());
         words.push(tag);
         words.push(local);
-        words.push(if self.path.is_empty() { field } else { self.path.start });
+        words.push(if self.path.is_empty() { field } else { self.path.start() });
         words
             .push(
-                self.path.len * 4u32
+                self.path.len() * 4u32
                     + self.runs_on_unwind.select(1u32, 0u32)
                     + self.conditional.select(2u32, 0u32),
             );

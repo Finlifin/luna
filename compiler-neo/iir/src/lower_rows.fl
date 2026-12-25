@@ -68,7 +68,7 @@ impl AllocationContract {
             or pool.extra_word(recipe, 0usize) != self.decider.raw_u32()
             or pool.extra_word(recipe, 2usize) != 0u32
             or pool.extra_word(recipe, 3usize) != 1u32
-            or pool.extra_slice(recipe).len != 5u32;
+            or pool.extra_slice(recipe).len() != 5u32;
         let arg = item(pool, recipe, 4usize)!;
         let data = pool.data_of(arg);
         let tag = pool.tag_of(arg);
@@ -220,7 +220,7 @@ fn value_core(pool: *SemanticPool, term: TermId) -> !IirVerifyErr TermId {
     for _ in 0usize..128usize {
         core = pool.callback_base(core);
         return core while pool.tag_of(core) != RawTermTag.refinement
-            or pool.extra_slice(core).len != 3u32
+            or pool.extra_slice(core).len() != 3u32
             or pool.extra_word(core, 1usize) != TermId.ty_reachability.raw_u32();
         core = item(pool, core, 0usize)!;
     }

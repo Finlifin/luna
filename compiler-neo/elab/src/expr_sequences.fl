@@ -222,7 +222,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn index(*self, n: HirNode) -> !ElabErr ExprId {
-        return error ElabErr.InvalidCall while n.children.len != 2u32;
+        return error ElabErr.InvalidCall while n.children.len() != 2u32;
         let base = self.check_place(self.child(n, 0usize)!)!;
         if self.bit_vector(self.value_type(base)) {
             return self.bit_access(n, base);

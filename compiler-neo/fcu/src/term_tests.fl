@@ -84,8 +84,8 @@ fn save(pool: *SemanticPool, images: Slice<MappedFlimg>, root: TermId, path: str
     std.panic.assert(builder2.add(BLANKET, fallback));
 
     let index = builder2.freeze();
-    std.panic.assert_eq(index.blanket(trait_id).len, 1u32);
-    std.panic.assert_eq(index.bucket(trait_id, head).len, 1u32);
+    std.panic.assert_eq(index.blanket(trait_id).len(), 1u32);
+    std.panic.assert_eq(index.bucket(trait_id, head).len(), 1u32);
 
     let (done_plan, impls) = encode_impls(index.ref, completed)!;
     let imports = done_plan.imports(pool, images)!;
@@ -157,7 +157,7 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
         std.panic.assert_eq(extra.get(4usize).unwrap(), 15u8);
         let trait_id = DeclId.new(0u32).unwrap();
         let bucket = img.find_impls(pool.ref, trait_id, RawTermTag.optional.code().as(u32))!;
-        std.panic.assert_eq(bucket.len, 1u32);
+        std.panic.assert_eq(bucket.len(), 1u32);
 
         let entry = img.impl_entry(pool.ref, bucket.start_usize())!;
         let req = img.impl_requirement(pool.ref, entry.constraints.start_usize())!;

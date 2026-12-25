@@ -61,7 +61,7 @@ where
         or not hot.flags.no_trap
         or hot.op != .int_binary;
     let pkt = graph.decode_packet(nid)?;
-    return null while pkt.val_in.len != 2u32 or pkt.aux.len != 2u32;
+    return null while pkt.val_in.len() != 2u32 or pkt.aux.len() != 2u32;
     let op = graph.packet_aux(pkt, 0usize)?;
     let mode = graph.packet_aux(pkt, 1usize)?;
     return null while mode != OverflowMode.wrapping.code() and mode != OverflowMode.elided_proven.code();
@@ -103,11 +103,11 @@ where
         or not row.flags.no_trap
         or not (row.op matches .ptr_elem or .int_binary);
     let p = graph.decode_packet(id)?;
-    return null while p.val_in.len != 2u32
-        or p.val_out_tys.len != 1u32
-        or p.state_in.len != 0u32
-        or p.state_out.len != 0u32
-        or p.aux.len > 2u32;
+    return null while p.val_in.len() != 2u32
+        or p.val_out_tys.len() != 1u32
+        or p.state_in.len() != 0u32
+        or p.state_out.len() != 0u32
+        or p.aux.len() > 2u32;
     let x = graph.packet_val_in(p, 0usize)?;
     let y = graph.packet_val_in(p, 1usize)?;
     let op = graph.packet_aux(p, 0usize)?;
@@ -234,11 +234,11 @@ where
                 let row = graph.hot_row(id)?;
                 continue while row.op == .int_binary and row.result_ty != hot.result_ty;
                 let add = graph.decode_packet(nid)?;
-                continue while add.val_in.len != 2u32
-                    or add.val_out_tys.len != 1u32
-                    or add.aux.len != 2u32
-                    or add.state_in.len != 0u32
-                    or add.state_out.len != 0u32;
+                continue while add.val_in.len() != 2u32
+                    or add.val_out_tys.len() != 1u32
+                    or add.aux.len() != 2u32
+                    or add.state_in.len() != 0u32
+                    or add.state_out.len() != 0u32;
                 let op = graph.packet_aux(add, 0usize)?;
                 continue while op != FlowIntBinOp.int_add.code() and op != FlowIntBinOp.int_sub.code();
                 let ov = graph.packet_aux(add, 1usize)?;
@@ -286,10 +286,10 @@ where
     var body = graph.region_row(rid).unwrap();
 
     -- Limit pressure to one extra register on small carried tuples.
-    return 0usize while body.args.len == 0u32
-        or body.args.len > 6u32
-        or body.results.len != body.args.len + 1u32
-        or packet.val_in.len != body.args.len;
+    return 0usize while body.args.len() == 0u32
+        or body.args.len() > 6u32
+        or body.results.len() != body.args.len() + 1u32
+        or packet.val_in.len() != body.args.len();
     var regions = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
     collect_loop_branch_regions(graph, rid, regions.ref, 0usize)!;
     let stride? = find_stride(graph, rid, body, regions.as_slice()) else { return 0usize; }

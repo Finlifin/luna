@@ -80,7 +80,7 @@ fn call_arity(pool: *SemanticPool, view: TermId) -> !VerifyErr usize {
         let operand = term(pool, view, i)!;
         continue while i < count + 2usize;
         return error VerifyErr.CfgMalformed while pool.tag_of(operand) != .runtime_field
-            or pool.extra_slice(operand).len != 2u32
+            or pool.extra_slice(operand).len() != 2u32
             or pool.extra_word(operand, 1usize).ok_or(VerifyErr.CfgMalformed)! > 1u32;
         let base = term(pool, operand, 0usize)!;
         return error VerifyErr.CfgMalformed while (return_root(pool, base)!).is_none();
@@ -121,7 +121,7 @@ fn projection(
 -- leaking uninstantiated type parameters.
 fn concrete_projection(pool: *SemanticPool, call: TermId) -> !VerifyErr ?Tuple<Place, DeclId, DeclId> {
     return null while pool.tag_of(call) != RawTermTag.comptime_call
-        or pool.extra_slice(call).len != 7u32
+        or pool.extra_slice(call).len() != 7u32
         or pool.extra_word(call, 1usize) != TermId.ty_memory_view.raw_u32()
         or pool.extra_word(call, 2usize) != 2u32
         or pool.extra_word(call, 3usize) != 1u32;
@@ -272,7 +272,7 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
 -- A raw call in a user signature is never evidence of emptiness.
 fn empty_projection(pool: *SemanticPool, recipe: TermId) -> bool {
     pool.tag_of(recipe) == RawTermTag.comptime_call
-        and pool.extra_slice(recipe).len == 4u32
+        and pool.extra_slice(recipe).len() == 4u32
         and pool.extra_word(recipe, 1usize) == TermId.ty_memory_view.raw_u32()
         and pool.extra_word(recipe, 2usize) == 0u32
         and pool.extra_word(recipe, 3usize) == 0u32
@@ -816,7 +816,7 @@ impl Signature {
                     }
                 },
                 tag == RawTermTag.refinement
-                    and pool.extra_slice(t).len == 3u32
+                    and pool.extra_slice(t).len() == 3u32
                     and pool.extra_word(t, 1usize) == TermId.ty_reachability.raw_u32() => {
                     self.declares_reach.* = true;
                     let path = term(pool, t, 2usize)!;

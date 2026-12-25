@@ -72,7 +72,7 @@ fn prove(query: *Requirements<fc>, id: HirNodeId, depth: u32) -> !ElabErr void w
                 return error ElabErr.Unsupported;
             }
 
-            return error ElabErr.InvalidCall while file.hir.node(id).unwrap().children.len != 2u32;
+            return error ElabErr.InvalidCall while file.hir.node(id).unwrap().children.len() != 2u32;
             let arg = b.resolve(b.child(id, 1usize)!)!;
             let verdict = if axis < 16u32 {
                 luna_resolution.type_qualifier(fc.pool.tag_of(arg), axis)

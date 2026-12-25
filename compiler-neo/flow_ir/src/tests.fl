@@ -737,7 +737,7 @@ test cross_cgu_inline_gates_and_lambda_splicing_with_drop_merge {
         .panic
         .assert_eq(caller_g.result_ty_of(spliced_id).unwrap().term().raw_u32(), ty_bool.term().raw_u32());
     std.panic.assert(caller_g.decode_packet(spliced_id).is_some());
-    std.panic.assert_eq(caller_g.region_row(r0).unwrap().nodes.len, 1u32);
+    std.panic.assert_eq(caller_g.region_row(r0).unwrap().nodes.len(), 1u32);
 }
 
 test nesting_tree_free_vars_and_earliest_scope {
@@ -1392,7 +1392,7 @@ test structured_rvsdg_gamma_theta_var_ssa_lowering {
         } else if rrow.kind matches .theta {
             theta_regions += 1u32;
             std.panic.assert(rrow.owner_node.is_some());
-            if rrow.args.len >= 1u32 and rrow.results.len >= 2u32 {
+            if rrow.args.len() >= 1u32 and rrow.results.len() >= 2u32 {
                 theta_has_carried_arg = true;
             }
         }

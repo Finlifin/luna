@@ -135,7 +135,7 @@ impl:patterns Writer {
                 t
             }
             let decl = m.nominal(owner).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let tag = self.tag_value(v, t, decl.fields.len)!;
+            let tag = self.tag_value(v, t, decl.fields.len())!;
             let target = if op == RawPatOp.variant_unit {
                 hi
             } else {

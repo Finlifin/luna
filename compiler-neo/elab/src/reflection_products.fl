@@ -68,7 +68,7 @@ fn result_type(fc: *Fcu, input: UnitInput, result: TermId, prefix: TermId, eleme
     let .expr(e)? = h.element(call) else { return false; }
     if h.expr_tag(e) == .block_expr {
         let block? = h.node(call) else { return false; }
-        return false while block.children.len != 1u32 or block.flags != 0u16;
+        return false while block.children.len() != 1u32 or block.flags != 0u16;
         call = h.child(call, 0usize).unwrap();
     }
     let .expr(c)? = h.element(call) else { return false; }
@@ -87,7 +87,7 @@ fn result_type(fc: *Fcu, input: UnitInput, result: TermId, prefix: TermId, eleme
         return false while h.expr_tag(tag) != .resolved_param or h.node(arg).unwrap().name != formal.name;
         offset += 1usize;
     }
-    offset == 3usize and h.node(call).unwrap().children.len == 3u32
+    offset == 3usize and h.node(call).unwrap().children.len() == 3u32
 }
 
 -- The element can remain a parameter even after the prefix's arity is
@@ -118,7 +118,7 @@ fn definition(
     n: HirNode,
     out: TypeRef,
 ) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
-    return error ElabErr.InvalidCall while n.children.len != 3u32;
+    return error ElabErr.InvalidCall while n.children.len() != 3u32;
     let left = state.check(state.child(n, 1usize)!, null)!;
     let right = state.check(state.child(n, 2usize)!, null)!;
     let result = state.value_operand(out).ok_or(ElabErr.InvalidType)!;

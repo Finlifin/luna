@@ -757,7 +757,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let count = if fc.pool.tag_of(row) == RawTermTag.deferred_error_result {
             2u32
         } else {
-            fc.pool.extra_slice(row).len - 1u32
+            fc.pool.extra_slice(row).len() - 1u32
         }
         domains.errors.push(id, count);
         id
@@ -1523,7 +1523,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         for i in 0usize..files.len() {
             let file = files[i];
             continue while file.pkg.* != pkg;
-            let base = ranges[i].*.start;
+            let base = ranges[i].*.start();
             let owners = file.owners_slice();
             for j in 0usize..owners.len() {
                 let row = owners[j].*;
@@ -1591,7 +1591,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         for i in 0usize..files.len() {
             let file = files[i];
             let same_pkg = file.pkg.* == pkg;
-            let base_id = ranges[i].*.start;
+            let base_id = ranges[i].*.start();
             let owners = file.owners_slice();
             for j in 0usize..owners.len() {
                 let row = owners[j].*;
@@ -2324,7 +2324,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let closed = infra_binders.has(n.flags, 2u16);
         let upper = n.children.len_usize() > lower.select(1usize, 0usize);
         return error ElabErr.InvalidPattern while n.children.is_empty()
-            or n.children.len > 2u32
+            or n.children.len() > 2u32
             or (closed and not upper);
         let (binding, value) = self.observed_input(n, t)!;
         let boolean = ty(TermId.ty_bool);
@@ -2917,8 +2917,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         want: ?TypeRef,
         exit: ?LocalIdx,
     ) -> !ElabErr ExprId {
-        let has_else = exit.is_none() and n.children.len == 4u32;
-        let two = exit.is_some() or n.children.len == 4u32;
+        let has_else = exit.is_none() and n.children.len() == 4u32;
+        let two = exit.is_some() or n.children.len() == 4u32;
         let count = fc.pool.extra_slice(catch_all.row.core).len_usize();
         let mark = self.unit.*.slots.len();
         var domains = PatternDomains {}
@@ -3028,7 +3028,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var rep_yes = first_typed.unwrap_or(arms.get(0usize).unwrap().body);
         var no = if exit is label? do {
             self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.ty_noreturn))
-        } else if n.children.len == 4u32 {
+        } else if n.children.len() == 4u32 {
             let else_id = self.child(n, 3usize)!;
             let a = self.value_type(rep_yes);
             let a_op = self.value_operand(a).unwrap_or(a);
@@ -3168,7 +3168,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if self.multi_error_catch_all(pat_id, self.value_type(value)) is catch_all? do {
             return self.pattern_if_multi_error(n, value, pat_id, catch_all, yes_id, want, exit);
         }
-        let has_else = exit.is_none() and n.children.len == 4u32;
+        let has_else = exit.is_none() and n.children.len() == 4u32;
 
         if has_else and want.is_none() {
             let else_id = self.child(n, 3usize)!;
@@ -3234,7 +3234,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         let mark = self.unit.*.slots.len();
-        let two = exit.is_some() or n.children.len == 4u32;
+        let two = exit.is_some() or n.children.len() == 4u32;
         let expected = if two { want } else { null }
         if not has_else or want.is_some() {
             var domains = PatternDomains {}
@@ -3243,7 +3243,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             self.unit.*.slots.truncate(mark);
             let no = if exit is label? do {
                 self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.ty_noreturn))
-            } else if n.children.len == 4u32 {
+            } else if n.children.len() == 4u32 {
                 self.check(self.child(n, 3usize)!, want)!
             } else {
                 self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
@@ -3523,7 +3523,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return true while k == .null_val;
             return false while k != .block_expr;
             let row = self.node(cur);
-            return false while row.flags != 0u16 or row.children.len != 1u32;
+            return false while row.flags != 0u16 or row.children.len() != 1u32;
             let next = self.child(row, 0usize)! {
                 _ => return false,
             }

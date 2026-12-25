@@ -128,8 +128,8 @@ test postcondition_slots_distinguish_exit_and_entry {
             )
             .unwrap();
     let slot = body.contracts.result_local.unwrap();
-    std.panic.assert_eq(body.contracts.entry_snapshots.len, 1u32);
-    std.panic.assert_eq(body.contracts.ensures_exprs.len, 2u32);
+    std.panic.assert_eq(body.contracts.entry_snapshots.len(), 1u32);
+    std.panic.assert_eq(body.contracts.ensures_exprs.len(), 2u32);
     std.panic.assert_eq(body.ref.locals_slice().len(), 3usize);
     std.panic.assert(not body.ref.locals_slice()[slot.index()].is_param.*);
     std.panic.assert_eq(body.ref.locals_slice()[slot.index()].ty.core.*, TermId.ty_i32);

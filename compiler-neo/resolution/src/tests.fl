@@ -140,7 +140,7 @@ test deferred_specialization_and_committed_substitution {
     std.panic.assert_eq(inf.checkpoint(), before);
     std.panic.assert_eq(ptc.scope_depth(), 0u32);
     let slot = builder.ref.body.witness_of(WitnessIdx.new(0u32).unwrap()).unwrap();
-    std.panic.assert_eq(slot.impl_subst.len, 2u32);
+    std.panic.assert_eq(slot.impl_subst.len(), 2u32);
     std
         .panic
         .assert_eq(

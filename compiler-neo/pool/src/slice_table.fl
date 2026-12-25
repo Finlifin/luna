@@ -103,7 +103,7 @@ where
         let entry_id? = SliceTableEntryId.from_index(self.ranges.len()) else {
             return error AllocErr.OutOfMemory;
         }
-        let range = ExtraSlice { start: self.values.len().as(u32), len: input.len().as(u32) }
+        let range = ExtraSlice.from_range(self.values.len(), input.len()).ok_or(AllocErr.OutOfMemory)!;
         self.values.try_reserve(input.len())!;
         self.ranges.try_reserve(1usize)!;
         let _ = self.heads.try_insert(hash, entry_id)!;

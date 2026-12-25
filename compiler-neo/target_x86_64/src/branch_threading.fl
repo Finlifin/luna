@@ -79,7 +79,7 @@ where A :- Allocator, quote alloc: lift *A
         let pred = func.block_preds.get(pos).unwrap();
         return false while pred == join or pred == taken or pred == fall;
         let p = func.blocks.get(pred.index()).unwrap();
-        return false while p.succs.len != 1u32 or p.edge_args.len != 1u32 or p.insts.is_empty()
+        return false while p.succs.len() != 1u32 or p.edge_args.len() != 1u32 or p.insts.is_empty()
             or func.block_succs.get(p.succs.start_usize()) != join;
         let last = func.block_insts.get(p.insts.end_usize() - 1usize).unwrap();
         return false while func.inst_row(last).unwrap().opcode != X86MachOp.jmp.code()
@@ -99,12 +99,12 @@ where A :- Allocator, quote alloc: lift *A
         }
         -- Two arms have a dedicated rewrite below that can also
         -- cancel inversions and retain either forwarding direction.
-        return false while b.preds.len <= 2u32 or row.opcode != X86MachOp.setcc_r8.code()
+        return false while b.preds.len() <= 2u32 or row.opcode != X86MachOp.setcc_r8.code()
             or not row.flags.uses_flags or row.flags.defs_flags or row.flags.has_side_effect
             or row.flags.has_mem_read or row.flags.has_mem_write or row.flags.is_call
             or row.flags.is_terminator or row.mem_chain != 0u16
             or ops[0usize].* != MachOperand.def_reg(value, .gpr64)
-            or uses[value.index()].* != 1u32 or p.insts.len < 3u32;
+            or uses[value.index()].* != 1u32 or p.insts.len() < 3u32;
         let end = p.insts.end_usize();
         return false while func.block_insts.get(end - 2usize) != id;
         let cmp = func.inst_row(func.block_insts.get(end - 3usize).unwrap()).unwrap();
@@ -178,7 +178,7 @@ where A :- Allocator, quote alloc: lift *A
     }
     -- Retain just the existing unconditional jump. Its target is already
     -- the second successor. The caller drops unused literal definitions.
-    b.preds.len = kept.as(u32);
+    b.preds = b.preds.shrink_len(kept.as(u32));
     b.params = ExtraSlice.EMPTY;
     b.insts = ExtraSlice.new((b.insts.end_usize() - 1usize).as(u32), 1u32).unwrap();
     b.succs = ExtraSlice.new((b.succs.end_usize() - 1usize).as(u32), 1u32).unwrap();
@@ -208,10 +208,10 @@ where
     for bi in 0usize..func.block_count() {
         let join = MachBlockId.from_index(bi).unwrap();
         var b = func.blocks.get(bi).unwrap();
-        continue while b.is_loop_header or b.params.len != 1u32 or b.preds.len < 2u32
-            or b.succs.len != 2u32 or not b.edge_args.is_empty();
-        let inverted = b.insts.len == 5u32;
-        continue while not inverted and b.insts.len != 3u32;
+        continue while b.is_loop_header or b.params.len() != 1u32 or b.preds.len() < 2u32
+            or b.succs.len() != 2u32 or not b.edge_args.is_empty();
+        let inverted = b.insts.len() == 5u32;
+        continue while not inverted and b.insts.len() != 3u32;
         let arg = func.block_param_slice(join)[0usize].*;
         let insts = func.block_inst_slice(join);
         let offset = insts.len() - 3usize;
@@ -280,7 +280,7 @@ where
             changed = true;
             continue;
         }
-        continue while b.preds.len != 2u32;
+        continue while b.preds.len() != 2u32;
         for direction in 0usize..2usize {
             let constant = func.block_pred_slice(join)[direction].*;
             let dynamic = func.block_pred_slice(join)[1usize - direction].*;
@@ -288,11 +288,11 @@ where
                 or constant == taken or constant == fall or dynamic == taken or dynamic == fall;
             var c = func.blocks.get(constant.index()).unwrap();
             var d = func.blocks.get(dynamic.index()).unwrap();
-            continue while c.succs.len != 1u32 or d.succs.len != 1u32
-                or c.edge_args.len != 1u32 or d.edge_args.len != 1u32
+            continue while c.succs.len() != 1u32 or d.succs.len() != 1u32
+                or c.edge_args.len() != 1u32 or d.edge_args.len() != 1u32
                 or func.block_succ_slice(constant)[0usize].* != join
                 or func.block_succ_slice(dynamic)[0usize].* != join
-                or d.insts.len < 3u32 or c.insts.is_empty();
+                or d.insts.len() < 3u32 or c.insts.is_empty();
             let value = func.block_edge_args_for_succ(constant, 0usize)[0usize].*;
             let id? = func.vreg_def_inst.get(value.index()).unwrap() else { continue; }
             continue while func.inst_row(id).unwrap().opcode != X86MachOp.mov_ri32.code();
@@ -380,10 +380,10 @@ where
             d.succs = b.succs;
             d.edge_args = ExtraSlice.EMPTY;
             c.edge_args = ExtraSlice.EMPTY;
-            b.preds.len = 1u32;
+            b.preds = b.preds.shrink_len(1u32);
             b.succs = single;
             b.params = ExtraSlice.EMPTY;
-            b.insts.len = 1u32;
+            b.insts = b.insts.shrink_len(1u32);
             func.blocks.set(dynamic.index(), d);
             func.blocks.set(constant.index(), c);
             func.blocks.set(bi, b);

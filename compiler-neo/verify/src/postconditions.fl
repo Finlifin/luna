@@ -137,7 +137,7 @@ fn present_test(body: *BodyIr, id: ExprId, result: LocalIdx) -> bool {
     let .control_flow(.select_arm { scrutinee, plan, ... }) = v else { return false; }
     return false while not is_result(body, scrutinee, result);
     let p? = body.plan_of(plan) else { return false; }
-    return false while p.arms.len != 2u32;
+    return false while p.arms.len() != 2u32;
     let arms = body.arms_slice();
     let yes = arms[p.arms.start_usize()].*;
     let no = arms[p.arms.start_usize() + 1usize].*;
@@ -289,7 +289,7 @@ impl Context {
                 if statements.is_empty() {
                     return self.proves(result?, rule, domain, depth + 1u32);
                 }
-                return null while statements.len != 1u32;
+                return null while statements.len() != 1u32;
                 let first = contracts.extra_expr(body, statements, 0usize)! {
                     _ => return null,
                 }
@@ -404,7 +404,7 @@ where
 {
     let all = body.contracts.ensures_exprs.*;
     let exported = symbolic.contracts.ensures_exprs.*;
-    return null while all.len != 1u32 or exported.len != 1u32;
+    return null while all.len() != 1u32 or exported.len() != 1u32;
     let id = contracts.extra_expr(body, all, 0usize)!;
     let abstract_id = contracts.extra_expr(symbolic, exported, 0usize)!;
     let public_context = Context { fc: fc, body: symbolic, methods: methods }

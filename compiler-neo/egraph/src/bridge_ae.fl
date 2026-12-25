@@ -495,7 +495,7 @@ where
 
     let rrow = graph.region_row(rid).ok_or(EGraphErr.InvalidNodeId)!;
     stats.regions_visited.* += 1u32;
-    return while rrow.nodes.len == 0u32;
+    return while rrow.nodes.len() == 0u32;
 
     let n_start = rrow.nodes.start_usize();
     let n_len = rrow.nodes.len_usize();

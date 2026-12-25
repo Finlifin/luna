@@ -138,7 +138,7 @@ fn check_name(fc: *Fcu, lane: u32, text: str) -> !FlimgErr TermId {
     std.panic.assert_eq(fc.pool.alloc_term(RawTermTag.val_str, symbol.raw_u32()), str_val);
     std.panic.assert_eq(fc.pool.alloc_term(RawTermTag.val_symbol, symbol.raw_u32()), sym_val);
     let range = fc.impl_bucket(lane, owner, NAMED)!;
-    std.panic.assert_eq(range.len, 1u32);
+    std.panic.assert_eq(range.len(), 1u32);
     let entry = fc.impl_entry(lane, range.start_usize())!;
     std.panic.assert_eq(entry.name, symbol);
     ty
@@ -177,8 +177,8 @@ fn check_heads(
         let core = heads[i].*;
         let bucket = fc.impl_bucket_for(lane, iface, core)!;
         let inherent = fc.inherent_bucket_for(lane, core)!;
-        std.panic.assert_eq(bucket.len, 1u32);
-        std.panic.assert_eq(inherent.len, 1u32);
+        std.panic.assert_eq(bucket.len(), 1u32);
+        std.panic.assert_eq(inherent.len(), 1u32);
         let imp = fc.impl_entry(lane, bucket.start_usize())!;
         let own = fc.impl_entry(lane, inherent.start_usize())!;
         std.panic.assert(not imp.inherent and own.inherent);

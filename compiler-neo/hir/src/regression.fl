@@ -272,8 +272,8 @@ test owner_metadata {
     std.panic.assert_eq(method.lexical_parent.unwrap(), container.decl_id);
     std.panic.assert_eq(container.named_impl_or_derive, pool.lookup("show"));
     std.panic.assert_eq(derived.named_impl_or_derive, pool.lookup("copy"));
-    std.panic.assert_eq(container.attrs.len, 1u32);
-    std.panic.assert_eq(container.configs.len, 1u32);
+    std.panic.assert_eq(container.attrs.len(), 1u32);
+    std.panic.assert_eq(container.configs.len(), 1u32);
     std.panic.assert_eq(container.visibility, Visibility.public);
 }
 
@@ -389,7 +389,7 @@ test lexical_scopes_and_views {
         if handle is .binary { kind, children } do {
             std.panic.assert_eq(kind, HirExprTag.binary);
             std.panic.assert_eq(hir.edge(children, 0usize), hir.edge(node.children, 0usize));
-            std.panic.assert_eq(children.len, 2u32);
+            std.panic.assert_eq(children.len(), 2u32);
             binary += 1usize;
         }
         let .local { kind, slot } = handle else { continue; }

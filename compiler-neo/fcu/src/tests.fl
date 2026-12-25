@@ -154,7 +154,7 @@ fn publish_declarations(dir: str) -> !FlimgErr void {
     std.panic.assert_eq(offset, 4u64);
 
     let range? = img.dependency_range(caller)! else { return error FlimgErr.InvalidRecord; }
-    std.panic.assert_eq(range.len, 1u32);
+    std.panic.assert_eq(range.len(), 1u32);
     let dep = img.dependency(range.start_usize())!;
     std.panic.assert_eq(dep.dependee.kind, DependeeKind.decl_sig);
     std.panic.assert_eq(current.ref.decls.add().raw_u32(), 2u32);
@@ -214,22 +214,22 @@ test bucket_partitions_and_freeze_order {
         std.panic.assert_eq(frozen.unique_row(decl).unwrap(), i);
     }
     let range = frozen.owner_range(id);
-    std.panic.assert_eq(range.len, 4u32);
+    std.panic.assert_eq(range.len(), 4u32);
     for i in range.start_usize()..range.end_usize() {
         std.panic.assert_eq(frozen.entry(i).unwrap().trait_decl, id);
         std.panic.assert(not frozen.entry(i).unwrap().inherent);
         std.panic.assert(frozen.entry(i).unwrap().name.is_none());
     }
-    std.panic.assert_eq(frozen.owner_range(DeclId.new(5u32).unwrap()).len, 0u32);
-    std.panic.assert_eq(frozen.owner_range(e.impl_decl).len, 1u32);
+    std.panic.assert_eq(frozen.owner_range(DeclId.new(5u32).unwrap()).len(), 0u32);
+    std.panic.assert_eq(frozen.owner_range(e.impl_decl).len(), 1u32);
     let group = frozen.bucket(id, 0u32);
-    std.panic.assert_eq(group.len, 3u32);
+    std.panic.assert_eq(group.len(), 3u32);
     std.panic.assert_eq(frozen.entry(group.start_usize()).unwrap().impl_decl.raw_u32(), 4u32);
     std.panic.assert_eq(frozen.entry(group.start_usize() + 1usize).unwrap().impl_decl.raw_u32(), 3u32);
     std.panic.assert_eq(frozen.entry(group.start_usize() + 2usize).unwrap().impl_decl.raw_u32(), 5u32);
-    std.panic.assert_eq(frozen.blanket(id).len, 1u32);
-    std.panic.assert_eq(frozen.inherent(0u32).len, 1u32);
-    std.panic.assert_eq(frozen.named(e.impl_decl).len, 1u32);
+    std.panic.assert_eq(frozen.blanket(id).len(), 1u32);
+    std.panic.assert_eq(frozen.inherent(0u32).len(), 1u32);
+    std.panic.assert_eq(frozen.named(e.impl_decl).len(), 1u32);
 }
 
 test repeated_impl_rows_preserve_bucket_order {

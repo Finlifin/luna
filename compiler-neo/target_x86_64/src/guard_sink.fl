@@ -58,7 +58,7 @@ where
         for k in b.insts.start_usize()..b.insts.end_usize() {
             let inst = func.block_insts.get(k).unwrap();
             let row = func.inst_row(inst).unwrap();
-            continue while row.operands.len != 2u32
+            continue while row.operands.len() != 2u32
                 or row.flags != MachInstFlags.empty() or row.mem_chain != 0u16;
             let ops = func.inst_operands(inst);
             continue while ops[0usize].*.role != .def_vreg;
@@ -298,7 +298,7 @@ where
             func.block_insts.set(write, inst);
             write += 1usize;
         }
-        b.insts.len -= total_moved.as(u32);
+        b.insts = b.insts.shrink_len(b.insts.len() - total_moved.as(u32));
         func.blocks.set(bi, b);
         changed = true;
     }
@@ -317,7 +317,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     for _ in 0usize..16usize {
         return null while cur == source or cur.index() == 0usize;
         let b = func.blocks.get(cur.index())?;
-        return null while b.is_loop_header or b.loop_depth != depth or b.preds.len != 1u32;
+        return null while b.is_loop_header or b.loop_depth != depth or b.preds.len() != 1u32;
         let pred = func.block_pred_slice(cur)[0usize].*;
         return cur while pred == source;
         cur = pred;
@@ -345,7 +345,7 @@ where
     var candidate = false;
     for bi in 0usize..func.block_count() {
         let b = func.blocks.get(bi).unwrap();
-        continue while b.succs.len != 2u32;
+        continue while b.succs.len() != 2u32;
         for k in b.insts.start_usize()..b.insts.end_usize() {
             let inst = func.block_insts.get(k).unwrap();
             if func.inst_row(inst).unwrap().opcode == X86MachOp.float_binary.code() {
@@ -388,7 +388,7 @@ where
     for bi in 0usize..func.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
         var b = func.blocks.get(bi).unwrap();
-        continue while b.succs.len != 2u32;
+        continue while b.succs.len() != 2u32;
         let first = func.block_succ_slice(bid)[0usize].*;
         let second = func.block_succ_slice(bid)[1usize].*;
         continue while first == second or first == bid or second == bid;
@@ -459,7 +459,7 @@ where
             func.block_insts.set(write, inst);
             write += 1usize;
         }
-        b.insts.len -= total.as(u32);
+        b.insts = b.insts.shrink_len(b.insts.len() - total.as(u32));
         func.blocks.set(bi, b);
         changed = true;
     }
