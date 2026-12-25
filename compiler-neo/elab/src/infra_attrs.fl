@@ -331,6 +331,17 @@ struct Attributes {
 
 fn package_for(input: UnitInput) -> ?PackageId {
     let root = input.attrs_root?;
+    -- Mounted sysroots hydrate referenced submodules on demand, so the
+    -- `attrs` package root itself may have no hydrated file in `input.files`.
+    if input.module_names is modules? do {
+        if input.package_names is packages? do {
+            if modules.get(root.index()) is canonical? do {
+                for i in 0usize..input.sysroot_count.min(packages.len()) {
+                    return PackageId.new(i.as(u16)) while packages.get(i) == canonical;
+                }
+            }
+        }
+    }
     return input.hir.pkg.* while input.hir.module.* == root;
     let files = input.files?;
     for i in 0usize..files.len() {
@@ -809,4 +820,28 @@ test pipeline_callbacks_are_values_in_the_merged_attribute_object {
     std.panic.assert(pipeline_attributes(pt.ref, input, invalid) matches error ElabErr.InvalidType);
     let ordinary = infra_tests.find(fc.ref, input, "ordinary");
     std.panic.assert(pipeline_attributes(pt.ref, input, ordinary).unwrap().projection.is_none());
+}
+
+test attrs_package_resolves_from_sysroot_metadata_without_hydrated_root_file {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend("pub fn stub() -> u32 = 1u32;", fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    let s_builtin = fc.ref.strings.intern("builtin").unwrap();
+    let s_attrs = fc.ref.strings.intern("attrs").unwrap();
+    let s_app = fc.ref.strings.intern("app").unwrap();
+    let pkg_names = [s_builtin, s_attrs, s_app];
+    let mod_names = [s_builtin, s_attrs, s_app];
+    input.package_names = pkg_names.as_slice();
+    input.module_names = mod_names.as_slice();
+    input.sysroot_count = 2usize;
+    input.attrs_root = luna_base.ModuleId.new(1u32).unwrap();
+    input.builtin_root = luna_base.ModuleId.new(0u32).unwrap();
+    -- Neither `attrs` nor `builtin` root files are present in `input.files`,
+    -- matching an on-demand hydrated mounted sysroot.
+    let other = expr_tests.frontend("pub fn other() -> u32 = 2u32;", fc.ref.strings);
+    var files = Vec<luna_hir.FileHir>.new();
+    files.push(other);
+    input.files = files.as_slice();
+    std.panic.assert_eq(package_for(input), PackageId.new(1u16));
+    std.panic.assert_eq(ingest.builtin_package(input), PackageId.new(0u16));
 }

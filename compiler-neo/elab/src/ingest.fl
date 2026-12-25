@@ -26,6 +26,17 @@ where
 
 fn builtin_package(input: UnitInput) -> ?PackageId {
     let root = input.builtin_root?;
+    -- Mounted sysroots hydrate referenced submodules on demand, so the
+    -- `builtin` package root itself may have no hydrated file in `input.files`.
+    if input.module_names is modules? do {
+        if input.package_names is packages? do {
+            if modules.get(root.index()) is canonical? do {
+                for i in 0usize..input.sysroot_count.min(packages.len()) {
+                    return PackageId.new(i.as(u16)) while packages.get(i) == canonical;
+                }
+            }
+        }
+    }
     return input.hir.pkg.* while input.hir.module.* == root;
     let files = input.files?;
     for i in 0usize..files.len() {
