@@ -20,7 +20,13 @@ fn optimize(tree: *Tree, node: usize) -> !AllocErr void {
 
 fn native(tree: *Tree, node: usize) -> !AllocErr void {
     tree.option(node, "backend", "KIND", "Select backend: tpde, max-opt, wasm or llvm")!;
-    tree.option(node, "target-cpu", "CPU", "Select target CPU profile: baseline, x86-64-v3 or native")!;
+    tree
+        .option(
+            node,
+            "target-cpu",
+            "CPU",
+            "Select target CPU profile: baseline, x86-64-v3, native, armv8-a, armv8.2-a, armv8.4-a, neoverse-n1, neoverse-v2 or apple-m1",
+        )!;
     tree
         .option(
             node,
@@ -215,6 +221,12 @@ fn parse_target_cpu(value: str) -> ?TargetCpuProfile {
         "baseline" or "generic" => .baseline,
         "x86-64-v3" or "x86_64_v3" or "v3" => .x86_64_v3,
         "native" => .native_cpu,
+        "armv8-a" or "armv8_a" or "armv8" => .armv8_a,
+        "armv8.2-a" or "armv8-2-a" or "armv8_2_a" => .armv8_2_a,
+        "armv8.4-a" or "armv8-4-a" or "armv8_4_a" => .armv8_4_a,
+        "neoverse-n1" or "neoverse_n1" => .neoverse_n1,
+        "neoverse-v2" or "neoverse_v2" => .neoverse_v2,
+        "apple-m1" or "apple_m1" => .apple_m1,
         _ => null,
     }
 }

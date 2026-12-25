@@ -9289,7 +9289,7 @@ test avx2_vec_ops_31_50_track1_baseline_and_track2_e2e {
     )! {
         _ => std.panic.panic("avx2 vec ops Track 2 emit failed"),
     }
-    std.panic.assert_eq(out2.product.header.ipra.vec_clobber_mask, 0xFFFFu16);
+    std.panic.assert_eq(out2.product.header.ipra.vec_clobber_mask, 0xFFFFu32);
     std.panic.assert(out2.code_bytes >= 128usize);
 
     -- Track 1 TPDE with AVX2 (`x86_64_v3`).
@@ -14913,7 +14913,7 @@ test tpde_large_frame_20kib_emits_r11_probe_stub_preserving_flurry_fast_args {
     std.panic.assert(out.frame_bytes >= 20480u32);
 
     -- IPRA summary MUST record `r11` clobber (`1 << 11 = 0x0800`)!
-    std.panic.assert(builtin.math.bit_and(out.product.header.ipra.gpr_clobber_mask, 0x0800u16) != 0u16);
+    std.panic.assert(builtin.math.bit_and(out.product.header.ipra.gpr_clobber_mask, 0x0800u32) != 0u32);
 
     var checked = false;
     if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
@@ -14993,7 +14993,7 @@ test emit_mach_large_frame_20kib_emits_inline_r11_probe_and_marks_r11_clobber {
         _ => std.panic.panic("emit_mach 20KiB probe failed"),
     }
     std.panic.assert(out.layout.total_frame_bytes >= 20480u32);
-    std.panic.assert(builtin.math.bit_and(out.product.header.ipra.gpr_clobber_mask, 0x0800u16) != 0u16);
+    std.panic.assert(builtin.math.bit_and(out.product.header.ipra.gpr_clobber_mask, 0x0800u32) != 0u32);
 
     var checked = false;
     if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
@@ -15183,7 +15183,7 @@ test baseline_bitops_tzcnt_lzcnt_popcnt_all_widths_tpde_and_max_opt {
     std.panic.assert(tpde_out.code_bytes >= 64usize);
     std
         .panic
-        .assert(builtin.math.bit_and(tpde_out.product.header.ipra.gpr_clobber_mask, 0x0800u16) != 0u16);
+        .assert(builtin.math.bit_and(tpde_out.product.header.ipra.gpr_clobber_mask, 0x0800u32) != 0u32);
 
     -- Track 2 max-opt ISel + Chordal RA + verify_allocation + emit_mach on baseline x86-64
     var mfunc = lower_flow_to_mach_x86(g.ref, IselConfig { features: IsaFeatureMask.baseline_x86_64() })! {
@@ -15213,7 +15213,7 @@ test baseline_bitops_tzcnt_lzcnt_popcnt_all_widths_tpde_and_max_opt {
     std.panic.assert(mach_out.code_bytes >= 64usize);
     std
         .panic
-        .assert(builtin.math.bit_and(mach_out.product.header.ipra.gpr_clobber_mask, 0x0800u16) != 0u16);
+        .assert(builtin.math.bit_and(mach_out.product.header.ipra.gpr_clobber_mask, 0x0800u32) != 0u32);
 }
 
 test scalar_float_f32_f64_ops_cmp_conv_round_tpde_and_max_opt {
@@ -15432,7 +15432,7 @@ test scalar_float_f32_f64_ops_cmp_conv_round_tpde_and_max_opt {
     std.panic.assert(tpde_out.code_bytes >= 128usize);
     std
         .panic
-        .assert(builtin.math.bit_and(tpde_out.product.header.ipra.vec_clobber_mask, 0xC000u16) != 0u16);
+        .assert(builtin.math.bit_and(tpde_out.product.header.ipra.vec_clobber_mask, 0xC000u32) != 0u32);
 
     -- Each float-to-integer conversion consumes its predecessor in XMM.
     -- The last narrowing also feeds the final comparison directly.
@@ -15490,7 +15490,7 @@ test scalar_float_f32_f64_ops_cmp_conv_round_tpde_and_max_opt {
     std.panic.assert(mach_out.code_bytes >= 128usize);
     std
         .panic
-        .assert(builtin.math.bit_and(mach_out.product.header.ipra.vec_clobber_mask, 0xF000u16) != 0u16);
+        .assert(builtin.math.bit_and(mach_out.product.header.ipra.vec_clobber_mask, 0xF000u32) != 0u32);
 
     -- Verify baseline SSE2 `emit_mach` emits ZERO AVX `vzeroupper` (`C5 F8 77`)!
     if mach_out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {

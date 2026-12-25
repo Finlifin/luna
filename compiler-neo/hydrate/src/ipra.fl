@@ -1,6 +1,6 @@
 {-
     `luna_hydrate.ipra` — Closed-world bottom-up Interprocedural Register Allocation
-    (IPRA) over 16B/fn `IpraFnSummary` using iterative Tarjan SCC and reverse-topological
+    (IPRA) over 24B/fn `IpraFnSummary` using iterative Tarjan SCC and reverse-topological
     clobber propagation, enforcing the hard monotonic `CertifiedBound` gate.
 -}
 use errors.HydrateErr;
@@ -16,10 +16,18 @@ use std.mem.AllocErr;
 use std.prelude.*;
 
 -- Conservative System V AMD64 caller-saved register masks:
--- GPRs: RAX(0), RCX(1), RDX(2), RSI(6), RDI(7), R8(8), R9(9), R10(10), R11(11) = 0x0FC7 (excludes RBX/RSP/RBP/R12-R15)
-pub const SYSV_CALLER_SAVED_GPR_MASK: u16 = 0x0FC7u16;
-pub const SYSV_CALLER_SAVED_VEC_MASK: u16 = 0xFFFFu16;
+-- GPRs: RAX(0), RCX(1), RDX(2), RSI(6), RDI(7), R8(8), R9(9), R10(10), R11(11) = 0x0000_0FC7 (excludes RBX/RSP/RBP/R12-R15)
+pub const SYSV_CALLER_SAVED_GPR_MASK: u32 = 0x0000_0FC7u32;
+pub const SYSV_CALLER_SAVED_VEC_MASK: u32 = 0x0000_FFFFu32;
 pub const SYSV_CALLER_SAVED_KMASK: u8 = 0xFFu8;
+
+-- Conservative AAPCS64 (ARM64) caller-saved register masks:
+-- GPRs: x0..x18 (bits 0..18) + x30/LR (bit 30) = 0x4007_FFFF (excludes callee-saved x19..x28, x29/FP, x31/SP).
+-- VECs: v0..v31 (0xFFFF_FFFF) for whole 128-bit NEON registers (AAPCS64 only preserves the low 64 bits
+-- of v8..v15, clobbering their upper 64 bits); scalar 64-bit FP mask preserves d8..d15 (0xFFFF_00FF).
+pub const AAPCS64_CALLER_SAVED_GPR_MASK: u32 = 0x4007_FFFFu32;
+pub const AAPCS64_CALLER_SAVED_VEC_MASK: u32 = 0xFFFF_FFFFu32;
+pub const AAPCS64_CALLER_SAVED_SCALAR_FP_MASK: u32 = 0xFFFF_00FFu32;
 
 pub struct CallGraphCsr {
     pub fn_count: usize,
@@ -218,8 +226,8 @@ fn propagate_scc_clobbers(out: *Vec<IpraFnSummary>, graph: *CallGraphCsr, sccs: 
         let m_start = sccs.scc_offsets.get(scc_idx).unwrap().as(usize);
         let m_end = sccs.scc_offsets.get(scc_idx + 1usize).unwrap().as(usize);
 
-        var union_gpr: u16 = 0u16;
-        var union_vec: u16 = 0u16;
+        var union_gpr: u32 = 0u32;
+        var union_vec: u32 = 0u32;
         var union_k: u8 = 0u8;
 
         for m in m_start..m_end {
@@ -266,8 +274,8 @@ fn apply_ipra_patch_points(
         let pp = patch_points[i].*;
 
         -- Only approve balanced/self-contained caller-side patch points:
-        --   `patch_kind == 0`: caller-side GPR spill/reload (`reg_id` in 0..16)
-        --   `patch_kind == 2`: caller-side VEC spill/reload (`reg_id` in 0..16)
+        --   `patch_kind == 0`: caller-side GPR spill/reload (`reg_id` in 0..32)
+        --   `patch_kind == 2`: caller-side VEC spill/reload (`reg_id` in 0..32)
         -- Unpaired prologue `push` descriptors (`patch_kind == 1`) MUST NOT be NOP-elided
         -- independently of their matching epilogue `pop`, or RSP / callee-saved regs corrupt.
         continue while pp.patch_kind != 0u8 and pp.patch_kind != 2u8;
@@ -278,12 +286,12 @@ fn apply_ipra_patch_points(
         continue while not is_fast;
 
         -- Compute union of callees' GPR/VEC clobbers for `f` (conservatively including
-        -- full SysV caller-saved masks whenever `f` itself makes indirect or extern-C calls).
+        -- full caller-saved masks whenever `f` itself makes indirect or extern-C calls).
         let is_conservative =
             builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_INDIRECT_CALL) != 0u8
                 or builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_EXTERN_C) != 0u8;
-        var callees_gpr: u16 = if is_conservative { SYSV_CALLER_SAVED_GPR_MASK } else { 0u16 }
-        var callees_vec: u16 = if is_conservative { SYSV_CALLER_SAVED_VEC_MASK } else { 0u16 }
+        var callees_gpr: u32 = if is_conservative { SYSV_CALLER_SAVED_GPR_MASK } else { 0u32 }
+        var callees_vec: u32 = if is_conservative { SYSV_CALLER_SAVED_VEC_MASK } else { 0u32 }
         let (es, ee) = graph.callees_range(f);
         for e in es..ee {
             let callee = graph.edges.get(e).unwrap().as(usize);
@@ -294,13 +302,13 @@ fn apply_ipra_patch_points(
             }
         }
 
-        let reg_bit = if pp.reg_id < 16u8 {
-            builtin.math.wrapping_shl(1u16, pp.reg_id.as(u32))
+        let reg_bit = if pp.reg_id < 32u8 {
+            builtin.math.wrapping_shl(1u32, pp.reg_id.as(u32))
         } else {
-            0u16
+            0u32
         }
         let target_clobbers = if pp.patch_kind == 2u8 { callees_vec } else { callees_gpr }
-        if reg_bit != 0u16 and builtin.math.bit_and(target_clobbers, reg_bit) == 0u16 {
+        if reg_bit != 0u32 and builtin.math.bit_and(target_clobbers, reg_bit) == 0u32 {
             let delta = pp.frame_delta_bytes.as(u32);
             if delta > 0u32 {
                 let shrink = delta.min(cur.actual_frame_bytes);

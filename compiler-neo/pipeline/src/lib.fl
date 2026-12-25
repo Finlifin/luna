@@ -94,6 +94,7 @@ pub use product.{
     FLPROD_FLAG_HAS_TLS_CFFI,
     FLPROD_FORMAT_VERSION,
     FLPROD_MAGIC,
+    FLPROD_MAX_PAGE_ALIGN,
     FLPROD_PAGE_ALIGN,
     FlpackHeader,
     FlpackTocEntry,
@@ -107,6 +108,7 @@ pub use product.{
     ImportedRef,
     IpraFnSummary,
     MAX_FLPACK_SLIDING_WINDOWS,
+    MmapWindowAlign,
     PatchPointEntry,
     ProductPayload,
     ProductPayloadKind,
@@ -118,6 +120,7 @@ pub use product.{
     SectionKind,
     SectionToc,
     SymbolVisibility,
+    align_mmap_window,
 }
 pub use target_spec.{
     ComplianceReport,

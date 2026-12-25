@@ -1203,8 +1203,25 @@ test frame_callee_save_no_double_count_wide_vec_ipra_and_live_scratch_parmov {
     let layout = compute_frame_layout(f.ref, target).unwrap();
     std.panic.assert_eq(layout.callee_save_bytes, 8u32);
 
-    -- Wide AVX-512 register `zmm20` (bit 20) must be preserved in 32-bit `IpraSummary.vec_clobber_mask`!
+    -- Wide AVX-512 register `zmm20` (bit 20) and ARM64 high GPR `x20`/`x30` (bits 20, 30)
+    -- must be preserved in 32-bit `IpraSummary.{gpr,vec}_clobber_mask` without truncation!
+    let v_x20 = f.new_vreg(.gpr64).unwrap();
+    let v_x30 = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(v_x20, PhysLoc.from_reg(PReg.gp(20u8).unwrap())).unwrap();
+    f.assign_vreg(v_x30, PhysLoc.from_reg(PReg.gp(30u8).unwrap())).unwrap();
     let ipra = compute_ipra_summary(f.ref, layout);
+    std
+        .panic
+        .assert_eq(
+            builtin.math.bit_and(ipra.gpr_clobber_mask, 1u32.wrapping_shl(20u32)),
+            1u32.wrapping_shl(20u32),
+        );
+    std
+        .panic
+        .assert_eq(
+            builtin.math.bit_and(ipra.gpr_clobber_mask, 1u32.wrapping_shl(30u32)),
+            1u32.wrapping_shl(30u32),
+        );
     std
         .panic
         .assert_eq(

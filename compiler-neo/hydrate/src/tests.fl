@@ -51,7 +51,7 @@ use elf64_emit.{
     write_u32_le_at,
 }
 use errors.{HydrateErr, ProductErr}
-use flpack.{SlidingMmapPool, decode_flpack_index, write_sharded_flpacks}
+use flpack.{SlidingMmapPool, decode_flpack_index, parse_auxv_page_size, runtime_os_page_size, write_sharded_flpacks}
 use gc_icf.{GcSecNode, ICF_MAX_ROUNDS, IcfSectionInput, run_gc_sections, run_safe_icf}
 use graph.{
     BridgeKind,
@@ -65,7 +65,7 @@ use graph.{
     synthesize_cpuid_bridge_stub,
 }
 use ids.{BranchBbTarget, GlobalSecId, GlobalSymId, HydrationNodeId, InputCguId, LocalBbId, OutputSecId}
-use ipra.{CallGraphCsr, run_bottom_up_ipra}
+use ipra.{AAPCS64_CALLER_SAVED_GPR_MASK, AAPCS64_CALLER_SAVED_VEC_MASK, CallGraphCsr, run_bottom_up_ipra}
 use layout_ext_tsp.{LayoutBlock, LayoutEdge, compute_ext_tsp_layout, ext_tsp_edge_score, score_block_order}
 use luna_base.{DeclId, Digest128, Digest256, DiskHandle, ExtraSlice, StringPool, SymId, str_as_bytes}
 use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
@@ -354,7 +354,7 @@ test flprod_4k_roundtrip_and_sexpr_display {
         ];
     let dbg = [0x01u8, 0x02u8, 0x03u8, 0x04u8];
     var ipra = IpraFnSummary.empty();
-    ipra.gpr_clobber_mask = 0x00C7u16;
+    ipra.gpr_clobber_mask = 0x00C7u32;
     ipra.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_HAS_CERTIFIED_BOUND);
     ipra.actual_frame_bytes = 64u32;
     ipra.certified_bound_bytes = 128u32;
@@ -438,7 +438,7 @@ test emit_real_linux_x86_64_exit_group_42_and_prove_path2_equals_path3 {
             },
         ];
     var ipra_start = IpraFnSummary.empty();
-    ipra_start.gpr_clobber_mask = 0x0081u16;
+    ipra_start.gpr_clobber_mask = 0x0081u32;
     ipra_start.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_HAS_CERTIFIED_BOUND);
     ipra_start.actual_frame_bytes = 16u32;
     ipra_start.certified_bound_bytes = 64u32;
@@ -757,13 +757,13 @@ test safe_icf_1wl_and_ipra_certified_bound_gate {
 
     -- Bottom-up IPRA: caller (0) calls leaf (1); leaf clobbers only RAX (bit 0); caller shrinks 16B!
     var f0 = IpraFnSummary.empty();
-    f0.gpr_clobber_mask = 0x0002u16;
+    f0.gpr_clobber_mask = 0x0002u32;
     f0.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_HAS_CERTIFIED_BOUND);
     f0.actual_frame_bytes = 64u32;
     f0.certified_bound_bytes = 64u32;
 
     var f1 = IpraFnSummary.empty();
-    f1.gpr_clobber_mask = 0x0001u16;
+    f1.gpr_clobber_mask = 0x0001u32;
     f1.abi_flags = IPRA_FLAG_FLURRY_FAST;
     f1.actual_frame_bytes = 16u32;
 
@@ -782,7 +782,7 @@ test safe_icf_1wl_and_ipra_certified_bound_gate {
         ];
     let ipra =
         unwrap_ok(run_bottom_up_ipra([f0, f1].as_slice(), cg.ref, patches.as_slice(), [0u32].as_slice()));
-    std.panic.assert_eq(ipra.summaries.get(0usize).unwrap().gpr_clobber_mask, 0x0003u16);
+    std.panic.assert_eq(ipra.summaries.get(0usize).unwrap().gpr_clobber_mask, 0x0003u32);
     std.panic.assert_eq(ipra.summaries.get(0usize).unwrap().actual_frame_bytes, 48u32);
     std.panic.assert_eq(ipra.total_frame_bytes_saved, 16u64);
 
@@ -2079,7 +2079,7 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
         CguProductHeader
             .new(make_atom_key(3001u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     var s_ipra = IpraFnSummary.empty();
-    s_ipra.gpr_clobber_mask = 0x0001u16;
+    s_ipra.gpr_clobber_mask = 0x0001u32;
     s_ipra.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_HAS_CERTIFIED_BOUND);
     s_ipra.actual_frame_bytes = 32u32;
     s_ipra.certified_bound_bytes = 64u32;
@@ -2172,7 +2172,7 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
         CguProductHeader
             .new(make_atom_key(3002u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     var g_ipra = IpraFnSummary.empty();
-    g_ipra.gpr_clobber_mask = 0x0001u16;
+    g_ipra.gpr_clobber_mask = 0x0001u32;
     g_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
     g_hdr.ipra = g_ipra;
     var g_bytes = Vec<u8>.with_capacity(g_code.len());
@@ -2862,8 +2862,8 @@ test wave6_flpack_sharded_o1_vma_streaming_bit_identity_and_std_vma_bounds {
     let no_imports = Slice<str>.empty();
     let no_dbg = Slice<u8>.empty();
     let leaf_ipra = IpraFnSummary {
-        gpr_clobber_mask: 0x0001u16,
-        vec_clobber_mask: 0u16,
+        gpr_clobber_mask: 0x0001u32,
+        vec_clobber_mask: 0u32,
         kmask_clobber: 0u8,
         abi_flags: IPRA_FLAG_FLURRY_FAST,
         callee_count: 0u32,
@@ -4263,7 +4263,7 @@ test flprod_v2_roundtrip_exceeds_u16_export_and_callee_limits {
     let raw = encode_flprod(prod.ref, strings.ref).unwrap();
     let decoded_hdr = decode_flprod_header(raw.as_slice()).unwrap();
     std.panic.assert_eq(decoded_hdr.format_version, FLPROD_FORMAT_VERSION);
-    std.panic.assert_eq(decoded_hdr.format_version, 2u32);
+    std.panic.assert_eq(decoded_hdr.format_version, 3u32);
     std.panic.assert(decoded_hdr.is_valid_alignment());
     std.panic.assert_eq(decoded_hdr.region1_offset % FLPROD_PAGE_ALIGN, 0u64);
     std.panic.assert_eq(decoded_hdr.export_count, target_exports.as(u32));
@@ -4286,14 +4286,206 @@ test flprod_v2_roundtrip_exceeds_u16_export_and_callee_limits {
         _ => std.panic.panic("expected native_sections payload"),
     }
 
-    -- Legacy v1 header version must be rejected cleanly with ProductErr.UnsupportedVersion.
-    var v1_buf = Vec<u8>.with_capacity(FLPROD_HEADER_BYTES);
+    -- Legacy v1 and v2 header versions must be rejected cleanly with ProductErr.UnsupportedVersion.
+    var legacy_buf = Vec<u8>.with_capacity(FLPROD_HEADER_BYTES);
     for i in 0usize..FLPROD_HEADER_BYTES {
-        v1_buf.push(raw.get(i).unwrap());
+        legacy_buf.push(raw.get(i).unwrap());
     }
-    v1_buf.set(8usize, 1u8);
-    v1_buf.set(9usize, 0u8);
-    v1_buf.set(10usize, 0u8);
-    v1_buf.set(11usize, 0u8);
-    std.panic.assert(decode_flprod_header(v1_buf.as_slice()) matches error ProductErr.UnsupportedVersion);
+    legacy_buf.set(8usize, 1u8);
+    legacy_buf.set(9usize, 0u8);
+    legacy_buf.set(10usize, 0u8);
+    legacy_buf.set(11usize, 0u8);
+    std.panic.assert(decode_flprod_header(legacy_buf.as_slice()) matches error ProductErr.UnsupportedVersion);
+    legacy_buf.set(8usize, 2u8);
+    std.panic.assert(decode_flprod_header(legacy_buf.as_slice()) matches error ProductErr.UnsupportedVersion);
+}
+
+test ipra_32bit_arm64_masks_roundtrip_and_high_reg_patch_points {
+    var strings = StringPool.new();
+    let code = [0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8]; -- ARM64 `ret`
+
+    -- High ARM64 registers: x20 (bit 20) + x30/LR (bit 30), v24 (bit 24) + v31 (bit 31).
+    let gpr_hi = builtin.math.bit_or(1u32.wrapping_shl(20u32), 1u32.wrapping_shl(30u32));
+    let vec_hi = builtin.math.bit_or(1u32.wrapping_shl(24u32), 1u32.wrapping_shl(31u32));
+    var ipra = IpraFnSummary.empty();
+    ipra.gpr_clobber_mask = gpr_hi;
+    ipra.vec_clobber_mask = vec_hi;
+    ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    ipra.actual_frame_bytes = 32u32;
+
+    let raw =
+        make_native_cgu(
+            strings.ref,
+            9001u32,
+            "arm64_leaf",
+            code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            ipra,
+            Slice<u8>.empty(),
+        );
+    let full = unwrap_ok(decode_flprod_full(raw.as_slice(), strings.ref));
+    std.panic.assert_eq(full.header.ipra.gpr_clobber_mask, gpr_hi);
+    std.panic.assert_eq(full.header.ipra.vec_clobber_mask, vec_hi);
+
+    -- Propagate 32-bit masks bottom-up and verify reg_id >= 16 patch-point elision & blocking.
+    var caller = IpraFnSummary.empty();
+    caller.gpr_clobber_mask = 1u32.wrapping_shl(19u32);
+    caller.vec_clobber_mask = 1u32.wrapping_shl(16u32);
+    caller.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_HAS_CERTIFIED_BOUND);
+    caller.actual_frame_bytes = 64u32;
+    caller.certified_bound_bytes = 64u32;
+
+    let cg = CallGraphCsr.from_edge_pairs(2usize, [(0u32, 1u32)].as_slice()).unwrap();
+    let patches =
+        [
+            PatchPointEntry {
+                section_idx: 0u32,
+                reg_id: 22u8, -- x22 not clobbered by callee -> shrink 8B
+                patch_kind: 0u8,
+                offset: 0u32,
+                byte_len: 4u16,
+                frame_delta_bytes: 8u16,
+                _pad0: 0u16,
+            },
+            PatchPointEntry {
+                section_idx: 0u32,
+                reg_id: 20u8, -- x20 IS clobbered by callee -> MUST NOT shrink
+                patch_kind: 0u8,
+                offset: 4u32,
+                byte_len: 4u16,
+                frame_delta_bytes: 8u16,
+                _pad0: 0u16,
+            },
+            PatchPointEntry {
+                section_idx: 0u32,
+                reg_id: 28u8, -- v28 not clobbered by callee -> shrink 16B
+                patch_kind: 2u8,
+                offset: 8u32,
+                byte_len: 4u16,
+                frame_delta_bytes: 16u16,
+                _pad0: 0u16,
+            },
+            PatchPointEntry {
+                section_idx: 0u32,
+                reg_id: 31u8, -- v31 IS clobbered by callee -> MUST NOT shrink
+                patch_kind: 2u8,
+                offset: 12u32,
+                byte_len: 4u16,
+                frame_delta_bytes: 16u16,
+                _pad0: 0u16,
+            },
+        ];
+    let res =
+        unwrap_ok(
+            run_bottom_up_ipra(
+                [caller, ipra].as_slice(),
+                cg.ref,
+                patches.as_slice(),
+                [0u32, 0u32, 0u32, 0u32].as_slice(),
+            ),
+        );
+    std.panic.assert_eq(res.summaries.get(0usize).unwrap().gpr_clobber_mask, builtin.math.bit_or(caller.gpr_clobber_mask, gpr_hi));
+    std.panic.assert_eq(res.summaries.get(0usize).unwrap().vec_clobber_mask, builtin.math.bit_or(caller.vec_clobber_mask, vec_hi));
+    std.panic.assert_eq(res.total_frame_bytes_saved, 24u64);
+    std.panic.assert_eq(res.applied_patches.len(), 2usize);
+    std.panic.assert_eq(res.applied_patches.get(0usize).unwrap().offset, 0u32);
+    std.panic.assert_eq(res.applied_patches.get(1usize).unwrap().offset, 8u32);
+
+    -- Sanity-check AAPCS64 conservative masks (x0..x18 + x30; v0..v31).
+    std.panic.assert_eq(AAPCS64_CALLER_SAVED_GPR_MASK, 0x4007_FFFFu32);
+    std.panic.assert_eq(AAPCS64_CALLER_SAVED_VEC_MASK, 0xFFFF_FFFFu32);
+}
+
+test sliding_mmap_pool_aligns_16k_and_64k_page_granularities {
+    -- 1. Verify Linux `/proc/self/auxv` AT_PAGESZ (tag 6) parser on 4K, 16K, and 64K blobs.
+    std.panic.assert(runtime_os_page_size() >= FLPROD_PAGE_ALIGN);
+    let auxv_sizes = [4096u64, 16384u64, 65536u64];
+    for si in 0usize..auxv_sizes.len() {
+        let ps = auxv_sizes[si].*;
+        var blob = Vec<u8>.new();
+        -- AT_PHDR (3) = 0x1000, AT_PAGESZ (6) = ps, AT_NULL (0) = 0
+        for pair in [(3u64, 4096u64), (6u64, ps), (0u64, 0u64)] {
+            let (tag, val) = pair;
+            let tb = tag.to_le_bytes();
+            let vb = val.to_le_bytes();
+            for j in 0usize..8usize {
+                blob.push(tb[j].*);
+            }
+            for j in 0usize..8usize {
+                blob.push(vb[j].*);
+            }
+        }
+        std.panic.assert_eq(parse_auxv_page_size(blob.as_slice()), ps);
+    }
+
+    -- 2. Map a 4 KiB-aligned `.flpack` CGU at non-16K/non-64K offsets using 16 KiB and 64 KiB
+    --    window alignment granularities and verify exact sub-page offsets and byte-identical reads.
+    var strings = StringPool.new();
+    let code = [0x90u8, 0xC3u8];
+    let cgu0 =
+        make_native_cgu(
+            strings.ref,
+            9100u32,
+            "pg_fn0",
+            code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+    let cgu1 =
+        make_native_cgu(
+            strings.ref,
+            9101u32,
+            "pg_fn1",
+            code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+    let dir = std.env.temp_dir();
+    let prefix = std.fmt.format("luna_pA2_page_align_{}", std.process.id());
+    let paths = unwrap_ok(write_sharded_flpacks([cgu0.as_slice(), cgu1.as_slice()].as_slice(), dir.as_str(), prefix.as_str()));
+    let shard_path = paths.get_ref(0usize).unwrap().as_str();
+    let shard_bytes = std.fs.read(shard_path).unwrap();
+    let idx_info = unwrap_ok(decode_flpack_index(shard_bytes.as_slice()));
+    let e0 = idx_info.entries.get(0usize).unwrap();
+    let e1 = idx_info.entries.get(1usize).unwrap();
+    -- e0 starts at 4096 (sub-page under both 16K and 64K); e1 starts at 12288 (sub-page under 16K and 64K).
+    std.panic.assert_eq(e0.cgu_offset, 4096u64);
+    std.panic.assert(e1.cgu_offset % 4096u64 == 0u64);
+
+    let file = File.open_str(shard_path).unwrap();
+    for ps in [4096u64, 16384u64, 65536u64] {
+        var pool = SlidingMmapPool.new(.max_windows = 2usize, .page_size = ps);
+        std.panic.assert_eq(pool.page_size(), ps.max(runtime_os_page_size()));
+
+        let w0 = unwrap_ok(unsafe { pool.map_window(file.ref, e0.cgu_offset, e0.cgu_bytes.as(usize)) });
+        std.panic.assert_eq(pool.window_sub_page_offset(w0).unwrap(), (e0.cgu_offset % pool.page_size()).as(usize));
+        std.panic.assert_eq(pool.window_logical_len(w0).unwrap(), e0.cgu_bytes.as(usize));
+        let b0 = unwrap_ok(pool.ref.read_window_bytes(w0, 0usize, FLPROD_HEADER_BYTES));
+        let h0 = decode_flprod_header(b0.as_slice()).unwrap();
+        std.panic.assert_eq(h0.magic, FLPROD_MAGIC);
+
+        let w1 = unwrap_ok(unsafe { pool.map_window(file.ref, e1.cgu_offset, e1.cgu_bytes.as(usize)) });
+        std.panic.assert_eq(pool.window_sub_page_offset(w1).unwrap(), (e1.cgu_offset % pool.page_size()).as(usize));
+        let b1 = unwrap_ok(pool.ref.read_window_bytes(w1, 0usize, e1.cgu_bytes.as(usize)));
+        std.panic.assert_eq(b1.len(), cgu1.len());
+        for bi in 0usize..cgu1.len() {
+            std.panic.assert_eq(b1.get(bi).unwrap(), cgu1.get(bi).unwrap());
+        }
+        pool.clear();
+    }
+
+    for i in 0usize..paths.len() {
+        let _ = linux.unlink_str(paths.get_ref(i).unwrap().as_str());
+    }
 }

@@ -965,3 +965,34 @@ test scalar_intrinsics_use_matching_integer_and_exponent_overloads {
     let target = TargetMachine.host(api.ref).unwrap();
     expect(target.emit(m.ref).unwrap().bytes().len() > 32usize);
 }
+
+test lazy_target_registration_supports_aarch64_and_rejects_unknown {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    TargetMachine.initialize_aarch64(api.ref).unwrap();
+    TargetMachine.initialize_target(api.ref, "AArch64").unwrap();
+    TargetMachine.initialize_target(api.ref, "X86").unwrap();
+    expect(TargetMachine.initialize_target(api.ref, "BogusArch") matches error LlvmErr.Unsupported);
+
+    let ctx = Context.new(api.ref);
+    let m = ctx.parse_ir("define i64 @add1(i64 %x) { %y = add i64 %x, 1 ret i64 %y }").unwrap();
+
+    let arm_linux = TargetMachine.create(
+        api.ref,
+        TargetOptions { triple: "aarch64-unknown-linux-gnu", cpu: "generic", opt_level: 2u8 },
+    ).unwrap();
+    arm_linux.configure(m.ref).unwrap();
+    let elf = arm_linux.emit(m.ref).unwrap();
+    expect(elf.bytes().len() > 64usize);
+    expect(elf.bytes()[0usize].* == 127u8 and elf.bytes()[18usize].* == 183u8);
+
+    let arm_darwin = TargetMachine.create(
+        api.ref,
+        TargetOptions { triple: "aarch64-apple-darwin", cpu: "apple-m1", opt_level: 2u8 },
+    ).unwrap();
+    arm_darwin.configure(m.ref).unwrap();
+    let macho = arm_darwin.emit(m.ref).unwrap();
+    expect(macho.bytes().len() > 64usize);
+    -- Mach-O 64-bit little-endian magic: 0xFEEDFACF -> CF FA ED FE
+    expect(macho.bytes()[0usize].* == 0xCFu8 and macho.bytes()[1usize].* == 0xFAu8 and macho.bytes()[2usize].* == 0xEDu8 and macho.bytes()[3usize].* == 0xFEu8);
+}

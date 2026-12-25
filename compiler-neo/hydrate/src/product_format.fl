@@ -77,7 +77,7 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_allo
 use std.prelude.*;
 
 pub const FLPROD_HEADER_BYTES: usize = 144usize;
-pub const FLPROD_IPRA_BYTES: usize = 20usize;
+pub const FLPROD_IPRA_BYTES: usize = 24usize;
 pub const FLPROD_DIR_BYTES: usize = 88usize; -- 32B base dir + 56B full CguAtomKey metadata
 pub const FLPROD_TOC_BYTES: usize = 56usize;
 pub const FLPROD_BB_BYTES: usize = 20usize;
@@ -477,10 +477,10 @@ where
     -- Build Region 0 body first (everything after the 128B FlprodHeader)
     var r0_body = Vec<u8, .A = A, .allocator = allocator>.new();
 
-    -- 1. 20B IpraFnSummary (.flprod v2)
+    -- 1. 24B IpraFnSummary (.flprod v3: 32-bit GPR & VEC clobber masks)
     let ipra = hdr.ipra.*;
-    push_u16_le(r0_body.ref, ipra.gpr_clobber_mask)!;
-    push_u16_le(r0_body.ref, ipra.vec_clobber_mask)!;
+    push_u32_le(r0_body.ref, ipra.gpr_clobber_mask)!;
+    push_u32_le(r0_body.ref, ipra.vec_clobber_mask)!;
     push_u8(r0_body.ref, ipra.kmask_clobber)!;
     push_u8(r0_body.ref, ipra.abi_flags)!;
     push_u16_le(r0_body.ref, 0u16)!;
@@ -807,14 +807,14 @@ where
     return error ProductErr.TruncatedBuffer while pos + FLPROD_IPRA_BYTES + FLPROD_DIR_BYTES > buf.len();
 
     let ipra = IpraFnSummary {
-        gpr_clobber_mask: read_u16_le(buf, pos)!,
-        vec_clobber_mask: read_u16_le(buf, pos + 2usize)!,
-        kmask_clobber: read_u8(buf, pos + 4usize)!,
-        abi_flags: read_u8(buf, pos + 5usize)!,
+        gpr_clobber_mask: read_u32_le(buf, pos)!,
+        vec_clobber_mask: read_u32_le(buf, pos + 4usize)!,
+        kmask_clobber: read_u8(buf, pos + 8usize)!,
+        abi_flags: read_u8(buf, pos + 9usize)!,
         _pad0: 0u16,
-        callee_count: read_u32_le(buf, pos + 8usize)!,
-        actual_frame_bytes: read_u32_le(buf, pos + 12usize)!,
-        certified_bound_bytes: read_u32_le(buf, pos + 16usize)!,
+        callee_count: read_u32_le(buf, pos + 12usize)!,
+        actual_frame_bytes: read_u32_le(buf, pos + 16usize)!,
+        certified_bound_bytes: read_u32_le(buf, pos + 20usize)!,
     }
     pos += FLPROD_IPRA_BYTES;
 

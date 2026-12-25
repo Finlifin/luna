@@ -56,17 +56,21 @@ use product.{
     CguProduct,
     CguProductHeader,
     CompactReloc,
+    FLPROD_FORMAT_VERSION,
     FLPROD_MAGIC,
+    FLPROD_MAX_PAGE_ALIGN,
     FLPROD_PAGE_ALIGN,
     FlprodHeader,
     HydrationContract,
     IPRA_FLAG_HAS_CERTIFIED_BOUND,
     IpraFnSummary,
+    MmapWindowAlign,
     PatchPointEntry,
     ProductPayload,
     ProductPayloadKind,
     SectionKind,
     SectionToc,
+    align_mmap_window,
 }
 use std.prelude.*;
 use target_spec.{IsaFeatureMask, TargetLayoutSpec, run_compliance_gate}
@@ -131,9 +135,11 @@ test flprod_canonical_wire_pods_match_exact_spec_byte_sizes {
     std.panic.assert_eq(Type.size_of(SectionToc), 56usize);
     std.panic.assert_eq(Type.size_of(BbLayoutEntry), 20usize);
     std.panic.assert_eq(Type.size_of(BbEdgeSummary), 16usize);
-    std.panic.assert_eq(Type.size_of(IpraFnSummary), 20usize);
+    std.panic.assert_eq(Type.size_of(IpraFnSummary), 24usize);
     std.panic.assert_eq(Type.size_of(CompactReloc), 20usize);
     std.panic.assert_eq(Type.size_of(PatchPointEntry), 16usize);
+    std.panic.assert_eq(FLPROD_FORMAT_VERSION, 3u32);
+    std.panic.assert_eq(FLPROD_MAX_PAGE_ALIGN, 65536u64);
 
     var hdr = FlprodHeader.empty(.native_sections);
     std.panic.assert(hdr.is_valid_alignment());
@@ -830,4 +836,70 @@ pure comptime fn verify_official_attr_constructors() -> bool {
 test official_pipeline_and_codegen_attrs_evaluate_through_sysroot {
     let all_ok = comptime { verify_official_attr_constructors() }
     std.panic.assert(all_ok);
+}
+
+test aarch64_isa_feature_mask_layouts_and_mmap_page_alignment {
+    -- Verify ARM64 feature bits sit cleanly above x86/wasm bits (bits 16..30) and fit in 64 bits.
+    std.panic.assert_eq(Type.size_of(IsaFeatureMask), 8usize);
+    std.panic.assert_eq(IsaFeatureMask.X86_64_BASELINE.bits(), 1u64);
+    std.panic.assert_eq(IsaFeatureMask.AARCH64_BASELINE.bits(), 1u64.wrapping_shl(16u32));
+    std.panic.assert(IsaFeatureMask.AARCH64_BASELINE.is_subset_of(IsaFeatureMask.AARCH64_V8_2_A));
+    std.panic.assert(IsaFeatureMask.AARCH64_V8_2_A.is_subset_of(IsaFeatureMask.AARCH64_V8_4_A));
+    std.panic.assert(IsaFeatureMask.AARCH64_V8_4_A.is_subset_of(IsaFeatureMask.AARCH64_NEOVERSE_V2));
+    std.panic.assert(IsaFeatureMask.AARCH64_APPLE_M1.is_subset_of(IsaFeatureMask.AARCH64_MAX_PHASE1));
+    std.panic.assert(not IsaFeatureMask.X86_64_BASELINE.is_subset_of(IsaFeatureMask.AARCH64_MAX_PHASE1));
+
+    let neon = IsaFeatureMask.parse_feature_name("asimd").unwrap();
+    let lse = IsaFeatureMask.parse_feature_name("atomics").unwrap();
+    let sve2 = IsaFeatureMask.parse_feature_name("sve2").unwrap();
+    let pauth = IsaFeatureMask.parse_feature_name("paca").unwrap();
+    std.panic.assert(neon.neon and not neon.lse);
+    std.panic.assert(lse.lse);
+    std.panic.assert(sve2.neon and sve2.sve and sve2.sve2);
+    std.panic.assert(pauth.pauth);
+    std.panic.assert(IsaFeatureMask.parse_feature_name("crc32").unwrap().crc);
+    std.panic.assert(IsaFeatureMask.parse_feature_name("asimddp").unwrap().dotprod);
+    std.panic.assert(IsaFeatureMask.parse_feature_name("fphp").unwrap().fp16);
+    std.panic.assert(IsaFeatureMask.parse_feature_name("bf16").unwrap().bf16);
+    std.panic.assert(IsaFeatureMask.parse_feature_name("i8mm").unwrap().i8mm);
+    std.panic.assert(IsaFeatureMask.parse_feature_name("bti").unwrap().bti);
+
+    -- Verify AArch64 TargetLayoutSpec presets and guard page granularities.
+    var strings = StringPool.new();
+    let name = strings.intern("host.aarch64").unwrap();
+    let arm_linux = TargetLayoutSpec.aarch64_linux_gnu(name);
+    std.panic.assert_eq(arm_linux.target.arch, .aarch64);
+    std.panic.assert_eq(arm_linux.target.os, .linux);
+    std.panic.assert_eq(arm_linux.guard_page_bytes, 65536u32);
+    std.panic.assert_eq(arm_linux.red_zone_bytes, 0u16);
+
+    let arm_darwin = TargetLayoutSpec.aarch64_apple_darwin(name);
+    std.panic.assert_eq(arm_darwin.target.arch, .aarch64);
+    std.panic.assert_eq(arm_darwin.target.os, .macos);
+    std.panic.assert_eq(arm_darwin.guard_page_bytes, 16384u32);
+    std.panic.assert_eq(arm_darwin.red_zone_bytes, 128u16);
+
+    let arm_oracle = TargetLayoutSpec.llvm_oracle_aarch64_linux(name);
+    std.panic.assert_eq(arm_oracle.domain, DomainId.LLVM_ORACLE);
+    std.panic.assert_eq(arm_oracle.target.arch, .aarch64);
+    std.panic.assert_eq(arm_oracle.guard_page_bytes, 65536u32);
+    std.panic.assert(arm_linux.spec_digest != arm_darwin.spec_digest);
+    std.panic.assert(arm_linux.spec_digest != arm_oracle.spec_digest);
+
+    -- Verify align_mmap_window for 4 KiB, 16 KiB, and 64 KiB page sizes.
+    let w4k = align_mmap_window(4096u64, 512usize, 4096u64).unwrap();
+    std.panic.assert_eq(w4k, MmapWindowAlign { aligned_offset: 4096u64, sub_page_offset: 0usize, mapped_length: 512usize });
+
+    let w16k = align_mmap_window(20480u64, 4096usize, 16384u64).unwrap();
+    std.panic.assert_eq(w16k, MmapWindowAlign { aligned_offset: 16384u64, sub_page_offset: 4096usize, mapped_length: 8192usize });
+
+    let w64k = align_mmap_window(12288u64, 4096usize, 65536u64).unwrap();
+    std.panic.assert_eq(w64k, MmapWindowAlign { aligned_offset: 0u64, sub_page_offset: 12288usize, mapped_length: 16384usize });
+
+    let w64k_hi = align_mmap_window(69632u64, 8192usize, 65536u64).unwrap();
+    std.panic.assert_eq(w64k_hi, MmapWindowAlign { aligned_offset: 65536u64, sub_page_offset: 4096usize, mapped_length: 12288usize });
+
+    std.panic.assert(align_mmap_window(4096u64, 0usize, 4096u64).is_none());
+    std.panic.assert(align_mmap_window(4096u64, 512usize, 0u64).is_none());
+    std.panic.assert(align_mmap_window(4096u64, 512usize, 6000u64).is_none());
 }

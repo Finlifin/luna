@@ -67,17 +67,9 @@ typealias Register =
     ^attrs.abi(.c)
     unsafe fn() -> void;
 
+-- Dynamically resolve and invoke LLVM target registration symbols on demand so
+-- `Llvm.load()` succeeds even on single-architecture `libLLVM.so` builds (e.g. AArch64-only).
 fn register(api: *Llvm, arch: str) -> !LlvmErr void {
-    if arch == "X86" {
-        unsafe {
-            api.LLVMInitializeX86TargetInfo.get()();
-            api.LLVMInitializeX86Target.get()();
-            api.LLVMInitializeX86TargetMC.get()();
-            api.LLVMInitializeX86AsmPrinter.get()();
-            api.LLVMInitializeX86AsmParser.get()();
-        }
-        return;
-    }
     let suffixes = ["TargetInfo", "Target", "TargetMC", "AsmPrinter", "AsmParser"];
     for i in 0usize..suffixes.as_slice().len() {
         let name = std.fmt.format("LLVMInitialize{}{}", arch, suffixes[i].*);
@@ -87,6 +79,17 @@ fn register(api: *Llvm, arch: str) -> !LlvmErr void {
         unsafe { binding.get()() }
     }
 }
+
+fn register_locked(api: *Llvm, arch: str) -> !LlvmErr void {
+    while registry.swap(1u32, .acquire) != 0u32 {}
+    let result = register(api, arch);
+    registry.store(0u32, .release);
+    result
+}
+
+pub fn initialize_target(api: *Llvm, arch: str) -> !LlvmErr void = register_locked(api, arch);
+
+pub fn initialize_aarch64(api: *Llvm) -> !LlvmErr void = register_locked(api, "AArch64");
 
 -- LLVM's target registry is global within one shared library. Serialize
 -- registration and lookup. Never keep a process-wide flag that survives
@@ -108,6 +111,10 @@ fn lookup(api: *Llvm, arch: str, triple: c.ConstPtr<u8>) -> !LlvmErr Handle {
 }
 
 impl:machine TargetMachine {
+    pub fn initialize_target(api: *Llvm, arch: str) -> !LlvmErr void = register_locked(api, arch);
+
+    pub fn initialize_aarch64(api: *Llvm) -> !LlvmErr void = register_locked(api, "AArch64");
+
     pub fn host(api: *Llvm) -> &api !LlvmErr Self = Self.create(api, TargetOptions {});
 
     pub fn create(api: *Llvm, options: TargetOptions) -> &api !LlvmErr Self {

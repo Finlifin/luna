@@ -203,18 +203,6 @@ typealias LLVMPrintModuleToStringFn =
 typealias LLVMDisposeMessageFn =
     ^attrs.abi(.c)
     unsafe fn(MessagePtr) -> void;
-typealias LLVMInitializeX86TargetInfoFn =
-    ^attrs.abi(.c)
-    unsafe fn() -> void;
-typealias LLVMInitializeX86TargetFn =
-    ^attrs.abi(.c)
-    unsafe fn() -> void;
-typealias LLVMInitializeX86TargetMCFn =
-    ^attrs.abi(.c)
-    unsafe fn() -> void;
-typealias LLVMInitializeX86AsmPrinterFn =
-    ^attrs.abi(.c)
-    unsafe fn() -> void;
 typealias LLVMGetDefaultTargetTripleFn =
     ^attrs.abi(.c)
     unsafe fn() -> MessagePtr;
@@ -261,9 +249,6 @@ typealias LLVMParseIRInContextFn =
 typealias LLVMGetTargetMachineTripleFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> MessagePtr;
-typealias LLVMInitializeX86AsmParserFn =
-    ^attrs.abi(.c)
-    unsafe fn() -> void;
 typealias LLVMCreatePassBuilderOptionsFn =
     ^attrs.abi(.c)
     unsafe fn() -> Handle;
@@ -784,7 +769,6 @@ pub struct Llvm {
     LLVMCreateMemoryBufferWithMemoryRangeCopy: Binding<LLVMCreateMemoryBufferWithMemoryRangeCopyFn>,
     LLVMParseIRInContext: Binding<LLVMParseIRInContextFn>,
     LLVMGetTargetMachineTriple: Binding<LLVMGetTargetMachineTripleFn>,
-    LLVMInitializeX86AsmParser: Binding<LLVMInitializeX86AsmParserFn>,
     LLVMCreatePassBuilderOptions: Binding<LLVMCreatePassBuilderOptionsFn>,
     LLVMDisposePassBuilderOptions: Binding<LLVMDisposePassBuilderOptionsFn>,
     LLVMRunPasses: Binding<LLVMRunPassesFn>,
@@ -857,10 +841,6 @@ pub struct Llvm {
     LLVMVerifyModule: Binding<LLVMVerifyModuleFn>,
     LLVMPrintModuleToString: Binding<LLVMPrintModuleToStringFn>,
     LLVMDisposeMessage: Binding<LLVMDisposeMessageFn>,
-    LLVMInitializeX86TargetInfo: Binding<LLVMInitializeX86TargetInfoFn>,
-    LLVMInitializeX86Target: Binding<LLVMInitializeX86TargetFn>,
-    LLVMInitializeX86TargetMC: Binding<LLVMInitializeX86TargetMCFn>,
-    LLVMInitializeX86AsmPrinter: Binding<LLVMInitializeX86AsmPrinterFn>,
     LLVMGetDefaultTargetTriple: Binding<LLVMGetDefaultTargetTripleFn>,
     LLVMGetTargetFromTriple: Binding<LLVMGetTargetFromTripleFn>,
     LLVMCreateTargetMachine: Binding<LLVMCreateTargetMachineFn>,
@@ -1268,9 +1248,6 @@ impl Llvm {
             LLVMGetTargetMachineTriple: lib.require("LLVMGetTargetMachineTriple", LLVMGetTargetMachineTripleFn)! {
                 _ => return error LlvmErr.Symbol,
             },
-            LLVMInitializeX86AsmParser: lib.require("LLVMInitializeX86AsmParser", LLVMInitializeX86AsmParserFn)! {
-                _ => return error LlvmErr.Symbol,
-            },
             LLVMCreatePassBuilderOptions: lib.require("LLVMCreatePassBuilderOptions", LLVMCreatePassBuilderOptionsFn)! {
                 _ => return error LlvmErr.Symbol,
             },
@@ -1485,18 +1462,6 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMDisposeMessage: lib.require("LLVMDisposeMessage", LLVMDisposeMessageFn)! {
-                _ => return error LlvmErr.Symbol,
-            },
-            LLVMInitializeX86TargetInfo: lib.require("LLVMInitializeX86TargetInfo", LLVMInitializeX86TargetInfoFn)! {
-                _ => return error LlvmErr.Symbol,
-            },
-            LLVMInitializeX86Target: lib.require("LLVMInitializeX86Target", LLVMInitializeX86TargetFn)! {
-                _ => return error LlvmErr.Symbol,
-            },
-            LLVMInitializeX86TargetMC: lib.require("LLVMInitializeX86TargetMC", LLVMInitializeX86TargetMCFn)! {
-                _ => return error LlvmErr.Symbol,
-            },
-            LLVMInitializeX86AsmPrinter: lib.require("LLVMInitializeX86AsmPrinter", LLVMInitializeX86AsmPrinterFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMGetDefaultTargetTriple: lib.require("LLVMGetDefaultTargetTriple", LLVMGetDefaultTargetTripleFn)! {

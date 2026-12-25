@@ -320,7 +320,7 @@ fn run_ipra_stage(
         }
         -- Hand-assembled `flurry_rt` primitives leave `gpr_clobber_mask == 0` when unannotated;
         -- treat them conservatively as SysV clobbering so IPRA never elides live caller saves.
-        if h.key.role.* == .rt_primitive and summary.gpr_clobber_mask == 0u16 {
+        if h.key.role.* == .rt_primitive and summary.gpr_clobber_mask == 0u32 {
             summary.abi_flags = builtin.math.bit_or(summary.abi_flags, IPRA_FLAG_EXTERN_C);
         }
         let imp_ids = cgu_import_sym_ids.get_ref(cgu_i).unwrap();

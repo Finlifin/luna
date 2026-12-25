@@ -20,10 +20,12 @@ use luna_pipeline.{
     FLPACK_MAGIC,
     FLPACK_TOC_ENTRY_BYTES,
     FLPACK_VERSION,
+    FLPROD_MAX_PAGE_ALIGN,
     FLPROD_PAGE_ALIGN,
     FlpackHeader,
     FlpackTocEntry,
     MAX_FLPACK_SLIDING_WINDOWS,
+    align_mmap_window,
 }
 use mmap_kit.{Access, Mapping}
 use product_format.{decode_flprod_header, encode_flprod}
@@ -351,25 +353,93 @@ pub fn read_flpack_range_from_fd(
     buf
 }
 
+const LINUX_AT_NULL: u64 = 0u64;
+const LINUX_AT_PAGESZ: u64 = 6u64;
+
+pure fn is_valid_page_size(v: u64) -> bool {
+    v >= FLPROD_PAGE_ALIGN and builtin.math.bit_and(v, v - 1u64) == 0u64
+}
+
+-- Parse a Linux ELF auxiliary vector (`/proc/self/auxv`) buffer for `AT_PAGESZ` (tag 6).
+-- Pairs are 16 bytes `(u64 tag, u64 value)` on 64-bit hosts in native endianness.
+pub fn parse_auxv_page_size(bytes: Slice<u8>) -> ?u64 {
+    var pos: usize = 0usize;
+    while pos + 16usize <= bytes.len() {
+        var cur = Cursor.new(bytes);
+        let tag = cur.read_at(pos, 8usize)! {
+            _ => return null,
+        }
+        let val = cur.read_at(pos + 8usize, 8usize)! {
+            _ => return null,
+        }
+        return null while tag == LINUX_AT_NULL;
+        if tag == LINUX_AT_PAGESZ and is_valid_page_size(val) {
+            return val;
+        }
+        pos += 16usize;
+    }
+    null
+}
+
+-- Query the runtime OS page size (4 KiB, 16 KiB on Apple Silicon / Asahi, or 64 KiB on
+-- Ampere/RHEL ARM64 kernels). Reads Linux `/proc/self/auxv` (`AT_PAGESZ`) without needing
+-- libc `sysconf`, falling back conservatively to 64 KiB on AArch64 Linux or `std.mem.page_size()`.
+pub fn runtime_os_page_size() -> u64 {
+    let base = std.mem.page_size().as(u64).max(FLPROD_PAGE_ALIGN);
+    inline if build.target.is_linux() {
+        if std.fs.read("/proc/self/auxv") is raw! do {
+            if parse_auxv_page_size(raw.as_slice()) is ps? do {
+                return ps.max(base);
+            }
+        }
+        inline if build.target.is_arch(.aarch64) {
+            return FLPROD_MAX_PAGE_ALIGN.max(base);
+        }
+    }
+    base
+}
+
+struct SlidingWindow {
+    mapping: Mapping,
+    sub_page_offset: usize,
+    logical_len: usize,
+}
+
 {-
     Bounded sliding-window `mmap` pool strictly capped at `<= MAX_FLPACK_SLIDING_WINDOWS` (16)
     concurrent mappings. Mapping a new window when full immediately drops (`munmap`s) the oldest
     window so total linker file VMAs stay strictly `O(1)` (`<= 16`) even at 100k–1M CGUs!
+
+    Aligns every requested file offset down to the runtime OS page size (`4 KiB` / `16 KiB` /
+    `64 KiB`) and retains the exact `sub_page_offset` so 4 KiB-aligned `.flprod`/`.flpack`
+    regions never fail `mmap` with `EINVAL` on 16 KiB or 64 KiB ARM64 kernels.
 -}
 pub struct SlidingMmapPool {
     max_windows: usize,
-    windows: Vec<Mapping>,
+    page_size: u64,
+    windows: Vec<SlidingWindow>,
     evictions: usize,
 }
 
 impl SlidingMmapPool {
-    pub fn new(.max_windows: usize = MAX_FLPACK_SLIDING_WINDOWS) -> Self {
+    pub fn new(.max_windows: usize = MAX_FLPACK_SLIDING_WINDOWS, .page_size: u64 = 0u64) -> Self {
         let cap = when {
             max_windows == 0usize => 1usize,
             max_windows > MAX_FLPACK_SLIDING_WINDOWS => MAX_FLPACK_SLIDING_WINDOWS,
             else => max_windows,
         }
-        Self { max_windows: cap, windows: Vec<Mapping>.new(), evictions: 0usize }
+        let os_page = runtime_os_page_size();
+        let eff_page = if is_valid_page_size(page_size) and page_size >= os_page {
+            page_size
+        } else {
+            os_page
+        }
+        Self {
+            max_windows: cap,
+            page_size: eff_page,
+            windows: Vec<SlidingWindow>.new(),
+            evictions: 0usize,
+        }
     }
 
     pub fn active_windows(*self) -> usize = self.windows.len();
@@ -377,6 +447,8 @@ impl SlidingMmapPool {
     pub fn max_allowed_windows(*self) -> usize = self.max_windows.*;
 
     pub fn eviction_count(*self) -> usize = self.evictions.*;
+
+    pub fn page_size(*self) -> u64 = self.page_size.*;
 
     pub unsafe fn map_window(
         *self,
@@ -387,19 +459,42 @@ impl SlidingMmapPool {
     where
         outcomes modify(self, file) and kill(self.windows.buffer()) and io_effect(),
     {
+        let aligned? = align_mmap_window(offset, length, self.page_size.*) else {
+            return error HydrateErr.CorruptProductFormat;
+        }
         if self.windows.len() >= self.max_windows.* {
             let _ = self.windows.remove(0usize);
             self.evictions.* += 1usize;
         }
-        let m = Mapping.file(file, offset, length, .access = Access.read_only)! {
+        let m = Mapping
+            .file(file, aligned.aligned_offset, aligned.mapped_length, .access = Access.read_only)! {
             _ => return error HydrateErr.IoFailed,
         }
-        self.windows.try_push(m)!;
+        self
+            .windows
+            .try_push(
+                SlidingWindow {
+                    mapping: m,
+                    sub_page_offset: aligned.sub_page_offset,
+                    logical_len: length,
+                },
+            )!;
         self.windows.len() - 1usize
     }
 
     pub fn window_ref(*self, idx: usize) -> &self.windows.buffer() ?*Mapping {
-        self.windows.get_ref(idx)
+        let win? = self.windows.get_ref(idx) else { return null; }
+        win.mapping
+    }
+
+    pub fn window_sub_page_offset(*self, idx: usize) -> ?usize {
+        let win? = self.windows.get_ref(idx) else { return null; }
+        win.sub_page_offset.*
+    }
+
+    pub fn window_logical_len(*self, idx: usize) -> ?usize {
+        let win? = self.windows.get_ref(idx) else { return null; }
+        win.logical_len.*
     }
 
     pub fn read_window_bytes(
@@ -410,10 +505,14 @@ impl SlidingMmapPool {
     ) -> ![AllocErr, HydrateErr] Vec<u8> {
         let win? = self.windows.get_ref(idx) else { return error HydrateErr.CorruptProductFormat; }
         let end? = rel_off.checked_add(len) else { return error HydrateErr.CorruptProductFormat; }
-        return error HydrateErr.CorruptProductFormat while end > win.len();
+        return error HydrateErr.CorruptProductFormat while end > win.logical_len.*;
+        let sub = win.sub_page_offset.*;
+        let map_start? = sub.checked_add(rel_off) else { return error HydrateErr.CorruptProductFormat; }
+        let map_end? = sub.checked_add(end) else { return error HydrateErr.CorruptProductFormat; }
+        return error HydrateErr.CorruptProductFormat while map_end > win.mapping.len();
         var out = Vec<u8>.try_with_capacity(len)!;
-        for i in rel_off..end {
-            let b? = win.get(i) else { return error HydrateErr.CorruptProductFormat; }
+        for i in map_start..map_end {
+            let b? = win.mapping.get(i) else { return error HydrateErr.CorruptProductFormat; }
             out.try_push(b)!;
         }
         out

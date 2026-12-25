@@ -23,10 +23,12 @@ fn write_hex_byte(output: *W, b: u8) -> !W.Err void where W :- ByteWriter {
     output.write_str(digits.slice(lo, lo + 1u64).unwrap())
 }
 
-fn write_hex_u16(output: *W, v: u16) -> !W.Err void where W :- ByteWriter {
+fn write_hex_u32(output: *W, v: u32) -> !W.Err void where W :- ByteWriter {
     output.write_str("#x")!;
-    write_hex_byte(output, builtin.math.wrapping_shr(v, 8u32).as(u8))!;
-    write_hex_byte(output, builtin.math.bit_and(v, 0xFFu16).as(u8))
+    write_hex_byte(output, builtin.math.wrapping_shr(v, 24u32).as(u8))!;
+    write_hex_byte(output, builtin.math.bit_and(builtin.math.wrapping_shr(v, 16u32), 0xFFu32).as(u8))!;
+    write_hex_byte(output, builtin.math.bit_and(builtin.math.wrapping_shr(v, 8u32), 0xFFu32).as(u8))!;
+    write_hex_byte(output, builtin.math.bit_and(v, 0xFFu32).as(u8))
 }
 
 fn write_hex_u64(output: *W, v: u64) -> !W.Err void where W :- ByteWriter {
@@ -162,9 +164,9 @@ impl Display for CguProductDisplay {
         let is_fast = builtin.math.bit_and(ipra.abi_flags, IPRA_FLAG_FLURRY_FAST) != 0u8;
         output.write_str(if is_fast { "flurry_fast" } else { "sysv_c" })!;
         output.write_str(") (gpr-clobber ")!;
-        write_hex_u16(output, ipra.gpr_clobber_mask)!;
+        write_hex_u32(output, ipra.gpr_clobber_mask)!;
         output.write_str(") (vec-clobber ")!;
-        write_hex_u16(output, ipra.vec_clobber_mask)!;
+        write_hex_u32(output, ipra.vec_clobber_mask)!;
         output.write_str(") (frame-bytes ")!;
         write_u64_dec(output, ipra.actual_frame_bytes.as(u64))!;
         if ipra.has_certified_bound() {

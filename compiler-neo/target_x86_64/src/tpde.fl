@@ -279,8 +279,8 @@ fn try_package_tpde_product(
     graph: *FlowGraph<.A = FA, .allocator = fa>,
     config: TpdeConfig,
     resolved: *ResolvedCode<.A = A, .allocator = alloc>,
-    gpr_clobber_mask: u16,
-    vec_clobber_mask: u16,
+    gpr_clobber_mask: u32,
+    vec_clobber_mask: u32,
     bb_layout: Slice<BbLayoutEntry>,
     spill_count: u32,
     fixed_loop_regs: u32,
@@ -560,8 +560,8 @@ where
             bytes[body_end - 4usize + i].* = back.wrapping_shr(shift)'bitvec[0..8].as(u8);
         }
     }
-    let gpr_clobber_mask = ctx.regs.used.as(u16);
-    let vec_clobber_mask = ctx.vec_used;
+    let gpr_clobber_mask = ctx.regs.used.as(u16).as(u32);
+    let vec_clobber_mask = ctx.vec_used.as(u32);
     let spill_count = ctx.spill_count;
     let fixed_loop_regs = ctx.fixed_loop_regs;
     let bb_layout = ctx.bb_layout;

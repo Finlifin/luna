@@ -501,10 +501,10 @@ test direct_call_split_emits_balanced_ipra_patch_points_and_precise_clobbers {
     -- Caller-visible clobber mask contains `rax` (bit 0) and `r8` (bit 8),
     -- excludes prologue-saved `rbx` (bit 3), and does NOT blindly OR `r9`/`rcx`/`rdx`.
     let mask = out.product.header.ipra.gpr_clobber_mask;
-    std.panic.assert(builtin.math.bit_and(mask, 0x0001u16) != 0u16);
-    std.panic.assert(builtin.math.bit_and(mask, 0x0100u16) != 0u16);
-    std.panic.assert_eq(builtin.math.bit_and(mask, 0x0008u16), 0u16);
-    std.panic.assert_eq(builtin.math.bit_and(mask, 0x0200u16), 0u16);
+    std.panic.assert(builtin.math.bit_and(mask, 0x0001u32) != 0u32);
+    std.panic.assert(builtin.math.bit_and(mask, 0x0100u32) != 0u32);
+    std.panic.assert_eq(builtin.math.bit_and(mask, 0x0008u32), 0u32);
+    std.panic.assert_eq(builtin.math.bit_and(mask, 0x0200u32), 0u32);
     std
         .panic
         .assert_eq(builtin.math.bit_and(out.product.header.ipra.abi_flags, IPRA_FLAG_INDIRECT_CALL), 0u8);

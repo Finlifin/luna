@@ -238,3 +238,50 @@ test fast_hasher_128_streaming_reset_and_oneshot_parity {
     std.panic.assert_eq(reused, fresh.finish_128());
     std.panic.assert(reused != first);
 }
+
+test target_spec_host_presets_and_triple_parsing {
+    let host = effects.TargetSpec.host();
+    inline when {
+        build.target.is_arch(.aarch64) => std.panic.assert_eq(host.arch, .aarch64),
+        build.target.is_arch(.x86_64) => std.panic.assert_eq(host.arch, .x86_64),
+        else => {},
+    }
+    inline if build.target.is_linux() {
+        std.panic.assert_eq(host.os, .linux);
+        std.panic.assert_eq(host.object_format, .elf);
+    }
+
+    let arm_linux = effects.TargetSpec.aarch64_linux_gnu();
+    std.panic.assert_eq(arm_linux.arch, .aarch64);
+    std.panic.assert_eq(arm_linux.os, .linux);
+    std.panic.assert_eq(arm_linux.env, .gnu);
+    std.panic.assert_eq(arm_linux.object_format, .elf);
+    std.panic.assert_eq(arm_linux.pointer_bits, 64u8);
+    std.panic.assert_eq(arm_linux.pointer_bytes(), 8u8);
+
+    let arm_darwin = effects.TargetSpec.aarch64_apple_darwin();
+    std.panic.assert_eq(arm_darwin.arch, .aarch64);
+    std.panic.assert_eq(arm_darwin.os, .macos);
+    std.panic.assert_eq(arm_darwin.env, .unspecified);
+    std.panic.assert_eq(arm_darwin.object_format, .mach_o);
+    std.panic.assert_eq(arm_darwin.pointer_bits, 64u8);
+
+    std.panic.assert_eq(effects.TargetSpec.from_triple("aarch64-unknown-linux-gnu").unwrap(), arm_linux);
+    std.panic.assert_eq(effects.TargetSpec.from_triple("aarch64-linux-gnu").unwrap(), arm_linux);
+    std.panic.assert_eq(effects.TargetSpec.from_triple("aarch64-apple-darwin").unwrap(), arm_darwin);
+    std.panic.assert_eq(effects.TargetSpec.from_triple("arm64-apple-darwin").unwrap(), arm_darwin);
+    std
+        .panic
+        .assert_eq(
+            effects.TargetSpec.from_triple("x86_64-unknown-linux-gnu").unwrap(),
+            effects.TargetSpec.host_x86_64_linux(),
+        );
+    let wasm = effects.TargetSpec.from_triple("wasm32-unknown-unknown").unwrap();
+    std.panic.assert_eq(wasm.arch, .wasm32);
+    std.panic.assert_eq(wasm.object_format, .wasm);
+    std.panic.assert_eq(wasm.pointer_bits, 32u8);
+
+    std.panic.assert(effects.TargetSpec.from_triple("").is_none());
+    std.panic.assert(effects.TargetSpec.from_triple("bogus").is_none());
+    std.panic.assert(effects.TargetSpec.from_triple("mips-unknown-linux-gnu").is_none());
+}

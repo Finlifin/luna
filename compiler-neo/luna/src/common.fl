@@ -84,6 +84,9 @@ fn overlays(args: *Arguments, engine: *DriverEngine) -> bool {
 
 fn options(args: *Arguments) -> ?SessionOptions {
     var opts = SessionOptions.default_options();
+    if args.value("target") is triple? do {
+        opts.target = luna_base.TargetSpec.from_triple(triple)?;
+    }
     if args.action.* matches .run_driver(.pkg_op_cmd(.metadata_view)) or .run_serve(_) {
         opts.format = .json;
     }

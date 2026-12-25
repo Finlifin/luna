@@ -26,7 +26,7 @@ pub struct FrameLayout {
 derive Clone, Copy, Eq, Debug for FrameLayout;
 
 pub struct IpraSummary {
-    pub gpr_clobber_mask: u16,
+    pub gpr_clobber_mask: u32,
     pub vec_clobber_mask: u32,
     pub kmask_clobber: u8,
     pub actual_frame_bytes: u32,
@@ -533,7 +533,7 @@ where
 {
     let (gpr_used, vec_used, kmask_used, _) = collect_used_regs(func, target);
     IpraSummary {
-        gpr_clobber_mask: builtin.math.bit_and(gpr_used, 0xFFFFu32).as(u16),
+        gpr_clobber_mask: gpr_used,
         vec_clobber_mask: vec_used,
         kmask_clobber: kmask_used,
         actual_frame_bytes: layout.total_frame_bytes,

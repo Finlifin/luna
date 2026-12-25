@@ -636,8 +636,8 @@ test ipra_end_to_end_elides_caller_save_restore_pair_and_guards_rt_primitives {
             },
         ];
     var caller_ipra = IpraFnSummary.empty();
-    caller_ipra.gpr_clobber_mask = 0x0101u16; -- rax, r8
-    caller_ipra.vec_clobber_mask = 0x0004u16; -- xmm2
+    caller_ipra.gpr_clobber_mask = 0x0101u32; -- rax, r8
+    caller_ipra.vec_clobber_mask = 0x0004u32; -- xmm2
     caller_ipra.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_HAS_CERTIFIED_BOUND);
     caller_ipra.actual_frame_bytes = 64u32;
     caller_ipra.certified_bound_bytes = 64u32;
@@ -656,14 +656,14 @@ test ipra_end_to_end_elides_caller_save_restore_pair_and_guards_rt_primitives {
             },
         ];
     var mid_ipra = IpraFnSummary.empty();
-    mid_ipra.gpr_clobber_mask = 0x0081u16;
+    mid_ipra.gpr_clobber_mask = 0x0081u32;
     mid_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
     mid_ipra.actual_frame_bytes = 16u32;
 
     -- `leaf`: clobbers only `rax` (0x0001), zero vec clobbers
     let leaf_code = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
     var leaf_ipra = IpraFnSummary.empty();
-    leaf_ipra.gpr_clobber_mask = 0x0001u16;
+    leaf_ipra.gpr_clobber_mask = 0x0001u32;
     leaf_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
 
     let empty_bb = Slice<BbLayoutEntry>.empty();
@@ -1003,7 +1003,7 @@ test native_icf_folds_multi_section_hot_cold_pairs_and_shared_cold_stubs_with_ip
     -- ONLY `fn_h.hot` is pinned; `fn_f`/`fn_g` AND `fn_h.cold`/`fn_k.cold` STILL fold!
     let leaf_code = [0xB8u8, 0x2Au8, 0u8, 0u8, 0u8, 0xC3u8];
     var leaf_ipra = IpraFnSummary.empty();
-    leaf_ipra.gpr_clobber_mask = 0x0001u16;
+    leaf_ipra.gpr_clobber_mask = 0x0001u32;
     leaf_ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
     let p_leaf = build_single_sec_cgu(
         strings.ref, 407u32, "tiny_leaf", .text_hot, leaf_code.as_slice(),
@@ -1027,7 +1027,7 @@ test native_icf_folds_multi_section_hot_cold_pairs_and_shared_cold_stubs_with_ip
         PatchPointEntry { section_idx: 0u32, reg_id: 8u8, patch_kind: 0u8, offset: 9u32, byte_len: 4u16, frame_delta_bytes: 0u16, _pad0: 0u16 },
     ];
     var h_ipra = IpraFnSummary.empty();
-    h_ipra.gpr_clobber_mask = 0x0101u16;
+    h_ipra.gpr_clobber_mask = 0x0101u32;
     h_ipra.actual_frame_bytes = 32u32;
     let p_h_ipra = build_two_sec_cgu(
         strings.ref, 408u32, "fn_h", hot_h_ipra.as_slice(), cold_trap.as_slice(),

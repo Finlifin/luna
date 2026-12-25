@@ -2215,7 +2215,7 @@ where
     }
     header.ipra = IpraFnSummary {
         gpr_clobber_mask: ipra_mach.gpr_clobber_mask,
-        vec_clobber_mask: ipra_mach.vec_clobber_mask'bitvec[0..16].as(u16),
+        vec_clobber_mask: ipra_mach.vec_clobber_mask,
         kmask_clobber: ipra_mach.kmask_clobber,
         abi_flags: ipra_flags,
         callee_count: clamped_callees,
@@ -2348,7 +2348,7 @@ where
     -- IPRA includes assigned registers, fixed definitions, explicit
     -- clobbers, edit destinations and edge copies. Stack adjustments
     -- for outgoing arguments have no register operand.
-    var stable_frame = builtin.math.bit_and(ipra_mach.gpr_clobber_mask, 0x30u16) == 0u16;
+    var stable_frame = builtin.math.bit_and(ipra_mach.gpr_clobber_mask, 0x30u32) == 0u32;
 
     -- Record implicit scratch clobbers for baseline bit operations and scalar SSE2 floats.
     for ii in 0usize..func.inst_count() {
@@ -2394,17 +2394,17 @@ where
             let ops = func.inst_operands(iid);
             if not ops.is_empty() and operand_phys_reg(func, ops[0usize].*) == PReg.gp(11u8) {
                 ipra_mach.gpr_clobber_mask =
-                    (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r10.bit_mask()).as(u16);
+                    builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r10.bit_mask().as(u16).as(u32));
             }
         }
         mop match {
             .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback or .bit_bextr_fallback => {
                 ipra_mach.gpr_clobber_mask =
-                    (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r11.bit_mask()).as(u16);
+                    builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r11.bit_mask().as(u16).as(u32));
             },
             .float_binary or .float_unary or .float_cmp or .float_conv or .ucomiss_rr or .ucomisd_rr => {
                 ipra_mach.gpr_clobber_mask =
-                    (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r11.bit_mask()).as(u16);
+                    builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r11.bit_mask().as(u16).as(u32));
                 ipra_mach.vec_clobber_mask = builtin.math.bit_or(ipra_mach.vec_clobber_mask, 0xC000u32);
             },
             _ => {},
@@ -2425,7 +2425,7 @@ where
     let has_frame = layout.total_frame_bytes > 0u32;
     var saved_regs = Vec<Gpr64, .A = A, .allocator = alloc>.new();
     let callee_used =
-        builtin.math.bit_and(ipra_mach.gpr_clobber_mask.as(u32), config.target.gpr_callee_saved_mask);
+        builtin.math.bit_and(ipra_mach.gpr_clobber_mask, config.target.gpr_callee_saved_mask);
 
     if has_frame {
         code.try_push_r(Gpr64.rbp)!;
@@ -2472,7 +2472,7 @@ where
         if sub_imm >= 4096u32 {
             map_enc(code.try_emit_inline_stack_probe_r11(sub_imm))!;
             ipra_mach.gpr_clobber_mask =
-                (ipra_mach.gpr_clobber_mask'bitvec or Gpr64.r11.bit_mask()).as(u16);
+                builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r11.bit_mask().as(u16).as(u32));
             own_gpr = (own_gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
         } else {
             code.try_sub_ri32(Gpr64.rsp, sub_imm.as(i32))!;
@@ -2497,7 +2497,7 @@ where
         sealed_vec = builtin.math.bit_or(sealed_vec, config.target.vec_caller_saved_mask);
         sealed_kmask = 0xFFu8;
     }
-    ipra_mach.gpr_clobber_mask = sealed_gpr;
+    ipra_mach.gpr_clobber_mask = sealed_gpr.as(u32);
     ipra_mach.vec_clobber_mask = sealed_vec;
     ipra_mach.kmask_clobber = sealed_kmask;
 

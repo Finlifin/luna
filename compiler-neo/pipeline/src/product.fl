@@ -5,11 +5,11 @@
     and consumers (`luna_hydrate`).
 
     Exact byte sizes (verified in `tests.fl`):
-    - `FlprodHeader`:     144 bytes (`^attrs.packed.byte`, 16B aligned, `.flprod` v2)
+    - `FlprodHeader`:     144 bytes (`^attrs.packed.byte`, 16B aligned, `.flprod` v3)
     - `SectionToc`:        56 bytes (`^attrs.packed.byte`, 32B content hash for zero-payload Safe ICF)
     - `BbLayoutEntry`:     20 bytes (`^attrs.packed.byte`, Propeller Ext-TSP BB summary)
     - `BbEdgeSummary`:     16 bytes (`^attrs.packed.byte`, `DiskHandle` intra/inter-CGU target)
-    - `IpraFnSummary`:     20 bytes (`^attrs.packed.byte`, bottom-up IPRA clobber mask + frame bound)
+    - `IpraFnSummary`:     24 bytes (`^attrs.packed.byte`, 32-bit GPR/VEC IPRA clobber masks + frame bound)
     - `CompactReloc`:      20 bytes (`^attrs.packed.byte`, `DiskHandle` target + 32-bit addend)
     - `PatchPointEntry`:   16 bytes (`^attrs.packed.byte`, max-opt IPRA prologue shrink site)
 -}
@@ -22,8 +22,34 @@ use std.prelude.*;
 use std.sync.{Send, Sync}
 
 pub const FLPROD_MAGIC: u64 = 0x0100_444F_5250_4C46u64; -- "FLPROD\0\1"
-pub const FLPROD_FORMAT_VERSION: u32 = 2u32;
+pub const FLPROD_FORMAT_VERSION: u32 = 3u32;
 pub const FLPROD_PAGE_ALIGN: u64 = 4096u64;
+pub const FLPROD_MAX_PAGE_ALIGN: u64 = 65536u64;
+
+pub struct MmapWindowAlign {
+    pub aligned_offset: u64,
+    pub sub_page_offset: usize,
+    pub mapped_length: usize,
+}
+
+derive Clone, Copy, Eq, Debug for MmapWindowAlign;
+
+-- Align a logical `[offset, offset + length)` file window down to the runtime OS page
+-- granularity (`4 KiB`, `16 KiB`, or `64 KiB`) so `mmap` never fails with `EINVAL` while
+-- preserving `aligned_offset + mapped_length == offset + length <= file_len`.
+pub pure fn align_mmap_window(offset: u64, length: usize, page_size: u64) -> ?MmapWindowAlign {
+    return null while length == 0usize or page_size == 0u64;
+    return null while builtin.math.bit_and(page_size, page_size - 1u64) != 0u64;
+    let sub = builtin.math.bit_and(offset, page_size - 1u64);
+    let aligned_offset = offset - sub;
+    let sub_usize = sub.as(usize);
+    let mapped_length = sub_usize.checked_add(length)?;
+    MmapWindowAlign {
+        aligned_offset: aligned_offset,
+        sub_page_offset: sub_usize,
+        mapped_length: mapped_length,
+    }
+}
 
 -- Sharded `.flpack` multi-CGU bundle constants (O(1) VMA / fd scaling for 100k+ CGUs)
 pub const FLPACK_MAGIC: u32 = 0x504B_4C46u32; -- "FLKP"
@@ -309,11 +335,11 @@ unsafe impl Send for BbEdgeSummary {}
 
 unsafe impl Sync for BbEdgeSummary {}
 
--- 20B compact bottom-up IPRA register-clobber & frame-bound summary (.flprod v2)
+-- 24B compact bottom-up IPRA register-clobber & frame-bound summary (.flprod v3: 32-bit GPR & VEC masks)
 ^attrs.packed.byte
 pub struct IpraFnSummary {
-    pub gpr_clobber_mask: u16,
-    pub vec_clobber_mask: u16,
+    pub gpr_clobber_mask: u32,
+    pub vec_clobber_mask: u32,
     pub kmask_clobber: u8,
     pub abi_flags: u8,
     pub _pad0: u16 = 0u16,
@@ -335,8 +361,8 @@ unsafe impl Sync for IpraFnSummary {}
 impl IpraFnSummary {
     pub pure fn empty() -> Self {
         Self {
-            gpr_clobber_mask: 0u16,
-            vec_clobber_mask: 0u16,
+            gpr_clobber_mask: 0u32,
+            vec_clobber_mask: 0u32,
             kmask_clobber: 0u8,
             abi_flags: 0u8,
             _pad0: 0u16,

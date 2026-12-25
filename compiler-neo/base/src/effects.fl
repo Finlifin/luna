@@ -10,7 +10,7 @@
 use diag.CompilerDiag;
 use errors.BudgetErr;
 use std.prelude.*;
-use target_kit.{Architecture, Endian, Environment, ObjectFormat, OperatingSystem}
+use target_kit.{Architecture, Endian, Environment, ObjectFormat, OperatingSystem, Triple}
 
 pub enum BuildMode {
     debug,
@@ -33,6 +33,50 @@ pub struct TargetSpec {
 derive Clone, Copy, Eq, Debug for TargetSpec;
 
 impl TargetSpec {
+    pub pure fn host() -> Self {
+        let arch: Architecture = inline when {
+            build.target.is_arch(.aarch64) => .aarch64,
+            build.target.is_arch(.x86_64) => .x86_64,
+            build.target.is_arch(.x86) => .x86,
+            build.target.is_arch(.riscv64) => .riscv64,
+            build.target.is_arch(.powerpc64) => .powerpc64,
+            build.target.is_arch(.powerpc64le) => .powerpc64le,
+            build.target.is_arch(.wasm32) => .wasm32,
+            build.target.is_arch(.wasm64) => .wasm64,
+            else => .x86_64,
+        }
+        let os: OperatingSystem = inline when {
+            build.target.is_linux() => .linux,
+            build.target.is_macos() => .macos,
+            build.target.is_windows() => .windows,
+            build.target.is_os(.freebsd) => .freebsd,
+            build.target.is_wasi() => .wasi,
+            else => .unknown,
+        }
+        let env: Environment = inline when {
+            build.target.abi() == .gnu => .gnu,
+            build.target.abi() == .musl => .musl,
+            build.target.abi() == .msvc => .msvc,
+            else => .unspecified,
+        }
+        let object_format: ObjectFormat = inline when {
+            build.target.is_windows() => .coff,
+            build.target.is_macos() => .mach_o,
+            build.target.is_wasm() or build.target.is_wasi() => .wasm,
+            else => .elf,
+        }
+        let endian: Endian = inline if build.target.is_big_endian() { .big } else { .little }
+        let pointer_bits: u8 = inline if build.target.is_32_bit() { 32u8 } else { 64u8 }
+        Self {
+            arch: arch,
+            os: os,
+            env: env,
+            object_format: object_format,
+            endian: endian,
+            pointer_bits: pointer_bits,
+        }
+    }
+
     pub pure fn host_x86_64_linux() -> Self {
         Self {
             arch: .x86_64,
@@ -41,6 +85,43 @@ impl TargetSpec {
             object_format: .elf,
             endian: .little,
             pointer_bits: 64u8,
+        }
+    }
+
+    pub pure fn aarch64_linux_gnu() -> Self {
+        Self {
+            arch: .aarch64,
+            os: .linux,
+            env: .gnu,
+            object_format: .elf,
+            endian: .little,
+            pointer_bits: 64u8,
+        }
+    }
+
+    pub pure fn aarch64_apple_darwin() -> Self {
+        Self {
+            arch: .aarch64,
+            os: .macos,
+            env: .unspecified,
+            object_format: .mach_o,
+            endian: .little,
+            pointer_bits: 64u8,
+        }
+    }
+
+    pub fn from_triple(text: str) -> ?Self {
+        let parsed = Triple.parse(text)! {
+            _ => return null,
+        }
+        let layout = parsed.layout();
+        Self {
+            arch: parsed.architecture(),
+            os: parsed.operating_system(),
+            env: parsed.abi(),
+            object_format: parsed.format(),
+            endian: layout.endian(),
+            pointer_bits: (layout.pointer_bytes() * 8usize).as(u8),
         }
     }
 

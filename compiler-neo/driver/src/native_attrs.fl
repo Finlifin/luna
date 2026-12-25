@@ -92,7 +92,7 @@ pure fn domain_for_backend(backend: BackendKind) -> DomainId {
     }
 }
 
--- Full Phase-1 ISA capability mask aligned bit-for-bit with `X86IsaMask` presets (fixes P1-3).
+-- Full Phase-1 ISA capability mask aligned bit-for-bit with `X86IsaMask` and ARM64 presets.
 pure fn pipeline_features_for(backend: BackendKind, cpu: TargetCpuProfile) -> PipelineIsaMask {
     if backend == .wasm {
         return PipelineIsaMask.WASM32_MAX_PHASE1;
@@ -115,18 +115,37 @@ pure fn pipeline_features_for(backend: BackendKind, cpu: TargetCpuProfile) -> Pi
                 avx2: true,
                 fma: true,
                 avx512f: cpu == .x86_64_v3_avx512f,
-                avx512bw: false,
-                avx512vl: false,
-                wasm_simd128: false,
-                wasm_bulk_mem: false,
-                _reserved: 0u48,
             },
+        .armv8_a => PipelineIsaMask.AARCH64_BASELINE,
+        .armv8_2_a => PipelineIsaMask.AARCH64_V8_2_A,
+        .armv8_4_a => PipelineIsaMask.AARCH64_V8_4_A,
+        .neoverse_n1 => PipelineIsaMask.AARCH64_NEOVERSE_N1,
+        .neoverse_v2 => PipelineIsaMask.AARCH64_NEOVERSE_V2,
+        .apple_m1 => PipelineIsaMask.AARCH64_APPLE_M1,
     }
+}
+
+pure fn pipeline_features_for_target(
+    backend: BackendKind,
+    target: luna_base.TargetSpec,
+    cpu: TargetCpuProfile,
+) -> PipelineIsaMask {
+    return PipelineIsaMask.WASM32_MAX_PHASE1 while backend == .wasm or target.arch == .wasm32;
+    if target.arch == .aarch64 and (cpu == .baseline or cpu == .native_cpu) {
+        return PipelineIsaMask.AARCH64_BASELINE;
+    }
+    pipeline_features_for(backend, cpu)
 }
 
 pure fn x86_features_for(cpu: TargetCpuProfile) -> X86IsaMask {
     cpu match {
-        .baseline => X86IsaMask.baseline_x86_64(),
+        .baseline
+        or .armv8_a
+        or .armv8_2_a
+        or .armv8_4_a
+        or .neoverse_n1
+        or .neoverse_v2
+        or .apple_m1 => X86IsaMask.baseline_x86_64(),
         .x86_64_v3 or .native_cpu => X86IsaMask.x86_64_v3(),
         .x86_64_v3_avx512f => {
             var isa = X86IsaMask.x86_64_v3();
@@ -171,17 +190,80 @@ fn linux_cpu_profile(info: str) -> TargetCpuProfile {
     if wide { .x86_64_v3_avx512f } else { .x86_64_v3 }
 }
 
-fn resolve_cpu(options: SessionOptions) -> SessionOptions {
-    return options while options.target_cpu != .native_cpu
-        or options.target.arch != .x86_64
-        or options.backend == .wasm;
-    var opts = options;
-    opts.target_cpu = .baseline;
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let data = std.fs.read_to_string("/proc/cpuinfo")! {
-            _ => return opts,
+-- Parse ARM64 Linux `/proc/cpuinfo` `Features : ...` lines and intersect features across all cores.
+fn linux_aarch64_features(info: str) -> PipelineIsaMask {
+    var rest = info;
+    var cores = 0usize;
+    var lists = 0usize;
+    var common = PipelineIsaMask.AARCH64_MAX_PHASE1;
+    while not rest.is_empty() {
+        let (line, next) = rest.split_once("\n").unwrap_or((rest, ""));
+        rest = next;
+        let (name, feats)? = line.split_once(":") else { continue; }
+        let key = name.trim();
+        if key == "processor" {
+            cores += 1usize;
         }
-        opts.target_cpu = linux_cpu_profile(data.as_str());
+        continue while key != "Features";
+        lists += 1usize;
+        let padded = std.fmt.format(" {} ", feats);
+        let text = padded.as_str();
+        common.neon = common.neon and text.contains(" asimd ");
+        common.lse = common.lse and text.contains(" atomics ");
+        common.aes = common.aes and text.contains(" aes ");
+        common.pmull = common.pmull and text.contains(" pmull ");
+        common.sha2 = common.sha2 and text.contains(" sha2 ");
+        common.sha3 = common.sha3 and text.contains(" sha3 ");
+        common.crc = common.crc and text.contains(" crc32 ");
+        common.dotprod = common.dotprod and text.contains(" asimddp ");
+        common.fp16 = common.fp16 and text.contains(" fphp ");
+        common.bf16 = common.bf16 and text.contains(" bf16 ");
+        common.i8mm = common.i8mm and text.contains(" i8mm ");
+        common.sve = common.sve and text.contains(" sve ");
+        common.sve2 = common.sve2 and text.contains(" sve2 ");
+        common.bti = common.bti and text.contains(" bti ");
+        common.pauth = common.pauth and text.contains(" paca ");
+    }
+    return PipelineIsaMask.AARCH64_BASELINE while lists == 0usize or lists != cores or not common.neon;
+    common
+}
+
+fn linux_aarch64_cpu_profile(info: str) -> TargetCpuProfile {
+    let feats = linux_aarch64_features(info);
+    when {
+        PipelineIsaMask.AARCH64_NEOVERSE_V2.is_subset_of(feats) => .neoverse_v2,
+        PipelineIsaMask.AARCH64_V8_4_A.is_subset_of(feats) => .armv8_4_a,
+        PipelineIsaMask.AARCH64_V8_2_A.is_subset_of(feats) => .armv8_2_a,
+        else => .armv8_a,
+    }
+}
+
+fn resolve_cpu(options: SessionOptions) -> SessionOptions {
+    return options while options.target_cpu != .native_cpu or options.backend == .wasm;
+    var opts = options;
+    if options.target.arch == .x86_64 {
+        opts.target_cpu = .baseline;
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            let data = std.fs.read_to_string("/proc/cpuinfo")! {
+                _ => return opts,
+            }
+            opts.target_cpu = linux_cpu_profile(data.as_str());
+        }
+        return opts;
+    }
+    if options.target.arch == .aarch64 {
+        opts.target_cpu = inline if build.target.is_macos() and build.target.is_arch(.aarch64) {
+            .apple_m1
+        } else {
+            .armv8_a
+        }
+        inline if build.target.is_linux() and build.target.is_arch(.aarch64) {
+            let data = std.fs.read_to_string("/proc/cpuinfo")! {
+                _ => return opts,
+            }
+            opts.target_cpu = linux_aarch64_cpu_profile(data.as_str());
+        }
+        return opts;
     }
     opts
 }
@@ -194,6 +276,24 @@ test native_cpu_intersects_usable_features {
     std.panic.assert_eq(linux_cpu_profile(mixed.as_str()), TargetCpuProfile.x86_64_v3);
     std.panic.assert_eq(linux_cpu_profile("processor : 0\nflags : avx512f"), TargetCpuProfile.baseline);
     std.panic.assert_eq(linux_cpu_profile(""), TargetCpuProfile.baseline);
+}
+
+test native_aarch64_cpuinfo_intersects_all_cores {
+    let v2 = "processor\t: 0\nFeatures\t: fp asimd atomics aes pmull sha2 sha3 crc32 asimddp fphp bf16 i8mm sve sve2 bti paca\n";
+    let n1 = "processor\t: 1\nFeatures\t: fp asimd atomics aes pmull sha2 crc32 asimddp fphp\n";
+    let v82 = "processor\t: 0\nFeatures\t: fp asimd atomics crc32 asimddp fphp\n";
+    let base = "processor\t: 0\nFeatures\t: fp asimd\n";
+    let mixed = std.fmt.format("{}{}", v2, n1);
+
+    std.panic.assert_eq(linux_aarch64_features(v2), PipelineIsaMask.AARCH64_NEOVERSE_V2);
+    std.panic.assert_eq(linux_aarch64_cpu_profile(v2), TargetCpuProfile.neoverse_v2);
+    std.panic.assert_eq(linux_aarch64_features(mixed.as_str()), PipelineIsaMask.AARCH64_NEOVERSE_N1);
+    std.panic.assert_eq(linux_aarch64_cpu_profile(mixed.as_str()), TargetCpuProfile.armv8_4_a);
+    std.panic.assert_eq(linux_aarch64_features(v82), PipelineIsaMask.AARCH64_V8_2_A);
+    std.panic.assert_eq(linux_aarch64_cpu_profile(v82), TargetCpuProfile.armv8_2_a);
+    std.panic.assert_eq(linux_aarch64_features(base), PipelineIsaMask.AARCH64_BASELINE);
+    std.panic.assert_eq(linux_aarch64_cpu_profile(base), TargetCpuProfile.armv8_a);
+    std.panic.assert_eq(linux_aarch64_cpu_profile(""), TargetCpuProfile.armv8_a);
 }
 
 fn target_feature_mask(opts: SessionOptions) -> ?X86IsaMask {

@@ -164,6 +164,9 @@ pub use graph.{
 }
 pub use ids.{BranchBbTarget, GlobalSecId, GlobalSymId, HydrationNodeId, InputCguId, LocalBbId, OutputSecId}
 pub use ipra.{
+    AAPCS64_CALLER_SAVED_GPR_MASK,
+    AAPCS64_CALLER_SAVED_SCALAR_FP_MASK,
+    AAPCS64_CALLER_SAVED_VEC_MASK,
     AppliedIpraPatch,
     CallGraphCsr,
     IpraResult,

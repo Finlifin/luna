@@ -45,6 +45,12 @@ pub enum TargetCpuProfile {
     x86_64_v3,
     native_cpu,
     x86_64_v3_avx512f,
+    armv8_a,
+    armv8_2_a,
+    armv8_4_a,
+    neoverse_n1,
+    neoverse_v2,
+    apple_m1,
 }
 
 derive Clone, Copy, Eq, Debug for TargetCpuProfile;
@@ -140,7 +146,7 @@ derive Clone, Copy, Eq, Debug for SessionOptions;
 impl SessionOptions {
     pub pure fn default_options() -> Self {
         Self {
-            target: TargetSpec.host_x86_64_linux(),
+            target: TargetSpec.host(),
             build_mode: .debug,
             opt_level: 0u8,
             debug: .none,

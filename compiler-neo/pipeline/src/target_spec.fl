@@ -16,23 +16,38 @@ use std.sync.{Send, Sync}
 
 ^attrs.packed.bit
 pub struct IsaFeatureMask {
-    pub sse2: bool,
-    pub ssse3: bool,
-    pub sse4_2: bool,
-    pub pclmul: bool,
-    pub popcnt: bool,
-    pub lzcnt: bool,
-    pub tzcnt: bool,
-    pub bmi1: bool,
-    pub bmi2: bool,
-    pub avx2: bool,
-    pub fma: bool,
-    pub avx512f: bool,
-    pub avx512bw: bool,
-    pub avx512vl: bool,
-    pub wasm_simd128: bool,
-    pub wasm_bulk_mem: bool,
-    pub _reserved: u48,
+    pub sse2: bool = false,
+    pub ssse3: bool = false,
+    pub sse4_2: bool = false,
+    pub pclmul: bool = false,
+    pub popcnt: bool = false,
+    pub lzcnt: bool = false,
+    pub tzcnt: bool = false,
+    pub bmi1: bool = false,
+    pub bmi2: bool = false,
+    pub avx2: bool = false,
+    pub fma: bool = false,
+    pub avx512f: bool = false,
+    pub avx512bw: bool = false,
+    pub avx512vl: bool = false,
+    pub wasm_simd128: bool = false,
+    pub wasm_bulk_mem: bool = false,
+    pub neon: bool = false,
+    pub lse: bool = false,
+    pub aes: bool = false,
+    pub pmull: bool = false,
+    pub sha2: bool = false,
+    pub sha3: bool = false,
+    pub crc: bool = false,
+    pub dotprod: bool = false,
+    pub fp16: bool = false,
+    pub bf16: bool = false,
+    pub i8mm: bool = false,
+    pub sve: bool = false,
+    pub sve2: bool = false,
+    pub bti: bool = false,
+    pub pauth: bool = false,
+    pub _reserved: u33 = 0u33,
 }
 
 impl Clone for IsaFeatureMask {
@@ -65,45 +80,9 @@ unsafe impl Send for IsaFeatureMask {}
 unsafe impl Sync for IsaFeatureMask {}
 
 impl IsaFeatureMask {
-    pub const EMPTY: Self = Self {
-        sse2: false,
-        ssse3: false,
-        sse4_2: false,
-        pclmul: false,
-        popcnt: false,
-        lzcnt: false,
-        tzcnt: false,
-        bmi1: false,
-        bmi2: false,
-        avx2: false,
-        fma: false,
-        avx512f: false,
-        avx512bw: false,
-        avx512vl: false,
-        wasm_simd128: false,
-        wasm_bulk_mem: false,
-        _reserved: 0u48,
-    }
+    pub const EMPTY: Self = Self {}
 
-    pub const X86_64_BASELINE: Self = Self {
-        sse2: true,
-        ssse3: false,
-        sse4_2: false,
-        pclmul: false,
-        popcnt: false,
-        lzcnt: false,
-        tzcnt: false,
-        bmi1: false,
-        bmi2: false,
-        avx2: false,
-        fma: false,
-        avx512f: false,
-        avx512bw: false,
-        avx512vl: false,
-        wasm_simd128: false,
-        wasm_bulk_mem: false,
-        _reserved: 0u48,
-    }
+    pub const X86_64_BASELINE: Self = Self { sse2: true }
 
     pub const X86_64_MAX_PHASE1: Self = Self {
         sse2: true,
@@ -120,29 +99,92 @@ impl IsaFeatureMask {
         avx512f: true,
         avx512bw: true,
         avx512vl: true,
-        wasm_simd128: false,
-        wasm_bulk_mem: false,
-        _reserved: 0u48,
     }
 
     pub const WASM32_MAX_PHASE1: Self = Self {
-        sse2: false,
-        ssse3: false,
-        sse4_2: false,
-        pclmul: false,
-        popcnt: false,
-        lzcnt: false,
-        tzcnt: false,
-        bmi1: false,
-        bmi2: false,
-        avx2: false,
-        fma: false,
-        avx512f: false,
-        avx512bw: false,
-        avx512vl: false,
         wasm_simd128: true,
         wasm_bulk_mem: true,
-        _reserved: 0u48,
+    }
+
+    pub const AARCH64_BASELINE: Self = Self { neon: true }
+
+    pub const AARCH64_V8_2_A: Self = Self {
+        neon: true,
+        lse: true,
+        crc: true,
+        dotprod: true,
+        fp16: true,
+    }
+
+    pub const AARCH64_V8_4_A: Self = Self {
+        neon: true,
+        lse: true,
+        aes: true,
+        pmull: true,
+        sha2: true,
+        crc: true,
+        dotprod: true,
+        fp16: true,
+    }
+
+    pub const AARCH64_NEOVERSE_N1: Self = Self {
+        neon: true,
+        lse: true,
+        aes: true,
+        pmull: true,
+        sha2: true,
+        crc: true,
+        dotprod: true,
+        fp16: true,
+    }
+
+    pub const AARCH64_NEOVERSE_V2: Self = Self {
+        neon: true,
+        lse: true,
+        aes: true,
+        pmull: true,
+        sha2: true,
+        sha3: true,
+        crc: true,
+        dotprod: true,
+        fp16: true,
+        bf16: true,
+        i8mm: true,
+        sve: true,
+        sve2: true,
+        bti: true,
+        pauth: true,
+    }
+
+    pub const AARCH64_APPLE_M1: Self = Self {
+        neon: true,
+        lse: true,
+        aes: true,
+        pmull: true,
+        sha2: true,
+        sha3: true,
+        crc: true,
+        dotprod: true,
+        fp16: true,
+        pauth: true,
+    }
+
+    pub const AARCH64_MAX_PHASE1: Self = Self {
+        neon: true,
+        lse: true,
+        aes: true,
+        pmull: true,
+        sha2: true,
+        sha3: true,
+        crc: true,
+        dotprod: true,
+        fp16: true,
+        bf16: true,
+        i8mm: true,
+        sve: true,
+        sve2: true,
+        bti: true,
+        pauth: true,
     }
 
     pub pure fn bits(self) -> u64 = self'bitvec.as(u64);
@@ -185,6 +227,40 @@ impl IsaFeatureMask {
             },
             "simd128" or "wasm_simd128" => mask.wasm_simd128 = true,
             "bulk_memory" or "wasm_bulk_mem" => mask.wasm_bulk_mem = true,
+            "neon" or "asimd" => mask.neon = true,
+            "lse" or "atomics" => mask.lse = true,
+            "aes" => mask.aes = true,
+            "pmull" => mask.pmull = true,
+            "sha2" => mask.sha2 = true,
+            "sha3" => mask.sha3 = true,
+            "crc" or "crc32" => mask.crc = true,
+            "dotprod" or "asimddp" => {
+                mask.neon = true;
+                mask.dotprod = true;
+            },
+            "fp16" or "fphp" => {
+                mask.neon = true;
+                mask.fp16 = true;
+            },
+            "bf16" => {
+                mask.neon = true;
+                mask.bf16 = true;
+            },
+            "i8mm" => {
+                mask.neon = true;
+                mask.i8mm = true;
+            },
+            "sve" => {
+                mask.neon = true;
+                mask.sve = true;
+            },
+            "sve2" => {
+                mask.neon = true;
+                mask.sve = true;
+                mask.sve2 = true;
+            },
+            "bti" => mask.bti = true,
+            "pauth" or "paca" => mask.pauth = true,
             _ => return null,
         }
         mask
@@ -406,6 +482,108 @@ impl TargetLayoutSpec {
             stack_align_bytes: 16u16,
             red_zone_bytes: 0u16,
             guard_page_bytes: 4096u32,
+            default_addr_space: 0u16,
+            max_frame_hard_cap: null,
+            spec_digest: digest,
+        }
+    }
+
+    pub fn aarch64_linux_gnu(name: SymId) -> Self {
+        let target = TargetSpec.aarch64_linux_gnu();
+        let baseline = IsaFeatureMask.AARCH64_BASELINE;
+        let max_allowed = IsaFeatureMask.AARCH64_MAX_PHASE1;
+        let caps = DomainCapabilities.HOST_NATIVE;
+        let digest =
+            compute_layout_digest(
+                DomainId.HOST_NATIVE,
+                target,
+                baseline,
+                max_allowed,
+                caps,
+                16u16,
+                0u16,
+                65536u32,
+                0u16,
+                null,
+            );
+        Self {
+            domain: DomainId.HOST_NATIVE,
+            name: name,
+            target: target,
+            baseline_features: baseline,
+            max_allowed_features: max_allowed,
+            capabilities: caps,
+            stack_align_bytes: 16u16,
+            red_zone_bytes: 0u16,
+            guard_page_bytes: 65536u32,
+            default_addr_space: 0u16,
+            max_frame_hard_cap: null,
+            spec_digest: digest,
+        }
+    }
+
+    pub fn aarch64_apple_darwin(name: SymId) -> Self {
+        let target = TargetSpec.aarch64_apple_darwin();
+        let baseline = IsaFeatureMask.AARCH64_BASELINE;
+        let max_allowed = IsaFeatureMask.AARCH64_MAX_PHASE1;
+        let caps = DomainCapabilities.HOST_NATIVE;
+        let digest =
+            compute_layout_digest(
+                DomainId.HOST_NATIVE,
+                target,
+                baseline,
+                max_allowed,
+                caps,
+                16u16,
+                128u16,
+                16384u32,
+                0u16,
+                null,
+            );
+        Self {
+            domain: DomainId.HOST_NATIVE,
+            name: name,
+            target: target,
+            baseline_features: baseline,
+            max_allowed_features: max_allowed,
+            capabilities: caps,
+            stack_align_bytes: 16u16,
+            red_zone_bytes: 128u16,
+            guard_page_bytes: 16384u32,
+            default_addr_space: 0u16,
+            max_frame_hard_cap: null,
+            spec_digest: digest,
+        }
+    }
+
+    pub fn llvm_oracle_aarch64_linux(name: SymId) -> Self {
+        let target = TargetSpec.aarch64_linux_gnu();
+        let baseline = IsaFeatureMask.AARCH64_BASELINE;
+        let max_allowed = IsaFeatureMask.AARCH64_MAX_PHASE1;
+        let caps = DomainCapabilities.HOST_NATIVE;
+        let digest =
+            compute_layout_digest(
+                DomainId.LLVM_ORACLE,
+                target,
+                baseline,
+                max_allowed,
+                caps,
+                16u16,
+                0u16,
+                65536u32,
+                0u16,
+                null,
+            );
+        Self {
+            domain: DomainId.LLVM_ORACLE,
+            name: name,
+            target: target,
+            baseline_features: baseline,
+            max_allowed_features: max_allowed,
+            capabilities: caps,
+            stack_align_bytes: 16u16,
+            red_zone_bytes: 0u16,
+            guard_page_bytes: 65536u32,
             default_addr_space: 0u16,
             max_frame_hard_cap: null,
             spec_digest: digest,

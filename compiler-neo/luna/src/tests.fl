@@ -319,3 +319,42 @@ test proposal_0013_native_backend_hydrate_and_emit_cli_options {
     std.panic.assert(invalid(["build", "a.fl", "--hydrate-mem-budget=12TiB"]));
     std.panic.assert(invalid(["build", "a.fl", "--target-cpu=unknown"]));
 }
+
+test target_triple_and_arm64_cpu_profile_cli_options {
+    let arm_build =
+        command(
+            [
+                "build",
+                "a.fl",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--target-cpu",
+                "neoverse-v2",
+            ],
+        );
+    let arm_plan = common.request(arm_build.ref).unwrap();
+    std.panic.assert_eq(arm_plan.opts.target, luna_base.TargetSpec.aarch64_linux_gnu());
+    std.panic.assert_eq(arm_plan.opts.target_cpu, .neoverse_v2);
+
+    let darwin_check =
+        command(["check", "--target=aarch64-apple-darwin", "pkg"]);
+    let darwin_plan = common.request(darwin_check.ref).unwrap();
+    std.panic.assert_eq(darwin_plan.opts.target, luna_base.TargetSpec.aarch64_apple_darwin());
+
+    let m1_build = command(["build", "a.fl", "--target=arm64-apple-darwin", "--target-cpu=apple-m1"]);
+    let m1_plan = common.request(m1_build.ref).unwrap();
+    std.panic.assert_eq(m1_plan.opts.target, luna_base.TargetSpec.aarch64_apple_darwin());
+    std.panic.assert_eq(m1_plan.opts.target_cpu, .apple_m1);
+
+    let v82 = command(["build", "a.fl", "--target-cpu=armv8.2-a"]);
+    std.panic.assert_eq(common.request(v82.ref).unwrap().opts.target_cpu, .armv8_2_a);
+    let v84 = command(["build", "a.fl", "--target-cpu=armv8.4-a"]);
+    std.panic.assert_eq(common.request(v84.ref).unwrap().opts.target_cpu, .armv8_4_a);
+    let n1 = command(["build", "a.fl", "--target-cpu=neoverse-n1"]);
+    std.panic.assert_eq(common.request(n1.ref).unwrap().opts.target_cpu, .neoverse_n1);
+    let v8 = command(["build", "a.fl", "--target-cpu=armv8-a"]);
+    std.panic.assert_eq(common.request(v8.ref).unwrap().opts.target_cpu, .armv8_a);
+
+    std.panic.assert(invalid(["build", "a.fl", "--target", "bogus-triple"]));
+    std.panic.assert(invalid(["check", "--target=unknown", "pkg"]));
+}
